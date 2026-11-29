@@ -11,7 +11,10 @@ const LABEL = 72, R = 12, YA = 18, YB = 82, H = 104
 const na = computed(() => Math.max(1, props.map.n[props.a] ?? 1)), nb = computed(() => Math.max(1, props.map.n[props.b] ?? 1))
 const xa = computed(() => scale(0, na.value, LABEL, width.value - R)), xb = computed(() => scale(0, nb.value, LABEL, width.value - R))
 const segs = computed(() => props.map.segs.map(s => {
-  const a0 = xa.value(s.a[0]), a1 = Math.max(a0 + 2, xa.value(s.a[1] + 1)), b0 = xb.value(s.b[0]), b1 = Math.max(b0 + 2, xb.value(s.b[1] + 1))
+  // 旧结果的句序号可能超过句数（V3.6.4 前去重未重编号），按轴长截住，不画到轴外
+  const ca = (v: number) => Math.min(v, na.value), cb = (v: number) => Math.min(v, nb.value)
+  const a1 = Math.min(width.value - R, Math.max(xa.value(ca(s.a[0])) + 2, xa.value(ca(s.a[1] + 1)))), a0 = Math.min(a1 - 2, xa.value(ca(s.a[0])))
+  const b1 = Math.min(width.value - R, Math.max(xb.value(cb(s.b[0])) + 2, xb.value(cb(s.b[1] + 1)))), b0 = Math.min(b1 - 2, xb.value(cb(s.b[0])))
   return { s, a0, a1, b0, b1, cls: levelClass(s.level) }
 }))
 const pages = (p: [number, number] | null) => (p ? (p[0] === p[1] ? `第 ${p[0]} 页` : `第 ${p[0]}–${p[1]} 页`) : '')

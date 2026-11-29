@@ -283,6 +283,8 @@ def find(bidders, nodes, tender_nodes, *, history=(), titles=()):
         # 同一家多份文件（商务标、技术标）里重复的句子只算一处（问题 2、10）
         seen_norms = set()
         mine = [x for x in mine if not (x.norm in seen_norms or seen_norms.add(x.norm))]
+        for i, x in enumerate(mine):  # 去重后重编序号，位置条的轴长与序号一致（否则段落画到轴外）
+            x.index = i
         totals[b] = len(mine)
         starts[b] = []
         for x in mine:
