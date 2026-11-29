@@ -146,7 +146,7 @@ V3.5 侧栏显示最多 8 条近期会话，近期会话显示往返线的当前
 |Word 解析|python-docx + lxml|自动编号、修订需直接读取 XML|
 |Excel 解析|openpyxl||
 |PDF 解析|pdfplumber|文字版 PDF 的文本、坐标和表格|
-|OCR|RapidOCR 3.10.0（onnxruntime CPU 推理）+ PP-OCRv6 small 中英文检测 / 识别模型与 mobile v2.0 方向分类模型（Apache 2.0，V34-D-01）|扫描件和图片；模型随锁定的 pip 包分发、以显式路径加载、运行时不下载，文件与 SHA-256 见 deploy/models.yaml。扫描页渲染使用 pdfplumber 自带的 pypdfium2；扫描页线框表格用已有的 opencv-python-headless 做形态学检测（8.5）|
+|OCR|RapidOCR 3.10.0（onnxruntime CPU 推理）+ PP-OCRv6 small 中英文检测 / 识别模型与 mobile v2.0 方向分类模型（Apache 2.0，V34-D-01）|扫描件和图片；模型随锁定的 pip 包分发、以显式路径加载、运行时不下载，文件与 SHA-256 见 deploy/models.yaml。onnxruntime 会话开启 `set_denormal_as_zero`、关闭线程自旋，intra-op 线程数默认取可用逻辑核数的一半（`OCR_THREADS` 可改，`OCR_TUNING=off` 回退到 onnxruntime 默认；输出与默认逐位一致，docs/v36/reports/V36-OCR-perf.md）。扫描页渲染使用 pdfplumber 自带的 pypdfium2；扫描页线框表格用已有的 opencv-python-headless 做形态学检测（8.5）|
 |旧格式转换|LibreOffice 25.2（headless，Debian 软件包 libreoffice-writer-nogui、libreoffice-calc-nogui，锁定版本）|只在 converter 容器中运行，把 DOC、WPS、RTF 转为 DOCX，XLS、ET 转为 XLSX（8.8）|
 |录音解码|ffmpeg（Debian 软件包，锁定版本，V31Q-71）|只在 converter 容器中运行，把录音解码为 16 kHz 单声道 PCM 与回放副本|
 |OLE 结构检查|olefile|上传检查中读取 DOC、XLS、WPS、ET 的目录（17.6）|

@@ -39,6 +39,46 @@ class OcrLine:
     conf: float
 
 
+def tuning() -> tuple[bool, int]:
+    """(是否启用 CPU 调优, intra-op 线程数；0 为 onnxruntime 默认)。
+
+    OCR_TUNING=off 回退到 3.6.4 的做法（onnxruntime 默认线程、允许自旋、不清零非正规数）。
+    OCR_THREADS 留空取可用逻辑核数的一半：满核反而慢（本机 i5-13400 16 线程时 4～6 最快，服务器 28 核 Xeon 14 最快）。
+    """
+    import os
+
+    on = os.environ.get("OCR_TUNING", "on").strip().lower() not in ("off", "0", "false", "no")
+    raw = os.environ.get("OCR_THREADS", "").strip()
+    if raw:
+        return on, max(0, int(raw))
+    if not on:
+        return on, 0
+    return on, max(1, len(os.sched_getaffinity(0)) // 2)
+
+
+def _tuned_session_options():
+    """给 rapidocr 创建的三个 onnxruntime 会话追加选项（rapidocr 已锁定 3.10.0，只包一层它的 _init_sess_opts）。
+
+    set_denormal_as_zero：PP-OCRv6_det_small 有 10% 的权重是非正规浮点数（RapidOCR #743），CPU 遇到它们走慢路径；
+    清零后输出逐位一致（V36-perf 在 100 页真实标书上逐节点核对），Det 约快一倍。只作用于线程池，单线程时无效。
+    allow_spinning=0：空闲线程不自旋，速度不变而 CPU 时间约减半，少和实体识别、转写、翻译抢核。
+    """
+    from rapidocr.inference_engine.onnxruntime.main import OrtInferSession
+
+    if getattr(OrtInferSession, "_aireview_tuned", False):
+        return
+    orig = OrtInferSession._init_sess_opts
+
+    def init(cfg):
+        opts = orig(cfg)
+        opts.add_session_config_entry("session.set_denormal_as_zero", "1")
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        return opts
+
+    OrtInferSession._init_sess_opts = staticmethod(init)
+    OrtInferSession._aireview_tuned = True
+
+
 def _get_engine():
     global _engine
     if _engine is None:
@@ -49,6 +89,11 @@ def _get_engine():
 
         params = {"Global.log_level": "warning"}
         params.update({f"{k}.model_path": str(v) for k, v in model_paths().items()})
+        on, threads = tuning()
+        if threads:
+            params["EngineConfig.onnxruntime.intra_op_num_threads"] = threads
+        if on:
+            _tuned_session_options()
         _engine = RapidOCR(params=params)
     return _engine
 
