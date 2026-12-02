@@ -23,7 +23,7 @@
 | V37-W-02 | 一次选票、清单与排版共用 | L01～03、07 | Claude Sonnet · high | GPT-6.1 Sol · high | B-01、W-01 | 发票管家浏览器走查 | 已完成（2026-12-02，Codex，[报告](reports/V37-W-02.md)） |
 | V37-P-01 | 网页分纸型、换纸与续打 | L02、04、05 | GPT-6.1 Sol · high | Claude Opus · high | W-02 | 两组 PDF 尺寸核对 | 已完成（2026-12-02，Codex，[报告](reports/V37-P-01.md)） |
 | V37-D-01 | Windows 品牌与主窗口重构 | L06 | Claude Sonnet · high | GPT-6.1 Sol · high | F-00 | 两档窗口走查 | 已完成（2026-12-03，Codex，[报告](reports/V37-D-01.md)） |
-| V37-D-02 | Windows 分组直打与候选包 | L04～06 | GPT-6.1 Sol · high | Claude Opus · high | P-01、D-01 | 本地候选包 | 待办 |
+| V37-D-02 | Windows 分组直打与候选包 | L04～06 | GPT-6.1 Sol · high | Claude Opus · high | P-01、D-01 | 本地候选包 | 进行中（2026-12-03，Codex，轻量候选通过，待 OCR 构建依赖，[报告](reports/V37-D-02.md)） |
 | V37-A-01 | 双端联验与人工换纸实打 | L01～07 | GPT-6.1 Terra · medium | Claude Sonnet · medium | P-01、D-02 | 目标设备实打 | 待办 |
 | V37-Z | 集中复核、全量与发布准备 | L01～07 | Claude Opus · high | GPT-6.1 Sol · high | 全部前卡 | 正式发布前用户确认 | 待办 |
 
