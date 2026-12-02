@@ -12,18 +12,20 @@
 
 ## 任务表
 
-| 编号 | 任务 | 依据 | Claude 侧 | ChatGPT 侧 | 依赖 | 停点 | 状态 |
+每卡按「首选模型」派工，额度不足时可交给「备用模型」，沿用同一份任务卡与验收条件。high、medium 为建议推理强度。V37-00 的模型建议用于待办的计划复核。
+
+| 编号 | 任务 | 依据 | 首选模型与强度 | 备用模型与强度 | 依赖 | 停点 | 状态 |
 |---|---|---|---|---|---|---|---|
-| V37-00 | 立项清单与执行计划 | L01～07 | Opus 复核 | Codex 起草 | — | 计划复核 | 已完成（2026-12-02，Codex，本文件及 LIST.md） |
-| V37-F-00 | 两端效果稿与交互定稿 | L01、04～06 | Opus high | Sol high | 00 | 用户确认效果稿 | 待办 |
-| V37-B-01 | 批内来源标识与同票关联 | L02、03 | Opus high | Sol high | F-00 | 接口专项 | 待办 |
-| V37-W-01 | 浏览器票面引擎离线接入 | L01、07 | Opus high | Sol high | F-00 | 离线预览及导出 | 待办 |
-| V37-W-02 | 一次选票、清单与排版共用 | L01～03、07 | Sonnet high | Sol high | B-01、W-01 | 发票管家浏览器走查 | 待办 |
-| V37-P-01 | 网页分纸型、换纸与续打 | L02、04、05 | Opus high | Sol high | W-02 | 两组 PDF 尺寸核对 | 待办 |
-| V37-D-01 | Windows 品牌与主窗口重构 | L06 | Sonnet high | Sol high | F-00 | 两档窗口走查 | 待办 |
-| V37-D-02 | Windows 分组直打与候选包 | L04～06 | Opus high | Sol high | P-01、D-01 | 本地候选包 | 待办 |
-| V37-A-01 | 双端联验与人工换纸实打 | L01～07 | Sonnet medium | Sol medium | P-01、D-02 | 目标设备实打 | 待办 |
-| V37-Z | 集中复核、全量与发布准备 | L01～07 | Opus high | Sol high | 全部前卡 | 正式发布前用户确认 | 待办 |
+| V37-00 | 立项清单与执行计划 | L01～07 | Claude Opus · high | GPT-6.1 Sol · high | — | 计划复核 | 已完成（2026-12-02，Codex，本文件及 LIST.md） |
+| V37-F-00 | 两端效果稿与交互定稿 | L01、04～06 | Claude Opus · high | GPT-6.1 Sol · high | 00 | 用户确认效果稿 | 待办 |
+| V37-B-01 | 批内来源标识与同票关联 | L02、03 | GPT-6.1 Sol · high | Claude Opus · high | F-00 | 接口专项 | 待办 |
+| V37-W-01 | 浏览器票面引擎离线接入 | L01、07 | GPT-6.1 Sol · high | Claude Opus · high | F-00 | 离线预览及导出 | 待办 |
+| V37-W-02 | 一次选票、清单与排版共用 | L01～03、07 | Claude Sonnet · high | GPT-6.1 Sol · high | B-01、W-01 | 发票管家浏览器走查 | 待办 |
+| V37-P-01 | 网页分纸型、换纸与续打 | L02、04、05 | GPT-6.1 Sol · high | Claude Opus · high | W-02 | 两组 PDF 尺寸核对 | 待办 |
+| V37-D-01 | Windows 品牌与主窗口重构 | L06 | Claude Sonnet · high | GPT-6.1 Sol · high | F-00 | 两档窗口走查 | 待办 |
+| V37-D-02 | Windows 分组直打与候选包 | L04～06 | GPT-6.1 Sol · high | Claude Opus · high | P-01、D-01 | 本地候选包 | 待办 |
+| V37-A-01 | 双端联验与人工换纸实打 | L01～07 | GPT-6.1 Terra · medium | Claude Sonnet · medium | P-01、D-02 | 目标设备实打 | 待办 |
+| V37-Z | 集中复核、全量与发布准备 | L01～07 | Claude Opus · high | GPT-6.1 Sol · high | 全部前卡 | 正式发布前用户确认 | 待办 |
 
 ## 一、任务说明
 
