@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>商衡发票管家 · 双端交互稿</title>
+<link rel="stylesheet" href="../../../frontend/src/styles/theme.css"><link rel="stylesheet" href="preview.css">
+<header><label>效果稿预览　<select id="platform"><option>网页版</option><option>Windows 客户端</option></select></label><button id="reset">重新演示</button></header>
+<main><div class="brand"><img src="../../design/v35/brand/mark-color.svg" width="32" height="32" alt=""><span id="context">商衡 SI　/　工具</span></div>
+<div class="bar"><h1>商衡发票管家</h1><button id="drawer" hidden>打印参数</button></div>
+<section id="empty"><div class="folder" aria-hidden="true">▤</div><h2>添加本批票据</h2><p>PDF、OFD、XML、JPG、PNG 或 ZIP</p><button class="primary" id="add">载入两份示例票据</button></section>
+<div id="batch" hidden><nav><button id="listTab">发票清单</button><button id="printTab">排版打印</button></nav>
+<section id="list"><h2>本批清单</h2><p id="progress"></p><button id="recognize">生成清单</button>
+<table hidden id="results"><thead><tr><th>文件</th><th>票种</th><th>价税合计</th></tr></thead><tbody><tr><td>办公用品示例</td><td>数电票</td><td>¥120.00</td></tr><tr><td>材料示例</td><td>数电票</td><td>¥80.00</td></tr></tbody></table></section>
+<div id="workspace" hidden><div class="grid"><aside><h2>本批票据</h2><div id="queue"></div></aside>
+<section class="canvas"><div class="bar"><strong>纸张预览</strong><small id="dimension"></small></div><div class="sheet si-paper" id="sheet"><article id="ticket"><b>电子发票</b><small>虚构样票 · 排版预览</small><hr><p id="item"></p><hr><p>价税合计　<span id="amount"></span></p></article></div></section>
+<aside id="params"><div class="bar"><h2>打印参数</h2><button id="closeParams" hidden>收起</button></div><label>当前页输出纸型<select id="paper"><option>A4</option><option>凭证纸</option></select></label><p id="alignment"></p><div id="device" hidden><hr><b>办公室打印机</b><p>单面　·　1 份</p></div></aside></div>
+<section class="job"><div class="bar"><h2>分组打印</h2><label>先打 <select id="first"></select></label></div><ol id="groups"></ol><p aria-live="polite" id="status"></p><div class="actions"><button class="primary" id="send"></button><button id="retry" hidden></button><button id="cancel" hidden>暂停任务</button></div></section></div></div></main>
+<script src="preview.js"></script></html>
