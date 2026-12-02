@@ -3,6 +3,13 @@ import { http } from './http'
 /** 发票管家（V36-I，设计第六节）：一人同时只有一批；原件与结果只在服务器内存盘，按时清除。 */
 export type InvoiceBatchStatus = 'queued' | 'running' | 'done' | 'failed'
 
+export interface InvoiceSourceRef {
+  /** 从 1 开始的 multipart files 顺序。ZIP 条目追加 : 和中央目录原始序号（含目录及忽略项）。 */
+  source_id: string
+  /** 从 1 开始的原件页码。null 表示整个来源项。 */
+  page: number | null
+}
+
 /** 清单预览的一行（完整的列在 Excel 中）；金额是两位小数的字符串，红字为负数 */
 export interface InvoiceRow {
   seq: number
@@ -23,6 +30,8 @@ export interface InvoiceRow {
   files: string[]
   source: string
   hints: string[]
+  /** 旧批次可能缺失或为空，票面由用户手动选择。 */
+  sources?: InvoiceSourceRef[]
 }
 
 export interface InvoiceBatch {
@@ -32,7 +41,7 @@ export interface InvoiceBatch {
   expires_at: string
   error?: string
   rows?: InvoiceRow[]
-  unrecognized?: { name: string; reason: string }[]
+  unrecognized?: { name: string; reason: string; source?: InvoiceSourceRef | null }[]
   summary?: { count: number; amount: string; tax: string; total: string; hinted: number }
 }
 

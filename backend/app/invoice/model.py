@@ -127,6 +127,12 @@ class Qr:
     cy: float = 0.0
 
 
+@dataclass(frozen=True)
+class SourceRef:
+    source_id: str
+    page: int | None = None  # PDF、图片从 1 开始；结构化数据关联整个来源项
+
+
 @dataclass
 class Invoice:
     kind: str = ""
@@ -149,6 +155,7 @@ class Invoice:
     low: list[str] = field(default_factory=list)  # OCR 置信度低的字段
     qr: Qr | None = None
     hints: list[str] = field(default_factory=list)
+    sources: list[SourceRef] = field(default_factory=list)
 
     @property
     def item_text(self) -> str:
@@ -173,6 +180,7 @@ class Invoice:
             q = dict(d["qr"])
             q["amount"] = None if q.get("amount") is None else Decimal(q["amount"])
             d["qr"] = Qr(**q)
+        d["sources"] = [SourceRef(**ref) for ref in d.get("sources", [])]
         return cls(**d)
 
 
@@ -180,3 +188,8 @@ class Invoice:
 class Unrecognized:
     name: str
     reason: str
+    source: SourceRef | None = None
+
+    @classmethod
+    def from_json(cls, d: dict) -> "Unrecognized":
+        return cls(d["name"], d["reason"], SourceRef(**d["source"]) if d.get("source") else None)

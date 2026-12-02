@@ -7,9 +7,12 @@ import json
 import os
 import shutil
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 from app.config import get_settings
+from app.invoice.intake import Item
+from app.invoice.model import Unrecognized
 from app.security import crypto
 from app.security.errors import AppError
 
@@ -35,19 +38,20 @@ def _write(path: Path, data: bytes) -> None:
         f.write(data)
 
 
-def save(bid: str, files: list[tuple[str, str, bytes]], skipped: list[dict]) -> None:
-    """files：[(文件名, 扩展名, 内容)]。余量不足时抛出 503，不留半批。"""
+def save(bid: str, files: list[Item], skipped: list[Unrecognized]) -> None:
+    """余量不足时抛出 503，不留半批。"""
     base = root()
     base.mkdir(parents=True, exist_ok=True)
-    need = sum(len(d) for _, _, d in files) + 1024 * 1024
+    need = sum(len(item.data) for item in files) + 1024 * 1024
     if shutil.disk_usage(base).free - need < RESERVE_BYTES:
         raise AppError(503, "INVOICE_BUSY", MSG_BUSY)
     d = batch_dir(bid)
     d.mkdir(mode=0o700)
     try:
-        for i, (_, _, data) in enumerate(files):
-            _write(d / f"f{i}.bin", crypto.encrypt(data, aad=_aad(bid, f"f{i}")))
-        manifest = {"files": [{"name": n, "ext": e} for n, e, _ in files], "skipped": skipped}
+        for i, item in enumerate(files):
+            _write(d / f"f{i}.bin", crypto.encrypt(item.data, aad=_aad(bid, f"f{i}")))
+        manifest = {"files": [{"name": item.name, "ext": item.ext, "source_id": item.source_id} for item in files],
+                    "skipped": [asdict(u) for u in skipped]}
         _write(d / "manifest.bin", crypto.encrypt(json.dumps(manifest, ensure_ascii=False).encode(), aad=_aad(bid, "m")))
     except OSError:
         clear(bid)

@@ -6,6 +6,7 @@
 import logging
 import re
 import uuid
+from dataclasses import asdict
 from datetime import timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -47,7 +48,7 @@ def start_batch(db: DbSession, user: User, raw: list[tuple[str | None, bytes]]) 
         _clear_job(db, job)
     db.commit()
     bid = uuid.uuid4().hex
-    store.save(bid, [(i.name, i.ext, i.data) for i in items], [{"name": s.name, "reason": s.reason} for s in skipped])
+    store.save(bid, items, skipped)
     try:
         job = jobs.enqueue(db, "invoice", {"batch_id": bid, "owner_id": str(user.id)})
         job.progress = {"done": 0, "total": len(items)}
@@ -82,7 +83,7 @@ def _result(job: Job) -> tuple[list[Invoice], list[Unrecognized]] | None:
     if data is None:
         return None
     return ([Invoice.from_json(r) for r in data["invoices"]],
-            [Unrecognized(u["name"], u["reason"]) for u in data["unrecognized"]])
+            [Unrecognized.from_json(u) for u in data["unrecognized"]])
 
 
 def _money(v: Decimal | None) -> str | None:
@@ -105,8 +106,9 @@ def view(job: Job) -> dict:
                     "buyer_name": r.buyer_name, "buyer_tax": r.buyer_tax, "seller_name": r.seller_name,
                     "seller_tax": r.seller_tax, "item": r.item_text, "amount": _money(r.amount), "tax": _money(r.tax),
                     "total": _money(r.total), "rates": "、".join(r.rates), "remark": r.remark, "files": r.files,
-                    "source": r.source, "hints": r.hints} for i, r in enumerate(rows, start=1)]
-    out["unrecognized"] = [{"name": u.name, "reason": u.reason} for u in unrecognized]
+                    "source": r.source, "hints": r.hints,
+                    "sources": [asdict(ref) for ref in r.sources]} for i, r in enumerate(rows, start=1)]
+    out["unrecognized"] = [asdict(u) for u in unrecognized]
     out["summary"] = _summary(rows)
     return out
 

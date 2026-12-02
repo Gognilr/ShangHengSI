@@ -8,7 +8,7 @@ import posixpath
 import zipfile
 from dataclasses import dataclass
 
-from app.invoice.model import Unrecognized
+from app.invoice.model import SourceRef, Unrecognized
 from app.security.errors import AppError
 from app.tasks.service import clean_filename
 
@@ -26,6 +26,7 @@ class Item:
     name: str
     ext: str
     data: bytes
+    source_id: str
 
 
 def _bad(code: str, message: str) -> AppError:
@@ -83,7 +84,7 @@ def collect(raw: list[tuple[str | None, bytes]]) -> tuple[list[Item], list[Unrec
         raise _bad("NO_FILES", "请至少选择一个文件")
     items: list[Item] = []
     skipped: list[Unrecognized] = []
-    for raw_name, data in raw:
+    for upload_no, (raw_name, data) in enumerate(raw, start=1):
         name = clean_filename(raw_name) or "未命名"
         if len(data) > MAX_FILE_BYTES:
             raise _bad("FILE_TOO_LARGE", f"单个文件不超过 20 MB：{name}")
@@ -95,39 +96,42 @@ def collect(raw: list[tuple[str | None, bytes]]) -> tuple[list[Item], list[Unrec
         if ext == "ofd":
             _check_ofd(data, name)
         if ext != "zip":
-            items.append(Item(name, ext, data))
+            items.append(Item(name, ext, data, str(upload_no)))
             continue
         zf = _zip(data, name)
-        for info in zf.infolist():
+        # 中央目录原始顺序，目录和忽略项也占序号，浏览器可以独立还原。
+        for entry_no, info in enumerate(zf.infolist(), start=1):
             if info.is_dir():
                 continue
             inner = _entry_name(info)
             parts = info.filename.replace("\\", "/").split("/")
             if not inner or parts[0] == "__MACOSX" or inner.startswith("."):
                 continue
+            source_id = f"{upload_no}:{entry_no}"
+            source = SourceRef(source_id)
             if info.file_size > MAX_FILE_BYTES:
                 raise _bad("FILE_TOO_LARGE", f"单个文件不超过 20 MB：{inner}")
             inner_ext = EXTS.get(inner.rsplit(".", 1)[-1].lower() if "." in inner else "")
             if inner_ext == "zip":
-                skipped.append(Unrecognized(inner, "压缩包里的压缩包未打开"))
+                skipped.append(Unrecognized(inner, "压缩包里的压缩包未打开", source))
                 continue
             if inner_ext is None:
-                skipped.append(Unrecognized(inner, "不支持的文件格式"))
+                skipped.append(Unrecognized(inner, "不支持的文件格式", source))
                 continue
             with zf.open(info) as f:
                 body = f.read(MAX_FILE_BYTES + 1)  # 不信任条目头里的大小
             if len(body) > MAX_FILE_BYTES:
                 raise _bad("FILE_TOO_LARGE", f"单个文件不超过 20 MB：{inner}")
             if not _sniff(inner_ext, body):
-                skipped.append(Unrecognized(inner, "文件内容与扩展名不符"))
+                skipped.append(Unrecognized(inner, "文件内容与扩展名不符", source))
                 continue
             if inner_ext == "ofd":
                 try:
                     _check_ofd(body, inner)
                 except AppError:
-                    skipped.append(Unrecognized(inner, "文件内容与扩展名不符"))
+                    skipped.append(Unrecognized(inner, "文件内容与扩展名不符", source))
                     continue
-            items.append(Item(inner, inner_ext, body))
+            items.append(Item(inner, inner_ext, body, source_id))
             if len(items) > MAX_FILES or sum(len(i.data) for i in items) > MAX_TOTAL_BYTES:
                 break
     if len(items) + len(skipped) > MAX_FILES:

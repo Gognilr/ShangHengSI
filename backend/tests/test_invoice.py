@@ -9,6 +9,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from pypdfium2 import PdfDocument
 from openpyxl import load_workbook
 from sqlalchemy import func, select, update
 
@@ -133,9 +134,23 @@ def mem(files_dir, tmp_path, monkeypatch):  # noqa: F811
 def _zip() -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
-        for name in ("vat_special.pdf", "vat_special.xml", "vat_ordinary.ofd"):
-            zf.writestr(f"发票/{name}", (F / name).read_bytes())
+        zf.writestr("发票/", b"")
+        zf.writestr("发票/vat_special.pdf", (F / "vat_special.pdf").read_bytes())
+        zf.writestr("备份/vat_special.pdf", (F / "vat_special.pdf").read_bytes())
+        # XML 保留同票的结构化金额，明细交由 PDF 补齐。
+        zf.writestr("发票/vat_special.xml", b"<EInvoice><InvoiceNumber>26999000000000000001</InvoiceNumber>"
+                    b"<TotalTax-includedAmount>1060.00</TotalTax-includedAmount></EInvoice>")
         zf.writestr("发票/说明.txt", "虚构")
+        zf.writestr("发票/vat_ordinary.ofd", (F / "vat_ordinary.ofd").read_bytes())
+    return buf.getvalue()
+
+
+def _two_page_pdf() -> bytes:
+    buf = io.BytesIO()
+    with PdfDocument((F / "vat_special.pdf").read_bytes()) as original, PdfDocument.new() as combined:
+        combined.import_pages(original, pages=[0])
+        combined.import_pages(original, pages=[0])
+        combined.save(buf)
     return buf.getvalue()
 
 
@@ -152,7 +167,10 @@ def _run(db_sessionmaker):
 def test_batch_api_owner_export_and_clear(mem, alice, make_user, login, db_sessionmaker):  # noqa: F811
     client, csrf = alice
     h = {"X-CSRF-Token": csrf}
-    r = client.post(URL, headers=h, files=[("files", ("一批.zip", _zip(), "application/zip"))])
+    r = client.post(URL, headers=h, files=[
+        ("files", ("vat_special.pdf", _two_page_pdf(), "application/pdf")),
+        ("files", ("一批.zip", _zip(), "application/zip")),
+    ])
     assert r.status_code == 201, r.text
     bid = r.json()["id"]
     assert client.get(f"{URL}/{bid}").json()["status"] == "queued"
@@ -163,11 +181,19 @@ def test_batch_api_owner_export_and_clear(mem, alice, make_user, login, db_sessi
     _run(db_sessionmaker)
 
     body = client.get(f"{URL}/{bid}").json()
-    assert body["status"] == "done" and body["progress"] == {"done": 3, "total": 3}
+    assert body["status"] == "done" and body["progress"] == {"done": 5, "total": 5}
     assert [(x["number"], x["files"]) for x in body["rows"]] == [
         ("00012345", ["vat_ordinary.ofd"]), ("26999000000000000001", ["vat_special.pdf", "vat_special.xml"])]
-    assert body["unrecognized"] == [{"name": "说明.txt", "reason": "不支持的文件格式"}]
-    assert body["summary"]["total"] == "1286.00"
+    assert body["rows"][0]["sources"] == [{"source_id": "2:6", "page": None}]
+    assert body["rows"][1]["sources"] == [
+        {"source_id": "1", "page": 1}, {"source_id": "1", "page": 2},
+        {"source_id": "2:2", "page": 1}, {"source_id": "2:3", "page": 1},
+        {"source_id": "2:4", "page": None},
+    ]
+    assert body["rows"][1]["item"] == "*信息技术服务*软件维护费 等 4 项"
+    assert body["unrecognized"] == [{"name": "说明.txt", "reason": "不支持的文件格式",
+                                    "source": {"source_id": "2:5", "page": None}}]
+    assert (body["summary"]["count"], body["summary"]["total"]) == (2, "1286.00")
     assert not list((mem / bid).glob("f*.bin"))  # 识别完原件即删，只留结果
 
     # 非本人 404；没有 use.export 不能下载
@@ -178,7 +204,21 @@ def test_batch_api_owner_export_and_clear(mem, alice, make_user, login, db_sessi
     assert bob.delete(f"{URL}/{bid}", headers={"X-CSRF-Token": bob_csrf}).status_code == 404
     r = client.get(f"{URL}/{bid}/excel")
     assert r.status_code == 200 and "attachment" in r.headers["content-disposition"]
-    assert load_workbook(io.BytesIO(r.content))["发票清单"]["D3"].value == "26999000000000000001"
+    wb = load_workbook(io.BytesIO(r.content))
+    assert [c.value for c in wb["发票清单"][1]] == list(excel.HEADERS)
+    assert wb["发票清单"]["D3"].value == "26999000000000000001"
+    assert wb["发票清单"]["M4"].value == 1286
+    assert [c.value for c in wb["未识别"][2]] == ["说明.txt", "不支持的文件格式"]
+
+    # 升级前写好的结果仍可查看。没有来源标识时客户端可以按文件名提示手动选票。
+    old_result = store.load_result(bid)
+    for row in old_result["invoices"]:
+        del row["sources"]
+    del old_result["unrecognized"][0]["source"]
+    assert store.save_result(bid, old_result)
+    legacy = client.get(f"{URL}/{bid}").json()
+    assert legacy["rows"][1]["sources"] == [] and legacy["rows"][1]["files"] == body["rows"][1]["files"]
+    assert legacy["unrecognized"][0]["source"] is None
     with db_sessionmaker() as db:
         audit = db.scalars(select(AuditLog).where(AuditLog.action == "invoice_export")).one()
         assert audit.detail == {"count": 2}
