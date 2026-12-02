@@ -1,9 +1,9 @@
 {
   "bundle": {
-    "resources": [
-      "models/PP-OCRv6_small_det.mnn",
-      "models/PP-OCRv6_small_rec.mnn",
-      "models/ppocr_keys_v6_small.txt"
-    ]
+    "resources": {
+      "models/PP-OCRv6_small_det.mnn": "models/PP-OCRv6_small_det.mnn",
+      "models/PP-OCRv6_small_rec.mnn": "models/PP-OCRv6_small_rec.mnn",
+      "models/ppocr_keys_v6_small.txt": "models/ppocr_keys_v6_small.txt"
+    }
   }
 }

@@ -2,9 +2,9 @@
 /**
  * 一键全量构建脚本 — 产出 4 个产物:
  *   1. ShanghengInvoice_<version>_x64-setup.exe          轻量版安装包 (NSIS)
- *   2. ShanghengInvoice_<version>_x64_portable.exe       轻量版绿色便携 (单文件 exe，无需 zip)
+ *   2. ShanghengInvoice_<version>_x64_portable.zip       轻量版绿色便携 (exe + tools/)
  *   3. ShanghengInvoice_<version>_x64_ocr-setup.exe      OCR 版安装包 (NSIS)
- *   4. ShanghengInvoice_<version>_x64_ocr-portable.zip   OCR 版绿色便携 (exe + models/)
+ *   4. ShanghengInvoice_<version>_x64_ocr-portable.zip   OCR 版绿色便携 (exe + tools/ + models/)
  *
  * 产物文件名一律使用 ASCII：GitHub Release 上传时会剥掉文件名里的非 ASCII
  * 字符（中文变下划线），导致下载得到的文件名残缺。因此发布产物用英文名，
@@ -29,13 +29,15 @@ const ARCH = 'x64';
 
 const TARGET_RELEASE = path.join(ROOT, 'src-tauri', 'target', 'release');
 const BUNDLE_NSIS = path.join(TARGET_RELEASE, 'bundle', 'nsis');
+const TOOLS_SRC = path.join(ROOT, 'src-tauri', 'tools');
 const MODELS_SRC = path.join(ROOT, 'src-tauri', 'models');
+const APP_LICENSE = path.join(ROOT, 'LICENSE');
 const DIST = path.join(ROOT, 'dist');
 
 // 最终产物文件名（统一放在 dist/ 根目录，全 ASCII）
 const FINAL_FILES = {
   lwInstaller:  `${ARTIFACT_PREFIX}_${VERSION}_${ARCH}-setup.exe`,
-  lwPortable:   `${ARTIFACT_PREFIX}_${VERSION}_${ARCH}_portable.exe`,
+  lwPortable:   `${ARTIFACT_PREFIX}_${VERSION}_${ARCH}_portable.zip`,
   ocrInstaller: `${ARTIFACT_PREFIX}_${VERSION}_${ARCH}_ocr-setup.exe`,
   ocrPortable:  `${ARTIFACT_PREFIX}_${VERSION}_${ARCH}_ocr-portable.zip`,
 };
@@ -182,7 +184,7 @@ async function main() {
   fs.rmSync(DIST, { recursive: true, force: true });
   fs.mkdirSync(DIST, { recursive: true });
 
-  // 临时 staging 目录（存放 exe 副本，打包后可删）
+  // 两个版本的 exe 同名，分别保存在临时目录。
   const staging = path.join(DIST, '_staging');
 
   // ─── Step 1: 轻量版编译 ─────────────────────────
@@ -190,7 +192,7 @@ async function main() {
   console.log('  [1/4] 编译轻量版 (无 OCR)...');
   console.log(`${'─'.repeat(60)}`);
   cleanNsisBundle();
-  run('npx tauri build');
+  run('npm run build');
 
   // 发现 NSIS 安装包，复制到 dist/ 根目录并重命名为正确中文名
   console.log('\n📦 保存轻量版产物...');
@@ -199,8 +201,8 @@ async function main() {
 
   // 保存 exe 副本到 staging（供绿色版打包用）
   const lwExe = path.join(TARGET_RELEASE, EXE_NAME);
-  fs.mkdirSync(staging, { recursive: true });
-  const lwExeCopy = path.join(staging, 'lightweight.exe');
+  const lwExeCopy = path.join(staging, 'lightweight', EXE_NAME);
+  fs.mkdirSync(path.dirname(lwExeCopy), { recursive: true });
   fs.copyFileSync(lwExe, lwExeCopy);
   console.log(`  ✓ 轻量版 exe (${sizeMB(lwExe)} MB)`);
 
@@ -209,7 +211,7 @@ async function main() {
   console.log('  [2/4] 编译 OCR 版 (含 PP-OCRv6)...');
   console.log(`${'─'.repeat(60)}`);
   cleanNsisBundle();
-  run('npx tauri build --features ocr --config src-tauri/tauri.ocr.conf.json');
+  run('npm run build:ocr');
 
   // 发现 NSIS 安装包，复制到 dist/ 根目录
   console.log('\n📦 保存 OCR 版产物...');
@@ -218,7 +220,8 @@ async function main() {
 
   // 保存 exe 副本到 staging
   const ocrExe = path.join(TARGET_RELEASE, EXE_NAME);
-  const ocrExeCopy = path.join(staging, EXE_NAME);
+  const ocrExeCopy = path.join(staging, 'ocr', EXE_NAME);
+  fs.mkdirSync(path.dirname(ocrExeCopy), { recursive: true });
   fs.copyFileSync(ocrExe, ocrExeCopy);
   console.log(`  ✓ OCR 版 exe (${sizeMB(ocrExe)} MB)`);
 
@@ -227,16 +230,19 @@ async function main() {
   console.log('  [3/4] 打包绿色便携版...');
   console.log(`${'─'.repeat(60)}`);
 
-  // 轻量版绿色便携: 直接用单文件 exe（无额外依赖，不需要打 zip）
-  console.log('\n📦 轻量版绿色便携 (单文件 exe)...');
-  copyFile(lwExeCopy, path.join(DIST, FINAL_FILES.lwPortable));
+  console.log('\n📦 轻量版绿色便携...');
+  createZip(
+    path.join(DIST, FINAL_FILES.lwPortable),
+    [lwExeCopy, TOOLS_SRC, APP_LICENSE],
+    `${ARTIFACT_PREFIX}_${VERSION}`
+  );
 
   // OCR 版绿色便携: exe + models/ (先验证模型)
   console.log('\n📦 OCR 版绿色便携 (exe + models/)...');
   verifyModels();
   createZip(
     path.join(DIST, FINAL_FILES.ocrPortable),
-    [ocrExeCopy, MODELS_SRC],
+    [ocrExeCopy, TOOLS_SRC, MODELS_SRC, APP_LICENSE],
     `${ARTIFACT_PREFIX}_${VERSION}_OCR`
   );
 

@@ -1,0 +1,4 @@
+tools/PDFium-LICENSE.txt -text -whitespace
+tools/PDFium-VERSION.txt -text -whitespace
+tools/SumatraPDF-COPYING.txt -text -whitespace
+tools/licenses/** -text -whitespace

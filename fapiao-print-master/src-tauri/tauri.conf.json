@@ -46,6 +46,12 @@
     "targets": [
       "nsis"
     ],
+    "resources": {
+      "tools/pdfium.dll": "tools/pdfium.dll",
+      "tools/PDFium-LICENSE.txt": "tools/PDFium-LICENSE.txt",
+      "tools/PDFium-VERSION.txt": "tools/PDFium-VERSION.txt",
+      "tools/licenses/": "tools/licenses/"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

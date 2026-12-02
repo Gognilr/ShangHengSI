@@ -64,7 +64,7 @@ fn show_error_dialog(message: &str) {
         let _ = MessageBoxW(
             None,
             &HSTRING::from(message),
-            &HSTRING::from("商衡发票管家 - 系统不兼容"),
+            &HSTRING::from("商衡发票管家"),
             MB_ICONERROR | MB_OK,
         );
     }
@@ -1008,11 +1008,38 @@ fn shell_execute_print(pdf_path: &std::path::Path, printer_name: Option<&str>) -
 // App Entry
 // =====================================================
 
+#[cfg(target_os = "windows")]
+fn ensure_webview_runtime() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    if tauri::webview_version().is_ok() {
+        return Ok(());
+    }
+
+    let installer = std::env::current_exe()
+        .map_err(|e| format!("无法定位应用目录：{e}"))?
+        .with_file_name("tools")
+        .join("MicrosoftEdgeWebView2RuntimeInstallerX64.exe");
+    if !installer.is_file() {
+        return Err("缺少 WebView2 离线安装组件。请使用完整的商衡发票管家离线包。".into());
+    }
+
+    let status = std::process::Command::new(installer)
+        .args(["/silent", "/install"])
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .status()
+        .map_err(|e| format!("无法启动 WebView2 离线安装组件：{e}"))?;
+    tauri::webview_version()
+        .map(|_| ())
+        .map_err(|_| format!("WebView2 离线安装后仍无法启动（{status}）。请联系管理员。"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "windows")]
     {
-        if let Err(err) = check_windows_version() {
+        if let Err(err) = check_windows_version().and_then(|_| ensure_webview_runtime()) {
             show_error_dialog(&err);
             std::process::exit(1);
         }

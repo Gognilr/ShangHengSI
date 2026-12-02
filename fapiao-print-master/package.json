@@ -6,10 +6,10 @@
     "test": "node scripts/test-regressions.js",
     "dev": "tauri dev",
     "dev:ocr": "tauri dev --features ocr",
-    "build": "tauri build",
-    "build:ocr": "tauri build --features ocr --config src-tauri/tauri.ocr.conf.json",
+    "build": "tauri build --config src-tauri/tauri.offline.conf.json",
+    "build:ocr": "tauri build --features ocr --config src-tauri/tauri.offline.conf.json --config src-tauri/tauri.ocr.conf.json",
     "build:all": "node scripts/build-all.js",
-    "build:debug": "tauri build --debug",
+    "build:debug": "tauri build --debug --config src-tauri/tauri.offline.conf.json",
     "bump": "node scripts/bump-version.js",
     "tauri": "tauri"
   },

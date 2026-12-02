@@ -1,0 +1,11 @@
+{
+  "bundle": {
+    "resources": {
+      "tools/SumatraPDF.exe": "tools/SumatraPDF.exe",
+      "tools/SumatraPDF-settings.txt": "tools/SumatraPDF-settings.txt",
+      "tools/SumatraPDF-COPYING.txt": "tools/SumatraPDF-COPYING.txt",
+      "tools/SumatraPDF-3.6.1-source.tar.gz": "tools/SumatraPDF-3.6.1-source.tar.gz",
+      "tools/MicrosoftEdgeWebView2RuntimeInstallerX64.exe": "tools/MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+    }
+  }
+}

@@ -314,12 +314,12 @@ function showMissingPrintComponent(id, title, message) {
 
 function showSumatraPdfMissing() {
   showMissingPrintComponent('sumatraPdfModal', '缺少 SumatraPDF 组件',
-    '请联系管理员安装 SumatraPDF，或将 SumatraPDF.exe 放入程序同目录的 tools 文件夹。');
+    '缺少随包的 SumatraPDF.exe。请联系管理员重新部署完整的离线包。');
 }
 
 function showPdfiumMissing(reason) {
   showMissingPrintComponent('pdfiumModal', '缺少 PDFium 组件',
-    reason + ' 请联系管理员将 pdfium.dll 放入程序同目录的 tools 文件夹。');
+    reason + ' 缺少随包的 pdfium.dll。请联系管理员重新部署完整的离线包。');
 }
 
 function switchToPdfMode() {
