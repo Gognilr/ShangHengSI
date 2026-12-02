@@ -1,0 +1,20 @@
+{
+  "name": "shangheng-invoice",
+  "version": "3.7.0",
+  "description": "商衡发票管家 - Windows 桌面应用",
+  "scripts": {
+    "test": "node scripts/test-regressions.js",
+    "dev": "tauri dev",
+    "dev:ocr": "tauri dev --features ocr",
+    "build": "tauri build",
+    "build:ocr": "tauri build --features ocr --config src-tauri/tauri.ocr.conf.json",
+    "build:all": "node scripts/build-all.js",
+    "build:debug": "tauri build --debug",
+    "bump": "node scripts/bump-version.js",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/api": "^2.11.1",
+    "@tauri-apps/cli": "^2.11.4"
+  }
+}

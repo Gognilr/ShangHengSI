@@ -1,0 +1,69 @@
+[package]
+name = "shangheng-invoice"
+version = "3.7.0"
+description = "商衡发票管家"
+authors = ["ticketchan"]
+license = "MIT"
+edition = "2021"
+rust-version = "1.77.2"
+
+[features]
+default = []
+ocr = ["ocr-rs"]
+
+[lib]
+name = "app_lib"
+crate-type = ["cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+cc = "1"
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-log = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+dirs = "5"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp"] }
+ab_glyph = "0.2"
+printpdf = { version = "0.9", default-features = false, features = ["images"] }
+lopdf = "0.39"
+encoding_rs = "0.8"
+rayon = "1.10"
+kamadak-exif = "0.5"
+ocr-rs = { version = "2.4", optional = true }
+invoice-engine = { path = "invoice-engine" }
+flate2 = "1.1.9"
+libloading = "0.8"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_System_SystemInformation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_Security",
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Printing",
+    "Win32_Storage_Xps",
+    "Data_Pdf",
+    "Storage",
+    "Storage_Streams",
+    "Foundation",
+    "Foundation_Collections",
+] }
+
+
+[profile.release]
+opt-level = 3       # 速度优先优化（MNN推理等计算密集路径获益显著）
+lto = true          # 链接时优化，消除未使用代码
+strip = true        # 剥离调试符号
+codegen-units = 1   # 单编译单元，更好的优化
