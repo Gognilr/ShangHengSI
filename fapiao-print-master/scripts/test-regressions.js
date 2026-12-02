@@ -64,6 +64,74 @@ async function run() {
     await delay(100);
   }
 
+  if (process.argv.includes('--groups')) {
+    const result = await evaluate(async () => {
+      const file = (name, type, w, h) => createFileObj({
+        id: name, name, type, ow: w, oh: h, renderDpi: 254,
+        previewUrl: 'data:image/png;base64,' + btoa(name)
+      });
+      const a = file('a4-one', 'pdf', 2100, 2970);
+      const v = file('voucher', 'pdf', 2100, 1400);
+      const b = file('a4-two', 'pdf', 2100, 2970);
+      const img = file('estimate', 'image', 2100, 1400);
+      S.files = [a, v, b, img];
+      const submits = [];
+      const exports = [];
+      let fail = true;
+      isTauri = true;
+      invoke = async (command, args) => {
+        if (command === 'get_printers') return [{name: '虚构设备', is_default: true}];
+        if (command === 'plugin:dialog|save') return 'sample.pdf';
+        if (args.action === 'save') { exports.push(args); return {saved: true}; }
+        if (args.action === 'preview') return {image: 'data:image/png;base64,AAAA'};
+        submits.push([args.request.settings.paperW, args.request.settings.paperH, args.copies,
+          args.request.pages.length, args.printerName]);
+        if (fail) { fail = false; throw Error('驱动未采用纸型，请核对设置或保存本组 PDF'); }
+        return {submitted: true};
+      };
+      await openGroupPrint();
+      const status = () => document.getElementById('groupStatus').textContent;
+      const actions = () => document.getElementById('groupActions').textContent;
+      const blockedUnknown = status().includes('1 项') &&
+        document.querySelector('#groupActions .btn-primary').disabled;
+      await submitPaperGroup(false);
+      changeGroupPaper(3, 'voucher');
+      changeGroupCopies('voucher', 2);
+      changeFirstPaper('voucher');
+      const plan = preparePaperGroups(groupView);
+      const order = plan.groups.map(g => g.files.map(f => f.name));
+      const imageScale = plan.groups[0].settings.fitMode;
+      await submitPaperGroup(false);
+      const rejectedDoesNotAdvance = groupView.job.index === 0 && !groupView.job.awaiting &&
+        status().includes('驱动未采用') && !actions().includes('已换好纸');
+      await savePaperGroup();
+      await submitPaperGroup(false);
+      const waitBeforeNext = groupView.job.awaiting && !actions().includes('已换好纸');
+      await submitPaperGroup(false);
+      changeGroupCopies('voucher', 9);
+      pausePaperGroups(true);
+      await submitPaperGroup(true);
+      pausePaperGroups(false);
+      await submitPaperGroup(true);
+      confirmPaperGroup();
+      const needsChange = actions().includes('已换好纸，打印A4组');
+      await submitPaperGroup(false);
+      confirmPaperGroup();
+      const done = status().includes('均已确认出纸');
+      closeGroupPrint();
+      return { blockedUnknown, order, imageScale, rejectedDoesNotAdvance, waitBeforeNext, needsChange, done,
+        submits, exported: exports.map(e => [e.request.settings.paperW,e.request.settings.paperH,e.request.pages.length]) };
+    });
+    equal(result, { blockedUnknown: true, order: [['voucher','estimate'],['a4-one','a4-two']],
+      imageScale: 'shrink', rejectedDoesNotAdvance: true, waitBeforeNext: true, needsChange: true, done: true,
+      submits: [[240,140,2,2,'虚构设备'],[240,140,2,2,'虚构设备'],[240,140,2,2,'虚构设备'],[210,297,1,2,'虚构设备']],
+      exported: [[240,140,2]]
+    }, '分组顺序、驱动拒绝、首组重打和换纸确认');
+    await cdp('Browser.close');
+    console.log('PASS: ' + checks + ' paper group flow');
+    return;
+  }
+
   if (process.argv.includes('--workspace')) {
     for (const width of [960, 1280]) {
       await cdp('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: false });

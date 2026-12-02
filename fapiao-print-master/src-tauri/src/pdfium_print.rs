@@ -192,6 +192,7 @@ pub struct RenderedImage {
 pub fn render_pdf_to_images(
     pdf_bytes: &[u8],
     dpi: u32,
+    only_page: Option<usize>,
     on_page: Option<&dyn Fn(u32, u32)>,
 ) -> Result<Vec<RenderedImage>, String> {
     if crate::pdf_engine::SHUTTING_DOWN.load(Ordering::SeqCst) {
@@ -227,7 +228,15 @@ pub fn render_pdf_to_images(
 
     let mut results = Vec::new();
 
-    for page_idx in 0..page_count {
+    let pages = match only_page {
+        Some(index) if index < page_count as usize => index as i32..index as i32 + 1,
+        Some(_) => {
+            with_pdfium(|funcs| { unsafe { (funcs.close_document)(doc); } Ok(()) })?;
+            return Err("本组预览页码无效".into());
+        }
+        None => 0..page_count,
+    };
+    for page_idx in pages {
         if crate::pdf_engine::SHUTTING_DOWN.load(Ordering::SeqCst) {
             with_pdfium(|funcs| { unsafe { (funcs.close_document)(doc); } Ok(()) })?;
             return Err("应用正在关闭".to_string());
@@ -352,6 +361,7 @@ pub fn pdfium_vector_print(
     color_mode: &str,
     paper_w_mm: f32,
     paper_h_mm: f32,
+    strict_paper: bool,
     progress_cb: Option<&dyn Fn(u32, u32)>,
 ) -> Result<crate::pdf_engine::PdfResult, String> {
     if crate::pdf_engine::SHUTTING_DOWN.load(Ordering::SeqCst) {
@@ -398,10 +408,21 @@ pub fn pdfium_vector_print(
         }
     };
 
-    let dev_mode_buf = build_dev_mode(base_devmode.as_deref_mut(), copies, duplex, collate, color_mode, paper_w_mm, paper_h_mm)?;
+    let dev_mode_buf = build_dev_mode(base_devmode.as_deref_mut(), copies, duplex, collate, color_mode, paper_w_mm, paper_h_mm, strict_paper)?;
     // 让驱动把改动合并进私有数据（尤其单/双面这类被驱动缓存的选项）
     let dev_mode_buf = merge_devmode_with_driver(printer_name, &dev_mode_buf);
     let dev_mode_ptr = dev_mode_buf.as_ptr() as *const DEVMODEW;
+    if strict_paper {
+        let accepted_copies = unsafe {
+            let mode = &*dev_mode_ptr;
+            if mode.dmFields.contains(DM_COPIES) { mode.Anonymous1.Anonymous1.dmCopies } else { 1 }
+        };
+        if i32::from(accepted_copies) != copies as i32 {
+            with_pdfium(|funcs| { unsafe { (funcs.close_document)(doc); } Ok(()) })?;
+            return Err("驱动未采用本组份数。请核对驱动设置，或保存本组 PDF。".into());
+        }
+    }
+
 
     let hdc = unsafe {
         CreateDCW(
@@ -414,6 +435,9 @@ pub fn pdfium_vector_print(
 
     if hdc.is_invalid() {
         with_pdfium(|funcs| { unsafe { (funcs.close_document)(doc); } Ok(()) })?;
+        if strict_paper {
+            return Err("打印机无法采用本组设置。请核对驱动纸型，或保存本组 PDF。".into());
+        }
         return Err(format!("无法打开打印机 DC: {}", printer_name));
     }
 
@@ -434,6 +458,30 @@ pub fn pdfium_vector_print(
             printer_w, printer_h, printer_dpi
         ));
     }
+
+    // 分组任务在排队之前核对驱动实际采用的纸张和方向。
+    let (draw_x, draw_y, draw_w, draw_h) = if strict_paper {
+        let width = unsafe { GetDeviceCaps(print_dc, PHYSICALWIDTH) };
+        let height = unsafe { GetDeviceCaps(print_dc, PHYSICALHEIGHT) };
+        let dpi_y = unsafe { GetDeviceCaps(print_dc, LOGPIXELSY) };
+        let actual_w = width as f32 * 25.4 / printer_dpi as f32;
+        let actual_h = height as f32 * 25.4 / dpi_y as f32;
+        let accepted = width > 0 && height > 0 && dpi_y > 0
+            && (actual_w - paper_w_mm).abs() <= 2.0 && (actual_h - paper_h_mm).abs() <= 2.0;
+        if !accepted {
+            unsafe { let _ = DeleteDC(print_dc); }
+            with_pdfium(|funcs| { unsafe { (funcs.close_document)(doc); } Ok(()) })?;
+            return Err(format!(
+                "驱动未采用 {:.0} × {:.0} mm 纸张及方向。请核对驱动纸型，或保存本组 PDF。",
+                paper_w_mm, paper_h_mm
+            ));
+        }
+        let offset_x = unsafe { GetDeviceCaps(print_dc, PHYSICALOFFSETX) };
+        let offset_y = unsafe { GetDeviceCaps(print_dc, PHYSICALOFFSETY) };
+        (-offset_x, -offset_y, width, height)
+    } else {
+        (0, 0, printer_w, printer_h)
+    };
 
     let doc_name_w: Vec<u16> = "商衡发票管家".encode_utf16().chain(std::iter::once(0)).collect();
     let doc_info = DOCINFOW {
@@ -469,6 +517,7 @@ pub fn pdfium_vector_print(
         let start_page_result = unsafe { StartPage(print_dc) };
         if start_page_result <= 0 {
             last_error = format!("StartPage 失败 (page {})", page_idx + 1);
+            if strict_paper { aborted = true; break; }
             continue;
         }
 
@@ -486,7 +535,7 @@ pub fn pdfium_vector_print(
                     funcs.render_page,
                     print_dc.0 as *mut c_void,
                     page,
-                    0, 0, printer_w, printer_h,
+                    draw_x, draw_y, draw_w, draw_h,
                     0,
                     render_flags,
                 )
@@ -556,16 +605,24 @@ pub fn pdfium_vector_print(
                 };
 
                 unsafe {
-                    StretchDIBits(
+                    let copied = StretchDIBits(
                         print_dc,
-                        0, 0, printer_w, printer_h,
+                        draw_x, draw_y, draw_w, draw_h,
                         0, 0, bmp_w, bmp_h,
                         Some(buffer as *const c_void),
                         &bmi,
                         DIB_RGB_COLORS,
                         SRCCOPY,
                     );
+                    if strict_paper && (copied == 0 || copied == -1) {
+                        (funcs.bitmap_destroy)(bitmap);
+                        (funcs.close_page)(page);
+                        return Err("打印设备未接收位图".into());
+                    }
                 }
+            } else if strict_paper {
+                unsafe { (funcs.bitmap_destroy)(bitmap); (funcs.close_page)(page); }
+                return Err("无法读取打印位图".into());
             }
 
             unsafe { (funcs.bitmap_destroy)(bitmap); }
@@ -573,6 +630,7 @@ pub fn pdfium_vector_print(
             Ok(false)
         });
 
+        let render_failed = render_result.is_err();
         match render_result {
             Ok(true) => pages_printed += 1,
             Ok(false) => {
@@ -584,20 +642,30 @@ pub fn pdfium_vector_print(
             Err(e) => last_error = e,
         }
 
-        unsafe { let _ = EndPage(print_dc); }
+        let ended = unsafe { EndPage(print_dc) };
+        if strict_paper && (render_failed || ended <= 0) {
+            aborted = true;
+            if !render_failed { last_error = format!("EndPage 失败 (page {})", page_idx + 1); }
+            break;
+        }
     }
 
-    if aborted {
+    let committed = if aborted {
         unsafe { let _ = AbortDoc(print_dc); }
+        false
     } else {
-        unsafe { let _ = EndDoc(print_dc); }
-    }
+        unsafe { EndDoc(print_dc) > 0 }
+    };
     unsafe { let _ = DeleteDC(print_dc); }
 
     with_pdfium(|funcs| { unsafe { (funcs.close_document)(doc); } Ok(()) })?;
 
     if let Some(ref cb) = progress_cb {
         cb(page_count as u32, page_count as u32);
+    }
+
+    if strict_paper && !committed {
+        return Err(format!("本组未取得打印队列接收确认。请核对 Windows 打印队列后再试。{last_error}"));
     }
 
     if pages_printed == 0 && !last_error.is_empty() {
@@ -760,6 +828,7 @@ fn build_dev_mode(
     color_mode: &str,
     paper_w_mm: f32,
     paper_h_mm: f32,
+    strict_paper: bool,
 ) -> Result<Vec<u8>, String> {
     let mut buf = match base {
         Some(b) => b.to_vec(),
@@ -783,12 +852,12 @@ fn build_dev_mode(
         }
         (*dm).dmFields |= DM_ORIENTATION;
 
-        if copies > 1 {
+        if strict_paper || copies > 1 {
             (*dm).Anonymous1.Anonymous1.dmCopies = copies as i16;
             (*dm).dmFields |= DM_COPIES;
             // 「逐份打印」此前只在浏览器兜底路径生效，静默打印完全没下发。
             // 只在开启时显式要求逐份；关闭时保留驱动默认，避免强行改成不逐份。
-            if collate {
+            if collate && copies > 1 {
                 (*dm).dmCollate = DMCOLLATE_TRUE;
                 (*dm).dmFields |= DM_COLLATE;
             }
@@ -817,10 +886,16 @@ fn build_dev_mode(
         if let Some(paper) = infer_paper_size(paper_w_mm, paper_h_mm) {
             (*dm).Anonymous1.Anonymous1.dmPaperSize = paper as i16;
             (*dm).dmFields |= DM_PAPERSIZE;
+            if strict_paper { (*dm).dmFields &= !(DM_PAPERWIDTH | DM_PAPERLENGTH); }
         } else {
             (*dm).Anonymous1.Anonymous1.dmPaperSize = DMPAPER_USER as i16;
-            (*dm).Anonymous1.Anonymous1.dmPaperWidth = (paper_w_mm * 10.0) as i16;
-            (*dm).Anonymous1.Anonymous1.dmPaperLength = (paper_h_mm * 10.0) as i16;
+            let (width, length) = if strict_paper {
+                (paper_w_mm.min(paper_h_mm), paper_w_mm.max(paper_h_mm))
+            } else {
+                (paper_w_mm, paper_h_mm)
+            };
+            (*dm).Anonymous1.Anonymous1.dmPaperWidth = (width * 10.0).round() as i16;
+            (*dm).Anonymous1.Anonymous1.dmPaperLength = (length * 10.0).round() as i16;
             (*dm).dmFields |= DM_PAPERSIZE | DM_PAPERWIDTH | DM_PAPERLENGTH;
         }
     }

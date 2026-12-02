@@ -5351,6 +5351,7 @@ function resetSettings(scope) {
 // Keyboard shortcuts
 // =====================================================
 document.addEventListener('keydown', function(e) {
+  if (document.getElementById('groupPrintDialog').open) return;
   if (e.key === 'Escape') {
     var sm = document.getElementById('summaryModal');
     if (!sm.classList.contains('hidden')) {

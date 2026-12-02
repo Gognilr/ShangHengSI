@@ -755,6 +755,58 @@ async fn pdfium_vector_print(
     Ok(result)
 }
 
+/// 分组任务使用独立的临时文件，预览、导出和直打共用现有 PDF 排版。
+#[cfg(target_os = "windows")]
+#[command]
+async fn invoice_group_output(
+    request: LayoutRenderRequest,
+    action: String,
+    preview_page: Option<usize>,
+    output_path: Option<String>,
+    printer_name: Option<String>,
+    copies: u32,
+    collate: bool,
+) -> Result<serde_json::Value, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?.as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "shangheng-group-{}-{stamp}-{}.pdf", std::process::id(), NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let result = (|| {
+            pdf_engine::generate_pdf_from_layout(&request, &path, None)?;
+            match action.as_str() {
+                "preview" => {
+                    let path = path.to_str().ok_or("临时文件路径无效")?;
+                    let page = pdf_engine::render_pdfium_pages(path, 88, true, Some(preview_page.unwrap_or(0)))?
+                        .into_iter().next().ok_or("本组没有可预览的纸张")?;
+                    Ok(serde_json::json!({ "image": page.image_data_url }))
+                }
+                "save" => {
+                    std::fs::copy(&path, output_path.ok_or("缺少保存路径")?)
+                        .map_err(|e| format!("保存本组 PDF 失败：{e}"))?;
+                    Ok(serde_json::json!({ "saved": true }))
+                }
+                "print" => {
+                    let printer = printer_name.filter(|s| !s.is_empty()).ok_or("请先选择打印机")?;
+                    let bytes = std::fs::read(&path).map_err(|e| format!("读取本组 PDF 失败：{e}"))?;
+                    pdfium_print::pdfium_vector_print(
+                        &bytes, &printer, copies.clamp(1, 99), request.settings.duplex, collate,
+                        &request.settings.color_mode, request.settings.paper_w, request.settings.paper_h,
+                        true, None,
+                    )?;
+                    Ok(serde_json::json!({ "submitted": true }))
+                }
+                _ => Err("未知的分组输出操作".into()),
+            }
+        })();
+        let _ = std::fs::remove_file(path);
+        result
+    }).await.map_err(|e| format!("分组输出任务失败：{e}"))?
+}
+
 /// Print an existing PDF file using PDFium vector rendering.
 /// Used when the PDF hasn't changed since last generation (cache reuse).
 #[cfg(target_os = "windows")]
@@ -810,6 +862,7 @@ async fn pdfium_print_pdf(
             &color_mode,
             paper_w,
             paper_h,
+            false,
             Some(&print_progress_cb),
         )
     })
@@ -1187,6 +1240,8 @@ pub fn run() {
         check_pdfium_available,
         pdfium_vector_print,
         pdfium_print_pdf,
+        #[cfg(target_os = "windows")]
+        invoice_group_output,
         sumatrapdf_print,
         diagnostics::export_diagnostics,
     ]);
@@ -1224,6 +1279,8 @@ pub fn run() {
         check_pdfium_available,
         pdfium_vector_print,
         pdfium_print_pdf,
+        #[cfg(target_os = "windows")]
+        invoice_group_output,
         sumatrapdf_print,
         diagnostics::export_diagnostics,
     ]);

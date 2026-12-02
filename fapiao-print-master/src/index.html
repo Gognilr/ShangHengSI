@@ -21,6 +21,7 @@
   <div class="work-actions">
     <button class="btn" id="addBtn" onclick="triggerUpload()" title="Ctrl+O">添加票据</button>
     <button class="btn" id="savePdfBtn" onclick="savePdf()">保存 PDF</button>
+    <button class="btn" id="groupPrintBtn" onclick="openGroupPrint()">分组打印</button>
     <button class="btn btn-primary" id="printBtn" onclick="doPrint()" disabled title="Ctrl+P">打印</button>
     <button class="btn params-toggle" id="paramsToggle" aria-controls="parameters" aria-expanded="false" onclick="toggleParameters()">打印参数</button>
   </div>
@@ -531,10 +532,18 @@
 </div>
 
 <!-- Scripts — loaded in order: OCR → Layout → Print → App -->
+<dialog id="groupPrintDialog" class="modal group-print-dialog" aria-labelledby="groupPrintHeading"
+        oncancel="event.preventDefault();closeGroupPrint()">
+  <h2 class="modal-title" id="groupPrintHeading">分组打印</h2>
+  <div class="modal-body" id="groupBody"></div>
+  <p id="groupStatus" role="status"></p>
+  <div class="modal-actions" id="groupActions"></div>
+</dialog>
 <script src="license.js"></script>
 <script src="ocr.js"></script>
 <script src="layout.js"></script>
 <script src="print.js"></script>
+<script src="group-print.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

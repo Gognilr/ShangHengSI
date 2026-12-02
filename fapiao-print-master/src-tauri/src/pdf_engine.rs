@@ -409,6 +409,12 @@ pub(crate) fn render_pdf_pages(pdf_path: &str, dpi: u32, use_jpeg: bool) -> Resu
 }
 
 pub(crate) fn render_pdf_pages_pdfium(pdf_path: &str, dpi: u32, use_jpeg: bool) -> Result<Vec<RenderedPage>, String> {
+    render_pdfium_pages(pdf_path, dpi, use_jpeg, None)
+}
+
+pub(crate) fn render_pdfium_pages(
+    pdf_path: &str, dpi: u32, use_jpeg: bool, only_page: Option<usize>,
+) -> Result<Vec<RenderedPage>, String> {
     if SHUTTING_DOWN.load(Ordering::SeqCst) {
         return Err("应用正在关闭".to_string());
     }
@@ -420,7 +426,7 @@ pub(crate) fn render_pdf_pages_pdfium(pdf_path: &str, dpi: u32, use_jpeg: bool) 
     let pdf_bytes = std::fs::read(pdf_path)
         .map_err(|e| format!("读取PDF文件失败: {}", e))?;
 
-    let images = crate::pdfium_print::render_pdf_to_images(&pdf_bytes, dpi, None)?;
+    let images = crate::pdfium_print::render_pdf_to_images(&pdf_bytes, dpi, only_page, None)?;
 
     let results: Vec<RenderedPage> = images.into_iter().map(|img| {
         // Convert PNG to JPEG if requested
@@ -4612,6 +4618,11 @@ fn build_page_ops(
                 (sx, sy)
             }
             "original" => (1.0, 1.0),
+            "shrink" => {
+                let scale = (slot_positions[slot_idx].w_mm / iw_mm)
+                    .min(slot_positions[slot_idx].h_mm / ih_mm).min(1.0);
+                (scale, scale)
+            },
             "custom" => {
                 let contain_s = (slot_positions[slot_idx].w_mm / iw_mm)
                     .min(slot_positions[slot_idx].h_mm / ih_mm);
@@ -5787,6 +5798,10 @@ fn build_nup_content_stream(
         let (mut scale_x, mut scale_y) = match settings.fit_mode.as_str() {
             "fill" => (slot_w_pt / vis_w, slot_h_pt / vis_h),
             "original" => (1.0, 1.0),
+            "shrink" => {
+                let scale = (slot_w_pt / vis_w).min(slot_h_pt / vis_h).min(1.0);
+                (scale, scale)
+            },
             "custom" => {
                 let contain_s = (slot_w_pt / vis_w).min(slot_h_pt / vis_h);
                 let s = contain_s * settings.custom_scale;
@@ -6877,6 +6892,7 @@ fn flatten_pdf_to_raster(
     let pages = crate::pdfium_print::render_pdf_to_images(
         &pdf_bytes,
         dpi,
+        None,
         page_cb.as_ref().map(|c| c as &dyn Fn(u32, u32)),
     )
     .map_err(|e| format!("兼容模式：PDFium 渲染失败（需安装本地 PDFium 组件）: {}", e))?;

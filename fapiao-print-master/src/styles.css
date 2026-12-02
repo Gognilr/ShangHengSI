@@ -945,3 +945,21 @@ html.dark .summary-total-row td { background: #1a222c !important; }
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: #bcc6d0; border-radius: 3px; }
+
+.group-print-dialog { width: min(880px, 92vw); margin: auto; color: var(--text-primary); }
+.group-print-dialog:not([open]) { display: none; }
+.group-print-dialog::backdrop { background: rgba(0,0,0,.48); }
+.group-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 0.9fr); gap: 18px; }
+.group-preview-pane { min-width: 0; }
+.group-item [aria-pressed="true"] { border-color: var(--accent); }
+.group-file-list { list-style: none; padding: 0; max-height: 24vh; overflow: auto; }
+.group-file-list label, .group-item, .group-preview-actions {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 6px 0;
+}
+.group-file-list label { justify-content: space-between; }
+.group-file-list label span { min-width: 180px; overflow-wrap: anywhere; flex: 1; }
+.group-file-list small { display: block; color: var(--text-secondary); }
+.group-file-list select { max-width: 100%; }
+.group-item input, .group-preview-actions input { width: 56px; }
+.group-pdf-preview { display: block; max-width: 100%; max-height: 43vh; margin: 10px auto; box-shadow: 0 0 0 1px var(--border); }
+#groupStatus { min-height: 1.5em; }
