@@ -11,7 +11,6 @@ import { localSources, precheck } from '@/components/invoice/localSources'
 import { money } from '@/components/invoice/money'
 import InvoiceLayout from '@/components/invoice/print/InvoiceLayout.vue'
 import type { InvoiceFace } from '@/components/invoice/print/faces'
-import { defaultPrintLayout } from '@/components/invoice/print/layout'
 import { defaultCandidate, faceKey, rowCandidates } from '@/components/invoice/print/selection'
 import { useInvoicePrint } from '@/components/invoice/print/useInvoicePrint'
 import SiBadge from '@/components/ui/SiBadge.vue'
@@ -33,9 +32,7 @@ const names = shallowRef(new Map<string, string>())
 const needsExtract = ref(0)
 const readingFiles = ref(false)
 const view = ref<'layout' | 'list'>('layout')
-const newLayout = () => ({ ...defaultPrintLayout, margins: { ...defaultPrintLayout.margins } })
-const layout = ref(newLayout())
-const sheetIndex = ref(0)
+const printLocked = ref(false)
 const overrides = ref(new Map<string, boolean>())
 const manual = ref(new Map<number, string>())
 const resumed = ref(false)
@@ -54,8 +51,7 @@ function releaseLocal() {
   dropMore.value = 0
   overrides.value.clear()
   manual.value.clear()
-  layout.value = newLayout()
-  sheetIndex.value = 0
+  printLocked.value = false
   if (picker.value) picker.value.value = ''
 }
 
@@ -405,8 +401,9 @@ const folder = ref<HTMLElement>()
       <SiNotice v-if="resumed && !originals.length" class="note" type="info" title="清单已从服务器恢复。排版打印请重新选择原件。">
         <template #actions><el-button :loading="readingFiles" :disabled="clearing" @click="picker?.click()">重新选择原件</el-button></template>
       </SiNotice>
-      <InvoiceLayout v-if="view === 'layout' && originals.length" :engine="engine" :selected="selected" :names="names"
-        v-model:layout="layout" v-model:index="sheetIndex" @select="(face, checked) => overrides.set(faceKey(face), checked)" />
+      <InvoiceLayout v-if="originals.length" v-show="view === 'layout'" :visible="view === 'layout'"
+        :engine="engine" :selected="selected" :names="names"
+        v-model:locked="printLocked" @select="(face, checked) => overrides.set(faceKey(face), checked)" />
       <template v-if="view === 'list'">
         <SiNotice v-if="batch?.status === 'failed'" class="note" type="error"
           :title="batch.error || '清单识别失败。可继续排版，或清除本批后重新选择原件。'" />
@@ -445,7 +442,7 @@ const folder = ref<HTMLElement>()
                 <td class="c-no">
                   <div class="mono">{{ r.number || '—' }}</div>
                   <select v-if="optionsByRow.get(r.seq)?.length" class="row-face"
-                    :aria-label="`第 ${r.seq} 行的票面`" :value="chosenRow(r)"
+                    :aria-label="`第 ${r.seq} 行的票面`" :value="chosenRow(r)" :disabled="printLocked"
                     @change="chooseRow(r, ($event.target as HTMLSelectElement).value)">
                     <option value="" disabled>手动选择票面</option>
                     <option v-for="option in optionsByRow.get(r.seq)" :key="option.key" :value="option.key" :title="option.label">{{ option.label }}</option>

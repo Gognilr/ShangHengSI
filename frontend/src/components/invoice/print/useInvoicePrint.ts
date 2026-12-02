@@ -159,9 +159,10 @@ export function useInvoicePrint() {
     })
   }
 
-  function print(placements: readonly PrintPlacement[], layout: PrintLayout) {
+  function print(placements: readonly PrintPlacement[], layout: PrintLayout, copies = 1) {
     return run(async signal => {
       if (disposePrint) throw new Error('请先关闭当前打印窗口')
+      if (!Number.isInteger(copies) || copies < 1 || copies > 100) throw new Error('打印份数必须在 1 到 100 之间')
       const options = { ...layout, margins: { ...layout.margins } }
       const sheets = arrangeInvoiceSheets(placements, options)
       if (!sheets.length) throw new Error('请先选择要打印的票面')
@@ -201,6 +202,11 @@ export function useInvoicePrint() {
           img.src = url
           await img.decode()
           signal.throwIfAborted()
+        }
+        // 逐份重复整组页序。通过复用已解码的票面避免重复渲染。
+        const images = [...area.querySelectorAll('img')]
+        for (let copy = 1; copy < copies; copy++) {
+          for (const img of images) area.appendChild(img.cloneNode())
         }
         window.addEventListener('afterprint', cleanup, { once: true })
         window.print()

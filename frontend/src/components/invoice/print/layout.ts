@@ -10,7 +10,7 @@ export interface PrintLayout {
   margins: { top: number; right: number; bottom: number; left: number }
   columnGapMm: number
   rowGapMm: number
-  fit: 'contain' | 'fill' | 'original'
+  fit: 'shrink' | 'contain' | 'fill' | 'original'
   autoRotate: boolean
   cutLines: boolean
   border: boolean
@@ -75,6 +75,19 @@ export function arrangeInvoiceSheets(placements: readonly PrintPlacement[], layo
   }))
 }
 
+export function placementGeometry(
+  face: Pick<InvoiceFace, 'widthMm' | 'heightMm'>, slot: SheetSlot, layout: PrintLayout, item: PrintPlacement,
+) {
+  let rotation = item.rotation ?? 0
+  if (layout.autoRotate && (slot.width > slot.height) !== (face.widthMm > face.heightMm)) rotation += 90
+  const sideways = rotation % 180 !== 0
+  const ratios = [slot.width / (sideways ? face.heightMm : face.widthMm),
+    slot.height / (sideways ? face.widthMm : face.heightMm)]
+  const fit = layout.fit === 'original' ? 1 : layout.fit === 'fill' ? Math.max(...ratios)
+    : layout.fit === 'shrink' ? Math.min(1, ...ratios) : Math.min(...ratios)
+  return { rotation, scale: fit * (item.scale ?? 1) }
+}
+
 function drawText(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, maxWidth: number) {
   if (text) ctx.fillText(text, x, y, maxWidth)
 }
@@ -99,14 +112,7 @@ export async function renderSheet(
     for (const [i, item] of sheet.placements.entries()) {
       const slot = sheet.slots[i]
       const face = getFace(item)
-      let rotation = item.rotation ?? 0
-      if (layout.autoRotate && (slot.width > slot.height) !== (face.widthMm > face.heightMm)) rotation += 90
-      const sideways = rotation % 180 !== 0
-      const fitWidth = sideways ? face.heightMm : face.widthMm
-      const fitHeight = sideways ? face.widthMm : face.heightMm
-      const ratios = [slot.width / fitWidth, slot.height / fitHeight]
-      const fit = layout.fit === 'original' ? 1 : layout.fit === 'fill' ? Math.max(...ratios) : Math.min(...ratios)
-      const scale = fit * (item.scale ?? 1)
+      const { rotation, scale } = placementGeometry(face, slot, layout, item)
       const drawWidth = face.widthMm * scale
       const drawHeight = face.heightMm * scale
       const source = await face.draw(pixels * scale, signal)
