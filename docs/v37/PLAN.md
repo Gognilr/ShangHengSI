@@ -22,7 +22,7 @@
 | V37-W-01 | 浏览器票面引擎离线接入 | L01、07 | GPT-6.1 Sol · high | Claude Opus · high | F-00 | 离线预览及导出 | 已完成（2026-12-02，Codex，[报告](reports/V37-W-01.md)） |
 | V37-W-02 | 一次选票、清单与排版共用 | L01～03、07 | Claude Sonnet · high | GPT-6.1 Sol · high | B-01、W-01 | 发票管家浏览器走查 | 已完成（2026-12-02，Codex，[报告](reports/V37-W-02.md)） |
 | V37-P-01 | 网页分纸型、换纸与续打 | L02、04、05 | GPT-6.1 Sol · high | Claude Opus · high | W-02 | 两组 PDF 尺寸核对 | 已完成（2026-12-02，Codex，[报告](reports/V37-P-01.md)） |
-| V37-D-01 | Windows 品牌与主窗口重构 | L06 | Claude Sonnet · high | GPT-6.1 Sol · high | F-00 | 两档窗口走查 | 待办 |
+| V37-D-01 | Windows 品牌与主窗口重构 | L06 | Claude Sonnet · high | GPT-6.1 Sol · high | F-00 | 两档窗口走查 | 进行中（2026-12-02，Codex，两档已验收，待补齐离线随包组件，[报告](reports/V37-D-01.md)） |
 | V37-D-02 | Windows 分组直打与候选包 | L04～06 | GPT-6.1 Sol · high | Claude Opus · high | P-01、D-01 | 本地候选包 | 待办 |
 | V37-A-01 | 双端联验与人工换纸实打 | L01～07 | GPT-6.1 Terra · medium | Claude Sonnet · medium | P-01、D-02 | 目标设备实打 | 待办 |
 | V37-Z | 集中复核、全量与发布准备 | L01～07 | Claude Opus · high | GPT-6.1 Sol · high | 全部前卡 | 正式发布前用户确认 | 待办 |
@@ -58,12 +58,12 @@
 
 ### V37-D-01 客户端品牌与布局
 
-**文件**：fapiao-print-all/fapiao-print-master/ 下 src/、src-tauri/tauri*.conf.json、src-tauri/icons/、package*.json、scripts/、README.md，以及构建所需既有 Rust 源码、Cargo 清单与许可。
-**交付与验收**：独立 Windows 应用显示名改为「商衡发票管家」，按定稿重构主窗口，统一导入、选票、调版、预览和打印操作。核对旧设置兼容、快捷键、筛选、多选、份数、汇总与各打印模式入口。检查安装、启动、关于页与更新目标，企业候选包不得被上游更新覆盖。保留第三方署名；工具链和打印引擎沿用已有实现。
+**文件**：仓库根目录 fapiao-print-master/ 下 src/、src-tauri/tauri*.conf.json、src-tauri/icons/、package*.json、scripts/、README.md，以及构建所需既有 Rust 源码、Cargo 清单与许可。
+**交付与验收**：独立 Windows 应用显示名改为「商衡发票管家」，按定稿重构主窗口，统一导入、选票、调版、预览和打印操作。核对旧设置兼容、快捷键、筛选、多选、份数、汇总与各打印模式入口。检查安装、启动与关于页。按用户补充要求，应用内移除在线升级、外部链接和下载入口，安装和便携交付集成本地打印组件及相关许可。工具链和打印引擎沿用已有实现。
 
 ### V37-D-02 Windows 分组直打
 
-**文件**：上述桌面目录中 src/、src-tauri/src/、src-tauri/tauri*.conf.json、scripts/、构建所需既有 src-tauri/models/ 及随包 PDFium 组件、版本与许可。
+**文件**：仓库根目录 fapiao-print-master/ 中 src/、src-tauri/src/、src-tauri/tauri*.conf.json、scripts/、构建所需既有 src-tauri/models/ 及随包 PDFium 组件、版本与许可。
 **交付与验收**：与 P-01 共用纸型和按钮语义，每组单独下发尺寸、方向、份数；换纸确认前不提交下一组。驱动无法采用自定义纸时提示核对纸型或按组保存 PDF。队列只记录已提交，支持只重打当前组。验证轻量/OCR 入口和本地候选交付物，记录构建版本、组件来源与 SHA-256。
 
 ### V37-A-01 双端及实机验收
