@@ -1,0 +1,188 @@
+import { loadPrintFont, PRINT_FONT } from './fonts'
+import { makeCanvas, type InvoiceFace, type RenderableFace } from './faces'
+
+export interface PrintLayout {
+  paperWidthMm: number
+  paperHeightMm: number
+  columns: number
+  rows: number
+  /** 沿用原版槽内留边，单位 mm。 */
+  margins: { top: number; right: number; bottom: number; left: number }
+  columnGapMm: number
+  rowGapMm: number
+  fit: 'contain' | 'fill' | 'original'
+  autoRotate: boolean
+  cutLines: boolean
+  border: boolean
+  numberTickets: boolean
+  pageNumbers: boolean
+  printDate: boolean
+  footer: string
+  watermark: string
+}
+
+export const defaultPrintLayout: PrintLayout = {
+  paperWidthMm: 210, paperHeightMm: 297, columns: 1, rows: 2,
+  margins: { top: 5, right: 5, bottom: 5, left: 5 },
+  columnGapMm: 0, rowGapMm: 0, fit: 'contain', autoRotate: false,
+  cutLines: false, border: false, numberTickets: false, pageNumbers: false,
+  printDate: false, footer: '', watermark: '',
+}
+
+export interface PrintPlacement {
+  sourceId: InvoiceFace['sourceId']
+  page: InvoiceFace['page']
+  copies?: number
+  rotation?: 0 | 90 | 180 | 270
+  scale?: number
+  offsetXMm?: number
+  offsetYMm?: number
+}
+
+export interface SheetSlot { x: number; y: number; width: number; height: number }
+export interface PrintSheet { slots: SheetSlot[]; placements: PrintPlacement[]; index: number; total: number }
+
+const singleLine = (text: string) => text.replace(/\s+/g, ' ').trim()
+
+/** 按上游 calculateLayout 的槽内留边、行列间距和独立页脚区域分页。 */
+export function arrangeInvoiceSheets(placements: readonly PrintPlacement[], layout: PrintLayout): PrintSheet[] {
+  const { columns, rows, paperWidthMm, paperHeightMm, margins, columnGapMm, rowGapMm } = layout
+  const nonnegative = [...Object.values(margins), columnGapMm, rowGapMm]
+  if (![columns, rows].every(n => Number.isInteger(n) && n >= 1 && n <= 20)
+    || ![paperWidthMm, paperHeightMm].every(n => Number.isFinite(n) && n > 0 && n <= 1000)
+    || !nonnegative.every(n => Number.isFinite(n) && n >= 0)) throw new Error('纸张或网格参数无效')
+  const footerLines = Number(Boolean(singleLine(layout.footer))) + Number(layout.pageNumbers || layout.printDate)
+  const footerHeight = footerLines ? 3 + footerLines * 5 : 0
+  const width = paperWidthMm / columns - margins.left - margins.right - (columns - 1) * columnGapMm / columns
+  const height = (paperHeightMm - footerHeight - (rows - 1) * rowGapMm) / rows - margins.top - margins.bottom
+  if (width <= 0 || height <= 0) throw new Error('纸张留边过大，请调整排版')
+  const slots = Array.from({ length: rows * columns }, (_, i) => ({
+    x: margins.left + i % columns * (width + margins.left + margins.right + columnGapMm),
+    y: margins.top + Math.floor(i / columns) * (height + margins.top + margins.bottom + rowGapMm),
+    width, height,
+  }))
+  const items = placements.flatMap(item => {
+    const copies = item.copies ?? 1
+    if (!Number.isInteger(copies) || copies < 1 || copies > 100) throw new Error('票面份数必须在 1 到 100 之间')
+    if (!Number.isFinite(item.scale ?? 1) || (item.scale ?? 1) <= 0
+      || !Number.isFinite(item.offsetXMm ?? 0) || !Number.isFinite(item.offsetYMm ?? 0)
+      || ![0, 90, 180, 270].includes(item.rotation ?? 0)) throw new Error('票面缩放、偏移或旋转无效')
+    return Array.from({ length: copies }, () => ({ ...item }))
+  })
+  const total = Math.ceil(items.length / slots.length)
+  return Array.from({ length: total }, (_, index) => ({
+    slots, placements: items.slice(index * slots.length, (index + 1) * slots.length), index, total,
+  }))
+}
+
+function drawText(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, maxWidth: number) {
+  if (text) ctx.fillText(text, x, y, maxWidth)
+}
+
+export async function renderSheet(
+  sheet: PrintSheet, layout: PrintLayout, getFace: (item: PrintPlacement) => RenderableFace,
+  dpi: number, signal: AbortSignal,
+): Promise<HTMLCanvasElement> {
+  const { paperWidthMm: width, paperHeightMm: height } = layout
+  const pixels = Math.min(dpi / 25.4, 4096 / Math.max(width, height))
+  const footer = singleLine(layout.footer)
+  const watermark = singleLine(layout.watermark)
+  const pageLabel = layout.pageNumbers ? `第 ${sheet.index + 1} 页 / 共 ${sheet.total} 页` : ''
+  const date = layout.printDate ? '打印日期 ' + new Intl.DateTimeFormat('sv-SE', {
+    dateStyle: 'short', timeZone: 'Asia/Shanghai',
+  }).format(new Date()) : ''
+  await loadPrintFont([footer, watermark, pageLabel, date].join(''))
+  signal.throwIfAborted()
+  const { canvas, context: ctx } = makeCanvas(width * pixels, height * pixels)
+  ctx.scale(canvas.width / width, canvas.height / height)
+  try {
+    for (const [i, item] of sheet.placements.entries()) {
+      const slot = sheet.slots[i]
+      const face = getFace(item)
+      let rotation = item.rotation ?? 0
+      if (layout.autoRotate && (slot.width > slot.height) !== (face.widthMm > face.heightMm)) rotation += 90
+      const sideways = rotation % 180 !== 0
+      const fitWidth = sideways ? face.heightMm : face.widthMm
+      const fitHeight = sideways ? face.widthMm : face.heightMm
+      const ratios = [slot.width / fitWidth, slot.height / fitHeight]
+      const fit = layout.fit === 'original' ? 1 : layout.fit === 'fill' ? Math.max(...ratios) : Math.min(...ratios)
+      const scale = fit * (item.scale ?? 1)
+      const drawWidth = face.widthMm * scale
+      const drawHeight = face.heightMm * scale
+      const source = await face.draw(pixels * scale, signal)
+      try {
+        signal.throwIfAborted()
+        ctx.save()
+        ctx.beginPath()
+        ctx.rect(slot.x, slot.y, slot.width, slot.height)
+        ctx.clip()
+        ctx.translate(slot.x + slot.width / 2 + (item.offsetXMm ?? 0), slot.y + slot.height / 2 + (item.offsetYMm ?? 0))
+        ctx.rotate(rotation * Math.PI / 180)
+        ctx.drawImage(source, -drawWidth / 2, -drawHeight / 2, drawWidth, drawHeight)
+        if (layout.border) {
+          ctx.lineWidth = .2
+          ctx.strokeRect(-drawWidth / 2, -drawHeight / 2, drawWidth, drawHeight)
+        }
+        ctx.restore()
+      } finally {
+        source.width = source.height = 0
+      }
+      if (layout.numberTickets) {
+        ctx.font = `3px ${PRINT_FONT}`
+        ctx.textAlign = 'right'
+        drawText(ctx, String(sheet.index * sheet.slots.length + i + 1), slot.x + slot.width - 2, slot.y + 4, slot.width)
+      }
+      if (watermark) {
+        ctx.save()
+        ctx.translate(slot.x + slot.width / 2, slot.y + slot.height / 2)
+        ctx.rotate(-Math.PI / 6)
+        ctx.globalAlpha = .24
+        ctx.fillStyle = 'darkred'
+        ctx.font = `600 ${Math.min(15, slot.height / 4)}px ${PRINT_FONT}`
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'middle'
+        drawText(ctx, watermark, 0, 0, slot.width * .8)
+        ctx.restore()
+      }
+    }
+    if (layout.cutLines) {
+      ctx.beginPath()
+      ctx.setLineDash([1, 1])
+      ctx.lineWidth = .15
+      ctx.strokeStyle = 'gray'
+      sheet.slots.forEach((slot, i) => {
+        if (i >= layout.columns && i % layout.columns === 0) {
+          const above = sheet.slots[i - layout.columns]
+          const y = (slot.y + above.y + above.height) / 2
+          ctx.moveTo(0, y)
+          ctx.lineTo(width, y)
+        }
+        if (i > 0 && i < layout.columns) {
+          const left = sheet.slots[i - 1]
+          const x = (slot.x + left.x + left.width) / 2
+          const bottom = sheet.slots.at(-1)!
+          ctx.moveTo(x, 0)
+          ctx.lineTo(x, bottom.y + bottom.height)
+        }
+      })
+      ctx.stroke()
+    }
+    ctx.fillStyle = 'black'
+    ctx.font = `3px ${PRINT_FONT}`
+    ctx.textAlign = 'center'
+    drawText(ctx, footer, width / 2, height - 3, width - 6)
+    const y = height - (footer ? 8 : 3)
+    if (pageLabel && date) {
+      ctx.textAlign = 'left'
+      drawText(ctx, pageLabel, 3, y, width / 2 - 3)
+      ctx.textAlign = 'right'
+      drawText(ctx, date, width - 3, y, width / 2 - 3)
+    } else {
+      drawText(ctx, pageLabel || date, width / 2, y, width - 6)
+    }
+    return canvas
+  } catch (error) {
+    canvas.width = canvas.height = 0
+    throw error
+  }
+}

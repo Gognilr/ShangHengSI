@@ -19,7 +19,7 @@
 | V37-00 | 立项清单与执行计划 | L01～07 | Claude Opus · high | GPT-6.1 Sol · high | — | Opus 后续参与 | 已完成（2026-12-02，Codex，本文件及 LIST.md） |
 | V37-F-00 | 两端效果稿与交互定稿 | L01、04～06 | Claude Opus · high | GPT-6.1 Sol · high | 00 | 用户确认效果稿 | 进行中（2026-12-02，Codex，效果稿已交，待用户确认；[报告](reports/V37-F-00.md)） |
 | V37-B-01 | 批内来源标识与同票关联 | L02、03 | GPT-6.1 Sol · high | Claude Opus · high | F-00 | 接口专项 | 已完成（2026-12-02，Codex，[报告](reports/V37-B-01.md)） |
-| V37-W-01 | 浏览器票面引擎离线接入 | L01、07 | GPT-6.1 Sol · high | Claude Opus · high | F-00 | 离线预览及导出 | 待办 |
+| V37-W-01 | 浏览器票面引擎离线接入 | L01、07 | GPT-6.1 Sol · high | Claude Opus · high | F-00 | 离线预览及导出 | 已完成（2026-12-02，Codex，[报告](reports/V37-W-01.md)） |
 | V37-W-02 | 一次选票、清单与排版共用 | L01～03、07 | Claude Sonnet · high | GPT-6.1 Sol · high | B-01、W-01 | 发票管家浏览器走查 | 待办 |
 | V37-P-01 | 网页分纸型、换纸与续打 | L02、04、05 | GPT-6.1 Sol · high | Claude Opus · high | W-02 | 两组 PDF 尺寸核对 | 待办 |
 | V37-D-01 | Windows 品牌与主窗口重构 | L06 | Claude Sonnet · high | GPT-6.1 Sol · high | F-00 | 两档窗口走查 | 待办 |
