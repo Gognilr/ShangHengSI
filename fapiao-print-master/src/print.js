@@ -312,7 +312,39 @@ function canOutputPaper() {
   return false;
 }
 
+var failedPrintSettings = null;
+
+function printFailureSettings() {
+  var paper = document.getElementById('paperSize').value;
+  var size = paper === 'custom' ? getCustomPaperMm() : null;
+  return JSON.stringify([paper, size, document.getElementById('orientation').value,
+    document.getElementById('printerSel').value, document.getElementById('printMode').value]);
+}
+
+function showPrintFailure(reason) {
+  failedPrintSettings = printFailureSettings();
+  document.getElementById('printFeedback').hidden = false;
+  document.getElementById('printFailureReason').textContent = reason
+    .replace(/。请核对驱动(?:纸型|设置)，或保存本组 PDF。$/, '。')
+    .replace('打印机无法采用本组设置。', '打印机无法采用当前打印设置。')
+    .replace('驱动未采用本组份数。', '驱动未采用当前打印份数。');
+}
+
+function clearPrintFailure() {
+  var feedback = document.getElementById('printFeedback');
+  if (feedback.contains(document.activeElement)) document.getElementById('printBtn').focus();
+  feedback.hidden = true;
+  document.getElementById('printFailureReason').textContent = '';
+  failedPrintSettings = null;
+}
+
+function syncPrintFailure() {
+  if (failedPrintSettings && (failedPrintSettings !== printFailureSettings() ||
+      !getActiveFiles().some(function(file) { return !file._placeholder; }))) clearPrintFailure();
+}
+
 async function doPrint() {
+  clearPrintFailure();
   if (!canOutputPaper()) return;
   var files = getActiveFiles();
   if (!files.length) { toast('请先添加发票！'); return; }
@@ -524,7 +556,7 @@ async function doPdfiumPrint(files, s) {
       markFilesAsPrinted(files);
       toast('已提交打印队列。');
     } catch (err) {
-      toast(String(err) + ' 可核对纸型后重试，或使用「保存 PDF」。');
+      showPrintFailure(err instanceof Error ? err.message : String(err));
     } finally { hideLoading(); }
     return;
   }
@@ -1063,6 +1095,7 @@ async function refreshPrinters() {
       // Saved printer no longer available, fall back to default
       _savedPrinterName = null;
     }
+    syncPrintFailure();
     toast('已刷新打印机列表');
   } catch(e) { toast('获取打印机列表失败'); }
 }

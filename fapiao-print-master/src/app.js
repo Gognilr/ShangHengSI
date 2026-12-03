@@ -203,26 +203,36 @@ var toastT = null;
 // v2.1.1: Toast 防抖,避免批量加载时频繁 innerHTML 写入
 var _toastLoadMsg = '';
 var _toastLoadTimer = null;
-var _toastLoadDirty = false;
-function toast(msg, dur) { dur = dur || 2500; var e = document.getElementById('toast'); e.textContent = msg; e.classList.add('show'); clearTimeout(toastT); if (dur > 0) toastT = setTimeout(function() { e.classList.remove('show'); }, dur); else clearTimeout(toastT); }
-function toastHtml(msg, dur) { dur = dur || 2500; var e = document.getElementById('toast'); e.innerHTML = msg; e.classList.add('show'); clearTimeout(toastT); if (dur > 0) toastT = setTimeout(function() { e.classList.remove('show'); }, dur); else clearTimeout(toastT); }
+function toast(msg, dur = 2500) {
+  clearTimeout(_toastLoadTimer);
+  _toastLoadTimer = null;
+  clearTimeout(toastT);
+  var e = document.getElementById('toast');
+  e.textContent = msg;
+  e.classList.add('show');
+  if (dur > 0) toastT = setTimeout(function() { e.classList.remove('show'); }, dur);
+}
 function toastLoading(msg) {
   _ocrToastActive = true;
   _toastLoadMsg = msg;
-  _toastLoadDirty = true;
   // 防抖: 100ms 内多次调用只更新一次 DOM
   if (_toastLoadTimer === null) {
     _toastLoadTimer = setTimeout(function() {
-      _toastLoadTimer = null;
-      if (_toastLoadDirty) {
-        _toastLoadDirty = false;
-        toastHtml('<span class="toast-spinner"></span>' + _toastLoadMsg, 0);
-      }
+      toast(_toastLoadMsg, 0);
+      var spinner = document.createElement('span');
+      spinner.className = 'toast-spinner';
+      spinner.setAttribute('aria-hidden', 'true');
+      document.getElementById('toast').prepend(spinner);
     }, 100);
   }
 }
 function toastDone(msg) { toast(msg, 2500); }
-function hideToast() { var e = document.getElementById('toast'); e.classList.remove('show'); clearTimeout(toastT); }
+function hideToast() {
+  clearTimeout(_toastLoadTimer);
+  _toastLoadTimer = null;
+  clearTimeout(toastT);
+  document.getElementById('toast').classList.remove('show');
+}
 function syncSlider(s, n) { document.getElementById(n).value = s.value; }
 function syncRange(n, s) { document.getElementById(s).value = n.value; }
 
@@ -4559,6 +4569,7 @@ var _restoringSettings = false; // 启动恢复期禁止回写，防止空 DOM /
 var _restoringFileList = false; // 文件列表恢复期：S.files 尚未完整，期间禁止落盘快照
 var _restoreSavePending = false; // 恢复期内被拦截的保存请求，解锁后补一次，避免吞掉启动瞬间的操作
 function saveSettings() {
+  syncPrintFailure();
   if (_importingSettings) return;
   if (_restoringSettings || _restoringFileList) { _restoreSavePending = true; return; }
   try { localStorage.setItem('ticketchan-settings', JSON.stringify(collectSettings())); } catch(e) {}
@@ -4580,6 +4591,7 @@ function updatePreview() {
   var ps = document.getElementById('paperSize').value;
   if (ps === 'custom') syncCustomPaperFields();
   var invalidPaper = ps === 'custom' && !hasValidCustomPaper();
+  syncPrintFailure();
   var paperDirection = document.getElementById('orientation').value === 'landscape' ? '横向' : '纵向';
   document.getElementById('stPaper').textContent = (invalidPaper ? '纸张尺寸无效' : paperDisplayLabel(ps)) + ' ' + paperDirection.charAt(0);
   var settings = getSettings();

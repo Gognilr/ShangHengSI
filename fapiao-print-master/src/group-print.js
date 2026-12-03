@@ -65,7 +65,7 @@ async function openGroupPrint() {
   var settings = getSettings();
   var copies = Math.min(99, Math.max(1, settings.copies));
   var view = { files: files, settings: settings, copies: { a4: copies, voucher: copies },
-    first: '', selected: '', job: null, busy: true, error: '', image: null, previewPage: 0 };
+    first: '', selected: '', job: null, busy: true, error: '', printError: '', image: null, previewPage: 0 };
   groupView = view;
   document.getElementById('groupPrintDialog').showModal();
   renderGroupPrint();
@@ -93,6 +93,7 @@ function renderGroupPrint() {
   var job = view.job;
   var plan = job ? { groups: job.groups, pending: [] } : preparePaperGroups(view);
   var active = job && job.groups[job.index];
+  var rejected = Boolean(view.printError);
   var preview = plan.groups.find(function(group) { return group.paper === view.selected; }) || active || plan.groups[0];
   if (preview) view.selected = preview.paper;
   var lock = view.busy ? ' disabled' : '';
@@ -134,14 +135,16 @@ function renderGroupPrint() {
     previewHtml = '<div class="group-preview-actions"><label>预览第 <input id="groupPage" type="number" min="1" max="' +
       pageCount + '" value="' + (page + 1) + '"' + lock + '> / ' + pageCount + ' 张</label>' +
       '<button class="btn" onclick="previewPaperGroup()"' + lock + '>预览</button>' +
-      '<button class="btn" onclick="savePaperGroup()"' + lock + '>保存本组 PDF</button></div>' +
+      (rejected && preview === active ? '' :
+        '<button class="btn" onclick="savePaperGroup()"' + lock + '>' +
+        (rejected ? '保存预览组 PDF' : '保存本组 PDF') + '</button>') + '</div>' +
       (view.image ? '<img class="group-pdf-preview" alt="实际排版预览" src="' + view.image + '">' : '');
   }
   var status = plan.pending.length ? '还有 ' + plan.pending.length + ' 项需要选择纸型。' : '';
   if (job && job.done) status = '本批各组均已确认出纸。';
   if (job && job.paused) status = '任务已暂停。';
   if (view.busy) status = '正在处理，请稍候。';
-  else if (view.error) status = view.error;
+  else status = [status, view.printError, view.error].filter(Boolean).join('\n');
   var print = '';
   if (!job && plan.groups.length) {
     print = '<button class="btn btn-primary" onclick="submitPaperGroup(false)"' +
@@ -151,11 +154,13 @@ function renderGroupPrint() {
     if (job.paused) {
       print = '<button class="btn btn-primary" onclick="pausePaperGroups(false)"' + lock + '>继续处理本组</button>';
     } else if (job.awaiting) {
-      print = '<button class="btn" onclick="submitPaperGroup(true)"' + lock + '>重打当前组</button>' +
+      print = '<button class="btn" onclick="submitPaperGroup(true)"' + lock + '>' +
+        (rejected ? '重试当前组' : '重打当前组') + '</button>' +
         '<button class="btn btn-primary" onclick="confirmPaperGroup()"' + lock + '>确认本组已出纸</button>';
     } else {
       print = '<button class="btn btn-primary" onclick="submitPaperGroup(false)"' + lock + '>' +
-        (job.index ? '已换好纸，打印' : '打印') + groupPapers[active.paper].label + '组</button>';
+        (rejected ? '重试当前组' : (job.index ? '已换好纸，打印' : '打印') +
+          groupPapers[active.paper].label + '组') + '</button>';
     }
     if (!job.paused) print = '<button class="btn" onclick="pausePaperGroups(true)"' + lock + '>暂停任务</button>' + print;
   }
@@ -172,10 +177,13 @@ function renderGroupPrint() {
     '<div>' + groups + '</div></div>' +
     '<div class="group-preview-pane">' + previewHtml + '</div></div>';
   body.scrollTop = scrollTop;
-  document.getElementById('groupStatus').textContent = status;
+  var groupStatus = document.getElementById('groupStatus');
+  groupStatus.textContent = status;
+  groupStatus.classList.toggle('print-rejected', rejected && !view.busy);
   document.getElementById('groupActions').innerHTML =
     '<button class="btn" onclick="closeGroupPrint()"' + lock + '>' +
-    (job && !job.done ? '结束任务，返回本批' : '返回本批') + '</button>' + print;
+    (job && !job.done ? '结束任务，返回本批' : '返回本批') + '</button>' +
+    (rejected ? '<button class="btn" onclick="savePaperGroup(true)"' + lock + '>保存本组 PDF</button>' : '') + print;
 }
 
 function changeGroupPaper(index, paper) {
@@ -227,6 +235,7 @@ function pausePaperGroups(paused) {
 function confirmPaperGroup() {
   var job = groupView.job;
   if (groupView.busy || !job || !job.awaiting || job.paused) return;
+  groupView.printError = '';
   job.awaiting = false;
   if (job.index + 1 === job.groups.length) job.done = true;
   else {
@@ -237,12 +246,17 @@ function confirmPaperGroup() {
   renderGroupPrint();
 }
 
-async function runGroupAction(view, action) {
+async function runGroupAction(view, action, isPrint) {
   view.busy = true;
   view.error = '';
+  if (isPrint) view.printError = '';
   renderGroupPrint();
   try { await action(); }
-  catch (error) { view.error = String(error); }
+  catch (error) {
+    if (isPrint) view.printError = groupPapers[view.job.groups[view.job.index].paper].label +
+      '组打印失败。\n' + (error instanceof Error ? error.message : String(error));
+    else view.error = String(error);
+  }
   finally { view.busy = false; renderGroupPrint(); }
 }
 
@@ -274,12 +288,12 @@ async function submitPaperGroup(retry) {
     if (!result.submitted) throw Error('未收到打印队列接收确认');
     job.submissions[group.paper] = (job.submissions[group.paper] || 0) + 1;
     job.awaiting = true;
-  });
+  }, true);
 }
 
-function currentGroupPdf(view) {
+function currentGroupPdf(view, paper = view.selected) {
   var groups = view.job ? view.job.groups : preparePaperGroups(view).groups;
-  var group = groups.find(function(item) { return item.paper === view.selected; });
+  var group = groups.find(function(item) { return item.paper === paper; });
   if (!group) return null;
   return group.pdf || buildLayoutRequest(group.files, group.settings);
 }
@@ -300,20 +314,21 @@ async function previewPaperGroup() {
   });
 }
 
-async function savePaperGroup() {
+async function savePaperGroup(activeGroup) {
   var view = groupView;
   if (!view || view.busy) return;
-  var pdf = currentGroupPdf(view);
+  var paper = activeGroup ? view.job.groups[view.job.index].paper : view.selected;
+  var pdf = currentGroupPdf(view, paper);
   if (!pdf) return;
   await runGroupAction(view, async function() {
     var path = await invoke('plugin:dialog|save', { options: {
-      defaultPath: '商衡发票管家_' + groupPapers[view.selected].label + '.pdf',
+      defaultPath: '商衡发票管家_' + groupPapers[paper].label + '.pdf',
       filters: [{ name: 'PDF', extensions: ['pdf'] }]
     } });
     if (!path) return;
     await invoke('invoice_group_output', {
       request: pdf, action: 'save', outputPath: path, copies: 1, collate: false
     });
-    view.error = '本组 PDF 已保存。';
+    view.error = groupPapers[paper].label + '组 PDF 已保存。';
   });
 }

@@ -11,7 +11,7 @@
 
 <div class="loading hidden" id="loading"><div class="spinner"></div><div class="loading-body"><span id="loadingText">处理中...</span><div class="loading-progress hidden" id="loadingProgress"><div class="loading-bar" id="loadingBar"></div></div><span class="loading-detail hidden" id="loadingDetail"></span></div></div>
 
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status"></div>
 
 <!-- File input — browser fallback only -->
 <input type="file" id="fileInput" accept=".pdf,.jpg,.jpeg,.png,.bmp,.ofd" multiple style="display:none" onchange="handleFileInput(this.files)">
@@ -26,6 +26,17 @@
     <button class="btn params-toggle" id="paramsToggle" aria-controls="parameters" aria-expanded="false" onclick="toggleParameters()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-settings"></use></svg> 打印参数</button>
   </div>
 </header>
+<section class="print-feedback" id="printFeedback" aria-label="打印失败" hidden>
+  <div class="print-feedback-text">
+    <p id="printFailureReason" role="alert"></p>
+    <p>请核对打印机的纸型和方向，再重试或保存 PDF。</p>
+  </div>
+  <div class="print-feedback-actions">
+    <button class="btn btn-primary" onclick="doPrint()">核对后重试</button>
+    <button class="btn" onclick="savePdf()">保存 PDF</button>
+    <button class="btn" onclick="clearPrintFailure()">关闭提示</button>
+  </div>
+</section>
 <div class="main-layout">
   <aside class="sidebar" aria-labelledby="queueHeading">
     <div class="pane-head">
