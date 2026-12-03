@@ -1,6 +1,6 @@
 [package]
 name = "shangheng-invoice"
-version = "3.7.0"
+version = "3.7.1"
 description = "商衡发票管家"
 authors = ["ticketchan"]
 license = "MIT"

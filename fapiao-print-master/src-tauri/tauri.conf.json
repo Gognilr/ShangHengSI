@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "商衡发票管家",
-  "version": "3.7.0",
+  "version": "3.7.1",
   "identifier": "com.shangheng.invoice",
   "build": {
     "frontendDist": "../src"

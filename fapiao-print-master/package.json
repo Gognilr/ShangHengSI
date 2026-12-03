@@ -1,6 +1,6 @@
 {
   "name": "shangheng-invoice",
-  "version": "3.7.0",
+  "version": "3.7.1",
   "description": "商衡发票管家 - Windows 桌面应用",
   "scripts": {
     "test": "node scripts/test-regressions.js",
