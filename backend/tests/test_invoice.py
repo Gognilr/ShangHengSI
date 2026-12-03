@@ -241,9 +241,24 @@ def test_sweep_and_new_batch_replaces_old(mem, alice, db_sessionmaker):  # noqa:
     h = {"X-CSRF-Token": csrf}
     xml = [("files", ("a.xml", (F / "vat_special.xml").read_bytes(), "text/xml"))]
     first = client.post(URL, headers=h, files=xml).json()["id"]
-    second = client.post(URL, headers=h, files=xml).json()["id"]  # 开始新的一批即清除上一批
+    _run(db_sessionmaker)
+    assert client.post(URL, headers=h, files=[("files", ("b.xml", b"bad file", "text/xml"))]).status_code == 422
+    assert client.get(f"{URL}/{first}/excel").status_code == 200  # 校验失败时旧清单仍可下载
+
+    ofd = [("files", ("b.ofd", (F / "vat_ordinary.ofd").read_bytes(), "application/octet-stream"))]
+    second = client.post(URL, headers=h, files=ofd).json()["id"]
     assert not (mem / first).exists() and (mem / second).is_dir()
     assert client.get(f"{URL}/{first}").status_code == 404
+    assert client.get(f"{URL}/{first}/excel").status_code == 404
+    _run(db_sessionmaker)
+    result = client.get(f"{URL}/{second}").json()
+    assert [row["number"] for row in result["rows"]] == ["00012345"]
+    assert (result["summary"]["count"], result["summary"]["total"]) == (1, "226.00")
+    exported = client.get(f"{URL}/{second}/excel")
+    assert exported.status_code == 200
+    sheet = load_workbook(io.BytesIO(exported.content))["发票清单"]
+    assert sheet["D2"].value == "00012345"
+    assert (sheet["B3"].value, sheet["M3"].value) == ("1 张", 226)
     with db_sessionmaker() as db:
         db.execute(update(Job).values(created_at=Job.created_at - timedelta(hours=2, minutes=1)))
         db.commit()

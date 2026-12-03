@@ -41,6 +41,8 @@ const printLocked = ref(false)
 const overrides = ref(new Map<string, boolean>())
 const manual = ref(new Map<number, string>())
 const resumed = ref(false)
+// 即使旧批到期或提交失败，本次换批的文件仍使用原有排版勾选。
+const replacing = ref(false)
 let localSession = new AbortController()
 let active = true
 
@@ -69,14 +71,21 @@ function recalled(): string | null { try { return localStorage.getItem(storeKey.
 
 const batch = shallowRef<InvoiceBatch | null>(null)
 const upload = ref<number | null>(null)
+const clearing = ref(false)
 const error = ref('')
 const notice = ref('')
 const added = ref(0)
 const work = computed(() => originals.value.length > 0 || !!batch.value)
 const finished = computed(() => batch.value?.status === 'done')
+const canGenerate = computed(() => originals.value.length > 0 && upload.value == null && !clearing.value
+  && (!batch.value || resumed.value || batch.value.status === 'failed' || !!error.value))
+const generateLabel = computed(() => replacing.value
+  ? `用本次 ${originals.value.length} 个文件重新生成`
+  : batch.value?.status === 'failed' || error.value ? '重新生成清单' : '生成清单')
 const trip = computed(() => invoiceTrip({ upload: upload.value, status: batch.value?.status, done: batch.value?.progress.done, total: batch.value?.progress.total }))
 
 let poll: ReturnType<typeof setTimeout> | undefined, expiry: ReturnType<typeof setTimeout> | undefined
+let refreshRequest = 0
 function stopTimers() { clearTimeout(poll); clearTimeout(expiry) }
 onBeforeUnmount(() => {
   active = false
@@ -91,35 +100,46 @@ watch(() => auth.user?.id, () => {
   upload.value = null
 }, { flush: 'sync' })
 
-/** 回到票夹：清除后、超时后、出错后 */
-function reset(msg = '') {
+function forgetBatch() {
   stopTimers()
-  releaseLocal()
   batch.value = null
-  upload.value = null
-  added.value = 0
   onlyHinted.value = false
-  error.value = ''
-  view.value = 'layout'
+  manual.value.clear()
   resumed.value = false
   remember(null)
-  notice.value = msg
+}
+
+function batchUnavailable() {
+  forgetBatch()
+  notice.value = '上次清单已到期或已清除。'
+}
+
+function watchBatch(id: string) {
+  stopTimers()
+  batch.value = { id, status: 'queued', progress: { done: 0, total: 0 }, expires_at: '' }
+  void refresh(id)
 }
 
 async function refresh(id: string) {
+  if (!active || batch.value?.id !== id || clearing.value) return
+  const request = ++refreshRequest
+  const isCurrent = () => active && batch.value?.id === id && !clearing.value && request === refreshRequest
   try {
     const b = await invoiceApi.get(id)
-    if (!active || batch.value?.id !== id || clearing.value) return
+    if (!isCurrent()) return
+    const left = Date.parse(b.expires_at) - Date.now()
+    if (left <= 0) { batchUnavailable(); return }
     batch.value = b
     if (b.status === 'queued' || b.status === 'running') { poll = setTimeout(() => void refresh(id), 1000); return }
-    if (b.status === 'done' || b.status === 'failed') {
-      // 到点后服务器清除，页面也回到票夹
-      const left = Date.parse(b.expires_at) - Date.now()
-      expiry = setTimeout(() => void refresh(id), Math.max(5000, left + 3000))
-    }
+    if (Number.isFinite(left)) expiry = setTimeout(() => {
+      if (isCurrent()) watchBatch(id)
+    }, left)
   } catch (e) {
-    if (!active || batch.value?.id !== id || clearing.value) return
-    if (e instanceof ApiError && e.status === 404) { reset('上一批已按时清除。原件与结果不留记录，需要时请重新拖入。'); return }
+    if (!isCurrent()) return
+    if ((e instanceof ApiError && e.status === 404) || Date.parse(batch.value?.expires_at ?? '') <= Date.now()) {
+      batchUnavailable()
+      return
+    }
     // 网络抖动：稍后再取，不打断页面
     poll = setTimeout(() => void refresh(id), 3000)
   }
@@ -130,8 +150,7 @@ onMounted(() => {
   if (id && /^[0-9a-f]{32}$/.test(id)) {
     resumed.value = true
     view.value = 'list'
-    batch.value = { id, status: 'queued', progress: { done: 0, total: 0 }, expires_at: '' }
-    void refresh(id)
+    watchBatch(id)
   }
   else if (id) remember(null)
   window.addEventListener('paste', onPaste)
@@ -159,16 +178,18 @@ async function start(list: File[]) {
   }
   added.value = list.length
   readingFiles.value = true
+  const hadBatch = !!batch.value
   const owner = localSession.signal
   const landed = anim ? new Promise(r => setTimeout(r, 560 + Math.min(list.length, 8) * 45)) : Promise.resolve()
   try {
     const { sources, needsExtract: count } = await localSources(list, owner)
     await landed
     if (owner.aborted) return
+    replacing.value = hadBatch
     originals.value = list
     names.value = new Map(sources.map(source => [source.id, source.file.name]))
     needsExtract.value = count
-    if (!resumed.value) view.value = 'layout'
+    if (!hadBatch) view.value = 'layout'
     void engine.setSources(sources)
   } catch (e) {
     if (!owner.aborted) error.value = e instanceof Error ? e.message : '无法读取本批文件，请重新选择'
@@ -182,20 +203,30 @@ async function start(list: File[]) {
 }
 
 async function generate() {
-  if (!active || batch.value || upload.value != null || !originals.value.length) return
+  if (!active || !canGenerate.value) return
   const owner = localSession.signal
+  const previousId = batch.value?.id
   upload.value = 0
   error.value = ''
+  notice.value = ''
   try {
     const { id } = await invoiceApi.upload(originals.value, (loaded, total) => {
       if (!owner.aborted) upload.value = total ? Math.round(loaded / total * 100) : 0
     })
     if (owner.aborted) return
+    resumed.value = false
+    onlyHinted.value = false
+    manual.value.clear()
+    ticked.value = 0
+    notice.value = ''
     remember(id)
-    batch.value = { id, status: 'queued', progress: { done: 0, total: 0 }, expires_at: '' }
-    void refresh(id)
+    watchBatch(id)
   } catch (e) {
-    if (!owner.aborted) error.value = e instanceof ApiError ? e.message : '上传失败，请稍后重试'
+    if (!owner.aborted) {
+      error.value = e instanceof ApiError ? e.message : '上传失败，请稍后重试'
+      // 失败可能发生在旧批已经被替换之后，重新确认旧批是否还在。
+      if (previousId && batch.value?.id === previousId) watchBatch(previousId)
+    }
   } finally {
     if (!owner.aborted) upload.value = null
   }
@@ -241,7 +272,7 @@ const selected = computed(() => {
   }
   return engine.faces.value.filter(face => {
     const key = faceKey(face)
-    return overrides.value.get(key) ?? (!resumed.value && (preferred.has(key) || !suppressed.has(key)))
+    return overrides.value.get(key) ?? (replacing.value || preferred.has(key) || !suppressed.has(key))
   })
 })
 
@@ -272,7 +303,7 @@ function pickOptions(row: InvoiceRow) {
     key: faceKey(face), group: [face], label: faceLabel([face]), hinted: hints.has(names.value.get(face.sourceId) ?? ''),
   })).sort((a, b) => Number(b.hinted) - Number(a.hinted))
 }
-const optionsByRow = computed(() => new Map(rows.value.map(row => [row.seq, pickOptions(row)])))
+const optionsByRow = computed(() => new Map((resumed.value ? [] : rows.value).map(row => [row.seq, pickOptions(row)])))
 const selectedKeys = computed(() => new Set(selected.value.map(faceKey)))
 
 function chooseRow(row: InvoiceRow, key: string) {
@@ -319,48 +350,55 @@ watch(finished, (on, was) => {
   if (rolled.value) setTimeout(() => { rolled.value = false }, 2500)
 })
 
-const downloading = ref(false)
+const downloadingId = ref<string>()
+const downloading = computed(() => !!batch.value && downloadingId.value === batch.value.id)
 const ticked = ref(0)
 async function download() {
   const id = batch.value?.id
-  if (!id || downloading.value) return
-  downloading.value = true
+  if (!id || !finished.value || downloading.value || clearing.value || upload.value != null) return
+  downloadingId.value = id
   try {
     const { blob, filename } = await invoiceApi.excel(id)
-    if (!active || batch.value?.id !== id || clearing.value) return
+    if (!active || batch.value?.id !== id || !finished.value || clearing.value || upload.value != null) return
     const res = await saveBlob(blob, filename)
+    if (!active || batch.value?.id !== id) return
     if (res !== 'cancelled') {
       if (res === 'downloaded') ElMessage.success('发票清单已下载')
       if (fx.value === 'full') ticked.value++
     }
   } catch (e) {
-    if (!active || batch.value?.id !== id) return
-    if (e instanceof ApiError && e.status === 404) reset('上一批已按时清除。原件与结果不留记录，需要时请重新拖入。')
+    if (!active || batch.value?.id !== id || clearing.value) return
+    if (e instanceof ApiError && e.status === 404) batchUnavailable()
     else ElMessage.error(e instanceof ApiError ? e.message : '下载失败，请稍后重试')
   } finally {
-    downloading.value = false
+    if (downloadingId.value === id) downloadingId.value = undefined
   }
 }
-const clearing = ref(false)
 async function clear() {
   const id = batch.value?.id
   if (clearing.value || upload.value != null) return
+  stopTimers()
   clearing.value = true
   try {
     if (id) await invoiceApi.clear(id)
   } catch (e) {
     if (!(e instanceof ApiError && e.status === 404)) {
-      if (active) {
-        ElMessage.error(e instanceof ApiError ? e.message : '清除失败，请稍后重试')
-        if (id) { stopTimers(); void refresh(id) }
-      }
+      clearing.value = false
+      if (!active) return
+      ElMessage.error(e instanceof ApiError ? e.message : '清除失败，请稍后重试')
+      if (id) watchBatch(id)
       return
     }
-  } finally {
-    clearing.value = false
   }
+  clearing.value = false
   if (!active) return
-  reset()
+  forgetBatch()
+  releaseLocal()
+  replacing.value = false
+  added.value = 0
+  error.value = ''
+  notice.value = ''
+  view.value = 'layout'
   ElMessage.success('已清除这一批')
   await nextTick()
   folder.value?.focus()
@@ -398,19 +436,21 @@ const folder = ref<HTMLElement>()
       <SiIllus kind="folder" class="band-illus" />
       <div class="band-t">
         <b>发票管家</b>
-        <span v-if="upload != null">正在提交 {{ added }} 个文件</span>
+        <span v-if="upload != null">正在提交 {{ originals.length }} 个文件</span>
+        <span v-else-if="originals.length && resumed">已加入 {{ originals.length }} 个文件</span>
         <span v-else-if="finished && summary">本批 {{ batch?.progress.total }} 个文件 · 识别出 {{ summary.count }} 张</span>
         <span v-else-if="batch?.progress.total">共 {{ batch.progress.total }} 个文件</span>
         <span v-else-if="originals.length">已加入 {{ originals.length }} 个文件</span>
       </div>
       <SiTrip v-if="batch || upload != null" class="band-trip" :trip="trip" scale="bar" />
-      <el-button class="band-clear" :disabled="clearing || upload != null" @click="clear"><Eraser :size="15" :stroke-width="1.75" />清除</el-button>
+      <el-button class="band-clear" :disabled="clearing || upload != null" @click="clear"><Eraser :size="15" :stroke-width="1.75" />清除本批</el-button>
     </header>
 
     <div class="body">
       <div class="views">
         <SiSegmented v-model="view" :options="viewOptions" ariaLabel="工作视图" />
       </div>
+      <SiNotice v-if="notice" class="note" type="info" :title="notice" closable @close="notice = ''" />
       <SiNotice v-if="error" class="note" type="error" :title="error" />
       <SiNotice v-if="view === 'layout' && needsExtract" class="note" type="info"
         :title="`${needsExtract} 个条目的压缩方式无法在浏览器展开。要打印这些票面，请先解压，再选择原件。`" />
@@ -421,24 +461,26 @@ const folder = ref<HTMLElement>()
         :engine="engine" :selected="selected" :names="sourceLabels"
         v-model:locked="printLocked" @select="(face, checked) => overrides.set(faceKey(face), checked)" />
       <template v-if="view === 'list'">
-        <SiNotice v-if="batch?.status === 'failed'" class="note" type="error"
-          :title="batch.error || '清单识别失败。可继续排版，或清除本批后重新选择原件。'" />
-        <div v-else-if="!batch && upload == null" class="sum">
-          <p class="sum-t">生成清单时上传本批文件，由服务器在本机识别。</p>
-          <el-button type="primary" @click="generate">生成清单</el-button>
+        <SiNotice v-if="upload == null && batch?.status === 'failed'" class="note" type="error"
+          :title="batch.error || '清单识别失败。可重新生成清单。'" />
+        <div v-if="canGenerate" class="sum">
+          <p v-if="!replacing && !batch && !error" class="sum-t">生成清单时上传本批文件，由服务器在本机识别。</p>
+          <el-button type="primary" @click="generate">{{ generateLabel }}</el-button>
         </div>
-        <template v-else>
+        <p v-if="upload != null" class="sum-t wait">正在把文件送进内存盘…</p>
+        <template v-else-if="batch && batch.status !== 'failed'">
         <div class="sum">
           <p v-if="finished && summary" class="sum-t">
+            <strong v-if="resumed">上次清单 · </strong>
             <b class="num">{{ summary.count }}</b> 张 · 价税合计 <b class="num">¥{{ money(summary.total) }}</b>
             <template v-if="summary.hinted"> ·
               <button type="button" class="hinted" :class="{ on: onlyHinted }" :aria-pressed="onlyHinted" @click="onlyHinted = !onlyHinted">有核对提示 <b class="num">{{ summary.hinted }}</b> 张</button>
               <button v-if="onlyHinted" type="button" class="all" @click="onlyHinted = false">显示全部</button>
             </template>
           </p>
-          <p v-else class="sum-t wait">{{ upload != null ? '正在把文件送进内存盘…' : '正在本机识别，可以先去排版' }}</p>
+          <p v-else class="sum-t wait">{{ resumed && !batch.progress.total ? '正在查询上次批次…' : '正在本机识别，可以先去排版' }}</p>
           <div v-if="finished" class="acts">
-            <el-button v-if="summary?.count" type="primary" :disabled="clearing" :loading="downloading" @click="download">
+            <el-button v-if="summary?.count" :type="canGenerate ? 'default' : 'primary'" :disabled="clearing" :loading="downloading" @click="download">
               <span v-if="!downloading" class="dl-ic" aria-hidden="true"><Download :size="15" :stroke-width="1.75" class="ic-a" :class="{ gone: ticked }" /><svg v-if="ticked" :key="ticked" class="tick" viewBox="0 0 16 16"><path d="M3 8.5l3.2 3L13 4.5" /><rect class="tick-m" x="1" y="1" width="14" height="14" /></svg></span>
               下载 Excel 清单
             </el-button>
