@@ -15,6 +15,7 @@ import { defaultCandidate, faceKey, rowCandidates } from '@/components/invoice/p
 import { useInvoicePrint } from '@/components/invoice/print/useInvoicePrint'
 import SiBadge from '@/components/ui/SiBadge.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
+import SiSegmented from '@/components/ui/SiSegmented.vue'
 import SiStagger from '@/components/ui/SiStagger.vue'
 import SiTrip from '@/components/ui/SiTrip.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -32,6 +33,10 @@ const names = shallowRef(new Map<string, string>())
 const needsExtract = ref(0)
 const readingFiles = ref(false)
 const view = ref<'layout' | 'list'>('layout')
+const viewOptions: { value: 'layout' | 'list'; label: string }[] = [
+  { value: 'layout', label: '排版打印' },
+  { value: 'list', label: '发票清单' },
+]
 const printLocked = ref(false)
 const overrides = ref(new Map<string, boolean>())
 const manual = ref(new Map<number, string>())
@@ -240,19 +245,31 @@ const selected = computed(() => {
   })
 })
 
-function faceLabel(face: InvoiceFace) {
-  return `${names.value.get(face.sourceId)} · 第 ${face.page} 页（${face.sourceId}）`
+const sourceLabels = computed(() => {
+  const counts = new Map<string, number>()
+  const positions = new Map<string, number>()
+  for (const name of names.value.values()) counts.set(name, (counts.get(name) ?? 0) + 1)
+  return new Map([...names.value].map(([id, name]) => {
+    if (counts.get(name) === 1) return [id, name]
+    const position = (positions.get(name) ?? 0) + 1
+    positions.set(name, position)
+    return [id, `${name}（同名第 ${position} 项）`]
+  }))
+})
+
+function faceLabel(group: readonly InvoiceFace[]) {
+  return `${sourceLabels.value.get(group[0].sourceId) ?? '票面'} · 第 ${group.map(face => face.page).join('、')} 页`
 }
 function pickOptions(row: InvoiceRow) {
   const groups = candidates.value.get(row.seq) ?? []
   if (groups.length) return groups.map(group => ({
     key: faceKey(group[0]),
     group,
-    label: `${names.value.get(group[0].sourceId)} · 第 ${group.map(face => face.page).join('、')} 页（${group[0].sourceId}）`,
+    label: faceLabel(group),
   }))
   const hints = new Set(row.files)
   return engine.faces.value.map(face => ({
-    key: faceKey(face), group: [face], label: faceLabel(face), hinted: hints.has(names.value.get(face.sourceId) ?? ''),
+    key: faceKey(face), group: [face], label: faceLabel([face]), hinted: hints.has(names.value.get(face.sourceId) ?? ''),
   })).sort((a, b) => Number(b.hinted) - Number(a.hinted))
 }
 const optionsByRow = computed(() => new Map(rows.value.map(row => [row.seq, pickOptions(row)])))
@@ -386,14 +403,13 @@ const folder = ref<HTMLElement>()
         <span v-else-if="batch?.progress.total">共 {{ batch.progress.total }} 个文件</span>
         <span v-else-if="originals.length">已加入 {{ originals.length }} 个文件</span>
       </div>
-      <SiTrip v-if="batch || upload != null" :trip="trip" scale="bar" />
-      <el-button :disabled="clearing || upload != null" @click="clear"><Eraser :size="15" :stroke-width="1.75" />清除</el-button>
+      <SiTrip v-if="batch || upload != null" class="band-trip" :trip="trip" scale="bar" />
+      <el-button class="band-clear" :disabled="clearing || upload != null" @click="clear"><Eraser :size="15" :stroke-width="1.75" />清除</el-button>
     </header>
 
     <div class="body">
-      <div class="views" role="group" aria-label="工作视图">
-        <el-button :type="view === 'layout' ? 'primary' : 'default'" :aria-pressed="view === 'layout'" @click="view = 'layout'">排版打印</el-button>
-        <el-button :type="view === 'list' ? 'primary' : 'default'" :aria-pressed="view === 'list'" @click="view = 'list'">发票清单</el-button>
+      <div class="views">
+        <SiSegmented v-model="view" :options="viewOptions" ariaLabel="工作视图" />
       </div>
       <SiNotice v-if="error" class="note" type="error" :title="error" />
       <SiNotice v-if="view === 'layout' && needsExtract" class="note" type="info"
@@ -402,13 +418,13 @@ const folder = ref<HTMLElement>()
         <template #actions><el-button :loading="readingFiles" :disabled="clearing" @click="picker?.click()">重新选择原件</el-button></template>
       </SiNotice>
       <InvoiceLayout v-if="originals.length" v-show="view === 'layout'" :visible="view === 'layout'"
-        :engine="engine" :selected="selected" :names="names"
+        :engine="engine" :selected="selected" :names="sourceLabels"
         v-model:locked="printLocked" @select="(face, checked) => overrides.set(faceKey(face), checked)" />
       <template v-if="view === 'list'">
         <SiNotice v-if="batch?.status === 'failed'" class="note" type="error"
           :title="batch.error || '清单识别失败。可继续排版，或清除本批后重新选择原件。'" />
         <div v-else-if="!batch && upload == null" class="sum">
-          <p class="sum-t">点击后上传本批文件，由服务器在本机识别并生成 Excel 清单。</p>
+          <p class="sum-t">生成清单时上传本批文件，由服务器在本机识别。</p>
           <el-button type="primary" @click="generate">生成清单</el-button>
         </div>
         <template v-else>
@@ -429,7 +445,7 @@ const folder = ref<HTMLElement>()
           </div>
         </div>
 
-        <div class="tbl-wrap">
+        <div class="tbl-wrap" role="region" aria-label="发票清单预览" tabindex="0">
           <table class="tbl">
             <thead><tr>
               <th class="c-seq">序号</th><th class="c-kind">票种</th><th class="c-no">发票号码</th><th class="c-date">开票日期</th>
@@ -441,12 +457,13 @@ const folder = ref<HTMLElement>()
                 <td class="c-kind" :title="r.kind">{{ shortKind(r.kind) }}</td>
                 <td class="c-no">
                   <div class="mono">{{ r.number || '—' }}</div>
-                  <select v-if="optionsByRow.get(r.seq)?.length" class="row-face"
-                    :aria-label="`第 ${r.seq} 行的票面`" :value="chosenRow(r)" :disabled="printLocked"
-                    @change="chooseRow(r, ($event.target as HTMLSelectElement).value)">
-                    <option value="" disabled>手动选择票面</option>
-                    <option v-for="option in optionsByRow.get(r.seq)" :key="option.key" :value="option.key" :title="option.label">{{ option.label }}</option>
-                  </select>
+                  <el-select v-if="optionsByRow.get(r.seq)?.length" class="row-face" size="small"
+                    :aria-label="`第 ${r.seq} 行的票面`" :model-value="chosenRow(r)" :disabled="printLocked"
+                    :fit-input-width="false" placeholder="手动选择票面" @change="(key: string) => chooseRow(r, key)">
+                    <el-option v-for="option in optionsByRow.get(r.seq)" :key="option.key" :value="option.key" :label="option.label">
+                      <span class="row-face-option" :title="option.label">{{ option.label }}</span>
+                    </el-option>
+                  </el-select>
                   <span v-else-if="r.files.length" class="row-source" :title="r.files.join('、')">{{ r.files.join('、') }}</span>
                 </td>
                 <td class="c-date num">{{ r.date || '—' }}</td>
@@ -487,6 +504,9 @@ const folder = ref<HTMLElement>()
 </template>
 
 <style scoped>
+/* 本页的排版区和清单在窄窗独立适配，保留其他页面的桌面尺寸约束。 */
+:global(body:has(.inv-entry, .inv-work)) { min-width: 0; }
+
 /* ---- 入口：票夹（内容宽 1040） ---- */
 .inv-entry { max-width: 1040px; margin: 0 auto; padding: 48px 24px 64px; box-sizing: border-box; }
 .note { margin-bottom: 16px; }
@@ -494,7 +514,7 @@ const folder = ref<HTMLElement>()
 .folder:hover { box-shadow: var(--si-shadow-2); }
 .folder:focus-visible { outline: 3px solid var(--si-ring); outline-offset: 2px; }
 .folder.drag { border-color: var(--si-m-inv); box-shadow: 0 0 0 4px var(--si-m-inv-soft), var(--si-shadow-2); transform: scale(1.01); }
-.clip-wrap { position: relative; width: 300px; height: 164px; margin-bottom: 8px; }
+.clip-wrap { position: relative; width: min(300px, 100%); height: 164px; margin-bottom: 8px; }
 .illus { width: 100%; height: 100%; }
 .f-t { color: var(--si-ink-1); font: var(--si-font-h3); }
 .f-h { color: var(--si-ink-3); font: var(--si-font-meta); }
@@ -509,7 +529,7 @@ const folder = ref<HTMLElement>()
 .drop-more { position: absolute; right: 18px; top: 8px; padding: 0 8px; border-radius: var(--si-radius-badge); background: var(--si-m-inv-soft); color: var(--si-m-inv); font: var(--si-font-badge); line-height: 22px; }
 
 /* ---- 工作区：窄带 + 清单预览 ---- */
-.inv-work { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.inv-work { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; container-type: inline-size; }
 .band { flex: none; display: flex; align-items: center; gap: 14px; height: 64px; padding: 0 24px 0 16px; border-bottom: 1px solid var(--si-hair); background: var(--si-surface-1); }
 .band-illus { flex: none; width: 66px; height: 36px; }
 .band-t { flex: 1; min-width: 0; display: flex; flex-direction: column; }
@@ -518,8 +538,7 @@ const folder = ref<HTMLElement>()
 .band :deep(.el-button > span) { gap: 6px; }
 .body { flex: 1; min-height: 0; overflow-y: auto; padding: 20px 24px 40px; }
 .body > * { max-width: 1240px; margin-left: auto; margin-right: auto; }
-.views { display: flex; gap: 8px; margin-bottom: 16px; }
-.views :deep(.el-button + .el-button) { margin-left: 0; }
+.views { margin-bottom: 16px; }
 .sum { display: flex; align-items: center; gap: 16px; min-height: 40px; margin-bottom: 12px; }
 .sum-t { flex: 1; margin: 0; color: var(--si-ink-2); font: var(--si-font-body); font-size: calc(15px * var(--si-fs)); }
 .sum-t b { color: var(--si-ink-1); font-weight: 600; }
@@ -542,8 +561,9 @@ const folder = ref<HTMLElement>()
 .el-button--primary:hover .tick-m { fill: var(--el-color-primary-light-3); }
 
 /* 表格换皮：表头 13px 辅助色，行高 56，无竖线，无斑马纹 */
-.tbl-wrap { overflow: hidden; border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-surface-1); }
-.tbl { width: 100%; border-collapse: collapse; table-layout: fixed; font: var(--si-font-body); }
+.tbl-wrap { overflow-x: auto; border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-surface-1); }
+.tbl-wrap:focus-visible { outline: 2px solid var(--si-focus); outline-offset: 2px; }
+.tbl { width: 100%; min-width: 1010px; border-collapse: collapse; table-layout: fixed; font: var(--si-font-body); }
 .tbl th, .tbl td { box-sizing: border-box; }
 .tbl th { height: 44px; padding: 0 14px; border-bottom: 1px solid var(--si-hair); color: var(--si-ink-3); font: var(--si-font-meta); font-weight: 500; text-align: left; white-space: nowrap; }
 .tbl td { position: relative; height: 56px; padding: 0 14px; border-bottom: 1px solid var(--si-hair-faint); overflow: hidden; color: var(--si-ink-2); text-overflow: ellipsis; white-space: nowrap; }
@@ -553,7 +573,12 @@ const folder = ref<HTMLElement>()
 .c-amt { width: 128px; text-align: right !important; } .c-tax { width: 112px; } .c-rate { width: 80px; white-space: nowrap; } .c-hint { width: 232px; }
 td.c-seller, td.c-amt { color: var(--si-ink-1); }
 .mono { font-family: var(--si-font-mono); font-variant-numeric: tabular-nums; }
-.row-face { display: block; width: 100%; min-height: 24px; padding: 0 3px; border: 1px solid var(--si-hair); border-radius: var(--el-border-radius-base); background: var(--si-surface-1); color: var(--si-ink-2); font: var(--si-font-meta); text-overflow: ellipsis; }
+td.c-no { padding-block: 4px; }
+.row-face { display: block; width: 100%; margin: 2px 0 4px; }
+.row-face :deep(.el-select__placeholder) {
+  position: static; transform: none; white-space: normal; overflow-wrap: anywhere; line-height: 1.4;
+}
+.row-face-option { display: block; max-inline-size: min(440px, 65vw); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row-source { display: block; overflow: hidden; color: var(--si-ink-3); font: var(--si-font-meta); text-overflow: ellipsis; }
 .num { font-variant-numeric: tabular-nums; }
 .hint-b { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; outline: none; }
@@ -592,4 +617,13 @@ html:is([data-fx="lite"], [data-fx="off"]) .scan { display: none; }
 
 /* 1366：号码不截断，让核对提示列窄一些（全文在悬停里） */
 @media (max-width: 1400px) { .c-seq { width: 52px; } .c-kind { width: 96px; } .c-no { width: 206px; } .c-date { width: 106px; } .c-amt { width: 112px; } .c-tax { width: 96px; } .c-rate { width: 68px; } .c-hint { width: 172px; } }
+@container (max-width: 640px) {
+  .band { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; height: auto; gap: 8px; padding: 10px 12px; }
+  .band-illus { width: 48px; height: 28px; }
+  .band-clear { grid-column: 3; grid-row: 1; }
+  .band-trip { grid-column: 1 / -1; min-width: 0; }
+  .body { padding: 14px 12px 28px; }
+  .sum { flex-wrap: wrap; gap: 8px; }
+  .sum-t { flex-basis: 100%; }
+}
 </style>
