@@ -49,22 +49,22 @@
           <div class="file-actions">
             <button class="ib" id="selectAllBtn" onclick="toggleSelectAll()" title="全选" aria-label="全选"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-square"></use></svg></button>
             <div class="copy-ctrl">
-              <button class="ib" onclick="toggleCopyMenu()" title="批量设置选中发票的排版份数；单张请在预览选中票面后用工具条「份数」" aria-label="批量设置选中发票的排版份数；单张请在预览选中票面后用工具条「份数」"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-copy"></use></svg></button>
+              <button class="ib" onclick="toggleListMenu('copyMenu')" aria-controls="copyMenu" aria-expanded="false" title="批量设置选中发票的排版份数；单张请在预览选中票面后用工具条「份数」" aria-label="批量设置选中发票的排版份数；单张请在预览选中票面后用工具条「份数」"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-copy"></use></svg></button>
               <div class="copy-menu hidden" id="copyMenu">
                 <div class="copy-menu-label">选中项份数</div>
-                <div class="copy-menu-item" onclick="setAllCopies(event,1)">×1</div>
-                <div class="copy-menu-item" onclick="setAllCopies(event,2)">×2</div>
-                <div class="copy-menu-item" onclick="setAllCopies(event,3)">×3</div>
+                <button type="button" class="copy-menu-item" onclick="setAllCopies(event,1)">×1</button>
+                <button type="button" class="copy-menu-item" onclick="setAllCopies(event,2)">×2</button>
+                <button type="button" class="copy-menu-item" onclick="setAllCopies(event,3)">×3</button>
               </div>
             </div>
             <button class="ib" id="ocrAllBtn" onclick="ocrAll()" title="一键识别" aria-label="一键识别"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-scan-text"></use></svg></button>
             <div class="copy-ctrl">
-              <button class="ib" onclick="toggleSortMenu()" title="排序" aria-label="排序"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-calendar-arrow-down"></use></svg></button>
+              <button class="ib" onclick="toggleListMenu('sortMenu')" aria-controls="sortMenu" aria-expanded="false" title="排序" aria-label="排序"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-calendar-arrow-down"></use></svg></button>
               <div class="copy-menu hidden" id="sortMenu">
-                <div class="copy-menu-item" onclick="sortByDate(1)"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-arrow-up"></use></svg> 旧→新</div>
-                <div class="copy-menu-item" onclick="sortByDate(-1)"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-arrow-down"></use></svg> 新→旧</div>
+                <button type="button" class="copy-menu-item" onclick="sortByDate(1)"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-arrow-up"></use></svg> 旧→新</button>
+                <button type="button" class="copy-menu-item" onclick="sortByDate(-1)"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-arrow-down"></use></svg> 新→旧</button>
                 <div class="copy-menu-sep"></div>
-                <div class="copy-menu-item" onclick="sortByType()" title="专票一堆、普票一堆，跨页票整组不拆散">按发票类型分组</div>
+                <button type="button" class="copy-menu-item" onclick="sortByType()" title="专票一堆、普票一堆，跨页票整组不拆散">按发票类型分组</button>
               </div>
             </div>
             <button class="ib" id="fileViewBtn" onclick="toggleFileView()" title="切换缩略图视图" aria-label="切换缩略图视图"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-grid-2x2"></use></svg></button>
@@ -116,29 +116,26 @@
   <main class="main-area" aria-labelledby="previewHeading">
     <div class="preview-head"><h2 id="previewHeading">纸张预览</h2><span class="preview-paper"><span id="previewPaperType"></span> <span id="previewPaper"></span> <span id="previewPaperDirection"></span></span></div>
     <div class="toolbar" aria-label="预览工具">
-      <div class="toolbar-group view-tools"><span>预览缩放</span>
-        <button class="btn btn-sm btn-icon" onclick="changeZoom(-5)" title="缩小 (Ctrl+−)" style="font-size:16px;font-weight:700" aria-label="缩小 (Ctrl+−)"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-minus"></use></svg></button>
-        <div class="zoom-ctrl" id="zoomCtrl">
-          <span id="zoomLabel" onclick="toggleZoomMenu()">自适应</span>
-          <span class="zoom-arrow" onclick="toggleZoomMenu()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-chevron-down"></use></svg></span>
-          <div class="zoom-menu hidden" id="zoomMenu">
-            <div onclick="setZoom(25)">25%</div><div onclick="setZoom(50)">50%</div><div onclick="setZoom(75)">75%</div>
-            <div onclick="setZoom(100)">100%</div><div onclick="setZoom(125)">125%</div><div onclick="setZoom(150)">150%</div>
-            <div onclick="setZoom(200)">200%</div><div onclick="setZoom(300)">300%</div>
-            <div class="zoom-sep"></div><div onclick="setZoom('fit')">自适应</div>
-          </div>
-        </div>
-        <button class="btn btn-sm btn-icon" onclick="changeZoom(5)" title="放大 (Ctrl++)" style="font-size:16px;font-weight:700" aria-label="放大 (Ctrl++)"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-plus"></use></svg></button>
+      <div class="toolbar-group view-tools" role="group" aria-label="预览缩放">
+        <button class="btn btn-sm btn-icon" onclick="changeZoom(-5)" title="缩小 (Ctrl+−)" aria-label="缩小 (Ctrl+−)"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-minus"></use></svg></button>
+        <select class="zoom-select" id="zoomSelect" aria-label="预览缩放" onchange="setZoom(this.value)">
+          <option value="fit">自适应</option>
+          <option value="25">25%</option><option value="50">50%</option><option value="75">75%</option>
+          <option value="100">100%</option><option value="125">125%</option><option value="150">150%</option>
+          <option value="200">200%</option><option value="300">300%</option>
+          <option value="" id="customZoomOption" hidden></option>
+        </select>
+        <button class="btn btn-sm btn-icon" onclick="changeZoom(5)" title="放大 (Ctrl++)" aria-label="放大 (Ctrl++)"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-plus"></use></svg></button>
       </div>
       <div class="toolbar-group" id="quickLayoutBar"></div>
     </div>
 
     <div class="preview-wrap" id="previewWrap">
       <div class="empty-state" id="emptyState">
-        <img class="empty-icon" src="brand.svg" alt="" width="44" height="44">
+        <span class="empty-icon" aria-hidden="true"><svg class="ui-icon" focusable="false"><use href="#ui-file-text"></use></svg></span>
         <div class="empty-title" id="emptyTitle">添加本批票据</div>
         <p id="emptyHint">拖入票据，或选择 PDF、OFD、XML、JPG、PNG、BMP 文件。</p>
-        <button class="btn btn-primary" style="padding:10px 24px;font-size:15px" onclick="triggerUpload()" title="支持 PDF / 图片 / OFD / XML；Ctrl+O 添加，Ctrl+P 打印，←→ / 滚轮 翻页"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-file-up"></use></svg> 添加票据</button>
+        <button class="btn btn-primary" id="emptyAddBtn" onclick="triggerUpload()" title="Ctrl+O"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-file-up"></use></svg> 添加票据</button>
       </div>
       <div id="previewPages" style="display:none"></div>
       <!-- 选中槽位浮动工具条（issue #33）：随槽位定位，随内容滚动 -->
@@ -202,12 +199,12 @@
         <details class="sec parameter-section" open>
           <summary class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-layout-grid"></use></svg> 版面布局 <span class="section-value" id="pageLayoutValue"></span></summary>
           <div class="grid-sel" id="gridSel" style="grid-template-columns:repeat(3,1fr)">
-            <div class="go active" data-cols="1" data-rows="1" onclick="setLayoutPreset(1,1,null,this)">1×1</div>
-            <div class="go" data-cols="2" data-rows="1" onclick="setLayoutPreset(2,1,null,this)">1×2</div>
-            <div class="go" data-cols="3" data-rows="2" onclick="setLayoutPreset(3,2,null,this)">2×3</div>
-            <div class="go" data-cols="1" data-rows="2" onclick="setLayoutPreset(1,2,null,this)">2×1</div>
-            <div class="go" data-cols="2" data-rows="2" onclick="setLayoutPreset(2,2,null,this)">2×2</div>
-            <div class="go" data-cols="3" data-rows="3" onclick="setLayoutPreset(3,3,null,this)">3×3</div>
+            <button class="go active" data-cols="1" data-rows="1" onclick="setLayoutPreset(1,1,null,this)">1×1</button>
+            <button class="go" data-cols="2" data-rows="1" onclick="setLayoutPreset(2,1,null,this)">1×2</button>
+            <button class="go" data-cols="3" data-rows="2" onclick="setLayoutPreset(3,2,null,this)">2×3</button>
+            <button class="go" data-cols="1" data-rows="2" onclick="setLayoutPreset(1,2,null,this)">2×1</button>
+            <button class="go" data-cols="2" data-rows="2" onclick="setLayoutPreset(2,2,null,this)">2×2</button>
+            <button class="go" data-cols="3" data-rows="3" onclick="setLayoutPreset(3,3,null,this)">3×3</button>
           </div>
           <div class="row" id="customLayoutRow" style="margin-top:4px;margin-bottom:0">
             <label class="lbl" style="font-size:12px;color:var(--text-muted)">自定义</label>
@@ -506,10 +503,10 @@
 <div class="modal-bg hidden" id="invModal" onclick="closeInvModal()"><div class="modal" onclick="event.stopPropagation()"><div class="modal-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-pencil"></use></svg> 发票选项</div><div class="modal-body" id="invModalBody"></div><div class="modal-actions"><button class="btn" onclick="closeInvModal()">取消</button><button class="btn btn-primary" onclick="confirmInvModal()">确认</button></div></div></div>
 
 <!-- Print confirm modal -->
-<div class="modal-bg hidden" id="printConfirmModal" onclick="closePrintConfirm()"><div class="modal print-confirm-modal" onclick="event.stopPropagation()"><div class="modal-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-printer"></use></svg> 确认打印</div><div class="modal-body" id="printConfirmBody"></div><div class="modal-actions"><button class="btn" onclick="closePrintConfirm()">取消</button><button class="btn btn-success" id="printConfirmBtn" onclick="confirmPrint()">确认打印</button></div></div></div>
+<div class="modal-bg hidden" id="printConfirmModal" onclick="closePrintConfirm()"><div class="modal print-confirm-modal" onclick="event.stopPropagation()"><div class="modal-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-printer"></use></svg> 确认打印</div><div class="modal-body" id="printConfirmBody"></div><div class="modal-actions"><button class="btn" onclick="closePrintConfirm()">取消</button><button class="btn btn-primary" id="printConfirmBtn" onclick="confirmPrint()">确认打印</button></div></div></div>
 
 <!-- Save PDF range modal -->
-<div class="modal-bg hidden" id="savePdfModal" onclick="closeSavePdfDialog()"><div class="modal print-confirm-modal" onclick="event.stopPropagation()"><div class="modal-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-file-down"></use></svg> 保存为PDF</div><div class="modal-body" id="savePdfBody"></div><div class="modal-actions"><button class="btn" onclick="closeSavePdfDialog()">取消</button><button class="btn btn-warning" id="savePdfConfirmBtn" onclick="confirmSavePdf()">保存</button></div></div></div>
+<div class="modal-bg hidden" id="savePdfModal" onclick="closeSavePdfDialog()"><div class="modal print-confirm-modal" onclick="event.stopPropagation()"><div class="modal-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-file-down"></use></svg> 保存为PDF</div><div class="modal-body" id="savePdfBody"></div><div class="modal-actions"><button class="btn" onclick="closeSavePdfDialog()">取消</button><button class="btn btn-primary" id="savePdfConfirmBtn" onclick="confirmSavePdf()">保存</button></div></div></div>
 
 <!-- Update available modal -->
 <div class="modal-bg hidden" id="summaryModal" onclick="closeSummaryModal()">

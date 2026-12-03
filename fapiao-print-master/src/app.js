@@ -1830,21 +1830,17 @@ function resolveInvoiceType(f) {
   return '发票';
 }
 
-// 统一票种 chip：所有发票类型共用同一形状、按类型配色
-// （专票金 / 普票灰 / 通行费青 / 车票蓝 / 非税紫）；无类型信息（兜底「发票」）
-// 与无法归类的原始串（如「电子发票」）不渲染。缩略图徽章仍留给文件格式
+// 票种使用中性徽标；缺少可归类的票种时省略。缩略图徽章仍显示文件格式。
 function typeChipHtml(f) {
   var t = resolveInvoiceType(f);
   if (!t || t === '发票') return '';
-  var cls = '', label = t, raw = '';
-  if (t === '专票') { cls = ' special'; raw = f.invoiceType || ''; }
-  else if (t === '普票') { raw = f.invoiceType || ''; }
-  else if (t === '通行费发票') { cls = ' toll'; label = '通行费'; raw = f.invoiceType || ''; }
-  else if (t === '非税票据') { cls = ' nontax'; label = '非税'; }
-  else if (t === '医疗收费票据') { cls = ' medical'; label = '医疗'; }
-  else if (f._isTicket) { cls = ' ticket'; } // 车票：sellerName 存标签全文
-  else return '';
-  return '<span class="vat-badge' + cls + '" title="识别到的票种：' + escHtml(raw || t) + '">' + escHtml(label) + '</span>';
+  var label = t, raw = t;
+  if (t === '专票' || t === '普票') raw = f.invoiceType || t;
+  else if (t === '通行费发票') { label = '通行费'; raw = f.invoiceType || t; }
+  else if (t === '非税票据') label = '非税';
+  else if (t === '医疗收费票据') label = '医疗';
+  else if (!f._isTicket) return '';
+  return '<span class="vat-badge" title="识别到的票种：' + escHtml(raw) + '">' + escHtml(label) + '</span>';
 }
 
 // 医疗票附件徽章：同文件 PDF 的收费明细长页已自动排除打印，在汇总页上留痕
@@ -2343,6 +2339,9 @@ function renderFileList() {
     if (i === _activeFileIdx) cls += ' active-item';
     var hidden = isFileHidden(f);
     var hideStyle = hidden ? ' style="display:none"' : '';
+    var check = '<button type="button" class="file-check' + (f.checked ? ' checked' : '') +
+      '" aria-pressed="' + Boolean(f.checked) + '" aria-label="' + escHtml('勾选 ' + f.name) +
+      '" onclick="togCheck(' + i + ')"></button>';
     if (grid) {
       if (f._placeholder) {
         return '<div class="file-item file-card placeholder-item" data-idx="' + i + '"' + hideStyle + '>' +
@@ -2375,7 +2374,7 @@ function renderFileList() {
       }
       return '<div class="' + cls + ' file-card" data-idx="' + i + '"' + hideStyle + ' onclick="clickFileItem(' + i + ',event)" ondblclick="openInvModal(' + i + ')">' +
         '<div class="file-thumb">' + gthumb + '<div class="type-badge">' + gtype + '</div>' +
-        '<div class="file-check ' + (f.checked ? 'checked' : '') + '" onclick="togCheck(' + i + ')"></div>' +
+        check +
         '<div class="card-actions">' + gacts + '</div></div>' +
         '<div class="card-name" title="' + escHtml(f.name) + '">' + escHtml(f.name) + buildClarityBadge(f) + '</div>' +
         gseller +
@@ -2411,8 +2410,7 @@ function renderFileList() {
         : '<button class="ib ocr-btn" onclick="ocrFile(' + i + ')" title="OCR识别">' + uiIcon('scan-text') + '</button>')
       : '';
     var pd = f._printed ? '<span class="printed-dot" title="已打印">✓</span>' : '';
-    // 元徽章按重要性从左到右排：金额 > 份数 > 续页 > 旋转 > 重复 > 文件大小
-    // （.file-meta-left 溢出时裁掉右侧，金额徽章必须靠前，issue #40）
+    // 元徽章按金额、份数、续页、旋转、重复和文件大小排列，空间不足时换行。
     var metaActions = f._loading
       ? '<button class="ib danger" onclick="rmFile(' + i + ')">' + uiIcon('trash') + '</button>'
       : '<div class="file-meta-left">' + pd + ab + cb + mpb + rb + dupb + '<span class="file-size">' + fmtSize(f.size) + '</span></div>' +
@@ -2422,7 +2420,7 @@ function renderFileList() {
         '<button class="ib sort-btn' + (i === S.files.length - 1 ? ' disabled' : '') + '" onclick="moveFile(' + i + ',1)" title="下移">' + uiIcon('arrow-down') + '</button>' +
         ocrBtnHtml + '<button class="ib" onclick="rotFile(' + i + ')" title="旋转90°">' + uiIcon('rotate-cw') + '</button><button class="ib danger" onclick="rmFile(' + i + ')">' + uiIcon('trash') + '</button></div>';
     return '<div class="' + cls + '" data-idx="' + i + '"' + hideStyle + ' onclick="clickFileItem(' + i + ',event)" ondblclick="openInvModal(' + i + ')">' +
-      '<div class="file-check ' + (f.checked ? 'checked' : '') + '" onclick="togCheck(' + i + ')"></div>' +
+      check +
       '<div class="file-thumb">' + thumbContent + '<div class="type-badge">' + typeBadgeText + '</div></div>' +
       '<div class="file-info"><div class="file-name" title="' + escHtml(f.name) + '">' + escHtml(f.name) + buildClarityBadge(f) + '</div>' + sellerRow + '<div class="file-meta">' + metaActions + '</div></div>' +
     '</div>';
@@ -2450,16 +2448,18 @@ function syncFileViewBtn() {
   btn.innerHTML = grid ? ICONS.list : ICONS.grid;
   btn.title = grid ? '切换列表视图' : '切换缩略图视图';
 }
-function toggleCopyMenu() {
-  var menu = document.getElementById('copyMenu');
-  menu.classList.toggle('hidden');
+function setListMenuOpen(id, open) {
+  var menu = document.getElementById(id);
+  var trigger = menu.previousElementSibling;
+  if (!open && menu.contains(document.activeElement)) trigger.focus();
+  menu.classList.toggle('hidden', !open);
+  trigger.setAttribute('aria-expanded', open);
 }
-function toggleSortMenu() {
-  var menu = document.getElementById('sortMenu');
-  menu.classList.toggle('hidden');
+function toggleListMenu(id) {
+  setListMenuOpen(id, document.getElementById(id).classList.contains('hidden'));
 }
 function sortByDate(dir) {
-  document.getElementById('sortMenu').classList.add('hidden');
+  setListMenuOpen('sortMenu', false);
   if (!S.files.length) return;
   var keep = captureSlotSelection();
   S.files.sort(function(a, b) {
@@ -2478,7 +2478,7 @@ function sortByDate(dir) {
 // 按发票类型分组排序（issue #40）：专票归一堆、普票归一堆，打印按列表顺序分批走。
 // 跨页票整组归堆（取组内最小 rank），组内页序由排序稳定性保持、不拆散
 function sortByType() {
-  document.getElementById('sortMenu').classList.add('hidden');
+  setListMenuOpen('sortMenu', false);
   if (!S.files.length) return;
   var keep = captureSlotSelection();
   var groupRank = {};
@@ -2518,17 +2518,20 @@ function _parseDate(s) {
 function setAllCopies(e, n) {
   e.stopPropagation();
   var sel = S.files.filter(function(f) { return f.checked; });
-  if (!sel.length) { toast('请先选择发票'); document.getElementById('copyMenu').classList.add('hidden'); return; }
+  setListMenuOpen('copyMenu', false);
+  if (!sel.length) { toast('请先选择发票'); return; }
   var selection = captureSlotSelection();
   sel.forEach(function(f) { f.copies = n; });
-  document.getElementById('copyMenu').classList.add('hidden');
   refreshAfterCopiesChange(selection);
 }
 function togCheck(i) {
   if (S.files[i]._placeholder) return;
+  var selector = '#fileList [data-idx="' + i + '"] .file-check';
+  var restoreFocus = document.activeElement.matches(selector + ':focus-visible');
   var keep = captureSlotSelection();
   S.files[i].checked = !S.files[i].checked;
   reflowAfterListChange(keep);
+  if (restoreFocus) document.querySelector(selector)?.focus({ preventScroll: true });
 }
 
 // =====================================================
@@ -3963,7 +3966,7 @@ function renderQuickLayoutBar() {
     var c = parseInt(q.cols) || 1, r = parseInt(q.rows) || 1;
     html += '<button class="btn btn-sm ql-btn" data-cols="' + c + '" data-rows="' + r + '" onclick="quickLayout(' + c + ',' + r + ')" title="' + r + '行' + c + '列">' + r + '×' + c + '</button>';
   });
-  html += '<button class="btn btn-sm ql-btn ql-custom" onclick="openQuickLayoutManager()" title="管理快捷布局" style="font-size:12px">' + uiIcon('settings') + '</button>';
+  html += '<button class="btn btn-sm ql-btn ql-custom" onclick="openQuickLayoutManager()" title="管理快捷布局">' + uiIcon('settings') + '</button>';
   bar.innerHTML = html;
   syncToolbarHighlight(S.layout.cols, S.layout.rows);
 }
@@ -4614,10 +4617,16 @@ function updatePreview() {
   ];
   if (settings.watermark) output.push('水印');
   document.getElementById('outputValue').textContent = output.join(' · ');
+  document.querySelectorAll('.go, .ql-btn:not(.ql-custom)').forEach(function(button) {
+    button.setAttribute('aria-pressed', button.classList.contains('active'));
+  });
   updatePrintBtn();
 
+  var hasFiles = S.files.some(function(f) { return !f._placeholder; });
+  var offerImportInPreview = !files.length && !hasFiles && !invalidPaper;
+  document.getElementById('emptyAddBtn').hidden = !offerImportInPreview;
+  document.getElementById('addBtn').hidden = offerImportInPreview;
   if (!files.length || invalidPaper) {
-    var hasFiles = S.files.some(function(f) { return !f._placeholder; });
     document.getElementById('emptyTitle').textContent = invalidPaper ? '纸张尺寸无效' : hasFiles ? '暂无可排版票面' : '添加本批票据';
     document.getElementById('emptyHint').textContent = invalidPaper ? '请输入该单位允许范围内的宽度和高度。' : hasFiles
       ? '在左侧勾选有版式的票据。'
@@ -4687,9 +4696,13 @@ function getFitZoom() {
   return Math.round(fitScale * 100);
 }
 function updateZoomDisplay() {
-  var label = document.getElementById('zoomLabel');
-  if (!label) return;
-  label.textContent = S.viewZoom === 0 ? '自适应' : S.viewZoom + '%';
+  var select = document.getElementById('zoomSelect');
+  var value = S.viewZoom === 0 ? 'fit' : String(S.viewZoom);
+  select.value = value;
+  if (select.selectedIndex === -1) {
+    document.getElementById('customZoomOption').textContent = value + '%';
+    select.value = '';
+  }
 }
 function changeZoom(d) {
   var cur = S.viewZoom === 0 ? getFitZoom() : S.viewZoom;
@@ -4704,27 +4717,21 @@ function setZoom(v) {
   else { S.viewZoom = Math.max(10, Math.min(500, parseInt(v) || 100)); }
   updateZoomDisplay();
   updatePreview();
-  document.getElementById('zoomMenu').classList.add('hidden');
-}
-function toggleZoomMenu() {
-  document.getElementById('zoomMenu').classList.toggle('hidden');
 }
 document.addEventListener('click', function(e) {
-  if (!e.target.closest('.copy-ctrl')) {
-    var cm = document.getElementById('copyMenu');
-    if (cm) cm.classList.add('hidden');
-    var sm = document.getElementById('sortMenu');
-    if (sm) sm.classList.add('hidden');
-  }
-  if (!e.target.closest('.zoom-ctrl')) {
-    var zm = document.getElementById('zoomMenu');
-    if (zm) zm.classList.add('hidden');
-  }
+  ['copyMenu', 'sortMenu'].forEach(function(id) {
+    if (!document.getElementById(id).parentElement.contains(e.target)) setListMenuOpen(id, false);
+  });
   var xm = document.getElementById('ctxMenu');
   if (xm && !xm.classList.contains('hidden') && !e.target.closest('#ctxMenu')) xm.classList.add('hidden');
   if (!e.target.closest('#slotCopyMenu') && !e.target.closest('#slotCopiesBtn')) closeSlotCopyMenu();
 });
-function updatePrintBtn() { document.getElementById('printBtn').disabled = !S.files.some(function(f) { return f.checked; }); }
+function updatePrintBtn() {
+  var invalidPaper = document.getElementById('paperSize').value === 'custom' && !hasValidCustomPaper();
+  document.getElementById('printBtn').disabled = invalidPaper || !S.files.some(function(file) {
+    return file.checked && !file._loading && !file._placeholder && !file._xmlInvoice;
+  });
+}
 function updateSummaryBtn() { var btn = document.getElementById('summaryBtn'); if (btn) btn.disabled = !S.files.some(function(f) { return f.checked; }); }
 
 // =====================================================
@@ -5430,6 +5437,12 @@ function resetSettings(scope) {
 document.addEventListener('keydown', function(e) {
   if (document.getElementById('groupPrintDialog').open) return;
   if (e.key === 'Escape') {
+    var menu = e.target.closest('.copy-ctrl')?.querySelector('.copy-menu:not(.hidden)');
+    if (menu && (menu.id === 'copyMenu' || menu.id === 'sortMenu')) {
+      e.preventDefault();
+      setListMenuOpen(menu.id, false);
+      return;
+    }
     var sm = document.getElementById('summaryModal');
     if (!sm.classList.contains('hidden')) {
       e.preventDefault();
