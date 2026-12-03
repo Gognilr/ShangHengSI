@@ -16,7 +16,7 @@
 | V371-D-01 | Windows 汇总入口、底栏和参数抽屉 | Claude Sonnet · high | GPT-6.1 Sol · high | 当前桌面基线 | 两档窗口交互走查 | 已完成（2026-12-03，Codex，[报告](reports/V371-D-01.md)） |
 | V371-D-02 | Windows 打印失败和反馈 | GPT-6.1 Sol · high | Claude Opus · high | D-01 | 普通／分组打印拒绝与重试走查 | 已完成（2026-12-03，Codex，[报告](reports/V371-D-02.md)） |
 | V371-D-03 | Windows 浅深色、控件与字阶 | Claude Sonnet · high | GPT-6.1 Sol · high | D-01、D-02 | 两档窗口浅深色走查 | 已完成（2026-12-03，Codex，[报告](reports/V371-D-03.md)） |
-| V371-D-04 | Windows 任务栏图标 | GPT-6.1 Terra · medium | Claude Sonnet · medium | 当前品牌资产 | 小尺寸图标及原生任务栏确认 | 进行中（Codex，素材已提交，100% 原生已验，125%／150%／200% 待验，[报告](reports/V371-D-04.md)） |
+| V371-D-04 | Windows 任务栏图标 | GPT-6.1 Terra · medium | Claude Sonnet · medium | 当前品牌资产 | 小尺寸图标及原生任务栏确认 | 已完成（2026-12-03，Codex，[报告](reports/V371-D-04.md)） |
 | V371-W-01 | 网页发票清单与排版打印界面 | Claude Sonnet · high | GPT-6.1 Sol · high | 当前网页打印基线 | 真实路由专项与两组 PDF 尺寸核对 | 待办 |
 | V371-Z | 双端复核与 V3.7.1 候选交付 | Claude Opus · high | GPT-6.1 Sol · high | 全部实施卡 | 候选交付，正式发布前确认 | 待办 |
 
@@ -56,7 +56,7 @@
 **文件范围**为 `fapiao-print-master/src-tauri/icons/`，需要新增资源条目时仅调整 `tauri.conf.json` 中已有的图标清单。
 
 - 以纯衡青底、粗白票据轮廓和衡线为方向，针对 **16／24／32 px** 分别校正像素对齐、线宽和留白。大尺寸保持同一主轮廓。交付可维护源文件及现有打包入口使用的 PNG／ICO。
-- 先看实际像素大小的并排对比。原生验收补看浅深色任务栏、启动及固定后的图标，覆盖 Windows **100%、125%、150%、200%** 显示缩放。记录实际验过的组合和候选包版本。
+- 先看实际像素大小的并排对比。原生验收补看浅深色任务栏、启动及固定后的图标。用户于 2026-12-03 确认外观正常，本卡保留 Windows **100%** 实测，**125%、150%、200%** 标准倍率免测。记录实际验过的组合和程序版本。
 
 ### V371-W-01 · 网页发票工作区
 
