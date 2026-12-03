@@ -28,7 +28,10 @@
 </header>
 <div class="main-layout">
   <aside class="sidebar" aria-labelledby="queueHeading">
-    <div class="pane-head"><h2 id="queueHeading">本批票据</h2></div>
+    <div class="pane-head">
+      <h2 id="queueHeading">本批票据</h2>
+      <button class="btn btn-sm" id="summaryBtn" onclick="openSummaryModal()" disabled><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-clipboard-list"></use></svg> 票据汇总</button>
+    </div>
     <div class="sidebar-panel" id="panel-files">
       <div class="sidebar-panel-scroll">
         <div class="file-header">
@@ -95,18 +98,12 @@
         </div>
         <div id="fileList"></div>
       </div>
-      <div class="sidebar-panel-footer">
-        <div class="file-summary" id="amountSummary" style="display:none">
-          <span id="amountSummaryText"></span>
-          <button class="ib" id="summaryBtn" onclick="openSummaryModal()" disabled>票据汇总</button>
-        </div>
-      </div>
     </div>
 
   </aside>
 
   <main class="main-area" aria-labelledby="previewHeading">
-    <div class="preview-head"><h2 id="previewHeading">纸张预览</h2><span id="previewPaper"></span></div>
+    <div class="preview-head"><h2 id="previewHeading">纸张预览</h2><span class="preview-paper"><span id="previewPaperType"></span> <span id="previewPaper"></span> <span id="previewPaperDirection"></span></span></div>
     <div class="toolbar" aria-label="预览工具">
       <div class="toolbar-group view-tools"><span>预览缩放</span>
         <button class="btn btn-sm btn-icon" onclick="changeZoom(-5)" title="缩小 (Ctrl+−)" style="font-size:16px;font-weight:700" aria-label="缩小 (Ctrl+−)"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-minus"></use></svg></button>
@@ -152,6 +149,12 @@
       </div>
     </div>
 
+  </main>
+
+  <footer class="workspace-footer">
+    <div class="file-summary" id="amountSummary">
+      <span id="amountSummaryText"></span>
+    </div>
     <div class="page-nav" id="pageNav" style="display:none">
       <button class="btn btn-sm btn-icon" onclick="prevPage()" id="prevBtn" aria-label="上一页" disabled><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-chevron-left"></use></svg></button>
       <div class="page-dots" id="pageDots"></div>
@@ -167,8 +170,9 @@
       <div id="stPaper">A4</div>
       <div style="margin-left:auto" id="stVersion"></div>
     </div>
-  </main>
-  <aside class="parameters" id="parameters" aria-labelledby="paramsHeading">
+
+  </footer>
+  <aside class="parameters" id="parameters" aria-labelledby="paramsHeading" hidden>
     <div class="pane-head"><h2 id="paramsHeading">打印参数</h2><button class="btn btn-sm params-toggle" id="paramsClose" onclick="toggleParameters(false)"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-panel-right"></use></svg> 收起</button></div>
     <nav class="sidebar-tabs" aria-label="打印参数与设置">
       <button class="sidebar-tab active" aria-pressed="true" data-panel="settings" onclick="switchTab('settings')">纸张与排版</button>
@@ -177,15 +181,15 @@
     </nav>
     <div class="sidebar-panel" id="panel-settings">
       <div class="sidebar-panel-scroll">
-        <div class="sec">
-          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-file-text"></use></svg> 纸张设置</div>
+        <details class="sec parameter-section" open>
+          <summary class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-file-text"></use></svg> 纸张设置 <span class="section-value" id="paperSettingsValue"></span></summary>
           <div class="row"><label class="lbl">规格</label><div class="ctrl"><select id="paperSize" onchange="onPaperChange()"><option value="A4">A4 (210×297mm)</option><option value="A5">A5 (148×210mm)</option><option value="B5">B5 (176×250mm)</option><option value="letter">Letter</option><option value="legal">Legal</option><option value="custom">自定义</option></select></div></div>
           <div class="row"><label class="lbl">单位</label><div class="ctrl"><select id="paperUnit" onchange="onPaperUnitChange()" title="尺寸显示与自定义输入的单位；像素按 300 DPI 换算（与打印渲染一致）"><option value="mm">毫米 (mm)</option><option value="px">像素 (px / 300DPI)</option></select></div></div>
           <div id="customPaperRow" class="row" style="display:none"><label class="lbl" id="customPaperUnit">mm</label><div class="ctrl"><input type="number" id="customW" aria-label="纸张宽度" title="纸张宽度" value="210" min="10" step="1" style="width:60px" onchange="onCustomPaperChange()"> × <input type="number" id="customH" aria-label="纸张高度" title="纸张高度" value="297" min="10" step="1" style="width:60px" onchange="onCustomPaperChange()"></div></div>
           <div class="row"><label class="lbl">方向</label><div class="ctrl"><select id="orientation" onchange="updatePreview();syncLayoutHighlight()"><option value="portrait">纵向</option><option value="landscape" selected>横向</option></select></div></div>
-        </div>
-        <div class="sec">
-          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-layout-grid"></use></svg> 版面布局</div>
+        </details>
+        <details class="sec parameter-section" open>
+          <summary class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-layout-grid"></use></svg> 版面布局 <span class="section-value" id="pageLayoutValue"></span></summary>
           <div class="grid-sel" id="gridSel" style="grid-template-columns:repeat(3,1fr)">
             <div class="go active" data-cols="1" data-rows="1" onclick="setLayoutPreset(1,1,null,this)">1×1</div>
             <div class="go" data-cols="2" data-rows="1" onclick="setLayoutPreset(2,1,null,this)">1×2</div>
@@ -240,7 +244,67 @@
             <div class="row"><label class="lbl">常用</label><div class="ctrl photo-count-presets" id="photoCountPresets"></div></div>
             <div id="photoModeHint" class="hint"></div>
           </div>
-        </div>
+        </details>
+        <details class="parameter-section parameter-group">
+          <summary class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-ruler"></use></svg> 边距与间距 <span class="section-value" id="spacingValue"></span></summary>
+          <div class="sec" id="marginSec">
+            <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-ruler"></use></svg> 边距 (mm)</div>
+            <div class="row"><label class="lbl">上</label><div class="rr ctrl"><input type="range" id="marginTop" min="0" max="30" value="5" oninput="syncSlider(this,'marginTopN');updatePreview()"><input type="number" id="marginTopN" min="0" max="30" value="5" onchange="syncRange(this,'marginTop');updatePreview()"></div></div>
+            <div class="row"><label class="lbl">下</label><div class="rr ctrl"><input type="range" id="marginBottom" min="0" max="30" value="5" oninput="syncSlider(this,'marginBottomN');updatePreview()"><input type="number" id="marginBottomN" min="0" max="30" value="5" onchange="syncRange(this,'marginBottom');updatePreview()"></div></div>
+            <div class="row"><label class="lbl">左</label><div class="rr ctrl"><input type="range" id="marginLeft" min="0" max="30" value="5" oninput="syncSlider(this,'marginLeftN');updatePreview()"><input type="number" id="marginLeftN" min="0" max="30" value="5" onchange="syncRange(this,'marginLeft');updatePreview()"></div></div>
+            <div class="row"><label class="lbl">右</label><div class="rr ctrl"><input type="range" id="marginRight" min="0" max="30" value="5" oninput="syncSlider(this,'marginRightN');updatePreview()"><input type="number" id="marginRightN" min="0" max="30" value="5" onchange="syncRange(this,'marginRight');updatePreview()"></div></div>
+            <div style="display:flex;gap:6px;margin-top:6px">
+              <button class="btn btn-sm" style="flex:1" onclick="setMP(10,10,10,10)">10mm</button>
+              <button class="btn btn-sm" style="flex:1" onclick="setMP(5,5,5,5)">5mm</button>
+              <button class="btn btn-sm" style="flex:1" onclick="setMP(0,0,0,0)">0</button>
+            </div>
+          </div>
+          <div class="sec" id="gapSec">
+            <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-move-horizontal"></use></svg> 间距 (mm)</div>
+            <div class="row"><label class="lbl">列间距</label><div class="rr ctrl"><input type="range" id="gapH" min="0" max="20" value="3" oninput="syncSlider(this,'gapHN');updatePreview()"><input type="number" id="gapHN" min="0" max="20" value="3" onchange="syncRange(this,'gapH');updatePreview()"></div></div>
+            <div class="row"><label class="lbl">行间距</label><div class="rr ctrl"><input type="range" id="gapV" min="0" max="20" value="3" oninput="syncSlider(this,'gapVN');updatePreview()"><input type="number" id="gapVN" min="0" max="20" value="3" onchange="syncRange(this,'gapV');updatePreview()"></div></div>
+          </div>
+        </details>
+        <details class="parameter-section parameter-group">
+          <summary class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-scan"></use></svg> 输出细节 <span class="section-value" id="outputValue"></span></summary>
+          <div class="sec">
+            <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-scan"></use></svg> 缩放模式</div>
+            <div class="row"><label class="lbl">模式</label><div class="ctrl"><select id="fitMode" onchange="onFitChange()"><option value="fit">自适应</option><option value="fill">拉伸填充</option><option value="original">原始大小</option><option value="custom">自定义 %</option></select></div></div>
+            <div id="customScaleRow" class="row" style="display:none"><label class="lbl">%</label><div class="rr ctrl"><input type="range" id="customScale" min="20" max="200" value="100" oninput="syncSlider(this,'customScaleN');updatePreview()"><input type="number" id="customScaleN" min="20" max="200" value="100" onchange="syncRange(this,'customScale');updatePreview()"></div></div>
+          </div>
+          <div class="sec">
+            <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-rotate-cw"></use></svg> 旋转</div>
+            <div class="row"><label class="lbl">全局</label><div class="ctrl"><select id="globalRotation" onchange="updatePreview()"><option value="0">不旋转</option><option value="90">顺时针 90°</option><option value="180">180°</option><option value="270">逆时针 90°</option><option value="auto">自动适配</option></select></div></div>
+          </div>
+          <div class="sec">
+            <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-scissors"></use></svg> 辅助选项</div>
+            <div class="trow" id="cutlineRow"><label class="tlbl">裁切线</label><button class="tgl on" id="toggleCutline" onclick="toggleFeature('cutline',this)"></button></div>
+            <div class="trow"><label class="tlbl">编号</label><button class="tgl" id="toggleNumber" onclick="toggleFeature('number',this)"></button></div>
+            <div class="trow" id="copyBadgeRow"><label class="tlbl">副本标记</label><button class="tgl" id="toggleCopyBadge" onclick="toggleFeature('copyBadge',this)"></button></div>
+            <div class="trow"><label class="tlbl">边框</label><button class="tgl" id="toggleBorder" onclick="toggleFeature('border',this)"></button></div>
+            <div class="trow"><label class="tlbl">裁剪白边</label><button class="tgl" id="toggleTrimWhite" onclick="toggleFeature('trimWhite',this)"></button></div>
+            <div id="trimPadOpts" style="display:none;margin:-2px 0 8px 0">
+              <div class="row" style="margin-bottom:0">
+                <label class="lbl">留边</label>
+                <div class="ctrl">
+                  <input type="number" id="trimPad" value="3" min="0" max="60" step="1" style="width:64px;text-align:center" title="裁剪时向外保留的像素数（0–60，@300dpi 60px ≈ 5mm）" onchange="setTrimPad(this.value)">
+                  <span style="color:var(--text-muted);font-size:12px;white-space:nowrap">px（0–60）</span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="sec">
+            <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-pen-line"></use></svg> 水印</div>
+            <div class="trow"><label class="tlbl">启用水印</label><button class="tgl" id="toggleWatermark" onclick="toggleFeature('watermark',this)"></button></div>
+            <div id="wmOpts" style="display:none">
+              <div class="row"><label class="lbl">文字</label><div class="ctrl"><input type="text" id="wmText" value="已打印" onchange="updatePreview()"></div></div>
+              <div class="row"><label class="lbl">透明度</label><div class="rr ctrl"><input type="range" id="wmOpacity" min="5" max="80" value="20" oninput="syncSlider(this,'wmOpacityN');updatePreview()"><input type="number" id="wmOpacityN" min="5" max="80" value="20" onchange="syncRange(this,'wmOpacity');updatePreview()"></div></div>
+              <div class="row"><label class="lbl">颜色</label><div class="ctrl"><input type="color" id="wmColor" value="#ff0000" onchange="updatePreview()" style="width:100%;height:28px;padding:2px;cursor:pointer;border:1px solid var(--border);border-radius:4px"></div></div>
+              <div class="row"><label class="lbl">角度</label><div class="rr ctrl"><input type="range" id="wmAngle" min="-90" max="90" value="-30" oninput="syncSlider(this,'wmAngleN');updatePreview()"><input type="number" id="wmAngleN" min="-90" max="90" value="-30" onchange="syncRange(this,'wmAngle');updatePreview()"></div></div>
+              <div class="row"><label class="lbl">字号mm</label><div class="rr ctrl"><input type="range" id="wmSize" min="5" max="50" value="15" oninput="syncSlider(this,'wmSizeN');updatePreview()"><input type="number" id="wmSizeN" min="5" max="50" value="15" onchange="syncRange(this,'wmSize');updatePreview()"></div></div>
+            </div>
+          </div>
+        </details>
         <div class="sec" id="quickLayoutSec">
           <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-layout-grid"></use></svg> 快捷布局</div>
           <div class="row">
@@ -251,60 +315,6 @@
           </div>
           <div id="quickLayoutList"></div>
           <button class="btn btn-sm" style="width:100%;margin-top:6px" onclick="addQuickLayout()">＋ 添加布局</button>
-        </div>
-        <div class="sec" id="marginSec">
-          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-ruler"></use></svg> 边距 (mm)</div>
-          <div class="row"><label class="lbl">上</label><div class="rr ctrl"><input type="range" id="marginTop" min="0" max="30" value="5" oninput="syncSlider(this,'marginTopN');updatePreview()"><input type="number" id="marginTopN" min="0" max="30" value="5" onchange="syncRange(this,'marginTop');updatePreview()"></div></div>
-          <div class="row"><label class="lbl">下</label><div class="rr ctrl"><input type="range" id="marginBottom" min="0" max="30" value="5" oninput="syncSlider(this,'marginBottomN');updatePreview()"><input type="number" id="marginBottomN" min="0" max="30" value="5" onchange="syncRange(this,'marginBottom');updatePreview()"></div></div>
-          <div class="row"><label class="lbl">左</label><div class="rr ctrl"><input type="range" id="marginLeft" min="0" max="30" value="5" oninput="syncSlider(this,'marginLeftN');updatePreview()"><input type="number" id="marginLeftN" min="0" max="30" value="5" onchange="syncRange(this,'marginLeft');updatePreview()"></div></div>
-          <div class="row"><label class="lbl">右</label><div class="rr ctrl"><input type="range" id="marginRight" min="0" max="30" value="5" oninput="syncSlider(this,'marginRightN');updatePreview()"><input type="number" id="marginRightN" min="0" max="30" value="5" onchange="syncRange(this,'marginRight');updatePreview()"></div></div>
-          <div style="display:flex;gap:6px;margin-top:6px">
-            <button class="btn btn-sm" style="flex:1" onclick="setMP(10,10,10,10)">10mm</button>
-            <button class="btn btn-sm" style="flex:1" onclick="setMP(5,5,5,5)">5mm</button>
-            <button class="btn btn-sm" style="flex:1" onclick="setMP(0,0,0,0)">0</button>
-          </div>
-        </div>
-        <div class="sec" id="gapSec">
-          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-move-horizontal"></use></svg> 间距 (mm)</div>
-          <div class="row"><label class="lbl">列间距</label><div class="rr ctrl"><input type="range" id="gapH" min="0" max="20" value="3" oninput="syncSlider(this,'gapHN');updatePreview()"><input type="number" id="gapHN" min="0" max="20" value="3" onchange="syncRange(this,'gapH');updatePreview()"></div></div>
-          <div class="row"><label class="lbl">行间距</label><div class="rr ctrl"><input type="range" id="gapV" min="0" max="20" value="3" oninput="syncSlider(this,'gapVN');updatePreview()"><input type="number" id="gapVN" min="0" max="20" value="3" onchange="syncRange(this,'gapV');updatePreview()"></div></div>
-        </div>
-        <div class="sec">
-          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-scan"></use></svg> 缩放模式</div>
-          <div class="row"><label class="lbl">模式</label><div class="ctrl"><select id="fitMode" onchange="onFitChange()"><option value="fit">自适应</option><option value="fill">拉伸填充</option><option value="original">原始大小</option><option value="custom">自定义 %</option></select></div></div>
-          <div id="customScaleRow" class="row" style="display:none"><label class="lbl">%</label><div class="rr ctrl"><input type="range" id="customScale" min="20" max="200" value="100" oninput="syncSlider(this,'customScaleN');updatePreview()"><input type="number" id="customScaleN" min="20" max="200" value="100" onchange="syncRange(this,'customScale');updatePreview()"></div></div>
-        </div>
-        <div class="sec">
-          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-rotate-cw"></use></svg> 旋转</div>
-          <div class="row"><label class="lbl">全局</label><div class="ctrl"><select id="globalRotation" onchange="updatePreview()"><option value="0">不旋转</option><option value="90">顺时针 90°</option><option value="180">180°</option><option value="270">逆时针 90°</option><option value="auto">自动适配</option></select></div></div>
-        </div>
-        <div class="sec">
-          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-scissors"></use></svg> 辅助选项</div>
-          <div class="trow" id="cutlineRow"><label class="tlbl">裁切线</label><button class="tgl on" id="toggleCutline" onclick="toggleFeature('cutline',this)"></button></div>
-          <div class="trow"><label class="tlbl">编号</label><button class="tgl" id="toggleNumber" onclick="toggleFeature('number',this)"></button></div>
-          <div class="trow" id="copyBadgeRow"><label class="tlbl">副本标记</label><button class="tgl" id="toggleCopyBadge" onclick="toggleFeature('copyBadge',this)"></button></div>
-          <div class="trow"><label class="tlbl">边框</label><button class="tgl" id="toggleBorder" onclick="toggleFeature('border',this)"></button></div>
-          <div class="trow"><label class="tlbl">裁剪白边</label><button class="tgl" id="toggleTrimWhite" onclick="toggleFeature('trimWhite',this)"></button></div>
-          <div id="trimPadOpts" style="display:none;margin:-2px 0 8px 0">
-            <div class="row" style="margin-bottom:0">
-              <label class="lbl">留边</label>
-              <div class="ctrl">
-                <input type="number" id="trimPad" value="3" min="0" max="60" step="1" style="width:64px;text-align:center" title="裁剪时向外保留的像素数（0–60，@300dpi 60px ≈ 5mm）" onchange="setTrimPad(this.value)">
-                <span style="color:var(--text-muted);font-size:12px;white-space:nowrap">px（0–60）</span>
-              </div>
-            </div>
-          </div>
-        </div>
-        <div class="sec">
-          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-pen-line"></use></svg> 水印</div>
-          <div class="trow"><label class="tlbl">启用水印</label><button class="tgl" id="toggleWatermark" onclick="toggleFeature('watermark',this)"></button></div>
-          <div id="wmOpts" style="display:none">
-            <div class="row"><label class="lbl">文字</label><div class="ctrl"><input type="text" id="wmText" value="已打印" onchange="updatePreview()"></div></div>
-            <div class="row"><label class="lbl">透明度</label><div class="rr ctrl"><input type="range" id="wmOpacity" min="5" max="80" value="20" oninput="syncSlider(this,'wmOpacityN');updatePreview()"><input type="number" id="wmOpacityN" min="5" max="80" value="20" onchange="syncRange(this,'wmOpacity');updatePreview()"></div></div>
-            <div class="row"><label class="lbl">颜色</label><div class="ctrl"><input type="color" id="wmColor" value="#ff0000" onchange="updatePreview()" style="width:100%;height:28px;padding:2px;cursor:pointer;border:1px solid var(--border);border-radius:4px"></div></div>
-            <div class="row"><label class="lbl">角度</label><div class="rr ctrl"><input type="range" id="wmAngle" min="-90" max="90" value="-30" oninput="syncSlider(this,'wmAngleN');updatePreview()"><input type="number" id="wmAngleN" min="-90" max="90" value="-30" onchange="syncRange(this,'wmAngle');updatePreview()"></div></div>
-            <div class="row"><label class="lbl">字号mm</label><div class="rr ctrl"><input type="range" id="wmSize" min="5" max="50" value="15" oninput="syncSlider(this,'wmSizeN');updatePreview()"><input type="number" id="wmSizeN" min="5" max="50" value="15" onchange="syncRange(this,'wmSize');updatePreview()"></div></div>
-          </div>
         </div>
         <div class="sec adj-section">
           <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-crosshair"></use></svg> 单票调整</div>

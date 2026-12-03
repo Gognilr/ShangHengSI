@@ -238,7 +238,7 @@ async function run() {
 
   if (process.argv.includes('--workspace')) {
     for (const width of [960, 1280]) {
-      await cdp('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: false });
+      await cdp('Emulation.setDeviceMetricsOverride', { width, height: width === 960 ? 600 : 800, deviceScaleFactor: 1, mobile: false });
       const page = await evaluate(async width => {
         var byId = id => document.getElementById(id);
         var visible = el => el.getClientRects().length > 0;
@@ -352,7 +352,7 @@ async function run() {
         return data;
       }, width);
       equal(page, {
-        chooserOpened: 1, imported: 2, drawerStartsClosed: width === 960, drawerToggle: width === 960,
+        chooserOpened: 1, imported: 2, drawerStartsClosed: width === 960, drawerToggle: true,
         panes: [true, true, true, true, true],
         documentWidth: width, paper: '210 × 297 mm', uncheckedLocation: [true, false, -1],
         multiselect: [0, 1], layoutCopies: [2, 2], jobCopies: 3, confirm: true,
@@ -393,7 +393,7 @@ async function run() {
       document.getElementById('previewPaper').textContent
     ]), ['A5', 'portrait', 'confirm', true, 0, null, '148 × 210 mm'], '重载旧设置');
     await cdp('Browser.close');
-    console.log('PASS: ' + checks + ' workspace checks (960 / 1280)');
+    console.log('PASS: ' + checks + ' workspace checks (960x600 / 1280x800)');
     return;
   }
 

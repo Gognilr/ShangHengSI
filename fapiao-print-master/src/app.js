@@ -2316,9 +2316,8 @@ function renderFileList() {
   document.getElementById('fileCount').textContent = realCount + ' 张，已选 ' + sel;
   syncSelectAllBtn();
   syncDeleteBtn();
-  var summaryEl = document.getElementById('amountSummary');
-  if (!S.files.length) { list.innerHTML = ''; if (summaryEl) summaryEl.style.display = 'none'; updateAmountSummary(); return; }
-  if (summaryEl) summaryEl.style.display = 'flex';
+  updateSummaryBtn();
+  if (!S.files.length) { list.innerHTML = ''; updateAmountSummary(); return; }
 
   // Snapshot and clear new-file IDs so animation only plays once
   var currentNewIds = _newFileIds;
@@ -3086,8 +3085,7 @@ function showListDragHint() {
 // Amount statistics
 function updateAmountSummary() {
   rebuildPdfInvoiceGroups();
-  var el = document.getElementById('amountSummary');
-  if (!el) return;
+  var textEl = document.getElementById('amountSummaryText');
   // 跨页发票只计合计页金额（issue #40），非合计页不参与统计与已识别计数
   var checked = S.files.filter(function(f) { return f.checked && !isMultiPageDetail(f); });
   var taxTotal = checked.reduce(function(s, f) { return s + (f.amountTax || 0); }, 0);
@@ -3096,14 +3094,8 @@ function updateAmountSummary() {
   var withAmt = checked.filter(function(f) { return (f.amountTax || f.amountNoTax) > 0; }).length;
   var warnAmt = checked.filter(function(f) { return f._amtValidationFail; }).length;
 
-  // Container visibility: show when files exist, hide when empty
-  // (renderFileList handles the initial show/hide; we only override when truly empty)
-  if (!S.files.length) { el.style.display = 'none'; return; }
-  el.style.display = '';
-
   if (checked.length === 0) {
-    var textEl = document.getElementById('amountSummaryText');
-    if (textEl) textEl.innerHTML = '';
+    textEl.textContent = '';
     return;
   }
 
@@ -3114,9 +3106,9 @@ function updateAmountSummary() {
   var mode = S.amtMode || 'tax';
   var amtHtml = '';
   if (mode === 'tax') {
-    amtHtml = '<span class="amt-total">\u00A5' + taxTotal.toFixed(2) + '</span>';
+    amtHtml = '<span class="amt-total">价税合计 \u00A5' + taxTotal.toFixed(2) + '</span>';
   } else if (mode === 'notax') {
-    amtHtml = '<span class="amt-total">\u00A5' + noTaxTotal.toFixed(2) + '</span>';
+    amtHtml = '<span class="amt-total">不含税 \u00A5' + noTaxTotal.toFixed(2) + '</span>';
   } else {
     var detailLines = '<span>含税 \u00A5' + taxTotal.toFixed(2) + '</span>';
     if (taxAmtTotal > 0) {
@@ -3131,12 +3123,9 @@ function updateAmountSummary() {
     if (f.sellerName) { var n = f.sellerName.trim(); if (sellerNames.indexOf(n) < 0) sellerNames.push(n); }
   });
   var sellerHtml = sellerNames.length > 0
-    ? '<span style="font-size:10px;color:var(--text-muted);margin-left:6px">' + sellerNames.length + '个销售方</span>'
+    ? '<span class="amt-sellers">' + sellerNames.length + ' 个销售方</span>'
     : '';
-  var textEl = document.getElementById('amountSummaryText');
-  if (textEl) textEl.innerHTML = countHtml + amtHtml + sellerHtml;
-
-  // Total amount is already shown in amountSummary (bottom-left), no need to duplicate in statusbar
+  textEl.innerHTML = countHtml + amtHtml + sellerHtml;
 }
 
 // Invoice modal
@@ -4075,19 +4064,37 @@ function onPrinterChange(val) {
   saveSettings();
 }
 var narrowParameters = window.matchMedia('(max-width: 1050px)');
+var wideParametersOpen = true;
+var parametersPane = document.getElementById('parameters');
 
-function toggleParameters(open) {
-  var pane = document.getElementById('parameters');
+function setParametersOpen(show, focusOnOpen) {
   var toggle = document.getElementById('paramsToggle');
-  var wasOpen = pane.classList.contains('drawer-open');
-  var show = narrowParameters.matches && (open === undefined ? !wasOpen : open);
-  pane.classList.toggle('drawer-open', show);
+  var wasOpen = !parametersPane.hidden;
+  parametersPane.hidden = !show;
+  parametersPane.parentElement.classList.toggle('parameters-open', show);
   toggle.setAttribute('aria-expanded', String(show));
-  if (show && !wasOpen) document.getElementById('paramsClose').focus();
-  if (!show && wasOpen && narrowParameters.matches) toggle.focus();
+  if (show && !wasOpen && focusOnOpen) document.getElementById('paramsClose').focus();
+  if (!show && wasOpen) toggle.focus();
 }
 
-narrowParameters.addEventListener('change', function() { toggleParameters(false); });
+function toggleParameters(open) {
+  var show = open === undefined ? parametersPane.hidden : open;
+  if (show === !parametersPane.hidden) return;
+  if (!narrowParameters.matches) wideParametersOpen = show;
+  setParametersOpen(show, true);
+  applyPerSectionLabelWidth();
+  if (!narrowParameters.matches && S.files.length) updatePreview();
+}
+
+setParametersOpen(!narrowParameters.matches);
+narrowParameters.addEventListener('change', function() {
+  setParametersOpen(!narrowParameters.matches && wideParametersOpen);
+  applyPerSectionLabelWidth();
+  if (S.files.length) updatePreview();
+});
+parametersPane.addEventListener('toggle', function(e) {
+  if (e.target.matches('.parameter-section[open]')) applyPerSectionLabelWidth();
+}, true);
 
 function switchTab(n) {
   document.querySelectorAll('.sidebar-tab').forEach(function(t) {
@@ -4096,7 +4103,8 @@ function switchTab(n) {
     t.setAttribute('aria-pressed', String(active));
     document.getElementById('panel-' + t.dataset.panel).classList.toggle('hidden', !active);
   });
-  toggleParameters(true);
+  if (parametersPane.hidden) toggleParameters(true);
+  else applyPerSectionLabelWidth();
   // Lazy-load printers on first visit to print tab
   if (n === 'print' && !_printersLoaded && isTauri && invoke) {
     _printersLoaded = true;
@@ -4572,10 +4580,28 @@ function updatePreview() {
   var ps = document.getElementById('paperSize').value;
   if (ps === 'custom') syncCustomPaperFields();
   var invalidPaper = ps === 'custom' && !hasValidCustomPaper();
-  document.getElementById('stPaper').textContent = (invalidPaper ? '纸张尺寸无效' : paperDisplayLabel(ps)) + ' ' + (document.getElementById('orientation').value === 'portrait' ? '纵' : '横');
+  var paperDirection = document.getElementById('orientation').value === 'landscape' ? '横向' : '纵向';
+  document.getElementById('stPaper').textContent = (invalidPaper ? '纸张尺寸无效' : paperDisplayLabel(ps)) + ' ' + paperDirection.charAt(0);
   var settings = getSettings();
-  document.getElementById('previewPaper').textContent = invalidPaper ? '请检查纸张宽高' :
+  var paperType = PAPER_STANDARD_NAMES[ps] || (ps === 'custom' ? '自定义' : (PAPER[ps] && PAPER[ps].name) || ps);
+  var dimensions = invalidPaper ? '请检查纸张宽高' :
     [settings.paperW, settings.paperH].map(function(mm) { return Number(mm.toFixed(1)); }).join(' × ') + ' mm';
+  document.getElementById('previewPaperType').textContent = paperType;
+  document.getElementById('previewPaper').textContent = dimensions;
+  document.getElementById('previewPaperDirection').textContent = paperDirection;
+  document.getElementById('paperSettingsValue').textContent = [paperType, dimensions, paperDirection].join(' · ');
+  document.getElementById('pageLayoutValue').textContent = settings.pasteMode ? '粘贴单 · ' + stLayoutText : stLayoutText;
+  document.getElementById('spacingValue').textContent = settings.photoMode ? '随相纸布局' : settings.pasteMode ? '随粘贴单布局' :
+    '边距 ' + [settings.marginTop, settings.marginBottom, settings.marginLeft, settings.marginRight].join('/') +
+    ' · 间距 ' + [settings.gapH, settings.gapV].join('/') + ' mm';
+  var fitMode = document.getElementById('fitMode');
+  var rotation = document.getElementById('globalRotation');
+  var output = [
+    fitMode.value === 'custom' ? Math.round(settings.customScale * 100) + '%' : (fitMode.selectedOptions[0]?.text || '自适应'),
+    rotation.selectedOptions[0]?.text || '不旋转',
+  ];
+  if (settings.watermark) output.push('水印');
+  document.getElementById('outputValue').textContent = output.join(' · ');
   updatePrintBtn();
 
   if (!files.length || invalidPaper) {
