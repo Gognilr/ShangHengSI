@@ -85,7 +85,7 @@ async function run() {
         if (args.action === 'save') { exports.push(args); return {saved: true}; }
         if (args.action === 'preview') return {image: 'data:image/png;base64,AAAA'};
         submits.push([args.request.settings.paperW, args.request.settings.paperH, args.copies,
-          args.request.pages.length, args.printerName]);
+          args.request.pages.length, args.printerName, args.forceCustom]);
         if (fail) { fail = false; throw Error('驱动未采用纸型，请核对设置或保存本组 PDF'); }
         return {submitted: true};
       };
@@ -124,11 +124,115 @@ async function run() {
     });
     equal(result, { blockedUnknown: true, order: [['voucher','estimate'],['a4-one','a4-two']],
       imageScale: 'shrink', rejectedDoesNotAdvance: true, waitBeforeNext: true, needsChange: true, done: true,
-      submits: [[240,140,2,2,'虚构设备'],[240,140,2,2,'虚构设备'],[240,140,2,2,'虚构设备'],[210,297,1,2,'虚构设备']],
+      submits: [[240,140,2,2,'虚构设备',true],[240,140,2,2,'虚构设备',true],[240,140,2,2,'虚构设备',true],[210,297,1,2,'虚构设备',false]],
       exported: [[240,140,2]]
     }, '分组顺序、驱动拒绝、首组重打和换纸确认');
     await cdp('Browser.close');
     console.log('PASS: ' + checks + ' paper group flow');
+    return;
+  }
+
+  if (process.argv.includes('--papers')) {
+    const result = await evaluate(async () => {
+      const el = id => document.getElementById(id);
+      const set = (id, value) => {
+        el(id).value = value;
+        el(id).dispatchEvent(new Event('change'));
+      };
+      const dimensions = () => {
+        const s = getSettings();
+        return [s.paperW, s.paperH, el('orientation').value, el('previewPaper').textContent];
+      };
+      const paper = el('paperSize');
+      const label = paper.querySelector('option[value="voucher"]').textContent;
+      set('paperSize', 'voucher');
+      const preset = dimensions();
+      set('paperSize', 'custom');
+      set('customH', '140');
+      set('customW', '240');
+      const custom = dimensions();
+      set('paperUnit', 'px');
+      set('paperUnit', 'mm');
+      const roundTrip = dimensions();
+      set('orientation', 'portrait');
+      const rotated = [...dimensions(), el('customW').value, el('customH').value];
+      set('customW', '');
+      const invalid = [canOutputPaper(), el('previewPaper').textContent];
+      localStorage.setItem('ticketchan-settings', JSON.stringify({paperSize: 'custom', paperUnit: 'mm',
+        orientation: 'landscape', customW: '140', customH: '240'}));
+      loadSettings();
+      updatePreview();
+      const legacy = [...dimensions(), el('customW').value, el('customH').value];
+      const file = createFileObj({id: 'sample', name: '虚构票据.png', type: 'image', ow: 1000, oh: 600,
+        previewUrl: 'data:image/png;base64,AAAA'});
+      S.files = [file];
+      isTauri = true;
+      const calls = [];
+      invoke = async (command, a) => {
+        calls.push([command, a.action, a.request.settings.paperW, a.request.settings.paperH, a.forceCustom]);
+        throw Error('测试设备未采用纸型');
+      };
+      await doPdfiumPrint([file], getSettings());
+      const icons = [...document.querySelectorAll('svg.ui-icon use')];
+      const dangling = icons.map(use => use.getAttribute('href')).filter(href => !document.querySelector(href));
+      return {label, preset, custom, roundTrip, rotated, invalid, legacy, calls,
+        markedPrinted: !!file._printed, dangling,
+        settingsActions: document.querySelectorAll('#panel-prefs button .ui-icon').length};
+    });
+    const landscape = [240, 140, 'landscape', '240 × 140 mm'];
+    equal(result.label, '发票专用纸张 (240 × 140 mm)', '发票纸下拉预设');
+    equal(result.preset, landscape, '预设默认横向');
+    equal(result.custom, landscape, '自定义宽高就是预览宽高');
+    equal(result.roundTrip, landscape, '毫米与像素往返换算');
+    equal(result.rotated, [140, 240, 'portrait', '140 × 240 mm', '140', '240'], '手动切换方向同步宽高');
+    equal(result.invalid, [false, '请检查纸张宽高'], '无效尺寸拦截输出');
+    equal(result.legacy, [...landscape, '240', '140'], '旧设置保留实际纸张宽高');
+    equal([result.calls, result.markedPrinted], [[['invoice_group_output', 'print', 240, 140, true]], false],
+      '套用自定义纸型失败时只尝试一次且不标记已打印');
+    equal(result.dangling, [], '静态和动态图标引用存在');
+    equal(result.settingsActions >= 8, true, '设置区按钮使用线性图标');
+    if (process.env.INVOICE_TEST_EVIDENCE) {
+      await evaluate(() => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 960;
+        canvas.height = 550;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, 960, 550);
+        ctx.fillStyle = '#26334c';
+        ctx.font = '40px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('电子发票 · 虚构样例', 480, 104);
+        ctx.strokeStyle = '#8999ad';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(70, 154, 820, 280);
+        for (const y of [224, 290, 360]) {
+          ctx.beginPath(); ctx.moveTo(70, y); ctx.lineTo(890, y); ctx.stroke();
+        }
+        ctx.font = '25px sans-serif';
+        ['项目　　　　　　　　　　金额', '设计服务　　　　　　　　¥240.00', '合计　　　　　　　　　　¥240.00']
+          .forEach((line, i) => ctx.fillText(line, 480, 200 + i * 71));
+        ctx.font = '22px sans-serif';
+        ctx.fillText('仅供界面走查', 480, 490);
+        S.files[0].previewUrl = canvas.toDataURL();
+        S.files[0].name = '虚构电子发票.png';
+        renderFileList();
+      });
+      await delay(2500);
+      for (const panel of ['settings', 'prefs']) {
+        await evaluate(panel => {
+          switchTab(panel);
+          document.getElementById('paperSize').value = 'voucher';
+          onPaperChange();
+        }, panel);
+        await delay(200);
+        const shot = await cdp('Page.captureScreenshot');
+        fs.writeFileSync(path.join(process.env.INVOICE_TEST_EVIDENCE, 'paper-icons-' + panel + '.png'),
+          Buffer.from(shot.data, 'base64'));
+      }
+    }
+    await cdp('Browser.close');
+    console.log('PASS: ' + checks + ' custom paper and icon checks');
     return;
   }
 

@@ -17,6 +17,7 @@ var _winrtPdfAvailable = true; // Set to false at startup if WinRT PDF component
 // 纸张规格：w/h 为 mm；证件照另带常用像素尺寸（pxW/pxH，证件照按 300DPI，身份证照按 350DPI）
 var PAPER = {
   A4:{w:210,h:297}, A5:{w:148,h:210}, B5:{w:176,h:250}, letter:{w:216,h:279}, legal:{w:216,h:356},
+  voucher:{w:groupPapers.voucher.height,h:groupPapers.voucher.width},
   photoPaper5:{w:89,h:127,name:'5寸相纸',usage:'3R，证件照拼版常用'},
   photoPaper6:{w:102,h:152,name:'6寸相纸',usage:'4R，证件照拼版常用'},
   photoSmall1:{w:22,h:32,name:'小一寸',usage:'驾驶证、部分准考证',pxW:260,pxH:378},
@@ -28,8 +29,8 @@ var PAPER = {
   // 身份证/银行卡实际卡片尺寸（85.6×54mm），只用于相纸模式的照片规格，不进纸张规格
   photoCard:{w:85.6,h:54,name:'身份证',usage:'实际卡片尺寸，可拼 A4 打印'}
 };
-var PAPER_STANDARD = ['A4','A5','B5','letter','legal'];
-var PAPER_STANDARD_NAMES = { A4:'A4', A5:'A5', B5:'B5', letter:'Letter', legal:'Legal' };
+var PAPER_STANDARD = ['A4','A5','B5','letter','legal','voucher'];
+var PAPER_STANDARD_NAMES = { A4:'A4', A5:'A5', B5:'B5', letter:'Letter', legal:'Legal', voucher:'发票专用纸张' };
 var PAPER_PHOTO_PAPER = ['photoPaper5','photoPaper6'];
 var PAPER_PHOTO = ['photoSmall1','photo1','photoBig1','photoSmall2','photo2','photoId'];
 var PAPER_PHOTO_SIZES = PAPER_PHOTO.concat(['photoCard']);
@@ -1158,16 +1159,13 @@ var _listDragSuppressClick = false; // 拖拽松手后吞掉浏览器派发的 c
 var _listDragHintShown = false; // 本次会话是否已提示过列表拖拽手势
 
 // 单色 stroke 图标（16 基准，currentColor 跟随按钮色）——JS 动态按钮用
-var ICONS = (function() {
-  var a = 'viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"';
-  return {
-    search: '<svg ' + a + '><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 4 4"/></svg>',
-    grid: '<svg ' + a + '><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg>',
-    list: '<svg ' + a + '><path d="M5.5 4h8M5.5 8h8M5.5 12h8"/><path d="M2 4h.01M2 8h.01M2 12h.01"/></svg>',
-    square: '<svg ' + a + '><rect x="2" y="2" width="12" height="12" rx="2"/></svg>',
-    checkSquare: '<svg ' + a + '><rect x="2" y="2" width="12" height="12" rx="2"/><path d="m5.2 8.2 2 2 3.6-4"/></svg>'
-  };
-})();
+var ICONS = {
+  search: uiIcon('scan-text'),
+  grid: uiIcon('grid-2x2'),
+  list: uiIcon('list'),
+  square: uiIcon('square'),
+  checkSquare: uiIcon('square-check')
+};
 
 function _onOcrTaskDone() {
   _ocrRunning--;
@@ -2341,7 +2339,7 @@ function renderFileList() {
         return '<div class="file-item file-card placeholder-item" data-idx="' + i + '"' + hideStyle + '>' +
           '<div class="file-thumb"><div class="blank-thumb">\u25A6</div></div>' +
           '<div class="card-name">空白占位</div>' +
-          '<div class="card-meta"><button class="ib card-ib danger" onclick="rmFile(' + i + ')" title="删除空白占位">\u2715</button></div></div>';
+          '<div class="card-meta"><button class="ib card-ib danger" onclick="rmFile(' + i + ')" title="删除空白占位">' + uiIcon('trash') + '</button></div></div>';
       }
       var gcb = f.copies > 1 ? '<span class="copy-badge">' + f.copies + '\u4efd</span>' : '';
       var gmpb = buildMultiPageBadge(f);
@@ -2356,15 +2354,15 @@ function renderFileList() {
       var gtype = f.type === 'jpeg' ? 'jpg' : escHtml(f.type);
       var gacts = '';
       if (!f._loading) {
-        gacts = '<button class="ib card-ib' + (i === 0 ? ' disabled' : '') + '" onclick="moveFile(' + i + ',-1)" title="上移">\u25B2</button>' +
-          '<button class="ib card-ib' + (i === S.files.length - 1 ? ' disabled' : '') + '" onclick="moveFile(' + i + ',1)" title="下移">\u25BC</button>' +
+        gacts = '<button class="ib card-ib' + (i === 0 ? ' disabled' : '') + '" onclick="moveFile(' + i + ',-1)" title="上移">' + uiIcon('arrow-up') + '</button>' +
+          '<button class="ib card-ib' + (i === S.files.length - 1 ? ' disabled' : '') + '" onclick="moveFile(' + i + ',1)" title="下移">' + uiIcon('arrow-down') + '</button>' +
           (hasOcr && canOcrFile(f) ? (f._ocrPending
             ? '<button class="ib card-ib ocr-btn" disabled title="识别中"><span class="ocr-spinner"></span></button>'
-            : '<button class="ib card-ib ocr-btn" onclick="ocrFile(' + i + ')" title="OCR识别">\uD83D\uDD0D</button>') : '') +
-          '<button class="ib card-ib" onclick="rotFile(' + i + ')" title="旋转90°">\u21BB</button>' +
-          '<button class="ib card-ib danger" onclick="rmFile(' + i + ')" title="删除">\u2715</button>';
+            : '<button class="ib card-ib ocr-btn" onclick="ocrFile(' + i + ')" title="OCR识别">' + uiIcon('scan-text') + '</button>') : '') +
+          '<button class="ib card-ib" onclick="rotFile(' + i + ')" title="旋转90°">' + uiIcon('rotate-cw') + '</button>' +
+          '<button class="ib card-ib danger" onclick="rmFile(' + i + ')" title="删除">' + uiIcon('trash') + '</button>';
       } else {
-        gacts = '<button class="ib card-ib danger" onclick="rmFile(' + i + ')" title="删除">\u2715</button>';
+        gacts = '<button class="ib card-ib danger" onclick="rmFile(' + i + ')" title="删除">' + uiIcon('trash') + '</button>';
       }
       return '<div class="' + cls + ' file-card" data-idx="' + i + '"' + hideStyle + ' onclick="clickFileItem(' + i + ',event)" ondblclick="openInvModal(' + i + ')">' +
         '<div class="file-thumb">' + gthumb + '<div class="type-badge">' + gtype + '</div>' +
@@ -2378,9 +2376,9 @@ function renderFileList() {
       var pMeta = '<div class="file-meta-left"><span class="blank-badge">空白</span></div>' +
         '<div class="file-meta-sep"></div>' +
         '<div class="file-meta-right">' +
-        '<button class="ib sort-btn' + (i === 0 ? ' disabled' : '') + '" onclick="moveFile(' + i + ',-1)" title="上移">\u25B2</button>' +
-        '<button class="ib sort-btn' + (i === S.files.length - 1 ? ' disabled' : '') + '" onclick="moveFile(' + i + ',1)" title="下移">\u25BC</button>' +
-        '<button class="ib danger" onclick="rmFile(' + i + ')" title="删除空白占位">\u2715</button></div>';
+        '<button class="ib sort-btn' + (i === 0 ? ' disabled' : '') + '" onclick="moveFile(' + i + ',-1)" title="上移">' + uiIcon('arrow-up') + '</button>' +
+        '<button class="ib sort-btn' + (i === S.files.length - 1 ? ' disabled' : '') + '" onclick="moveFile(' + i + ',1)" title="下移">' + uiIcon('arrow-down') + '</button>' +
+        '<button class="ib danger" onclick="rmFile(' + i + ')" title="删除空白占位">' + uiIcon('trash') + '</button></div>';
       return '<div class="file-item placeholder-item" data-idx="' + i + '"' + hideStyle + '>' +
         '<div class="file-check disabled"></div>' +
         '<div class="file-thumb"><div class="blank-thumb">\u25A6</div></div>' +
@@ -2401,19 +2399,19 @@ function renderFileList() {
     var ocrBtnHtml = hasOcr && canOcrFile(f)
       ? (f._ocrPending
         ? '<button class="ib ocr-btn" disabled title="识别中"><span class="ocr-spinner"></span></button>'
-        : '<button class="ib ocr-btn" onclick="ocrFile(' + i + ')" title="OCR识别">\uD83D\uDD0D</button>')
+        : '<button class="ib ocr-btn" onclick="ocrFile(' + i + ')" title="OCR识别">' + uiIcon('scan-text') + '</button>')
       : '';
     var pd = f._printed ? '<span class="printed-dot" title="已打印">✓</span>' : '';
     // 元徽章按重要性从左到右排：金额 > 份数 > 续页 > 旋转 > 重复 > 文件大小
     // （.file-meta-left 溢出时裁掉右侧，金额徽章必须靠前，issue #40）
     var metaActions = f._loading
-      ? '<button class="ib danger" onclick="rmFile(' + i + ')">\u2715</button>'
+      ? '<button class="ib danger" onclick="rmFile(' + i + ')">' + uiIcon('trash') + '</button>'
       : '<div class="file-meta-left">' + pd + ab + cb + mpb + rb + dupb + '<span class="file-size">' + fmtSize(f.size) + '</span></div>' +
         '<div class="file-meta-sep"></div>' +
         '<div class="file-meta-right">' +
-        '<button class="ib sort-btn' + (i === 0 ? ' disabled' : '') + '" onclick="moveFile(' + i + ',-1)" title="上移">\u25B2</button>' +
-        '<button class="ib sort-btn' + (i === S.files.length - 1 ? ' disabled' : '') + '" onclick="moveFile(' + i + ',1)" title="下移">\u25BC</button>' +
-        ocrBtnHtml + '<button class="ib" onclick="rotFile(' + i + ')" title="旋转90°">\u21BB</button><button class="ib danger" onclick="rmFile(' + i + ')">\u2715</button></div>';
+        '<button class="ib sort-btn' + (i === 0 ? ' disabled' : '') + '" onclick="moveFile(' + i + ',-1)" title="上移">' + uiIcon('arrow-up') + '</button>' +
+        '<button class="ib sort-btn' + (i === S.files.length - 1 ? ' disabled' : '') + '" onclick="moveFile(' + i + ',1)" title="下移">' + uiIcon('arrow-down') + '</button>' +
+        ocrBtnHtml + '<button class="ib" onclick="rotFile(' + i + ')" title="旋转90°">' + uiIcon('rotate-cw') + '</button><button class="ib danger" onclick="rmFile(' + i + ')">' + uiIcon('trash') + '</button></div>';
     return '<div class="' + cls + '" data-idx="' + i + '"' + hideStyle + ' onclick="clickFileItem(' + i + ',event)" ondblclick="openInvModal(' + i + ')">' +
       '<div class="file-check ' + (f.checked ? 'checked' : '') + '" onclick="togCheck(' + i + ')"></div>' +
       '<div class="file-thumb">' + thumbContent + '<div class="type-badge">' + typeBadgeText + '</div></div>' +
@@ -3146,7 +3144,7 @@ function openInvModal(i) {
   if (S.files[i]._loading) return; // Don't open modal for loading placeholders
   S.editIdx = i; var f = S.files[i];
   var ocrText = f._ocrText || '';
-  var ocrHtml = ocrText ? '<div style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px"><div style="display:flex;align-items:center;gap:6px;cursor:pointer;margin-bottom:6px" onclick="this.nextElementSibling.classList.toggle(\'hidden\');this.querySelector(\'.arrow\').textContent=this.nextElementSibling.classList.contains(\'hidden\')?\'▶\':\'▼\'"><span class="arrow" style="font-size:10px;color:var(--text-muted)">▶</span><span style="font-size:12px;font-weight:600;color:var(--accent)">🔍 OCR识别全文</span><span style="font-size:10px;color:var(--text-muted)">(点击展开)</span></div><div class="hidden" style="position:relative"><pre style="margin:0;padding:8px 10px;background:var(--surface2);border-radius:6px;max-height:260px;overflow:auto;white-space:pre-wrap;word-break:break-all;font-size:11px;line-height:1.5;font-family:Consolas,monospace;border:1px solid var(--border)">' + escHtml(ocrText) + '</pre><button class="btn btn-sm" style="position:absolute;top:6px;right:6px;padding:3px 8px;font-size:11px;opacity:0.7" onclick="event.stopPropagation();copyOcrText(this)" title="复制OCR文本">📋 复制</button></div></div>' : '<div style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px;font-size:11px;color:var(--text-muted)">⏳ OCR 全文尚未识别</div>';
+  var ocrHtml = ocrText ? '<div style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px"><div style="display:flex;align-items:center;gap:6px;cursor:pointer;margin-bottom:6px" onclick="this.nextElementSibling.classList.toggle(\'hidden\');this.querySelector(\'.arrow\').textContent=this.nextElementSibling.classList.contains(\'hidden\')?\'▶\':\'▼\'"><span class="arrow" style="font-size:10px;color:var(--text-muted)">▶</span><span style="font-size:12px;font-weight:600;color:var(--accent)">' + uiIcon('scan-text') + ' OCR识别全文</span><span style="font-size:10px;color:var(--text-muted)">(点击展开)</span></div><div class="hidden" style="position:relative"><pre style="margin:0;padding:8px 10px;background:var(--surface2);border-radius:6px;max-height:260px;overflow:auto;white-space:pre-wrap;word-break:break-all;font-size:11px;line-height:1.5;font-family:Consolas,monospace;border:1px solid var(--border)">' + escHtml(ocrText) + '</pre><button class="btn btn-sm" style="position:absolute;top:6px;right:6px;padding:3px 8px;font-size:11px;opacity:0.7" onclick="event.stopPropagation();copyOcrText(this)" title="复制OCR文本">' + uiIcon('copy') + ' 复制</button></div></div>' : '<div style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px;font-size:11px;color:var(--text-muted)">⏳ OCR 全文尚未识别</div>';
   var _fw = 'width:140px;flex:none;text-align:right;font-size:12px';
   var _fwm = _fw + ';font-family:monospace';
   var mRF = function(label, html) { return '<div class="modal-row"><label class="modal-lbl">' + label + '</label><div class="modal-ctrl end">' + html + '</div></div>'; };
@@ -3161,7 +3159,7 @@ function openInvModal(i) {
       typeChipHtml(f) + headMarks +
       '<span style="font-size:11px;color:var(--text-muted);flex-shrink:0">' + headMeta + '</span>' +
     '</div>' +
-    mRF('排版份数', '<button class="btn btn-sm btn-icon" onclick="changeModalCopies(-1)">\u2212</button><input type="number" id="mCopies" value="' + f.copies + '" min="1" max="99" style="width:52px;text-align:center;flex:none"><button class="btn btn-sm btn-icon" onclick="changeModalCopies(1)">+</button>') +
+    mRF('排版份数', '<button class="btn btn-sm btn-icon" onclick="changeModalCopies(-1)">' + uiIcon('minus') + '</button><input type="number" id="mCopies" value="' + f.copies + '" min="1" max="99" style="width:52px;text-align:center;flex:none"><button class="btn btn-sm btn-icon" onclick="changeModalCopies(1)">' + uiIcon('plus') + '</button>') +
     '<div style="font-size:10px;color:var(--text-muted);margin:-6px 0 8px 76px">同一发票在布局中占几个位置</div>' +
     mRF('含税价', '<span style="font-size:14px;font-weight:600;color:var(--success);flex-shrink:0">\u00A5</span><input type="number" id="mAmountTax" value="' + (f.amountTax || '') + '" min="0" step="0.01" placeholder="0.00" style="' + _fw + '">') +
     mRF('不含税', '<span style="font-size:14px;font-weight:600;color:var(--text-muted);flex-shrink:0">\u00A5</span><input type="number" id="mAmountNoTax" value="' + (f.amountNoTax || '') + '" min="0" step="0.01" placeholder="0.00" style="' + _fw + '">') +
@@ -3177,7 +3175,7 @@ function openInvModal(i) {
     mRA('备注', '<input type="text" id="mNote" value="' + escHtml(f.note || '') + '" placeholder="手动备注（汇总表同步）">') +
     mRF('旋转', '<select id="mRot" style="width:140px;flex:none"><option value="0" ' + (f.rotation === 0 ? 'selected' : '') + '>不旋转</option><option value="90" ' + (f.rotation === 90 ? 'selected' : '') + '>90\u00B0</option><option value="180" ' + (f.rotation === 180 ? 'selected' : '') + '>180\u00B0</option><option value="270" ' + (f.rotation === 270 ? 'selected' : '') + '>270\u00B0</option></select>') +
     '<div style="border-top:1px dashed var(--border);margin-top:4px;padding-top:8px">' +
-    '<div style="font-size:11px;font-weight:700;color:var(--text-secondary);margin-bottom:6px">🎯 单票调整</div>' +
+    '<div style="font-size:11px;font-weight:700;color:var(--text-secondary);margin-bottom:6px">' + uiIcon('crosshair') + ' 单票调整</div>' +
     mRF('缩放', '<input type="number" id="mSlotScale" value="' + Math.round((f.slotScale || 1) * 100) + '" min="20" max="500" style="' + _fw + '"><span style="font-size:11px;color:var(--text-muted);width:16px;flex-shrink:0;text-align:left">%</span>') +
     mRF('X偏移', '<input type="number" id="mSlotOffX" value="' + (f.slotOffsetX || 0) + '" min="-50" max="50" step="0.5" style="' + _fw + '"><span style="font-size:11px;color:var(--text-muted);width:16px;flex-shrink:0;text-align:left">mm</span>') +
     mRF('Y偏移', '<input type="number" id="mSlotOffY" value="' + (f.slotOffsetY || 0) + '" min="-50" max="50" step="0.5" style="' + _fw + '"><span style="font-size:11px;color:var(--text-muted);width:16px;flex-shrink:0;text-align:left">mm</span>') +
@@ -3222,8 +3220,8 @@ function copyOcrText(btn) {
   var text = pre.textContent || pre.innerText;
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(text).then(function() {
-      btn.textContent = '✓ 已复制';
-      setTimeout(function() { btn.innerHTML = '📋 复制'; }, 1500);
+      btn.innerHTML = uiIcon('check') + ' 已复制';
+      setTimeout(function() { btn.innerHTML = uiIcon('copy') + ' 复制'; }, 1500);
     }).catch(function() { fallbackCopy(text, btn); });
   } else {
     fallbackCopy(text, btn);
@@ -3233,7 +3231,7 @@ function fallbackCopy(text, btn) {
   var ta = document.createElement('textarea');
   ta.value = text; ta.style.position = 'fixed'; ta.style.left = '-9999px';
   document.body.appendChild(ta); ta.select();
-  try { document.execCommand('copy'); if (btn) { btn.textContent = '✓ 已复制'; setTimeout(function() { btn.innerHTML = '📋 复制'; }, 1500); } else { toast('已复制', 2000); } }
+  try { document.execCommand('copy'); if (btn) { btn.innerHTML = uiIcon('check') + ' 已复制'; setTimeout(function() { btn.innerHTML = uiIcon('copy') + ' 复制'; }, 1500); } else { toast('已复制', 2000); } }
   catch(e) { toast('复制失败'); }
   document.body.removeChild(ta);
 }
@@ -3706,7 +3704,7 @@ function syncEnhanceBtn(f) {
   if (!canEnhanceFile(f)) {
     btn.disabled = true;
     btn.classList.remove('btn-primary');
-    btn.textContent = '✨ 文本增强';
+    btn.innerHTML = uiIcon('wand-sparkles') + ' 文本增强';
     btn.title = '仅支持图片文件（PDF/OFD 内嵌图像暂不支持）';
   } else if (f._enhancing) {
     btn.disabled = true;
@@ -3715,11 +3713,11 @@ function syncEnhanceBtn(f) {
   } else if (f._enhanced) {
     btn.disabled = false;
     btn.classList.add('btn-primary');
-    btn.textContent = '✓ 已增强（点击还原）';
+    btn.innerHTML = uiIcon('check') + ' 已增强（点击还原）';
   } else {
     btn.disabled = false;
     btn.classList.remove('btn-primary');
-    btn.textContent = '✨ 文本增强';
+    btn.innerHTML = uiIcon('wand-sparkles') + ' 文本增强';
     btn.title = '浅色/模糊图片发票：文字加深、边缘锐化（仅作用于图片文件，不影响原文件）';
   }
 }
@@ -3966,7 +3964,7 @@ function renderQuickLayoutBar() {
     var c = parseInt(q.cols) || 1, r = parseInt(q.rows) || 1;
     html += '<button class="btn btn-sm ql-btn" data-cols="' + c + '" data-rows="' + r + '" onclick="quickLayout(' + c + ',' + r + ')" title="' + r + '行' + c + '列">' + r + '×' + c + '</button>';
   });
-  html += '<button class="btn btn-sm ql-btn ql-custom" onclick="openQuickLayoutManager()" title="管理快捷布局" style="font-size:12px">⚙</button>';
+  html += '<button class="btn btn-sm ql-btn ql-custom" onclick="openQuickLayoutManager()" title="管理快捷布局" style="font-size:12px">' + uiIcon('settings') + '</button>';
   bar.innerHTML = html;
   syncToolbarHighlight(S.layout.cols, S.layout.rows);
 }
@@ -3991,9 +3989,9 @@ function renderQuickLayoutList() {
       '<input type="number" min="1" max="10" value="' + r + '" class="ql-in" onchange="updateQuickLayout(' + i + ',\'rows\',this.value)" title="行数">' +
       '<span class="ql-x">×</span>' +
       '<input type="number" min="1" max="10" value="' + c + '" class="ql-in" onchange="updateQuickLayout(' + i + ',\'cols\',this.value)" title="列数">' +
-      '<button class="ib" onclick="moveQuickLayout(' + i + ',-1)" title="上移"' + (i === 0 ? ' disabled' : '') + '>⬆</button>' +
-      '<button class="ib" onclick="moveQuickLayout(' + i + ',1)" title="下移"' + (i === items.length - 1 ? ' disabled' : '') + '>⬇</button>' +
-      '<button class="ib danger" onclick="removeQuickLayout(' + i + ')" title="删除">✕</button>' +
+      '<button class="ib" onclick="moveQuickLayout(' + i + ',-1)" title="上移"' + (i === 0 ? ' disabled' : '') + '>' + uiIcon('arrow-up') + '</button>' +
+      '<button class="ib" onclick="moveQuickLayout(' + i + ',1)" title="下移"' + (i === items.length - 1 ? ' disabled' : '') + '>' + uiIcon('arrow-down') + '</button>' +
+      '<button class="ib danger" onclick="removeQuickLayout(' + i + ')" title="删除">' + uiIcon('trash') + '</button>' +
       '</div>';
   });
   if (!html) html = '<div style="font-size:12px;color:var(--text-muted);padding:4px 0">暂无快捷布局，点击下方添加</div>';
@@ -4123,6 +4121,8 @@ function getPaperOptionText(id) {
   if (!p) return id;
   var px = getPaperPx(p);
   var size = getPaperUnit() === 'px' ? (px.w + '×' + px.h + 'px') : (p.w + '×' + p.h + 'mm');
+  if (id === 'voucher') size = getPaperUnit() === 'px'
+    ? px.h + '×' + px.w + 'px' : p.h + ' × ' + p.w + ' mm';
   if (p.name) return p.name + ' ' + size + '（' + p.usage + '）';
   return (PAPER_STANDARD_NAMES[id] || id) + ' (' + size + ')';
 }
@@ -4157,10 +4157,9 @@ function renderPaperOptions() {
   sel.value = (cur === 'custom' || PAPER[cur]) ? cur : 'A4';
 }
 function paperDisplayLabel(ps) {
-  if (ps === 'custom') {
-    var c = getCustomPaperMm();
-    if (document.getElementById('orientation').value === 'landscape') { var t = c.w; c.w = c.h; c.h = t; }
-    return '自定义 ' + c.w + '×' + c.h + 'mm';
+  if (ps === 'custom' || ps === 'voucher') {
+    var size = getPaperDimensions();
+    return (ps === 'voucher' ? '发票专用纸张' : '自定义') + ' ' + size.w + '×' + size.h + 'mm';
   }
   var p = PAPER[ps];
   if (!p) return ps;
@@ -4172,23 +4171,59 @@ function paperDisplayLabel(ps) {
   }
   return PAPER_STANDARD_NAMES[ps] || ps;
 }
+function customPaperInputs() {
+  return ['customW', 'customH'].map(function(id) { return document.getElementById(id); });
+}
+function hasValidCustomPaper() {
+  return customPaperInputs().every(function(input) {
+    return input.value !== '' && !input.validity.rangeUnderflow && !input.validity.rangeOverflow;
+  });
+}
 function getCustomPaperMm() {
+  var inputs = customPaperInputs();
   var pxMode = getPaperUnit() === 'px';
-  var w = parseFloat(document.getElementById('customW').value);
-  var h = parseFloat(document.getElementById('customH').value);
-  if (!(w > 0)) w = pxMode ? paperMmToPx(210) : 210;
-  if (!(h > 0)) h = pxMode ? paperMmToPx(297) : 297;
-  if (pxMode) return { w: paperPxToMm(w), h: paperPxToMm(h) };
-  return { w: w, h: h };
+  return { w: pxMode ? paperPxToMm(Number(inputs[0].value)) : Number(inputs[0].value),
+    h: pxMode ? paperPxToMm(Number(inputs[1].value)) : Number(inputs[1].value) };
+}
+function getPaperDimensions() {
+  var ps = document.getElementById('paperSize').value;
+  var landscape = document.getElementById('orientation').value === 'landscape';
+  if (ps === 'custom') {
+    if (!hasValidCustomPaper()) return landscape ? { w: 297, h: 210 } : { w: 210, h: 297 };
+    var custom = getCustomPaperMm();
+    var short = Math.min(custom.w, custom.h), long = Math.max(custom.w, custom.h);
+    return landscape ? { w: long, h: short } : { w: short, h: long };
+  }
+  var p = PAPER[ps] || PAPER.A4;
+  return landscape ? { w: p.h, h: p.w } : { w: p.w, h: p.h };
+}
+function onCustomPaperChange() {
+  if (hasValidCustomPaper()) {
+    var size = getCustomPaperMm();
+    if (size.w !== size.h) document.getElementById('orientation').value = size.w > size.h ? 'landscape' : 'portrait';
+  }
+  updatePreview();
+  syncLayoutHighlight();
+}
+function syncCustomPaperFields() {
+  var inputs = customPaperInputs();
+  var landscape = document.getElementById('orientation').value === 'landscape';
+  var width = Number(inputs[0].value), height = Number(inputs[1].value);
+  if (hasValidCustomPaper() && width !== height && (width > height) !== landscape) {
+    var value = inputs[0].value;
+    inputs[0].value = inputs[1].value;
+    inputs[1].value = value;
+  }
 }
 function syncPaperUnitUI() {
   var pxMode = getPaperUnit() === 'px';
   var lbl = document.getElementById('customPaperUnit');
   if (lbl) lbl.textContent = pxMode ? 'px' : 'mm';
   var min = pxMode ? paperMmToPx(10) : 10;
+  var max = pxMode ? paperMmToPx(3276.7) : 3276.7;
   ['customW','customH'].forEach(function(id) {
     var el = document.getElementById(id);
-    if (el) el.min = min;
+    if (el) { el.min = min; el.max = max; el.step = pxMode ? '1' : 'any'; }
   });
 }
 function onPaperUnitChange() {
@@ -4196,10 +4231,8 @@ function onPaperUnitChange() {
   var wEl = document.getElementById('customW');
   var hEl = document.getElementById('customH');
   var w = parseFloat(wEl.value), h = parseFloat(hEl.value);
-  if (w > 0 && h > 0) {
-    wEl.value = toPx ? paperMmToPx(w) : paperPxToMm(w);
-    hEl.value = toPx ? paperMmToPx(h) : paperPxToMm(h);
-  }
+  if (w > 0) wEl.value = toPx ? paperMmToPx(w) : paperPxToMm(w);
+  if (h > 0) hEl.value = toPx ? paperMmToPx(h) : paperPxToMm(h);
   syncPaperUnitUI();
   renderPaperOptions();
   updatePreview();
@@ -4208,12 +4241,14 @@ function onPaperChange() {
   var ps = document.getElementById('paperSize').value;
   var p = PAPER[ps];
   // 证件照/证件预设一律纵向，避免 25×35mm 被横向摆成 35×25mm
+  if (ps === 'voucher') document.getElementById('orientation').value = 'landscape';
   if (p && p.name) {
     var orEl = document.getElementById('orientation');
     if (orEl.value !== 'portrait') { orEl.value = 'portrait'; syncLayoutHighlight(); }
   }
   document.getElementById('customPaperRow').style.display = ps === 'custom' ? 'flex' : 'none';
-  updatePreview();
+  if (ps === 'custom') onCustomPaperChange();
+  else { updatePreview(); syncLayoutHighlight(); }
 }
 
 // =====================================================
@@ -4402,14 +4437,12 @@ function _autoFooterMargin() {
 // =====================================================
 function getSettings() {
   var ps = document.getElementById('paperSize').value;
-  var pw, ph;
-  if (ps === 'custom') { var c = getCustomPaperMm(); pw = c.w; ph = c.h; }
-  else { var p = PAPER[ps] || PAPER.A4; pw = p.w; ph = p.h; }
-  if (document.getElementById('orientation').value === 'landscape') { var tmp = pw; pw = ph; ph = tmp; }
+  var paper = getPaperDimensions();
+  var pw = paper.w, ph = paper.h;
   var photoMode = !!S.feat.photoMode;
   var photoSize = getPhotoSizeMm();
   return {
-    paperW: pw, paperH: ph, cols: S.layout.cols, rows: S.layout.rows,
+    paperW: pw, paperH: ph, customPaper: ps === 'custom' || ps === 'voucher', cols: S.layout.cols, rows: S.layout.rows,
     reimburseMode: !!S.feat.reimburse,
     reimburseHeight: parseFloat(document.getElementById('reimburseHeight').value) || 120,
     // 报销单发票水平对齐：left / center / right（纵向始终贴段顶）
@@ -4537,16 +4570,18 @@ function updatePreview() {
   }
   document.getElementById('stLayout').textContent = stLayoutText;
   var ps = document.getElementById('paperSize').value;
-  document.getElementById('stPaper').textContent = paperDisplayLabel(ps) + ' ' + (document.getElementById('orientation').value === 'portrait' ? '纵' : '横');
+  if (ps === 'custom') syncCustomPaperFields();
+  var invalidPaper = ps === 'custom' && !hasValidCustomPaper();
+  document.getElementById('stPaper').textContent = (invalidPaper ? '纸张尺寸无效' : paperDisplayLabel(ps)) + ' ' + (document.getElementById('orientation').value === 'portrait' ? '纵' : '横');
   var settings = getSettings();
-  document.getElementById('previewPaper').textContent =
+  document.getElementById('previewPaper').textContent = invalidPaper ? '请检查纸张宽高' :
     [settings.paperW, settings.paperH].map(function(mm) { return Number(mm.toFixed(1)); }).join(' × ') + ' mm';
   updatePrintBtn();
 
-  if (!files.length) {
+  if (!files.length || invalidPaper) {
     var hasFiles = S.files.some(function(f) { return !f._placeholder; });
-    document.getElementById('emptyTitle').textContent = hasFiles ? '暂无可排版票面' : '添加本批票据';
-    document.getElementById('emptyHint').textContent = hasFiles
+    document.getElementById('emptyTitle').textContent = invalidPaper ? '纸张尺寸无效' : hasFiles ? '暂无可排版票面' : '添加本批票据';
+    document.getElementById('emptyHint').textContent = invalidPaper ? '请输入该单位允许范围内的宽度和高度。' : hasFiles
       ? '在左侧勾选有版式的票据。'
       : '拖入票据，或选择 PDF、OFD、XML、JPG、PNG、BMP 文件。';
     document.getElementById('emptyState').style.display = 'flex';
@@ -4608,11 +4643,8 @@ function gotoPage(i) { S.currentPage = i; setSelectedSlot(-1); updatePreview(); 
 function getFitZoom() {
   var wrap = document.getElementById('previewWrap');
   if (!wrap) return 100;
-  var ps = document.getElementById('paperSize').value;
-  var pw, ph;
-  if (ps === 'custom') { var c = getCustomPaperMm(); pw = c.w; ph = c.h; }
-  else { var p = PAPER[ps] || PAPER.A4; pw = p.w; ph = p.h; }
-  if (document.getElementById('orientation').value === 'landscape') { var tmp = pw; pw = ph; ph = tmp; }
+  var paper = getPaperDimensions();
+  var pw = paper.w, ph = paper.h;
   var fitScale = Math.min((wrap.clientWidth - 40) / (pw * MM2PX), (wrap.clientHeight - 40) / (ph * MM2PX), 1.2);
   return Math.round(fitScale * 100);
 }
@@ -4667,6 +4699,7 @@ function collectSettings() {
     paperSize: document.getElementById('paperSize').value,
     paperUnit: document.getElementById('paperUnit').value,
     orientation: document.getElementById('orientation').value,
+    customPaperAxes: 'width-height',
     customW: document.getElementById('customW').value,
     customH: document.getElementById('customH').value,
     marginTop: document.getElementById('marginTop').value,
@@ -4827,6 +4860,12 @@ function loadSettings() {
   if (o.orientation) document.getElementById('orientation').value = o.orientation;
   if (o.customW != null) document.getElementById('customW').value = o.customW;
   if (o.customH != null) document.getElementById('customH').value = o.customH;
+  if (o.paperSize === 'custom' && !o.customPaperAxes && hasValidCustomPaper()) {
+    var prior = getCustomPaperMm();
+    var swap = document.getElementById('orientation').value === 'landscape';
+    if (prior.w !== prior.h) document.getElementById('orientation').value =
+      ((prior.w > prior.h) !== swap) ? 'landscape' : 'portrait';
+  }
   var sliders = ['marginTop','marginBottom','marginLeft','marginRight','gapH','gapV','customScale'];
   sliders.forEach(function(id) {
     if (o[id] != null) {

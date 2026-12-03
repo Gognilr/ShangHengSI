@@ -362,12 +362,16 @@ pub fn pdfium_vector_print(
     paper_w_mm: f32,
     paper_h_mm: f32,
     strict_paper: bool,
+    force_custom: bool,
     progress_cb: Option<&dyn Fn(u32, u32)>,
 ) -> Result<crate::pdf_engine::PdfResult, String> {
     if crate::pdf_engine::SHUTTING_DOWN.load(Ordering::SeqCst) {
         return Err("应用正在关闭".to_string());
     }
 
+    if force_custom && [paper_w_mm, paper_h_mm].iter().any(|mm| !(10.0..=3276.7).contains(mm)) {
+        return Err("自定义纸张尺寸超出 Windows 驱动可表示的范围。".into());
+    }
     let pdf_len = pdf_bytes.len();
     if pdf_len > i32::MAX as usize {
         return Err(format!("PDF 文件过大 ({} bytes)，PDFium 不支持超过 2GB", pdf_len));
@@ -408,7 +412,7 @@ pub fn pdfium_vector_print(
         }
     };
 
-    let dev_mode_buf = build_dev_mode(base_devmode.as_deref_mut(), copies, duplex, collate, color_mode, paper_w_mm, paper_h_mm, strict_paper)?;
+    let dev_mode_buf = build_dev_mode(base_devmode.as_deref_mut(), copies, duplex, collate, color_mode, paper_w_mm, paper_h_mm, strict_paper, force_custom)?;
     // 让驱动把改动合并进私有数据（尤其单/双面这类被驱动缓存的选项）
     let dev_mode_buf = merge_devmode_with_driver(printer_name, &dev_mode_buf);
     let dev_mode_ptr = dev_mode_buf.as_ptr() as *const DEVMODEW;
@@ -466,8 +470,9 @@ pub fn pdfium_vector_print(
         let dpi_y = unsafe { GetDeviceCaps(print_dc, LOGPIXELSY) };
         let actual_w = width as f32 * 25.4 / printer_dpi as f32;
         let actual_h = height as f32 * 25.4 / dpi_y as f32;
+        let tolerance = if force_custom { 0.5 } else { 2.0 };
         let accepted = width > 0 && height > 0 && dpi_y > 0
-            && (actual_w - paper_w_mm).abs() <= 2.0 && (actual_h - paper_h_mm).abs() <= 2.0;
+            && (actual_w - paper_w_mm).abs() <= tolerance && (actual_h - paper_h_mm).abs() <= tolerance;
         if !accepted {
             unsafe { let _ = DeleteDC(print_dc); }
             with_pdfium(|funcs| { unsafe { (funcs.close_document)(doc); } Ok(()) })?;
@@ -829,6 +834,7 @@ fn build_dev_mode(
     paper_w_mm: f32,
     paper_h_mm: f32,
     strict_paper: bool,
+    force_custom: bool,
 ) -> Result<Vec<u8>, String> {
     let mut buf = match base {
         Some(b) => b.to_vec(),
@@ -883,7 +889,8 @@ fn build_dev_mode(
             }
         }
 
-        if let Some(paper) = infer_paper_size(paper_w_mm, paper_h_mm) {
+        let standard_paper = if force_custom { None } else { infer_paper_size(paper_w_mm, paper_h_mm) };
+        if let Some(paper) = standard_paper {
             (*dm).Anonymous1.Anonymous1.dmPaperSize = paper as i16;
             (*dm).dmFields |= DM_PAPERSIZE;
             if strict_paper { (*dm).dmFields &= !(DM_PAPERWIDTH | DM_PAPERLENGTH); }

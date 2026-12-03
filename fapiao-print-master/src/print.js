@@ -306,12 +306,23 @@ async function listenPdfProgress() {
  * - PDF reader mode: generate PDF → ShellExecute print via default reader
  * - Direct/SumatraPDF mode: SumatraPDF silent print
  */
+function canOutputPaper() {
+  if (document.getElementById('paperSize').value !== 'custom' || hasValidCustomPaper()) return true;
+  toast('请先填写有效的自定义纸张宽度和高度。');
+  return false;
+}
+
 async function doPrint() {
+  if (!canOutputPaper()) return;
   var files = getActiveFiles();
   if (!files.length) { toast('请先添加发票！'); return; }
   var s = getSettings();
   var printMode = document.getElementById('printMode').value;
 
+  if (s.customPaper && printMode !== 'confirm' && printMode !== 'pdfium') {
+    toast('此纸张请使用 PDFium 或保存 PDF 后在阅读器中选纸。');
+    return;
+  }
   if (printMode === 'confirm') {
     showPrintConfirm(files, s);
   } else if (printMode === 'pdfium') {
@@ -342,7 +353,7 @@ function showPrintConfirm(files, s) {
   }
   var ps = document.getElementById('paperSize').value;
   var orient = document.getElementById('orientation').value === 'portrait' ? '纵向' : '横向';
-  var paper = ps === 'custom' ? (s.paperW + '\u00D7' + s.paperH + 'mm')
+  var paper = ps === 'voucher' ? paperDisplayLabel(ps) : ps === 'custom' ? (s.paperW + '\u00D7' + s.paperH + 'mm')
     : (PAPER[ps] && PAPER[ps].name ? (PAPER[ps].name + ' ' + s.paperW + '\u00D7' + s.paperH + 'mm') : ps.toUpperCase());
   var copies = s.copies || 1;
   var colorMode = document.getElementById('colorMode').value;
@@ -366,7 +377,7 @@ function showPrintConfirm(files, s) {
 
   var engineSelect = '<select id="confirmPrintEngine" style="padding:1px 4px;border-radius:4px;border:1px solid var(--border);background:var(--surface);color:var(--text-primary);font-size:12px">'
     + '<option value="pdfium">PDFium（推荐）</option>'
-    + '<option value="sumatra">SumatraPDF（备用）</option>'
+    + (s.customPaper ? '' : '<option value="sumatra">SumatraPDF（备用）</option>')
     + '</select>';
 
   var html = row('打印机', escHtml(printerName))
@@ -386,13 +397,14 @@ function closePrintConfirm() {
 }
 
 async function confirmPrint() {
+  if (!canOutputPaper()) return;
   closePrintConfirm();
   var files = getActiveFiles();
   var s = getSettings();
   var engineEl = document.getElementById('confirmPrintEngine');
   var engine = engineEl ? engineEl.value : 'pdfium';
 
-  if (engine === 'pdfium') {
+  if (s.customPaper || engine === 'pdfium') {
     await doPdfiumPrint(files, s);
   } else {
     await doSumatraPrint(files, s);
@@ -500,6 +512,22 @@ async function doSumatraPrint(files, s) {
 }
 
 async function doPdfiumPrint(files, s) {
+  if (s.customPaper) {
+    if (!isTauri || !invoke) return fallbackPrint(files, s);
+    showLoading('正在核对纸型并准备打印...');
+    try {
+      var result = await invoke('invoice_group_output', {
+        request: buildLayoutRequest(files, s, null, { forPrint: true }), action: 'print',
+        printerName: s.printerName || null, copies: s.copies || 1, collate: !!s.collate, forceCustom: true
+      });
+      if (!result.submitted) throw Error('未收到打印队列接收确认。');
+      markFilesAsPrinted(files);
+      toast('已提交打印队列。');
+    } catch (err) {
+      toast(String(err) + ' 可核对纸型后重试，或使用「保存 PDF」。');
+    } finally { hideLoading(); }
+    return;
+  }
   if (isTauri && invoke) {
     try {
       var available = await invoke('check_pdfium_available');
@@ -663,6 +691,7 @@ async function doPdfReaderPrint(files, s) {
  * 单页文档无需选择，直接保存。
  */
 function savePdf() {
+  if (!canOutputPaper()) return;
   var files = getActiveFiles();
   if (!files.length) { toast('请先添加发票！'); return; }
   var totalPages = buildPages(files, getSettings()).length;
@@ -719,6 +748,7 @@ function confirmSavePdf() {
 }
 
 async function doSavePdf(fromPage, toPage) {
+  if (!canOutputPaper()) return;
   var files = getActiveFiles();
   if (!files.length) { toast('请先添加发票！'); return; }
   // 页范围属内容参数：切片后 pages 结构变化，缓存（deepEqual）自然失效

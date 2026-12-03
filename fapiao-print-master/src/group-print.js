@@ -269,7 +269,7 @@ async function submitPaperGroup(retry) {
   await runGroupAction(view, async function() {
     var result = await invoke('invoice_group_output', {
       request: group.print, action: 'print', printerName: job.printerName,
-      copies: group.copies, collate: job.collate
+      copies: group.copies, collate: job.collate, forceCustom: group.paper === 'voucher'
     });
     if (!result.submitted) throw Error('未收到打印队列接收确认');
     job.submissions[group.paper] = (job.submissions[group.paper] || 0) + 1;

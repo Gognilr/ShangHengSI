@@ -19,11 +19,11 @@
 <header class="workbar">
   <div class="app-brand"><img src="brand.svg" alt="" width="28" height="28"><h1>商衡发票管家</h1></div>
   <div class="work-actions">
-    <button class="btn" id="addBtn" onclick="triggerUpload()" title="Ctrl+O">添加票据</button>
-    <button class="btn" id="savePdfBtn" onclick="savePdf()">保存 PDF</button>
-    <button class="btn" id="groupPrintBtn" onclick="openGroupPrint()">分组打印</button>
-    <button class="btn btn-primary" id="printBtn" onclick="doPrint()" disabled title="Ctrl+P">打印</button>
-    <button class="btn params-toggle" id="paramsToggle" aria-controls="parameters" aria-expanded="false" onclick="toggleParameters()">打印参数</button>
+    <button class="btn" id="addBtn" onclick="triggerUpload()" title="Ctrl+O"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-plus"></use></svg> 添加票据</button>
+    <button class="btn" id="savePdfBtn" onclick="savePdf()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-file-down"></use></svg> 保存 PDF</button>
+    <button class="btn" id="groupPrintBtn" onclick="openGroupPrint()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-layers-2"></use></svg> 分组打印</button>
+    <button class="btn btn-primary" id="printBtn" onclick="doPrint()" disabled title="Ctrl+P"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-printer"></use></svg> 打印</button>
+    <button class="btn params-toggle" id="paramsToggle" aria-controls="parameters" aria-expanded="false" onclick="toggleParameters()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-settings"></use></svg> 打印参数</button>
   </div>
 </header>
 <div class="main-layout">
@@ -33,9 +33,9 @@
       <div class="sidebar-panel-scroll">
         <div class="file-header">
           <div class="file-actions">
-            <button class="ib" id="selectAllBtn" onclick="toggleSelectAll()" title="全选"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="12" height="12" rx="2"/></svg></button>
+            <button class="ib" id="selectAllBtn" onclick="toggleSelectAll()" title="全选" aria-label="全选"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-square"></use></svg></button>
             <div class="copy-ctrl">
-              <button class="ib" onclick="toggleCopyMenu()" title="批量设置选中发票的排版份数；单张请在预览选中票面后用工具条「份数」"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="2.5" width="11" height="11" rx="2"/><text x="8" y="11.6" font-size="8" font-weight="700" text-anchor="middle" fill="currentColor" stroke="none" font-family="Arial,sans-serif">N</text></svg></button>
+              <button class="ib" onclick="toggleCopyMenu()" title="批量设置选中发票的排版份数；单张请在预览选中票面后用工具条「份数」" aria-label="批量设置选中发票的排版份数；单张请在预览选中票面后用工具条「份数」"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-copy"></use></svg></button>
               <div class="copy-menu hidden" id="copyMenu">
                 <div class="copy-menu-label">选中项份数</div>
                 <div class="copy-menu-item" onclick="setAllCopies(event,1)">×1</div>
@@ -43,18 +43,18 @@
                 <div class="copy-menu-item" onclick="setAllCopies(event,3)">×3</div>
               </div>
             </div>
-            <button class="ib" id="ocrAllBtn" onclick="ocrAll()" title="一键识别"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 4 4"/></svg></button>
+            <button class="ib" id="ocrAllBtn" onclick="ocrAll()" title="一键识别" aria-label="一键识别"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-scan-text"></use></svg></button>
             <div class="copy-ctrl">
-              <button class="ib" onclick="toggleSortMenu()" title="排序"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="12" height="11" rx="1.5"/><path d="M2 6.5h12M5.5 1.5v3M10.5 1.5v3"/></svg></button>
+              <button class="ib" onclick="toggleSortMenu()" title="排序" aria-label="排序"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-calendar-arrow-down"></use></svg></button>
               <div class="copy-menu hidden" id="sortMenu">
-                <div class="copy-menu-item" onclick="sortByDate(1)">↑ 旧→新</div>
-                <div class="copy-menu-item" onclick="sortByDate(-1)">↓ 新→旧</div>
+                <div class="copy-menu-item" onclick="sortByDate(1)"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-arrow-up"></use></svg> 旧→新</div>
+                <div class="copy-menu-item" onclick="sortByDate(-1)"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-arrow-down"></use></svg> 新→旧</div>
                 <div class="copy-menu-sep"></div>
                 <div class="copy-menu-item" onclick="sortByType()" title="专票一堆、普票一堆，跨页票整组不拆散">按发票类型分组</div>
               </div>
             </div>
-            <button class="ib" id="fileViewBtn" onclick="toggleFileView()" title="切换缩略图视图"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg></button>
-            <button class="ib danger" id="deleteBtn" onclick="deleteSelected()" title="删除选中"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5h11"/><path d="M5.5 4.5v-1A1.5 1.5 0 0 1 7 2h2a1.5 1.5 0 0 1 1.5 1.5v1"/><path d="m4 4.5.6 8.6a1.5 1.5 0 0 0 1.5 1.4h3.8a1.5 1.5 0 0 0 1.5-1.4l.6-8.6"/><path d="M6.7 7.5v4M9.3 7.5v4"/></svg></button>
+            <button class="ib" id="fileViewBtn" onclick="toggleFileView()" title="切换缩略图视图" aria-label="切换缩略图视图"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-grid-2x2"></use></svg></button>
+            <button class="ib danger" id="deleteBtn" onclick="deleteSelected()" title="删除选中" aria-label="删除选中"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-trash"></use></svg></button>
           </div>
           <div class="file-count" id="fileCount">0 张，已选 0</div>
         </div>
@@ -62,8 +62,8 @@
           <div class="filter-head" id="filterHead" onclick="toggleFilterPanel()" title="展开/收起筛选">
             <span class="filter-head-label">筛选</span>
             <span class="filter-summary" id="filterSummary"></span>
-            <button class="filter-clear hidden" id="filterClearBtn" onclick="clearAllFilters(event)" title="清除全部筛选"><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>
-            <svg class="filter-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 4 4 4-4 4"/></svg>
+            <button class="filter-clear hidden" id="filterClearBtn" onclick="clearAllFilters(event)" title="清除全部筛选" aria-label="清除全部筛选"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-x"></use></svg></button>
+            <svg class="ui-icon filter-chevron" aria-hidden="true" focusable="false"><use href="#ui-chevron-right"></use></svg>
           </div>
           <div class="filter-body">
             <div class="filter-body-inner">
@@ -109,10 +109,10 @@
     <div class="preview-head"><h2 id="previewHeading">纸张预览</h2><span id="previewPaper"></span></div>
     <div class="toolbar" aria-label="预览工具">
       <div class="toolbar-group view-tools"><span>预览缩放</span>
-        <button class="btn btn-sm btn-icon" onclick="changeZoom(-5)" title="缩小 (Ctrl+−)" style="font-size:16px;font-weight:700">−</button>
+        <button class="btn btn-sm btn-icon" onclick="changeZoom(-5)" title="缩小 (Ctrl+−)" style="font-size:16px;font-weight:700" aria-label="缩小 (Ctrl+−)"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-minus"></use></svg></button>
         <div class="zoom-ctrl" id="zoomCtrl">
           <span id="zoomLabel" onclick="toggleZoomMenu()">自适应</span>
-          <span class="zoom-arrow" onclick="toggleZoomMenu()">▾</span>
+          <span class="zoom-arrow" onclick="toggleZoomMenu()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-chevron-down"></use></svg></span>
           <div class="zoom-menu hidden" id="zoomMenu">
             <div onclick="setZoom(25)">25%</div><div onclick="setZoom(50)">50%</div><div onclick="setZoom(75)">75%</div>
             <div onclick="setZoom(100)">100%</div><div onclick="setZoom(125)">125%</div><div onclick="setZoom(150)">150%</div>
@@ -120,7 +120,7 @@
             <div class="zoom-sep"></div><div onclick="setZoom('fit')">自适应</div>
           </div>
         </div>
-        <button class="btn btn-sm btn-icon" onclick="changeZoom(5)" title="放大 (Ctrl++)" style="font-size:16px;font-weight:700">+</button>
+        <button class="btn btn-sm btn-icon" onclick="changeZoom(5)" title="放大 (Ctrl++)" style="font-size:16px;font-weight:700" aria-label="放大 (Ctrl++)"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-plus"></use></svg></button>
       </div>
       <div class="toolbar-group" id="quickLayoutBar"></div>
     </div>
@@ -130,17 +130,17 @@
         <img class="empty-icon" src="brand.svg" alt="" width="44" height="44">
         <div class="empty-title" id="emptyTitle">添加本批票据</div>
         <p id="emptyHint">拖入票据，或选择 PDF、OFD、XML、JPG、PNG、BMP 文件。</p>
-        <button class="btn btn-primary" style="padding:10px 24px;font-size:15px" onclick="triggerUpload()" title="支持 PDF / 图片 / OFD / XML；Ctrl+O 添加，Ctrl+P 打印，←→ / 滚轮 翻页">添加票据</button>
+        <button class="btn btn-primary" style="padding:10px 24px;font-size:15px" onclick="triggerUpload()" title="支持 PDF / 图片 / OFD / XML；Ctrl+O 添加，Ctrl+P 打印，←→ / 滚轮 翻页"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-file-up"></use></svg> 添加票据</button>
       </div>
       <div id="previewPages" style="display:none"></div>
       <!-- 选中槽位浮动工具条（issue #33）：随槽位定位，随内容滚动 -->
       <div class="slot-toolbar hidden" id="slotToolbar">
-        <button class="btn btn-sm" onclick="resetSlotAdj()" title="重置选中票的缩放与偏移"><span class="tb-ico">↩</span><span class="tb-text">重置</span></button>
-        <button class="btn btn-sm" onclick="setSlotAlignment('center','center')" title="选中票居中"><span class="tb-ico">⊙</span><span class="tb-text">居中</span></button>
-        <button class="btn btn-sm" onclick="applySlotAdjToAll()" title="将此票的调整应用到全部发票"><span class="tb-ico">⧉</span><span class="tb-text">应用到全部</span></button>
+        <button class="btn btn-sm" onclick="resetSlotAdj()" title="重置选中票的缩放与偏移"><span class="tb-ico"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-rotate-ccw"></use></svg></span><span class="tb-text">重置</span></button>
+        <button class="btn btn-sm" onclick="setSlotAlignment('center','center')" title="选中票居中"><span class="tb-ico"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-crosshair"></use></svg></span><span class="tb-text">居中</span></button>
+        <button class="btn btn-sm" onclick="applySlotAdjToAll()" title="将此票的调整应用到全部发票"><span class="tb-ico"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-copy"></use></svg></span><span class="tb-text">应用到全部</span></button>
         <button class="btn btn-sm" id="slotCopiesBtn" onclick="toggleSlotCopyMenu(event)" title="设置选中票排版份数"><span class="tb-ico" id="slotCopiesIco">×1</span><span class="tb-text">份数</span></button>
-        <button class="btn btn-sm" id="slotRotateBtn" onclick="rotateSelected()" title="旋转选中票 90°（顺时针）"><span class="tb-ico">↻</span><span class="tb-text">旋转</span></button>
-        <button class="btn btn-sm danger" onclick="deleteSlotInvoice()" title="删除选中的发票"><span class="tb-ico">✕</span><span class="tb-text">删除</span></button>
+        <button class="btn btn-sm" id="slotRotateBtn" onclick="rotateSelected()" title="旋转选中票 90°（顺时针）"><span class="tb-ico"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-rotate-cw"></use></svg></span><span class="tb-text">旋转</span></button>
+        <button class="btn btn-sm danger" onclick="deleteSlotInvoice()" title="删除选中的发票"><span class="tb-ico"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-trash"></use></svg></span><span class="tb-text">删除</span></button>
       </div>
       <!-- 工具条「份数」弹出菜单（fixed 定位，锚在按钮下方） -->
       <div class="slot-copy-menu hidden" id="slotCopyMenu">
@@ -153,10 +153,10 @@
     </div>
 
     <div class="page-nav" id="pageNav" style="display:none">
-      <button class="btn btn-sm btn-icon" onclick="prevPage()" id="prevBtn" disabled>◀</button>
+      <button class="btn btn-sm btn-icon" onclick="prevPage()" id="prevBtn" aria-label="上一页" disabled><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-chevron-left"></use></svg></button>
       <div class="page-dots" id="pageDots"></div>
       <span class="page-info" id="pageInfo">— / —</span>
-      <button class="btn btn-sm btn-icon" onclick="nextPage()" id="nextBtn" disabled>▶</button>
+      <button class="btn btn-sm btn-icon" onclick="nextPage()" id="nextBtn" aria-label="下一页" disabled><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-chevron-right"></use></svg></button>
     </div>
 
     <div class="statusbar">
@@ -169,7 +169,7 @@
     </div>
   </main>
   <aside class="parameters" id="parameters" aria-labelledby="paramsHeading">
-    <div class="pane-head"><h2 id="paramsHeading">打印参数</h2><button class="btn btn-sm params-toggle" id="paramsClose" onclick="toggleParameters(false)">收起</button></div>
+    <div class="pane-head"><h2 id="paramsHeading">打印参数</h2><button class="btn btn-sm params-toggle" id="paramsClose" onclick="toggleParameters(false)"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-panel-right"></use></svg> 收起</button></div>
     <nav class="sidebar-tabs" aria-label="打印参数与设置">
       <button class="sidebar-tab active" aria-pressed="true" data-panel="settings" onclick="switchTab('settings')">纸张与排版</button>
       <button class="sidebar-tab" aria-pressed="false" data-panel="print" onclick="switchTab('print')">打印设备</button>
@@ -178,14 +178,14 @@
     <div class="sidebar-panel" id="panel-settings">
       <div class="sidebar-panel-scroll">
         <div class="sec">
-          <div class="sec-title">📄 纸张设置</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-file-text"></use></svg> 纸张设置</div>
           <div class="row"><label class="lbl">规格</label><div class="ctrl"><select id="paperSize" onchange="onPaperChange()"><option value="A4">A4 (210×297mm)</option><option value="A5">A5 (148×210mm)</option><option value="B5">B5 (176×250mm)</option><option value="letter">Letter</option><option value="legal">Legal</option><option value="custom">自定义</option></select></div></div>
           <div class="row"><label class="lbl">单位</label><div class="ctrl"><select id="paperUnit" onchange="onPaperUnitChange()" title="尺寸显示与自定义输入的单位；像素按 300 DPI 换算（与打印渲染一致）"><option value="mm">毫米 (mm)</option><option value="px">像素 (px / 300DPI)</option></select></div></div>
-          <div id="customPaperRow" class="row" style="display:none"><label class="lbl" id="customPaperUnit">mm</label><div class="ctrl"><input type="number" id="customW" value="210" min="10" step="1" style="width:60px" onchange="updatePreview()"> × <input type="number" id="customH" value="297" min="10" step="1" style="width:60px" onchange="updatePreview()"></div></div>
+          <div id="customPaperRow" class="row" style="display:none"><label class="lbl" id="customPaperUnit">mm</label><div class="ctrl"><input type="number" id="customW" aria-label="纸张宽度" title="纸张宽度" value="210" min="10" step="1" style="width:60px" onchange="onCustomPaperChange()"> × <input type="number" id="customH" aria-label="纸张高度" title="纸张高度" value="297" min="10" step="1" style="width:60px" onchange="onCustomPaperChange()"></div></div>
           <div class="row"><label class="lbl">方向</label><div class="ctrl"><select id="orientation" onchange="updatePreview();syncLayoutHighlight()"><option value="portrait">纵向</option><option value="landscape" selected>横向</option></select></div></div>
         </div>
         <div class="sec">
-          <div class="sec-title">🗂️ 版面布局</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-layout-grid"></use></svg> 版面布局</div>
           <div class="grid-sel" id="gridSel" style="grid-template-columns:repeat(3,1fr)">
             <div class="go active" data-cols="1" data-rows="1" onclick="setLayoutPreset(1,1,null,this)">1×1</div>
             <div class="go" data-cols="2" data-rows="1" onclick="setLayoutPreset(2,1,null,this)">1×2</div>
@@ -211,7 +211,7 @@
           <div class="trow" style="margin-top:6px"><label class="tlbl">粘贴单模式</label><button class="tgl" id="togglePasteMode" onclick="toggleFeature('pasteMode',this)"></button></div>
           <div id="pasteOpts" style="display:none">
             <div style="margin:2px 0 8px 0">
-              <button class="btn btn-sm" style="width:100%" onclick="applyPastePreset()">↩ 恢复标准边距</button>
+              <button class="btn btn-sm" style="width:100%" onclick="applyPastePreset()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-rotate-ccw"></use></svg> 恢复标准边距</button>
             </div>
             <div class="row"><label class="lbl">上mm</label><div class="ctrl"><input type="number" id="pasteTop" value="20.8" min="0" max="60" step="0.1" style="width:60px;text-align:center" title="装订区高度，票据从装订线下方开始排版" onchange="updatePreview()"></div></div>
             <div class="row"><label class="lbl">下mm</label><div class="ctrl"><input type="number" id="pasteBottom" value="4.1" min="0" max="60" step="0.1" style="width:60px;text-align:center" onchange="updatePreview()"></div></div>
@@ -242,7 +242,7 @@
           </div>
         </div>
         <div class="sec" id="quickLayoutSec">
-          <div class="sec-title">⚡ 快捷布局</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-layout-grid"></use></svg> 快捷布局</div>
           <div class="row">
             <label class="lbl">显示数量</label>
             <div class="ctrl">
@@ -253,7 +253,7 @@
           <button class="btn btn-sm" style="width:100%;margin-top:6px" onclick="addQuickLayout()">＋ 添加布局</button>
         </div>
         <div class="sec" id="marginSec">
-          <div class="sec-title">📐 边距 (mm)</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-ruler"></use></svg> 边距 (mm)</div>
           <div class="row"><label class="lbl">上</label><div class="rr ctrl"><input type="range" id="marginTop" min="0" max="30" value="5" oninput="syncSlider(this,'marginTopN');updatePreview()"><input type="number" id="marginTopN" min="0" max="30" value="5" onchange="syncRange(this,'marginTop');updatePreview()"></div></div>
           <div class="row"><label class="lbl">下</label><div class="rr ctrl"><input type="range" id="marginBottom" min="0" max="30" value="5" oninput="syncSlider(this,'marginBottomN');updatePreview()"><input type="number" id="marginBottomN" min="0" max="30" value="5" onchange="syncRange(this,'marginBottom');updatePreview()"></div></div>
           <div class="row"><label class="lbl">左</label><div class="rr ctrl"><input type="range" id="marginLeft" min="0" max="30" value="5" oninput="syncSlider(this,'marginLeftN');updatePreview()"><input type="number" id="marginLeftN" min="0" max="30" value="5" onchange="syncRange(this,'marginLeft');updatePreview()"></div></div>
@@ -265,21 +265,21 @@
           </div>
         </div>
         <div class="sec" id="gapSec">
-          <div class="sec-title">↔️ 间距 (mm)</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-move-horizontal"></use></svg> 间距 (mm)</div>
           <div class="row"><label class="lbl">列间距</label><div class="rr ctrl"><input type="range" id="gapH" min="0" max="20" value="3" oninput="syncSlider(this,'gapHN');updatePreview()"><input type="number" id="gapHN" min="0" max="20" value="3" onchange="syncRange(this,'gapH');updatePreview()"></div></div>
           <div class="row"><label class="lbl">行间距</label><div class="rr ctrl"><input type="range" id="gapV" min="0" max="20" value="3" oninput="syncSlider(this,'gapVN');updatePreview()"><input type="number" id="gapVN" min="0" max="20" value="3" onchange="syncRange(this,'gapV');updatePreview()"></div></div>
         </div>
         <div class="sec">
-          <div class="sec-title">🔍 缩放模式</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-scan"></use></svg> 缩放模式</div>
           <div class="row"><label class="lbl">模式</label><div class="ctrl"><select id="fitMode" onchange="onFitChange()"><option value="fit">自适应</option><option value="fill">拉伸填充</option><option value="original">原始大小</option><option value="custom">自定义 %</option></select></div></div>
           <div id="customScaleRow" class="row" style="display:none"><label class="lbl">%</label><div class="rr ctrl"><input type="range" id="customScale" min="20" max="200" value="100" oninput="syncSlider(this,'customScaleN');updatePreview()"><input type="number" id="customScaleN" min="20" max="200" value="100" onchange="syncRange(this,'customScale');updatePreview()"></div></div>
         </div>
         <div class="sec">
-          <div class="sec-title">🖼️ 旋转</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-rotate-cw"></use></svg> 旋转</div>
           <div class="row"><label class="lbl">全局</label><div class="ctrl"><select id="globalRotation" onchange="updatePreview()"><option value="0">不旋转</option><option value="90">顺时针 90°</option><option value="180">180°</option><option value="270">逆时针 90°</option><option value="auto">自动适配</option></select></div></div>
         </div>
         <div class="sec">
-          <div class="sec-title">✂️ 辅助选项</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-scissors"></use></svg> 辅助选项</div>
           <div class="trow" id="cutlineRow"><label class="tlbl">裁切线</label><button class="tgl on" id="toggleCutline" onclick="toggleFeature('cutline',this)"></button></div>
           <div class="trow"><label class="tlbl">编号</label><button class="tgl" id="toggleNumber" onclick="toggleFeature('number',this)"></button></div>
           <div class="trow" id="copyBadgeRow"><label class="tlbl">副本标记</label><button class="tgl" id="toggleCopyBadge" onclick="toggleFeature('copyBadge',this)"></button></div>
@@ -296,7 +296,7 @@
           </div>
         </div>
         <div class="sec">
-          <div class="sec-title">🖊️ 水印</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-pen-line"></use></svg> 水印</div>
           <div class="trow"><label class="tlbl">启用水印</label><button class="tgl" id="toggleWatermark" onclick="toggleFeature('watermark',this)"></button></div>
           <div id="wmOpts" style="display:none">
             <div class="row"><label class="lbl">文字</label><div class="ctrl"><input type="text" id="wmText" value="已打印" onchange="updatePreview()"></div></div>
@@ -307,7 +307,7 @@
           </div>
         </div>
         <div class="sec adj-section">
-          <div class="sec-title">🎯 单票调整</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-crosshair"></use></svg> 单票调整</div>
           <div id="adjPanel">
             <div class="adj-empty" id="adjEmpty">点击预览中的发票进行选中</div>
             <div id="adjContent" style="display:none">
@@ -320,20 +320,20 @@
                 <button class="btn btn-sm" style="flex:1" onclick="applySlotAdjToAll()">应用到全部</button>
               </div>
               <div style="margin-top:6px">
-                <button class="btn btn-sm" id="btnTextEnhance" style="width:100%" onclick="toggleTextEnhance()" title="浅色/模糊图片发票：文字加深、边缘锐化（仅作用于图片文件，不影响原文件）">✨ 文本增强</button>
+                <button class="btn btn-sm" id="btnTextEnhance" style="width:100%" onclick="toggleTextEnhance()" title="浅色/模糊图片发票：文字加深、边缘锐化（仅作用于图片文件，不影响原文件）"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-wand-sparkles"></use></svg> 文本增强</button>
               </div>
               <div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border)">
                 <div style="font-size:11px;color:var(--text-muted);margin-bottom:5px">快速对齐</div>
                 <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:4px">
-                  <button class="btn btn-sm" onclick="setSlotAlignment('left','top')" title="左上">↖</button>
-                  <button class="btn btn-sm" onclick="setSlotAlignment('center','top')" title="上对齐">↑</button>
-                  <button class="btn btn-sm" onclick="setSlotAlignment('right','top')" title="右上">↗</button>
-                  <button class="btn btn-sm" onclick="setSlotAlignment('left','center')" title="左对齐">←</button>
-                  <button class="btn btn-sm btn-primary" onclick="setSlotAlignment('center','center')" title="居中">⊙ 居中</button>
-                  <button class="btn btn-sm" onclick="setSlotAlignment('right','center')" title="右对齐">→</button>
-                  <button class="btn btn-sm" onclick="setSlotAlignment('left','bottom')" title="左下">↙</button>
-                  <button class="btn btn-sm" onclick="setSlotAlignment('center','bottom')" title="下对齐">↓</button>
-                  <button class="btn btn-sm" onclick="setSlotAlignment('right','bottom')" title="右下">↘</button>
+                  <button class="btn btn-sm" onclick="setSlotAlignment('left','top')" title="左上" aria-label="左上"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-arrow-up-left"></use></svg></button>
+                  <button class="btn btn-sm" onclick="setSlotAlignment('center','top')" title="上对齐" aria-label="上对齐"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-arrow-up"></use></svg></button>
+                  <button class="btn btn-sm" onclick="setSlotAlignment('right','top')" title="右上" aria-label="右上"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-arrow-up-right"></use></svg></button>
+                  <button class="btn btn-sm" onclick="setSlotAlignment('left','center')" title="左对齐" aria-label="左对齐"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-arrow-left"></use></svg></button>
+                  <button class="btn btn-sm btn-primary" onclick="setSlotAlignment('center','center')" title="居中"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-crosshair"></use></svg> 居中</button>
+                  <button class="btn btn-sm" onclick="setSlotAlignment('right','center')" title="右对齐" aria-label="右对齐"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-arrow-right"></use></svg></button>
+                  <button class="btn btn-sm" onclick="setSlotAlignment('left','bottom')" title="左下" aria-label="左下"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-arrow-down-left"></use></svg></button>
+                  <button class="btn btn-sm" onclick="setSlotAlignment('center','bottom')" title="下对齐" aria-label="下对齐"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-arrow-down"></use></svg></button>
+                  <button class="btn btn-sm" onclick="setSlotAlignment('right','bottom')" title="右下" aria-label="右下"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-arrow-down-right"></use></svg></button>
                 </div>
               </div>
             </div>
@@ -346,25 +346,25 @@
     <div class="sidebar-panel hidden" id="panel-print">
       <div class="sidebar-panel-scroll">
         <div class="sec">
-          <div class="sec-title">🖨 打印机</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-printer"></use></svg> 打印机</div>
           <div class="row"><label class="lbl">选择</label><div class="ctrl"><select id="printerSel" onchange="onPrinterChange(this.value)"><option value="">默认打印机</option></select></div></div>
           <div style="margin: 8px 0 12px;">
-            <button class="btn btn-sm" style="width:100%" onclick="refreshPrinters()">🔄 刷新打印机列表</button>
+            <button class="btn btn-sm" style="width:100%" onclick="refreshPrinters()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-rotate-cw"></use></svg> 刷新打印机列表</button>
           </div>
           <div class="row"><label class="lbl">打印模式</label><div class="ctrl"><select id="printMode" onchange="saveSettings()" title="需要指定打印机请用 PDFium（推荐）；PDF 阅读器不支持选择打印机"><option value="confirm">弹窗确认</option><option value="pdfium">静默打印（PDFium）</option><option value="direct">静默打印（SumatraPDF 备用）</option><option value="pdf">PDF阅读器</option></select></div></div>
         </div>
         <div class="sec">
-          <div class="sec-title">🧩 兼容模式</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-puzzle"></use></svg> 兼容模式</div>
           <div class="trow"><label class="tlbl">老打印机兼容</label><button class="tgl" id="toggleCompatFlat" onclick="toggleFeature('compatFlat',this)" title="整页转 300dpi 位图打印 / 保存，老打印机不再丢字丢章（清晰度略降、文件变大，需 PDFium 组件）"></button></div>
         </div>
         <div class="sec">
-          <div class="sec-title">🔢 打印份数</div>
-          <div class="row"><label class="lbl">份数</label><div style="display:flex;align-items:center;gap:4px"><button class="btn btn-sm btn-icon" onclick="changeCopies(-1)">−</button><input type="number" id="copies" value="1" min="1" max="99" style="width:52px;text-align:center" onchange="updatePreview()"><button class="btn btn-sm btn-icon" onclick="changeCopies(1)">+</button></div></div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-copy"></use></svg> 打印份数</div>
+          <div class="row"><label class="lbl">份数</label><div style="display:flex;align-items:center;gap:4px"><button class="btn btn-sm btn-icon" onclick="changeCopies(-1)"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-minus"></use></svg></button><input type="number" id="copies" value="1" min="1" max="99" style="width:52px;text-align:center" onchange="updatePreview()"><button class="btn btn-sm btn-icon" onclick="changeCopies(1)"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-plus"></use></svg></button></div></div>
           <div class="trow"><label class="tlbl">逐份打印</label><button class="tgl on" id="toggleCollate" onclick="toggleFeature('collate',this)" title="多份时按份排序；与「双面打印」同时开启后，还会自动在不同文件之间补空白页，避免两份发票印到同一张纸的正反面"></button></div>
           <div class="trow"><label class="tlbl">双面打印</label><button class="tgl" id="toggleDuplex" onclick="toggleFeature('duplex',this)" title="与「逐份打印」同时开启后，不同文件之间自动插入空白分隔页"></button></div>
         </div>
         <div class="sec">
-          <div class="sec-title">🎨 颜色模式</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-palette"></use></svg> 颜色模式</div>
           <div class="row"><label class="lbl">模式</label><div class="ctrl"><select id="colorMode" onchange="updatePreview()"><option value="color">彩色</option><option value="grayscale">灰度</option><option value="bw">黑白</option></select></div></div>
         </div>
         <div class="sec">
@@ -377,38 +377,38 @@
     <div class="sidebar-panel hidden" id="panel-prefs">
       <div class="sidebar-panel-scroll">
         <div class="sec" id="ocrSection">
-          <div class="sec-title">🔍 OCR 识别</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-scan-text"></use></svg> OCR 识别</div>
           <div class="trow"><label class="tlbl">自动识别</label><button class="tgl" id="toggleOcrEnabled" onclick="togglePref('ocrEnabled',this)" title="添加发票时自动识别金额、销售方等信息；精度越高越准、越慢。关闭后可手动点「识别」触发"></button></div>
           <div class="row" style="margin-top:8px"><label class="lbl">识别精度</label><div class="ctrl"><select id="ocrPrecision" onchange="setOcrPrecision(this.value)"><option value="fast">快速（1280px）</option><option value="standard" selected>标准（1920px）</option><option value="precise">精确（2800px）</option></select></div></div>
         </div>
         <div class="sec" id="pdfTextSection">
-          <div class="sec-title">📝 PDF 文字提取</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-scan-text"></use></svg> PDF 文字提取</div>
           <div class="trow"><label class="tlbl">自动提取</label><button class="tgl on" id="togglePdfText" onclick="togglePref('pdfTextEnabled',this)" title="从 PDF 文字层直接读取发票字段，比 OCR 更快更准；对扫描件 / 图片 PDF 无效"></button></div>
         </div>
         <div class="sec">
-          <div class="sec-title">🔍 清晰度优化</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-focus"></use></svg> 清晰度优化</div>
           <div class="trow"><label class="tlbl">打印时自动增强</label><button class="tgl" id="toggleAutoEnhance" onclick="toggleFeature('autoEnhance',this)" title="打印 / 保存 PDF 时，图片发票自动加深文字并锐化（矢量 PDF 不受影响）"></button></div>
           <div id="enhanceOpts" style="display:none;margin-top:8px">
             <div class="row"><label class="lbl">加深 γ</label><div class="rr ctrl"><input type="range" id="enhanceGamma" min="0.8" max="2.5" step="0.1" value="1.4" oninput="syncSlider(this,'enhanceGammaN');saveSettings()"><input type="number" id="enhanceGammaN" min="0.8" max="2.5" step="0.1" value="1.4" style="width:52px" onchange="syncRange(this,'enhanceGamma');saveSettings()"></div></div>
             <div class="row"><label class="lbl">锐化%</label><div class="rr ctrl"><input type="range" id="enhanceAmount" min="0" max="150" step="5" value="60" oninput="syncSlider(this,'enhanceAmountN');saveSettings()"><input type="number" id="enhanceAmountN" min="0" max="150" step="5" value="60" style="width:52px" onchange="syncRange(this,'enhanceAmount');saveSettings()"></div></div>
             <div class="row"><label class="lbl">输出质量</label><div class="rr ctrl"><input type="range" id="enhanceQuality" min="70" max="100" step="1" value="90" oninput="syncSlider(this,'enhanceQualityN');saveSettings()"><input type="number" id="enhanceQualityN" min="70" max="100" step="1" value="90" style="width:52px" onchange="syncRange(this,'enhanceQuality');saveSettings()"></div></div>
           </div>
-          <div class="row" style="margin-top:8px"><label class="lbl">⚠ 提示阈值</label><div class="rr ctrl"><input type="range" id="enhanceMinDpi" min="100" max="400" step="10" value="250" oninput="syncSlider(this,'enhanceMinDpiN');saveSettings()"><input type="number" id="enhanceMinDpiN" min="100" max="400" step="10" value="250" style="width:52px" title="折算打印 DPI 低于该值的发票在列表打 ⚠ 徽章，仅作提示、不影响打印" onchange="syncRange(this,'enhanceMinDpi');saveSettings()"></div></div>
-          <button class="btn btn-sm" style="width:100%;margin-top:8px" onclick="runClarityAudit()" title="只读文件头算出每张发票折算后的实际打印 DPI，不解码像素">🔍 检查清晰度</button>
+          <div class="row" style="margin-top:8px"><label class="lbl"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-triangle-alert"></use></svg> 提示阈值</label><div class="rr ctrl"><input type="range" id="enhanceMinDpi" min="100" max="400" step="10" value="250" oninput="syncSlider(this,'enhanceMinDpiN');saveSettings()"><input type="number" id="enhanceMinDpiN" min="100" max="400" step="10" value="250" style="width:52px" title="折算打印 DPI 低于该值的发票在列表打 ⚠ 徽章，仅作提示、不影响打印" onchange="syncRange(this,'enhanceMinDpi');saveSettings()"></div></div>
+          <button class="btn btn-sm" style="width:100%;margin-top:8px" onclick="runClarityAudit()" title="只读文件头算出每张发票折算后的实际打印 DPI，不解码像素"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-file-search"></use></svg> 检查清晰度</button>
           <div id="claritySummary" class="hint"></div>
         </div>
         <div class="sec">
-          <div class="sec-title">📄 PDF 设置</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-file-text"></use></svg> PDF 设置</div>
           <div class="trow"><label class="tlbl">保存后自动打开</label><button class="tgl on" id="toggleAutoOpenPdf" onclick="togglePref('autoOpenPdf',this)"></button></div>
-          <div class="row" style="margin-top:8px"><label class="lbl">保存目录</label><div class="ctrl"><input type="text" id="saveDir" readonly placeholder="未设置，每次手动选择" style="flex:1;font-size:12px;cursor:default;padding:5px 8px" onclick="pickSaveDir()"><button class="btn btn-sm btn-icon" onclick="pickSaveDir()" title="选择目录">📂</button><button class="btn btn-sm btn-icon" onclick="clearSaveDir()" title="清除目录">✕</button></div></div>
+          <div class="row" style="margin-top:8px"><label class="lbl">保存目录</label><div class="ctrl"><input type="text" id="saveDir" readonly placeholder="未设置，每次手动选择" style="flex:1;font-size:12px;cursor:default;padding:5px 8px" onclick="pickSaveDir()"><button class="btn btn-sm btn-icon" onclick="pickSaveDir()" title="选择目录" aria-label="选择目录"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-folder-open"></use></svg></button><button class="btn btn-sm btn-icon" onclick="clearSaveDir()" title="清除目录" aria-label="清除目录"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-x"></use></svg></button></div></div>
         </div>
 
         <div class="sec">
-          <div class="sec-title">💰 金额统计</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-calculator"></use></svg> 金额统计</div>
           <div class="row"><label class="lbl">统计模式</label><div class="ctrl"><select id="amtMode" onchange="S.amtMode=this.value;try{localStorage.setItem('ticketchan-amt-mode',this.value)}catch(e){};updateAmountSummary()"><option value="tax">含税总价</option><option value="notax">不含税金额</option><option value="both">同时显示</option></select></div></div>
         </div>
         <div class="sec">
-          <div class="sec-title">页脚与页码</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-hash"></use></svg> 页脚与页码</div>
           <div class="trow"><label class="tlbl">打印页码</label><button class="tgl" id="togglePageNum" onclick="toggleFeature('pageNum',this)"></button></div>
           <div class="trow"><label class="tlbl">打印日期</label><button class="tgl" id="toggleDate" onclick="toggleFeature('printDate',this)"></button></div>
           <div class="trow"><label class="tlbl">自定义页脚</label><button class="tgl" id="toggleFooter" onclick="toggleFeature('footer',this)"></button></div>
@@ -419,11 +419,11 @@
           <div id="footerMarginRow" class="row" style="display:none;margin-top:4px"><label class="lbl">下边距</label><div class="rr ctrl"><input type="range" id="footerMargin" min="0" max="30" value="8" oninput="syncSlider(this,'footerMarginN');updatePreview()"><input type="number" id="footerMarginN" min="0" max="30" value="8" onchange="syncRange(this,'footerMargin');updatePreview()"></div></div>
         </div>
         <div class="sec">
-          <div class="sec-title">🎯 单票调整</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-crosshair"></use></svg> 单票调整</div>
           <div class="trow"><label class="tlbl">记忆调整配置</label><button class="tgl" id="toggleSlotAdjMemory" onclick="togglePref('slotAdjMemory',this)" title="重开软件时自动恢复每张发票的缩放 / 偏移 / 对齐（按文件名匹配）"></button></div>
         </div>
         <div class="sec">
-          <div class="sec-title">📋 发票管理</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-clipboard-list"></use></svg> 发票管理</div>
           <div class="trow"><label class="tlbl">记忆发票列表</label>
             <button class="tgl" id="toggleFileListMemory" onclick="toggleFileListMemory(this)" title="下次启动自动恢复发票列表"></button>
           </div>
@@ -432,26 +432,26 @@
           </div>
         </div>
         <div class="sec">
-          <div class="sec-title">🎨 外观</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-palette"></use></svg> 外观</div>
           <div class="row"><label class="lbl">主题</label><div class="ctrl"><select id="themeMode" onchange="applyTheme()"><option value="light">浅色</option><option value="dark">深色</option></select></div></div>
         </div>
         <div class="sec">
-          <div class="sec-title">关于商衡发票管家</div>
+          <div class="sec-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-info"></use></svg> 关于商衡发票管家</div>
           <div class="about-row"><span>当前版本</span><span id="prefsCurrentVersion">—</span></div>
           <div class="about-row"><span>发行类型</span><span id="prefsEdition">—</span></div>
           <p class="hint">企业版由管理员离线分发。</p>
           <p class="hint">基于发票酱（TicketChan），MIT 许可。<br>Copyright © 2026 TicketChan</p>
           <p class="hint">PDFium 和 SumatraPDF 的许可及 SumatraPDF 对应源码随包放在 tools 文件夹。</p>
           <details class="license-details"><summary>第三方许可</summary><pre id="upstreamLicense"></pre></details>
-          <button class="btn btn-sm" style="margin-top:10px" onclick="exportFileDiagnostics(S.files[_activeFileIdx])">导出所选票据的诊断</button>
+          <button class="btn btn-sm" style="margin-top:10px" onclick="exportFileDiagnostics(S.files[_activeFileIdx])"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-file-down"></use></svg> 导出所选票据的诊断</button>
         </div>
       </div>
       <div class="sidebar-panel-footer">
         <div class="sec" style="border-bottom:0">
-          <button class="btn" style="width:100%" onclick="exportSettings()">💾 导出设置</button>
-          <button class="btn" style="width:100%;margin-top:6px" onclick="importSettings()" title="从导出的 JSON 文件恢复全部设置（覆盖当前配置并重载）">📂 导入设置</button>
-          <button class="btn" style="width:100%;margin-top:6px" onclick="resetSettings('layout')" title="仅恢复排版页：纸张/行列/边距/间距/水印等">↩️ 仅恢复版面</button>
-          <button class="btn" style="width:100%;margin-top:6px" onclick="resetSettings()" title="恢复全部默认设置，包括打印、OCR、主题与偏好">🔄 恢复默认</button>
+          <button class="btn" style="width:100%" onclick="exportSettings()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-download"></use></svg> 导出设置</button>
+          <button class="btn" style="width:100%;margin-top:6px" onclick="importSettings()" title="从导出的 JSON 文件恢复全部设置（覆盖当前配置并重载）"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-upload"></use></svg> 导入设置</button>
+          <button class="btn" style="width:100%;margin-top:6px" onclick="resetSettings('layout')" title="仅恢复排版页：纸张/行列/边距/间距/水印等"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-rotate-ccw"></use></svg> 仅恢复版面</button>
+          <button class="btn" style="width:100%;margin-top:6px" onclick="resetSettings()" title="恢复全部默认设置，包括打印、OCR、主题与偏好"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-rotate-ccw"></use></svg> 恢复默认</button>
         </div>
       </div>
     </div>
@@ -465,35 +465,35 @@
   <div class="copy-menu-item" onclick="ctxSetCopies(2)">×2</div>
   <div class="copy-menu-item" onclick="ctxSetCopies(3)">×3</div>
   <div class="copy-menu-sep"></div>
-  <div class="copy-menu-item" onclick="ctxRotate()">↻ 旋转 90°</div>
-  <div class="copy-menu-item" id="ctxOcrItem" onclick="ctxOcr()" style="display:none">🔍 OCR 识别</div>
-  <div class="copy-menu-item" onclick="ctxCopyInfo()">📋 复制发票信息</div>
-  <div class="copy-menu-item" onclick="ctxExportDiagnostics()">📤 导出诊断信息</div>
+  <div class="copy-menu-item" onclick="ctxRotate()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-rotate-cw"></use></svg> 旋转 90°</div>
+  <div class="copy-menu-item" id="ctxOcrItem" onclick="ctxOcr()" style="display:none"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-scan-text"></use></svg> OCR 识别</div>
+  <div class="copy-menu-item" onclick="ctxCopyInfo()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-copy"></use></svg> 复制发票信息</div>
+  <div class="copy-menu-item" onclick="ctxExportDiagnostics()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-file-down"></use></svg> 导出诊断信息</div>
   <div class="copy-menu-sep"></div>
   <div id="ctxSlotAdjGroup">
     <div class="copy-menu-label">单票调整</div>
-    <div class="copy-menu-item" onclick="ctxSlotReset()">↩ 重置此票</div>
-    <div class="copy-menu-item" onclick="ctxSlotCenter()">⊙ 居中</div>
-    <div class="copy-menu-item" onclick="ctxSlotApplyAll()">⧉ 应用到全部</div>
-    <div class="copy-menu-item" onclick="ctxSlotResetAll()">↩ 重置全部调整</div>
+    <div class="copy-menu-item" onclick="ctxSlotReset()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-rotate-ccw"></use></svg> 重置此票</div>
+    <div class="copy-menu-item" onclick="ctxSlotCenter()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-crosshair"></use></svg> 居中</div>
+    <div class="copy-menu-item" onclick="ctxSlotApplyAll()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-copy"></use></svg> 应用到全部</div>
+    <div class="copy-menu-item" onclick="ctxSlotResetAll()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-rotate-ccw"></use></svg> 重置全部调整</div>
     <div class="copy-menu-sep"></div>
   </div>
-  <div class="copy-menu-item danger" onclick="ctxDelete()">✕ 删除</div>
+  <div class="copy-menu-item danger" onclick="ctxDelete()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-trash"></use></svg> 删除</div>
 </div>
 
 <!-- Invoice options modal -->
-<div class="modal-bg hidden" id="invModal" onclick="closeInvModal()"><div class="modal" onclick="event.stopPropagation()"><div class="modal-title">📝 发票选项</div><div class="modal-body" id="invModalBody"></div><div class="modal-actions"><button class="btn" onclick="closeInvModal()">取消</button><button class="btn btn-primary" onclick="confirmInvModal()">确认</button></div></div></div>
+<div class="modal-bg hidden" id="invModal" onclick="closeInvModal()"><div class="modal" onclick="event.stopPropagation()"><div class="modal-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-pencil"></use></svg> 发票选项</div><div class="modal-body" id="invModalBody"></div><div class="modal-actions"><button class="btn" onclick="closeInvModal()">取消</button><button class="btn btn-primary" onclick="confirmInvModal()">确认</button></div></div></div>
 
 <!-- Print confirm modal -->
-<div class="modal-bg hidden" id="printConfirmModal" onclick="closePrintConfirm()"><div class="modal print-confirm-modal" onclick="event.stopPropagation()"><div class="modal-title">🖨 确认打印</div><div class="modal-body" id="printConfirmBody"></div><div class="modal-actions"><button class="btn" onclick="closePrintConfirm()">取消</button><button class="btn btn-success" id="printConfirmBtn" onclick="confirmPrint()">确认打印</button></div></div></div>
+<div class="modal-bg hidden" id="printConfirmModal" onclick="closePrintConfirm()"><div class="modal print-confirm-modal" onclick="event.stopPropagation()"><div class="modal-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-printer"></use></svg> 确认打印</div><div class="modal-body" id="printConfirmBody"></div><div class="modal-actions"><button class="btn" onclick="closePrintConfirm()">取消</button><button class="btn btn-success" id="printConfirmBtn" onclick="confirmPrint()">确认打印</button></div></div></div>
 
 <!-- Save PDF range modal -->
-<div class="modal-bg hidden" id="savePdfModal" onclick="closeSavePdfDialog()"><div class="modal print-confirm-modal" onclick="event.stopPropagation()"><div class="modal-title">📥 保存为PDF</div><div class="modal-body" id="savePdfBody"></div><div class="modal-actions"><button class="btn" onclick="closeSavePdfDialog()">取消</button><button class="btn btn-warning" id="savePdfConfirmBtn" onclick="confirmSavePdf()">保存</button></div></div></div>
+<div class="modal-bg hidden" id="savePdfModal" onclick="closeSavePdfDialog()"><div class="modal print-confirm-modal" onclick="event.stopPropagation()"><div class="modal-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-file-down"></use></svg> 保存为PDF</div><div class="modal-body" id="savePdfBody"></div><div class="modal-actions"><button class="btn" onclick="closeSavePdfDialog()">取消</button><button class="btn btn-warning" id="savePdfConfirmBtn" onclick="confirmSavePdf()">保存</button></div></div></div>
 
 <!-- Update available modal -->
 <div class="modal-bg hidden" id="summaryModal" onclick="closeSummaryModal()">
   <div class="modal summary-modal" onclick="event.stopPropagation()">
-    <div class="modal-title">📊 发票汇总表</div>
+    <div class="modal-title"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-clipboard-list"></use></svg> 发票汇总表</div>
     <div class="modal-body">
       <div class="summary-columns" id="summaryColumns"></div>
       <div class="summary-table-wrap">
@@ -501,7 +501,7 @@
       </div>
       <div class="summary-total" id="summaryTotal"></div>
       <div class="summary-rename-panel hidden" id="summaryRenamePanel">
-        <div class="srp-header">🔄 重命名文件</div>
+        <div class="srp-header"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-pencil"></use></svg> 重命名文件</div>
         <div class="srp-presets">
           <span class="srp-label">模板：</span>
           <button class="srp-preset active" onclick="onRenamePresetClick(['amountTax','sellerName','invoiceNo'], this)">金额+销售方+号码</button>
@@ -520,15 +520,15 @@
     </div>
     <div class="modal-actions">
       <button class="btn" onclick="closeSummaryModal()">取消</button>
-      <button class="btn" id="summaryRenameBtn" onclick="toggleSummaryRename()">🔄 重命名文件</button>
-      <button class="btn btn-primary" onclick="exportSummaryCsv()">📥 导出 CSV</button>
+      <button class="btn" id="summaryRenameBtn" onclick="toggleSummaryRename()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-pencil"></use></svg> 重命名文件</button>
+      <button class="btn btn-primary" onclick="exportSummaryCsv()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-download"></use></svg> 导出 CSV</button>
     </div>
   </div>
 </div>
 
 <!-- Drag-in hint overlay (Tauri Enter/Leave 或浏览器 dragenter 触发) -->
 <div id="dropOverlay" class="drop-overlay">
-  <div class="drop-overlay-box">📄 释放鼠标，添加发票文件<small>支持 PDF / OFD / XML / 图片，可多选</small></div>
+  <div class="drop-overlay-box"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-file-up"></use></svg> 释放鼠标，添加发票文件<small>支持 PDF / OFD / XML / 图片，可多选</small></div>
 </div>
 
 <!-- Scripts — loaded in order: OCR → Layout → Print → App -->
@@ -539,6 +539,7 @@
   <p id="groupStatus" role="status"></p>
   <div class="modal-actions" id="groupActions"></div>
 </dialog>
+<script src="icons.js"></script>
 <script src="license.js"></script>
 <script src="ocr.js"></script>
 <script src="layout.js"></script>

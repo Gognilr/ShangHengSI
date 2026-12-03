@@ -766,6 +766,7 @@ async fn invoice_group_output(
     printer_name: Option<String>,
     copies: u32,
     collate: bool,
+    force_custom: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
@@ -790,12 +791,14 @@ async fn invoice_group_output(
                     Ok(serde_json::json!({ "saved": true }))
                 }
                 "print" => {
-                    let printer = printer_name.filter(|s| !s.is_empty()).ok_or("请先选择打印机")?;
+                    let printer = printer_name.filter(|s| !s.is_empty())
+                        .or_else(pdf_engine::get_default_printer_name)
+                        .ok_or("请先选择打印机")?;
                     let bytes = std::fs::read(&path).map_err(|e| format!("读取本组 PDF 失败：{e}"))?;
                     pdfium_print::pdfium_vector_print(
                         &bytes, &printer, copies.clamp(1, 99), request.settings.duplex, collate,
                         &request.settings.color_mode, request.settings.paper_w, request.settings.paper_h,
-                        true, None,
+                        true, force_custom.unwrap_or(false), None,
                     )?;
                     Ok(serde_json::json!({ "submitted": true }))
                 }
@@ -862,6 +865,7 @@ async fn pdfium_print_pdf(
             &color_mode,
             paper_w,
             paper_h,
+            false,
             false,
             Some(&print_progress_cb),
         )
