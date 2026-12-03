@@ -5,8 +5,9 @@ import SiBadge from '@/components/ui/SiBadge.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
 import InvoicePrintPreview from './InvoicePrintPreview.vue'
 import type { InvoiceFace } from './faces'
-import { fullSheetLayout, groupInvoicePages, paperOptions, papers, paperSize, suggestedPaper,
-  type Paper, type PaperGroup } from './paperGroups'
+import { placementGeometry, type PrintLayout } from './layout'
+import { defaultVoucherLayout, formatPaperSize, fullSheetLayout, groupInvoicePages, isLandscape,
+  paperOptions, papers, paperSize, printRuns, suggestedPaper, type Paper, type PaperGroup, type PaperOrientation } from './paperGroups'
 import { faceKey } from './selection'
 import type { InvoicePrint } from './useInvoicePrint'
 
@@ -19,16 +20,19 @@ const props = defineProps<{
 const locked = defineModel<boolean>('locked', { required: true })
 const emit = defineEmits<{ select: [face: InvoiceFace, selected: boolean] }>()
 
-const a4 = ref(fullSheetLayout('a4'))
+const a4 = ref(fullSheetLayout(papers.a4.width, papers.a4.height))
+const voucher = ref(defaultVoucherLayout())
+const orientation = ref<PaperOrientation>('auto')
+const edges = { top: '上', right: '右', bottom: '下', left: '左' } as const
 const paperOverrides = ref(new Map<string, Paper>())
 const copies = ref<Record<Paper, number>>({ a4: 1, voucher: 1 })
 const first = ref<Paper>('a4')
-const previewPaper = ref<Paper>('a4')
+const previewPaper = ref<Paper | 'pending'>('a4')
 const bulkPaper = ref('')
 const index = ref(0)
 const busy = ref<'save' | 'print' | null>(null)
 const error = ref('')
-const task = shallowRef<{ groups: PaperGroup[]; selected: readonly InvoiceFace[] }>()
+const task = shallowRef<{ groups: PaperGroup[]; runs: PaperGroup[]; selected: readonly InvoiceFace[] }>()
 const current = ref(0)
 const opened = ref(false)
 
@@ -36,20 +40,27 @@ const selectedKeys = computed(() => new Set((task.value?.selected ?? props.selec
 const reading = computed(() => props.engine.reading.value)
 const faces = computed(() => props.engine.faces.value)
 const failures = computed(() => props.engine.errors.value)
-const draft = computed(() => groupInvoicePages(props.selected, paperOverrides.value, a4.value, copies.value))
+const draft = computed(() => groupInvoicePages(props.selected, paperOverrides.value, a4.value,
+  orientation.value, voucher.value, copies.value))
 const groups = computed(() => task.value?.groups ?? [...draft.value.groups].sort(
   (left, right) => Number(right.paper === first.value) - Number(left.paper === first.value),
 ))
-const previewGroup = computed(() => groups.value.find(group => group.paper === previewPaper.value) ?? groups.value[0])
-const placements = computed(() => previewGroup.value?.pages.map(page => page.face) ?? [])
-const scales = computed(() => new Map(groups.value.flatMap(group => group.pages.map(page => [faceKey(page.face), page.scale] as const))))
-const activeGroup = computed(() => groups.value[current.value])
+const showPending = computed(() => draft.value.pending.length > 0
+  && (previewPaper.value === 'pending' || !groups.value.length))
+const previewGroup = computed(() => showPending.value ? undefined
+  : groups.value.find(group => group.paper === previewPaper.value) ?? groups.value[0])
+const previewCount = computed(() => showPending.value ? draft.value.pending.length : previewGroup.value?.sheets.length ?? 0)
+const sheet = computed(() => previewGroup.value?.sheets[index.value])
+const pendingFace = computed(() => showPending.value ? draft.value.pending[index.value] : undefined)
+const settingsLayout = computed(() => previewGroup.value?.paper === 'voucher' ? voucher.value : a4.value)
+const runs = computed(() => task.value?.runs ?? groups.value.flatMap(printRuns))
+const activeGroup = computed(() => runs.value[current.value])
 const controlsDisabled = computed(() => locked.value || !!busy.value)
 const canStart = computed(() => !reading.value && !draft.value.pending.length && draft.value.groups.every(group =>
   !group.error && Number.isInteger(group.copies) && group.copies >= 1 && group.copies <= 100))
 
-watch(() => previewGroup.value?.paper, () => { index.value = 0 })
-watch(() => previewGroup.value?.count ?? 0, count => {
+watch(() => showPending.value ? 'pending' : previewGroup.value?.paper, () => { index.value = 0 }, { flush: 'sync' })
+watch(previewCount, count => {
   index.value = Math.max(0, Math.min(index.value, count - 1))
 })
 
@@ -58,10 +69,26 @@ function faceLabel(face: InvoiceFace) {
 }
 
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 })
-const faceSize = (face: InvoiceFace) => `${number.format(face.widthMm)} × ${number.format(face.heightMm)} mm`
-const scaleLabel = (face: InvoiceFace) => {
-  const scale = scales.value.get(faceKey(face))
-  return scale === undefined ? '' : ` · ${number.format(scale * 100)}%`
+const faceSize = (face: InvoiceFace) => formatPaperSize(Number(face.widthMm.toFixed(2)), Number(face.heightMm.toFixed(2)))
+const layoutSize = (layout: PrintLayout) => formatPaperSize(layout.paperWidthMm, layout.paperHeightMm)
+const sourceLabel = (face: InvoiceFace) => face.kind === 'image' ? '估算' : face.kind === 'xml' ? '生成版面' : '原页'
+const scaleLabel = (face: InvoiceFace, position: number) => {
+  const current = sheet.value!
+  const { scale } = placementGeometry(face, current.slots[position], current.layout, face)
+  return number.format(scale * 100) + '%'
+}
+const mixedA4 = computed(() => runs.value.filter(group => group.paper === 'a4').length > 1)
+const runLabel = (group: PaperGroup) => group.paper === 'a4'
+  ? `A4 ${isLandscape(group.sheets[0].layout) ? '横向' : '纵向'}`
+  : papers.voucher.label
+const paperState = (paper: Paper) => {
+  if (activeGroup.value?.paper === paper) return '当前组'
+  return runs.value.slice(current.value).some(run => run.paper === paper) ? '待打印' : '已确认出纸'
+}
+
+function quickLayout(tickets: 1 | 2) {
+  a4.value.columns = 1
+  a4.value.rows = tickets
 }
 
 function changePaper(pages: readonly InvoiceFace[], paper: string) {
@@ -110,7 +137,7 @@ async function save(group: PaperGroup) {
   if (busy.value || group.error) return
   busy.value = 'save'
   error.value = ''
-  await outputFailed(() => props.engine.savePdf(group.pages.map(page => page.face), group.layout,
+  await outputFailed(() => props.engine.savePdf(group.sheets,
     `发票排版-${papers[group.paper].label}.pdf`))
 }
 
@@ -119,13 +146,14 @@ async function print() {
   if (busy.value || !group || (!task.value && !canStart.value)) return
   const starting = !task.value
   if (starting) {
-    task.value = { groups: groups.value, selected: [...props.selected] }
+    task.value = { groups: groups.value, runs: runs.value, selected: [...props.selected] }
     locked.value = true
   }
   previewPaper.value = group.paper
+  index.value = group.sheets[0].index
   busy.value = 'print'
   error.value = ''
-  const failed = await outputFailed(() => props.engine.print(group.pages.map(page => page.face), group.layout, group.copies))
+  const failed = await outputFailed(() => props.engine.print(group.sheets, group.copies))
   if (!failed) opened.value = true
   else if (starting) resetTask()
 }
@@ -135,7 +163,10 @@ function confirmOutput() {
   current.value++
   opened.value = false
   error.value = ''
-  if (activeGroup.value) previewPaper.value = activeGroup.value.paper
+  if (activeGroup.value) {
+    previewPaper.value = activeGroup.value.paper
+    index.value = activeGroup.value.sheets[0].index
+  }
 }
 </script>
 
@@ -155,15 +186,16 @@ function confirmOutput() {
             </el-select>
           </label>
           <el-button type="primary" :disabled="!!busy || !canStart" @click="print">
-            打印{{ papers[activeGroup.paper].label }}组
+            打印 {{ runLabel(activeGroup) }}组
           </el-button>
         </div>
       </header>
-      <div v-for="(group, position) in groups" :key="group.paper" class="paper-group"
-        :class="{ current: task && position === current }">
+      <div v-for="group in groups" :key="group.paper" class="paper-group"
+        :class="{ current: task && group.paper === activeGroup?.paper }">
         <button type="button" class="group-preview num" :aria-pressed="previewGroup?.paper === group.paper"
           @click="previewPaper = group.paper">
-          {{ papers[group.paper].label }} · {{ paperSize(group.paper) }} · {{ group.count }} 张
+          {{ papers[group.paper].label }} · {{ group.paper === 'a4' && mixedA4 ? '横向与纵向' : paperSize(group.paper) }}
+          · {{ group.sheets.length }} 张
         </button>
         <SiNotice v-if="group.error" class="group-error" type="error" :title="group.error" />
         <label v-if="!task" class="copies">
@@ -173,20 +205,24 @@ function confirmOutput() {
         </label>
         <template v-else>
           <span class="meta num">{{ group.copies }} 份</span>
-          <SiBadge :tone="position < current ? 'ok' : position === current ? 'brand' : 'neutral'">
-            {{ position < current ? '已确认出纸' : position === current ? '当前组' : '待打印' }}
+          <SiBadge :tone="paperState(group.paper) === '已确认出纸' ? 'ok' : group.paper === activeGroup?.paper ? 'brand' : 'neutral'">
+            {{ paperState(group.paper) }}
           </SiBadge>
         </template>
-        <el-button class="group-save" :disabled="!!busy || !group.count"
+        <el-button class="group-save" :disabled="!!busy || !group.sheets.length"
           :aria-label="'保存 ' + papers[group.paper].label + ' PDF'" @click="save(group)">保存 PDF</el-button>
       </div>
+      <p v-if="mixedA4" class="meta">A4 含横向和纵向。请按提示分次打印，在每个打印窗口核对方向和纸张大小。</p>
       <SiNotice v-if="error" type="error" :title="error" />
       <div v-if="task || busy" class="queue-footer">
         <div class="print-state" role="status">
           <template v-if="busy === 'print'">正在本机准备打印</template>
           <template v-else-if="busy === 'save'">正在本机生成 PDF</template>
-          <template v-else-if="opened">已打开打印窗口。请核对实际出纸。取消或出纸失败时可重试当前组。</template>
-          <template v-else-if="task && activeGroup">请换上{{ papers[activeGroup.paper].label }}（{{ paperSize(activeGroup.paper) }}）。</template>
+          <template v-else-if="opened && activeGroup">已打开 {{ runLabel(activeGroup) }}打印窗口。请核对实际出纸。取消或出纸失败时可重试当前组。</template>
+          <template v-else-if="task && activeGroup">
+            <template v-if="runs[current - 1]?.paper !== activeGroup.paper">请换上{{ papers[activeGroup.paper].label }}。</template>
+            接下来打印 {{ runLabel(activeGroup) }}（{{ layoutSize(activeGroup.sheets[0].layout) }}）。
+          </template>
           <template v-else-if="task">本次所有组均已确认出纸。</template>
         </div>
         <div v-if="task" class="queue-actions">
@@ -196,7 +232,7 @@ function confirmOutput() {
             <el-button type="primary" :disabled="!!busy" @click="confirmOutput">确认本组出纸</el-button>
           </template>
           <el-button v-else-if="activeGroup && current > 0" type="primary" :disabled="!!busy" @click="print">
-            已换好纸，打印{{ papers[activeGroup.paper].label }}组
+            打印 {{ runLabel(activeGroup) }}组
           </el-button>
         </div>
       </div>
@@ -206,16 +242,17 @@ function confirmOutput() {
       <section class="paper layout-panel" aria-labelledby="preview-title">
         <header class="panel-heading">
           <h2 id="preview-title">纸张预览</h2>
-          <p v-if="previewGroup" class="meta num">{{ papers[previewGroup.paper].label }} · {{ paperSize(previewGroup.paper) }}</p>
+          <p v-if="sheet && previewGroup" class="meta num">{{ papers[previewGroup.paper].label }} · {{ layoutSize(sheet.layout) }}</p>
+          <p v-else-if="pendingFace" class="meta num">待选纸型 · {{ faceSize(pendingFace) }}</p>
         </header>
-        <InvoicePrintPreview v-if="visible" :engine="engine" :placements="placements"
-          :layout="previewGroup?.layout ?? a4" :index="index" :reading="reading" />
-        <div v-if="previewGroup?.count" class="page-picker" aria-label="预览翻页">
+        <InvoicePrintPreview v-if="visible" :engine="engine" :sheet="sheet" :face="pendingFace"
+          :index="index" :reading="reading" />
+        <div v-if="previewCount" class="page-picker" aria-label="预览翻页">
           <el-button circle aria-label="上一页" :disabled="index === 0" @click="index--">
             <ChevronLeft :size="16" aria-hidden="true" />
           </el-button>
-          <span class="num" aria-live="polite">第 {{ index + 1 }} / {{ previewGroup.count }} 页</span>
-          <el-button circle aria-label="下一页" :disabled="index >= previewGroup.count - 1" @click="index++">
+          <span class="num" aria-live="polite">第 {{ index + 1 }} / {{ previewCount }} 页</span>
+          <el-button circle aria-label="下一页" :disabled="index >= previewCount - 1" @click="index++">
             <ChevronRight :size="16" aria-hidden="true" />
           </el-button>
         </div>
@@ -236,10 +273,12 @@ function confirmOutput() {
         </SiNotice>
         <SiNotice v-if="!task && draft.pending.length" class="face-notice" type="warning"
           :title="draft.pending.length + ' 个已选票面待选纸型。请逐页选择或批量改纸型。'" />
+        <el-button v-if="draft.pending.length" class="pending-preview" :aria-pressed="showPending"
+          @click="previewPaper = 'pending'">预览待选票面</el-button>
         <el-select v-if="selectedKeys.size" v-model="bulkPaper" class="bulk-paper" aria-label="批量改纸型"
           placeholder="批量改纸型" :disabled="controlsDisabled" @change="changeCheckedPaper">
+          <el-option value="auto" label="自动" />
           <el-option v-for="paper in paperOptions" :key="paper" :value="paper" :label="papers[paper].label" />
-          <el-option value="suggested" label="恢复逐页建议" />
         </el-select>
         <div v-if="faces.length" class="face-list">
           <div v-for="face in faces" :key="faceKey(face)" class="face">
@@ -248,12 +287,11 @@ function confirmOutput() {
               {{ faceLabel(face) }}
             </el-checkbox>
             <p class="meta num">
-              {{ face.kind === 'image' ? '估算' : face.kind === 'xml' ? '生成版面' : '原页' }}
-              {{ faceSize(face) }}{{ scaleLabel(face) }}
+              {{ sourceLabel(face) }} {{ faceSize(face) }}
             </p>
-            <el-select :aria-label="faceLabel(face) + '的输出纸型'" :model-value="paperOverrides.get(faceKey(face)) ?? 'suggested'"
+            <el-select :aria-label="faceLabel(face) + '的输出纸型'" :model-value="paperOverrides.get(faceKey(face)) ?? 'auto'"
               :disabled="controlsDisabled" @change="(paper: string) => changePaper([face], paper)">
-              <el-option value="suggested" :label="suggestedPaper(face) ? '建议 · ' + papers[suggestedPaper(face)!].label : '请选择纸型'" />
+              <el-option value="auto" :label="'自动 · ' + (suggestedPaper(face) ? papers[suggestedPaper(face)!].label : '待选纸型')" />
               <el-option v-for="paper in paperOptions" :key="paper" :value="paper" :label="papers[paper].label" />
             </el-select>
           </div>
@@ -263,13 +301,48 @@ function confirmOutput() {
 
       <section v-if="faces.length" class="settings layout-panel" aria-labelledby="settings-title">
         <header class="panel-heading"><h2 id="settings-title">纸张与排版</h2></header>
-        <div v-if="previewGroup" class="setting-group">
-          <h3>纸张</h3>
-          <p class="meta num">{{ papers[previewGroup.paper].label }} · {{ paperSize(previewGroup.paper) }}</p>
+        <div v-if="sheet || pendingFace" class="setting-group">
+          <h3>当前纸页</h3>
+          <p v-if="sheet" class="meta num">目标 {{ layoutSize(sheet.layout) }}</p>
+          <ul v-if="sheet" class="sheet-faces">
+            <li v-for="(face, position) in sheet.placements" :key="faceKey(face)">
+              <span>{{ faceLabel(face) }}</span>
+              <p class="meta num">{{ sourceLabel(face) }} {{ faceSize(face) }} · {{ scaleLabel(face, position) }}</p>
+            </li>
+          </ul>
+          <template v-else-if="pendingFace">
+            <p>{{ faceLabel(pendingFace) }}</p>
+            <p class="meta num">{{ sourceLabel(pendingFace) }} {{ faceSize(pendingFace) }} · 待选纸型</p>
+          </template>
         </div>
+        <el-form v-if="previewGroup" :disabled="controlsDisabled" label-position="top" @submit.prevent>
+          <div class="setting-group">
+            <el-form-item v-if="previewGroup.paper === 'a4'" label="A4 方向">
+              <el-select v-model="orientation">
+                <el-option value="auto" label="跟随原页" />
+                <el-option value="portrait" label="纵向" />
+                <el-option value="landscape" label="横向" />
+              </el-select>
+            </el-form-item>
+            <h3>{{ previewGroup.paper === 'voucher' ? '凭证纸边距与装订' : 'A4 边距' }}</h3>
+            <div class="layout-fields">
+              <el-form-item v-for="(label, edge) in edges" :key="edge"
+                :label="(previewGroup.paper === 'voucher' && edge === 'left' ? '左装订边' : label + '边距') + '（毫米）'">
+                <el-input-number v-model="settingsLayout.margins[edge]" controls-position="right" :min="0"
+                  :precision="1" :value-on-clear="0" />
+              </el-form-item>
+            </div>
+            <el-button v-if="previewGroup.paper === 'voucher'" :disabled="controlsDisabled"
+              @click="voucher = defaultVoucherLayout()">恢复默认边距</el-button>
+          </div>
+        </el-form>
         <el-form v-if="previewGroup?.paper === 'a4'" :disabled="controlsDisabled" label-position="top" @submit.prevent>
           <div class="setting-group">
             <h3>版面布局</h3>
+            <div class="quick-layout">
+              <el-button :disabled="controlsDisabled" @click="quickLayout(1)">一页一票</el-button>
+              <el-button :disabled="controlsDisabled" @click="quickLayout(2)">一页两票</el-button>
+            </div>
             <div class="layout-fields">
               <el-form-item label="每页行数"><el-input-number v-model="a4.rows" controls-position="right" :min="1" :max="20" :value-on-clear="1" /></el-form-item>
               <el-form-item label="每页列数"><el-input-number v-model="a4.columns" controls-position="right" :min="1" :max="20" :value-on-clear="1" /></el-form-item>
@@ -297,7 +370,7 @@ function confirmOutput() {
           </div>
         </el-form>
         <p v-else-if="previewGroup?.paper === 'voucher'" class="meta">每张凭证纸放一个票面并居中，过大时等比缩小。</p>
-        <p v-else class="meta">为已选票面指定纸型后，可查看对应排版。</p>
+        <p v-else class="meta">选好纸型后可调整打印排版。</p>
       </section>
     </div>
   </div>
@@ -352,6 +425,7 @@ function confirmOutput() {
 .face-notice { margin: 8px; }
 .file-failures { max-height: 9rem; margin: 0; padding-left: 16px; overflow-y: auto; overflow-wrap: anywhere; }
 .bulk-paper { width: calc(100% - 24px); margin: 10px 12px 0; }
+.pending-preview { margin: 0 12px 4px; }
 .face-list { max-height: 62vh; overflow: auto; scrollbar-gutter: stable; }
 .face { display: grid; gap: 4px; padding: 10px 12px; border-bottom: 1px solid var(--si-hair-faint); }
 .face:last-child { border-bottom: 0; }
@@ -363,6 +437,9 @@ function confirmOutput() {
 .setting-group { padding: 10px 12px; }
 .setting-group + .setting-group, .settings .el-form { border-top: 1px solid var(--si-hair-faint); }
 .setting-group h3 { margin: 0 0 6px; color: var(--si-ink-1); font: var(--si-font-label); }
+.sheet-faces { display: grid; gap: 4px; margin: 4px 0 0; padding: 0; list-style: none; overflow-wrap: anywhere; }
+.quick-layout { display: flex; flex-wrap: wrap; gap: 4px; margin: 0 0 8px; }
+.quick-layout :deep(.el-button) { margin: 0; padding-inline: 8px; }
 .layout-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 8px; }
 .settings :deep(.el-form-item) { margin-bottom: 8px; }
 .settings :deep(.el-form-item__label) { margin-bottom: 4px; }

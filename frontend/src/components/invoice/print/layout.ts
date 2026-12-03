@@ -6,7 +6,7 @@ export interface PrintLayout {
   paperHeightMm: number
   columns: number
   rows: number
-  /** 沿用原版槽内留边，单位 mm。 */
+  /** 纸张四边的留白，单位 mm。 */
   margins: { top: number; right: number; bottom: number; left: number }
   columnGapMm: number
   rowGapMm: number
@@ -40,12 +40,20 @@ export interface PrintPlacement {
 }
 
 export interface SheetSlot { x: number; y: number; width: number; height: number }
-export interface PrintSheet { slots: SheetSlot[]; placements: PrintPlacement[]; index: number; total: number }
+export interface PrintSheet<Placement extends PrintPlacement = PrintPlacement> {
+  layout: PrintLayout
+  slots: SheetSlot[]
+  placements: Placement[]
+  index: number
+  total: number
+}
 
 const singleLine = (text: string) => text.replace(/\s+/g, ' ').trim()
 
-/** 按上游 calculateLayout 的槽内留边、行列间距和独立页脚区域分页。 */
-export function arrangeInvoiceSheets(placements: readonly PrintPlacement[], layout: PrintLayout): PrintSheet[] {
+/** 扣除四边留白、行列间距和独立页脚区域后分页。 */
+export function arrangeInvoiceSheets<Placement extends PrintPlacement>(
+  placements: readonly Placement[], layout: PrintLayout,
+): PrintSheet<Placement>[] {
   const { columns, rows, paperWidthMm, paperHeightMm, margins, columnGapMm, rowGapMm } = layout
   const nonnegative = [...Object.values(margins), columnGapMm, rowGapMm]
   if (![columns, rows].every(n => Number.isInteger(n) && n >= 1 && n <= 20)
@@ -53,12 +61,13 @@ export function arrangeInvoiceSheets(placements: readonly PrintPlacement[], layo
     || !nonnegative.every(n => Number.isFinite(n) && n >= 0)) throw new Error('纸张或网格参数无效')
   const footerLines = Number(Boolean(singleLine(layout.footer))) + Number(layout.pageNumbers || layout.printDate)
   const footerHeight = footerLines ? 3 + footerLines * 5 : 0
-  const width = paperWidthMm / columns - margins.left - margins.right - (columns - 1) * columnGapMm / columns
-  const height = (paperHeightMm - footerHeight - (rows - 1) * rowGapMm) / rows - margins.top - margins.bottom
+  const contentWidth = paperWidthMm - margins.left - margins.right
+  const width = (contentWidth - (columns - 1) * columnGapMm) / columns
+  const height = (paperHeightMm - margins.top - margins.bottom - footerHeight - (rows - 1) * rowGapMm) / rows
   if (width <= 0 || height <= 0) throw new Error('纸张留边过大，请调整排版')
   const slots = Array.from({ length: rows * columns }, (_, i) => ({
-    x: margins.left + i % columns * (width + margins.left + margins.right + columnGapMm),
-    y: margins.top + Math.floor(i / columns) * (height + margins.top + margins.bottom + rowGapMm),
+    x: margins.left + i % columns * (width + columnGapMm),
+    y: margins.top + Math.floor(i / columns) * (height + rowGapMm),
     width, height,
   }))
   const items = placements.flatMap(item => {
@@ -71,7 +80,7 @@ export function arrangeInvoiceSheets(placements: readonly PrintPlacement[], layo
   })
   const total = Math.ceil(items.length / slots.length)
   return Array.from({ length: total }, (_, index) => ({
-    slots, placements: items.slice(index * slots.length, (index + 1) * slots.length), index, total,
+    layout, slots, placements: items.slice(index * slots.length, (index + 1) * slots.length), index, total,
   }))
 }
 
@@ -93,10 +102,14 @@ function drawText(ctx: CanvasRenderingContext2D, text: string, x: number, y: num
 }
 
 export async function renderSheet(
-  sheet: PrintSheet, layout: PrintLayout, getFace: (item: PrintPlacement) => RenderableFace,
+  sheet: PrintSheet, getFace: (item: PrintPlacement) => RenderableFace,
   dpi: number, signal: AbortSignal,
 ): Promise<HTMLCanvasElement> {
-  const { paperWidthMm: width, paperHeightMm: height } = layout
+  const { layout } = sheet
+  const { paperWidthMm: width, paperHeightMm: height, margins } = layout
+  const contentWidth = width - margins.left - margins.right
+  const center = margins.left + contentWidth / 2
+  const bottomEdge = height - margins.bottom
   const pixels = Math.min(dpi / 25.4, 4096 / Math.max(width, height))
   const footer = singleLine(layout.footer)
   const watermark = singleLine(layout.watermark)
@@ -160,14 +173,14 @@ export async function renderSheet(
         if (i >= layout.columns && i % layout.columns === 0) {
           const above = sheet.slots[i - layout.columns]
           const y = (slot.y + above.y + above.height) / 2
-          ctx.moveTo(0, y)
-          ctx.lineTo(width, y)
+          ctx.moveTo(margins.left, y)
+          ctx.lineTo(width - margins.right, y)
         }
         if (i > 0 && i < layout.columns) {
           const left = sheet.slots[i - 1]
           const x = (slot.x + left.x + left.width) / 2
           const bottom = sheet.slots.at(-1)!
-          ctx.moveTo(x, 0)
+          ctx.moveTo(x, margins.top)
           ctx.lineTo(x, bottom.y + bottom.height)
         }
       })
@@ -176,15 +189,15 @@ export async function renderSheet(
     ctx.fillStyle = 'black'
     ctx.font = `3px ${PRINT_FONT}`
     ctx.textAlign = 'center'
-    drawText(ctx, footer, width / 2, height - 3, width - 6)
-    const y = height - (footer ? 8 : 3)
+    drawText(ctx, footer, center, bottomEdge - 3, contentWidth)
+    const y = bottomEdge - (footer ? 8 : 3)
     if (pageLabel && date) {
       ctx.textAlign = 'left'
-      drawText(ctx, pageLabel, 3, y, width / 2 - 3)
+      drawText(ctx, pageLabel, margins.left, y, contentWidth / 2)
       ctx.textAlign = 'right'
-      drawText(ctx, date, width - 3, y, width / 2 - 3)
+      drawText(ctx, date, width - margins.right, y, contentWidth / 2)
     } else {
-      drawText(ctx, pageLabel || date, width / 2, y, width - 6)
+      drawText(ctx, pageLabel || date, center, y, contentWidth)
     }
     return canvas
   } catch (error) {

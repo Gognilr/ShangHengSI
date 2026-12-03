@@ -2,7 +2,7 @@ import { onScopeDispose, readonly, shallowRef } from 'vue'
 import { saveBlob } from '@/utils/save'
 import { canvasBlob, loadPdfLib } from './assets'
 import { readInvoiceSource, type InvoiceFace, type InvoicePrintSource, type RenderableFace } from './faces'
-import { arrangeInvoiceSheets, renderSheet, type PrintLayout, type PrintPlacement } from './layout'
+import { renderSheet, type PrintPlacement, type PrintSheet } from './layout'
 
 type SourceError = { sourceId: string; message: string }
 
@@ -104,10 +104,7 @@ export function useInvoicePrint() {
     return face
   }
 
-  async function sheetImage(
-    sheet: ReturnType<typeof arrangeInvoiceSheets>[number], layout: PrintLayout, dpi: number, signal: AbortSignal,
-  ) {
-    const canvas = await renderSheet(sheet, layout, getFace, dpi, signal)
+  async function imageBlob(canvas: HTMLCanvasElement, signal: AbortSignal) {
     try {
       const blob = await canvasBlob(canvas)
       signal.throwIfAborted()
@@ -117,27 +114,24 @@ export function useInvoicePrint() {
     }
   }
 
-  function preview(placements: readonly PrintPlacement[], layout: PrintLayout, index = 0, caller?: AbortSignal) {
+  function preview(item: { sheet: PrintSheet } | { face: InvoiceFace }, caller?: AbortSignal) {
     return run(async signal => {
-      const sheet = arrangeInvoiceSheets(placements, layout)[index]
-      if (!sheet) return null
-      const blob = await sheetImage(sheet, layout, 126, signal)
-      signal.throwIfAborted()
-      return holdUrl(blob)
+      const canvas = 'sheet' in item
+        ? await renderSheet(item.sheet, getFace, 126, signal)
+        : await getFace(item.face).draw(126 / 25.4, signal)
+      return holdUrl(await imageBlob(canvas, signal))
     }, caller)
   }
 
-  async function composePdf(placements: readonly PrintPlacement[], layout: PrintLayout, signal: AbortSignal) {
-    const options = { ...layout, margins: { ...layout.margins } }
-    const sheets = arrangeInvoiceSheets(placements, options)
+  async function composePdf(sheets: readonly PrintSheet[], signal: AbortSignal) {
     if (!sheets.length) throw new Error('请先选择要导出的票面')
     const { default: pdfLib } = await loadPdfLib()
     signal.throwIfAborted()
     const pdf = await pdfLib.PDFDocument.create()
-    const width = options.paperWidthMm * 72 / 25.4
-    const height = options.paperHeightMm * 72 / 25.4
     for (const sheet of sheets) {
-      const blob = await sheetImage(sheet, options, 300, signal)
+      const width = sheet.layout.paperWidthMm * 72 / 25.4
+      const height = sheet.layout.paperHeightMm * 72 / 25.4
+      const blob = await imageBlob(await renderSheet(sheet, getFace, 300, signal), signal)
       const image = await pdf.embedPng(await blob.arrayBuffer())
       signal.throwIfAborted()
       pdf.addPage([width, height]).drawImage(image, { x: 0, y: 0, width, height })
@@ -147,30 +141,30 @@ export function useInvoicePrint() {
     return new Blob([bytes], { type: 'application/pdf' })
   }
 
-  function exportPdf(placements: readonly PrintPlacement[], layout: PrintLayout) {
-    return run(signal => composePdf(placements, layout, signal))
+  function exportPdf(sheets: readonly PrintSheet[]) {
+    return run(signal => composePdf(sheets, signal))
   }
 
-  function savePdf(placements: readonly PrintPlacement[], layout: PrintLayout, filename = '发票排版.pdf') {
+  function savePdf(sheets: readonly PrintSheet[], filename = '发票排版.pdf') {
     return run(async signal => {
-      const blob = await composePdf(placements, layout, signal)
+      const blob = await composePdf(sheets, signal)
       signal.throwIfAborted()
       return saveBlob(blob, filename)
     })
   }
 
-  function print(placements: readonly PrintPlacement[], layout: PrintLayout, copies = 1) {
+  function print(sheets: readonly PrintSheet[], copies = 1) {
     return run(async signal => {
       if (disposePrint) throw new Error('请先关闭当前打印窗口')
       if (!Number.isInteger(copies) || copies < 1 || copies > 100) throw new Error('打印份数必须在 1 到 100 之间')
-      const options = { ...layout, margins: { ...layout.margins } }
-      const sheets = arrangeInvoiceSheets(placements, options)
       if (!sheets.length) throw new Error('请先选择要打印的票面')
+      const { paperWidthMm: width, paperHeightMm: height } = sheets[0].layout
+      if (sheets.some(({ layout }) => layout.paperWidthMm !== width || layout.paperHeightMm !== height)) {
+        throw new Error('请分组打印不同纸幅或方向的纸页')
+      }
       const area = document.createElement('div')
       area.dataset.siInvoicePrint = ''
       const style = document.createElement('style')
-      const width = options.paperWidthMm
-      const height = options.paperHeightMm
       style.textContent = `
         @media screen { [data-si-invoice-print] { display: none; } }
         @media print {
@@ -193,7 +187,7 @@ export function useInvoicePrint() {
         area.appendChild(style)
         document.body.appendChild(area)
         for (const sheet of sheets) {
-          const blob = await sheetImage(sheet, options, 300, signal)
+          const blob = await imageBlob(await renderSheet(sheet, getFace, 300, signal), signal)
           signal.throwIfAborted()
           const url = holdUrl(blob)
           printUrls.push(url)

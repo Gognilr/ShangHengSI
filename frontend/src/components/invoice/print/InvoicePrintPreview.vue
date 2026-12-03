@@ -2,12 +2,13 @@
 import { computed, shallowRef, watch } from 'vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
 import type { InvoicePrint } from './useInvoicePrint'
-import type { PrintLayout, PrintPlacement } from './layout'
+import type { InvoiceFace } from './faces'
+import type { PrintSheet } from './layout'
 
 const props = defineProps<{
   engine: InvoicePrint
-  placements: readonly PrintPlacement[]
-  layout: PrintLayout
+  sheet?: PrintSheet
+  face?: InvoiceFace
   index: number
   reading: boolean
 }>()
@@ -15,10 +16,14 @@ const props = defineProps<{
 const url = shallowRef<string | null>(null)
 const pending = shallowRef(false)
 const error = shallowRef('')
-const paperRatio = computed(() => props.layout.paperWidthMm / props.layout.paperHeightMm)
+const paperRatio = computed(() => {
+  if (props.sheet) return props.sheet.layout.paperWidthMm / props.sheet.layout.paperHeightMm
+  if (props.face) return props.face.widthMm / props.face.heightMm
+  return 210 / 297
+})
 
-watch(() => [props.engine.faces.value, props.placements, props.layout, props.index] as const,
-  async ([faces, placements, layout, index], _previous, onCleanup) => {
+watch(() => [props.sheet, props.face] as const,
+  async ([sheet, face], _previous, onCleanup) => {
     const engine = props.engine
     const controller = new AbortController()
     let ownedUrl: string | null = null
@@ -29,10 +34,11 @@ watch(() => [props.engine.faces.value, props.placements, props.layout, props.ind
     url.value = null
     pending.value = false
     error.value = ''
-    if (!faces.length || !placements.length) return
+    const item = sheet ? { sheet } : face ? { face } : null
+    if (!item) return
     pending.value = true
     try {
-      const preview = await engine.preview(placements, layout, index, controller.signal)
+      const preview = await engine.preview(item, controller.signal)
       if (controller.signal.aborted) {
         if (preview) engine.releaseUrl(preview)
         return
@@ -46,16 +52,16 @@ watch(() => [props.engine.faces.value, props.placements, props.layout, props.ind
     } finally {
       if (!controller.signal.aborted) pending.value = false
     }
-  }, { immediate: true, deep: true })
+  }, { immediate: true })
 </script>
 
 <template>
   <div class="invoice-print-preview" :style="{ '--paper-ratio': paperRatio }">
     <div class="sheet" :class="{ ready: url }" :aria-busy="reading || pending">
-      <img v-if="url" :src="url" :alt="`打印预览，第 ${index + 1} 页`" />
+      <img v-if="url" :src="url" :alt="`${face ? '原页预览' : '打印预览'}，第 ${index + 1} 页`" />
       <SiNotice v-else-if="error" type="error" title="无法显示排版预览" :description="error" />
       <p v-else-if="reading || pending" role="status">{{ reading ? '正在本机读取票面' : '正在本机生成票面预览' }}</p>
-      <p v-else-if="!placements.length">勾选票面并选择纸型后可查看预览。</p>
+      <p v-else-if="!sheet && !face">勾选票面后可查看预览。</p>
       <p v-else>暂无可预览的页面。</p>
     </div>
   </div>

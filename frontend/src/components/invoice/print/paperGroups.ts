@@ -1,5 +1,5 @@
 import type { InvoiceFace } from './faces'
-import { arrangeInvoiceSheets, defaultPrintLayout, placementGeometry, type PrintLayout } from './layout'
+import { arrangeInvoiceSheets, defaultPrintLayout, type PrintLayout, type PrintSheet } from './layout'
 import { faceKey } from './selection'
 
 export const papers = {
@@ -8,36 +8,47 @@ export const papers = {
 } as const
 
 export type Paper = keyof typeof papers
+export type PaperOrientation = 'auto' | 'portrait' | 'landscape'
 export const paperOptions = Object.keys(papers) as Paper[]
-export const paperSize = (paper: Paper) => `${papers[paper].width} × ${papers[paper].height} mm`
+export const formatPaperSize = (width: number, height: number) => `${width} × ${height} mm`
+export const paperSize = (paper: Paper) => formatPaperSize(papers[paper].width, papers[paper].height)
+export const isLandscape = (layout: PrintLayout) => layout.paperWidthMm > layout.paperHeightMm
 
-export function fullSheetLayout(paper: Paper): PrintLayout {
+export function fullSheetLayout(width: number, height: number): PrintLayout {
   return {
     ...defaultPrintLayout,
-    paperWidthMm: papers[paper].width, paperHeightMm: papers[paper].height,
+    paperWidthMm: width, paperHeightMm: height,
     rows: 1, columns: 1, margins: { top: 0, right: 0, bottom: 0, left: 0 }, fit: 'shrink',
   }
 }
 
+export function defaultVoucherLayout(): PrintLayout {
+  return {
+    ...fullSheetLayout(papers.voucher.width, papers.voucher.height),
+    margins: { top: 3, right: 5, bottom: 3, left: 15 },
+  }
+}
+
 export function suggestedPaper(face: InvoiceFace): Paper | undefined {
-  // 图片的毫米数是渲染用估算。对有固定版面的文件容许 1 mm 导出舍入误差。
-  if (face.kind === 'image' || Math.abs(face.widthMm - 210) > 1) return
-  if (Math.abs(face.heightMm - 297) <= 1) return 'a4'
-  if (Math.abs(face.heightMm - 140) <= 1) return 'voucher'
+  // PDF 页的宽高已经包含原件旋转。图片的毫米数仅供预览估算。
+  if (face.kind === 'image') return
+  const { widthMm, heightMm } = face
+  const matches = (width: number, height: number) =>
+    Math.abs(widthMm - width) <= 1 && Math.abs(heightMm - height) <= 1
+  if (matches(210, 297) || matches(297, 210)) return 'a4'
+  if (matches(210, 140) || matches(215, 139) || matches(240, 140)) return 'voucher'
 }
 
 export interface PaperGroup {
   paper: Paper
-  layout: PrintLayout
-  pages: { face: InvoiceFace; scale: number }[]
-  count: number
+  sheets: PrintSheet<InvoiceFace>[]
   copies: number
   error: string
 }
 
 export function groupInvoicePages(
   selected: readonly InvoiceFace[], overrides: ReadonlyMap<string, Paper>, a4: PrintLayout,
-  copies: Readonly<Record<Paper, number>>,
+  orientation: PaperOrientation, voucher: PrintLayout, copies: Readonly<Record<Paper, number>>,
 ) {
   const pending: InvoiceFace[] = []
   const facesByPaper = new Map<Paper, InvoiceFace[]>()
@@ -52,20 +63,44 @@ export function groupInvoicePages(
     facesByPaper.set(paper, faces)
   }
   const groups = Array.from(facesByPaper, ([paper, faces]): PaperGroup => {
-    const layout = paper === 'a4' ? { ...a4, margins: { ...a4.margins } } : fullSheetLayout(paper)
     try {
-      const sheets = arrangeInvoiceSheets(faces, layout)
-      const slots = sheets[0].slots
-      const pages = faces.map((face, index) => ({
-        face, scale: placementGeometry(face, slots[index % slots.length], layout, face).scale,
-      }))
-      return { paper, layout, pages, count: sheets.length, copies: copies[paper], error: '' }
+      const runs: { layout: PrintLayout; faces: InvoiceFace[] }[] = []
+      for (const face of faces) {
+        const landscape = paper === 'a4' && (orientation === 'landscape'
+          || (orientation === 'auto' && face.widthMm > face.heightMm))
+        const last = runs.at(-1)
+        if (last && isLandscape(last.layout) === (paper === 'voucher' || landscape)) {
+          last.faces.push(face)
+          continue
+        }
+        const base = paper === 'voucher' ? voucher : a4
+        const layout = { ...base, margins: { ...base.margins } }
+        if (landscape) [layout.paperWidthMm, layout.paperHeightMm] = [papers.a4.height, papers.a4.width]
+        runs.push({ layout, faces: [face] })
+      }
+      const sheets = runs.flatMap(run => arrangeInvoiceSheets(run.faces, run.layout))
+      sheets.forEach((sheet, index) => {
+        sheet.index = index
+        sheet.total = sheets.length
+      })
+      return { paper, sheets, copies: copies[paper], error: '' }
     } catch (error) {
       return {
-        paper, layout, pages: [], count: 0, copies: copies[paper],
+        paper, sheets: [], copies: copies[paper],
         error: error instanceof Error ? error.message : '无法计算排版，请调整纸张设置',
       }
     }
   })
   return { groups, pending }
+}
+
+/** 驱动每次只接收一种方向，保持纸页顺序并在换方向时另开窗口。 */
+export function printRuns(group: PaperGroup): PaperGroup[] {
+  const runs: PaperGroup[] = []
+  for (const sheet of group.sheets) {
+    const last = runs.at(-1)
+    if (last && isLandscape(last.sheets[0].layout) === isLandscape(sheet.layout)) last.sheets.push(sheet)
+    else runs.push({ ...group, sheets: [sheet] })
+  }
+  return runs
 }
