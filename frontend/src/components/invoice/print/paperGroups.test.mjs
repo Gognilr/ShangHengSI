@@ -14,7 +14,7 @@ after(async () => {
   await server.close()
   delete globalThis.location
 })
-const { defaultVoucherLayout, fullSheetLayout, groupInvoicePages, printRuns, suggestedPaper } =
+const { defaultVoucherLayout, fullSheetLayout, groupInvoicePages, invoicePreviewPages, printRuns, suggestedPaper } =
   await server.ssrLoadModule('/src/components/invoice/print/paperGroups.ts')
 const { placementGeometry } = await server.ssrLoadModule('/src/components/invoice/print/layout.ts')
 
@@ -22,6 +22,23 @@ const face = (page, widthMm, heightMm, kind = 'pdf') => ({ sourceId: 'fixture', 
 const a4 = fullSheetLayout(210, 297)
 const voucher = defaultVoucherLayout()
 const copies = { a4: 2, voucher: 1 }
+
+test('混合预览以纸页首票的导入位置排序，未勾与待选票面各看原页', () => {
+  const faces = [
+    face(1, 210, 297), face(2, 210, 140), face(3, 210, 297),
+    face(4, 210, 140, 'image'), face(5, 297, 210), face(6, 240, 140),
+  ]
+  const selected = [faces[0], faces[2], faces[4], faces[5]]
+  const overrides = new Map([['fixture/2', 'a4']])
+  const { groups } = groupInvoicePages(selected, overrides, { ...a4, rows: 2 }, 'auto', voucher, copies)
+  assert.deepEqual(invoicePreviewPages(faces, [...groups].reverse(), overrides).map(page =>
+    [page.paper, Boolean(page.sheet), page.faces.map(item => item.page)]), [
+    ['a4', true, [1, 3]], ['a4', false, [2]], ['pending', false, [4]],
+    ['a4', true, [5]], ['voucher', true, [6]],
+  ])
+  assert.deepEqual(invoicePreviewPages(faces, [], overrides).map(page => page.faces[0].page), [1, 2, 3, 4, 5, 6])
+  assert.deepEqual(groups.flatMap(group => group.sheets.flatMap(sheet => sheet.placements.map(item => item.page))), [1, 3, 5, 6])
+})
 
 test('自动纸型按两个轴各 1 mm，图片待选，手动纸型优先', () => {
   assert.equal(suggestedPaper(face(1, 298, 209)), 'a4')

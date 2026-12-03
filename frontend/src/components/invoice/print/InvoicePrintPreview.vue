@@ -4,11 +4,13 @@ import SiNotice from '@/components/ui/SiNotice.vue'
 import type { InvoicePrint } from './useInvoicePrint'
 import type { InvoiceFace } from './faces'
 import type { PrintSheet } from './layout'
+import { faceKey } from './selection'
 
 const props = defineProps<{
   engine: InvoicePrint
-  sheet?: PrintSheet
+  sheet?: PrintSheet<InvoiceFace>
   face?: InvoiceFace
+  activeFaceKey?: string
   index: number
   reading: boolean
 }>()
@@ -20,6 +22,23 @@ const paperRatio = computed(() => {
   if (props.sheet) return props.sheet.layout.paperWidthMm / props.sheet.layout.paperHeightMm
   if (props.face) return props.face.widthMm / props.face.heightMm
   return 210 / 297
+})
+const slots = computed(() => {
+  const sheet = props.sheet
+  if (!sheet || sheet.placements.length < 2) return []
+  const { paperWidthMm, paperHeightMm } = sheet.layout
+  return sheet.placements.map((face, index) => {
+    const slot = sheet.slots[index]
+    return {
+      key: faceKey(face),
+      style: {
+        left: `${slot.x / paperWidthMm * 100}%`,
+        top: `${slot.y / paperHeightMm * 100}%`,
+        width: `${slot.width / paperWidthMm * 100}%`,
+        height: `${slot.height / paperHeightMm * 100}%`,
+      },
+    }
+  })
 })
 
 watch(() => [props.sheet, props.face] as const,
@@ -58,11 +77,14 @@ watch(() => [props.sheet, props.face] as const,
 <template>
   <div class="invoice-print-preview" :style="{ '--paper-ratio': paperRatio }">
     <div class="sheet" :class="{ ready: url }" :aria-busy="reading || pending">
-      <img v-if="url" :src="url" :alt="`${face ? '原页预览' : '打印预览'}，第 ${index + 1} 页`" />
+      <img v-if="url" :src="url" :alt="`${face ? '原页预览' : '排版预览'}，第 ${index + 1} 页`" />
       <SiNotice v-else-if="error" type="error" title="无法显示排版预览" :description="error" />
       <p v-else-if="reading || pending" role="status">{{ reading ? '正在本机读取票面' : '正在本机生成票面预览' }}</p>
-      <p v-else-if="!sheet && !face">勾选票面后可查看预览。</p>
       <p v-else>暂无可预览的页面。</p>
+      <template v-if="url">
+        <span v-for="(slot, position) in slots" :key="position" aria-hidden="true" class="slot-marker"
+          :class="{ active: slot.key === activeFaceKey }" :style="slot.style" />
+      </template>
     </div>
   </div>
 </template>
@@ -76,6 +98,7 @@ watch(() => [props.sheet, props.face] as const,
   background: var(--si-stage);
 }
 .sheet {
+  position: relative;
   display: grid;
   place-items: center;
   width: min(100%, calc(var(--paper-ratio) * clamp(260px, 54vh, 540px)));
@@ -86,6 +109,16 @@ watch(() => [props.sheet, props.face] as const,
   border-radius: var(--si-radius-sm);
   background: var(--si-surface-1);
   box-shadow: 0 0 0 1px var(--si-hair);
+}
+.slot-marker {
+  position: absolute;
+  pointer-events: none;
+  border: 1px dashed var(--si-ink-3);
+  box-sizing: border-box;
+}
+.slot-marker.active {
+  border: 2px solid var(--si-focus);
+  z-index: 1;
 }
 .sheet.ready {
   padding: 0;

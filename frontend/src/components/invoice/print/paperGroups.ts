@@ -46,6 +46,32 @@ export interface PaperGroup {
   error: string
 }
 
+export type PreviewPaper = Paper | 'pending'
+
+interface InvoicePreviewPage {
+  paper: PreviewPaper
+  faces: readonly InvoiceFace[]
+  sheet?: PrintSheet<InvoiceFace>
+}
+
+/** 从导入顺序定位每张排版纸页，其余票面仍可单独查看原页。 */
+export function invoicePreviewPages(
+  faces: readonly InvoiceFace[], groups: readonly PaperGroup[], overrides: ReadonlyMap<string, Paper>,
+): InvoicePreviewPage[] {
+  const byFace = new Map<string, InvoicePreviewPage>()
+  for (const group of groups) {
+    for (const sheet of group.sheets) {
+      const page = { paper: group.paper, faces: sheet.placements, sheet }
+      for (const face of page.faces) byFace.set(faceKey(face), page)
+    }
+  }
+  const pages = faces.map<InvoicePreviewPage>(face => byFace.get(faceKey(face)) ?? {
+    paper: overrides.get(faceKey(face)) ?? suggestedPaper(face) ?? 'pending',
+    faces: [face],
+  })
+  return [...new Set(pages)]
+}
+
 export function groupInvoicePages(
   selected: readonly InvoiceFace[], overrides: ReadonlyMap<string, Paper>, a4: PrintLayout,
   orientation: PaperOrientation, voucher: PrintLayout, copies: Readonly<Record<Paper, number>>,
