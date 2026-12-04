@@ -296,6 +296,7 @@ class Task(Base):
     confirm_ops: Mapped[int] = mapped_column(Integer, nullable=False, server_default='0')
     # V32-A-01：外发材料版本（影响外发正文的提交 +1）与文件序号高水位（序号只增，不复用）
     material_version: Mapped[int] = mapped_column(Integer, nullable=False, server_default='0')
+    outbound_block: Mapped[Optional[dict]] = mapped_column(JSONB)
     last_file_seq: Mapped[int] = mapped_column(Integer, nullable=False, server_default='0')
     awaiting_since: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
     status: Mapped[str] = mapped_column(String(20), nullable=False)
@@ -742,6 +743,7 @@ class ReviewRun(Base):
     template_name_snapshot_enc: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
     # 轮次创建时的对照表快照（与 redaction_maps.map_enc 同一密文，V36-R-03）：旧轮次与当时的追问按它还原
     map_enc: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
+    outbound_fingerprint: Mapped[Optional[str]] = mapped_column(String(64))
     template_hash: Mapped[Optional[str]] = mapped_column(CHAR(64))
     use_shared_clauses: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"))

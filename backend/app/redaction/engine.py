@@ -1935,16 +1935,18 @@ def ensure_default_replacements(db: Session, task: Task) -> None:
         _run(db, task, _current_overrides(existing), existing)
 
 
-def refresh_if_blocked(db: Session, task: Task) -> None:
+def refresh_if_blocked(db: Session, task: Task, *, already_blocked: bool = False) -> None:
     """确认发送前：已存的脱敏结果过不了出口复检时，按当前规则重算一次（保留用户决定）。
     脱敏规则升级后旧任务的结果不会自动更新，重算后自检闭环保证正文通过复检（V31-U5F-02）。调用方持有任务行锁。"""
     from app.redaction.recheck import recheck, recheck_context
-    ctx = recheck_context(db, task.id)
-    if recheck(build_outbound_text(db, task), real_values=ctx.real_values, terms=ctx.terms,
-               placeholders=ctx.placeholders, kept=ctx.kept):
-        existing = _existing_parties(db, task)
-        _run(db, task, _current_overrides(existing), existing)
-        db.flush()
+    if not already_blocked:
+        ctx = recheck_context(db, task.id)
+        if not recheck(build_outbound_text(db, task), real_values=ctx.real_values, terms=ctx.terms,
+                       placeholders=ctx.placeholders, kept=ctx.kept):
+            return
+    existing = _existing_parties(db, task)
+    _run(db, task, _current_overrides(existing), existing)
+    db.flush()
 
 
 def redact_task(db: Session, task: Task, style: str = "review", pin: bool = False,
@@ -2474,6 +2476,7 @@ def _remember_our_party(db: Session, digest: str, user_id: uuid.UUID | None) -> 
 class OutboundBuild:
     text: str  # 与 build_outbound_text 相同
     quote_tables: list[quotes.QuoteTable]  # 本次识别出的报价明细表（M5：分段、覆盖说明、汇总行位置映射）
+    line_sources: dict[str, tuple[outbound.SourceSpan, ...]] | None = None
 
 
 def build_outbound(db: Session, task: Task, mode: str | None = None, *, file_ids: Sequence[str] | None = None,
@@ -2510,15 +2513,17 @@ def build_outbound(db: Session, task: Task, mode: str | None = None, *, file_ids
     if seqs is not None:
         check_nodes = [n for n in check_nodes if n.file_seq in seqs]
         check_files = [f for f in check_files if f.seq in seqs]
+    line_sources = {}
     text = outbound.build(
         [outbound.PartyInfo(p.code, p.role_label, p.country, p.org_type, p.is_our_party, stance=stance or task.stance)
          for p in parties],
         [(n.loc, n.clause_no, redacted.get(n.loc, "")) for n in nodes],
         tables,
         table_notes=table_notes(check_nodes, check_files),
+        line_sources=line_sources,
         date_shifted=load_date_pairs(db, task.id) is not None,
     )
-    return OutboundBuild(text, tables)
+    return OutboundBuild(text, tables, line_sources)
 
 
 def build_outbound_text(db: Session, task: Task) -> str:

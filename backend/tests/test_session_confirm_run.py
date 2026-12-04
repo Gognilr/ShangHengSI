@@ -3,7 +3,8 @@ import uuid
 
 from sqlalchemy import select, update
 
-from app.db.models import Job, ReviewRun, TaskFile
+from app.admin.settings_store import set_setting
+from app.db.models import Job, LlmCall, ReviewRun, Task, TaskFile
 from app.main import API_PREFIX
 from app.parsing import progress
 from app.redaction import engine
@@ -70,3 +71,51 @@ def test_parse_progress_reported(files_dir, make_user, login, db_sessionmaker):
         progress.finish(uuid.UUID(tid))
     got = c.get(f"{BASE}/{tid}").json()["parse_progress"]
     assert got["files"][str(fid)] == {"stage": "ocr", "done": 2, "total": 5}
+
+
+def test_confirm_run_keeps_block_after_rollback(files_dir, model, make_user, login, db_sessionmaker, monkeypatch):
+    owner, csrf = login(make_user("session-block").username)
+    other, _ = login(make_user("session-block-other").username)
+    headers = {"X-CSRF-Token": csrf}
+    tid = _parsed(owner, headers, db_sessionmaker)
+    version = owner.get(f"{BASE}/{tid}").json()["material_version"]
+    with db_sessionmaker() as db:
+        set_setting(db, "review.company_profile", "合同金额人民币98765.43元", None)
+        db.commit()
+    body = {"stance": "purchase", "source": "incoming", "confirm_pending": True,
+            "expected_material_version": version, "user_note": "请检查交货期限"}
+    runs = f"{BASE}/{tid}/runs"
+    first = owner.post(runs, headers=headers, json=body)
+    assert first.status_code == 409 and first.json()["code"] == "OUTBOUND_BLOCKED"
+    assert "98765.43" not in first.text
+    block = first.json()["outbound_block"]
+    assert block["items"][0]["edit_source"] == "company_profile"
+    assert block["items"][0]["loc"] is None and block["delivery"] == "not_sent"
+    assert owner.get(f"{runs}/outbound-block").json()["items"] == block["items"]
+    assert other.get(f"{runs}/outbound-block").status_code == 404
+    assert owner.get(f"{API_PREFIX}/tasks/{tid}/redaction/leaks").json()["items"] == []
+    assert owner.get(f"{runs}/outbound-block").json()["items"] == block["items"]
+
+    from app.review import service
+    real_recheck = service.recheck
+    scans = []
+
+    def count_scan(*args, **kwargs):
+        scans.append(True)
+        return real_recheck(*args, **kwargs)
+
+    monkeypatch.setattr(service, "recheck", count_scan)
+    assert owner.post(runs, headers=headers, json=body).json()["outbound_block"] == block
+    assert scans == []
+    after = owner.get(f"{BASE}/{tid}").json()
+    assert after["status"] == "awaiting_confirm" and after["files"][0]["confirmed_at"] is None
+    assert after["material_version"] == version
+    with db_sessionmaker() as db:
+        assert db.get(Task, uuid.UUID(tid)).user_note_enc is None
+        assert db.scalar(select(ReviewRun.id)) is None
+        assert db.scalar(select(Job.id).where(Job.type == "review")) is None
+        assert db.scalar(select(LlmCall.id)) is None
+        set_setting(db, "review.company_profile", "虚构公司提供通用耗材", None)
+        db.commit()
+    assert owner.post(runs, headers=headers, json=body).status_code == 201
+    assert scans and owner.get(f"{runs}/outbound-block").json() is None

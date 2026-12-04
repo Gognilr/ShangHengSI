@@ -65,11 +65,12 @@ class ModelResult:
 
 class GatewayError(Exception):
     def __init__(self, code: str, message: str | None = None, *, reasons: list[BlockReason] | None = None,
-                 llm_call_id: int | None = None, detail: str | None = None):
+                 llm_call_id: int | None = None, detail: str | None = None, items: list[dict] | None = None):
         super().__init__(message or MESSAGES.get(code, code))
         self.code = code
         self.reasons = reasons or []
         self.llm_call_id = llm_call_id
+        self.items = items or []
         # 模型服务返回的出错原因（已去掉密钥）。只在设置页“测试连接”中给管理员看，不写日志（M8-05）
         self.detail = detail
 
@@ -115,13 +116,23 @@ REASON_LABELS = {
 }
 
 
-def describe_reasons(reasons: list[BlockReason]) -> str:
-    """如 “金额未替换 2 处、人名未替换 1 处”。"""
+def describe_reasons(reasons: list[BlockReason], text: str = "") -> str:
+    """概括类别和次数，只从行首标记提取原文节点编号。"""
     counts: dict[str, int] = {}
     for r in reasons:
         label = REASON_LABELS.get(r.category, "未脱敏的信息")
         counts[label] = counts.get(label, 0) + 1
-    return "、".join(f"{label} {n} 处" for label, n in counts.items())
+    summary = "、".join(f"{label} {n} 处" for label, n in counts.items())
+    locations = {}
+    for reason in reasons if text else ():
+        start = text.rfind("\n", 0, reason.position) + 1
+        marker = re.match(r"(?:⟦(F\d+(?:-[A-Z]+\d+)+)⟧|\[(F\d+(?:-[A-Z]+\d+)+)\] )", text[start:reason.position])
+        if marker:
+            loc = marker[1] or marker[2]
+            locations[loc] = None
+    if locations:
+        summary += "，原文位置 " + "、".join(list(locations)[:5])
+    return summary
 
 
 ASSIST_TITLES = {"chat": "智能助手", "meeting": "会议纪要", "translate": "翻译"}
@@ -227,7 +238,13 @@ def precheck(db: Session, *, model_id: int, purpose: str, messages: list[dict], 
                                                "model_name": cfg.name[:100]})
         call_id = recorder.write(status="blocked", request_text=None, block_reason=format_reasons(reasons))
         logger.warning("llm_call %s 出口复检拦截（发送前预检） purpose=%s 命中=%s", call_id, purpose, len(reasons))
-        raise GatewayError("BLOCKED", reasons=reasons, llm_call_id=call_id)
+        raise _blocked_request(db, purpose, task_id, messages, reasons, call_id)
+
+
+def _blocked_request(db, purpose, task_id, messages, reasons, call_id):
+    from app.redaction.leaks import review_items
+    items = review_items(db, task_id, messages, reasons) if purpose == "review" and task_id is not None else []
+    return GatewayError("BLOCKED", reasons=reasons, llm_call_id=call_id, items=items)
 
 
 def _call_config(
@@ -278,11 +295,9 @@ def _call_config(
     if reasons:
         call_id = recorder.write(status="blocked", request_text=None, block_reason=format_reasons(reasons))
         logger.warning("llm_call %s 出口复检拦截 purpose=%s 命中=%s", call_id, purpose, len(reasons))
-        raise GatewayError("BLOCKED", reasons=reasons, llm_call_id=call_id)
+        raise _blocked_request(db, purpose, task_id, messages, reasons, call_id)
 
     # 3. 发送，失败重试
-    if on_send is not None:
-        on_send()
     body = _build_body(cfg, messages, cfg.json_mode if json_mode is None else json_mode)
     if purpose == "assist":
         body["stream"] = False
@@ -301,6 +316,8 @@ def _call_config(
         if on_attempt is not None:
             on_attempt()
         _refuse_local_only(db, task_id)
+        if attempt == 0 and on_send is not None:
+            on_send()
         started = time.monotonic()
         outcome = _send_once(cfg, url, headers, request_text, on_delta, on_content) if on_content is not None else _send_once(cfg, url, headers, request_text, on_delta)
         duration = int((time.monotonic() - started) * 1000)

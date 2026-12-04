@@ -3,19 +3,25 @@
 逐段对脱敏后的文本做与出口复检相同的检查，命中位置按“原文与脱敏文本逐段对齐”换回原文位置，
 再给出前后各 20 字的预览。预览只经 HTTPS 返回给任务所有者本人的浏览器，不写日志、不进 llm_calls。
 """
+import hmac
+import json
 import re
 import uuid
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.db.models import RedactionExclusion, RedactionItem, Task
-from app.llm.gateway import REASON_LABELS
+from app.db.base import utcnow
+from app.db.models import DocNode, RedactionExclusion, RedactionItem, Task
+from app.llm.gateway import MESSAGES, REASON_LABELS
 from app.redaction import engine, parties as P, placeholders as PH
 from app.redaction.recheck import recheck, recheck_context
+from app.redaction.outbound import escape_document_tags
 from app.security import crypto
+from app.security.errors import AppError, NotFoundError
 
 PREVIEW = 20
 # 只有格式化信息、人名、地址的重扫命中可以由用户确认“可以发送”；对照表真实值、词条、金额不能豁免（recheck.allowed）
@@ -68,6 +74,164 @@ def _code_category(code: str) -> str:
     if code == PH.OUR_CODE or label in PH.ROLE_LABELS:
         return "ORG"
     return _LABEL_CATEGORY.get(label, "CUSTOM")
+
+
+_EDIT_SOURCE = {
+    "document": "file", "quote_summary": "file", "local_summary": "file",
+    "ratios": "file", "delta": "file", "parties": "parties", "dates": "redaction",
+    "user_note": "user_note", "company_profile": "company_profile",
+    "company_requirement": "company_requirements", "template": "company_template",
+    "laws": "law_library", "model_reply": "model",
+}
+
+
+def review_fingerprint(messages, context, *options) -> str:
+    """只存带密钥的指纹，不存待发内容、原文、词条或决定。"""
+    decisions = [sorted(set(values)) for values in
+                 (context.real_values, context.terms, context.placeholders, context.kept)]
+    content = json.dumps([messages, decisions, options], ensure_ascii=False, sort_keys=True)
+    return hmac.digest(crypto.get_master_key(), content.encode(), "sha256").hex()
+
+
+def _original_span(node, substitutions, start, end, surface):
+    """只有按已知替换区间可逐字重建脱敏节点时，才提供可编辑原文范围。"""
+    if node.text_enc is None:
+        return None
+    original = crypto.decrypt_text(node.text_enc)
+    cursor = redacted_cursor = 0
+    parts, spans = [], []
+    for item in substitutions:
+        if item.char_start < cursor:
+            return None
+        gap = original[cursor:item.char_start]
+        parts.extend((gap, item.placeholder))
+        spans.append((cursor, redacted_cursor, len(gap)))
+        redacted_cursor += len(gap) + len(item.placeholder)
+        cursor = item.char_end
+    parts.append(original[cursor:])
+    spans.append((cursor, redacted_cursor, len(original) - cursor))
+    if "".join(parts) != node.redacted_text:
+        return None
+    for o, r, size in spans:
+        if r <= start < end <= r + size:
+            a, b = o + start - r, o + end - r
+            if escape_document_tags(original[a:b]) == surface:
+                return a, b
+    return None
+
+
+def _request_source(sources, reason):
+    end = max(reason.position + 1, reason.end)
+    return next((s for s in reversed(sources) if s.start <= reason.position < end <= s.end), None)
+
+
+def has_material_hits(messages, reasons):
+    sources = getattr(messages, "spans", ())
+    return any((source := _request_source(sources, reason)) and
+               source.section in {"document", "quote_summary", "parties", "delta"} for reason in reasons)
+
+
+def review_items(db: Session, task_id: uuid.UUID, messages, reasons) -> list[dict]:
+    """直接使用实际请求的偏移和命中，保存安全位置及处理入口。"""
+    sources = getattr(messages, "spans", ())
+    text = "\n".join(m["content"] for m in messages)
+    ranges = []
+    offset = 0
+    for message in messages:
+        end = offset + len(message["content"])
+        ranges.append((offset, end, message["role"]))
+        offset = end + 1
+    nodes = {}
+    items = []
+    for reason in reasons:
+        start, end = reason.position, max(reason.position + 1, reason.end)
+        source = _request_source(sources, reason)
+        role = next((role for a, b, role in ranges if a <= start < end <= b), None)
+        section = source.section if source else {"assistant": "model_reply", "system": "system"}.get(role, "request")
+        loc = source.loc if source else None
+        item = dict(category=reason.category, label=REASON_LABELS.get(reason.category, "未脱敏的信息"),
+                    section=section, loc=loc, request_start=start, request_end=end,
+                    edit_source=_EDIT_SOURCE.get(section, "review_settings"),
+                    action="edit_source", keepable=False)
+        anchor = (source.anchor or loc) if source else None
+        if anchor and anchor not in nodes:
+            nodes[anchor] = db.scalar(select(DocNode).where(DocNode.task_id == task_id, DocNode.loc == anchor))
+        node = nodes.get(anchor)
+        if node is not None:
+            item.update(file_id=str(node.file_id), page=node.page)
+            if anchor == loc:
+                item.update(kind=node.kind, cell=node.cell_ref)
+            else:
+                item.update(anchor_loc=anchor)
+        if node is not None and source.text_start is not None and reason.exact:
+            a = source.text_start + start - source.start
+            b = a + end - start
+            substitutions = list(db.scalars(select(RedactionItem).where(
+                RedactionItem.task_id == task_id, RedactionItem.loc == loc).order_by(RedactionItem.char_start)))
+            span = _original_span(node, substitutions, a, b, text[start:end])
+            if span:
+                category = "CUSTOM" if reason.category == "MAP" else _USER_CATEGORY.get(reason.category)
+                item.update(char_start=span[0], char_end=span[1], replace_category=category,
+                            action="locate_and_replace" if category and span[1] - span[0] >= engine.MANUAL_MIN else "edit_source",
+                            keepable=reason.category in KEEPABLE)
+        items.append(item)
+    return items
+
+
+class ReviewBlocked(AppError):
+    def __init__(self, record: dict):
+        super().__init__(409, "OUTBOUND_BLOCKED", record["message"])
+        self.record = record
+
+
+@contextmanager
+def review_submission(db: Session, task: Task):
+    """外层任务锁横跨保存点回滚，拦截记录与业务写入使用不同的提交路径。"""
+    task = db.scalar(select(Task).where(Task.id == task.id).with_for_update()
+                     .execution_options(populate_existing=True))
+    if task is None:
+        raise NotFoundError("TASK_NOT_FOUND", "任务不存在")
+    version = task.material_version
+    try:
+        with db.begin_nested():
+            yield task
+    except ReviewBlocked as exc:
+        if task.outbound_block != exc.record and exc.record["items"]:
+            exc.record = {**exc.record, "material_version": version, "recorded_at": utcnow().isoformat()}
+            task.outbound_block = exc.record
+        db.commit()
+        raise
+    db.commit()
+
+
+def public_review_block(record: dict) -> dict:
+    return {key: value for key, value in record.items() if key not in ("fingerprint", "submitted_fingerprint")}
+
+
+def review_block_view(db: Session, task: Task) -> dict | None:
+    task = db.scalar(select(Task).where(Task.id == task.id).with_for_update(read=True)
+                     .execution_options(populate_existing=True))
+    if task is None:
+        raise NotFoundError("TASK_NOT_FOUND", "任务不存在")
+    record = task.outbound_block
+    if record is None:
+        return None
+    view = public_review_block(record)
+    current = record["material_version"] == task.material_version
+    view["material_changed"] = not current
+    if current:
+        locs = {item["loc"] for item in record["items"] if "char_start" in item}
+        texts = engine._node_texts(list(db.scalars(select(DocNode).where(
+            DocNode.task_id == task.id, DocNode.loc.in_(locs))))) if locs else {}
+        view["items"] = []
+        for item in record["items"]:
+            item = dict(item)
+            text = texts.get(item["loc"], "")
+            a, b = item.get("char_start", 0), item.get("char_end", 0)
+            if 0 <= a < b <= len(text):
+                item.update(before=text[max(0, a - PREVIEW):a], text=text[a:b], after=text[b:b + PREVIEW])
+            view["items"].append(item)
+    return view
 
 
 def find_leaks(db: Session, task: Task) -> tuple[list[Leak], int]:

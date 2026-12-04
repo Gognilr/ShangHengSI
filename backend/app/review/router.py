@@ -10,6 +10,7 @@ from fastapi import APIRouter, Body, Depends, Query, Request, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session as DbSession
+from starlette.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
@@ -18,6 +19,7 @@ from app import content_drafts
 from app.config import get_settings
 from app.db.models import DOC_TYPES, Finding, RequirementVersion, ReviewRun, Task, User
 from app.db.session import get_db
+from app.redaction.leaks import ReviewBlocked, public_review_block, review_block_view
 from app.review import service
 from app.review.contract_compare import compare_contracts, export_contract_comparison
 from app.review.requirements import (
@@ -98,10 +100,13 @@ def create_run(
     task: Task = Depends(owned_task),
     user: User = Depends(current_user),
     db: DbSession = Depends(get_db),
-) -> RunCreated:
-    run = service.create_run(db, task, user, client_ip(request),use_template=body.use_template if body else True,
-                             model_id=body.model_id if body else None,
-                             expected_material_version=body.expected_material_version if body else None)
+) -> RunCreated | Response:
+    try:
+        run = service.create_run(db, task, user, client_ip(request), use_template=body.use_template if body else True,
+                                 model_id=body.model_id if body else None,
+                                 expected_material_version=body.expected_material_version if body else None)
+    except ReviewBlocked as exc:
+        return _blocked_response(exc)
     return RunCreated(id=run.id, run_no=run.run_no, status=run.status, remembered=task.__dict__.get('_remembered', []))
 
 
@@ -112,10 +117,31 @@ def _owned_session(id: str, user: User = Depends(current_user), db: DbSession = 
 @router.post("/assistant/sessions/{id}/runs", status_code=status.HTTP_201_CREATED, response_model=RunCreated,
              dependencies=[Depends(_review)])
 def create_session_run(request: Request, body: service.SessionRunIn, task: Task = Depends(_owned_session),
-                       user: User = Depends(current_user), db: DbSession = Depends(get_db)) -> RunCreated:
+                       user: User = Depends(current_user), db: DbSession = Depends(get_db)) -> RunCreated | Response:
     """会话发起审核（V32-A-02）：要求“文件审核”权限，只接受工作台会话（purpose=chat）。"""
-    run = service.create_session_run(db, task, user, client_ip(request), body)
+    try:
+        run = service.create_session_run(db, task, user, client_ip(request), body)
+    except ReviewBlocked as exc:
+        return _blocked_response(exc)
     return RunCreated(id=run.id, run_no=run.run_no, status=run.status, remembered=task.__dict__.get('_remembered', []))
+
+
+def _blocked_response(exc):
+    return JSONResponse(status_code=409, headers={"Cache-Control": "no-store"},
+                        content=dict(code=exc.code, message=exc.message, outbound_block=public_review_block(exc.record)))
+
+
+@router.get("/tasks/{id}/runs/outbound-block")
+def task_outbound_block(response: Response, task: Task = Depends(owned_task), db: DbSession = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return review_block_view(db, task)
+
+
+@router.get("/assistant/sessions/{id}/runs/outbound-block")
+def session_outbound_block(response: Response, task: Task = Depends(_owned_session),
+                           db: DbSession = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return review_block_view(db, task)
 
 
 @router.get("/assistant/sessions/{id}/runs", response_model=RunList)

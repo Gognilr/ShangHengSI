@@ -73,7 +73,7 @@ def alice(make_user, login):
 def no_refresh(monkeypatch):
     """闸门本身的测试：模拟“重算也修不好”的外发文本，关掉确认前的自动重算（V31-U5F-02）。"""
     from app.redaction import engine
-    monkeypatch.setattr(engine, "refresh_if_blocked", lambda db, task: None)
+    monkeypatch.setattr(engine, "refresh_if_blocked", lambda db, task, **kwargs: None)
 
 
 def post_run(client, headers, task_id):
@@ -290,17 +290,34 @@ def test_409_outbound_blocked_names_category_and_position_only(db_sessionmaker, 
     with db_sessionmaker() as db:
         node = db.scalar(select(DocNode).where(DocNode.task_id == task.id, DocNode.loc == "F1-P2"))
         node.redacted_text = f"合同编号：{REAL_OUR_NAME}，联系电话 13800138000"
+        node.text_enc = encrypt_text(node.redacted_text)
+        db.execute(RedactionItem.__table__.delete().where(RedactionItem.task_id == task.id,
+                                                          RedactionItem.loc == node.loc))
         db.commit()
     r = post_run(c, h, task.id)
     assert (r.status_code, r.json()["code"]) == (409, "OUTBOUND_BLOCKED")
     message = r.json()["message"]
     assert "已替换的内容在别处仍是原文" in message and "电话未替换" in message and "@" not in message
     assert REAL_OUR_NAME not in message and "13800138000" not in message
+    block = r.json()["outbound_block"]
+    assert block["delivery"] == "not_sent" and block["stage"] == "submission"
+    assert all(value not in r.text for value in (REAL_OUR_NAME, "13800138000"))
+    url = f"{API_PREFIX}/tasks/{task.id}/runs/outbound-block"
+    refreshed = c.get(url).json()
+    phone = next(item for item in refreshed["items"] if item["category"] == "PHONE")
+    assert (phone["loc"], phone["text"], phone["action"]) == ("F1-P2", "13800138000", "locate_and_replace")
+    assert post_run(c, h, task.id).json()["outbound_block"] == block
     with db_sessionmaker() as db:
         assert db.get(Task, task.id).status == "awaiting_confirm"
+        assert not db.scalar(select(TaskFile.confirmed_at).where(TaskFile.task_id == task.id))
     assert count(db_sessionmaker, ReviewRun) == 0 and count(db_sessionmaker, Job) == 0
     assert requests == [] and count(db_sessionmaker, LlmCall) == 0  # 预检不产生外发记录
     assert count(db_sessionmaker, RedactionTerm) == 0  # 预检拦截时不写入已记住的名称（Q-73 ①）
+    assert c.post(f"{API_PREFIX}/tasks/{task.id}/redaction/manual", headers=h,
+                  json={**{key: phone[key] for key in ("loc", "char_start", "char_end")}, "category": "IM"}).status_code == 200
+    assert c.get(url).json()["material_changed"] is True
+    assert post_run(c, h, task.id).status_code == 201
+    assert c.get(url).json() is None
 
 
 def test_leaks_locate_preview_and_keep(db_sessionmaker, alice, ready_task):
@@ -361,6 +378,7 @@ def test_precheck_also_covers_user_note(db_sessionmaker, alice, ready_task):
     r = post_run(c, h, task.id)
     assert (r.status_code, r.json()["code"]) == (409, "OUTBOUND_BLOCKED")
     assert REAL_BUYER_NAME not in r.json()["message"]
+    assert r.json()["outbound_block"]["items"][0]["edit_source"] == "user_note"
     assert count(db_sessionmaker, ReviewRun) == 0 and count(db_sessionmaker, Job) == 0
     assert count(db_sessionmaker, LlmCall) == 0
 
@@ -734,10 +752,16 @@ def test_t07_precheck_blocks_real_name_in_xlsx(db_sessionmaker, alice, ready_tas
         assert db.get(Task, task.id).status == "awaiting_confirm"
         node = db.scalar(select(DocNode).where(DocNode.task_id == task.id, DocNode.loc == "F1-S1-B8"))
         node.redacted_text = f"煅后石油焦（{REAL_BUYER_NAME}）"
+        node.text_enc = encrypt_text(node.redacted_text)
+        db.execute(RedactionItem.__table__.delete().where(RedactionItem.task_id == task.id,
+                                                          RedactionItem.loc == node.loc))
         db.commit()
     r = post_run(c, h, task.id)
     assert (r.status_code, r.json()["code"]) == (409, "OUTBOUND_BLOCKED")
     assert "已替换的内容在别处仍是原文" in r.json()["message"] and REAL_BUYER_NAME not in r.json()["message"]
+    hit = next(item for item in r.json()["outbound_block"]["items"] if item["category"] == "MAP")
+    assert (hit["loc"], hit["cell"], hit["kind"], hit["action"]) == (
+        "F1-S1-B8", "B8", "sheet_cell", "locate_and_replace")
     with db_sessionmaker() as db:
         assert db.get(Task, task.id).status == "awaiting_confirm"
     assert requests == [] and count(db_sessionmaker, LlmCall) == 0 and count(db_sessionmaker, ReviewRun) == 0

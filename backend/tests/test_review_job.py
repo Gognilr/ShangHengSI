@@ -306,6 +306,11 @@ def test_t07_gateway_block_returns_task_to_awaiting_confirm(db_sessionmaker, own
         (call,) = llm_calls(db_sessionmaker)
         assert (call.status, call.request_text, call.response_text) == ("blocked", None, None)
         assert call.block_reason.startswith("MAP@") and REAL_OUR_NAME not in call.block_reason
+        block = t.outbound_block
+        assert block["delivery"] == "not_sent" and block["sent_calls"] == 0
+        hit = next(i for i in block["items"] if i["category"] == "MAP")
+        assert (hit["section"], hit["loc"], hit["request"]) == ("document", "F1-P2", 1)
+        assert "char_start" not in hit  # 模拟泄漏文字并不在这个节点的原文中
     # 处理后重新提交：产生第 2 个轮次
     tamper(db_sessionmaker, task, "F1-P2", old)
     second = new_run(db_sessionmaker, task, owner)
@@ -317,6 +322,35 @@ def test_t07_gateway_block_returns_task_to_awaiting_confirm(db_sessionmaker, own
 
 
 # ---------------------------------------------------------------- 失败
+
+
+def test_gateway_blocks_format_retry_without_resending(db_sessionmaker, owner, ready_task, llm):
+    from app.redaction.leaks import ReviewBlocked
+
+    task = ready_task(owner)
+
+    def invalid_reply(_request):
+        return httpx.Response(200, json={"choices": [{"message": {"content": f"格式不符：{REAL_OUR_NAME}"}}]})
+
+    requests = llm(handler=invalid_reply)
+    run = new_run(db_sessionmaker, task, owner)
+    run_job(db_sessionmaker, run.id)
+    assert len(requests) == 1
+    with db_sessionmaker() as db:
+        current = db.get(Task, task.id)
+        block = current.outbound_block
+        receipt = db.get(ReviewRun, run.id).receipt
+        assert (block["stage"], block["delivery"], block["sent_calls"], block["sent_requests"]) == (
+            "gateway", "partially_sent", 1, [1])
+        assert receipt["outbound_block"]["delivery"] == block["delivery"]
+        assert receipt["calls"] == receipt["blocked"] == 1
+        assert block["items"][0]["section"] == "model_reply"
+        assert REAL_OUR_NAME not in json.dumps(block, ensure_ascii=False)
+        with pytest.raises(ReviewBlocked):
+            service.create_run(db, current, owner, None)
+        assert db.scalar(select(func.count()).select_from(ReviewRun)) == 1
+        assert [call.status for call in llm_calls(db_sessionmaker)] == ["sent", "blocked"]
+    assert len(requests) == 1
 
 
 def test_http_500_retries_then_fails(db_sessionmaker, owner, ready_task, llm):

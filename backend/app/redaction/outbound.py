@@ -26,6 +26,28 @@ class PartyInfo:
     stance: str | None = None  # V2-B-04：只用于甲乙方我方说明；旧调用保持兼容。
 
 
+@dataclass(frozen=True)
+class SourceSpan:
+    start: int
+    end: int
+    section: str
+    loc: str | None = None
+    text_start: int | None = None  # 该区间首字符在节点脱敏稿中的偏移
+    anchor: str | None = None  # 汇总关联到原表，坐标仅表示表头锚点
+
+
+class ReviewMessages(list):
+    """来源只在本机随实际消息传递，JSON 序列化仍是原来的消息数组。"""
+
+    def __init__(self, messages, spans):
+        super().__init__(messages)
+        self.spans = spans
+
+    def __add__(self, messages):
+        # 格式重试追加消息，原有来源区间保持有效。
+        return ReviewMessages(super().__add__(messages), self.spans)
+
+
 _STANCE_ROLE = {"sales": "卖方", "purchase": "买方"}
 
 
@@ -77,7 +99,7 @@ def node_line(loc: str, clause_no: str | None, redacted_text: str) -> str:
 
 def build(parties: list[PartyInfo], nodes: list[tuple[str, str | None, str]],
           quote_tables: Sequence[QuoteTable] = (), *, table_notes: dict[str, str] | None = None,
-          date_shifted: bool = False) -> str:
+          date_shifted: bool = False, line_sources: dict[str, tuple[SourceSpan, ...]] | None = None) -> str:
     """nodes：[(loc, clause_no, redacted_text)]，已按文档顺序排列。
 
     quote_tables 中各表 row_locs 的节点不再单独成行，first_loc 处换成汇总行“[{表格位置}] 【报价明细表：…】”。
@@ -90,7 +112,18 @@ def build(parties: list[PartyInfo], nodes: list[tuple[str, str | None, str]],
     for loc, clause_no, text in nodes:
         if loc in summary_at:
             t = summary_at[loc]
-            lines.append(f"[{t.loc}] {escape_document_tags(summary_text(t, (table_notes or {}).get(t.loc)))}")
+            line = f"[{t.loc}] {escape_document_tags(summary_text(t, (table_notes or {}).get(t.loc)))}"
+            lines.append(line)
+            if line_sources is not None:
+                line_sources[line] = (SourceSpan(0, len(line), "quote_summary", t.loc, anchor=t.first_loc),)
         if loc not in skipped:
-            lines.append(node_line(loc, clause_no, text))
+            line = node_line(loc, clause_no, text)
+            lines.append(line)
+            if line_sources is not None:
+                stripped = text.strip()
+                spans = [SourceSpan(0, len(line), "document", loc)]
+                if stripped and not _LINE_BREAKS.search(stripped):
+                    spans.append(SourceSpan(len(line) - len(stripped), len(line), "document", loc,
+                                            len(text) - len(text.lstrip())))
+                line_sources[line] = tuple(spans)
     return "\n".join(lines)

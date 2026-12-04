@@ -397,7 +397,7 @@ def confirm(db: Session, task: Task, user: User, ip: str | None) -> SessionDetai
     return result
 
 
-def confirm_files(db: Session, task: Task, user: User, ip: str | None) -> Task:
+def confirm_files(db: Session, task: Task, user: User, ip: str | None, *, for_review: bool = False) -> Task:
     """确认脱敏的全部检查与写入，不提交；供“确认并发起审核”在同一事务里接着发起（V321-E-06）。"""
     from app.redaction.recheck import recheck, recheck_context
     task = lock(db, task)
@@ -413,23 +413,26 @@ def confirm_files(db: Session, task: Task, user: User, ip: str | None) -> Task:
         raise AppError(409, "OUR_PARTY_REQUIRED", "我方最多只能选择一方")
     def precheck():
         ctx = recheck_context(db, task.id)
-        return recheck(engine.build_outbound_text(db, task), real_values=ctx.real_values, terms=ctx.terms,
-                       placeholders=ctx.placeholders, kept=ctx.kept)
+        outbound = engine.build_outbound_text(db, task)
+        return outbound, recheck(outbound, real_values=ctx.real_values, terms=ctx.terms,
+                                 placeholders=ctx.placeholders, kept=ctx.kept)
 
-    reasons = precheck()
-    if reasons:  # 先查后重算（V31-U5F-02/03）：过不了复检才按当前规则重算一次再查，正常情况下只扫一遍
-        engine.refresh_if_blocked(db, task)
-        reasons = precheck()
-    if reasons:
-        raise AppError(409, "OUTBOUND_BLOCKED", gateway.MESSAGES["BLOCKED"] + f"（{gateway.describe_reasons(reasons)}）")
+    if not for_review:  # 审核入口由审核预检检查本轮实际选中的内容
+        outbound, reasons = precheck()
+        if reasons:  # V31-U5F-02/03：旧材料按当前规则重算一次
+            engine.refresh_if_blocked(db, task)
+            outbound, reasons = precheck()
+        if reasons:
+            raise AppError(409, "OUTBOUND_BLOCKED", gateway.MESSAGES["BLOCKED"] + f"（{gateway.describe_reasons(reasons, outbound)}）")
     now, count = utcnow(), 0
     for file in _files(db, task):
         if file.confirmed_at is None:
             file.confirmed_at = now
             count += 1
-    engine.learn_confirmed_names(db, task, user.id)
-    from app.redaction.keep_terms import remember
-    remember(db, task, user.id)
+    if not for_review:  # 审核预检通过后统一学习
+        engine.learn_confirmed_names(db, task, user.id)
+        from app.redaction.keep_terms import remember
+        remember(db, task, user.id)
     task.status, task.last_activity_at = "active", now
     task.material_version = (task.material_version or 0) + 1
     audit.record(db, "assistant_files_confirm", user_id=user.id, target_type="task", target_id=str(task.id),

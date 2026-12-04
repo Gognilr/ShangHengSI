@@ -7,7 +7,7 @@ user 消息先放文件及共同上下文，最后放审核要求，使各维度
 分段审核（M5，设计 docs/design/M5.md 第二节）时每段的消息只把 <document> 换成本段的行，并在【审核背景】末尾加分段说明；
 不分段时消息与 M2 逐字相同。
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -16,7 +16,7 @@ from app.admin.settings_store import get_setting
 from app.db.models import CompanyRequirement, Task
 from app.redaction.quotes import QuoteTable
 from app.review.chunking import Chunk
-from app.redaction.outbound import escape_document_tags
+from app.redaction.outbound import ReviewMessages, SourceSpan, escape_document_tags
 from app.review.requirements import Requirement, _builtin_data, load_system_template
 
 STANCE_LABELS = {"sales": "销售", "purchase": "采购", "other": "其他"}
@@ -74,6 +74,7 @@ class ReviewContext:
     template_section: str = ''
     template_stats: dict = field(default_factory=lambda: dict(total=0,sent=0,blocked=False))
     delta: object = None  # 增量复审计划（app.review.delta.DeltaPlan）；全文审核为 None
+    line_sources: dict[str, tuple[SourceSpan, ...]] = field(default_factory=dict)
 
 
 def note_requirement(user_note: str | None) -> Requirement | None:
@@ -134,46 +135,82 @@ def split_outbound(outbound_text: str) -> tuple[str, str]:
     return _split_outbound(outbound_text)
 
 
-def build_user_message(ctx: ReviewContext, chunk: Chunk | None = None) -> str:
+def build_user_message(ctx: ReviewContext, chunk: Chunk | None = None, *,
+                       sources: list[SourceSpan] | None = None) -> str:
     background = [f"立场：{STANCE_LABELS.get(ctx.stance, ctx.stance)}",
                   f"来源：{SOURCE_LABELS.get(ctx.source, ctx.source)}",
                   f"主文件类型：{DOC_TYPE_LABELS.get(ctx.main_doc_type, ctx.main_doc_type)}"]
     if ctx.attachment_types:
         background.append("附件：" + "、".join(DOC_TYPE_LABELS.get(t, t) for t in ctx.attachment_types))
-    if ctx.company_profile and ctx.company_profile.strip():
-        background.append("公司说明：" + escape_document_tags(ctx.company_profile.strip()))
     parties, body = _split_outbound(ctx.outbound_text)
     if ctx.delta is not None:
         background.append(delta_note(ctx.delta))
     if chunk is not None and chunk.total > 1:
         background.append(chunk_note(chunk))
         body = "\n".join(chunk.lines)
-    parts = ["【审核背景】" + "；".join(background)]
+    parts = []
+    offset = 0
+
+    def add(text: str, section: str, children=()):
+        nonlocal offset
+        parts.append(text)
+        if sources is not None:
+            sources.append(SourceSpan(offset, offset + len(text), section))
+            sources.extend(replace(span, start=offset + span.start, end=offset + span.end) for span in children)
+        offset += len(text) + 1
+
+    profile = escape_document_tags((ctx.company_profile or "").strip())
+    if profile:
+        index = 4 if ctx.attachment_types else 3
+        profile_offset = len("【审核背景】" + "；".join(background[:index]) + "；公司说明：")
+        background.insert(index, "公司说明：" + profile)
+    preface = "【审核背景】" + "；".join(background)
+    add(preface, "background", (SourceSpan(profile_offset, profile_offset + len(profile), "company_profile"),)
+        if profile else ())
     if parties:
-        parts.append(parties)
+        head, sep, dates = parties.partition("\n")
+        add(head, "parties")
+        if sep:
+            add(dates, "dates")
     if ctx.local_summary and ctx.local_summary.strip():
-        parts.append("【本地校验摘要】" + escape_document_tags(ctx.local_summary.strip()))
+        add("【本地校验摘要】" + escape_document_tags(ctx.local_summary.strip()), "local_summary")
     if ctx.ratios:
-        parts.append(ctx.ratios)
+        add(ctx.ratios, "ratios")
     if ctx.delta is not None:
-        parts.append(ctx.delta.message_body(body, chunk))
+        add(ctx.delta.message_body(body, chunk), "delta")
     else:
-        parts.append(f"【待审核文件】\n<document>\n{body}\n</document>")
+        prefix = "【待审核文件】\n<document>\n"
+        line_offset = len(prefix)
+        spans = []
+        if sources is not None:
+            for line in body.split("\n"):
+                spans.extend(replace(span, start=line_offset + span.start, end=line_offset + span.end)
+                             for span in ctx.line_sources.get(line, ()))
+                line_offset += len(line) + 1
+        add(prefix + body + "\n</document>", "document", spans)
     if ctx.law_refs:
         from app.laws.retrieve import section
-        parts.append(section(ctx.law_refs))
+        add(section(ctx.law_refs), "laws")
     if ctx.template_section:
-        parts.append(ctx.template_section)
+        add(ctx.template_section, "template")
     if ctx.requirements:
-        parts.append("【审核要求】\n" + "\n".join(_requirement_line(r) for r in ctx.requirements))
-    parts.append(DELTA_REMINDER if ctx.delta is not None else DATA_REMINDER)
+        add("【审核要求】", "requirements")
+        for req in ctx.requirements:
+            source = {"note": "user_note", "company": "company_requirement"}.get(req.source, "requirements")
+            add(_requirement_line(req), source)
+    add(DELTA_REMINDER if ctx.delta is not None else DATA_REMINDER, "system")
     return "\n".join(parts)
 
 
 def build_messages(ctx: ReviewContext, chunk: Chunk | None = None) -> list[dict]:
     version, system = system_prompt()
     ctx.prompt_version = version
-    return [{"role": "system", "content": system}, {"role": "user", "content": build_user_message(ctx, chunk)}]
+    sources = []
+    user_text = build_user_message(ctx, chunk, sources=sources)
+    offset = len(system) + 1
+    return ReviewMessages([{"role": "system", "content": system}, {"role": "user", "content": user_text}],
+                          [SourceSpan(0, len(system), "system"),
+                           *(replace(span, start=offset + span.start, end=offset + span.end) for span in sources)])
 
 
 def fixed_prompt_text(db: Session) -> str:

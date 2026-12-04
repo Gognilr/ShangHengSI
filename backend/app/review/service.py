@@ -8,6 +8,7 @@
 import json
 import re
 import uuid
+from types import SimpleNamespace
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -23,6 +24,7 @@ from app.db.models import (
     DocNode,
     Finding,
     Job,
+    Law,
     LlmCall,
     Party,
     RedactionItem,
@@ -40,8 +42,10 @@ from app.llm import gateway, usage
 from app.redaction.engine import (build_outbound, learn_confirmed_names, load_redaction_map, load_date_pairs,
                                   load_local_values, map_snapshot, run_redaction_map)
 from app.redaction.recheck import recheck, recheck_context
+from app.redaction.leaks import ReviewBlocked, has_material_hits, review_fingerprint, review_items, review_submission
 from app.redaction.restore import check, _LOCATION
 from app.review.clauses import is_first_level
+from app.review.chunking import effective_limit
 from app.review.coverage import describe
 from app.review.validate import normalize_unable_reason
 from app.review.prompt import ReviewContext, build_messages, note_requirement
@@ -266,6 +270,7 @@ def build_context(db: DbSession, task: Task, *, stance: str, source: str, user_n
         ratios=section(db, task, seqs) if delta is None else "",
         boundary_locs=delta.boundaries if delta is not None else chunk_boundaries(db, task.id, seqs),
         quote_tables=built.quote_tables,
+        line_sources=built.line_sources or {},
         delta=delta,
     )
 
@@ -294,12 +299,30 @@ def _conflict(code: str, message: str) -> AppError:
     return AppError(409, code, message)
 
 
+def review_input_options(db, ctx, model_id, chunk_chars, file_ids, use_template, template, queued_at):
+    """记录会在 worker 加入消息的可变来源版本。"""
+    laws = None
+    if get_setting(db, "laws.refs_enabled"):
+        count, updated = db.execute(select(func.count(Law.id), func.max(Law.updated_at))).one()
+        laws = [count, updated.isoformat() if updated else None]
+    shared = []
+    if use_template:
+        from app.content_drafts import template_clauses
+        selector = SimpleNamespace(use_shared_clauses=True, main_doc_type=ctx.main_doc_type,
+                                   stance=ctx.stance, queued_at=queued_at)
+        shared = [str(row.id) for row in template_clauses(db, selector)]
+    return (model_id, effective_limit(chunk_chars), file_ids, use_template, bool(ctx.delta),
+            template.content_hash if template is not None else None, shared, laws)
+
+
 def create_run(db: DbSession, task: Task, user: User, ip: str | None, use_template: bool = True,
                model_id: int | None = None, expected_material_version: int | None = None) -> ReviewRun:
     """POST /tasks/{id}/runs：前置检查 → 预检出口复检 → 建轮次 → 入队 → 任务进入 reviewing。"""
-    # 锁住任务行并重读：两个并发的确认请求只有一个能通过状态检查
-    task = db.execute(select(Task).where(Task.id == task.id).with_for_update()
-                      .execution_options(populate_existing=True)).scalar_one()
+    with review_submission(db, task) as locked:
+        return _create_run(db, locked, user, ip, use_template, model_id, expected_material_version)
+
+
+def _create_run(db, task, user, ip, use_template, model_id, expected_material_version):
     # 不外发的任务永远不会进入 awaiting_confirm，先判断策略才能给出准确的错误码（A-04）
     if task.policy == "local_only":
         raise _conflict("LOCAL_ONLY", "该任务的外发策略为不外发，不能提交 AI 审核")
@@ -326,7 +349,6 @@ def create_run(db: DbSession, task: Task, user: User, ip: str | None, use_templa
     task.status = "reviewing"
     for file in db.scalars(select(TaskFile).where(TaskFile.task_id == task.id, TaskFile.confirmed_at.is_(None))):
         file.confirmed_at = task.last_activity_at
-    db.commit()
     return run
 
 
@@ -353,12 +375,16 @@ def session_review_active(db: DbSession, task_id: uuid.UUID) -> bool:
 
 def create_session_run(db: DbSession, task: Task, user: User, ip: str | None, body: SessionRunIn) -> ReviewRun:
     """会话发起审核：复用审核任务的预检与入队；会话状态保持 active / awaiting_confirm，不重复确认文件。"""
+    with review_submission(db, task) as locked:
+        return _create_session_run(db, locked, user, ip, body)
+
+
+def _create_session_run(db, task, user, ip, body):
     from app.assistant import service as assistant
     from app.assistant.prompt import selected_files
     from app.db.models import AssistantMessage
     from app.redaction import engine as redaction_engine
     from app.tasks.service import check_review_preview, set_user_note, task_busy
-    task = assistant.lock(db, task)
     if task.kind != "assistant" or task.purpose != "chat":
         from app.security.errors import NotFoundError
         raise NotFoundError("TASK_NOT_FOUND", "任务不存在")
@@ -376,7 +402,7 @@ def create_session_run(db: DbSession, task: Task, user: User, ip: str | None, bo
         raise _conflict("SESSION_BUSY", "回复生成中，完成后再发起审核")
     if body.confirm_pending and task.status == "awaiting_confirm":
         # 确认与发起同一事务：任何一步失败都整体回滚，不会留下“已确认、没发起”的半截状态
-        task = assistant.confirm_files(db, task, user, ip)
+        task = assistant.confirm_files(db, task, user, ip, for_review=True)
     files = selected_files(db, task, {} if body.file_ids is None else {"file_ids": body.file_ids})
     files = [f for f in files if not f.media]  # 录音逐字稿不参与审核
     default_main = next((f for f in files if f.is_main), files[0] if files else None)
@@ -420,7 +446,6 @@ def create_session_run(db: DbSession, task: Task, user: User, ip: str | None, bo
     run = _launch(db, task, user, ip, stance=body.stance, source=body.source, user_note=task.user_note_redacted,
                   main_doc_type=main.doc_type, model_id=body.model_id, use_template=body.use_template,
                   file_ids=file_ids, delta=plan)
-    db.commit()
     return run
 
 
@@ -430,32 +455,57 @@ def _launch(db: DbSession, task: Task, user: User, ip: str | None, *, stance: st
     """审核任务与会话共用：模型与上限 → 预检出口复检 → 记住名称 → 建轮次 → 入队（不提交，不改任务状态）。"""
     from app.redaction import engine as redaction_engine
     model = select_model(db, model_id, "review")
+    use_template = use_template and delta is None
+    queued_at = utcnow()
+
+    def prepare(note):
+        ctx = build_context(db, task, stance=stance, source=source, user_note=note,
+                            main_doc_type=main_doc_type, file_ids=file_ids, delta=delta)
+        rc = recheck_context(db, task.id)
+        messages = build_messages(ctx)
+        template = None
+        if use_template:
+            from app.standards.service import choose
+            template = choose(db, task, main_doc_type)
+        options = review_input_options(db, ctx, model.id, model.chunk_chars, file_ids, use_template, template, queued_at)
+        return ctx, rc, messages, review_fingerprint(messages, rc, *options), template
+
+    def check(ctx, rc, messages):
+        if ctx.delta is not None and ctx.delta.empty:
+            return []
+        return recheck("\n".join(m["content"] for m in messages), real_values=rc.real_values, terms=rc.terms,
+                       placeholders=rc.placeholders, kept=rc.kept)
+
+    ctx, rc, messages, fingerprint, template = prepare(user_note)
+    ready_fingerprint = fingerprint
+    existing = task.outbound_block
+    if existing and fingerprint in (existing["fingerprint"], existing.get("submitted_fingerprint")):
+        raise ReviewBlocked(existing)
     reached = usage.cap_reached(db, user.id, "review", model.id)
     if reached:
         raise _conflict(reached, gateway.MESSAGES[reached])
-
-    def precheck():
-        ctx = build_context(db, task, stance=stance, source=source, user_note=user_note,
-                            main_doc_type=main_doc_type, file_ids=file_ids, delta=delta)
-        if delta is not None and delta.empty:
-            return ctx, []
-        rc = recheck_context(db, task.id)
-        return ctx, recheck("\n".join(m["content"] for m in build_messages(ctx)), real_values=rc.real_values,
-                            terms=rc.terms, placeholders=rc.placeholders, kept=rc.kept)
-
-    ctx, reasons = precheck()
-    if reasons:
+    reasons = check(ctx, rc, messages)
+    if has_material_hits(messages, reasons):
         # 已存结果过不了复检（如规则升级前的旧结果）：按当前规则重算一次再查（V31-U5F-02）。
         # 先查后重算，正常情况下外发全文只扫一遍（V31-U5F-03 测试机：10 万字每遍 2～4 秒）
-        redaction_engine.refresh_if_blocked(db, task)
+        redaction_engine.refresh_if_blocked(db, task, already_blocked=True)
         if delta is not None:
             from app.review.delta import plan
             delta = plan(db, task, delta.file, stance=stance, base_run_id=delta.base_run.id)
             if not delta.available:
                 raise _conflict("DELTA_UNAVAILABLE", delta.reason)
-        ctx, reasons = precheck()
-    if reasons:  # 只报类别和位置，不报真实值
-        raise _conflict("OUTBOUND_BLOCKED", f"出口复检发现未脱敏的信息，已拦截，未发送（{describe_reasons(reasons)}）")
+        user_note = task.user_note_redacted
+        ctx, rc, messages, ready_fingerprint, template = prepare(user_note)
+        if existing and ready_fingerprint in (existing["fingerprint"], existing.get("submitted_fingerprint")):
+            raise ReviewBlocked(existing)
+        reasons = check(ctx, rc, messages)
+    if reasons:
+        raise ReviewBlocked(dict(
+            fingerprint=ready_fingerprint, submitted_fingerprint=fingerprint if ready_fingerprint != fingerprint else None,
+            stage="submission", status="pending", delivery="not_sent",
+            sent_calls=0, sent_requests=[], run_id=None,
+            message=f"{gateway.MESSAGES['BLOCKED']}（{describe_reasons(reasons)}）",
+            items=review_items(db, task.id, messages, reasons)))
     # 9.10：预检通过后写入已记住的名称，与轮次创建同一事务；预检拦截时不写入（Q-73 ①）
     learn_confirmed_names(db, task, user.id)
     from app.redaction.keep_terms import remember
@@ -468,23 +518,22 @@ def _launch(db: DbSession, task: Task, user: User, ip: str | None, *, stance: st
         model_id=model.id, model_label=model.display_name, model_name=model.model_name,
         prompt_version=load_system_template()[0], builtin_req_version=builtin_version(),
         company_req_version=db.scalar(select(func.max(RequirementVersion.version))),
-        created_by=user.id, queued_at=utcnow(), receipt=_receipt(db, task, model.display_name, file_ids),
+        created_by=user.id, queued_at=queued_at, receipt=_receipt(db, task, model.display_name, file_ids),
         file_ids=file_ids, material_version=task.material_version, use_shared_clauses=use_template and delta is None,
         scope="delta" if delta is not None else "full", base_run_id=delta.base_run.id if delta is not None else None,
         map_enc=map_snapshot(db, task.id),
+        outbound_fingerprint=ready_fingerprint,
     )
     db.add(run)
-    if use_template and delta is None:
-        from app.standards.service import choose
-        template=choose(db,task,main_doc_type)
-        if template:
-            run.template_id=template.id
-            run.template_name_snapshot_enc=template.name_enc
-            run.template_hash=template.content_hash
+    if template is not None:
+        run.template_id = template.id
+        run.template_name_snapshot_enc = template.name_enc
+        run.template_hash = template.content_hash
     db.flush()
     jobs.enqueue(db, "review", {"task_id": str(task.id), "run_id": str(run.id)})
     task.last_activity_at = utcnow()
     task.latest_run_id = run.id
+    task.outbound_block = None
     task.error_message = None
     audit.record(db, "run_create", user_id=user.id, target_type="run", target_id=str(run.id),
                  detail={"run_no": run_no, "requirements": len(ctx.requirements), "confirm": _confirm_stats(db, task)}, ip=ip)

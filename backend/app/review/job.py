@@ -25,13 +25,15 @@ from app.llm import gateway, usage
 from app.llm.gateway import load_model
 from app.db import jobs
 from app.db.base import utcnow
-from app.db.models import DocNode, Finding, LlmCall, RequirementResult, ReviewRun, Task, TaskFile
+from app.db.models import DocNode, Finding, LlmCall, RequirementResult, ReviewRun, StandardTemplate, Task, TaskFile
 from app.llm.gateway import GatewayError, describe_reasons
+from app.redaction.leaks import public_review_block, review_fingerprint
+from app.redaction.recheck import recheck_context
 from app.review.chunking import Chunk, effective_limit, outbound_lines, split_chunks
 from app.review.coverage import build_coverage
 from app.review.prompt import ReviewContext, build_messages, split_outbound
 from app.review.requirements import Requirement, group_requirements
-from app.review.service import build_context
+from app.review.service import build_context, review_input_options
 from app.review.validate import (
     ChunkOutcome,
     DocNodeView,
@@ -54,19 +56,26 @@ CHUNK_PARALLEL = 3  # 一轮最多同时发送的分段数（V31-U5F-01）
 PROGRESS_WRITE_S = 1.0  # 流式接收字数写入进度的最短间隔（V31-U5F-03）
 
 
-def _reload(db: Session, run_id: uuid.UUID) -> tuple[ReviewRun, Task] | None:
+def _reload(db: Session, run_id: uuid.UUID, *, lock_task: bool = False) -> tuple[ReviewRun, Task] | None:
     """放弃未提交的改动后重读轮次和任务；任一已被删除时返回 None。"""
     db.rollback()
+    if lock_task:
+        task_id = db.scalar(select(ReviewRun.task_id).where(ReviewRun.id == run_id))
+        task = db.scalar(select(Task).where(Task.id == task_id).with_for_update()
+                         .execution_options(populate_existing=True))
+        if task is None:
+            return None
     run = db.scalar(select(ReviewRun).where(ReviewRun.id == run_id).with_for_update().execution_options(populate_existing=True))
-    task = db.get(Task, run.task_id, populate_existing=True) if run is not None else None
+    if not lock_task:
+        task = db.get(Task, run.task_id, populate_existing=True) if run is not None else None
     return (run, task) if run is not None and task is not None else None
 
 
 def _finish(db: Session, run_id: uuid.UUID, *, status: str, message: str, task_status: str,
             tokens_in: int = 0, tokens_out: int = 0, chunk_count: int | None = None,
-            failed: list[dict] | None = None, coverage: dict | None = None) -> None:
+            failed: list[dict] | None = None, coverage: dict | None = None, outbound_block: dict | None = None) -> None:
     """把轮次置为 blocked / failed，并让任务进入 task_status。"""
-    found = _reload(db, run_id)
+    found = _reload(db, run_id, lock_task=outbound_block is not None)
     if found is None:
         return
     run, task = found
@@ -81,13 +90,23 @@ def _finish(db: Session, run_id: uuid.UUID, *, status: str, message: str, task_s
         run.chunk_count = chunk_count
     if failed is not None:
         run.failed_chunks = failed
-    run.coverage = None if status == "blocked" else coverage  # blocked 未发送；其他带结果的终态写入覆盖说明
-    if task.kind != "assistant":  # 会话的状态不随审核轮次变化（V32-A-02）
+    run.coverage = None if status == "blocked" else coverage  # 拦截轮的外发事实在回执里
+    current = True
+    if outbound_block is not None:
+        current = task.latest_run_id == run_id and (
+            run.material_version is None or task.material_version == run.material_version)
+        outbound_block["material_version"] = task.material_version if run.material_version is None else run.material_version
+        outbound_block["recorded_at"] = utcnow().isoformat()
+        if current and outbound_block["items"]:
+            task.outbound_block = outbound_block
+        run.receipt = {**(run.receipt or {}), "outbound_block": public_review_block(outbound_block)}
+    if current and task.kind != "assistant":  # 会话的状态不随审核轮次变化（V32-A-02）
         task.status = task_status
         if task_status == 'awaiting_confirm':
             from app.redaction.stats import enter
             enter(task)
-    task.last_activity_at = utcnow()
+    if current:
+        task.last_activity_at = utcnow()
     db.commit()
     logger.info("run %s 结束 状态=%s", run_id, status)
 
@@ -323,6 +342,12 @@ def run_review(db: Session, run_id: uuid.UUID) -> None:
         if plan is not None and plan.empty:  # 没有要交给模型的内容：本机直接出结果，不调用模型
             _save(db, run_id, ctx, ValidatedReview("", [], [], None, []), chunk_count=1)
             return
+        base_messages = build_messages(ctx)
+        template = db.get(StandardTemplate, run.template_id) if run.template_id else None
+        if template is not None and template.content_hash != run.template_hash:
+            template = None
+        options = review_input_options(db, ctx, run.model_id, model.chunk_chars, run.file_ids,
+                                       run.use_shared_clauses, template, run.queued_at)
         _, body = split_outbound(ctx.outbound_text)
         chunks = split_chunks(outbound_lines(body, ctx.boundary_locs),
                               effective_limit(model.chunk_chars))
@@ -333,15 +358,17 @@ def run_review(db: Session, run_id: uuid.UUID) -> None:
         if not _set_progress(db, run_id, 0, total):
             return
         prepared = _prepare_chunks(db, ctx, chunks, nodes)
+        # 范本准备可能扩展对照表，重复提交应识别这个已经提交的有效状态。
+        fingerprint = review_fingerprint(base_messages, recheck_context(db, task.id), *options)
         # 全文能放入管理员配置的长度时按维度并发；长文件保留原分段路径，避免超出模型上下文。
         # 增量轮一次请求，不按维度并发（4.2：发送量小，并发省不了时间却要 4 倍调用）
         groups = group_requirements(ctx.requirements) if total == 1 and plan is None else [ctx.requirements]
         if len(groups) > 1:
-            outcomes = _send_dimensions(db, run_id, prepared[0], groups, nodes)
+            outcomes = _send_dimensions(db, run_id, prepared[0], groups, nodes, fingerprint)
         else:
-            if total > 1 and not _precheck_all(db, run_id, prepared):
+            if total > 1 and not _precheck_all(db, run_id, prepared, fingerprint):
                 return  # 某段复检命中：整轮 blocked，一段都没有发送
-            outcomes = _send_chunks(db, run_id, prepared, nodes, total)
+            outcomes = _send_chunks(db, run_id, prepared, nodes, total, fingerprint)
         if outcomes is None:  # 网关拦截（已置 blocked），或轮次 / 任务已删除
             return
     except Exception:
@@ -391,12 +418,31 @@ def _prepare_chunks(db: Session, ctx: ReviewContext, chunks: list[Chunk],
     return prepared
 
 
-def _blocked(db: Session, run_id: uuid.UUID, exc: GatewayError) -> None:
-    message = f"出口复检发现未脱敏的信息，已拦截，未发送（{describe_reasons(exc.reasons)}）"
-    _finish(db, run_id, status="blocked", message=message, task_status="awaiting_confirm")
+def _blocked(db: Session, run_id: uuid.UUID, blocks: list[tuple[int, GatewayError]], fingerprint: str,
+             *, sent: set[int], total: int, dimensions: bool) -> None:
+    # 回执在各发送线程提交；重读后保留已发送的调用，包含格式纠正前的原请求。
+    run = db.get(ReviewRun, run_id, populate_existing=True)
+    if run is None:
+        return
+    sent_calls = (run.receipt or {}).get("calls", 0)
+    partial = bool(sent or sent_calls)
+    reasons = [reason for _, exc in blocks for reason in exc.reasons]
+    items = [{**item, "request": index, "llm_call_id": exc.llm_call_id}
+             for index, exc in sorted(blocks, key=lambda block: block[0])
+             for item in exc.items]
+    header = "出口复检发现未脱敏的信息，已拦截其余请求，本轮已有请求发出" if partial else gateway.MESSAGES["BLOCKED"]
+    message = f"{header}（{describe_reasons(reasons)}）" if reasons else header
+    record = dict(fingerprint=fingerprint, stage="gateway", status="pending",
+                  submitted_fingerprint=run.outbound_fingerprint if partial else None,
+                  delivery="partially_sent" if partial else "not_sent",
+                  sent_calls=sent_calls, sent_requests=sorted(sent), request_total=total,
+                  request_kind="dimension" if dimensions else "chunk",
+                  run_id=str(run_id), message=message, items=items)
+    _finish(db, run_id, status="blocked", message=message, task_status="awaiting_confirm", outbound_block=record)
 
 
-def _precheck_all(db: Session, run_id: uuid.UUID, prepared: list[tuple[Chunk, ReviewContext]]) -> bool:
+def _precheck_all(db: Session, run_id: uuid.UUID, prepared: list[tuple[Chunk, ReviewContext]], fingerprint: str,
+                  *, dimensions: bool = False) -> bool:
     """分段并发发送前，先对每一段的完整消息做出口复检：任何一段命中，整轮不发（V31-U5F-01）。"""
     run = db.get(ReviewRun, run_id)
     for chunk, snapshot in prepared:
@@ -405,8 +451,11 @@ def _precheck_all(db: Session, run_id: uuid.UUID, prepared: list[tuple[Chunk, Re
                              user_id=run.created_by, task_id=snapshot.task.id, task_title=snapshot.task.title,
                              run_id=run_id)
         except GatewayError as exc:
+            if exc.code != "BLOCKED":
+                raise
             _update_receipt(db, run_id)
-            _blocked(db, run_id, exc)
+            _blocked(db, run_id, [(chunk.index, exc)], fingerprint, sent=set(), total=len(prepared),
+                     dimensions=dimensions)
             return False
     return True
 
@@ -417,7 +466,8 @@ def _parallel(db: Session, run: ReviewRun, total: int) -> int:
 
 
 def _send_dimensions(db: Session, run_id: uuid.UUID, prepared: tuple[Chunk, ReviewContext],
-                     groups: list[list[Requirement]], nodes: dict[str, DocNodeView]) -> list[ChunkOutcome] | None:
+                     groups: list[list[Requirement]], nodes: dict[str, DocNodeView],
+                     fingerprint: str) -> list[ChunkOutcome] | None:
     """各组使用同一全文、法条与范本，先复检全部组，再并发；合并后仍记为一个全文结果。"""
     chunk, ctx = prepared
     requests = []
@@ -427,9 +477,9 @@ def _send_dimensions(db: Session, run_id: uuid.UUID, prepared: tuple[Chunk, Revi
         # total=1 保证提示词与引用校验均按全文；index 仅区分进度回调。
         group_chunk = Chunk(index, 1, chunk.lines, chunk.first_loc, chunk.last_loc, chunk.locs)
         requests.append((group_chunk, snapshot))
-    if not _precheck_all(db, run_id, requests):
+    if not _precheck_all(db, run_id, requests, fingerprint, dimensions=True):
         return None
-    outcomes = _send_chunks(db, run_id, requests, nodes, len(requests), dimensions=True)
+    outcomes = _send_chunks(db, run_id, requests, nodes, len(requests), fingerprint, dimensions=True)
     if outcomes is None:
         return None
     if all(o.review is None for o in outcomes):
@@ -440,7 +490,8 @@ def _send_dimensions(db: Session, run_id: uuid.UUID, prepared: tuple[Chunk, Revi
 
 
 def _send_chunks(db: Session, run_id: uuid.UUID, prepared: list[tuple[Chunk, ReviewContext]],
-                 nodes: dict[str, DocNodeView], total: int, *, dimensions: bool = False) -> list[ChunkOutcome] | None:
+                 nodes: dict[str, DocNodeView], total: int, fingerprint: str, *,
+                 dimensions: bool = False) -> list[ChunkOutcome] | None:
     """每次经网关上限检查、出口复检、记录；最多四个维度组或 CHUNK_PARALLEL 个分段同时进行。
     进度在复检通过、即将发出时就写入（sent），收到回复后写 done，界面据此如实显示（V31-U5F-01）。"""
     bind = db.get_bind()
@@ -450,7 +501,7 @@ def _send_chunks(db: Session, run_id: uuid.UUID, prepared: list[tuple[Chunk, Rev
     stop = threading.Event()
     sent: set[int] = set()
     done = 0
-    blocked: list[GatewayError] = []
+    blocked: list[tuple[int, GatewayError]] = []
     received: dict[int, int] = {}  # 各段本次尝试已流式收到的字数（V31-U5F-03）
     last_write = 0.0
 
@@ -470,6 +521,8 @@ def _send_chunks(db: Session, run_id: uuid.UUID, prepared: list[tuple[Chunk, Rev
 
     def mark_sent(index: int) -> None:
         with lock:
+            if stop.is_set():
+                raise GatewayError("OUTBOUND_STOPPED", "同轮其他请求已拦截，本请求未发送")
             if index not in sent:
                 sent.add(index)
                 write_progress()
@@ -526,10 +579,12 @@ def _send_chunks(db: Session, run_id: uuid.UUID, prepared: list[tuple[Chunk, Rev
                                          on_finding=save_finding, on_reset=reset_findings)
                 outcome = ChunkOutcome(chunk, review)
             except GatewayError as exc:
+                if exc.code == "BLOCKED":
+                    with lock:
+                        stop.set()
+                        blocked.append((chunk.index, exc))
                 reset_findings()
                 if exc.code == "BLOCKED":
-                    stop.set()
-                    blocked.append(exc)
                     return None
                 outcome = ChunkOutcome(chunk, None, str(exc))
             except OutputError as exc:
@@ -548,7 +603,7 @@ def _send_chunks(db: Session, run_id: uuid.UUID, prepared: list[tuple[Chunk, Rev
         futures = [pool.submit(one, chunk, snapshot) for chunk, snapshot in prepared]
         results = [f.result() for f in futures]
     if blocked:
-        _blocked(db, run_id, blocked[0])
+        _blocked(db, run_id, blocked, fingerprint, sent=sent, total=total, dimensions=dimensions)
         return None
     if any(r is None for r in results) or _reload(db, run_id) is None:
         return None  # 轮次或任务已被删除
