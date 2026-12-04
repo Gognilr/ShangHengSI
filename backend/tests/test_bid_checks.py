@@ -196,6 +196,15 @@ def test_local_check_two_similar_pricing_compliance(owner, db_sessionmaker):
     assert not any(bidder == a for _t, bidder in issues)  # 甲无问题
     # 严重：多个报价、证书过期；大小写只是提示
     c_ = result["conclusion"]
+    fact = next(f for finding in c_["findings"] for f in finding.get("evidence", [])
+                if f["type"] == "pricing" and f["bidder_ids"] == [a, b])
+    for bidder, filename, amount in ((a, "投标文件0.docx", "120,000.00"), (b, "投标文件1.docx", "123,600.00")):
+        first = fact["sides"][bidder]["prices"][0]
+        place = first["place"]
+        assert first["value"] == amount and place["file"] == filename
+        assert place["file_id"] and place["loc"] and place["page"] is None
+        assert place == fact["sides"][bidder]["places"][0]
+        assert place["excerpt"] == amount
     severe = {(e["title"], e["bidder_ids"][0]) for e in c_["severe"] if not e["case_id"]}
     assert {bid for _t, bid in severe} == {x} and any("个不同的" in t for t, _b in severe)
     assert any(e["bidder_ids"] == [b] and "大写" in e["title"] for e in c_["hint"])
@@ -207,6 +216,19 @@ def test_local_check_two_similar_pricing_compliance(owner, db_sessionmaker):
     assert pricing["bidders"][b]["above_lowest"] == "78,480.00" and pricing["bidders"][b]["above_lowest_pct"] == "3.00%"
     assert pricing["bidders"][x]["mark"] is None and pricing["bidders"][x]["not_compared"] == "多个总价，未参加比较"
     assert pricing["compare"]["n"] == 2
+
+    from app.bid.checks import _run_once
+    from app.db.models import Task
+
+    case = next(f for f in c_["findings"] if fact in f.get("evidence", []))
+    assert c.put(base + "/dismissed", headers=h, json={"key": case["id"], "dismissed": True}).status_code == 200
+    with db_sessionmaker() as db:
+        _run_once(db, db.get(Task, uuid.UUID(base.rsplit("/", 1)[-1])), progressive=False)
+        db.commit()
+    refreshed = c.get(base + "/check").json()
+    assert any(i["id"] == clues[("pricing", (a, b))]["id"] for i in refreshed["items"])
+    assert any(f["id"] == case["id"] and f["dismissed"] and fact in f["evidence"]
+               for f in refreshed["conclusion"]["findings"])
 
 
 def test_shared_external_names_typos_and_fractional_tails(owner, db_sessionmaker):

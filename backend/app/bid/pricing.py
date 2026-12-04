@@ -807,9 +807,16 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
         if found:
             level, label, numbers = found
             stat |= numbers | {"level": level, "label": label}
+            shown = [(x, y) for x, y in pairs[:20] if _value(x) is not None and _value(y) is not None]
+            if place:
+                # 和展示的分项顺序一致。单独存位置，旧线索的排除键继续有效。
+                stat["pattern_places"] = {
+                    str(bid): [place(pair[side][4]) if pair[side][4] is not None else None for pair in shown]
+                    for side, bid in enumerate((a, b))
+                }
             rows = [{"label": "分项单价", "value": f"对齐 {numbers['n']} 项（{'按行序' if how == 'row' else '按品名'}）",
                      "items": [{"name": x[1] or y[1], "left": money(_value(x)), "right": money(_value(y))}
-                               for x, y in pairs[:20] if _value(x) is not None and _value(y) is not None]}]
+                               for x, y in shown]}]
             clues.append({"ids": (a, b), "level": level, "title": label, "rows": rows})
         if how == "name" and facts[a]["currency"] in (None, currency or "CNY") and facts[b]["currency"] in (None, currency or "CNY"):
             unique_b = Counter(it[0] for it in mb[2])

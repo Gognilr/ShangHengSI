@@ -324,7 +324,7 @@ def _check_for(entry, item, key_requirements):
     return None
 
 
-def _clue_facts(item, names, positions, rows=None):
+def _clue_facts(item, names, positions, patterns, rows=None):
     facts = []
     for row in item["rows"] if rows is None else rows:
         tier, article = clue_strength(item, row)
@@ -337,8 +337,16 @@ def _clue_facts(item, names, positions, rows=None):
         for bidder, name in (row.get("files") or {}).items():
             sides[bidder] = {"file": name, "file_id": names.get((bidder, name)), "value": row.get("value")}
         if row.get("items") and len(item["bidder_ids"]) == 2:
+            located = patterns.get((*item["bidder_ids"], item["title"]), {}) if row["label"] == "分项单价" else {}
             for bidder, column in zip(item["bidder_ids"], ("left", "right")):
-                sides.setdefault(bidder, {})["prices"] = [{"name": part["name"], "value": part[column]} for part in row["items"]]
+                side = sides.setdefault(bidder, {})
+                prices = [{"name": part["name"], "value": part[column]} for part in row["items"]]
+                if refs := located.get(bidder):
+                    for price, ref in zip(prices, refs):
+                        if ref:
+                            price["place"] = ref | {"file": positions.get(str(ref.get("file_id")))}
+                    side["places"] = [price["place"] for price in prices if "place" in price]
+                side["prices"] = prices
         for side in sides.values():
             side["places"] = [p | {"file": positions.get(str(p.get("file_id")))} for p in side.get("places", [])]
         fact = {"title": _fact(item, row), "type": item["type"], "source": item["source"],
@@ -508,6 +516,9 @@ def add_scope(view, snapshot, files, *, stage, baseline):
     items = {str(i["id"]): i for i in view["items"]}
     cases = {c["id"]: c for c in conclusion["cases"]}
     requirements = {str(r["id"]): r for r in view["requirements"] if r["group"] in KEY_CLAUSES}
+    price_result = (view["pricing"] or {}) if published else {}
+    patterns = {(p["a"], p["b"], p["label"]): p["pattern_places"] for p in price_result.get("pairs", [])
+                if "pattern_places" in p}
     entries = []
     if published:
         for level in ("severe", "hint", "dismissed"):
@@ -523,12 +534,11 @@ def add_scope(view, snapshot, files, *, stage, baseline):
                         rows = []
                         for link in case["evidence"]:
                             evidence = items[link["item_id"]]
-                            rows.extend(_clue_facts(evidence, names, positions, [evidence["rows"][link["row"]]]))
+                            rows.extend(_clue_facts(evidence, names, positions, patterns, [evidence["rows"][link["row"]]]))
                     else:
-                        rows = _clue_facts(item, names, positions)
+                        rows = _clue_facts(item, names, positions, patterns)
                     fact.update(evidence=rows, article=None, title=rows[0]["title"] if rows else entry["title"])
                 entries.append(fact)
-    price_result = (view["pricing"] or {}) if published else {}
     pricing = price_result.get("bidders", {})
     signing = view["signing"] if published else []
     cells = view["cells"] if published else []
