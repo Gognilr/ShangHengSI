@@ -20,7 +20,9 @@ from app.security.errors import AppError, NotFoundError
 from app.security.sessions import client_ip
 from app.tasks import service
 from app.redaction import stats
-from app.tasks.schemas import OcrCorrection, PreviewNodes, TaskCreated, TaskDetail, TaskFileOut, TaskPage, TaskPatch
+from app.tasks.schemas import (
+    OcrCorrection, PreviewNodes, TaskCreated, TaskDetail, TaskFileOut, TaskPage, TaskPatch, TaskReparsed,
+)
 
 _review = require("use.review")
 router = APIRouter(prefix="/tasks")
@@ -139,6 +141,12 @@ def list_tasks(
     db: DbSession = Depends(get_db),
 ) -> TaskPage:
     return service.list_tasks(db, user, page=page, q=q, date_from=date_from, date_to=date_to)
+
+
+@router.post("/{id}/reparse", status_code=status.HTTP_201_CREATED, response_model=TaskReparsed,
+             dependencies=[Depends(_review)])
+def reparse_task(request: Request, task: Task = Depends(owned_task), db: DbSession = Depends(get_db)) -> TaskReparsed:
+    return service.reparse_docx_task(db, task, client_ip(request))
 
 
 @router.get("/{id}/files/{fid}/nodes", response_model=PreviewNodes)

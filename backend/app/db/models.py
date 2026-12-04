@@ -297,6 +297,7 @@ class Task(Base):
     # V32-A-01：外发材料版本（影响外发正文的提交 +1）与文件序号高水位（序号只增，不复用）
     material_version: Mapped[int] = mapped_column(Integer, nullable=False, server_default='0')
     outbound_block: Mapped[Optional[dict]] = mapped_column(JSONB)
+    reparse_origin: Mapped[Optional[dict]] = mapped_column(JSONB)
     last_file_seq: Mapped[int] = mapped_column(Integer, nullable=False, server_default='0')
     awaiting_since: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
     status: Mapped[str] = mapped_column(String(20), nullable=False)
@@ -339,6 +340,7 @@ class TaskFile(Base):
     doc_type: Mapped[Optional[str]] = mapped_column(String(12))
     doc_type_source: Mapped[Optional[str]] = mapped_column(String(6))
     parser_version: Mapped[Optional[str]] = mapped_column(String(20))
+    docx_grid: Mapped[Optional[dict]] = mapped_column(JSONB)
     parse_error: Mapped[Optional[str]] = mapped_column(Text)
     page_count: Mapped[Optional[int]] = mapped_column(Integer)
     has_revisions: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))

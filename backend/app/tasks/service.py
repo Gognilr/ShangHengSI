@@ -33,10 +33,14 @@ from app.tasks.schemas import (
     TaskListItem,
     TaskPage,
     TaskPatch,
+    TaskReparsed,
 )
 
 MAX_FILES = 10
 PAGE_SIZE = 20
+_WORD_EXTS = ("docx", "doc", "wps", "rtf")
+_OLD_DOCX_GRID = "旧版解析，合并关系未知"
+_REPARSE_ORIGINAL_DELETED = "原件已按保留期限删除，无法重新解析"
 
 
 def task_busy(db, task_id) -> bool:
@@ -358,6 +362,63 @@ def create_task(
         raise
 
 
+def reparse_docx_task(db: DbSession, task: Task, ip: str | None) -> TaskReparsed:
+    """从保留的原件另建材料版本，旧节点、轮次及确认记录仍由原任务读取。"""
+    task = db.scalar(select(Task).where(Task.id == task.id).with_for_update().execution_options(populate_existing=True))
+    if task is None:
+        raise NotFoundError("TASK_NOT_FOUND", "任务不存在")
+    if task.status in ("parsing", "reviewing") or task_busy(db, task.id):
+        raise AppError(409, "TASK_STATE_CONFLICT", "请等待当前任务处理完成后再重新解析")
+    files = db.scalars(select(TaskFile).where(TaskFile.task_id == task.id).order_by(TaskFile.seq)).all()
+    if not any(file.ext in _WORD_EXTS for file in files):
+        raise AppError(409, "DOCX_REPARSE_UNAVAILABLE", "任务中没有可重新解析的 Word 文件")
+    if any(file.original_deleted_at is not None for file in files):
+        raise AppError(409, "ORIGINAL_DELETED", _REPARSE_ORIGINAL_DELETED)
+
+    origin = {"task_id": str(task.id), "material_version": task.material_version}
+    successor = Task(
+        owner_id=task.owner_id, title=task.title, stance=task.stance, source=task.source, policy=task.policy,
+        status="parsing", material_version=task.material_version + 1, reparse_origin=origin,
+        last_file_seq=max(task.last_file_seq, files[-1].seq),
+    )
+    saved: list[str] = []
+    try:
+        db.add(successor)
+        db.flush()
+        for file in files:
+            try:
+                new_key, sha = storage.save_original(storage.load_original(file.storage_key))
+            except FileNotFoundError:
+                raise AppError(409, "ORIGINAL_DELETED", _REPARSE_ORIGINAL_DELETED) from None
+            saved.append(new_key)
+            copy = TaskFile(
+                task_id=successor.id, seq=file.seq, is_main=file.is_main, original_name=file.original_name,
+                ext=file.ext, size_bytes=file.size_bytes, sha256=sha, storage_key=new_key,
+            )
+            if file.converted_storage_key:
+                try:
+                    converted = storage.load_original(file.converted_storage_key)
+                except FileNotFoundError:
+                    pass  # 原件仍在，由解析流程重新转换。
+                else:
+                    copy.converted_storage_key, _ = storage.save_original(converted)
+                    saved.append(copy.converted_storage_key)
+            db.add(copy)
+        result = TaskReparsed(id=successor.id, material_version=successor.material_version, reparse_origin=origin)
+        jobs.enqueue(db, "parse", {"task_id": str(successor.id)})
+        audit.record(
+            db, "task_create", user_id=task.owner_id, target_type="task", target_id=str(successor.id),
+            detail={"files": len(files), "policy": task.policy, "reparse": True}, ip=ip,
+        )
+        db.commit()
+        return result
+    except BaseException:
+        db.rollback()
+        for key in saved:
+            storage.delete_original(key)
+        raise
+
+
 # ---------------------------------------------------------------- 列表
 
 
@@ -476,6 +537,8 @@ def task_detail(db: DbSession, task: Task) -> TaskDetail:
         busy=task_busy(db, task.id),
         template_suggestion=suggestion(db,task),
         id=task.id,
+        material_version=task.material_version,
+        reparse_origin=task.reparse_origin,
         title=task.title,
         status=task.status,
         error_message=task.error_message,
@@ -500,7 +563,7 @@ def task_detail(db: DbSession, task: Task) -> TaskDetail:
                 paragraph_count=paragraphs.get(f.id, 0),
                 table_count=tables.get(f.id, 0),
                 has_revisions=f.has_revisions,
-                warnings=[str(w) for w in (f.warnings or [])],
+                warnings=[str(w) for w in (f.warnings or [])] + _docx_grid_notices(f, parsed=bool(f.parser_version)),
                 original_deleted_at=f.original_deleted_at,
                 annotatable=(f.original_deleted_at is None and
                              (f.ext == "docx" or (f.ext in ("doc", "wps", "rtf") and
@@ -579,13 +642,23 @@ def _ocr_editable(text: str | None) -> bool:
     return bool(text and text.strip() and not unclear_signature_only(text))
 
 
+def _docx_grid_notices(file: TaskFile, *, parsed: bool) -> list[str]:
+    notices = []
+    if file.ext in _WORD_EXTS:
+        if parsed and file.docx_grid is None:
+            notices.append(_OLD_DOCX_GRID)
+        if file.original_deleted_at is not None:
+            notices.append(_REPARSE_ORIGINAL_DELETED)
+    return notices
+
+
 def preview_nodes(db: DbSession, task: Task, file: TaskFile) -> PreviewNodes:
     """该文件全部 part 的节点，按 ord 排序，原文解密后返回。
 
     解析中或解析失败时返回空列表。保留期清理后 text_enc 为空：text 为 None，text_available=false。
     """
     if task.status in ("parsing", "parse_failed"):
-        return PreviewNodes(text_available=True, items=[])
+        return PreviewNodes(text_available=True, items=[], material_version=task.material_version)
     rows = db.scalars(select(DocNode).where(DocNode.file_id == file.id).order_by(DocNode.ord)).all()
     items = []
     for r in rows:
@@ -607,7 +680,10 @@ def preview_nodes(db: DbSession, task: Task, file: TaskFile) -> PreviewNodes:
             parent_loc=r.parent_loc,
         ))
     available = file.original_deleted_at is None and all(i.text is not None for i in items)
-    return PreviewNodes(text_available=available, items=items)
+    return PreviewNodes(
+        text_available=available, items=items, material_version=task.material_version, docx_grid=file.docx_grid,
+        docx_grid_notices=_docx_grid_notices(file, parsed=bool(file.parser_version or rows)),
+    )
 
 
 def _remap_span(old: str, new: str, start: int, end: int) -> tuple[int, int] | None:

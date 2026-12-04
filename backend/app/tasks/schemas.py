@@ -5,6 +5,8 @@ from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, Field
 
+from app.parsing.model import DocxGrid
+
 # 接口时间一律为 ISO 8601 UTC（SPEC 19.1）；数据库连接的时区设置不同也不影响输出
 UtcDatetime = Annotated[datetime, AfterValidator(lambda d: d.astimezone(timezone.utc))]
 
@@ -18,6 +20,16 @@ class TaskPatch(BaseModel):
 
 class TaskCreated(BaseModel):
     id: uuid.UUID
+
+
+class ReparseOrigin(BaseModel):
+    task_id: uuid.UUID
+    material_version: int
+
+
+class TaskReparsed(TaskCreated):
+    material_version: int
+    reparse_origin: ReparseOrigin
 
 
 class TaskListItem(BaseModel):
@@ -89,6 +101,9 @@ class PreviewNode(BaseModel):
 class PreviewNodes(BaseModel):
     text_available: bool
     items: list[PreviewNode]
+    material_version: int
+    docx_grid: DocxGrid | None = None
+    docx_grid_notices: list[str] = Field(default_factory=list)
 
 
 class LatestRun(BaseModel):
@@ -101,6 +116,8 @@ class TaskDetail(BaseModel):
     busy: bool = False
     template_suggestion: dict | None = None
     id: uuid.UUID
+    material_version: int
+    reparse_origin: ReparseOrigin | None = None
     title: str
     status: str
     error_message: str | None

@@ -10,6 +10,7 @@
 import logging
 import re
 import uuid
+from dataclasses import asdict
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -144,6 +145,7 @@ def _parse_file(db: Session, task: Task, f: TaskFile, ocr_used: int, saved: list
         for n in parsed.nodes
     )
     f.parser_version = version
+    f.docx_grid = asdict(parsed.docx_grid) if parsed.docx_grid is not None else None
     f.page_count = parsed.page_count
     f.has_revisions = parsed.has_revisions
     f.warnings = parsed.warnings

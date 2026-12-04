@@ -1,17 +1,23 @@
 ﻿"""预览接口（M3-06）：节点接口、原件接口，以及对真实接口重跑 A-06。需要 TEST_DATABASE_URL。"""
 import os
 import uuid
+from dataclasses import asdict
 from urllib.parse import quote
 
 import pytest
 from sqlalchemy import select
 
 from app.config import get_settings
+from app.db import jobs
 from app.db.base import utcnow
-from app.db.models import AuditLog, DocNode, Task, TaskFile
+from app.db.models import AuditLog, DocNode, Finding, ReviewRun, Task, TaskFile
 from app.main import API_PREFIX
+from app.parsing.docx import parse_docx
 from app.security import crypto
 from app.tasks import storage
+from app.tasks.pipeline import handle_parse
+from tests.test_parse_docx import P, make_docx
+from tests.test_tasks_api import upload
 
 PDF = b"%PDF-1.7\n" + "虚构内容".encode() + bytes(range(256)) + b"\n%%EOF"
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(255, 0, -1))
@@ -59,6 +65,162 @@ def make_task(sm, owner, files_dir, *, status="awaiting_confirm", deleted=False,
 
 def url(tid, fid, tail):
     return f"{API_PREFIX}/tasks/{tid}/files/{fid}/{tail}"
+
+
+def _table_docx(*, horizontal=False, vertical=False):
+    def cell(body="", properties=""):
+        return f"<w:tc><w:tcPr>{properties}</w:tcPr>{body or P()}</w:tc>"
+
+    def row(*cells, properties=""):
+        return f"<w:tr><w:trPr>{properties}</w:trPr>{''.join(cells)}</w:tr>"
+
+    def table(columns, *rows):
+        return f"<w:tbl><w:tblGrid>{'<w:gridCol/>' * columns}</w:tblGrid>{''.join(rows)}</w:tbl>"
+
+    section = cell(P("报价组"), '<w:gridSpan w:val="2"/>') if horizontal else cell(P("报价组")) + cell()
+    group = cell(P("设备组"), '<w:vMerge w:val="restart"/>' if vertical else "")
+    next_group = cell(properties="<w:vMerge/>" if vertical else "")
+    nested = table(1, row(cell(P("虚构规格"))))
+    main = table(
+        5,
+        row(section, properties='<w:gridBefore w:val="1"/><w:gridAfter w:val="2"/>'),
+        row(group, cell(P("数量")), cell(P("含税单价")), cell(P("金额")), cell()),
+        row(next_group, cell(P("2")), cell(P("10")), cell(P("20")), cell(nested + P())),
+        row(*(cell() for _ in range(5))),
+    )
+    return make_docx(main)
+
+
+def _run_parse(db, task_id):
+    job = jobs.claim(db, "test-grid", ("parse",))
+    assert job.payload["task_id"] == str(task_id)
+    handle_parse(db, job.payload)
+    jobs.complete(db, job.id)
+
+
+def _upload_and_parse_grid(client, csrf, sm, data, *, policy="local_only"):
+    res = upload(client, csrf, [("虚构报价.docx", data)], policy=policy, allow_duplicate="true")
+    assert res.status_code == 201, res.json()
+    task_id = uuid.UUID(res.json()["id"])
+    with sm() as db:
+        _run_parse(db, task_id)
+        file_id = db.scalar(select(TaskFile.id).where(TaskFile.task_id == task_id))
+    res = client.get(url(task_id, file_id, "nodes"))
+    assert res.status_code == 200, res.json()
+    return task_id, file_id, res.json()
+
+
+@pytest.mark.parametrize("merge", ["horizontal", "vertical"])
+def test_docx_grid_distinguishes_equal_text_and_preserves_cells(files_dir, make_user, login, db_sessionmaker, merge):
+    make_user("grid")
+    client, csrf = login("grid")
+    plain_bytes, merged_bytes = _table_docx(), _table_docx(**{merge: True})
+    _, _, plain = _upload_and_parse_grid(client, csrf, db_sessionmaker, plain_bytes)
+    _, _, merged = _upload_and_parse_grid(client, csrf, db_sessionmaker, merged_bytes)
+    assert merged["items"] == plain["items"]
+    assert merged["docx_grid"] != plain["docx_grid"]
+    assert merged["docx_grid"] == asdict(parse_docx(merged_bytes, 1).docx_grid)
+    assert merged["docx_grid"]["version"] == 1
+    assert merged["docx_grid_notices"] == []
+    main, nested = merged["docx_grid"]["tables"]
+    assert main["column_count"] == 5
+    header, labels, values, empty = main["rows"]
+    assert (header["grid_before"], header["grid_after"]) == (1, 2)
+    assert header["cells"][0]["col_span"] == (2 if merge == "horizontal" else 1)
+    assert labels["cells"][0]["row_span"] == (2 if merge == "vertical" else 1)
+    assert values["cells"][0]["merge_master_loc"] == ("F1-T1-R2-C1" if merge == "vertical" else None)
+    assert len(empty["cells"]) == 5
+    assert nested["parent_loc"] == "F1-T1-R3-C5"
+    visible = {n["loc"]: (n["text"], n["parent_loc"]) for n in merged["items"]}
+    assert visible == {
+        "F1-T1-R1-C2": ("报价组", None),
+        "F1-T1-R2-C1": ("设备组", None),
+        "F1-T1-R2-C2": ("数量", None),
+        "F1-T1-R2-C3": ("含税单价", None),
+        "F1-T1-R2-C4": ("金额", None),
+        "F1-T1-R3-C2": ("2", None),
+        "F1-T1-R3-C3": ("10", None),
+        "F1-T1-R3-C4": ("20", None),
+        "F1-T1-R3-C5-T1-R1-C1": ("虚构规格", "F1-T1-R3-C5"),
+    }
+
+
+def test_docx_reparse_preserves_legacy_review_and_handles_deleted_original(
+    files_dir, make_user, login, db_sessionmaker,
+):
+    make_user("grid_owner")
+    make_user("grid_other")
+    client, csrf = login("grid_owner")
+    other, other_csrf = login("grid_other")
+    task_id, file_id, updated = _upload_and_parse_grid(
+        client, csrf, db_sessionmaker, _table_docx(horizontal=True, vertical=True), policy="ai",
+    )
+    anchor = "F1-T1-R1-C2"
+    with db_sessionmaker() as db:
+        task = db.get(Task, task_id)
+        task.status = "reviewed"
+        task.material_version = 7
+        old_file = db.get(TaskFile, file_id)
+        old_file.docx_grid = None
+        old_file.parser_version = "docx-4"
+        run = ReviewRun(task_id=task_id, run_no=1, status="completed", stance=task.stance, source=task.source,
+                        main_doc_type="quotation", material_version=7, file_ids=[str(file_id)], created_by=task.owner_id)
+        db.add(run)
+        db.flush()
+        task.latest_run_id = run.id
+        finding = Finding(
+            task_id=task_id, run_id=run.id, seq=1, title="核对虚构报价组", category="commercial", severity="medium",
+            locs=[anchor], cite_status="verified", quote_orig_enc=crypto.encrypt_text("报价组"), problem="虚构问题",
+            handling_status="adopted",
+        )
+        db.add(finding)
+        db.flush()
+        finding_id, run_id = finding.id, run.id
+        db.commit()
+
+    endpoint = f"{API_PREFIX}/tasks/{task_id}/reparse"
+    nodes_url = url(task_id, file_id, "nodes")
+    legacy = client.get(nodes_url).json()
+    assert legacy["items"] == updated["items"]
+    assert legacy["docx_grid"] is None and legacy["docx_grid_notices"] == ["旧版解析，合并关系未知"]
+    assert other.post(endpoint, headers={"X-CSRF-Token": other_csrf}).status_code == 404
+    response = client.post(endpoint, headers={"X-CSRF-Token": csrf})
+    assert response.status_code == 201, response.json()
+    origin = {"task_id": str(task_id), "material_version": 7}
+    assert response.json()["reparse_origin"] == origin
+    assert response.json()["material_version"] == 8
+    new_id = uuid.UUID(response.json()["id"])
+    assert new_id != task_id
+    with db_sessionmaker() as db:
+        _run_parse(db, new_id)
+        new_file = db.scalar(select(TaskFile).where(TaskFile.task_id == new_id))
+        old_file = db.get(TaskFile, file_id)
+        assert new_file.sha256 == old_file.sha256 and new_file.storage_key != old_file.storage_key
+        assert new_file.parser_version == "docx-5"
+        new_file_id = new_file.id
+        run, finding = db.get(ReviewRun, run_id), db.get(Finding, finding_id)
+        assert (run.task_id, run.material_version, run.file_ids) == (task_id, 7, [str(file_id)])
+        assert (finding.locs, finding.handling_status) == ([anchor], "adopted")
+        assert crypto.decrypt_text(finding.quote_orig_enc) == "报价组"
+    current = client.get(url(new_id, new_file_id, "nodes")).json()
+    assert current["docx_grid"] == updated["docx_grid"] and current["items"] == legacy["items"]
+    assert current["material_version"] == 9 and client.get(nodes_url).json() == legacy
+    assert client.get(f"{API_PREFIX}/tasks/{new_id}").json()["latest_run"] is None
+
+    with db_sessionmaker() as db:
+        file = db.get(TaskFile, file_id)
+        file.original_deleted_at = utcnow()
+        storage.delete_original(file.storage_key)
+        for node in db.scalars(select(DocNode).where(DocNode.file_id == file_id)):
+            node.text_enc = None
+        db.commit()
+    cleared = client.get(nodes_url).json()
+    assert not cleared["text_available"] and cleared["items"][0]["loc"] == anchor
+    assert cleared["docx_grid_notices"] == ["旧版解析，合并关系未知", "原件已按保留期限删除，无法重新解析"]
+    rejected = client.post(endpoint, headers={"X-CSRF-Token": csrf})
+    assert rejected.status_code == 409 and rejected.json()["code"] == "ORIGINAL_DELETED"
+    assert client.get(nodes_url).json() == cleared
+    assert client.get(f"{API_PREFIX}/tasks/{task_id}").json()["latest_run"]["id"] == str(run_id)
 
 
 def test_nodes_sorted_decrypted_with_all_fields(files_dir, make_user, login, db_sessionmaker):
