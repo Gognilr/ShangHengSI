@@ -96,9 +96,8 @@ function turnPage(offset: number) {
   if (page) currentFaceKey.value = faceKey(page.faces[0])
 }
 
-function faceLabel(face: InvoiceFace) {
-  return `${props.names.get(face.sourceId) ?? '票面'} · 第 ${face.page} 页`
-}
+const faceName = (face: InvoiceFace) => props.names.get(face.sourceId) ?? '票面'
+const faceLabel = (face: InvoiceFace) => `${faceName(face)} · 第 ${face.page} 页`
 
 const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 })
 const faceSize = (face: InvoiceFace) => formatPaperSize(Number(face.widthMm.toFixed(2)), Number(face.heightMm.toFixed(2)))
@@ -198,46 +197,43 @@ function confirmOutput() {
 
 <template>
   <div class="layout">
-    <section v-if="faces.length" class="queue" aria-labelledby="queue-title">
-      <header class="queue-head">
-        <div>
-          <h2 id="queue-title">打印分组</h2>
-          <p class="meta num">已选 {{ selectedKeys.size }} 个票面 · {{ groups.length }} 组</p>
+    <section v-if="faces.length" class="queue" aria-label="打印操作">
+      <div class="queue-row" :class="{ mixed: groups.length > 1 }">
+        <div v-for="group in groups" :key="group.paper" class="paper-group"
+          :class="{ current: task && group.paper === activeGroup?.paper }">
+          <div v-if="groups.length > 1" class="group-heading">
+            <span class="group-label num">
+              {{ papers[group.paper].label }} · {{ group.paper === 'a4' && mixedA4 ? '横向与纵向' : paperSize(group.paper) }}
+              · {{ group.sheets.length }} 张
+            </span>
+            <SiBadge v-if="task"
+              :tone="paperState(group.paper) === '已确认出纸' ? 'ok' : group.paper === activeGroup?.paper ? 'brand' : 'neutral'">
+              {{ paperState(group.paper) }}
+            </SiBadge>
+          </div>
+          <SiNotice v-if="group.error" class="group-error" type="error" :title="group.error" />
+          <label v-if="!task" class="copies">
+            打印份数
+            <el-input-number v-model="copies[group.paper]" size="small" :min="1" :max="100" :precision="0" :value-on-clear="1"
+              :disabled="!!busy" :aria-label="papers[group.paper].label + '打印份数'" />
+          </label>
+          <span v-else class="meta num">{{ group.copies }} 份</span>
+          <el-button size="small" :disabled="!!busy || !group.sheets.length"
+            :aria-label="'保存 ' + papers[group.paper].label + ' PDF'" @click="save(group)">保存 PDF</el-button>
         </div>
+        <p v-if="!selectedKeys.size" class="meta">勾选票面后可打印或保存排版 PDF。</p>
         <div v-if="!task && activeGroup" class="queue-setup">
           <label v-if="groups.length > 1" class="first-paper">
             当前已装纸
-            <el-select v-model="first" aria-label="当前已装纸" :disabled="!!busy">
+            <el-select v-model="first" size="small" aria-label="当前已装纸" :disabled="!!busy">
               <el-option v-for="group in groups" :key="group.paper" :value="group.paper" :label="papers[group.paper].label" />
             </el-select>
           </label>
-          <el-button type="primary" :disabled="!!busy || !canStart" @click="print">
+          <el-button size="small" type="primary" :disabled="!!busy || !canStart" @click="print">
             打印 {{ runLabel(activeGroup) }}组
           </el-button>
         </div>
-      </header>
-      <div v-for="group in groups" :key="group.paper" class="paper-group"
-        :class="{ current: task && group.paper === activeGroup?.paper }">
-        <span class="group-label num">
-          {{ papers[group.paper].label }} · {{ group.paper === 'a4' && mixedA4 ? '横向与纵向' : paperSize(group.paper) }}
-          · {{ group.sheets.length }} 张
-        </span>
-        <SiNotice v-if="group.error" class="group-error" type="error" :title="group.error" />
-        <label v-if="!task" class="copies">
-          打印份数
-          <el-input-number v-model="copies[group.paper]" :min="1" :max="100" :precision="0" :value-on-clear="1"
-            :disabled="!!busy" :aria-label="papers[group.paper].label + '打印份数'" />
-        </label>
-        <template v-else>
-          <span class="meta num">{{ group.copies }} 份</span>
-          <SiBadge :tone="paperState(group.paper) === '已确认出纸' ? 'ok' : group.paper === activeGroup?.paper ? 'brand' : 'neutral'">
-            {{ paperState(group.paper) }}
-          </SiBadge>
-        </template>
-        <el-button class="group-save" :disabled="!!busy || !group.sheets.length"
-          :aria-label="'保存 ' + papers[group.paper].label + ' PDF'" @click="save(group)">保存 PDF</el-button>
       </div>
-      <p v-if="!selectedKeys.size" class="meta">勾选票面后可打印或保存排版 PDF。</p>
       <p v-if="mixedA4" class="meta">A4 含横向和纵向。请按提示分次打印，在每个打印窗口核对方向和纸张大小。</p>
       <SiNotice v-if="error" type="error" :title="error" />
       <div v-if="task || busy" class="queue-footer">
@@ -280,8 +276,10 @@ function confirmOutput() {
             class="preview-filter" :aria-pressed="previewFilter === paper"
             @click="previewFilter = previewFilter === paper ? undefined : paper">{{ filterLabel(paper) }}</button>
         </div>
-        <InvoicePrintPreview v-if="visible" :engine="engine" :sheet="sheet" :face="originalFace"
-          :active-face-key="activeFaceKey" :index="index" :reading="reading" />
+        <div v-if="visible" class="preview-area">
+          <InvoicePrintPreview :engine="engine" :sheet="sheet" :face="originalFace"
+            :active-face-key="activeFaceKey" :index="index" :reading="reading" />
+        </div>
         <div v-if="previewPages.length" class="page-picker" role="group" aria-label="预览翻页">
           <el-button circle aria-label="上一页" :disabled="index === 0" @click="turnPage(-1)">
             <ChevronLeft :size="16" aria-hidden="true" />
@@ -298,145 +296,164 @@ function confirmOutput() {
           <h2 id="face-title">票面</h2>
           <p v-if="faces.length" class="meta num">{{ selectedKeys.size }} / {{ faces.length }} 已勾选</p>
         </header>
-        <SiNotice v-if="failures.length" class="face-notice" type="error"
-          :title="'有 ' + failures.length + ' 个文件无法读取票面'">
-          <ul class="file-failures">
-            <li v-for="failure in failures" :key="failure.sourceId">
-              {{ names.get(failure.sourceId) }} · {{ failure.message }}
-            </li>
-          </ul>
-        </SiNotice>
-        <SiNotice v-if="!task && draft.pending.length" class="face-notice" type="warning"
-          :title="draft.pending.length + ' 个已选票面待选纸型。请逐页选择或批量改纸型。'" />
-        <el-select v-if="selectedKeys.size" v-model="bulkPaper" class="bulk-paper" aria-label="批量改纸型"
-          placeholder="批量改纸型" :disabled="controlsDisabled" @change="changeCheckedPaper">
-          <el-option value="auto" label="自动" />
-          <el-option v-for="paper in paperOptions" :key="paper" :value="paper" :label="papers[paper].label" />
-        </el-select>
-        <div v-if="faces.length" ref="faceList" class="face-list">
-          <div v-for="face in faces" :key="faceKey(face)" class="face"
-            :class="{ 'is-active': activeFaceKey === faceKey(face), 'on-sheet': sheetKeys.includes(faceKey(face)) }">
-            <div class="face-actions">
-              <el-checkbox :aria-label="'勾选 ' + faceLabel(face)" :model-value="selectedKeys.has(faceKey(face))"
-                :disabled="controlsDisabled" @change="(checked: unknown) => emit('select', face, checked === true)" />
-              <button type="button" class="face-name" :aria-current="activeFaceKey === faceKey(face) ? 'true' : undefined"
-                @click="locateFace(face)">{{ faceLabel(face) }}</button>
+        <div ref="faceList" class="face-list">
+          <SiNotice v-if="failures.length" class="face-notice" type="error"
+            :title="'有 ' + failures.length + ' 个文件无法读取票面'">
+            <ul class="file-failures">
+              <li v-for="failure in failures" :key="failure.sourceId">
+                {{ names.get(failure.sourceId) }} · {{ failure.message }}
+              </li>
+            </ul>
+          </SiNotice>
+          <SiNotice v-if="!task && draft.pending.length" class="face-notice" type="warning"
+            :title="draft.pending.length + ' 个已选票面待选纸型。请逐页选择或批量改纸型。'" />
+          <el-select v-if="selectedKeys.size" v-model="bulkPaper" class="bulk-paper" aria-label="批量改纸型"
+            placeholder="批量改纸型" :disabled="controlsDisabled" @change="changeCheckedPaper">
+            <el-option value="auto" label="自动" />
+            <el-option v-for="paper in paperOptions" :key="paper" :value="paper" :label="papers[paper].label" />
+          </el-select>
+          <template v-if="faces.length">
+            <div v-for="face in faces" :key="faceKey(face)" class="face"
+              :class="{ 'is-active': activeFaceKey === faceKey(face), 'on-sheet': sheetKeys.includes(faceKey(face)) }">
+              <div class="face-actions">
+                <el-checkbox :aria-label="'勾选 ' + faceLabel(face)" :model-value="selectedKeys.has(faceKey(face))"
+                  :disabled="controlsDisabled" @change="(checked: unknown) => emit('select', face, checked === true)" />
+                <button type="button" class="face-name" :title="faceLabel(face)"
+                  :aria-current="activeFaceKey === faceKey(face) ? 'true' : undefined"
+                @click="locateFace(face)">
+                <span class="file-name">{{ faceName(face) }}</span>
+                <span class="file-page num"> · 第 {{ face.page }} 页</span>
+              </button>
+              </div>
+              <p class="meta num">
+                {{ sourceLabel(face) }} {{ faceSize(face) }}
+                <SiBadge v-if="sheetKeys.length > 1 && sheetKeys.includes(faceKey(face))" tone="brand">同页</SiBadge>
+              </p>
+              <el-select :aria-label="faceLabel(face) + '的输出纸型'" :model-value="paperOverrides.get(faceKey(face)) ?? 'auto'"
+                :disabled="controlsDisabled" @change="(paper: string) => changePaper([face], paper)">
+                <el-option value="auto" :label="'自动 · ' + (suggestedPaper(face) ? papers[suggestedPaper(face)!].label : '待选纸型')" />
+                <el-option v-for="paper in paperOptions" :key="paper" :value="paper" :label="papers[paper].label" />
+              </el-select>
             </div>
-            <p class="meta num">
-              {{ sourceLabel(face) }} {{ faceSize(face) }}
-              <SiBadge v-if="sheetKeys.length > 1 && sheetKeys.includes(faceKey(face))" tone="brand">同页</SiBadge>
-            </p>
-            <el-select :aria-label="faceLabel(face) + '的输出纸型'" :model-value="paperOverrides.get(faceKey(face)) ?? 'auto'"
-              :disabled="controlsDisabled" @change="(paper: string) => changePaper([face], paper)">
-              <el-option value="auto" :label="'自动 · ' + (suggestedPaper(face) ? papers[suggestedPaper(face)!].label : '待选纸型')" />
-              <el-option v-for="paper in paperOptions" :key="paper" :value="paper" :label="papers[paper].label" />
-            </el-select>
-          </div>
+          </template>
+          <p v-else-if="!reading" class="meta">这批文件没有可用于排版的票面。</p>
         </div>
-        <p v-else-if="!reading" class="meta">这批文件没有可用于排版的票面。</p>
       </section>
 
       <section v-if="faces.length" class="settings layout-panel" aria-labelledby="settings-title">
         <header class="panel-heading"><h2 id="settings-title">纸张与排版</h2></header>
-        <div v-if="sheet || originalFace" class="setting-group">
-          <h3>当前纸页</h3>
-          <p v-if="sheet" class="meta num">目标 {{ layoutSize(sheet.layout) }}</p>
-          <ul v-if="sheet" class="sheet-faces">
-            <li v-for="(face, position) in sheet.placements" :key="faceKey(face)"
-              :class="{ 'is-active': activeFaceKey === faceKey(face) }">
-              <span>{{ faceLabel(face) }}</span>
-              <p class="meta num">{{ sourceLabel(face) }} {{ faceSize(face) }} · {{ scaleLabel(face, position) }}</p>
-            </li>
-          </ul>
-          <template v-else-if="originalFace">
-            <p>{{ faceLabel(originalFace) }}</p>
-            <p class="meta num">
-              {{ sourceLabel(originalFace) }} {{ faceSize(originalFace) }}
-              · {{ !selectedKeys.has(faceKey(originalFace)) ? '未勾选' : settingsPaper ? '原页预览' : '待选纸型' }}
-            </p>
-          </template>
-        </div>
-        <el-form v-if="settingsPaper" :disabled="controlsDisabled" label-position="top" @submit.prevent>
-          <div class="setting-group">
-            <el-form-item v-if="settingsPaper === 'a4'" label="A4 方向">
-              <el-select v-model="orientation">
-                <el-option value="auto" label="跟随原页" />
-                <el-option value="portrait" label="纵向" />
-                <el-option value="landscape" label="横向" />
-              </el-select>
-            </el-form-item>
-            <h3>{{ settingsPaper === 'voucher' ? '凭证纸边距与装订' : 'A4 边距' }}</h3>
-            <div class="layout-fields">
-              <el-form-item v-for="(label, edge) in edges" :key="edge"
-                :label="(settingsPaper === 'voucher' && edge === 'left' ? '左装订边' : label + '边距') + '（毫米）'">
-                <el-input-number v-model="settingsLayout.margins[edge]" controls-position="right" :min="0"
-                  :precision="1" :value-on-clear="0" />
+        <div class="settings-body">
+          <div v-if="sheet || originalFace" class="setting-group">
+            <h3>当前纸页</h3>
+            <p v-if="sheet" class="meta num">目标 {{ layoutSize(sheet.layout) }}</p>
+            <ul v-if="sheet" class="sheet-faces">
+              <li v-for="(face, position) in sheet.placements" :key="faceKey(face)"
+                :class="{ 'is-active': activeFaceKey === faceKey(face) }">
+                <span class="sheet-face-name" :title="faceLabel(face)">
+                  <span class="file-name">{{ faceName(face) }}</span>
+                  <span class="file-page num"> · 第 {{ face.page }} 页</span>
+                </span>
+                <p class="meta num">{{ sourceLabel(face) }} {{ faceSize(face) }} · {{ scaleLabel(face, position) }}</p>
+              </li>
+            </ul>
+            <template v-else-if="originalFace">
+              <p class="sheet-face-name" :title="faceLabel(originalFace)">
+                <span class="file-name">{{ faceName(originalFace) }}</span>
+                <span class="file-page num"> · 第 {{ originalFace.page }} 页</span>
+              </p>
+              <p class="meta num">
+                {{ sourceLabel(originalFace) }} {{ faceSize(originalFace) }}
+                · {{ !selectedKeys.has(faceKey(originalFace)) ? '未勾选' : settingsPaper ? '原页预览' : '待选纸型' }}
+              </p>
+            </template>
+          </div>
+          <el-form v-if="settingsPaper" :disabled="controlsDisabled" label-position="top" @submit.prevent>
+            <div class="setting-group">
+              <el-form-item v-if="settingsPaper === 'a4'" label="A4 方向">
+                <el-select v-model="orientation">
+                  <el-option value="auto" label="跟随原页" />
+                  <el-option value="portrait" label="纵向" />
+                  <el-option value="landscape" label="横向" />
+                </el-select>
               </el-form-item>
+              <h3>{{ settingsPaper === 'voucher' ? '凭证纸边距与装订' : 'A4 边距' }}</h3>
+              <div class="layout-fields">
+                <el-form-item v-for="(label, edge) in edges" :key="edge"
+                  :label="(settingsPaper === 'voucher' && edge === 'left' ? '左装订边' : label + '边距') + '（毫米）'">
+                  <el-input-number v-model="settingsLayout.margins[edge]" controls-position="right" :min="0"
+                    :precision="1" :value-on-clear="0" />
+                </el-form-item>
+              </div>
+              <el-button v-if="settingsPaper === 'voucher'" :disabled="controlsDisabled"
+                @click="voucher = defaultVoucherLayout()">恢复默认边距</el-button>
             </div>
-            <el-button v-if="settingsPaper === 'voucher'" :disabled="controlsDisabled"
-              @click="voucher = defaultVoucherLayout()">恢复默认边距</el-button>
-          </div>
-        </el-form>
-        <el-form v-if="settingsPaper === 'a4'" :disabled="controlsDisabled" label-position="top" @submit.prevent>
-          <div class="setting-group">
-            <h3>版面布局</h3>
-            <div class="quick-layout">
-              <el-button :disabled="controlsDisabled" @click="quickLayout(1)">一页一票</el-button>
-              <el-button :disabled="controlsDisabled" @click="quickLayout(2)">一页两票</el-button>
+          </el-form>
+          <el-form v-if="settingsPaper === 'a4'" :disabled="controlsDisabled" label-position="top" @submit.prevent>
+            <div class="setting-group">
+              <h3>版面布局</h3>
+              <div class="quick-layout">
+                <el-button :disabled="controlsDisabled" @click="quickLayout(1)">一页一票</el-button>
+                <el-button :disabled="controlsDisabled" @click="quickLayout(2)">一页两票</el-button>
+              </div>
+              <div class="layout-fields">
+                <el-form-item label="每页行数"><el-input-number v-model="a4.rows" controls-position="right" :min="1" :max="20" :value-on-clear="1" /></el-form-item>
+                <el-form-item label="每页列数"><el-input-number v-model="a4.columns" controls-position="right" :min="1" :max="20" :value-on-clear="1" /></el-form-item>
+                <el-form-item label="行距（毫米）"><el-input-number v-model="a4.rowGapMm" controls-position="right" :min="0" :value-on-clear="0" /></el-form-item>
+                <el-form-item label="列距（毫米）"><el-input-number v-model="a4.columnGapMm" controls-position="right" :min="0" :value-on-clear="0" /></el-form-item>
+              </div>
+              <el-form-item label="票面适配">
+                <el-select v-model="a4.fit">
+                  <el-option value="shrink" label="过大时缩小" />
+                  <el-option value="contain" label="适合槽位" />
+                  <el-option value="original" label="原始大小" />
+                  <el-option value="fill" label="填满槽位" />
+                </el-select>
+              </el-form-item>
+              <el-checkbox v-model="a4.autoRotate">自动旋转</el-checkbox>
             </div>
-            <div class="layout-fields">
-              <el-form-item label="每页行数"><el-input-number v-model="a4.rows" controls-position="right" :min="1" :max="20" :value-on-clear="1" /></el-form-item>
-              <el-form-item label="每页列数"><el-input-number v-model="a4.columns" controls-position="right" :min="1" :max="20" :value-on-clear="1" /></el-form-item>
-              <el-form-item label="行距（毫米）"><el-input-number v-model="a4.rowGapMm" controls-position="right" :min="0" :value-on-clear="0" /></el-form-item>
-              <el-form-item label="列距（毫米）"><el-input-number v-model="a4.columnGapMm" controls-position="right" :min="0" :value-on-clear="0" /></el-form-item>
+            <div class="setting-group">
+              <h3>输出细节</h3>
+              <el-form-item label="页脚"><el-input v-model="a4.footer" maxlength="80" /></el-form-item>
+              <el-form-item label="水印"><el-input v-model="a4.watermark" maxlength="80" /></el-form-item>
+              <div class="setting-checks">
+                <el-checkbox v-model="a4.cutLines">显示切线</el-checkbox>
+                <el-checkbox v-model="a4.pageNumbers">显示页码</el-checkbox>
+              </div>
             </div>
-            <el-form-item label="票面适配">
-              <el-select v-model="a4.fit">
-                <el-option value="shrink" label="过大时缩小" />
-                <el-option value="contain" label="适合槽位" />
-                <el-option value="original" label="原始大小" />
-                <el-option value="fill" label="填满槽位" />
-              </el-select>
-            </el-form-item>
-            <el-checkbox v-model="a4.autoRotate">自动旋转</el-checkbox>
-          </div>
-          <div class="setting-group">
-            <h3>输出细节</h3>
-            <el-form-item label="页脚"><el-input v-model="a4.footer" maxlength="80" /></el-form-item>
-            <el-form-item label="水印"><el-input v-model="a4.watermark" maxlength="80" /></el-form-item>
-            <div class="setting-checks">
-              <el-checkbox v-model="a4.cutLines">显示切线</el-checkbox>
-              <el-checkbox v-model="a4.pageNumbers">显示页码</el-checkbox>
-            </div>
-          </div>
-        </el-form>
-        <p v-else-if="settingsPaper === 'voucher'" class="meta">每张凭证纸放一个票面并居中，过大时等比缩小。</p>
-        <p v-else class="meta">选好纸型后可调整打印排版。</p>
+          </el-form>
+          <p v-else-if="settingsPaper === 'voucher'" class="meta">每张凭证纸放一个票面并居中，过大时等比缩小。</p>
+          <p v-else class="meta">选好纸型后可调整打印排版。</p>
+        </div>
       </section>
     </div>
   </div>
 </template>
 
 <style scoped>
-.layout { container-type: inline-size; }
+.layout { container-type: inline-size; display: flex; flex: 1 0 auto; flex-direction: column; gap: 12px; }
 .queue, .layout-panel {
   min-width: 0; border: 1px solid var(--si-hair); border-radius: var(--si-radius-md);
   background: var(--si-surface-1);
 }
-.queue { display: grid; gap: 8px; margin-bottom: 16px; padding: 12px; }
-.queue-head, .queue-setup, .paper-group, .queue-footer, .queue-actions, .page-picker, .panel-heading {
+.queue { display: grid; gap: 8px; padding: 8px 12px; }
+.queue-row, .queue-setup, .paper-group, .group-heading, .queue-footer, .queue-actions, .page-picker, .panel-heading {
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
 }
-.queue-head, .panel-heading { justify-content: space-between; }
-.queue-setup { justify-content: flex-end; margin-left: auto; }
-.queue-head h2, .panel-heading h2 { margin: 0; color: var(--si-ink-1); font: var(--si-font-h4); }
+.panel-heading { justify-content: space-between; }
+.queue-row { align-items: end; }
+.queue-setup { margin-left: auto; }
+.panel-heading h2 { margin: 0; color: var(--si-ink-1); font: var(--si-font-h4); }
 .meta { margin: 0; color: var(--si-ink-3); font: var(--si-font-meta); }
 .num { font-variant-numeric: tabular-nums; }
 .first-paper, .copies { display: flex; align-items: center; gap: 8px; color: var(--si-ink-2); font: var(--si-font-body); }
-.first-paper .el-select { width: 116px; }
-.paper-group { padding: 6px 8px; border: 1px solid var(--si-hair-faint); border-radius: var(--si-radius-sm); }
-.paper-group.current { border-color: var(--si-brand-line); background: var(--si-blue-tint); }
-.group-label { padding: 6px 8px; color: var(--si-ink-1); font: var(--si-font-body); }
+.first-paper .el-select { width: 104px; }
+.mixed .paper-group {
+  display: grid; grid-template-columns: auto auto; justify-items: start;
+  padding: 6px 8px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-sm);
+}
+.mixed .paper-group.current { border-color: var(--si-brand-line); background: var(--si-blue-tint); }
+.group-heading, .mixed .group-error { grid-column: 1 / -1; }
+.group-label { color: var(--si-ink-1); font: var(--si-font-meta); }
 .preview-filters { display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 12px; }
 .preview-filter, .face-name {
   max-width: 100%; padding: 6px 8px; border: 1px solid transparent; border-radius: var(--si-radius-sm);
@@ -446,43 +463,47 @@ function confirmOutput() {
 .preview-filter[aria-pressed='true'] { color: var(--si-blue-ink); border-color: var(--si-brand-line); background: var(--si-blue-tint); }
 .preview-filter:focus-visible, .face-name:focus-visible { outline: 2px solid var(--si-focus); outline-offset: 2px; }
 .group-error { flex-basis: 100%; order: 1; }
-.copies { margin-left: auto; }
-.copies :deep(.el-input-number) { width: 104px; }
-.group-save { margin-left: auto; }
-.copies + .group-save { margin-left: 0; }
-.queue-footer { justify-content: space-between; padding-top: 4px; }
+.copies :deep(.el-input-number) { width: 88px; }
+.queue-footer { justify-content: space-between; }
 .print-state { flex: 1 1 260px; color: var(--si-ink-2); font: var(--si-font-body); }
 .print-state:empty { display: none; }
 .queue-actions { margin-left: auto; justify-content: flex-end; }
 .queue-actions :deep(.el-button + .el-button) { margin-left: 0; }
 
 .layout-grid {
-  display: grid; grid-template-columns: minmax(168px, 228px) minmax(0, 1fr) minmax(184px, 222px);
-  grid-template-areas: 'faces paper settings'; align-items: start; gap: 12px;
+  display: grid; grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: 'paper' 'faces' 'settings'; gap: 12px;
 }
+.layout-panel { display: flex; flex-direction: column; }
+.layout-panel > * { flex: none; }
 .panel-heading { padding: 10px 12px; border-bottom: 1px solid var(--si-hair); }
 .paper { grid-area: paper; }
+.preview-area:last-child { border-radius: 0 0 var(--si-radius-md) var(--si-radius-md); overflow: hidden; }
 .page-picker { justify-content: center; padding: 8px 12px; color: var(--si-ink-2); font: var(--si-font-body); }
 .face-panel { grid-area: faces; }
-.face-panel > .meta, .settings > .meta { margin: 12px; }
+.face-list > .meta, .settings-body > .meta { margin: 12px; }
 .face-notice { margin: 8px; }
 .file-failures { max-height: 9rem; margin: 0; padding-left: 16px; overflow-y: auto; overflow-wrap: anywhere; }
 .bulk-paper { width: calc(100% - 24px); margin: 10px 12px 0; }
 .face-list { max-height: 62vh; overflow: auto; scrollbar-gutter: stable; }
-.face { display: grid; gap: 4px; padding: 10px 12px; border-bottom: 1px solid var(--si-hair-faint); }
+.face { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; padding: 10px 12px; border-bottom: 1px solid var(--si-hair-faint); }
 .face:last-child { border-bottom: 0; }
 .face.on-sheet { background: var(--si-blue-tint); }
 .face.is-active, .sheet-faces .is-active { box-shadow: inset 3px 0 var(--si-brand-line); }
-.face-actions { display: flex; align-items: flex-start; gap: 4px; }
+.face-actions { display: flex; align-items: center; gap: 4px; }
 .face-actions :deep(.el-checkbox) { margin-right: 0; }
-.face-name { min-width: 0; padding: 4px; overflow-wrap: anywhere; }
+.face-name { min-width: 0; padding: 4px; }
+.face-name, .sheet-face-name { display: flex; gap: 4px; align-items: baseline; }
+.file-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-page { flex: none; white-space: nowrap; }
+.sheet-face-name { margin: 0; }
 .face-name[aria-current='true'], .sheet-faces .is-active { font-weight: 600; }
 .face .el-select, .settings :deep(.el-input-number), .settings :deep(.el-select) { width: 100%; }
 .settings { grid-area: settings; }
-.setting-group { padding: 10px 12px; }
+.setting-group { padding: 10px 12px; overflow-wrap: anywhere; }
 .setting-group + .setting-group, .settings .el-form { border-top: 1px solid var(--si-hair-faint); }
 .setting-group h3 { margin: 0 0 6px; color: var(--si-ink-1); font: var(--si-font-label); }
-.sheet-faces { display: grid; gap: 4px; margin: 4px 0 0; padding: 0; list-style: none; overflow-wrap: anywhere; }
+.sheet-faces { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; margin: 4px 0 0; padding: 0; list-style: none; }
 .sheet-faces li { padding: 4px 8px; }
 .quick-layout { display: flex; flex-wrap: wrap; gap: 4px; margin: 0 0 8px; }
 .quick-layout :deep(.el-button) { margin: 0; padding-inline: 8px; }
@@ -493,14 +514,16 @@ function confirmOutput() {
 .setting-checks { display: flex; flex-wrap: wrap; gap: 0 8px; }
 .setting-checks :deep(.el-checkbox) { margin-right: 0; }
 
-@container (max-width: 790px) {
-  .layout-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-areas: 'paper paper' 'faces settings'; }
-}
-@container (max-width: 600px) {
-  .layout-grid { grid-template-columns: minmax(0, 1fr); grid-template-areas: 'paper' 'faces' 'settings'; }
-  .paper-group { padding: 6px; }
-  .group-label { flex-basis: 100%; }
-  .copies { margin-left: 0; }
-  .copies + .group-save { margin-left: auto; }
+@media (min-width: 1024px) {
+  .layout { flex: 1 0 0; }
+  @container (min-width: 800px) {
+    .layout-grid {
+      flex: 1 0 300px; min-height: 0; grid-template-rows: minmax(0, 1fr);
+      grid-template-columns: clamp(184px, 22%, 268px) minmax(0, 1fr) clamp(228px, 25%, 300px);
+      grid-template-areas: 'faces paper settings';
+    }
+    .face-list, .settings-body { flex: 1; min-height: 0; max-height: none; overflow: auto; scrollbar-gutter: stable; }
+    .preview-area { flex: 1; min-height: 0; container-type: size; --preview-height: calc(100cqh - 24px); }
+  }
 }
 </style>

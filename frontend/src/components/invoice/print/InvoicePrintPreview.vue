@@ -92,8 +92,10 @@ watch(() => [props.sheet, props.face] as const,
 <style scoped>
 .invoice-print-preview {
   display: grid;
-  justify-items: center;
-  padding: clamp(8px, 3%, 16px);
+  place-items: center;
+  height: var(--preview-height, auto);
+  box-sizing: content-box;
+  padding: 12px;
   color: var(--si-ink-2);
   background: var(--si-stage);
 }
@@ -101,7 +103,7 @@ watch(() => [props.sheet, props.face] as const,
   position: relative;
   display: grid;
   place-items: center;
-  width: min(100%, calc(var(--paper-ratio) * clamp(260px, 54vh, 540px)));
+  width: min(100%, calc(var(--paper-ratio) * var(--preview-height, clamp(180px, 42vh, 500px))));
   aspect-ratio: var(--paper-ratio);
   min-width: 0;
   padding: 12px;

@@ -328,6 +328,9 @@ function chosenRow(row: InvoiceRow) {
 const onlyHinted = ref(false)
 const shownRows = computed(() => onlyHinted.value ? rows.value.filter(r => r.hints.length) : rows.value)
 const summary = computed(() => batch.value?.summary)
+const fileCount = computed(() => upload.value != null || (resumed.value && originals.value.length)
+  ? originals.value.length
+  : batch.value?.progress.total || originals.value.length)
 const unrecognized = computed(() => batch.value?.unrecognized ?? [])
 // 识别中：每识别完一个文件弹入一行占位，正在识别的那一行带扫描光条（预览行在全部识别完后才有内容，V36Q-22）
 const pending = computed(() => {
@@ -433,22 +436,18 @@ const folder = ref<HTMLElement>()
   <!-- 识别中与结果：票夹收成上方一条窄带，下方是清单预览 -->
   <section v-else class="inv-work" aria-label="发票管家">
     <header class="band">
-      <SiIllus kind="folder" class="band-illus" />
       <div class="band-t">
-        <b>发票管家</b>
-        <span v-if="upload != null">正在提交 {{ originals.length }} 个文件</span>
-        <span v-else-if="originals.length && resumed">已加入 {{ originals.length }} 个文件</span>
-        <span v-else-if="finished && summary">本批 {{ batch?.progress.total }} 个文件 · 识别出 {{ summary.count }} 张</span>
-        <span v-else-if="batch?.progress.total">共 {{ batch.progress.total }} 个文件</span>
-        <span v-else-if="originals.length">已加入 {{ originals.length }} 个文件</span>
+        <h1>发票管家</h1>
+        <span class="num">{{ fileCount }} 个文件</span>
       </div>
-      <SiTrip v-if="batch || upload != null" class="band-trip" :trip="trip" scale="bar" />
+      <SiSegmented v-model="view" class="views" :options="viewOptions" ariaLabel="工作视图" />
       <el-button class="band-clear" :disabled="clearing || upload != null" @click="clear"><Eraser :size="15" :stroke-width="1.75" />清除本批</el-button>
     </header>
 
-    <div class="body">
-      <div class="views">
-        <SiSegmented v-model="view" :options="viewOptions" ariaLabel="工作视图" />
+    <div class="body" :class="{ 'layout-body': view === 'layout' }">
+      <div v-if="batch || upload != null" class="batch-state">
+        <SiTrip :trip="trip" scale="bar" />
+        <span v-if="upload != null" class="sum-t wait" role="status">正在把文件送进内存盘…</span>
       </div>
       <SiNotice v-if="notice" class="note" type="info" :title="notice" closable @close="notice = ''" />
       <SiNotice v-if="error" class="note" type="error" :title="error" />
@@ -467,25 +466,24 @@ const folder = ref<HTMLElement>()
           <p v-if="!replacing && !batch && !error" class="sum-t">生成清单时上传本批文件，由服务器在本机识别。</p>
           <el-button type="primary" @click="generate">{{ generateLabel }}</el-button>
         </div>
-        <p v-if="upload != null" class="sum-t wait">正在把文件送进内存盘…</p>
-        <template v-else-if="batch && batch.status !== 'failed'">
-        <div class="sum">
-          <p v-if="finished && summary" class="sum-t">
-            <strong v-if="resumed">上次清单 · </strong>
-            <b class="num">{{ summary.count }}</b> 张 · 价税合计 <b class="num">¥{{ money(summary.total) }}</b>
-            <template v-if="summary.hinted"> ·
+        <template v-if="upload == null && batch && batch.status !== 'failed'">
+        <section v-if="finished && summary" class="list-summary" aria-labelledby="total-label">
+          <div v-if="resumed" class="sum-t">上次清单</div>
+          <div id="total-label" class="total-label">价税合计（元）</div>
+          <strong class="total-value num">{{ money(summary.total) }}</strong>
+          <div class="sum list-actions">
+            <span class="sum-t"><b class="num">{{ summary.count }}</b> 张</span>
+            <div v-if="summary.hinted" class="hint-actions">
               <button type="button" class="hinted" :class="{ on: onlyHinted }" :aria-pressed="onlyHinted" @click="onlyHinted = !onlyHinted">有核对提示 <b class="num">{{ summary.hinted }}</b> 张</button>
               <button v-if="onlyHinted" type="button" class="all" @click="onlyHinted = false">显示全部</button>
-            </template>
-          </p>
-          <p v-else class="sum-t wait">{{ resumed && !batch.progress.total ? '正在查询上次批次…' : '正在本机识别，可以先去排版' }}</p>
-          <div v-if="finished" class="acts">
-            <el-button v-if="summary?.count" :type="canGenerate ? 'default' : 'primary'" :disabled="clearing" :loading="downloading" @click="download">
+            </div>
+            <el-button v-if="summary.count" class="acts" :type="canGenerate ? 'default' : 'primary'" :disabled="clearing" :loading="downloading" @click="download">
               <span v-if="!downloading" class="dl-ic" aria-hidden="true"><Download :size="15" :stroke-width="1.75" class="ic-a" :class="{ gone: ticked }" /><svg v-if="ticked" :key="ticked" class="tick" viewBox="0 0 16 16"><path d="M3 8.5l3.2 3L13 4.5" /><rect class="tick-m" x="1" y="1" width="14" height="14" /></svg></span>
               下载 Excel 清单
             </el-button>
           </div>
-        </div>
+        </section>
+        <p v-else-if="!finished" class="sum-t wait">{{ resumed && !batch.progress.total ? '正在查询上次批次…' : '正在本机识别，可以先去排版' }}</p>
 
         <div class="tbl-wrap" role="region" aria-label="发票清单预览" tabindex="0">
           <table class="tbl">
@@ -572,16 +570,29 @@ const folder = ref<HTMLElement>()
 
 /* ---- 工作区：窄带 + 清单预览 ---- */
 .inv-work { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; container-type: inline-size; }
-.band { flex: none; display: flex; align-items: center; gap: 14px; height: 64px; padding: 0 24px 0 16px; border-bottom: 1px solid var(--si-hair); background: var(--si-surface-1); }
-.band-illus { flex: none; width: 66px; height: 36px; }
-.band-t { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.band-t b { color: var(--si-ink-1); font: var(--si-font-h4); }
-.band-t span { overflow: hidden; color: var(--si-ink-3); font: var(--si-font-caption); text-overflow: ellipsis; white-space: nowrap; }
+.band { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 16px; min-height: 48px; padding: 4px 16px; border-bottom: 1px solid var(--si-hair); background: var(--si-surface-1); }
+.band-t { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 8px; }
+.band-t h1 { margin: 0; color: var(--si-ink-1); font: var(--si-font-h2); }
+.band-t span { color: var(--si-ink-3); font: var(--si-font-meta); white-space: nowrap; }
+.band-clear { margin-left: auto; }
 .band :deep(.el-button > span) { gap: 6px; }
-.body { flex: 1; min-height: 0; overflow-y: auto; padding: 20px 24px 40px; }
-.body > * { max-width: 1240px; margin-left: auto; margin-right: auto; }
-.views { margin-bottom: 16px; }
+.body { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 16px 16px; }
+.body > * { width: 100%; max-width: 1440px; box-sizing: border-box; margin-left: auto; margin-right: auto; }
+.layout-body { display: flex; flex-direction: column; }
+.layout-body > .note { flex: none; }
+.views { padding: 0; background: transparent; }
+.views :deep(.option) { height: 36px; border-radius: 0; padding-inline: 8px; }
+.views :deep(.thumb) { top: auto; bottom: 0; height: 2px; box-shadow: none; background: var(--si-brand); }
+.views :deep(.option.selected) { color: var(--si-blue-ink); }
+.batch-state { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin-bottom: 8px; }
 .sum { display: flex; align-items: center; gap: 16px; min-height: 40px; margin-bottom: 12px; }
+.list-summary { padding: 16px; margin-bottom: 12px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-surface-1); }
+.total-label { color: var(--si-ink-2); font: var(--si-font-body); }
+.total-value { display: block; margin: 4px 0 8px; color: var(--si-blue-ink); font: var(--si-font-display); font-family: var(--si-font-mono); overflow-wrap: anywhere; }
+.list-actions { flex-wrap: wrap; gap: 8px 16px; margin: 0; }
+.list-actions .sum-t { flex: none; }
+.hint-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.list-actions .acts { margin-left: auto; }
 .sum-t { flex: 1; margin: 0; color: var(--si-ink-2); font: var(--si-font-body); font-size: calc(15px * var(--si-fs)); }
 .sum-t b { color: var(--si-ink-1); font-weight: 600; }
 .sum-t.wait { color: var(--si-ink-3); }
@@ -591,7 +602,7 @@ const folder = ref<HTMLElement>()
 .hinted.on { box-shadow: inset 0 0 0 1.5px var(--si-warn); }
 .hinted:focus-visible, .all:focus-visible { outline: 2px solid var(--si-focus); outline-offset: 2px; }
 .all { margin-left: 6px; padding: 0; border: 0; background: none; color: var(--si-link, var(--si-brand)); font: var(--si-font-meta); cursor: pointer; }
-.acts { flex: none; display: flex; }
+.acts { flex: none; }
 /* 下载完成：图标换成一枚勾，遮片从左向右退开（只动 transform） */
 .dl-ic { position: relative; display: inline-grid; width: 15px; height: 15px; }
 .dl-ic > * { grid-area: 1 / 1; }
@@ -613,6 +624,7 @@ const folder = ref<HTMLElement>()
 .tbl tbody tr:hover td { background: var(--si-hover-bg); }
 .c-seq { width: 64px; } .c-kind { width: 112px; } .c-no { width: 204px; } .c-date { width: 116px; }
 .c-amt { width: 128px; text-align: right !important; } .c-tax { width: 112px; } .c-rate { width: 80px; white-space: nowrap; } .c-hint { width: 232px; }
+.c-amt :deep(.money) { white-space: normal; overflow-wrap: anywhere; }
 td.c-seller, td.c-amt { color: var(--si-ink-1); }
 .mono { font-family: var(--si-font-mono); font-variant-numeric: tabular-nums; }
 td.c-no { padding-block: 4px; }
@@ -660,12 +672,9 @@ html:is([data-fx="lite"], [data-fx="off"]) .scan { display: none; }
 /* 1366：号码不截断，让核对提示列窄一些（全文在悬停里） */
 @media (max-width: 1400px) { .c-seq { width: 52px; } .c-kind { width: 96px; } .c-no { width: 206px; } .c-date { width: 106px; } .c-amt { width: 112px; } .c-tax { width: 96px; } .c-rate { width: 68px; } .c-hint { width: 172px; } }
 @container (max-width: 640px) {
-  .band { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; height: auto; gap: 8px; padding: 10px 12px; }
-  .band-illus { width: 48px; height: 28px; }
-  .band-clear { grid-column: 3; grid-row: 1; }
-  .band-trip { grid-column: 1 / -1; min-width: 0; }
-  .body { padding: 14px 12px 28px; }
+  .band { column-gap: 8px; padding-inline: 12px; }
+  .body { padding-inline: 12px; }
   .sum { flex-wrap: wrap; gap: 8px; }
-  .sum-t { flex-basis: 100%; }
+  .sum:not(.list-actions) .sum-t { flex-basis: 100%; }
 }
 </style>
