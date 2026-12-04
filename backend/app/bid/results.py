@@ -7,7 +7,7 @@ import uuid
 from sqlalchemy import delete, func, select
 
 from app.bid.service import _ocr, ocr_result, require_originals
-from app.db.models import BidBidder, BidCell, BidItem, BidProject, BidRequirement, DocNode, LlmCall, TaskFile
+from app.db.models import BidBidder, BidCell, BidImage, BidItem, BidProject, BidRequirement, DocNode, LlmCall, TaskFile
 from app.security import crypto
 from app.security.errors import AppError, NotFoundError
 from app.tasks import storage
@@ -261,6 +261,33 @@ def reopen(db, task):
 
 # ---------------------------------------------------------------- 初审结果（结果页与 Word 报告共用）
 
+def coverage_snapshot(db, nodes, files):
+    """与检查所用的节点、文件元数据一起读取，随检查步骤提交。"""
+    from app.bid.compliance import _CERT, _NOT_CERT, find_dates
+
+    text_ids, certificate_ids = set(), set()
+    for owner, entries in nodes.items():
+        for file_id, _loc, _page, text, *_ in entries:
+            text_ids.add(file_id)
+            if owner is not None and file_id not in certificate_ids:
+                for match in _CERT.finditer(text):
+                    if (not _NOT_CERT.search(text[max(0, match.start() - 6):match.start() + 4])
+                            and any(match.end() <= a <= match.end() + 15 for a, _b, _date in find_dates(text))):
+                        certificate_ids.add(file_id)
+                        break
+    image_files = set(db.scalars(select(BidImage.file_id).where(BidImage.file_id.in_(files))))
+    materials = []
+    for f in files.values():
+        meta = json.loads(crypto.decrypt_text(f.meta_enc)) if f.meta_enc is not None else {}
+        scans = {key: meta[key] for key in ("ocr_pending", "ocr_empty", "ocr_low") if meta.get(key)}
+        materials.append({"file_id": str(f.id), "bidder_id": str(f.bidder_id) if f.bidder_id else None,
+                          "file": f.original_name, "error": f.parse_error, "ext": f.ext,
+                          "text": f.id in text_ids, "properties": bool(meta.get("props")),
+                          "scan_limits": [w for w in f.warnings or [] if "超出 OCR 页数上限" in w],
+                          "certificate": f.id in certificate_ids, "images": f.id in image_files, **scans})
+    return materials
+
+
 def sent_count(db, task_id) -> int:
     return db.scalar(select(func.count()).select_from(LlmCall).where(LlmCall.task_id == task_id, LlmCall.purpose == 'bid')) or 0
 
@@ -324,4 +351,5 @@ def check_view(db, task):
     view["conclusion"] = conclusion.build(
         view, bidders, local_only=task.policy == "local_only", model_state=project.model_state,
         baseline=summary.get("baseline"), dismissed=load_conclusion(project).get("dismissed", []))
+    conclusion.add_scope(view, summary.get("materials"), files, stage=project.stage, baseline=summary.get("baseline"))
     return view

@@ -647,9 +647,10 @@ def _run_once(db, task, *, progressive=True):
     active = [b for b in bidders if nodes.get(b.id)]
     two = len(active) >= 2
     project = db.get(BidProject, task.id)
-    from app.bid.results import signing_pages
+    from app.bid.results import coverage_snapshot, signing_pages
     summary = {"steps": [], "elapsed": {}, "notes": {}, "signing": signing_pages(active, nodes), "baseline": {},
                "ocr": {"done": done, "total": total}, "compared": len(active)}
+    summary["materials"] = coverage_snapshot(db, nodes, files)
     count = 0
     if progressive and project.check_state == "running":
         # 新一轮检查先清掉上一轮的步骤记录，进度从 0 / 3 开始（V35-F-05）

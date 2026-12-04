@@ -74,6 +74,8 @@ def _checked(c, h, sm, uploads, *, tender_bytes=None, invitees=()):
     drain(sm, base)
     assert c.post(base + "/confirm", headers=h).json()["stage"] == "ready"
     assert c.post(base + "/check", headers=h).json()["stage"] == "checking"
+    active = c.get(base + "/check").json()["conclusion"]["project_summary"]
+    assert active["state"] == "checking" and active["counts"] is None
     _jobs(sm, base, "check")
     project = c.get(base).json()
     return base, project, [b["id"] for b in project["bidders"]]
@@ -88,6 +90,83 @@ def _jobs(sm, base, stage):
             job.status = "done"
             db.commit()
             handle_bid(db, job.payload)
+
+
+def _summary_doc(*lines):
+    import io
+
+    from docx import Document
+
+    doc = Document()
+    for line in lines:
+        doc.add_paragraph(line)
+    out = io.BytesIO()
+    doc.save(out)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("scenario", ["clear", "hint", "insufficient"])
+def test_project_summary_tracks_committed_check(owner, db_sessionmaker, scenario):
+    c, h, _ = owner
+    tender = _summary_doc("★ 交货期不得超过30日历天。")
+    contact = "联系电话：13912345678" if scenario == "hint" else ""
+    a_doc = _summary_doc("投标报价：人民币 123,456.00 元", "投标交货期：12日历天。",
+                         "营业执照", "有效期至：2099-02-15", contact)
+    b_doc = _summary_doc("投标总价：人民币 124,321.00 元", "投标交货期：23日历天。",
+                         "营业执照有效期至：2099-09-13", contact)
+    second = ("乙.pdf", pdf()) if scenario == "insufficient" else ("乙.docx", b_doc)
+    base, _project, (a, b) = _checked(c, h, db_sessionmaker, [("甲.docx", a_doc), second], tender_bytes=tender)
+    result = c.get(base + "/check").json()
+    conclusion = result["conclusion"]
+    summary = conclusion["project_summary"]
+    checks = {row["key"]: row for row in summary["checks"]}
+    assert summary["state"] == "complete"
+    assert list(checks) == ["requirements", "pricing", "credentials", "comparison"]
+    if scenario == "insufficient":
+        assert summary["counts"] == {"files": 2, "bid_files": 1, "tender_files": 1, "bidders": 1}
+        assert checks["comparison"]["state"] == "insufficient"
+        assert "仅 1 家材料解析成功" in checks["comparison"]["basis"]
+        assert any(a["file"] == "乙.pdf" for a in summary["manual_actions"])
+        assert conclusion["bidder_summaries"][b]["counts"]["files"] == 0
+    else:
+        assert summary["counts"] == {"files": 3, "bid_files": 2, "tender_files": 1, "bidders": 2}
+        assert checks["pricing"]["bidder_count"] == 2
+        assert checks["credentials"]["certificate_file_count"] == 2
+        assert conclusion["bidder_summaries"][a]["counts"]["files"] == 1
+        assert conclusion["bidder_summaries"][a]["checks"][-1] == checks["comparison"]
+    if scenario == "clear":
+        assert summary["finding_count"] == 0 and summary["first_finding_id"] is None, conclusion["findings"]
+        assert all(check["state"] == "clear" for check in checks.values()), checks
+        import json
+
+        from app.db.models import BidProject
+        from app.security import crypto
+
+        with db_sessionmaker() as db:
+            project = db.get(BidProject, uuid.UUID(base.rsplit("/", 1)[-1]))
+            old = json.loads(crypto.decrypt_text(project.check_enc))
+            for key in ("materials", "ocr", "compared"):
+                del old[key]
+            project.check_enc = crypto.encrypt_text(json.dumps(old, ensure_ascii=False))
+            db.commit()
+        historic = c.get(base + "/check").json()["conclusion"]
+        assert historic["project_summary"]["state"] == "coverage_unknown"
+        assert historic["project_summary"]["counts"] is None and historic["collusion"]["state"] == "unknown"
+    elif scenario == "hint":
+        assert not conclusion["severe"] and summary["finding_count"] == 1, conclusion["findings"]
+        hint, = conclusion["findings"]
+        assert summary["first_finding_id"] == hint["id"]
+        evidence, = hint["evidence"]
+        assert hint["title"] == "电话相同" and evidence["normal"] and not evidence["article"]
+        assert all(evidence["sides"][bid]["places"][0]["loc"] for bid in (a, b))
+        assert {evidence["sides"][bid]["places"][0]["file"] for bid in (a, b)} == {"甲.docx", "乙.docx"}
+        dismissed = c.put(base + "/dismissed", headers=h, json={"key": hint["id"], "dismissed": True}).json()["conclusion"]
+        assert dismissed["project_summary"]["finding_count"] == 0
+        assert dismissed["project_summary"]["excluded_count"] == 1
+        assert dismissed["findings"][0]["dismissed"]
+        assert dismissed["bidder_summaries"][b]["excluded_count"] == 1
+    with db_sessionmaker() as db:
+        assert db.scalar(select(func.count()).select_from(LlmCall)) == 0
 
 
 def test_local_check_two_similar_pricing_compliance(owner, db_sessionmaker):
@@ -337,6 +416,7 @@ def test_total_labels_fixture():
 
 def test_scanned_pages_deferred_and_added(owner, db_sessionmaker, monkeypatch):
     """投标文件的扫描页延后识别：先出本地检查，识别后补入节点并重跑检查。"""
+    from app.bid import checks
     from app.parsing import ocr as ocr_mod
     calls = []
     monkeypatch.setattr(ocr_mod, "recognize", lambda img: calls.append(1) or [ocr_mod.OcrLine("扫描页上的虚构文字内容", [100, 100, 900, 160], 0.95)])
@@ -344,11 +424,31 @@ def test_scanned_pages_deferred_and_added(owner, db_sessionmaker, monkeypatch):
     base, project, (a, b) = _checked(c, h, db_sessionmaker, [(f"投标文件{i}.pdf", scan_bid(f"FICTIONAL BID {i}")) for i in range(2)])
     assert not calls and project["check"]["ocr"] == {"done": 0, "total": 2}
     assert any("扫描页识别中 0 / 2" in n for n in c.get(base + "/check").json()["coverage"])
+    initial = c.get(base + "/check").json()["conclusion"]["project_summary"]
+    assert initial["state"] == "scanning" and initial["scans"] == {"done": 0, "total": 2}
+    assert initial["counts"]["bid_files"] == 2  # 两份文件的文字页已经纳入
+    assert [(row["file"], row["page"]) for row in initial["manual_actions"] if row["type"] == "pending_scan"] == [
+        ("投标文件0.pdf", 2), ("投标文件1.pdf", 2)]
+    assert {row["key"] for row in initial["checks"] if row["state"] == "insufficient"} >= {"credentials", "pricing"}
+    with monkeypatch.context() as patch:
+        def failed_recheck(*_args, **_kwargs):
+            raise ValueError("虚构补算失败")
+
+        patch.setattr(checks, "_run_once", failed_recheck)
+        _jobs(db_sessionmaker, base, "ocr")
+    failed = c.get(base + "/check").json()["conclusion"]["project_summary"]
+    assert failed["state"] == "ocr_recheck_failed"
+    assert failed["scans"] == initial["scans"] and failed["counts"] == initial["counts"]
+    assert failed["manual_actions"] == initial["manual_actions"]
+    assert c.post(base + "/check/refresh", headers=h).status_code == 200
     _jobs(db_sessionmaker, base, "ocr")
     project = c.get(base).json()
     assert len(calls) == 2 and project["check"]["ocr"] == {"done": 2, "total": 2}
     assert any("已用 OCR 识别" in w for f in project["files"] for w in f["warnings"])
     assert not any("识别中" in n for n in c.get(base + "/check").json()["coverage"])  # 重跑过检查
+    final = c.get(base + "/check").json()["conclusion"]["project_summary"]
+    assert final["state"] == "complete" and final["counts"]["bid_files"] == 2
+    assert not any(a["type"] == "pending_scan" for a in final["manual_actions"])
 
 
 def test_last_ocr_page_committed_before_first_check_publication(owner, db_sessionmaker, monkeypatch):

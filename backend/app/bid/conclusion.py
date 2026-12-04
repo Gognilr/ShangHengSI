@@ -11,7 +11,7 @@ from app.bid.compliance import TERM_LABELS
 
 KEY_CLAUSES = {"veto", "substantive"}  # ★ 与否决条款
 VETO_TYPES = {"multi_total", *TERM_LABELS, "performance"}
-PRICE_ISSUES = {"multi_total", "sum_total", "low_price", "uppercase", "row_calc", "sum_rows", "tax_calc", "manual_total_diff"}
+PRICE_ISSUES = {"multi_total", "sum_total", "low_price", "uppercase", "row_calc", "sum_rows", "tax_calc", "manual_total_diff", "ceiling"}
 TIER = {"certain": 0, "verify": 1, "reference": 2}  # 单条串标证据的强弱
 DECLARATION = "系统只指出问题并定位原件，不作否决或串通投标的认定。"
 _ARTICLE = re.compile(r"（([一二三四五六])）")
@@ -42,10 +42,12 @@ def clue_strength(item, row):
 
 def _fact(item, row):
     kind, label = item["type"], row["label"]
+    if kind == "props" and label.startswith("生成软件"):
+        return label
     if kind in {"props", "contact"}:
         return f"{label}相同"
     if kind == "mixed" and row.get("mixed_page"):
-        return item["title"].removesuffix("的名称") + "的封面"
+        return "投标文件封面标注了另一投标人名称"
     if kind == "similar" and row.get("chars"):
         return f"相似段落约 {row['chars']} 字，共 {row['sentences']} 句"
     return item["title"]
@@ -166,10 +168,12 @@ def _unique(places, limit=24):
 CLUE_SCOPE = "混装、联系方式、文件属性、图片、相似段落、报价形态"
 
 
-def _collusion(view, total, out):
+def _collusion(view, out):
     """串标比对一句话（有没有结果都显示）：{state: skipped / running / found / none, text}。"""
     compared = view.get("compared")
-    compared = total if compared is None else compared  # 旧检查结果没记家数
+    if compared is None:
+        return {"state": "running" if view.get("state") == "running" else "unknown",
+                "text": "串标比对：正在检查。" if view.get("state") == "running" else "串标比对：历史结果未记录实际比对家数。"}
     if compared < 2 and (view.get("state") == "done" or "clues" in view.get("steps", [])):
         return {"state": "skipped", "text": "串标比对：已解析的投标人不足 2 家，未比对。"}
     if not {"clues", "pricing", "similar"} <= set(view.get("steps", [])):
@@ -177,10 +181,10 @@ def _collusion(view, total, out):
     severe = sum(e["category"] == "串通" for e in out["severe"])
     hint = sum(e["category"] in ("串通", "串标线索") for e in out["hint"])
     off = sum(e["category"] in ("串通", "串标线索") for e in out["dismissed"])
-    tail = f"（另有 {off} 条已标为不是问题）" if off else ""
+    tail = f"（另有 {off} 条已标为不是问题）" if off and not (severe or hint) else ""
     if severe or hint:
         found = "、".join(x for x in (f"{severe} 组疑似串通投标" if severe else "", f"{hint} 条提示线索" if hint else "") if x)
-        return {"state": "found", "text": f"串标比对：已比对 {compared} 家，发现 {found}{tail}。"}
+        return {"state": "found", "text": f"串标比对：已比对 {compared} 家，发现 {found}。"}
     return {"state": "none", "text": f"串标比对：已比对 {compared} 家（{CLUE_SCOPE}），未发现线索{tail}。"}
 
 
@@ -297,4 +301,265 @@ def build(view, bidders, *, local_only=False, model_state=None, dismissed=(), ba
     sub = ("本项目只做本地检查，★ 与否决条款中本机未找到的不交模型补查。" if local_only else
            "模型补查进行中，结果出来后自动更新。" if model_state in ("preparing", "awaiting", "running") else
            f"★ 与否决条款中本机未找到的 {lookup} 处，可交模型补查。" if lookup and model_state != "done" else None)
-    return {"lede": lede + "。", "sub": sub, "collusion": _collusion(view, len(rows), out), "lookup": 0 if local_only else lookup, "bidders": rows, "cases": cases, **out}
+    return {"lede": lede + "。", "sub": sub, "collusion": _collusion(view, out), "lookup": 0 if local_only else lookup, "bidders": rows, "cases": cases, **out}
+
+
+CHECKS = {
+    "requirements": "关键条款响应",
+    "pricing": "报价核对",
+    "credentials": "证书与签章",
+    "comparison": "跨投标人比对",
+}
+
+
+def _check_for(entry, item, key_requirements):
+    if entry["category"] in ("串通", "串标线索"):
+        return "comparison"
+    if entry["id"].startswith("sign:") or item.get("type") == "cert_expired":
+        return "credentials"
+    if item.get("type") in PRICE_ISSUES:
+        return "pricing"
+    if str(entry["requirement_id"] or item.get("requirement_id")) in key_requirements:
+        return "requirements"
+    return None
+
+
+def _clue_facts(item, names, positions, rows=None):
+    facts = []
+    for row in item["rows"] if rows is None else rows:
+        tier, article = clue_strength(item, row)
+        sides = {}
+        for bidder, places in (row.get("places") or {}).items():
+            sides[bidder] = {"places": places}
+        for side in (row.get("left"), row.get("right")):
+            if side:
+                sides[side["bidder_id"]] = {key: side[key] for key in ("text", "places") if key in side}
+        for bidder, name in (row.get("files") or {}).items():
+            sides[bidder] = {"file": name, "file_id": names.get((bidder, name)), "value": row.get("value")}
+        if row.get("items") and len(item["bidder_ids"]) == 2:
+            for bidder, column in zip(item["bidder_ids"], ("left", "right")):
+                sides.setdefault(bidder, {})["prices"] = [{"name": part["name"], "value": part[column]} for part in row["items"]]
+        for side in sides.values():
+            side["places"] = [p | {"file": positions.get(str(p.get("file_id")))} for p in side.get("places", [])]
+        fact = {"title": _fact(item, row), "type": item["type"], "source": item["source"],
+                "bidder_ids": item["bidder_ids"], "sides": sides, "normal": item.get("normal"),
+                "article": article if tier == "certain" else None}
+        for key in ("value", "items", "sha256", "width", "height"):
+            if key in row:
+                fact[key] = row[key]
+        facts.append(fact)
+    return facts
+
+
+def _manual_actions(materials, signing, cells, key_requirements, pricing, *, finished):
+    actions = []
+    for f in materials:
+        ref = {k: f[k] for k in ("file_id", "file", "bidder_id")}
+        if f.get("error"):
+            actions.append(ref | {"type": "unread_file", "text": "核对或重新解析未读文件", "reason": f["error"]})
+        elif not f["text"] and not (f.get("ocr_pending") or f.get("ocr_empty")):
+            actions.append(ref | {"type": "unread_file", "text": "查看未读取到文字的文件原件"})
+        for warning in f.get("scan_limits", []):
+            actions.append(ref | {"type": "scan_limit", "text": warning})
+        for key, action, text in (
+            ("ocr_pending", "pending_scan", "扫描内容尚未进入本次检查，查看原件"),
+            ("ocr_empty", "empty_scan", "扫描页未识读到文字，查看原件"),
+            ("ocr_low", "low_scan_confidence", "识读置信度低，核对原件"),
+        ):
+            for number in f.get(key, []):
+                loc = {"image": number} if f["ext"] == "docx" else {"page": number}
+                actions.append(ref | loc | {"type": action, "text": text})
+    if not finished:
+        return actions
+    for page in signing:
+        if page.get("mark") in (None, "unclear"):
+            actions.append({k: page.get(k) for k in ("bidder_id", "file_id", "file", "page", "loc")} |
+                           {"check": "credentials", "type": "signing", "text": f"核对{page['title']}的签字与盖章"})
+    have = {(str(c["requirement_id"]), str(c["bidder_id"])): c for c in cells}
+    readable = {f["bidder_id"] for f in materials if f["text"] and f["bidder_id"]}
+    for rid, req in key_requirements.items():
+        for bid in sorted(readable):
+            c = have.get((rid, bid))
+            if c is None or c["verdict"] not in ("yes", "no") or c["cite"] == "unverified":
+                actions.append({"bidder_id": bid, "requirement_id": rid, "check": "requirements",
+                                "type": "clause", "text": f"核对第 {req['seq']} 条关键条款的响应原文"})
+    for bid in sorted(readable | pricing.keys()):
+        if not _has_quote(pricing.get(bid, {})):
+            actions.append({"bidder_id": bid, "check": "pricing", "type": "quote", "text": "核对原件中的报价"})
+    return actions
+
+
+def _has_quote(row):
+    return row.get("total") is not None or bool(row.get("totals_found") or row.get("table") or row.get("tax_pairs"))
+
+
+def _scope_summary(materials, entries, actions, cells, signing, pricing, key_requirements, steps, state, *, comparison=None):
+    bid_files = [f for f in materials if f["bidder_id"]]
+    text_bidders = {f["bidder_id"] for f in bid_files if f["text"]}
+    quote_bidders = {bid for bid, row in pricing.items() if _has_quote(row)}
+    cert_files = {f["file_id"] for f in bid_files if f["certificate"]}
+    sign_files = {p["file_id"] for p in signing}
+    cell_bidders = {str(c["bidder_id"]) for c in cells if str(c["requirement_id"]) in key_requirements
+                    and c["verdict"] in ("yes", "no") and c["cite"] != "unverified"}
+    compared = text_bidders if len(text_bidders) >= 2 else set()
+    compare_files = {f["file_id"] for f in bid_files if f["bidder_id"] in compared
+                     and (f["text"] or f["properties"] or f["images"])}
+    tender_baseline = {f["file_id"] for f in materials if not f["bidder_id"]
+                       and compared and (f["properties"] or f["images"])}
+    included = {f["file_id"] for f in materials if f["text"]} | compare_files | tender_baseline
+    scope_unknown = state in ("coverage_unknown", "checking", "not_started", "check_failed")
+    if scope_unknown:
+        counts = None
+    else:
+        bid_count = sum(f["file_id"] in included for f in bid_files)
+        counts = {"files": len(included), "bid_files": bid_count, "tender_files": len(included) - bid_count,
+                  "bidders": len(text_bidders | quote_bidders)}
+    scope = {
+        "requirements": ({"pricing"}, cell_bidders, "已形成可核对判断的关键条款响应；其余逐条人工核对"),
+        "pricing": ({"pricing"}, quote_bidders, "已识别的总价、费率、分项表或人工录入的唱标价"),
+        "credentials": ({"pricing"}, {f["bidder_id"] for f in bid_files if f["file_id"] in cert_files | sign_files},
+                        "已识读的有效期和已定位的签章格式页；印章与签字由人工核对"),
+        "comparison": ({"clues", "pricing", "similar"}, compared, CLUE_SCOPE),
+    }
+    checks = []
+    for key, title in CHECKS.items():
+        if key == "comparison" and comparison is not None:
+            checks.append(comparison)
+            continue
+        required, bidders, basis = scope[key]
+        found = [e["id"] for e in entries if e["check"] == key and not e["dismissed"]]
+        excluded = [e["id"] for e in entries if e["check"] == key and e["dismissed"]]
+        manual = [a for a in actions if a.get("check") == key]
+        done = required <= steps
+        if state in ("checking", "not_started", "check_failed", "coverage_unknown"):
+            status = state
+        elif not done:
+            status = "coverage_unknown"
+        elif found:
+            status = "findings"
+        elif not bidders:
+            status = "insufficient"
+            if key == "comparison":
+                basis = f"仅 {len(text_bidders)} 家材料解析成功，跨投标人比对未执行"
+            elif key == "requirements":
+                basis = "本次没有可核对的关键条款响应" if key_requirements else "本次没有启用的关键条款"
+            elif key == "pricing":
+                basis = "本次未识别到可核对的报价，也没有录入唱标价"
+            else:
+                basis = "本次未识读到证书有效期或定位到签章格式页"
+        elif manual:
+            status = "manual"
+        else:
+            status = "clear"
+        check = {"key": key, "title": title, "state": status, "basis": basis,
+                 "bidder_count": len(bidders) if done and counts is not None else None,
+                 "finding_ids": found, "dismissed_ids": excluded, "manual_count": len(manual)}
+        if key == "comparison":
+            check["file_count"] = len(compare_files) if done and counts is not None else None
+            check["scope"] = "project"
+            if done and counts is not None:
+                check["property_file_count"] = sum(f["file_id"] in compare_files and f["properties"] for f in bid_files)
+                check["image_file_count"] = sum(f["file_id"] in compare_files and f["images"] for f in bid_files)
+        else:
+            check["scope"] = "selected_materials"
+            check["input_file_count"] = sum(f["text"] for f in bid_files) if done and not scope_unknown else None
+        if key == "pricing" and done and not scope_unknown:
+            check["itemized_bidder_count"] = sum(row.get("table") is not None for row in pricing.values())
+            check["opening_price_bidder_count"] = sum(bool(row.get("manual_total")) for row in pricing.values())
+        if key == "credentials" and counts is not None:
+            check["certificate_file_count"] = len(cert_files)
+            check["signing_file_count"] = len(sign_files)
+        if key == "requirements" and done and not scope_unknown:
+            check["requirement_count"] = len(key_requirements)
+            check["checked_response_count"] = sum(str(c["requirement_id"]) in key_requirements
+                                                  and c["verdict"] in ("yes", "no") and c["cite"] != "unverified"
+                                                  for c in cells)
+        if not found and excluded:
+            check["excluded_count"] = len(excluded)
+        checks.append(check)
+    pending = [e for e in entries if not e["dismissed"]]
+    dismissed = [e for e in entries if e["dismissed"]]
+    out = {"state": state, "counts": counts, "checks": checks, "manual_actions": actions,
+           "finding_count": len(pending), "first_finding_id": pending[0]["id"] if pending else None,
+           "next_action": ("查看待核实事项的原件证据" if pending else actions[0]["text"] if actions else
+                           "查看检查范围和未覆盖项目" if state in ("complete", "coverage_unknown") else None)}
+    if not pending and dismissed:
+        out["excluded_count"] = len(dismissed)
+    return out
+
+
+def add_scope(view, snapshot, files, *, stage, baseline):
+    """页面和 Word 共用同次提交的覆盖范围。人工决定和模型补查从当前结果读取。"""
+    conclusion = view["conclusion"]
+    published = stage == "checked"
+    ocr = view["ocr_result"]
+    state = {
+        "failed": "ocr_recheck_failed", "scanning": "scanning", "updating": "updating", "expired": "expired",
+    }.get(ocr["state"], "complete" if snapshot is not None else "coverage_unknown")
+    if not published:
+        state = "checking" if view["state"] == "running" else "check_failed" if view["state"] == "failed" else "not_started"
+    snapshot = snapshot if published else None
+    materials = snapshot or []
+    positions = {fid: f.original_name for fid, f in files.items()}
+    by_name = defaultdict(list)
+    for fid, f in files.items():
+        by_name[str(f.bidder_id), f.original_name].append(fid)
+    names = {key: ids[0] for key, ids in by_name.items() if len(ids) == 1}
+    items = {str(i["id"]): i for i in view["items"]}
+    cases = {c["id"]: c for c in conclusion["cases"]}
+    requirements = {str(r["id"]): r for r in view["requirements"] if r["group"] in KEY_CLAUSES}
+    entries = []
+    if published:
+        for level in ("severe", "hint", "dismissed"):
+            for entry in conclusion[level]:
+                item = items.get(entry["item_id"], {})
+                check = _check_for(entry, item, requirements)
+                kind = "clue" if check == "comparison" else "compliance" if check else "other"
+                fact = entry | {"check": check, "kind": kind, "dismissed": level == "dismissed"}
+                if entry["id"].startswith("sign:"):
+                    fact["source"] = "manual"
+                if check == "comparison":
+                    if case := cases.get(entry["case_id"]):
+                        rows = []
+                        for link in case["evidence"]:
+                            evidence = items[link["item_id"]]
+                            rows.extend(_clue_facts(evidence, names, positions, [evidence["rows"][link["row"]]]))
+                    else:
+                        rows = _clue_facts(item, names, positions)
+                    fact.update(evidence=rows, article=None, title=rows[0]["title"] if rows else entry["title"])
+                entries.append(fact)
+    price_result = (view["pricing"] or {}) if published else {}
+    pricing = price_result.get("bidders", {})
+    signing = view["signing"] if published else []
+    cells = view["cells"] if published else []
+    steps = set(view["steps"]) if published else set()
+    actions = _manual_actions(materials, signing, cells, requirements, pricing, finished=published)
+    project = _scope_summary(materials, entries, actions, cells, signing, pricing, requirements, steps, state)
+    if snapshot is None:
+        project["counts"] = None
+        for check in project["checks"]:
+            check["bidder_count"] = None
+            if "file_count" in check:
+                check["file_count"] = None
+    comparison = project["checks"][-1]
+    if published and "pricing" in steps:
+        comparison["total_quote_bidder_count"] = (price_result.get("compare") or {}).get("n", 0)
+        comparison["aligned_quote_pairs"] = sum(bool(p["aligned"]) for p in price_result.get("pairs", []))
+    comparison["baseline_removed"] = (
+        {k: baseline[k] for k in ("images", "sentences") if baseline and k in baseline} if (view["compared"] or 0) >= 2 and published else {})
+    if ocr["note"]:
+        project["coverage_note"] = ocr["note"]
+    if ocr["included"] and published:
+        project["scans"] = ocr["included"]
+    bidders = {}
+    for row in conclusion["bidders"]:
+        bid = row["id"]
+        own = _scope_summary([f for f in materials if f["bidder_id"] == bid],
+                             [e for e in entries if bid in e["bidder_ids"]],
+                             [a for a in actions if a["bidder_id"] == bid],
+                             [c for c in cells if str(c["bidder_id"]) == bid],
+                             [p for p in signing if p["bidder_id"] == bid],
+                             {bid: pricing[bid]} if bid in pricing else {}, requirements, steps,
+                             state if snapshot is not None or not published else "coverage_unknown", comparison=comparison)
+        bidders[bid] = own
+    conclusion.update(project_summary=project, bidder_summaries=bidders, findings=entries)
