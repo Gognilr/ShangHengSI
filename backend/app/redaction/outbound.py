@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from app.parsing.model import with_clause_no
 from app.redaction.placeholders import NEUTRAL, OTHER, OUR_CODE
 from app.redaction.quotes import QuoteTable, summary_text
+from app.redaction.tables import DocxCellContext, is_docx_table, table_cell
 
 _DOCUMENT_TAG = re.compile(r"<\s*/?\s*document\b[^<>]*>", re.IGNORECASE)
 _LINE_BREAKS = re.compile(r"\s*[\r\n]+\s*")
@@ -99,13 +100,17 @@ def node_line(loc: str, clause_no: str | None, redacted_text: str) -> str:
 
 def build(parties: list[PartyInfo], nodes: list[tuple[str, str | None, str]],
           quote_tables: Sequence[QuoteTable] = (), *, table_notes: dict[str, str] | None = None,
-          date_shifted: bool = False, line_sources: dict[str, tuple[SourceSpan, ...]] | None = None) -> str:
+          date_shifted: bool = False, line_sources: dict[str, tuple[SourceSpan, ...]] | None = None,
+          docx: dict[str, DocxCellContext] | None = None) -> str:
     """nodes：[(loc, clause_no, redacted_text)]，已按文档顺序排列。
 
     quote_tables 中各表 row_locs 的节点不再单独成行，first_loc 处换成汇总行“[{表格位置}] 【报价明细表：…】”。
     """
-    summary_at = {t.first_loc: t for t in quote_tables}
+    summary_at = {t.first_loc: t for t in quote_tables if not any(
+        outer is not t and not outer.detailed and t.first_loc in outer.row_locs for outer in quote_tables
+    )}
     skipped = {loc for t in quote_tables if not t.detailed for loc in t.row_locs}
+    visible = {loc: text for loc, _, text in nodes if loc not in skipped}
     lines = [party_description(parties)]
     if date_shifted:
         lines.append('文中日期已整体平移，间隔、先后与星期不变；判断期限请用日期间的关系，不要以绝对日期判断法律、政策的生效时间。')
@@ -118,12 +123,41 @@ def build(parties: list[PartyInfo], nodes: list[tuple[str, str | None, str]],
                 line_sources[line] = (SourceSpan(0, len(line), "quote_summary", t.loc, anchor=t.first_loc),)
         if loc not in skipped:
             line = node_line(loc, clause_no, text)
+            spans = [SourceSpan(0, len(line), "document", loc)]
+            _record_text(spans, len(line), loc, text)
+            if docx is not None and (pos := table_cell(loc)) and is_docx_table(pos[0]):
+                line += _docx_suffix(len(line), spans, visible, docx.get(loc), pos[2], pos[1])
             lines.append(line)
             if line_sources is not None:
-                stripped = text.strip()
-                spans = [SourceSpan(0, len(line), "document", loc)]
-                if stripped and not _LINE_BREAKS.search(stripped):
-                    spans.append(SourceSpan(len(line) - len(stripped), len(line), "document", loc,
-                                            len(text) - len(text.lstrip())))
                 line_sources[line] = tuple(spans)
     return "\n".join(lines)
+
+
+def _record_text(spans, end: int, loc: str, text: str) -> None:
+    stripped = text.strip()
+    if stripped and not _LINE_BREAKS.search(stripped):
+        spans.append(SourceSpan(end - len(stripped), end, 'document', loc, len(text) - len(text.lstrip())))
+
+
+def _docx_suffix(offset, spans, visible, context, row, col) -> str:
+    # 行首的定位和正文保持原格式，表头、分组及单位各自映回来源格。
+    suffix = f' 【第 {row} 行第 {col} 列'
+    if context and context.header:
+        return suffix + '；表头】'
+    context = context or DocxCellContext()
+    for label, refs in (('表头', context.headers), ('分组', context.groups), ('单位', (context.unit,))):
+        parts = [(loc, visible[loc]) for loc in dict.fromkeys(refs) if loc in visible and visible[loc].strip()]
+        if not parts:
+            if label == '表头':
+                suffix += '；表头归属待人工核对'
+            continue
+        suffix += f'；{label}：'
+        for i, (loc, text) in enumerate(parts):
+            if i:
+                suffix += '／'
+            start = offset + len(suffix)
+            suffix += escape_document_tags(_LINE_BREAKS.sub(' ', text.strip()))
+            end = offset + len(suffix)
+            spans.append(SourceSpan(start, end, 'document', loc))
+            _record_text(spans, end, loc, text)
+    return suffix + '】'

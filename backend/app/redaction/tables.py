@@ -5,6 +5,7 @@ R1-03（design/R1.md 第三节，Q-134 ③）：一个表格可以有多个表�
 合计行的纯数字一律按金额处理。
 """
 import re
+from dataclasses import dataclass
 from typing import Callable, Protocol
 
 from app.redaction.detect import _NUM, amount_label_kind, numeric_cell_view
@@ -38,6 +39,8 @@ _OTHER_COLUMNS = frozenset(
     '完成日期 合同工期 履约情况 业绩情况 数量 单位 规格型号'.split()
 )
 _EMPTY_VALUES = frozenset({'-', '--', '—', '/', '无', '暂无', '同上', '同前', '待定', '未填写', '不适用', 'n/a'})
+_DOCX_TABLE = re.compile(r'^F\d+-T\d+(?:-R\d+-C\d+-T\d+)*$')
+_UNIT_HEADER = re.compile(r'^(?:计量单位|单位|unit(?:\s+of\s+measure)?)$', re.I)
 
 
 def _numeric_cell(text: str) -> bool:
@@ -78,6 +81,92 @@ def _rows(nodes: list[_Node]) -> dict[str, dict[int, list[tuple[int, str]]]]:
             table, col, row = cell
             out.setdefault(table, {}).setdefault(row, []).append((i, col))
     return out
+
+
+@dataclass(frozen=True)
+class DocxCellContext:
+    header: bool = False
+    headers: tuple[str, ...] = ()
+    groups: tuple[str, ...] = ()
+    unit: str | None = None
+    kind: str | None = None
+
+
+def docx_contexts(nodes: list[_Node], grids: list[dict]) -> dict[str, DocxCellContext]:
+    """用主格的实际列范围继承表头；纵跨的数据分组只作用于覆盖的行。"""
+    texts = {n.loc: n.text.strip() for n in nodes}
+    result = {}
+
+    def columns(cell):
+        return range(cell['column'], cell['column'] + cell['col_span'])
+
+    def label(cell):
+        return texts[cell['loc']]
+
+    def known(text):
+        return bool(header_kind(text) or text in _OTHER_COLUMNS or information_category(text)
+                    or _UNIT_HEADER.fullmatch(text))
+
+    for table in (table for grid in grids if grid.get('version') == 1 for table in grid['tables']):
+        rows = [[cell for cell in row['cells'] if not cell['merge_master_loc'] and texts.get(cell['loc'])]
+                for row in table['rows']]
+        header_rows = set()
+        for i, cells in enumerate(rows):
+            labels = [label(cell) for cell in cells if cell['row_span'] == 1]
+            if (not labels or any(_numeric_cell(label(cell)) for cell in cells)
+                    or not (any(header_kind(t) in ('PRICE', 'AMOUNT') for t in labels)
+                            or sum(map(known, labels)) >= 2)):
+                continue
+            if not header_rows and i >= HEADER_SCAN_ROWS:
+                break
+            header_rows.add(i)
+            # 紧邻的上层短表头可以只占其中几列，按实际跨度关联。
+            previous = i - 1
+            while previous >= 0 and previous not in header_rows:
+                parents = rows[previous]
+                if (not parents or len(parents) >= len(cells)
+                        or any(_numeric_cell(label(c)) or c['row_span'] > 1 for c in parents)):
+                    break
+                header_rows.add(previous)
+                previous -= 1
+
+        paths: dict[int, list[str]] = {}
+        vertical = []
+        for i, cells in enumerate(rows):
+            row = table['rows'][i]['row']
+            vertical = [c for c in vertical if c['row'] + c['row_span'] > row]
+            if i in header_rows:
+                if i - 1 not in header_rows:
+                    paths.clear()
+                for cell in cells:
+                    loc = cell['loc']
+                    # 跨到数据行的分组不是后续各行的列头。已知列名仍按列头处理。
+                    if cell['row_span'] > 1 and not known(label(cell)):
+                        vertical.append(cell)
+                        result[loc] = DocxCellContext()
+                        continue
+                    result[loc] = DocxCellContext(header=True)
+                    for col in columns(cell):
+                        paths.setdefault(col, []).append(loc)
+                continue
+            vertical.extend(c for c in cells if c['row_span'] > 1 and not _numeric_cell(label(c))
+                            and not header_kind(label(c)))
+            unit = next((c['loc'] for c in cells if any(_UNIT_HEADER.fullmatch(texts[h])
+                         for h in paths.get(c['column'], ()))), None)
+            for cell in cells:
+                all_paths = [tuple(paths.get(col, ())) for col in columns(cell)]
+                headers = all_paths[0] if all(p == all_paths[0] for p in all_paths) else ()
+                kinds = [header_kind(texts[path[-1]]) for path in all_paths if path]
+                # 横跨不同列的数字仍须遮住，但不推断唯一的列头或作为已归属的单价计行。
+                kind = next((k for k in ('AMOUNT', 'PRICE', 'QTY') if k in kinds), None)
+                groups = tuple(c['loc'] for c in vertical if c['column'] + c['col_span'] <= cell['column'])
+                result[cell['loc']] = DocxCellContext(headers=headers, groups=groups,
+                                                       unit=unit if kind == 'QTY' else None, kind=kind)
+    return result
+
+
+def is_docx_table(loc: str) -> bool:
+    return bool(_DOCX_TABLE.fullmatch(loc))
 
 
 def _is_header(nodes: list[_Node], cells: list[tuple[int, str]]) -> bool:
@@ -170,7 +259,8 @@ def information_slots(
     return result
 
 
-def table_hints(nodes: list[_Node], *, with_qty: bool = False) -> dict[int, str]:
+def table_hints(nodes: list[_Node], *, with_qty: bool = False,
+                docx: dict[str, DocxCellContext] | None = None) -> dict[int, str]:
     """表格列提示（9.3 第 5 步，Q-65、Q-134 ③）：表头含“单价、Unit Price”的列为 PRICE，含“金额、总价、合计、Amount”的列为 AMOUNT；
     with_qty=True 时含“数量、Quantity、Qty”的列为 QTY（数量脱敏开启时用）。
 
@@ -220,6 +310,11 @@ def table_hints(nodes: list[_Node], *, with_qty: bool = False) -> dict[int, str]
                     kind = amount_label_kind(nodes[left].text)
                     if kind:
                         out[i] = kind
+    if docx:
+        for i, node in enumerate(nodes):
+            ctx = docx.get(node.loc)
+            if ctx and not ctx.header and ctx.kind and (ctx.kind != 'QTY' or with_qty):
+                out[i] = ctx.kind
     return out
 
 

@@ -1,21 +1,31 @@
 ﻿"""预览接口（M3-06）：节点接口、原件接口，以及对真实接口重跑 A-06。需要 TEST_DATABASE_URL。"""
+import io
+import json
 import os
 import uuid
 from dataclasses import asdict
 from urllib.parse import quote
+from zipfile import ZipFile
 
+import httpx
 import pytest
+from docx import Document
+from docx.oxml.ns import qn
 from sqlalchemy import select
 
 from app.config import get_settings
 from app.db import jobs
 from app.db.base import utcnow
-from app.db.models import AuditLog, DocNode, Finding, ReviewRun, Task, TaskFile
+from app.db.models import AuditLog, DocNode, Finding, Job, ReviewRun, Task, TaskFile
 from app.main import API_PREFIX
 from app.parsing.docx import parse_docx
+from app.review import job as _review_job  # noqa: F401 注册审核任务处理器
 from app.security import crypto
 from app.tasks import storage
 from app.tasks.pipeline import handle_parse
+from app.worker import process_job
+from tests.mock_llm import build_reply
+from tests.review_support import env, llm  # noqa: F401
 from tests.test_parse_docx import P, make_docx
 from tests.test_tasks_api import upload
 
@@ -67,7 +77,8 @@ def url(tid, fid, tail):
     return f"{API_PREFIX}/tasks/{tid}/files/{fid}/{tail}"
 
 
-def _table_docx(*, horizontal=False, vertical=False):
+def _table_docx(*, horizontal=False, vertical=False, extra_detail_rows=0, introduction=False,
+                merge_price=False, title_amount=False):
     def cell(body="", properties=""):
         return f"<w:tc><w:tcPr>{properties}</w:tcPr>{body or P()}</w:tc>"
 
@@ -77,18 +88,22 @@ def _table_docx(*, horizontal=False, vertical=False):
     def table(columns, *rows):
         return f"<w:tbl><w:tblGrid>{'<w:gridCol/>' * columns}</w:tblGrid>{''.join(rows)}</w:tbl>"
 
-    section = cell(P("报价组"), '<w:gridSpan w:val="2"/>') if horizontal else cell(P("报价组")) + cell()
+    title = '报价组（预算人民币 543210.98 元）' if title_amount else '报价组'
+    section = cell(P(title), '<w:gridSpan w:val="2"/>') if horizontal else cell(P(title)) + cell()
     group = cell(P("设备组"), '<w:vMerge w:val="restart"/>' if vertical else "")
     next_group = cell(properties="<w:vMerge/>" if vertical else "")
+    price = cell(P('10'), '<w:vMerge w:val="restart"/>' if merge_price else '')
     nested = table(1, row(cell(P("虚构规格"))))
     main = table(
         5,
         row(section, properties='<w:gridBefore w:val="1"/><w:gridAfter w:val="2"/>'),
         row(group, cell(P("数量")), cell(P("含税单价")), cell(P("金额")), cell()),
-        row(next_group, cell(P("2")), cell(P("10")), cell(P("20")), cell(nested + P())),
+        row(next_group, cell(P("2")), price, cell(P("20")), cell(nested + P())),
+        *(row(cell(), cell(P("2")), cell(properties='<w:vMerge/>') if merge_price and i == 0 else cell(P("173845")),
+              cell(P("347690")), cell()) for i in range(extra_detail_rows)),
         row(*(cell() for _ in range(5))),
     )
-    return make_docx(main)
+    return make_docx((P('卖方：星河虚构进出口有限公司') if introduction else '') + main)
 
 
 def _run_parse(db, task_id):
@@ -143,6 +158,95 @@ def test_docx_grid_distinguishes_equal_text_and_preserves_cells(files_dir, make_
         "F1-T1-R3-C4": ("20", None),
         "F1-T1-R3-C5-T1-R1-C1": ("虚构规格", "F1-T1-R3-C5"),
     }
+
+
+def test_docx_grid_review_wire_and_comment(make_user, login, db_sessionmaker, llm):
+    user = make_user('grid-review')
+    client, csrf = login(user.username)
+    fixture = _table_docx(horizontal=True, vertical=True, extra_detail_rows=2, introduction=True)
+    # 解析器样本只有 document.xml；批注出口需要一个含标准部件关系的 Word 包。
+    blank, packaged = io.BytesIO(), io.BytesIO()
+    Document().save(blank)
+    with ZipFile(io.BytesIO(fixture)) as sample, ZipFile(blank) as base, ZipFile(packaged, 'w') as docx:
+        for part in base.infolist():
+            content = sample.read(part.filename) if part.filename == 'word/document.xml' else base.read(part)
+            docx.writestr(part, content)
+    source = packaged.getvalue()
+    task_id, _, _ = _upload_and_parse_grid(client, csrf, db_sessionmaker, source, policy='ai')
+    root = f'{API_PREFIX}/tasks/{task_id}'
+    headers = {'X-CSRF-Token': csrf}
+    parties = client.get(root + '/parties').json()['items']
+    changed = client.put(root + '/parties', headers=headers, json={'items': [
+        {'id': p['id'], 'is_our_party': i == 0, 'country': p['country'], 'org_type': p['org_type']}
+        for i, p in enumerate(parties)
+    ]})
+    assert parties and changed.status_code == 200, changed.text
+    pending = client.get(root + '/redaction/outbound').json()
+    loc = 'F1-T1-R3-C3'
+    price_line = next(line for line in pending['text'].splitlines() if line.startswith(f'[{loc}]'))
+    token = price_line.split()[1]
+    assert token != '10'
+    assert '表头：报价组／含税单价；分组：设备组' in price_line
+    assert '表头：报价组／数量；分组：设备组' in pending['text']
+    assert '表头：金额；分组：设备组' in pending['text']
+    assert all('分组：设备组' not in line for line in pending['text'].splitlines() if '-R4-' in line)
+    assert '共 3 行' in pending['text'] and '[F1-T1-R3-C1]' not in pending['text']
+
+    def model_reply(request):
+        status, payload = build_reply(json.loads(request.content))
+        output = json.loads(payload['choices'][0]['message']['content'])
+        output['findings'] = [
+            {'title': '虚构单价核对', 'problem': '请核对定价', 'locs': [loc], 'quote': token},
+        ]
+        payload['choices'][0]['message']['content'] = json.dumps(output, ensure_ascii=False)
+        return httpx.Response(status, json=payload)
+
+    requests = llm(handler=model_reply)
+    started = client.post(root + '/runs', headers=headers,
+                          json={'expected_material_version': pending['material_version']})
+    assert started.status_code == 201, started.text
+    run_id = started.json()['id']
+    with db_sessionmaker() as db:
+        job = db.scalar(select(Job).where(Job.type == 'review', Job.payload['run_id'].astext == run_id))
+        args = job.id, job.type, job.payload
+    process_job(db_sessionmaker, *args, heartbeat_seconds=0.05)
+    assert requests
+    for request in requests:
+        wire = '\n'.join(m['content'] for m in json.loads(request.content)['messages'])
+        assert price_line in wire
+        assert '173845' not in wire and '347690' not in wire
+    detail = client.get(f'{API_PREFIX}/runs/{run_id}').json()
+    assert detail['status'] == 'completed'
+    finding = next(f for f in detail['findings'] if f['title'] == '虚构单价核对')
+    assert finding['locs'] == [loc] and finding['cite_status'] == 'verified'
+    annotated = client.get(f'{API_PREFIX}/runs/{run_id}/annotated?file_seq=1')
+    assert annotated.status_code == 200 and annotated.headers['X-SI-Unanchored'] == '0'
+    document = Document(io.BytesIO(annotated.content))
+    comment = next(c for c in document.comments if '虚构单价核对' in c.text)
+    mark = next(m for m in document.element.iter(qn('w:commentRangeStart'))
+                if m.get(qn('w:id')) == str(comment.comment_id))
+    expected_cell = document.tables[0].rows[2].cells[2]
+    assert mark.getparent().getparent() is expected_cell._tc
+    assert expected_cell.text == '10'
+
+
+def test_docx_grid_quote_summary_omits_nested_details():
+    from app.redaction import engine, outbound, quotes, tables
+
+    parsed = parse_docx(_table_docx(horizontal=True, vertical=True, extra_detail_rows=201,
+                                    merge_price=True, title_amount=True), 1)
+    nodes = [engine.NodeIn(n.loc, n.text) for n in parsed.nodes]
+    grids = [asdict(parsed.docx_grid)]
+    result = engine.compute(nodes, 'sales', docx_grids=grids)
+    contexts = tables.docx_contexts(nodes, grids)
+    (summary,) = quotes.find_quote_tables(nodes, result.redacted, docx=contexts)
+    assert summary.rows == 201 and not summary.detailed
+    rows = [(n.loc, None, result.redacted[n.loc]) for n in nodes]
+    detailed = outbound.build([], rows, docx=contexts)
+    assert detailed.count('预算人民币') > 1 and '543210.98' not in detailed
+    assert '[F1-T1-R4-C3]' not in detailed
+    sent = outbound.build([], rows, [summary], docx=contexts)
+    assert sent.splitlines() == ['【主体说明】无', '[F1-T1] 【报价明细表：共 201 行，币种 CNY】']
 
 
 def test_docx_reparse_preserves_legacy_review_and_handles_deleted_original(

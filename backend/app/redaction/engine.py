@@ -573,6 +573,7 @@ def compute(
     pinned: dict[str, str] | None = None,
     ratio: bool = True,
     date_shift_days: int = 0,
+    docx_grids: list[dict] | None = None,
 ) -> RedactionResult:
     """对正文节点执行 9.3 第 1–7 步、数量脱敏、疑似遗漏和金额比例。
 
@@ -776,9 +777,14 @@ def compute(
             a_pat = _user_pattern(a) if a_by in ("user", "derived") else _alias_pattern(a) if a_by == "alias" else P.name_pattern(a)
             pool.append((ent, a_pat, a_by, a_term))
 
-    cells = tuple((n.loc, n.text) for n in nodes)
-    hints = _table_hints(cells, False)
-    qty_hints = _table_hints(cells, True) if mask_quantity else {}
+    docx = tables.docx_contexts(nodes, docx_grids or [])
+    if docx:
+        hints = tables.table_hints(nodes, docx=docx)
+        qty_hints = tables.table_hints(nodes, with_qty=True, docx=docx) if mask_quantity else {}
+    else:
+        cells = tuple((n.loc, n.text) for n in nodes)
+        hints = _table_hints(cells, False)
+        qty_hints = _table_hints(cells, True) if mask_quantity else {}
     spans: list[_Span] = []
     occupied: list[list[tuple[int, int]]] = []
     checksum_suspects: list[SuspectOut] = []
@@ -1227,7 +1233,7 @@ def compute(
                      for s, e in at if (s, e) not in excluded_by_node[i]], occupied[i], spans)
     spans.sort(key=lambda s: (s.node, s.start))
     result = _assemble(nodes, stance, entities, spans, main_prefix, style=style, pinned=pinned,
-                       with_ratio=ratio and style == "review", date_shift_days=date_shift_days)
+                       with_ratio=ratio and style == "review", date_shift_days=date_shift_days, docx=docx)
     # 自检闭环（V31-U5F-02）：用出口复检的同一套规则检查本次产出，漏网的按原位置补替换后重排，
     # 保证脱敏产出的正文本身一定通过出口复检；识别与复检两套规则今后再有出入，也不会变成拦截。
     for _ in range(3):
@@ -1239,7 +1245,7 @@ def compute(
         spans.extend(extra)
         spans.sort(key=lambda s: (s.node, s.start))
         result = _assemble(nodes, stance, entities, spans, main_prefix, style=style, pinned=pinned,
-                           with_ratio=ratio and style == "review", date_shift_days=date_shift_days)
+                           with_ratio=ratio and style == "review", date_shift_days=date_shift_days, docx=docx)
     result.suspects = found
     # 自动保留不写对照表、不加入出口豁免。若更高优先级在别处登记同词并回扫替换，以替换为准。
     unique_kept = {(s.loc, s.char_start, s.char_end): s for s in auto_kept
@@ -1304,7 +1310,8 @@ def _assign_countries(entities: dict[str, _Entity], nodes: list[NodeIn], spans: 
         ent.country = P.detect_country(lines, names) or P.default_country(ent.name) or COUNTRY_UNKNOWN
 
 
-def _ratio_inserts(nodes: list[NodeIn], spans: list[_Span], main_prefix: str | None) -> dict[int, list[tuple[int, str]]]:
+def _ratio_inserts(nodes: list[NodeIn], spans: list[_Span], main_prefix: str | None, *,
+                   docx: dict[str, tables.DocxCellContext] | None = None) -> dict[int, list[tuple[int, str]]]:
     """金额比例（9.6）：{节点下标: [(在原文中的插入位置, 比例文字)]}。比例只进入 redacted，不进入对照表和替换项。"""
     # 补充说明（NOTE）不参与金额比例（R4 4.1）：既不用来确定合同总价，自身金额也不加比例
     amounts = [ratio.AmountAt(s.node, detect.Hit(s.start, s.end, s.category, s.key, s.currency, s.value))
@@ -1315,6 +1322,8 @@ def _ratio_inserts(nodes: list[NodeIn], spans: list[_Span], main_prefix: str | N
     if total is None:
         return out
     quote_locs = {loc for t in quotes.find_quote_tables(nodes, {}) for loc in t.row_locs}
+    if docx:
+        quote_locs.update(loc for t in quotes.find_quote_tables(nodes, {}, docx=docx) for loc in t.row_locs)
     for a in amounts:
         if nodes[a.node].loc not in quote_locs and ratio.applies(a.hit, total):
             pos = ratio.insert_position(nodes[a.node].text, a.hit.end)
@@ -1380,7 +1389,8 @@ def load_local_values(db, task_id, loc):
 
 def _assemble(nodes: list[NodeIn], stance: str, entities: dict[str, _Entity], spans: list[_Span],
               main_prefix: str | None, *, style: str = "review", pinned: dict[str, str] | None = None,
-              with_ratio: bool = True, date_shift_days: int = 0) -> RedactionResult:
+              with_ratio: bool = True, date_shift_days: int = 0,
+              docx: dict[str, tables.DocxCellContext] | None = None) -> RedactionResult:
     ours = [e for e in entities.values() if e.is_our]
     if len(ours) > 1:
         raise ValueError("我方只能有一个")
@@ -1464,7 +1474,7 @@ def _assemble(nodes: list[NodeIn], stance: str, entities: dict[str, _Entity], sp
             if not key.startswith("@") and chat_number(base) is None and base not in bases:
                 mapping[key] = value
 
-    inserts = _ratio_inserts(nodes, spans, main_prefix) if with_ratio else {}
+    inserts = _ratio_inserts(nodes, spans, main_prefix, docx=docx) if with_ratio else {}
     by_node: dict[str, list[ItemOut]] = {}
     for it in items:
         by_node.setdefault(it.loc, []).append(it)
@@ -1513,6 +1523,11 @@ def outbound_text(nodes: list[NodeIn], parties: list[outbound.PartyInfo], redact
 def _scope(task: Task) -> tuple:
     """标书项目只对招标文件整份脱敏；投标文件只对待发送片段脱敏（V34-B-05），不进入整份流程。"""
     return (TaskFile.bidder_id.is_(None),) if task.kind == "bid" else ()
+
+
+def _docx_grids(db: Session, task: Task) -> list[dict]:
+    return [grid for grid in db.scalars(select(TaskFile.docx_grid).where(
+        TaskFile.task_id == task.id, *_scope(task))) if grid]
 
 
 def _body_rows(db: Session, task_id: uuid.UUID) -> list[DocNode]:
@@ -1791,7 +1806,8 @@ def _run(db: Session, task: Task, overrides: dict[str, PartyOverride] | None,
                    pinned=_load_full_map(db, task.id) if pin or _codes_frozen(db, task, style) else None,
                    ratio=style == 'review')
     keeps = [*user_keeps, *memory.values()]
-    result = compute(nodes, task.stance, **options, keeps=keeps, ner_cache=cached)
+    result = compute(nodes, task.stance, **options, keeps=keeps, ner_cache=cached,
+                     docx_grids=_docx_grids(db, task))
     if shift_days:
         result.mapping['@date_shift_days'] = str(shift_days)
     user_keys = {P.normalize(t) for t in user_keeps}
@@ -2506,9 +2522,10 @@ def build_outbound(db: Session, task: Task, mode: str | None = None, *, file_ids
         # 会话的主体可能只出现在未选的文件里：只说明本轮正文用到的代号，我方始终说明
         body = "\n".join(redacted.values())
         parties = [p for p in parties if p.is_our_party or p.code in body]
-    tables = quotes.find_quote_tables(nodes, redacted)
+    docx = tables.docx_contexts(nodes, _docx_grids(db, task))
+    quote_tables = quotes.find_quote_tables(nodes, redacted, docx=docx)
     seqs = None if file_ids is None else {f.seq for f in db.scalars(select(TaskFile).where(
-        TaskFile.task_id == task.id, TaskFile.id.in_([uuid.UUID(str(fid)) for fid in file_ids])))}
+        TaskFile.task_id == task.id, TaskFile.id.in_(chosen)))}
     check_nodes, check_files = load_inputs(db, task.id)
     if seqs is not None:
         check_nodes = [n for n in check_nodes if n.file_seq in seqs]
@@ -2518,12 +2535,13 @@ def build_outbound(db: Session, task: Task, mode: str | None = None, *, file_ids
         [outbound.PartyInfo(p.code, p.role_label, p.country, p.org_type, p.is_our_party, stance=stance or task.stance)
          for p in parties],
         [(n.loc, n.clause_no, redacted.get(n.loc, "")) for n in nodes],
-        tables,
+        quote_tables,
         table_notes=table_notes(check_nodes, check_files),
         line_sources=line_sources,
         date_shifted=load_date_pairs(db, task.id) is not None,
+        docx=docx,
     )
-    return OutboundBuild(text, tables, line_sources)
+    return OutboundBuild(text, quote_tables, line_sources)
 
 
 def build_outbound_text(db: Session, task: Task) -> str:

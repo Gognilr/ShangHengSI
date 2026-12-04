@@ -47,12 +47,14 @@ def _header_currencies(text: str) -> list[str]:
     return out
 
 
-def find_quote_tables(nodes: list[_Node], redacted: dict[str, str]) -> list[QuoteTable]:
+def find_quote_tables(nodes: list[_Node], redacted: dict[str, str], *,
+                      docx: dict[str, tables.DocxCellContext] | None = None) -> list[QuoteTable]:
     """报价明细表：表头行（Q-65）中有 PRICE 列，且表头行以下“单价列中有数字”的行不少于 3 行。
 
     nodes 为正文节点（原文），redacted 为 {loc: 脱敏后文本}，产品名称取脱敏后的文字。
     """
     header_row = tables.header_rows(nodes)
+    texts = {n.loc: n.text for n in nodes}
     cells: dict[str, list[tuple[int, str, int]]] = {}  # 表格标识 → [(节点下标, 列, 行号)]，文档顺序
     for i, n in enumerate(nodes):
         cell = tables.table_cell(n.loc)
@@ -60,16 +62,23 @@ def find_quote_tables(nodes: list[_Node], redacted: dict[str, str]) -> list[Quot
             cells.setdefault(cell[0], []).append((i, cell[1], cell[2]))
     result: list[QuoteTable] = []
     for table, members in cells.items():
-        hrow = header_row.get(table)
-        if hrow is None:
-            continue
-        header = [(i, col) for i, col, row in members if row == hrow]
-        price_cols = {col for i, col in header if tables.header_kind(nodes[i].text) == "PRICE"}
-        amount_cols = {col for i, col in header if tables.header_kind(nodes[i].text) == "AMOUNT"}
-        if not price_cols:
-            continue
-        data_rows = sorted({row for i, col, row in members
-                            if row > hrow and col in price_cols and _DIGIT.search(nodes[i].text)})
+        contexts = {i: docx[nodes[i].loc] for i, _, _ in members if docx and nodes[i].loc in docx}
+        if contexts:
+            headers = {i for i, ctx in contexts.items() if ctx.header}
+            if not headers:
+                continue
+            hrow = min(row for i, _, row in members if i in headers)
+            header = [(i, col) for i, col, _ in members if i in headers]
+            kinds = {i: ctx.kind for i, ctx in contexts.items() if ctx.headers}
+        else:
+            hrow = header_row.get(table)
+            if hrow is None:
+                continue
+            header = [(i, col) for i, col, row in members if row == hrow]
+            header_kinds = {col: tables.header_kind(nodes[i].text) for i, col in header}
+            kinds = {i: header_kinds.get(col) for i, col, _ in members}
+        data_rows = sorted({row for i, _, row in members
+                            if row > hrow and kinds.get(i) == 'PRICE' and _DIGIT.search(nodes[i].text)})
         if len(data_rows) < MIN_DATA_ROWS:
             continue
         last = data_rows[-1]
@@ -77,9 +86,9 @@ def find_quote_tables(nodes: list[_Node], redacted: dict[str, str]) -> list[Quot
         row_set = set(data_rows)
 
         currencies: list[str] = []
-        for i, col, row in covered:
-            if row in row_set and (col in price_cols or col in amount_cols):
-                kind = "PRICE" if col in price_cols else "AMOUNT"
+        for i, _, row in covered:
+            kind = kinds.get(i)
+            if row in row_set and kind in ('PRICE', 'AMOUNT'):
                 currencies += [h.currency for h in detect.find_amounts(nodes[i].text, kind) if h.currency]
         currencies = _dedupe(currencies)
         if not currencies:
@@ -89,14 +98,20 @@ def find_quote_tables(nodes: list[_Node], redacted: dict[str, str]) -> list[Quot
         products: list[str] = []
         if product_col is not None:
             for i, col, row in covered:
-                if col == product_col and row in row_set:
-                    text = _SPACES.sub(" ", redacted.get(nodes[i].loc, nodes[i].text)).strip()
+                if row in row_set and (any(_PRODUCT_HEADER.search(texts[h]) for h in contexts[i].headers)
+                                       if i in contexts else col == product_col):
+                    text = _SPACES.sub(" ", redacted.get(nodes[i].loc, "")).strip()
                     if text:
                         products.append(text)
+        row_locs = {nodes[i].loc for i, _, _ in covered}
+        if contexts:
+            # 汇总省略父格时，格内嵌套表的明细也属于被省略的原格。
+            nested = re.compile(rf'^{re.escape(table)}-R(\d+)-C\d+-T\d+-')
+            row_locs.update(n.loc for n in nodes if (m := nested.match(n.loc)) and hrow <= int(m[1]) <= last)
         result.append(QuoteTable(
             loc=table,
             first_loc=nodes[min(i for i, _col in header)].loc,
-            row_locs=frozenset(nodes[i].loc for i, _col, _row in covered),
+            row_locs=frozenset(row_locs),
             rows=len(data_rows),
             currencies=currencies,
             products=_dedupe(products),
