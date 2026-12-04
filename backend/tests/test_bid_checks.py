@@ -48,6 +48,8 @@ def test_local_check_clues_and_baseline(owner, db_sessionmaker):
     assert {i["type"] for i in result["items"]} == {"contact", "props", "image", "mixed"}
     assert result["coverage"]
     assert result["conclusion"]["collusion"]["state"] == "found"  # 串标比对一句话总显示
+    comparison = result["conclusion"]["project_summary"]["checks"][-1]
+    assert comparison["baseline_removed"]["images"] == 1
     assert c.post(base + "/bidders", headers=h, json={"name": "虚构丁"}).status_code == 409  # 开始初审后材料锁定
     with db_sessionmaker() as db:
         assert db.scalar(select(func.count()).select_from(LlmCall)) == 0
