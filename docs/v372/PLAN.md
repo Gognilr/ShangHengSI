@@ -17,7 +17,7 @@
 | V372-W-01 | 恢复旧清单后重新生成 | 3.7.1 | GPT-6.1 Sol · high | Claude Opus · high | 重开、换票、生成、重试走通 | 已完成（2026-12-04，Codex，[报告](reports/V372-W-01.md)） |
 | V372-W-02 | 自动配纸、纸张设置及左装订 | W-01 | GPT-6.1 Sol · high | Claude Opus · high | 核对两种 PDF 的纸幅与票面落点 | 已完成（2026-12-04，Codex，[报告](reports/V372-W-02.md)） |
 | V372-W-03 | 全部预览、勾选和翻页联动 | W-02 | GPT-6.1 Sol · high | Claude Sonnet · high | 混合纸型和未勾票可浏览，打印范围正确 | 已完成（2026-12-04，Codex，[报告](reports/V372-W-03.md)） |
-| V372-W-04 | 紧凑顶栏、三栏对齐及清单总额 | W-03 | Claude Sonnet · high | GPT-6.1 Sol · high | 真实路由宽窄窗走查 | 待实施 |
+| V372-W-04 | 紧凑顶栏、三栏对齐及清单总额 | W-03 | Claude Sonnet · high | GPT-6.1 Sol · high | 真实路由宽窄窗走查 | 已完成（2026-12-04，Codex，[报告](reports/V372-W-04.md)） |
 | V372-W-05 | 首页 Windows 客户端下载 | W-04 | GPT-6.1 Sol · high | Claude Sonnet · high | 普通员工实际下载并比对四包哈希 | 待实施 |
 | V372-Z | 集中复核与候选交付 | 全部实施卡 | Claude Opus · high | GPT-6.1 Sol · high | 报告候选、门检及现场状态，等待发布决定 | 待实施 |
 
