@@ -115,10 +115,11 @@ def test_logs_do_not_contain_text_names_amounts_or_key(db_sessionmaker, alice, l
     monkeypatch.setattr(service, "build_outbound", leaky)
     r = c.post(url(tid2, "runs"), headers=h)
     assert (r.status_code, r.json()["code"]) == (409, "OUTBOUND_BLOCKED")
-    real_recheck = service.recheck
-    monkeypatch.setattr(service, "recheck", lambda *a, **k: [])
-    assert confirm_and_review(c, h, db_sessionmaker, tid2)["status"] == "blocked"
-    monkeypatch.setattr(service, "recheck", real_recheck)
+    # 预检任务已有待处理记录，同样的外发内容会再次被拦。用新任务验证最终网关的日志。
+    gateway_task = upload_and_parse(c, h, db_sessionmaker, basic, allow_duplicate=True)
+    with monkeypatch.context() as worker_only:
+        worker_only.setattr(service, "recheck", lambda *a, **k: [])
+        assert confirm_and_review(c, h, db_sessionmaker, gateway_task)["status"] == "blocked"
     monkeypatch.setattr(service, "build_outbound", original)
 
     # 3. 模型服务出错（HTTP 500，重试后失败）与输出无法解析

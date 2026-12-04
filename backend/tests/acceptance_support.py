@@ -143,9 +143,12 @@ def url(task_id, suffix: str) -> str:
     return f"{API_PREFIX}/tasks/{task_id}/{suffix}"
 
 
-def upload_and_parse(c, h, db_sessionmaker, sample: Sample, *, source: str = "outgoing") -> uuid.UUID:
-    r = c.post(f"{API_PREFIX}/tasks", headers=h,
-               data={"stance": sample.stance, "source": source, "policy": "ai", "main_index": "0"},
+def upload_and_parse(c, h, db_sessionmaker, sample: Sample, *, source: str = "outgoing",
+                     allow_duplicate: bool = False) -> uuid.UUID:
+    data = {"stance": sample.stance, "source": source, "policy": "ai", "main_index": "0"}
+    if allow_duplicate:
+        data["allow_duplicate"] = "true"
+    r = c.post(f"{API_PREFIX}/tasks", headers=h, data=data,
                files=[("files", (sample.name, sample.data, "application/octet-stream"))])
     assert r.status_code == 201, r.text
     task_id = uuid.UUID(r.json()["id"])

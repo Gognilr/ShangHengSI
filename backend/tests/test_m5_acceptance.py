@@ -18,6 +18,7 @@ from app.main import API_PREFIX
 from app.parsing.model import with_clause_no
 from app.redaction.engine import load_redaction_map
 from app.redaction.restore import restore
+from app.redaction.tables import is_docx_table, table_cell
 from app.review import service
 from app.security.crypto import decrypt_text
 from tests.acceptance_support import (
@@ -34,6 +35,15 @@ from tests.review_support import configure_model, env, llm  # noqa: F401
 pytestmark = pytest.mark.usefixtures("env")
 REQ_LINE = re.compile(r"^\[([A-Z]{1,2}-\d+|CO-\d+|NOTE)\]", re.MULTILINE)
 DOC_LINE = re.compile(r"^\[(F\d+-[^\]]+)\] ?(.*)$", re.MULTILINE)
+
+
+def _source_quote(loc: str, line: str) -> str:
+    # DOCX 单元格的表头说明跟在脱敏正文之后，模拟模型只从原格正文摘引。
+    cell = table_cell(loc)
+    if cell is None or not is_docx_table(cell[0]):
+        return line
+    _, col, row = cell
+    return line.rsplit(f" 【第 {row} 行第 {col} 列", 1)[0]
 
 
 def test_all_samples_verified_locations_coverage_and_requirement_identity(db_sessionmaker, make_user, login, llm, monkeypatch):
@@ -53,7 +63,7 @@ def test_all_samples_verified_locations_coverage_and_requirement_identity(db_ses
         text = body["messages"][1]["content"].split("<document>", 1)[1].split("</document>", 1)[0]
         out["findings"] = [dict(
             title=f"虚构定位检查 {loc}", category="商务", severity="中",
-            req_ids=[out["requirement_results"][0]["req_id"]], locs=[loc], quote=line,
+            req_ids=[out["requirement_results"][0]["req_id"]], locs=[loc], quote=_source_quote(loc, line),
             missing=False, problem="虚构测试条目，用于核对定位。",
         ) for loc, line in DOC_LINE.findall(text) if line.strip()]
         payload["choices"][0]["message"]["content"] = json.dumps(out, ensure_ascii=False)
@@ -102,7 +112,7 @@ def test_all_samples_verified_locations_coverage_and_requirement_identity(db_ses
             api_findings = {str(f["id"]): f for f in detail["findings"]}
             assert len(findings) == len(wire_lines) > 0, sample.name
             for finding in findings:
-                assert finding.cite_status == "verified" and finding.locs
+                assert finding.cite_status == "verified" and finding.locs, (sample.name, finding.locs)
                 first = finding.locs[0]
                 assert first in nodes, (sample.name, first)
                 if first in summaries and finding.title.endswith(summaries[first][0]):
