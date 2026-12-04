@@ -49,11 +49,37 @@ http://{$SITE_ADDRESS:localhost} {
 		}
 		reverse_proxy app:8000
 	}
+	handle /api/v1/invoice/windows-client {
+		root * /srv/downloads/windows
+		rewrite * /version.json
+		header Cache-Control "no-store"
+		file_server
+	}
 	handle /api/* {
 		request_body {
 			max_size 320MB
 		}
 		reverse_proxy app:8000
+	}
+
+	# 固定包名只提供正式四包，缺失时直接返回 404，不进入单页应用。
+	@windows_packages path /downloads/windows/ShanghengInvoice-x64-setup.exe /downloads/windows/ShanghengInvoice-x64-portable.zip /downloads/windows/ShanghengInvoice-x64-ocr-setup.exe /downloads/windows/ShanghengInvoice-x64-ocr-portable.zip
+	handle @windows_packages {
+		uri strip_prefix /downloads/windows
+		root * /srv/downloads/windows
+		@windows_file file {path}
+		handle @windows_file {
+			header Content-Disposition attachment
+			header Cache-Control "no-store"
+			file_server
+		}
+		handle {
+			respond "安装包不存在" 404
+		}
+	}
+	@windows_path path /downloads/windows /downloads/windows/*
+	handle @windows_path {
+		respond "安装包不存在" 404
 	}
 
 	# 前端静态文件（frontend/Dockerfile 构建进镜像的 /srv/frontend）；单页应用，找不到的路径回到 index.html

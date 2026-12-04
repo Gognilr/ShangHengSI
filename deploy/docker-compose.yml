@@ -198,6 +198,7 @@ services:
       - "${HTTPS_PORT:-443}:443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./downloads/windows:/srv/downloads/windows:ro
       - ./caddy:/etc/caddy/fragments:ro
       - ./secrets/ca:/run/site-ca:ro
       - ./certs:/etc/caddy/certs:ro

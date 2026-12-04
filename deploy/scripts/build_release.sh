@@ -4,22 +4,47 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT/scripts/lib.sh"
 repo="$(cd "$ROOT/.." && pwd)"
 version="${1:-}"
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[1-9][0-9]*)?$ ]] || die '用法：build_release.sh 版本（可带 -rc1） --models 目录 [--out 目录] [--base 上一版发布包目录]'
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[1-9][0-9]*)?$ ]] || die '用法：build_release.sh 版本（可带 -rc1） --models 目录 [--out 目录] [--base 上一版发布包目录] [--windows-release Windows 客户端发布根目录]'
 shift
 out="$repo/release"
-models="" base=""
+models="" base="" windows_release=""
 while [ "$#" -gt 0 ]; do
   [ "$#" -ge 2 ] || die '缺少参数值'
   case "$1" in
     --out) out="$2" ;;
     --models) [ -z "$models" ] || die '模型目录参数重复'; models="$2" ;;
     --base) [ -z "$base" ] || die '基准包参数重复'; base="$2" ;;
+    --windows-release) [ -z "$windows_release" ] || die 'Windows 客户端发布目录参数重复'; windows_release="$2" ;;
     *) die '未知参数' ;;
   esac
   shift 2
 done
 [ -n "$models" ] && [ -d "$models" ] || die '必须提供 --models 离线模型目录'
 require_cmd git docker tar sha256sum
+
+# 只收录原发布清单列名且校验通过的四个企业包，保持安装包字节不变。
+stage_windows_packages() {
+  local release="$1" destination="$2" manifest prefix client_version suffix file stable digest
+  local -a setups=("$release"/windows/ShanghengInvoice_*_x64-setup.exe)
+  manifest="$release/evidence/windows.sha256"
+  [ -f "$manifest" ] && [ "${#setups[@]}" -eq 1 ] && [ -f "${setups[0]}" ] || die 'Windows 客户端发布目录须含标准安装包及 evidence/windows.sha256'
+  prefix="${setups[0]##*/}"
+  client_version="${prefix#ShanghengInvoice_}"
+  client_version="${client_version%_x64-setup.exe}"
+  [[ "$client_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'Windows 客户端版本格式不正确'
+  mkdir -p "$destination"
+  for suffix in '-setup.exe' '_portable.zip' '_ocr-setup.exe' '_ocr-portable.zip'; do
+    file="ShanghengInvoice_${client_version}_x64$suffix"
+    stable="ShanghengInvoice-x64${suffix//_/-}"
+    digest="$(tr -d '\r' < "$manifest" | awk -v file="$file" '$2 == file { print $1 }')"
+    [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]] || die "Windows 客户端校验清单缺少唯一的 SHA-256：$file"
+    [ -f "$release/windows/$file" ] || die "Windows 客户端文件不存在：$file"
+    cp "$release/windows/$file" "$destination/$stable"
+    (cd "$destination" && printf '%s  %s\n' "$digest" "$stable" | sha256sum -c -) || die "Windows 客户端文件校验失败：$file"
+  done
+  printf '{"version":"%s"}\n' "$client_version" > "$destination/version.json"
+}
+
 # 构建机 Python 3.11+（V33-A-01）：以能真正执行为准，Windows 应用商店的占位程序会执行失败而被跳过；PYTHON=命令 可指定。
 py_ok() { "$@" -c 'import sys; sys.exit(sys.version_info < (3, 11))' >/dev/null 2>&1 </dev/null; }
 if [ -n "${PYTHON:-}" ]; then
@@ -133,6 +158,7 @@ cp "$ROOT/scripts/"{lib.sh,install.sh,upgrade.sh,backup_now.sh,restore.sh,rotate
 chmod +x "$package/scripts/"*.sh
 if [ -f "$repo/docs/ops/运维说明.md" ]; then cp "$repo/docs/ops/运维说明.md" "$package/docs/"; else info '警告：M8-04 运维说明尚未生成'; fi
 printf '%s\n' "$version" > "$package/VERSION"
+if [ -n "$windows_release" ]; then stage_windows_packages "$windows_release" "$package/downloads/windows"; fi
 (cd "$package" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS && sha256sum -c SHA256SUMS)
 # M8-05：归档内属主统一为 root，避免以 root 解包时保留开发机的 uid（脚本会以 root 执行）。
 tar -czf "$package.tar.gz" --owner=0 --group=0 --numeric-owner -C "$out" "$package_name"
