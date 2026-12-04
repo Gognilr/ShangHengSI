@@ -172,7 +172,8 @@ def review_items(db: Session, task_id: uuid.UUID, messages, reasons) -> list[dic
             if span:
                 category = "CUSTOM" if reason.category == "MAP" else _USER_CATEGORY.get(reason.category)
                 item.update(char_start=span[0], char_end=span[1], replace_category=category,
-                            action="locate_and_replace" if category and span[1] - span[0] >= engine.MANUAL_MIN else "edit_source",
+                            action="locate_and_replace" if category and
+                            engine.MANUAL_MIN <= span[1] - span[0] <= engine.MANUAL_MAX else "edit_source",
                             keepable=reason.category in KEEPABLE)
         items.append(item)
     return items
@@ -185,7 +186,7 @@ class ReviewBlocked(AppError):
 
 
 @contextmanager
-def review_submission(db: Session, task: Task):
+def review_submission(db: Session, task: Task, *, check_only: bool = False):
     """外层任务锁横跨保存点回滚，拦截记录与业务写入使用不同的提交路径。"""
     task = db.scalar(select(Task).where(Task.id == task.id).with_for_update()
                      .execution_options(populate_existing=True))
@@ -193,8 +194,10 @@ def review_submission(db: Session, task: Task):
         raise NotFoundError("TASK_NOT_FOUND", "任务不存在")
     version = task.material_version
     try:
-        with db.begin_nested():
+        with db.begin_nested() as pending:
             yield task
+            if check_only:
+                pending.rollback()
     except ReviewBlocked as exc:
         if task.outbound_block != exc.record and exc.record["items"]:
             exc.record = {**exc.record, "material_version": version, "recorded_at": utcnow().isoformat()}
@@ -294,12 +297,33 @@ def find_leaks(db: Session, task: Task) -> tuple[list[Leak], int]:
     return leaks, other
 
 
-def keep(db: Session, task: Task, *, loc: str, char_start: int, char_end: int, user_id: uuid.UUID) -> str:
+def current_items(db: Session, task: Task, recorded_at: str, loc: str, start: int, end: int) -> list[dict]:
+    view = review_block_view(db, task)
+    if view is None or view["recorded_at"] != recorded_at:
+        return []
+    return [x for x in view["items"] if x["loc"] == loc and x.get("char_start") == start
+            and x.get("char_end") == end and x.get("text")]
+
+
+def keep(db: Session, task: Task, *, loc: str, char_start: int, char_end: int, user_id: uuid.UUID,
+         recorded_at: str | None = None) -> str:
     """确认这一处可以发送：沿用“保留原文”的豁免（V31Q-51），只豁免重扫，不豁免对照表与金额。返回类别。"""
-    leak = next((x for x in find_leaks(db, task)[0]
-                 if x.loc == loc and x.char_start == char_start and x.char_end == char_end), None)
+    if recorded_at is None:
+        leak = next((x for x in find_leaks(db, task)[0]
+                     if x.loc == loc and x.char_start == char_start and x.char_end == char_end), None)
+    else:
+        item = next((x for x in current_items(db, task, recorded_at, loc, char_start, char_end)
+                     if x["keepable"]), None)
+        leak = Leak(loc, char_start, char_end, item["category"], item["label"], None, item["keepable"],
+                    "", item["text"], "") if item else None
     if leak is None or not leak.keepable:
         raise engine.RedactionInputError(422, "NOT_KEEPABLE", "这一处不能直接发送，请替换为代号")
+    if recorded_at is not None:
+        prev = db.scalars(select(RedactionExclusion.text_enc).where(
+            RedactionExclusion.task_id == task.id, RedactionExclusion.loc == loc,
+            RedactionExclusion.category == leak.category[:10]))
+        if any(crypto.decrypt_text(raw) == leak.text for raw in prev):
+            return leak.category
     db.add(RedactionExclusion(task_id=task.id, loc=loc, text_enc=crypto.encrypt_text(leak.text),
                               category=leak.category[:10], created_by=user_id))
     db.flush()

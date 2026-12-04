@@ -92,12 +92,13 @@ def test_check_does_not_scan_inserted_values():
 
 
 def test_check_marks_use_output_positions():
-    text = "😀[客户_A]、客户A、[金额_9]（=合同总价的 30.0%）、[电话]、F1-T2-R3-C4"
-    checked = check(text, {"[客户_A]": "很长的虚构公司"}, clause=True,
+    text = "😀[客户_A]、客户A、[金额_9]（=合同总价的 30.0%）、[电话]、F1-T2-R3-C4、[地址_1]"
+    checked = check(text, {"[客户_A]": "很长的虚构公司", "[地址_1：中国]": "虚构松林街",
+                           "[地址_1：日本]": "虚构青山街"}, clause=True,
                     locations={"F1-T2-R3-C4": "表格"})
-    assert checked.text == "😀很长的虚构公司、客户A、[金额_9]、[电话]、F1-T2-R3-C4"
+    assert checked.text == "😀很长的虚构公司、客户A、[金额_9]、[电话]、F1-T2-R3-C4、[地址_1]"
     assert (checked.restored, checked.fixed, checked.removed) == (1, 0, 1)
-    assert [m.kind for m in checked.marks] == ["variant", "unknown", "shared", "note"]
+    assert [m.kind for m in checked.marks] == ["variant", "unknown", "shared", "note", "variant"]
     assert all(checked.text[m.start:m.end] == m.raw for m in checked.marks)
     assert all(a.end <= b.start for a, b in zip(checked.marks, checked.marks[1:]))
 

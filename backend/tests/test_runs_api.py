@@ -44,7 +44,7 @@ def test_return_integrity_marks(alice, ready_task, llm, db_sessionmaker):
         output = json.loads(payload['choices'][0]['message']['content'])
         output['doc_summary'] = '摘要[客户_C]'
         output['findings'][0].update(problem='客户A与[Customer_A]，见F1-P1和[客户_C]。',
-                                     suggested_text='[客户_A]应付款（=合同总价的 30.0%），联系[电话]。')
+                                     suggested_text='[客户_A]应付款（=合同总价的 30.0%），联系[电话]并核对[客户_C]。')
         payload['choices'][0]['message']['content'] = json.dumps(output, ensure_ascii=False)
         return httpx.Response(status, json=payload)
     llm(handler=handler)
@@ -54,8 +54,9 @@ def test_return_integrity_marks(alice, ready_task, llm, db_sessionmaker):
     finding = data['findings'][0]
     assert REAL_BUYER_NAME in finding['problem'] and '销售合同.docx F1-P1' in finding['problem']
     assert [finding['problem'][m['start']:m['end']] for m in finding['marks']['problem']] == ['客户A', '[客户_C]']
-    assert finding['unresolved'] == 3 and '合同总价的' not in finding['suggested_text']
-    assert finding['marks']['suggested_text'][0]['kind'] == 'shared'
+    assert finding['unresolved'] == 4 and '合同总价的' not in finding['suggested_text']
+    assert [mark['kind'] for mark in finding['marks']['suggested_text']] == ['shared', 'unknown']
+    assert REAL_BUYER_NAME in finding['suggested_text']
     assert data['doc_summary_marks'] == [{'start': 2, 'end': 8, 'kind': 'unknown'}]
     assert data['restore_stats']['restored'] >= 1
     assert data['restore_stats']['marked'] >= 4
@@ -307,6 +308,7 @@ def test_409_outbound_blocked_names_category_and_position_only(db_sessionmaker, 
     phone = next(item for item in refreshed["items"] if item["category"] == "PHONE")
     assert (phone["loc"], phone["text"], phone["action"]) == ("F1-P2", "13800138000", "locate_and_replace")
     assert post_run(c, h, task.id).json()["outbound_block"] == block
+    assert c.post(url, headers=h, json={}).json()["outbound_block"] == block
     with db_sessionmaker() as db:
         assert db.get(Task, task.id).status == "awaiting_confirm"
         assert not db.scalar(select(TaskFile.confirmed_at).where(TaskFile.task_id == task.id))
@@ -314,8 +316,12 @@ def test_409_outbound_blocked_names_category_and_position_only(db_sessionmaker, 
     assert requests == [] and count(db_sessionmaker, LlmCall) == 0  # 预检不产生外发记录
     assert count(db_sessionmaker, RedactionTerm) == 0  # 预检拦截时不写入已记住的名称（Q-73 ①）
     assert c.post(f"{API_PREFIX}/tasks/{task.id}/redaction/manual", headers=h,
-                  json={**{key: phone[key] for key in ("loc", "char_start", "char_end")}, "category": "IM"}).status_code == 200
+                  json={**{key: phone[key] for key in ("loc", "char_start", "char_end")}, "category": "IM",
+                        "block_recorded_at": block["recorded_at"]}).status_code == 200
     assert c.get(url).json()["material_changed"] is True
+    assert c.post(url, headers=h, json={}).json() == {"passed": True}
+    assert c.get(url).json()["recorded_at"] == block["recorded_at"]
+    assert count(db_sessionmaker, ReviewRun) == count(db_sessionmaker, Job) == count(db_sessionmaker, LlmCall) == 0
     assert post_run(c, h, task.id).status_code == 201
     assert c.get(url).json() is None
 

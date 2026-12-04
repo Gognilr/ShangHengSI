@@ -169,6 +169,10 @@ def test_draft_adopt_and_export_mainline(files_dir, model, make_user, login, db_
     # 别的问题的消息不能挂到这个问题上
     assert c.put(f"{API_PREFIX}/findings/{b}/draft", headers=h,
                  json={"text": "x", "message_id": shown["id"]}).status_code == 404
+    undecided = c.put(f"{API_PREFIX}/findings/{a}/draft", headers=h,
+                      json={"text": "由[[ORG_9]]承担全部责任。", "message_id": shown["id"]})
+    assert (undecided.status_code, undecided.json()["code"]) == (422, "CLAUSE_NEEDS_REVIEW")
+    assert c.get(f"{API_PREFIX}/runs/{rid}").json()["findings"][0]["discussed_text"] == draft
     # 第二个问题：手工整理的稿里有未知代号，界面标出，导出降为批注
     r = c.put(f"{API_PREFIX}/findings/{b}/draft", headers=h, json={"text": "由[[ORG_9]]承担全部责任。"})
     assert r.status_code == 200 and r.json()["unresolved"] == 1
@@ -178,7 +182,9 @@ def test_draft_adopt_and_export_mainline(files_dir, model, make_user, login, db_
     r = c.get(f"{API_PREFIX}/runs/{rid}/annotated", params={"file_seq": 1})
     assert r.status_code == 200, r.text
     import io, zipfile
-    comments = zipfile.ZipFile(io.BytesIO(r.content)).read("word/comments.xml").decode()
+    with zipfile.ZipFile(io.BytesIO(r.content)) as archive:
+        comments = archive.read("word/comments.xml").decode()
+        assert "[[ORG_9]]" not in archive.read("word/document.xml").decode()
     assert f"{BUYER}应在十日内付款。" in comments  # 批注写所选的讨论修改稿（已还原）
     # 改回原审核建议：原 suggested_text 未被覆盖
     r = c.patch(f"{API_PREFIX}/findings/{a}", headers=h, json={"use_discussed": False})

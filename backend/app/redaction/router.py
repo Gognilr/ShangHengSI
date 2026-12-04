@@ -110,12 +110,17 @@ class ManualRedaction(BaseModel):
     char_end: StrictInt
     category: UserCategory
     remember: StrictBool = False
+    block_recorded_at: str | None = None
 
 
 class RevokeRedaction(BaseModel):
     loc: str = Field(min_length=1, max_length=64)
     char_start: StrictInt
     char_end: StrictInt
+
+
+class KeepLeak(RevokeRedaction):
+    block_recorded_at: str | None = None
 
 
 class AdjustRedaction(RevokeRedaction):
@@ -169,15 +174,21 @@ def get_parties(task: Task = Depends(owned_party_task), db: DbSession = Depends(
     return _party_list(db, task)
 
 
-def _lock_awaiting(db: DbSession, task: Task, *, party: bool = False) -> Task:
+def _lock_awaiting(db: DbSession, task: Task, *, party: bool = False, review_block: bool = False) -> Task:
     """与确认发送共用任务行锁，等待后重读状态，防止已开始审核时继续修改。"""
     locked = db.scalar(select(Task).where(Task.id == task.id).with_for_update()
                        .execution_options(populate_existing=True))
     if locked is None:
         raise NotFoundError("TASK_NOT_FOUND", "任务不存在")
-    if locked.status != "awaiting_confirm" and not (party and locked.kind == "assistant" and locked.purpose == "chat"
-                                                     and locked.status == "active"):
+    session_review = locked.kind == "assistant" and locked.purpose == "chat"
+    if locked.status != "awaiting_confirm" and not (
+        (party or review_block) and session_review and locked.status == "active"
+    ):
         raise AppError(409, "TASK_STATE_CONFLICT", "当前任务状态不允许修改")
+    if session_review and review_block:
+        from app.assistant.service import REVIEW_BUSY, review_active
+        if review_active(db, locked):
+            raise AppError(409, "SESSION_BUSY", REVIEW_BUSY)
     return locked
 
 
@@ -287,10 +298,19 @@ def decide_suspect(
 
 @router.post("/redaction/manual", response_model=RedactionOut)
 def manual_redaction(
-    body: ManualRedaction, task: Task = Depends(owned_task), db: DbSession = Depends(get_db), user: User = Depends(current_user),
+    body: ManualRedaction, task: Task = Depends(owned_readable_task), db: DbSession = Depends(get_db),
+    user: User = Depends(current_user),
 ) -> RedactionOut:
-    locked = _lock_awaiting(db, task)
+    from app.redaction import leaks
+    if body.block_recorded_at is None:
+        owned_task(str(task.id), user, db)
+    locked = _lock_awaiting(db, task, review_block=body.block_recorded_at is not None)
     try:
+        if body.block_recorded_at is not None:
+            items = leaks.current_items(db, locked, body.block_recorded_at, body.loc, body.char_start, body.char_end)
+            if not any(item["action"] == "locate_and_replace" and item["replace_category"] == body.category
+                       for item in items):
+                raise engine.RedactionInputError(409, "MATERIAL_CHANGED", "拦截位置已变化，请重新复检")
         engine.add_user_term(db, locked, loc=body.loc, char_start=body.char_start, char_end=body.char_end,
                              category=body.category, **({"remember": True, "user_id": user.id} if body.remember else {}))
     except engine.RedactionInputError as exc:
@@ -335,13 +355,15 @@ def get_leaks(task: Task = Depends(owned_task), db: DbSession = Depends(get_db))
 
 
 @router.post("/redaction/leaks/keep", response_model=LeakList)
-def keep_leak(body: RevokeRedaction, task: Task = Depends(owned_task), user: User = Depends(current_user),
+def keep_leak(body: KeepLeak, task: Task = Depends(owned_readable_task), user: User = Depends(current_user),
               db: DbSession = Depends(get_db)) -> LeakList:
     from app.redaction import leaks
-    locked = _lock_awaiting(db, task)
+    if body.block_recorded_at is None:
+        owned_task(str(task.id), user, db)
+    locked = _lock_awaiting(db, task, review_block=body.block_recorded_at is not None)
     try:
         category = leaks.keep(db, locked, loc=body.loc, char_start=body.char_start, char_end=body.char_end,
-                              user_id=user.id)
+                              user_id=user.id, recorded_at=body.block_recorded_at)
     except engine.RedactionInputError as exc:
         db.rollback()
         raise _input_error(exc) from None

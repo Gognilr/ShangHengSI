@@ -316,13 +316,14 @@ def review_input_options(db, ctx, model_id, chunk_chars, file_ids, use_template,
 
 
 def create_run(db: DbSession, task: Task, user: User, ip: str | None, use_template: bool = True,
-               model_id: int | None = None, expected_material_version: int | None = None) -> ReviewRun:
+               model_id: int | None = None, expected_material_version: int | None = None,
+               *, check_only: bool = False) -> ReviewRun | None:
     """POST /tasks/{id}/runs：前置检查 → 预检出口复检 → 建轮次 → 入队 → 任务进入 reviewing。"""
-    with review_submission(db, task) as locked:
-        return _create_run(db, locked, user, ip, use_template, model_id, expected_material_version)
+    with review_submission(db, task, check_only=check_only) as locked:
+        return _create_run(db, locked, user, ip, use_template, model_id, expected_material_version, check_only)
 
 
-def _create_run(db, task, user, ip, use_template, model_id, expected_material_version):
+def _create_run(db, task, user, ip, use_template, model_id, expected_material_version, check_only):
     # 不外发的任务永远不会进入 awaiting_confirm，先判断策略才能给出准确的错误码（A-04）
     if task.policy == "local_only":
         raise _conflict("LOCAL_ONLY", "该任务的外发策略为不外发，不能提交 AI 审核")
@@ -345,7 +346,9 @@ def _create_run(db, task, user, ip, use_template, model_id, expected_material_ve
         raise _conflict("TASK_STATE_CONFLICT", "文件类型尚未识别，不能提交审核")
 
     run = _launch(db, task, user, ip, stance=task.stance, source=task.source, user_note=task.user_note_redacted,
-                  main_doc_type=main.doc_type, model_id=model_id, use_template=use_template)
+                  main_doc_type=main.doc_type, model_id=model_id, use_template=use_template, check_only=check_only)
+    if check_only:
+        return None
     task.status = "reviewing"
     for file in db.scalars(select(TaskFile).where(TaskFile.task_id == task.id, TaskFile.confirmed_at.is_(None))):
         file.confirmed_at = task.last_activity_at
@@ -373,13 +376,14 @@ def session_review_active(db: DbSession, task_id: uuid.UUID) -> bool:
                                                 ReviewRun.status.in_(("queued", "running"))))))
 
 
-def create_session_run(db: DbSession, task: Task, user: User, ip: str | None, body: SessionRunIn) -> ReviewRun:
+def create_session_run(db: DbSession, task: Task, user: User, ip: str | None, body: SessionRunIn,
+                       *, check_only: bool = False) -> ReviewRun | None:
     """会话发起审核：复用审核任务的预检与入队；会话状态保持 active / awaiting_confirm，不重复确认文件。"""
-    with review_submission(db, task) as locked:
-        return _create_session_run(db, locked, user, ip, body)
+    with review_submission(db, task, check_only=check_only) as locked:
+        return _create_session_run(db, locked, user, ip, body, check_only)
 
 
-def _create_session_run(db, task, user, ip, body):
+def _create_session_run(db, task, user, ip, body, check_only):
     from app.assistant import service as assistant
     from app.assistant.prompt import selected_files
     from app.db.models import AssistantMessage
@@ -445,13 +449,13 @@ def _create_session_run(db, task, user, ip, body):
         file_ids = [str(main.id)]
     run = _launch(db, task, user, ip, stance=body.stance, source=body.source, user_note=task.user_note_redacted,
                   main_doc_type=main.doc_type, model_id=body.model_id, use_template=body.use_template,
-                  file_ids=file_ids, delta=plan)
+                  file_ids=file_ids, delta=plan, check_only=check_only)
     return run
 
 
 def _launch(db: DbSession, task: Task, user: User, ip: str | None, *, stance: str, source: str,
             user_note: str | None, main_doc_type: str, model_id: int | None, use_template: bool,
-            file_ids: list[str] | None = None, delta=None) -> ReviewRun:
+            file_ids: list[str] | None = None, delta=None, check_only: bool = False) -> ReviewRun | None:
     """审核任务与会话共用：模型与上限 → 预检出口复检 → 记住名称 → 建轮次 → 入队（不提交，不改任务状态）。"""
     from app.redaction import engine as redaction_engine
     model = select_model(db, model_id, "review")
@@ -506,6 +510,8 @@ def _launch(db: DbSession, task: Task, user: User, ip: str | None, *, stance: st
             sent_calls=0, sent_requests=[], run_id=None,
             message=f"{gateway.MESSAGES['BLOCKED']}（{describe_reasons(reasons)}）",
             items=review_items(db, task.id, messages, reasons)))
+    if check_only:
+        return None
     # 9.10：预检通过后写入已记住的名称，与轮次创建同一事务；预检拦截时不写入（Q-73 ①）
     learn_confirmed_names(db, task, user.id)
     from app.redaction.keep_terms import remember
@@ -861,6 +867,11 @@ def save_draft(db: DbSession, finding: Finding, user: User, body: DraftIn) -> Fi
         finding.discussed_message_id = body.message_id
         finding.discussed_at = utcnow()
         finding.use_discussed = True  # 刚保存的讨论稿默认作为采纳来源，可在问题卡改回原审核建议
+        if body.message_id is not None:
+            view = _View(db, task.id, db.get(ReviewRun, finding.run_id))
+            checked = view.checked(result.text, clause=True, loc=finding.locs[0] if finding.locs else None)
+            if any(mark.kind != "variant" or checked.text[mark.start:mark.end] == mark.raw for mark in checked.marks):
+                raise AppError(422, "CLAUSE_NEEDS_REVIEW", "建议条文仍有待核对的代号，请核对修改后再使用")
     finding.updated_by = user.id
     finding.updated_at = utcnow()
     task.last_activity_at = utcnow()

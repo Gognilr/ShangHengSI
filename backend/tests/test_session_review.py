@@ -189,6 +189,10 @@ def test_review_entry_can_be_reopened_and_confirmed_atomically(files_dir, model,
     assert blocked["files"][0]["confirmed_at"] is None and _job(db_sessionmaker, "review", tid) is None
 
     monkeypatch.setattr(review_service, "recheck", original)
+    recheck = c.post(path + "/runs/outbound-block", headers=h, json=body)
+    assert recheck.status_code == 200 and recheck.json() == {"passed": True}
+    assert c.get(path).json()["files"][0]["confirmed_at"] is None
+    assert c.get(path + "/runs").json()["items"] == [] and _job(db_sessionmaker, "review", tid) is None
     r = c.post(path + "/runs", headers=h, json=body)
     assert r.status_code == 201 and r.json()["status"] == "queued", r.text
     assert c.post(path + "/runs", headers=h, json=body).status_code == 409

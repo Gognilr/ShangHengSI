@@ -144,6 +144,27 @@ def session_outbound_block(response: Response, task: Task = Depends(_owned_sessi
     return review_block_view(db, task)
 
 
+@router.post("/tasks/{id}/runs/outbound-block", dependencies=[Depends(_review)])
+def recheck_task_run(body: RunIn, task: Task = Depends(owned_task), user: User = Depends(current_user),
+                     db: DbSession = Depends(get_db)):
+    try:
+        service.create_run(db, task, user, None, body.use_template, body.model_id,
+                           body.expected_material_version, check_only=True)
+    except ReviewBlocked as exc:
+        return _blocked_response(exc)
+    return {"passed": True}
+
+
+@router.post("/assistant/sessions/{id}/runs/outbound-block", dependencies=[Depends(_review)])
+def recheck_session_run(body: service.SessionRunIn, task: Task = Depends(_owned_session),
+                        user: User = Depends(current_user), db: DbSession = Depends(get_db)):
+    try:
+        service.create_session_run(db, task, user, None, body, check_only=True)
+    except ReviewBlocked as exc:
+        return _blocked_response(exc)
+    return {"passed": True}
+
+
 @router.get("/assistant/sessions/{id}/runs", response_model=RunList)
 def list_session_runs(task: Task = Depends(_owned_session), db: DbSession = Depends(get_db)) -> RunList:
     return service.list_runs(db, task)
