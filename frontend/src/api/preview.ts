@@ -27,6 +27,25 @@ export interface PreviewNode {
 export interface PreviewNodes {
   text_available: boolean
   items: PreviewNode[]
+  material_version?: number
+  docx_grid?: { version: number; tables: DocxGridTable[] } | null
+  docx_grid_notices?: string[]
+}
+
+export interface DocxGridCell {
+  loc: string
+  row: number
+  column: number
+  col_span: number
+  row_span: number
+  merge_master_loc: string | null
+}
+
+export interface DocxGridTable {
+  loc: string
+  parent_loc: string | null
+  column_count: number
+  rows: { row: number; grid_before: number; grid_after: number; cells: DocxGridCell[] }[]
 }
 
 export interface OcrCorrection { text: string; expected_material_version: number }
@@ -36,6 +55,7 @@ export const previewApi = {
     http.patch<{ material_version: number }>(`/tasks/${id}/files/${fid}/ocr/${encodeURIComponent(loc)}`, body),
   nodes: (taskId: string, fileId: string) =>
     http.get<PreviewNodes>(`/tasks/${taskId}/files/${fileId}/nodes`),
+  reparse: (taskId: string) => http.post<{ id: string }>(`/tasks/${taskId}/reparse`),
   /** 原件字节（仅 PDF、JPG、PNG）；先取 Blob，不把地址直接交给 pdfjs 或 img。 */
   raw: (taskId: string, fileId: string) => http.getBlob(`/tasks/${taskId}/files/${fileId}/raw`),
 }

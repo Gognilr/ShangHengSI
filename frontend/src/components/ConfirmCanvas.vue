@@ -4,7 +4,8 @@ const PART_LABELS: Record<string, string> = { header: '页眉', footer: '页脚'
 import SiNotice from '@/components/ui/SiNotice.vue'
 import { computed, h, nextTick, onBeforeUnmount, reactive, ref, watch, type FunctionalComponent, type VNode } from 'vue'
 import { ApiError } from '@/api/http'
-import { previewApi, type OcrCorrection, type PreviewNode, type PreviewNodes } from '@/api/preview'
+import { previewApi, type DocxGridTable, type OcrCorrection, type PreviewNode, type PreviewNodes } from '@/api/preview'
+import { useRouter } from 'vue-router'
 import type { ManualInput, RedactionItemPos, Suspect, SuspectCategory, UserCategory } from '@/api/redaction'
 import type { TaskFile } from '@/api/tasks'
 import type { DiffChange, DiffResult } from '@/api/assistant'
@@ -70,11 +71,12 @@ const emit = defineEmits<{
 }>()
 
 const fx = useFx()
+const router = useRouter()
 const categoryOptions = toOptions(MANUAL_CATEGORY_OPTIONS)
 const FOLD_LIMIT = 800
 
 // ---- 文件页签与节点 ----
-interface FileState { loading: boolean; error: string; available: boolean; nodes: PreviewNode[] }
+interface FileState { loading: boolean; error: string; available: boolean; nodes: PreviewNode[]; grid?: PreviewNodes['docx_grid']; notices?: string[] }
 const states = reactive<Record<string, FileState>>({})
 // 已被下一稿取代的文件排在最后，默认打开最新一稿（V35-D-02）
 const supersededIds = computed(() => new Set(props.files.map(f => f.prev_file_id).filter(Boolean)))
@@ -82,6 +84,23 @@ const sortedFiles = computed(() => [...props.files].sort((a, b) => Number(supers
   || Number(b.is_main) - Number(a.is_main) || a.seq - b.seq))
 const activeId = ref('')
 const active = computed(() => states[activeId.value])
+const reparsing = ref(false)
+const reparseError = ref('')
+const canReparse = computed(() => !props.nodeLoader && active.value?.available && active.value.grid === null
+  && !!active.value.notices?.includes('旧版解析，合并关系未知'))
+
+async function reparse() {
+  reparsing.value = true
+  reparseError.value = ''
+  try {
+    const result = await previewApi.reparse(props.taskId)
+    await router.push({ name: 'review-new', query: { task: result.id } })
+  } catch (e) {
+    reparseError.value = e instanceof ApiError ? e.message : '暂时无法重新读取，请稍后再试。'
+  } finally {
+    reparsing.value = false
+  }
+}
 const lastFileId = computed(() => sortedFiles.value[sortedFiles.value.length - 1]?.id ?? '')
 // reveal：揭幕滑块（二版 6.7），确认页的默认视图，取代“原文 / 模型将看到的”二选一；结果页仍是原文 / 模型看到的
 type View = 'orig' | 'ai' | 'raw' | 'diff' | 'reveal'
@@ -240,6 +259,8 @@ async function loadFile(id: string) {
     const res = await (props.nodeLoader ?? previewApi.nodes)(props.taskId, id)
     st.available = res.text_available
     st.nodes = res.items.filter(n => n.text)
+    st.grid = res.docx_grid
+    st.notices = res.docx_grid_notices
   } catch (e) {
     st.error = e instanceof ApiError ? e.message : '加载失败，请重试'
   } finally { st.loading = false }
@@ -276,6 +297,7 @@ type Block =
   | { t: 'node'; nv: NodeView }
   | { t: 'para'; nvs: NodeView[] }
   | { t: 'table'; key: string; rows: { r: number; cells: NodeView[] }[] }
+  | { t: 'grid'; table: DocxGridTable; cells: Map<string, NodeView> }
   | { t: 'fold'; id: string; n: number }
   | { t: 'gone'; changes: DiffChange[] }
 
@@ -340,6 +362,17 @@ function cellPos(n: PreviewNode): { key: string; r: number; c: number } | null {
   return null
 }
 
+function cellsWithGaps(cells: NodeView[]) {
+  const positioned = cells.map(cell => ({ cell, column: cellPos(cell.node)!.c }))
+    .sort((a, b) => a.column - b.column)
+  let previous = 0
+  return positioned.map(({ cell, column }) => {
+    const gap = Math.max(0, column - previous - 1)
+    previous = column
+    return { cell, gap }
+  })
+}
+
 const unfolded = ref(new Set<string>())
 const annByLoc = computed(() => {
   const m = new Map<string, CanvasAnnotation[]>()
@@ -363,6 +396,22 @@ function annotate(nv: NodeView): NodeView {
 const noteNode = computed<PreviewNode | null>(() => props.note
   ? { loc: 'NOTE', kind: 'note', part: 'body', text: props.note, clause_no: null, page: null, bbox: null, sheet: null, cell_ref: null, ocr_conf: null, parent_loc: null } : null)
 
+const wordGrid = computed(() => {
+  const grid = active.value?.grid
+  const roots: DocxGridTable[] = []
+  const children = new Map<string, DocxGridTable[]>()
+  const rootByCell = new Map<string, DocxGridTable>()
+  for (const table of grid?.version === 1 ? grid.tables : []) {
+    const parent = table.parent_loc
+    const root = parent ? rootByCell.get(parent) : table
+    if (!root) continue
+    if (parent) children.set(parent, [...children.get(parent) ?? [], table])
+    else roots.push(table)
+    for (const row of table.rows) for (const cell of row.cells) rootByCell.set(cell.loc, root)
+  }
+  return { roots, children, rootByCell }
+})
+
 const blocks = computed<Block[]>(() => {
   const st = active.value
   if (!st || !st.available) return []
@@ -371,12 +420,31 @@ const blocks = computed<Block[]>(() => {
   const flat: Block[] = []
   const diffing = view.value === 'diff'
   const { byLoc, before, after } = diffMaps.value
+  const { roots, rootByCell } = wordGrid.value
+  const grids = new Map<DocxGridTable, Extract<Block, { t: 'grid' }>>()
+  let nextRoot = 0
+  const appendGrid = () => {
+    const table = roots[nextRoot++]!
+    const block = { t: 'grid' as const, table, cells: new Map<string, NodeView>() }
+    grids.set(table, block)
+    flat.push(block)
+  }
   let stash: DiffChange[] = []  // 表格中间的整段删除：等表格结束再单列，不把表格拆开
   const flush = () => { if (stash.length) { flat.push({ t: 'gone', changes: stash }); stash = [] } }
   for (const node of nodes) {
     const segs = buildSegs(node.loc, node.text ?? '', counter)
     const base: NodeView = { node, segs, changed: segs.some(s => s.k !== 'plain') }
     const nv = diffing ? { ...base, changed: false, diff: byLoc.get(node.loc) } : isResult.value ? annotate(base) : base
+    const root = rootByCell.get(node.loc)
+    if (root) {
+      if (!grids.has(root)) {
+        flush()
+        while (!grids.has(root)) appendGrid()
+      }
+      grids.get(root)!.cells.set(node.loc, nv)
+      if (diffing) stash.push(...before.get(node.loc) ?? [], ...after.get(node.loc) ?? [])
+      continue
+    }
     const pos = cellPos(node)
     const last = flat[flat.length - 1]
     const inTable = !!pos && last?.t === 'table' && last.key === pos.key
@@ -398,11 +466,12 @@ const blocks = computed<Block[]>(() => {
     if (tail) stash.push(...tail)
   }
   flush()
+  while (nextRoot < roots.length) appendGrid()
   if (nodes.length <= FOLD_LIMIT || unfolded.value.has(activeId.value)) return flat
   // 长文档：只显示有替换或保留文字的块，其余折叠
   // 结果页另外保留有问题标注或本地校验位置的块
   const keep = (nv: NodeView) => nv.changed || !!nv.tags || !!nv.local || !!nv.diff
-  const changed = (b: Block) => b.t === 'node' ? keep(b.nv) : b.t === 'para' ? b.nvs.some(keep) : b.t === 'table' ? b.rows.some(r => r.cells.some(keep)) : b.t === 'gone'
+  const changed = (b: Block) => b.t === 'node' ? keep(b.nv) : b.t === 'para' ? b.nvs.some(keep) : b.t === 'table' ? b.rows.some(r => r.cells.some(keep)) : b.t === 'grid' || b.t === 'gone'
   const out: Block[] = []
   let run = 0
   let runId = ''
@@ -451,6 +520,31 @@ const layers = computed(() => view.value === 'reveal' ? ['r', 'c'] as const : ['
 const lyr = (layer: 'r' | 'c' | 'n') => layer === 'n' ? undefined : layer
 /** 定位、划选只认原文层：代号层不带 data-node */
 const dn = (layer: 'r' | 'c' | 'n', loc: string) => layer === 'c' ? undefined : loc
+const WordGrid: FunctionalComponent<{ table: DocxGridTable; cells: Map<string, NodeView>; layer: 'r' | 'c' | 'n' }> =
+  ({ table, cells, layer }, { slots }) => {
+    const renderTable = (grid: DocxGridTable): VNode => h('table', { class: 'tbl', 'data-table': grid.loc }, [
+      h('tbody', grid.rows.map(row => {
+        const rendered: VNode[] = []
+        let column = 1
+        for (const cell of row.cells) {
+          if (cell.column > column) rendered.push(h('td', { colspan: cell.column - column }))
+          column = cell.column + cell.col_span
+          if (cell.merge_master_loc) continue
+          const nv = cells.get(cell.loc)
+          rendered.push(h('td', {
+            key: cell.loc, rowspan: cell.row_span, colspan: cell.col_span,
+            'data-node': dn(layer, cell.loc), class: nv && nodeClass(nv),
+            'data-fid': nv?.bar ? nv.tags?.[0]?.id : undefined,
+          }, [...(nv ? slots.default?.({ nv }) ?? [] : []),
+            ...(wordGrid.value.children.get(cell.loc) ?? []).map(renderTable)]))
+        }
+        if (column <= grid.column_count) rendered.push(h('td', { colspan: grid.column_count - column + 1 }))
+        return h('tr', { key: row.row }, rendered)
+      })),
+    ])
+    return renderTable(table)
+  }
+WordGrid.props = ['table', 'cells', 'layer']
 /** 发言人：原文层写名字，模型视图写代号；揭幕滑块两层叠在同一格，换行一致 */
 const SpeakerName: FunctionalComponent<{ node: PreviewNode; layer: 'r' | 'c' | 'n' }> = ({ node, layer }) => {
   const code = node.speaker_code, coded = !!code?.startsWith('[[')
@@ -867,6 +961,14 @@ defineExpose({ locate, switchFile, toggleView, cancel, showDiff, reloadActive })
     <div v-else v-show="!ocrDraft" class="stage-wrap">
     <span v-if="restoring" class="sweep" :style="{ '--h': `${sweepH}px` }" aria-hidden="true" />
     <div ref="scroller" v-loading="active?.loading || (view === 'diff' && activeDiff?.loading)" class="stage si-stage" :class="{ 'with-spectrum': isResult || view === 'diff' }" @scroll.passive="onStageScroll">
+      <div v-if="active?.notices?.length" class="grid-notices">
+        <SiNotice v-for="notice in active.notices" :key="notice" :title="notice" type="warning" :closable="false" />
+        <template v-if="canReparse">
+          <p class="hint">重新读取会新建审核任务，已有审核记录保留在原任务中。</p>
+          <el-button size="small" :loading="reparsing" @click="reparse">重新读取原件</el-button>
+        </template>
+        <SiNotice v-if="reparseError" :title="reparseError" type="error" :closable="false" />
+      </div>
       <SiNotice v-if="active?.error" type="error" :closable="false" :title="active.error" />
       <EmptyState v-else-if="active && !active.loading && !active.available" illus="stack" tone="neutral" title="原文已按保留期清理" description="原件已按保留期限删除，这里不再显示原文。" />
       <SiNotice v-else-if="view === 'diff' && activeDiff?.error" type="error" :closable="false" :title="activeDiff.error" />
@@ -896,10 +998,18 @@ defineExpose({ locate, switchFile, toggleView, cancel, showDiff, reloadActive })
             <div class="utterance-meta"><SpeakerName :node="b.nvs[0]!.node" :layer="layer" /> · {{ stamp(b.nvs[0]!.node.t_start_ms ?? 0) }}</div>
             <span v-for="nv in b.nvs" :key="nv.node.loc" class="sent" :data-node="dn(layer, nv.node.loc)" :class="nodeClass(nv)"><NodeText :nv="nv" :ai="view === 'ai'" :sel-id="selectedSuspectId" :sel-ph="selectedPlaceholder" :sel-fid="selectedFindingId" :layer="lyr(layer)" :kf="kindFilter" /></span>
           </div>
+          <div v-else-if="b.t === 'grid'" class="word-grid">
+            <WordGrid :table="b.table" :cells="b.cells" :layer="layer" v-slot="{ nv }">
+              <DiffText v-if="nv.diff" :c="nv.diff" />
+              <NodeText v-else :nv="nv" :ai="view === 'ai'" :sel-id="selectedSuspectId" :sel-ph="selectedPlaceholder" :sel-fid="selectedFindingId" :layer="lyr(layer)" :kf="kindFilter" />
+            </WordGrid>
+          </div>
           <table v-else-if="b.t === 'table'" class="tbl">
-            <tbody><tr v-for="row in b.rows" :key="row.r"><td v-for="c in row.cells" :key="c.node.loc" :data-node="dn(layer, c.node.loc)" :class="[nodeClass(c), { 'ocr-picked': pickedOcr === c.node.loc, 'ocr-pickable': canPickOcr(c.node) && c.node.ocr_editable }]"
+            <tbody><tr v-for="row in b.rows" :key="row.r"><template v-for="{ cell: c, gap } in cellsWithGaps(row.cells)" :key="c.node.loc">
+              <td v-if="gap" :colspan="gap"></td>
+              <td :data-node="dn(layer, c.node.loc)" :class="[nodeClass(c), { 'ocr-picked': pickedOcr === c.node.loc, 'ocr-pickable': canPickOcr(c.node) && c.node.ocr_editable }]"
               :tabindex="layer !== 'c' && canPickOcr(c.node) ? 0 : undefined" :data-fid="c.bar ? c.tags?.[0]?.id : undefined"
-              @keydown.enter.self.prevent="openOcr(c.node)"><DiffText v-if="c.diff" :c="c.diff" /><NodeText v-else :nv="c" :ai="view === 'ai'" :sel-id="selectedSuspectId" :sel-ph="selectedPlaceholder" :sel-fid="selectedFindingId" :layer="lyr(layer)" :kf="kindFilter" /></td></tr></tbody>
+              @keydown.enter.self.prevent="openOcr(c.node)"><DiffText v-if="c.diff" :c="c.diff" /><NodeText v-else :nv="c" :ai="view === 'ai'" :sel-id="selectedSuspectId" :sel-ph="selectedPlaceholder" :sel-fid="selectedFindingId" :layer="lyr(layer)" :kf="kindFilter" /></td></template></tr></tbody>
           </table>
           <button v-else type="button" class="fold" :tabindex="layer === 'c' ? -1 : undefined" @click="unfolded = new Set(unfolded).add(activeId)">{{ b.n }} 段{{ isResult ? '无标注' : '未改动' }} · 展开</button>
         </template>
@@ -1033,7 +1143,9 @@ defineExpose({ locate, switchFile, toggleView, cancel, showDiff, reloadActive })
 .note { margin-top: 28px; padding-top: 16px; border-top: 1px dashed var(--si-hair-strong); }
 .side-label { margin-bottom: 4px; color: var(--si-ink-3); font-size: calc(13px * var(--si-fs)); }
 .tbl { width: 100%; margin: 10px 0; border-collapse: collapse; font-size: calc(14px * var(--si-fs)); }
-.tbl td { padding: 6px 8px; border: 1px solid var(--si-hair-strong); vertical-align: top; overflow-wrap: anywhere; white-space: pre-wrap; }
+.tbl td, .word-grid :deep(td) { padding: 6px 8px; border: 1px solid var(--si-hair-strong); vertical-align: top; overflow-wrap: anywhere; white-space: pre-wrap; }
+.word-grid :deep(table) { width: 100%; border-collapse: collapse; font-size: calc(14px * var(--si-fs)); }
+.grid-notices { display: grid; justify-items: start; gap: 8px; margin-bottom: 12px; }
 .fold { display: block; width: 100%; margin: 8px 0; padding: 6px; border: 1px dashed var(--si-hair-strong); border-radius: var(--si-radius-sm); background: transparent; color: var(--si-ink-3); font: var(--si-font-label-sm); cursor: pointer; }
 .fold:hover { color: var(--el-color-primary); border-color: var(--el-color-primary); }
 .cv-foot { flex: none; margin: 0; }
