@@ -21,7 +21,7 @@
 | V373-D-01 | DOCX 逻辑网格从解析保存到预览接口，旧任务可读 | GPT-6.1 Sol · high | Claude Opus · high | 已完成（2026-12-04，Codex，[报告](reports/V373-D-01.md)） |
 | V373-D-02 | 确认页与审核文本共用网格，遮盖、还原、引用均对回原格 | GPT-6.1 Sol · high | Claude Opus · high | 已完成（2026-12-04，Codex，[报告](reports/V373-D-02.md)） |
 | V373-B-01 | 按实际执行结果生成项目摘要、检查范围、事实与人工动作 | Claude Opus · high | GPT-6.1 Sol · high | 已完成（2026-12-05，Codex，[报告](reports/V373-B-01.md)） |
-| V373-B-02 | 标书页和 Word 固定呈现；覆盖完整、部分完成和无结果都有明确去向 | GPT-6.1 Sol · high | Claude Opus · high | 待实施 |
+| V373-B-02 | 标书页和 Word 固定呈现；覆盖完整、部分完成和无结果都有明确去向 | GPT-6.1 Sol · high | Claude Opus · high | 已完成（2026-12-05，Codex，[报告](reports/V373-B-02.md)） |
 | V373-Z（含 V372-Z） | 两阶段集中验收、候选和遗留汇总，等待发布决定 | Claude Opus · high | GPT-6.1 Sol · high | 延后至全部实施卡完成 |
 
 ## 二、实施卡
