@@ -3363,17 +3363,21 @@ function syncSlotToolbar() {
   // 窄格子（3×3 及以上、纵向纸张）：工具条比格子还宽时只留图标，否则横向必压邻格。
   // ⚠️ 判定必须用「非 compact」的固有宽度：直接读 offsetWidth 会拿到上一档的宽度，
   // 在 compact 与非 compact 之间来回翻转（3×3 中间列就卡在 395 宽、每边压邻格 66px）
+  tb.style.maxWidth = '';
   tb.classList.remove('compact');
   var fullW = tb.offsetWidth;
-  if (fullW + 8 > sr.width) tb.classList.add('compact');
+  if (fullW + 8 > sr.width) {
+    tb.classList.add('compact');
+    tb.style.maxWidth = Math.max(0, sr.width - 8) + 'px';
+  }
   tbW = tb.offsetWidth;
   tbH = tb.offsetHeight;
   var slotLeft = sr.left - wr.left + sl;
   var slotTop = sr.top - wr.top + st;
   var center = slotLeft + sr.width / 2;
 
-  // 默认浮在本格子上方 36px
-  var top = slotTop - 36;
+  // 工具条在窄格中可能换行，按实际高度置于本格上方。
+  var top = slotTop - tbH - 4;
   var inside = top < st + 2; // 视口顶部放不下 → 放回本格子内侧
   // 上方那块位置若落在别的格子里，工具条会骑在裁切线上压住邻格票面（issue #43①：
   // 2×2 的下排第 3、4 格，上方正是上排发票）→ 同样改放本格子内侧
