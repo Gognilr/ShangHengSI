@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import SiNotice from '@/components/ui/SiNotice.vue'
-// 标书初审 · 项目页（澄明 8.5 ②）：页头（面包屑、项目名、信息徽标、操作）→ 招标文件卡 → 一行进度（只在这一处）→ 投标人卡片网格
-// → 检查中只显示进度、不出结论 → 结果出来后主从两栏（问题清单 + 证据）。条款与各家文件在右侧抽屉里看和改。
+// 标书初审项目页：检查中展示进度，检查完成后先显示结果。条款与各家文件在右侧抽屉里查看和修改。
 import { computed, nextTick, onBeforeUnmount, provide, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -128,7 +127,7 @@ const names = computed(() => Object.fromEntries((project.value?.bidders ?? []).m
 const shorts = computed(() => shortNames(project.value?.bidders ?? []))
 const codes = computed(() => Object.fromEntries((project.value?.bidders ?? []).map(b => [b.id, b.code.replace(/[（）()]/g, '')])))
 const fileNames = computed(() => Object.fromEntries((project.value?.files ?? []).map(f => [f.id, f.name])))
-const renderable = computed(() => Object.fromEntries((project.value?.files ?? []).map(f => [f.id, !f.original_deleted && ['pdf', 'jpg', 'jpeg', 'png'].includes(f.ext)])))
+const renderable = computed(() => Object.fromEntries((project.value?.files ?? []).map(f => [f.id, !f.original_deleted && !f.needs_password && ['pdf', 'jpg', 'jpeg', 'png'].includes(f.ext)])))
 const ctx: BidResultsContext = { get projectId() { return id.value }, data: check, names, shorts, codes, fileNames, renderable, dismiss, markSigning, openPage }
 provide(bidResultsKey, ctx)
 async function dismiss(key: string, dismissed: boolean) {
@@ -252,10 +251,10 @@ async function reopen() {
   catch { return }
   await mutate(() => bidApi.reopen(id.value), true)
 }
-async function exportReport() {
+async function exportReport(scope: 'full' | 'clues') {
   if (exporting.value) return
   exporting.value = true
-  try { if (await reportApi.bid(id.value, 'full') === 'downloaded') ElMessage.success('问题清单已下载') }
+  try { if (await reportApi.bid(id.value, scope) === 'downloaded') ElMessage.success(scope === 'full' ? '问题清单已下载' : '串标线索已下载') }
   catch (e) { ElMessage.error(e instanceof ApiError ? e.message : '导出失败，请稍后重试') }
   finally { exporting.value = false }
 }
@@ -390,7 +389,10 @@ async function removeProject() {
   finally { pending.value = false }
 }
 // 投标人卡：材料阶段点开抽屉；结果出来后点卡片只看这一家，再点取消
-function selectBidder(bid: string) { selected.value = selected.value === bid ? '' : bid }
+function selectBidder(bid: string) {
+  selected.value = selected.value === bid ? '' : bid
+  document.getElementById('bid-summary')?.scrollIntoView({ block: 'start' })
+}
 const drawerBidder = computed(() => project.value?.bidders.find(b => b.id === bidderOpen.value))
 const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.bidder_id === bidderOpen.value))
 </script>
@@ -412,11 +414,12 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
           <template v-else-if="phase === 'results'">
             <el-button v-if="project.policy === 'local_only'" class="ai-on" :disabled="pending" @click="enableModel"><Sparkle :size="16" :stroke-width="1.75" />开启模型补查</el-button>
             <el-button :disabled="pending || reopenBlock" @click="recheck"><RefreshCw :size="16" :stroke-width="1.75" />重新检查</el-button>
-            <el-button type="primary" :loading="exporting" :disabled="!auth.can('use.export')" :title="auth.can('use.export') ? '' : '当前账号没有导出权限'" @click="exportReport"><Download :size="16" :stroke-width="1.75" />导出问题清单</el-button>
+            <el-button type="primary" :loading="exporting" :disabled="!auth.can('use.export')" :title="auth.can('use.export') ? '' : '当前账号没有导出权限'" @click="exportReport('full')"><Download :size="16" :stroke-width="1.75" />导出问题清单</el-button>
           </template>
           <RowMore :disabled="pending">
             <el-dropdown-item @click="openSettings">项目设置</el-dropdown-item>
             <el-dropdown-item v-if="phase === 'results'" :disabled="reopenBlock" @click="reopen">返回修改材料</el-dropdown-item>
+            <el-dropdown-item v-if="phase === 'results'" :disabled="exporting || !auth.can('use.export')" @click="exportReport('clues')">只导出串标线索</el-dropdown-item>
             <el-dropdown-item v-else :disabled="blocked || !project.files.length" @click="reparse">重新读取全部文件</el-dropdown-item>
             <el-dropdown-item v-if="(project.sent_count ?? 0) > 0" @click="sentOpen = true">查看实际发送内容</el-dropdown-item>
             <el-dropdown-item divided class="danger-item" @click="removeProject">删除项目</el-dropdown-item>
@@ -433,6 +436,8 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
       <SiNotice v-if="error" class="alert" :title="error" type="error" @close="error = ''" />
       <SiNotice v-if="notice" class="alert" :title="notice" type="warning" @close="notice = ''" />
       <SiNotice v-if="project.check.state === 'failed'" class="alert" type="error" :closable="false" :title="`检查没有完成：${project.check.error ?? '请重新开始'}`" />
+
+      <BidResults v-if="phase === 'results'" class="results" :project="project" :bidder="selected" :model-key="modelKey" @changed="load(false)" @refresh="refreshCheck" @clear="selected = ''" @bidder="selectBidder" @files="bidderOpen = $event" />
 
       <!-- 招标文件卡：满宽；没有文件时就是拖放区 -->
       <section v-if="!tender" class="tender drop-card si-card" :class="{ over: overTender }" role="button" tabindex="0" :aria-disabled="blocked"
@@ -452,16 +457,11 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
         <header class="desk-head">
           <h2 id="opening-desk-title">开标桌</h2>
           <span v-if="conclusion" class="desk-help">点投标人卡片只看这一家，再点取消</span>
-          <div v-if="conclusion" class="desk-summary">
-            <span v-if="preliminary" class="si-badge is-info">初步</span>
-            <span v-if="conclusion.severe.length" class="si-badge is-hi">严重 {{ conclusion.severe.length }}</span>
-            <span v-else-if="check?.ocr_result?.state === 'final'" class="si-badge">没有严重问题</span>
-            <span class="si-badge">提示 {{ conclusion.hint.length }}</span>
-          </div>
         </header>
         <div class="bidders si-stagger" :class="{ lone: !project.bidders.length && !waiting.length, dim: !!selected }">
           <BidderTile v-for="b in project.bidders" :key="b.id" :bidder="b" :files="filesOf(b.id)" :busy="project.busy" :phase="phase" :disabled="blocked"
-            :severe="conclusion ? counts[b.id]?.severe : undefined" :hint="conclusion ? counts[b.id]?.hint : undefined" :preliminary="preliminary" :selected="selected === b.id" :price="check?.pricing?.bidders[b.id]"
+            :severe="conclusion ? counts[b.id]?.severe : undefined" :hint="conclusion ? counts[b.id]?.hint : undefined" :covered="conclusion?.bidder_summaries[b.id]?.counts?.files"
+            :preliminary="preliminary" :selected="selected === b.id" :price="check?.pricing?.bidders[b.id]"
             @open="bidderOpen = b.id" @select="selectBidder(b.id)" @drop="e => drop(e, b.id)" />
           <div v-for="name in waiting" :key="name" class="bc-wait" :class="{ over: overWaiting === name }" role="button" tabindex="0" :aria-disabled="blocked" :aria-label="`为 ${name} 加入投标文件`"
             @click="choose(undefined, name)" @keydown.enter="choose(undefined, name)" @dragover.prevent="overWaiting = name" @dragleave.self="overWaiting = null" @drop.prevent.stop="drop($event, undefined, false, name)">
@@ -483,7 +483,6 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
         <ListChecks :size="24" :stroke-width="1.75" />
         <div><b>检查完成后在这里列出问题</b><p>可以离开页面；严重问题排在提示前面。</p></div>
       </div>
-      <BidResults v-else-if="phase === 'results'" class="results" :project="project" :bidder="selected" :model-key="modelKey" @changed="load(false)" @refresh="refreshCheck" @clear="selected = ''" @bidder="selectBidder" />
       <footer v-if="phase === 'materials'" class="page-foot"><p class="hint">系统只指出问题并定位原件，不作否决或串通投标的认定。</p></footer>
     </template>
 
@@ -560,6 +559,10 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
 :global(html[data-fx="off"]) .start-glow { animation: none; box-shadow: var(--si-ring); }
 /* 工作区：内容宽 1200，1440 宽时投标人每行 4 张 */
 .bidp { max-width: 1280px; display: flex; flex-direction: column; min-height: 100%; box-sizing: border-box; }
+@media (max-width: 1279px) {
+  /* 标书项目页在窄窗内排列，外壳宽度跟随此页。 */
+  :global(body:has(.bidp)) { min-width: 0; }
+}
 .crumb { display: flex; align-items: center; gap: 4px; font: var(--si-font-meta); color: var(--si-ink-3); }
 .crumb a { color: var(--si-ink-3); text-decoration: none; }
 .crumb a:hover { color: var(--si-blue-ink); }
@@ -568,6 +571,10 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
 h1 { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--si-font-title); color: var(--si-ink-1); }
 .acts { flex: none; display: flex; align-items: center; gap: 8px; }
 .acts .el-button :deep(> span) { gap: 6px; }
+@media (max-width: 1120px) {
+  .head { flex-wrap: wrap; }
+  .acts { flex-wrap: wrap; max-width: 100%; }
+}
 .why { font: var(--si-font-meta); color: var(--si-ink-3); }
 .badges { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
 .head-trip { margin-left: auto; }
@@ -585,11 +592,10 @@ h1 { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis
 .drop-card[aria-disabled="true"] { cursor: progress; opacity: .7; }
 
 .opening-desk { margin-top: 20px; padding: 18px 20px 14px; background: linear-gradient(180deg, var(--si-surface-1), color-mix(in srgb, var(--si-m-bid-soft) 55%, var(--si-surface-1))); }
-.desk-head, .desk-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.desk-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .desk-head { gap: 8px 12px; margin-bottom: 16px; }
 .desk-head h2 { margin: 0; font: var(--si-font-h2); color: var(--si-ink-1); }
 .desk-help { color: var(--si-ink-3); font: var(--si-font-meta); }
-.desk-summary { margin-left: auto; }
 .bidders { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); align-items: end; gap: 18px 14px; padding: 10px 0 12px; border-bottom: 3px solid color-mix(in srgb, var(--si-m-bid) 36%, var(--si-hair)); }
 /* 只看一家时，其余几份退后 */
 .bidders.dim > :deep(.bc:not(.on)) { opacity: .55; }

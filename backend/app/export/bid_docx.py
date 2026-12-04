@@ -1,6 +1,6 @@
 """标书初审 Word 问题清单（V35-E-01 定位收缩）：读取结果页共用的结论，在内存中生成。
 
-只写问题、依据与位置：严重问题、串标线索、提示；不写结论性措辞，不含要求响应矩阵、报价分析与签字栏。
+先写本次检查范围与下一步，再列问题、依据与位置。
 """
 import io
 import json
@@ -27,6 +27,13 @@ SIGN = {"stamped": "已盖章", "missing": "缺章", "unclear": "看不清", Non
 SECTION = {"tech": "技术参数章节，已降一档", "price": "报价章节，已升一档"}
 MAX_TEXT = 600       # 并排对照每侧最多摘录的字数
 TOTAL_W = 26.7       # 横向 A4 可用宽度（cm）
+STATE = {
+    "complete": "本机初审已完成", "scanning": "初步结果 · 扫描页识别中", "updating": "初步结果 · 正在补算",
+    "ocr_recheck_failed": "扫描补算失败 · 保留上一版", "expired": "补算已停止 · 保留上一版",
+    "coverage_unknown": "历史覆盖未知", "checking": "检查中", "check_failed": "检查失败", "not_started": "尚未检查",
+    "clear": "✓", "findings": "发现待核实事项", "insufficient": "材料不足或未覆盖", "manual": "需人工核对",
+}
+SOURCE = {"local": "本机检查", "model": "模型补查", "manual": "人工标注"}
 
 
 # ---------------------------------------------------------------- 小工具
@@ -92,6 +99,7 @@ class _Data:
         self.files = list(db.scalars(select(TaskFile).where(TaskFile.task_id == task.id).order_by(TaskFile.seq)))
         self.file_names = {str(f.id): f.original_name for f in self.files}
         self.view = results.check_view(db, task)
+        self.findings = {e["id"]: e for e in self.view["conclusion"]["findings"]}
         self.reqs = {str(r["id"]): r for r in self.view["requirements"]}
         # 条款出处：条款原文所在的招标文件
         self.req_files = {str(r.id): self.file_names.get(str((r.locs or [{}])[0].get("file_id")), "")
@@ -108,7 +116,97 @@ class _Data:
         return "、".join(self.name(i) for i in item["bidder_ids"])
 
     def place(self, p) -> str:
-        return self.file_names.get(str(p.get("file_id")), "文件") + (f" 第 {p['page']} 页" if p.get("page") else "")
+        file = p.get("file") or self.file_names.get(str(p.get("file_id")), "文件")
+        if p.get("page"):
+            return f"{file} 第 {p['page']} 页"
+        if p.get("image"):
+            return f"{file} 第 {p['image']} 张图片"
+        return f"{file} · 节点 {p['loc']}" if p.get("loc") else file
+
+
+def _scope_counts(row):
+    out = []
+    if row["bidder_count"] is not None:
+        out.append(f"{row['bidder_count']} 家")
+    for key, unit in (("file_count", "份比对文件"), ("input_file_count", "份已读投标文件"),
+                      ("checked_response_count", "条响应"), ("certificate_file_count", "份证书文件"),
+                      ("signing_file_count", "份签章文件")):
+        if row.get(key) is not None:
+            out.append(f"{row[key]} {unit}")
+    if row["finding_ids"]:
+        out.append(f"{len(row['finding_ids'])} 条事项")
+    elif row.get("excluded_count"):
+        out.append(f"已排除 {row['excluded_count']} 条")
+    if row["manual_count"]:
+        out.append(f"{row['manual_count']} 项人工核对")
+    return " · ".join(out)
+
+
+def _action_text(d, action):
+    return " · ".join(filter(None, (action["text"], d.name(action["bidder_id"]) if action.get("bidder_id") else "",
+                                    d.place(action) if action.get("file") else "", action.get("reason"))))
+
+
+def _first_locations(d, entry):
+    if entry.get("evidence"):
+        sides = entry["evidence"][0]["sides"]
+        locations = [
+            f"{d.name(bid)} · {d.place((side.get('places') or [side])[0])}"
+            for bid, side in sides.items() if bid != "tender"
+            and (side.get("places") or side.get("file") or side.get("file_id"))
+        ]
+        return "；".join(locations[:2]) + (f" 等 {len(locations)} 家" if len(locations) > 2 else "")
+    return "；".join(dict.fromkeys(d.place(p) for p in entry.get("places", [])[:2]))
+
+
+def _front(doc, d: _Data, scope: str):
+    summary = d.view["conclusion"]["project_summary"]
+    full = scope == "full"
+    findings = [e for e in d.findings.values() if not e["dismissed"] and (full or e["kind"] == "clue")]
+    actions = [a for a in summary["manual_actions"] if full or not a.get("check") or a["check"] == "comparison"]
+    counts = summary["counts"]
+    _sub(doc, "本次摘要")
+    _para(doc, f"{d.task.title} · 全项目 · {'全部问题' if full else '只含串标线索'}", size=9.5)
+    status = STATE[summary["state"]]
+    if summary["state"] == "complete" and any(a["type"] in {"unread_file", "pending_scan", "empty_scan", "scan_limit"} for a in actions):
+        status += " · 部分材料未覆盖"
+    _para(doc, status + "。" + (f"本次纳入 {counts['bidders']} 家、{counts['files']} 份文件。"
+          if counts is not None else "实际纳入的家数与文件数未知。"), bold=True)
+    if full:
+        next_action = summary["next_action"]
+    else:
+        next_action = "查看跨家线索的原件证据" if findings else actions[0]["text"] if actions else None
+    next_action = next_action or ("重试更新" if summary["state"] == "ocr_recheck_failed" else "查看检查范围")
+    _para(doc, f"下一步 · {next_action}", size=9.5)
+    if note := summary.get("coverage_note"):
+        _para(doc, note, size=9.5)
+    _sub(doc, "检查范围")
+    if scans := summary.get("scans"):
+        _para(doc, f"纳入本次检查的扫描页 {scans['done']} / {scans['total']}", size=9.5)
+    for row in summary["checks"]:
+        baseline = row.get("baseline_removed") or {}
+        removed = (f"已剔除与招标文件相同的句子 {baseline.get('sentences', 0)} 句、图片 {baseline.get('images', 0)} 张"
+                   if baseline.get("sentences") or baseline.get("images") else "")
+        details = " · ".join(filter(None, (STATE[row["state"]], row["basis"], _scope_counts(row), removed)))
+        _para(doc, f"{row['title']} · 全项目 · {details}", size=9.5)
+    _sub(doc, "待核实事项")
+    if findings:
+        first = d.findings[summary["first_finding_id"]] if full else findings[0]
+        _para(doc, f"{len(findings)} 条{'跨家线索' if not full else '待核实事项'} · 首条：{_clip(first['title'], 110)} · {SOURCE[first['source']]}", size=9.5)
+        if locations := _first_locations(d, first):
+            _para(doc, locations, size=9.5)
+    else:
+        text = "已检查材料未发现待提示事项。" if counts is not None else "没有可列出的事项，实际覆盖未知。"
+        excluded = summary.get("excluded_count") if full else summary["checks"][-1].get("excluded_count")
+        _para(doc, text + (f"已排除 {excluded} 条。" if excluded else ""), size=9.5)
+    _sub(doc, "人工核对")
+    if actions:
+        first = next((a for a in actions if a.get("file")), actions[0])
+        _para(doc, f"{len(actions)} 项需人工核对 · {_action_text(d, first | {'reason': None})}", size=9.5)
+    else:
+        _para(doc, "本次结果没有列出人工待办。", size=9.5)
+    doc.add_page_break()
+    return actions
 
 def _cover(doc, d: _Data, scope: str):
     bidders = "、".join(d.names.values()) or "—"
@@ -209,7 +307,7 @@ def _file_props(f: TaskFile) -> str:
 
 def _entry(doc, d: _Data, e, items, *, bold=False):
     """一条问题：投标人与问题一句话，下面写依据（条款或法条）与位置。"""
-    _para(doc, f"{'、'.join(d.name(b) for b in e['bidder_ids'])}：{e['title']}", bold=bold)
+    _para(doc, f"{'、'.join(d.name(b) for b in e['bidder_ids'])}：{e['title']} · {SOURCE[e['source']]}", bold=bold)
     req = d.reqs.get(str(e["requirement_id"])) if e.get("requirement_id") else None
     if req:
         _para(doc, f"依据：招标文件{GROUP.get(req['group'], '')}第 {req['seq']} 条：{_clip(req['text'], 200)}", size=9.5, indent=12)
@@ -223,17 +321,32 @@ def _entry(doc, d: _Data, e, items, *, bold=False):
             _para(doc, "".join(t for t, _ in line), size=9.5, indent=12)
 
 
+def _fact_locations(doc, d, fact):
+    for bid, side in fact["sides"].items():
+        prices = side.get("prices") or []
+        if prices:
+            owner = d.name(bid)
+            for p in prices:
+                location = f" · {d.place(p['place'])}" if p.get("place") else ""
+                _para(doc, f"{owner} · {p['name']} · {p['value']}{location}", size=9.5, indent=12)
+
+
 def _case(doc, d, case, items):
     names = "、".join(f"{d.codes.get(str(i), '')} {d.name(i)}" for i in case["bidder_ids"])
     _sub(doc, names + (f" · 《招标投标法实施条例》第四十条{case['article']}" if case.get("article") else ""))
+    finding = next((f for f in d.findings.values() if f["case_id"] == case["id"]), None)
+    facts = (finding or {}).get("evidence", [])
     for n, e in enumerate(case["evidence"], 1):
-        _para(doc, f"{n}　{e['fact']}", bold=True, indent=6)
+        fact = facts[n - 1] if n <= len(facts) else None
+        _para(doc, f"{n}　{fact['title'] if fact else e['fact']} · 本机检查", bold=True, indent=6)
         item = items[e["item_id"]]
         single = {**item, "rows": [item["rows"][e["row"]]]}
         for line in _evidence(d, single):
             _para(doc, "".join(text for text, _hit in line), size=9.5, indent=12)
         for left, right in _pairs(single):
             _pair_table(doc, d, item, left, right)
+        if fact:
+            _fact_locations(doc, d, fact)
     baseline = case["baseline"]
     if baseline.get("sentences") or baseline.get("images"):
         _para(doc, f"已剔除：与招标文件相同的句子 {baseline.get('sentences', 0)} 句、图片 {baseline.get('images', 0)} 张")
@@ -276,7 +389,7 @@ def _problem(d: _Data, e, bidder, cases) -> str:
     others = [b for b in e["bidder_ids"] if b != bidder]
     if others and e["category"] == "串标线索":
         title = f"与 {'、'.join(d.name(o) for o in others)}：{title}"
-    return title + ("（模型补查，请核实）" if e.get("source") == "model" else "")
+    return title + f"（{SOURCE[e['source']]}）"
 
 
 def _by_bidder(doc, d: _Data):
@@ -290,8 +403,8 @@ def _by_bidder(doc, d: _Data):
         _para(doc, c["sub"])
     for b in c["bidders"]:
         bid = str(b["id"])
-        severe = [e for e in c["severe"] if bid in e["bidder_ids"]]
-        hint = [e for e in c["hint"] if bid in e["bidder_ids"]]
+        severe = [d.findings[e["id"]] for e in c["severe"] if bid in e["bidder_ids"]]
+        hint = [d.findings[e["id"]] for e in c["hint"] if bid in e["bidder_ids"]]
         _heading(doc, f"{d.codes.get(bid, '')}　{b['name']}")
         if not severe and not hint:
             _para(doc, "未列出问题。")
@@ -306,30 +419,28 @@ def _by_bidder(doc, d: _Data):
 def _issues(doc, d: _Data, scope):
     c = d.view["conclusion"]
     items = {str(i["id"]): i for i in d.view["items"]}
-    clues = scope != "full"
-    if not clues:
-        _by_bidder(doc, d)
-        cases = [case for case in c["cases"] if case["id"] not in {e["id"] for e in c["dismissed"]}]
-        if cases:
-            _heading(doc, "附：两家之间的相同内容")
-            for case in cases:
-                _case(doc, d, case, items)
-        _coverage(doc, d)
-        return
-    hint = [e for e in c["hint"] if not e["case_id"] and e["category"] == "串标线索"]
+    full = scope == "full"
     cases = [case for case in c["cases"] if case["id"] not in {e["id"] for e in c["dismissed"]}]
-    _heading(doc, "串标线索")
+    standalone = [e for e in d.findings.values() if e["kind"] == "clue" and not e["case_id"] and not e["dismissed"]]
+    if full:
+        _by_bidder(doc, d)
+    if cases or standalone or not full:
+        _heading(doc, "附：跨家线索的原件证据" if full else "串标线索")
     for case in cases:
         _case(doc, d, case, items)
-    if not cases:
-        _para(doc, "未形成疑似串通投标案件。")
-    _heading(doc, f"提示 {len(hint)} 条")
-    for e in hint:
-        _entry(doc, d, e, items)
+    if not cases and not standalone and not full:
+        _para(doc, "已检查材料未列出跨家线索。")
+    for e in standalone:
+        first = (e.get("evidence") or [{}])[0]
+        _entry(doc, d, e | {"article": first.get("article")}, items)
         item = items.get(e.get("item_id") or "")
         if item:
             for left, right in _pairs(item):
                 _pair_table(doc, d, item, left, right)
+        for fact in e.get("evidence", []):
+            _fact_locations(doc, d, fact)
+        if first.get("normal"):
+            _para(doc, f"常见的正常原因：{first['normal']}", size=9.5, indent=12)
     _coverage(doc, d)
 
 
@@ -359,10 +470,13 @@ def build_bid_report(db, task: Task, user: User, scope: str = "full") -> tuple[s
     """scope：full 全部问题；clues 只导出串标线索。返回 (文件名, 内容)。"""
     d = _Data(db, task, user)
     doc = _new_document("标书初审问题清单" if scope == "full" else "标书初审串标线索")
-    if note := d.view["ocr_result"]["note"]:
-        _para(doc, note)
+    actions = _front(doc, d, scope)
     _cover(doc, d, scope)
     _issues(doc, d, scope)
+    if actions:
+        _heading(doc, "人工核对明细")
+        for action in actions:
+            _para(doc, _action_text(d, action), size=9.5)
     if scope == "full":
         _appendix(doc, d)
     _para(doc, DECLARATION, size=9)

@@ -54,6 +54,15 @@ def _text(content: bytes) -> str:
     return "\n".join(parts)
 
 
+def _front_text(content: bytes) -> str:
+    paragraphs = []
+    for p in Document(io.BytesIO(content)).paragraphs:
+        if p._p.xpath('.//w:br[@w:type="page"]'):
+            return "\n".join(paragraphs)
+        paragraphs.append(p.text)
+    raise AssertionError("缺少首页分页")
+
+
 def test_scenario_matches_golden(owner, db_sessionmaker):
     """预埋线索全部报出且等级正确，招标文件里就有的内容不报（基线剔除）。"""
     c, h, _ = owner
@@ -100,7 +109,10 @@ def test_scanned_result_remains_preliminary_until_recheck_commits(owner, db_sess
     failed = c.get(base + "/check").json()
     assert failed["ocr_result"]["state"] == "failed"
     assert failed["ocr_result"]["version"] == before["ocr_result"]["version"]
-    assert failed["ocr_result"]["note"] in _text(c.get(base + "/report").content)
+    front = _front_text(c.get(base + "/report").content)
+    assert "扫描补算失败 · 保留上一版" in front and failed["ocr_result"]["note"] in front
+    assert "纳入本次检查的扫描页 0 / 1" in front
+    assert "虚构扫描件.pdf 第 2 页" in front
 
     monkeypatch.setattr(checks, "_run_once", originals)
     assert c.post(base + "/check/refresh", headers=h).status_code == 200

@@ -146,9 +146,34 @@ export interface BidSigning { bidder_id: string; file_id: string; file: string; 
 export type BidIssueLevel = 'severe' | 'hint'
 export interface BidConclusionEntry {
   id: string; bidder_ids: string[]; title: string; category: string; level: BidIssueLevel
-  item_id: string | null; requirement_id: string | null; case_id: string | null; article: string | null; source: 'local' | 'model'
+  item_id: string | null; requirement_id: string | null; case_id: string | null; article: string | null; source: 'local' | 'model' | 'manual'
   /** 出处（V35-F-05）：bidder_id 为 tender 时是招标文件 */
   places?: { bidder_id: string; file_id: string; page: number | null; loc: string | null }[]
+}
+export interface BidScopePlace { file_id?: string | null; file?: string | null; page?: number | null; loc?: string | null; image?: number; excerpt?: string }
+export interface BidManualAction extends BidScopePlace {
+  bidder_id?: string | null; type: string; text: string; reason?: string
+}
+export interface BidFinding extends BidConclusionEntry {
+  kind: 'clue' | 'compliance' | 'other'; dismissed: boolean
+  evidence?: {
+    title: string; type: string; normal?: string | null; article?: string | null
+    sides: Record<string, BidScopePlace & { text?: string; places: BidScopePlace[]; prices?: { name: string; value: string; place?: BidScopePlace }[] }>
+  }[]
+}
+export interface BidScopeCheck {
+  key: 'requirements' | 'pricing' | 'credentials' | 'comparison'
+  title: string; state: string; basis: string; scope: 'project' | 'selected_materials'
+  bidder_count: number | null; file_count?: number | null; input_file_count?: number | null
+  finding_ids: string[]; manual_count: number; excluded_count?: number
+  checked_response_count?: number; certificate_file_count?: number; signing_file_count?: number
+  baseline_removed?: { sentences?: number; images?: number }
+}
+export interface BidScopeSummary {
+  state: string; counts: { files: number; bidders: number; tender_files: number; bid_files: number } | null
+  checks: BidScopeCheck[]; manual_actions: BidManualAction[]
+  finding_count: number; excluded_count?: number; first_finding_id: string | null; next_action: string | null
+  coverage_note?: string; scans?: { done: number; total: number }
 }
 export interface BidCase {
   id: string; bidder_ids: string[]; title: string; article: string; level: BidIssueLevel; strong_pairs: string[][]
@@ -156,6 +181,9 @@ export interface BidCase {
   normal: string[]; baseline: { sentences?: number; images?: number }
 }
 export interface BidConclusionData {
+  project_summary: BidScopeSummary
+  bidder_summaries: Record<string, BidScopeSummary>
+  findings: BidFinding[]
   lede: string; sub: string | null; collusion?: { state: 'skipped' | 'running' | 'found' | 'none'; text: string }; lookup?: number; severe: BidConclusionEntry[]; hint: BidConclusionEntry[]; dismissed: BidConclusionEntry[]
   cases: BidCase[]
   bidders: { id: string; name: string; short: string; severe: number; hint: number; total: string | null; manual_total: boolean }[]

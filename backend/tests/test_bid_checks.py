@@ -122,6 +122,12 @@ def test_project_summary_tracks_committed_check(owner, db_sessionmaker, scenario
     conclusion = result["conclusion"]
     summary = conclusion["project_summary"]
     checks = {row["key"]: row for row in summary["checks"]}
+    from tests.test_bid_report import _front_text
+
+    front = _front_text(c.get(base + "/report", headers=h).content)
+    headings = [front.index("\n" + title + "\n") for title in ("本次摘要", "检查范围", "待核实事项", "人工核对")]
+    assert headings == sorted(headings)
+    assert f"本次纳入 {summary['counts']['bidders']} 家、{summary['counts']['files']} 份文件" in front
     assert summary["state"] == "complete"
     assert list(checks) == ["requirements", "pricing", "credentials", "comparison"]
     if scenario == "insufficient":
@@ -129,6 +135,7 @@ def test_project_summary_tracks_committed_check(owner, db_sessionmaker, scenario
         assert checks["comparison"]["state"] == "insufficient"
         assert "仅 1 家材料解析成功" in checks["comparison"]["basis"]
         assert any(a["file"] == "乙.pdf" for a in summary["manual_actions"])
+        assert "仅 1 家材料解析成功" in front and "乙.pdf" in front
         assert conclusion["bidder_summaries"][b]["counts"]["files"] == 0
     else:
         assert summary["counts"] == {"files": 3, "bid_files": 2, "tender_files": 1, "bidders": 2}
@@ -139,6 +146,7 @@ def test_project_summary_tracks_committed_check(owner, db_sessionmaker, scenario
     if scenario == "clear":
         assert summary["finding_count"] == 0 and summary["first_finding_id"] is None, conclusion["findings"]
         assert all(check["state"] == "clear" for check in checks.values()), checks
+        assert "已检查材料未发现待提示事项" in front
         import json
 
         from app.db.models import BidProject
@@ -154,6 +162,7 @@ def test_project_summary_tracks_committed_check(owner, db_sessionmaker, scenario
         historic = c.get(base + "/check").json()["conclusion"]
         assert historic["project_summary"]["state"] == "coverage_unknown"
         assert historic["project_summary"]["counts"] is None and historic["collusion"]["state"] == "unknown"
+        assert "历史覆盖未知" in _front_text(c.get(base + "/report", headers=h).content)
     elif scenario == "hint":
         assert not conclusion["severe"] and summary["finding_count"] == 1, conclusion["findings"]
         hint, = conclusion["findings"]
@@ -162,11 +171,17 @@ def test_project_summary_tracks_committed_check(owner, db_sessionmaker, scenario
         assert hint["title"] == "电话相同" and evidence["normal"] and not evidence["article"]
         assert all(evidence["sides"][bid]["places"][0]["loc"] for bid in (a, b))
         assert {evidence["sides"][bid]["places"][0]["file"] for bid in (a, b)} == {"甲.docx", "乙.docx"}
+        assert "首条：电话相同 · 本机检查" in front
+        for bid in (a, b):
+            place = evidence["sides"][bid]["places"][0]
+            assert f"{place['file']} · 节点 {place['loc']}" in front
         dismissed = c.put(base + "/dismissed", headers=h, json={"key": hint["id"], "dismissed": True}).json()["conclusion"]
         assert dismissed["project_summary"]["finding_count"] == 0
         assert dismissed["project_summary"]["excluded_count"] == 1
         assert dismissed["findings"][0]["dismissed"]
         assert dismissed["bidder_summaries"][b]["excluded_count"] == 1
+        dismissed_front = _front_text(c.get(base + "/report", headers=h).content)
+        assert "已排除 1 条" in dismissed_front and "电话相同" not in dismissed_front
     with db_sessionmaker() as db:
         assert db.scalar(select(func.count()).select_from(LlmCall)) == 0
 

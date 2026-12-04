@@ -1,6 +1,6 @@
 import type { InjectionKey, Ref } from 'vue'
 import { ApiError } from '@/api/http'
-import type { Bidder, BidCheck, BidConclusionEntry, BidItem, BidLevel, BidPlace, BidPricing, BidSigning, BidSignMark } from '@/api/bid'
+import type { Bidder, BidCheck, BidConclusionEntry, BidFinding, BidItem, BidLevel, BidPlace, BidPricing, BidScopePlace, BidSigning, BidSignMark } from '@/api/bid'
 
 /** 结果页各页签共用（V35-E-01）：数据、名称、“不是问题”、签章页标注与“查看原件页”。 */
 export interface BidResultsContext {
@@ -73,8 +73,23 @@ export function openingError(e: unknown, body: { upper?: string | null }) {
 }
 
 /** 证据栏的一处（V35-F-05）：一家或两家并排；pair 为两段原文对照（相同处高亮），value 为相同的内容本身 */
-export interface EvidenceSide { bidderId: string; fileId: string | null; page: number | null; loc: string | null; excerpt?: string; text?: string }
-export interface EvidenceStep { label: string; value?: string; sides: EvidenceSide[]; pair?: boolean; prices?: { name: string; left: string; right: string }[]; similar?: BidItem }
+export interface EvidenceSide { bidderId: string; fileId: string | null; page: number | null; loc: string | null; excerpt?: string; text?: string; file?: string | null; places?: BidScopePlace[]; prices?: { name: string; value: string; place?: BidScopePlace }[] }
+export interface EvidenceStep { label: string; value?: string; sides: EvidenceSide[]; pair?: boolean; prices?: { name: string; left: string; right: string }[]; similar?: BidItem; article?: string | null }
+
+export const scopeStatus: Record<string, string> = {
+  complete: '本机初审已完成', scanning: '初步结果 · 扫描页识别中', updating: '初步结果 · 正在补算',
+  ocr_recheck_failed: '扫描补算失败 · 保留上一版', expired: '补算已停止 · 保留上一版',
+  coverage_unknown: '历史覆盖未知', checking: '检查中', check_failed: '检查失败', not_started: '尚未检查',
+}
+export const checkStatus: Record<string, string> = {
+  ...scopeStatus, clear: '✓', findings: '发现待核实事项', insufficient: '材料不足或未覆盖', manual: '需人工核对',
+}
+export const findingSource = { local: '本机检查', model: '模型补查', manual: '人工标注' }
+
+export function scopePlace(p: BidScopePlace, names: Record<string, string>) {
+  const file = p.file || (p.file_id ? names[p.file_id] ?? '文件' : '')
+  return [file, p.page ? `第 ${p.page} 页` : p.image ? `第 ${p.image} 张图片` : p.loc ? `节点 ${p.loc}` : ''].filter(Boolean).join(' · ')
+}
 
 function side(bidderId: string, p: BidPlace, text?: string): EvidenceSide {
   return { bidderId, fileId: p.file_id ?? null, page: p.page ?? null, loc: p.loc ?? null, excerpt: p.excerpt, text }
@@ -98,8 +113,21 @@ export function rowSteps(item: BidItem, index: number, only?: string[]): Evidenc
   return [{ label, value: row.value, prices, sides: [] }]
 }
 /** 一个事项的全部证据处：案件按证据链，条目按各行。条款与签章页另取（见 BidEvidence）。 */
-export function entrySteps(entry: BidConclusionEntry, data: BidCheck): EvidenceStep[] {
+export function entrySteps(entry: BidFinding, data: BidCheck): EvidenceStep[] {
   const items = new Map(data.items.map(i => [String(i.id), i]))
+  if (entry.evidence?.length) {
+    const kase = data.conclusion.cases.find(c => c.id === entry.case_id)
+    return entry.evidence.map((fact, i) => {
+      const item = items.get(String(kase?.evidence[i]?.item_id ?? entry.item_id))
+      const sides = Object.entries(fact.sides).filter(([id]) => id !== 'tender').map(([id, evidence]) => {
+        const first = evidence.places[0] ?? evidence
+        return { bidderId: id, fileId: first.file_id ?? null, page: first.page ?? null, loc: first.loc ?? null,
+          file: first.file, excerpt: first.excerpt, text: evidence.text, places: evidence.places, prices: evidence.prices }
+      })
+      return { label: fact.title, sides, article: fact.article, pair: sides.length === 2 && sides.every(s => !!s.text),
+        value: item?.rows[kase?.evidence[i]?.row ?? i]?.value, similar: item?.type === 'similar' ? item : undefined }
+    })
+  }
   if (entry.case_id) {
     const kase = data.conclusion.cases.find(c => c.id === entry.case_id)
     return (kase?.evidence ?? []).flatMap(e => {
@@ -115,5 +143,5 @@ export function placeText(entry: BidConclusionEntry, fileNames: Record<string, s
   const list = entry.places ?? []
   const p = (bidder && list.find(x => x.bidder_id === bidder)) || list.find(x => x.bidder_id !== 'tender') || list[0]
   if (!p) return ''
-  return (fileNames[p.file_id] ?? '文件') + (p.page ? ` · 第 ${p.page} 页` : '')
+  return scopePlace(p, fileNames)
 }

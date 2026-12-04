@@ -7,7 +7,7 @@ import type { BidFile, Bidder, BidPricing } from '@/api/bid'
 // 有严重问题时顶部一条 3px 红线、边框偏红；选中时青色光圈。整张卡可拖入文件。
 const props = defineProps<{
   bidder: Bidder; files: BidFile[]; busy: boolean; phase: 'materials' | 'checking' | 'results'
-  severe?: number; hint?: number; preliminary?: boolean; selected?: boolean; disabled?: boolean
+  severe?: number; hint?: number; covered?: number | null; preliminary?: boolean; selected?: boolean; disabled?: boolean
   price?: BidPricing['bidders'][string]
 }>()
 const emit = defineEmits<{ open: []; select: []; drop: [event: DragEvent] }>()
@@ -32,7 +32,7 @@ const bad = computed(() => props.phase === 'results' && (props.severe ?? 0) > 0)
 const statusLabel = computed(() => {
   if (props.phase !== 'results') return state.value.text
   if (props.severe === undefined) return '正在读取结果'
-  const label = props.severe ? `严重 ${props.severe}` : props.preliminary ? '初步，未列出严重问题' : '没有严重问题'
+  const label = props.severe ? `严重 ${props.severe}` : props.covered === 0 ? '未纳入文件' : props.covered == null ? '覆盖未知' : props.preliminary ? '初步，未列出严重问题' : '已查材料未列出严重问题'
   return `${label}${props.hint ? `，提示 ${props.hint}` : ''}`
 })
 // 本机检查提取的报价（唱标价更正后以唱标价为准）：费率、下浮率自带 %，金额按币种标单位
@@ -66,12 +66,13 @@ function drop(event: DragEvent) { over.value = false; if (!props.disabled) emit(
     <span v-if="phase === 'results' && severe !== undefined" class="price" :class="{ none: !price?.total }"><span class="price-k">{{ price?.manual_total ? '唱标价' : '报价' }}</span><b class="num" :title="priceText">{{ priceText }}</b><em v-if="price?.tax_basis" class="tax-tag">{{ price.tax_basis }}</em></span>
     <span v-if="phase === 'results' && severe !== undefined && taxText" class="tax num" :title="taxText">{{ taxText }}</span>
     <span v-else class="lines" aria-hidden="true"><i /><i /><i /></span>
-    <span class="meta num">{{ files.length }} 个文件<template v-if="pages"> · {{ pages }} 页</template></span>
+    <span class="meta num">{{ files.length }} 个文件<template v-if="pages"> · {{ pages }} 页</template><template v-if="covered != null"> · 纳入 {{ covered }} 份</template></span>
     <span v-if="phase === 'results'" class="bc-st">
       <span v-if="severe === undefined" class="hint">正在读取结果…</span>
       <template v-else>
         <span v-if="severe" class="si-badge is-hi"><i class="d" />严重 {{ severe }}</span>
-        <span v-else class="si-badge">{{ preliminary ? '初步 · 未列出严重问题' : '没有严重问题' }}</span>
+        <span v-else-if="covered === 0 || covered == null || preliminary" class="meta">{{ covered === 0 ? '未纳入文件' : covered == null ? '覆盖未知' : '初步' }}</span>
+        <span v-else aria-label="已查材料未列出严重问题">✓</span>
         <span v-if="hint" class="si-badge">提示 {{ hint }}</span>
       </template>
       <span v-if="ocrPending" class="ocr num"><ScanText :size="13" :stroke-width="1.75" />识别 {{ ocr!.done }} / {{ ocr!.total }}</span>

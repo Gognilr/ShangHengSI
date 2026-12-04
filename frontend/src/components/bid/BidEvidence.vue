@@ -2,13 +2,13 @@
 import { computed, inject, ref, watch } from 'vue'
 import { ChevronDown, ChevronRight, ChevronUp, Info } from '@lucide/vue'
 import { ApiError } from '@/api/http'
-import { bidApi, bidGroupLabel, type BidCellDetail, type BidConclusionEntry, type BidSignMark } from '@/api/bid'
+import { bidApi, bidGroupLabel, type BidCellDetail, type BidFinding, type BidSignMark } from '@/api/bid'
 import SimilarMap from './charts/SimilarMap.vue'
 import BidPageShot from './BidPageShot.vue'
-import { bidResultsKey, bidTypeLabel, entrySteps, sameSpans, type EvidenceStep } from './results'
+import { bidResultsKey, bidTypeLabel, entrySteps, findingSource, sameSpans, scopePlace, type EvidenceSide, type EvidenceStep } from './results'
 
 // 证据栏（澄明 8.5 右栏）：单家的问题显示原件页图并框出命中处；两家之间的线索左右并排，相同处用琥珀色标出，右上角逐处翻看。
-const props = defineProps<{ entry: BidConclusionEntry }>()
+const props = defineProps<{ entry: BidFinding }>()
 const ctx = inject(bidResultsKey)!
 const data = computed(() => ctx.data.value!)
 const at = ref(0), normalOpen = ref(false)
@@ -42,12 +42,12 @@ const step = computed(() => steps.value[Math.min(at.value, steps.value.length - 
 const title = computed(() => {
   if (kind.value === 'cell') return '条款与原文'
   if (kind.value === 'sign') return '签章页'
-  if (kase.value || (step.value?.sides.length ?? 0) > 1) return '两家相同内容'
+  if (props.entry.kind === 'clue') return '跨家线索'
   return item.value ? bidTypeLabel[item.value.type] ?? '原件页' : '原件页'
 })
 const requirement = computed(() => props.entry.requirement_id ? data.value.requirements.find(r => String(r.id) === String(props.entry.requirement_id)) : undefined)
 const basis = computed(() => {
-  const a = props.entry.article
+  const a = step.value?.article ?? props.entry.article
   if (!a) return ''
   return props.entry.category === '串通' || props.entry.category === '串标线索' ? `《招标投标法实施条例》第四十条${a}` : a.startsWith('第') ? `《招标投标法实施条例》${a}` : a
 })
@@ -58,6 +58,9 @@ const sign = computed(() => {
 })
 const marks: { value: BidSignMark; label: string }[] = [{ value: 'stamped', label: '已盖章' }, { value: 'missing', label: '缺章' }, { value: 'unclear', label: '看不清' }]
 function where(fileId: string | null, page: number | null) { return (fileId ? ctx.fileNames.value[fileId] ?? '文件' : '文件') + (page ? ` · 第 ${page} 页` : '') }
+function sidePlace(s: EvidenceSide) {
+  return scopePlace({ file_id: s.fileId, file: s.file, page: s.page, loc: s.loc }, ctx.fileNames.value) || '未记录原件位置'
+}
 function canShow(fileId: string | null, page: number | null) { return !!fileId && !!page && !!ctx.renderable.value[fileId] }
 const verdictLabel: Record<string, string> = { yes: '响应', no: '疑似不响应', missing: '本机未找到', unclear: '无法判断', manual: '人工核对' }
 /** 条款片段：\0 包住命中的那一段 */
@@ -80,6 +83,7 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
     <!-- 事项本身与依据 -->
     <div class="what">
       <p class="what-t" :class="entry.level">{{ entry.title }}</p>
+      <p class="basis">{{ findingSource[entry.source] }}</p>
       <p v-if="requirement" class="basis"><span class="k">招标文件</span>{{ bidGroupLabel[requirement.group] }} 第 {{ requirement.seq }} 条：{{ requirement.text }}</p>
       <p v-if="basis" class="basis"><span class="k">依据</span>{{ basis }}</p>
     </div>
@@ -104,7 +108,7 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
       <!-- 两段原文并排：相同处高亮 -->
       <div v-if="step.pair" class="pair">
         <article v-for="(s, i) in step.sides" :key="i" class="paper">
-          <div class="paper-h"><span class="code">{{ ctx.codes.value[s.bidderId] }}</span><span class="nm" :title="ctx.names.value[s.bidderId]">{{ ctx.shorts.value[s.bidderId] }}</span><span class="wh">{{ where(s.fileId, s.page) }}</span>
+          <div class="paper-h"><span class="code">{{ ctx.codes.value[s.bidderId] }}</span><span class="nm" :title="ctx.names.value[s.bidderId]">{{ ctx.shorts.value[s.bidderId] }}</span><span class="wh">{{ sidePlace(s) }}</span>
             <button v-if="canShow(s.fileId, s.page)" type="button" class="link" @click="ctx.openPage(s.fileId!, s.page!, s.loc)">原件页</button></div>
           <p class="paper-b"><template v-for="([t, same], k) in sameSpans(s.text ?? '', step.sides[1 - i]?.text ?? '')" :key="k"><mark v-if="same">{{ t }}</mark><template v-else>{{ t }}</template></template></p>
         </article>
@@ -113,12 +117,24 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
       <!-- 原件页：一家一列，两家并排 -->
       <div v-else-if="step.sides.length" class="cols" :class="{ two: step.sides.length > 1 }">
         <article v-for="(s, i) in step.sides" :key="i" class="col">
-          <div class="paper-h"><span class="code">{{ ctx.codes.value[s.bidderId] }}</span><span class="nm" :title="ctx.names.value[s.bidderId]">{{ ctx.shorts.value[s.bidderId] }}</span><span class="wh">{{ where(s.fileId, s.page) }}</span></div>
+          <div class="paper-h"><span class="code">{{ ctx.codes.value[s.bidderId] }}</span><span class="nm" :title="ctx.names.value[s.bidderId]">{{ ctx.shorts.value[s.bidderId] }}</span><span class="wh">{{ sidePlace(s) }}</span>
+            <button v-if="canShow(s.fileId, s.page)" type="button" class="link" @click="ctx.openPage(s.fileId!, s.page!, s.loc)">原件页</button></div>
           <BidPageShot v-if="canShow(s.fileId, s.page)" :project-id="ctx.projectId" :file-id="s.fileId!" :page="s.page!" :loc="s.loc" :alt="where(s.fileId, s.page)" @zoom="ctx.openPage(s.fileId!, s.page!, s.loc)" />
           <p v-if="s.text" class="paper-b sheet"><template v-for="([t, hit], k) in hitParts(s.text)" :key="k"><mark v-if="hit">{{ t }}</mark><span v-else class="dim">{{ t }}</span></template></p>
           <p v-else-if="s.excerpt" class="paper-b sheet" :class="{ small: canShow(s.fileId, s.page) }">{{ s.excerpt }}</p>
-          <p v-else-if="!canShow(s.fileId, s.page)" class="empty">这份文件不能显示页面图，请到原件中查看。</p>
+          <p v-else-if="!s.prices && !canShow(s.fileId, s.page)" class="empty">可按上述位置核对原件。</p>
         </article>
+      </div>
+      <div v-if="step.sides.some(s => s.prices?.length)" class="price-sides">
+        <table v-for="s in step.sides" :key="s.bidderId" class="prices">
+          <thead><tr><th>分项</th><th class="r">{{ ctx.shorts.value[s.bidderId] }}</th></tr></thead>
+          <tbody><tr v-for="(p, i) in s.prices" :key="i">
+            <td>{{ p.name }}<template v-if="p.place"><br><span class="wh">{{ scopePlace(p.place, ctx.fileNames.value) }}</span>
+              <button v-if="p.place.file_id && p.place.page && ctx.renderable.value[p.place.file_id]" type="button" class="link" @click="ctx.openPage(p.place.file_id, p.place.page, p.place.loc)">原件页</button>
+            </template></td>
+            <td class="r num">{{ p.value }}</td>
+          </tr></tbody>
+        </table>
       </div>
 
       <table v-if="step.prices" class="prices">
@@ -166,14 +182,18 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
 mark { background: color-mix(in srgb, var(--si-warn) 26%, transparent); color: inherit; border-radius: 2px; box-shadow: inset 0 -2px 0 var(--si-warn); }
 .pair, .cols { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 12px; border-radius: var(--si-radius-md); background: var(--si-sunken); }
 .pair, .cols.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.price-sides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 680px) {
+  .pair, .cols.two, .price-sides { grid-template-columns: minmax(0, 1fr); }
+}
 .paper { background: var(--si-paper); border-radius: var(--si-radius-tag); box-shadow: var(--si-paper-shadow); overflow: hidden; min-width: 0; }
 .col { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-.paper-h { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 8px 12px; font: var(--si-font-caption); color: var(--si-ink-3); }
+.paper-h { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; padding: 8px 12px; font: var(--si-font-caption); color: var(--si-ink-3); }
 .paper .paper-h { border-bottom: 1px solid var(--si-hair-faint); }
 .col .paper-h { padding: 0 2px; }
 .code { flex: none; display: grid; place-items: center; width: 22px; height: 22px; border-radius: var(--si-radius-tag); background: var(--si-m-bid-soft); color: var(--si-m-bid); font: var(--si-font-code-sm); font-weight: 600; }
 .nm { flex: none; font: var(--si-font-label-sm); color: var(--si-ink-1); }
-.wh { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wh { min-width: 0; overflow-wrap: anywhere; }
 .link { flex: none; margin-left: auto; padding: 0; border: 0; background: none; font: var(--si-font-caption); color: var(--si-blue-ink); cursor: pointer; }
 .link:hover { text-decoration: underline; }
 .paper-b { margin: 0; padding: 14px 16px; font: var(--si-font-body); line-height: 1.85; color: var(--si-paper-ink); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 420px; overflow: auto; }
