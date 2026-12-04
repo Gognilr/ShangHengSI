@@ -1,0 +1,8 @@
+stance: sales
+style: neutral
+user_terms:
+  - {text: "93", category: PRICE}
+must_replace:
+  - {text: "45678.93", category: AMOUNT, loc: F1-P1}
+  - {text: "93", category: PRICE, loc: F1-P2, detected_by: user}
+must_keep: []

@@ -25,7 +25,7 @@ import pytest
 import yaml
 
 from app.redaction import ner, outbound
-from app.redaction.engine import NodeIn, Term, compute, outbound_text
+from app.redaction.engine import NodeIn, Term, UserTerm, compute, outbound_text
 from app.redaction.restore import check
 from app.redaction.dates import find_dates
 from app.redaction.recheck import recheck
@@ -50,6 +50,7 @@ def load(name: str):
     predictions = {text: [ner.Entity(*hit) for hit in hits] for text, hits in ann.get('ner_predictions', {}).items()}
     with patch.object(ner, 'recognize', side_effect=lambda text: predictions.get(text, [])) if predictions else nullcontext():
         result = compute(nodes, ann["stance"], main_prefix="F1-", terms=[Term(**t) for t in ann.get('terms', [])],
+                         style=ann.get("style", "review"), user_terms=[UserTerm(**t) for t in ann.get("user_terms", [])],
                          date_shift_days=70 if ann.get('must_shift') else 0)
     parties = [outbound.PartyInfo(p.code, p.role_label, p.country, p.org_type, p.is_our_party) for p in result.parties]
     # 逐节点的外发文本（不汇总报价明细表），用于逐条检查；另附实际外发的文本（报价明细表已汇总）
@@ -87,7 +88,7 @@ def test_must_replace_recall(name):
         for j in range(i):
             assert before[i] - before[j] == after[i] - after[j]
     for item in ann["must_replace"]:
-        found = list(occurrences(nodes, item["text"]))
+        found = [hit for hit in occurrences(nodes, item["text"]) if item.get("loc", hit[0]) == hit[0]]
         assert found, f"标注文字不在样本中：{item['text']}"  # 标注本身要正确
         allowed = COMPATIBLE.get(item["category"], {item["category"]})
         for loc, start, end in found:

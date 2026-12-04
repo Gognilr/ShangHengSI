@@ -802,6 +802,13 @@ def compute(
                   for index, start, end, key in cross_parts if index == i]
         # 撤销的写法不占位置：同一处较短的写法（如用户缩小后的名称）照常采用（V35-F-04）
         cands = [c for c in cands if c.detected_by == 'user' or P.normalize(text[c.start:c.end]) not in excluded]
+        if style == 'neutral':
+            # 会话补遮的单价可能匹配金额的小数部分。整笔金额交给金额识别，避免只遮住尾数。
+            cands = [c for c in cands if not (
+                c.category == 'PRICE' and c.detected_by == 'user'
+                and any(h.start <= c.start and c.end <= h.end and (h.start, h.end) != (c.start, c.end)
+                        for h in amount_hits)
+            )]
         for candidate in cands:
             if candidate.detected_by not in ('user', 'term'):
                 continue
