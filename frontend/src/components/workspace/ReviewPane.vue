@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import SiNotice from '@/components/ui/SiNotice.vue'
 import SiCardSkeleton from '@/components/ui/SiCardSkeleton.vue'
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { FileUp, ShieldCheck } from '@lucide/vue'
 import ConfirmWorkbench from '@/components/ConfirmWorkbench.vue'
 import ParsePhase from '@/components/workspace/ParsePhase.vue'
 import { ApiError } from '@/api/http'
-import { assistantApi, confirmationTask, type Session, type SessionFile } from '@/api/assistant'
+import { assistantApi, confirmationTask, type Session, type SessionFile, type SessionRunInput } from '@/api/assistant'
 import { modelsApi, type AvailableModel } from '@/api/models'
 import { redactionApi, type Party } from '@/api/redaction'
 import { RUN_ERROR_MESSAGES, runsApi, type RunCreated, type RunDetail, type RunListItem } from '@/api/runs'
@@ -45,20 +45,27 @@ const selectedRun = ref('')
 const composing = ref(false)
 const freshRun = ref(false)
 const accepted = ref<RunCreated | null>(null)
+const pendingBlock = ref(false)
+const readingBlockedRound = ref(false)
 let version = 0
 async function loadRounds(select?: 'latest') {
   const current = ++version
   try {
-    const list = (await assistantApi.runs(props.session.id)).items
+    const id = props.session.id
+    const [{ items: list }, block] = await Promise.all([
+      assistantApi.runs(id), assistantApi.outboundBlock(id).catch(() => null),
+    ])
     if (current !== version) return
     rounds.value = list
+    pendingBlock.value = !!block?.items.length
+    if (select === 'latest') readingBlockedRound.value = false
     // 列表按轮次倒序或正序都不假设：取 run_no 最大者为最新
     const latest = [...list].sort((a, b) => b.run_no - a.run_no)[0]?.id ?? ''
     if (select === 'latest' || !list.some(r => r.id === selectedRun.value)) selectedRun.value = latest
   } catch { /* 读不到时保持设置视图，用户可刷新 */ }
   finally { if (current === version) roundsLoaded.value = true }
 }
-watch(() => props.session.id, () => { rounds.value = []; roundsLoaded.value = false; selectedRun.value = ''; composing.value = false; accepted.value = null; void loadRounds() }, { immediate: true })
+watch(() => props.session.id, () => { rounds.value = []; roundsLoaded.value = false; selectedRun.value = ''; composing.value = false; accepted.value = null; pendingBlock.value = false; readingBlockedRound.value = false; void loadRounds() }, { immediate: true })
 
 // 审核结束（review_running 由真变假）：取新轮次并显示结果
 watch(() => props.session.review_running, async (running, was) => {
@@ -140,6 +147,14 @@ const stance = ref<Stance | ''>('')
 const source = ref<Source>('outgoing')
 const note = ref('')
 const noteOpen = ref(false)
+const confirmNote = ref<HTMLElement>()
+async function editConfirmNote() {
+  noteOpen.value = true
+  await nextTick()
+  const input = confirmNote.value?.querySelector('textarea')
+  input?.scrollIntoView({ block: 'nearest' })
+  input?.focus({ preventScroll: true })
+}
 const reqDrawer = ref(false)
 const stanceOptions = toOptions(STANCE_OPTIONS)
 const sourceOptions = toOptions(SOURCE_OPTIONS)
@@ -242,6 +257,7 @@ const stage = computed<'loading' | 'running' | 'result' | 'local' | 'parsing' | 
   if (props.session.review_running || accepted.value) return 'running'
   if (props.session.policy === 'local_only') return 'local'
   if (!roundsLoaded.value) return 'loading'
+  if (pendingBlock.value && !readingBlockedRound.value && !props.session.original_deleted) return 'confirm'
   const reading = !(rounds.value.length && !composing.value)  // 正在看结果时，新加的文件不打断阅读，点“新一轮”再进入
   if (reading && !props.session.original_deleted) {
     if (props.session.status === 'parse_failed' && pendingFiles.value.length) return 'parsing'
@@ -297,6 +313,7 @@ watch(confirmOur, party => {
   const key = `${party?.id ?? ''}:${party?.role_label ?? ''}`
   if (key === lastOur) return
   lastOur = key
+  if (stance.value && !autoStance.value) return
   stance.value = inferredStance.value; autoStance.value = !!stance.value
 })
 const confirmCheck = computed<Check>(() => {
@@ -313,14 +330,19 @@ const confirmCheck = computed<Check>(() => {
 const confirmBlocker = computed(() => confirmCheck.value.text)
 function nudgeConfirm() { const field = confirmCheck.value.field; if (field) nudgeField(fieldEls.confirm[field]) }
 const modelName = computed(() => models.value.find(m => m.id === modelId.value)?.display_name)
-async function submitConfirm() {
+function confirmInput(): SessionRunInput | undefined {
   if (!stance.value) return
-  const trimmed = note.value.trim()
-  const created = await assistantApi.createRun(props.session.id, {
-    stance: stance.value, source: source.value, model_id: modelId.value, user_note: trimmed || null,
+  return {
+    stance: stance.value, source: source.value, model_id: modelId.value, user_note: note.value.trim() || null,
     file_ids: runFiles(), main_file_id: mainId.value, expected_material_version: previewVersion.value ?? undefined, confirm_pending: true,
     scope: runScope(),
-  })
+  }
+}
+async function submitConfirm() {
+  const body = confirmInput()
+  if (!body) return
+  const created = await assistantApi.createRun(props.session.id, body)
+  pendingBlock.value = false
   savePrefs()
   accepted.value = created
   emit('refresh')
@@ -348,6 +370,11 @@ async function start() {
     emit('refresh')
   } catch (e) {
     const code = e instanceof ApiError ? e.code : ''
+    if (code === 'OUTBOUND_BLOCKED') {
+      pendingBlock.value = true
+      readingBlockedRound.value = false
+      return
+    }
     formError.value = e instanceof ApiError ? RUN_ERROR_MESSAGES[code] ?? e.message : '发起审核失败，请重试'
     if (code === 'MATERIAL_CHANGED') { await loadPreview(); formError.value = '材料有变化，已更新下方“本轮发送的内容”，请核对后再确认' }
     if (['MATERIAL_CHANGED', 'SESSION_BUSY', 'TASK_STATE_CONFLICT', 'FILES_PARSING'].includes(code)) emit('refresh')
@@ -356,8 +383,13 @@ async function start() {
 }
 function badge(file: SessionFile) { return file.ext.toUpperCase().slice(0, 4) }
 function newRound() { composing.value = true; note.value = ''; noteOpen.value = false; formError.value = '' }
-function backToResult() { composing.value = false }
-function openConfirm() { if (!props.session.review_running && !accepted.value) composing.value = true }
+function backToResult() { composing.value = false; readingBlockedRound.value = true }
+function openConfirm() {
+  if (!props.session.review_running && !accepted.value) {
+    composing.value = true
+    readingBlockedRound.value = false
+  }
+}
 const workbench = ref<InstanceType<typeof ConfirmWorkbench>>()
 defineExpose({ openConfirm, focusConfirm: () => workbench.value?.focusConfirm() })
 const loadLocal = () => assistantApi.localFindings(props.session.id)
@@ -409,8 +441,8 @@ watch(progress, p => emit('progress', p), { immediate: true, deep: true })
         <el-button size="small" link aria-label="关闭提示" @click="hintClosed = session.id">×</el-button>
       </div>
       <ConfirmWorkbench ref="workbench" :key="`${session.id}:${pendingFiles.map(f => f.id).join(',')}`" class="confirm-wb" :task="confirmationTask(session)" mode="session-review" require-our-party :allow-ocr="(session.run_count ?? 0) === 0"
-        v-model:picked="picked" v-model:main-id="mainId" :diff-loader="diffLoader" :stance="stance" :file-ids="runFiles()" :scope="runScope()" :model-name="modelName" :blocker="confirmBlocker" :blocker-choice="!!confirmCheck.field" :submit="submitConfirm"
-        @our="confirmOur = $event" @preview="previewVersion = $event" @stale="emit('refresh')" @nudge="nudgeConfirm" @blocked="blockedN = $event">
+        v-model:picked="picked" v-model:main-id="mainId" :diff-loader="diffLoader" :stance="stance" :file-ids="runFiles()" :scope="runScope()" :model-name="modelName" :blocker="confirmBlocker" :blocker-choice="!!confirmCheck.field" :submit="submitConfirm" :session-input="confirmInput"
+        @our="confirmOur = $event" @preview="previewVersion = $event" @stale="emit('refresh')" @nudge="nudgeConfirm" @blocked="blockedN = $event" @edit-note="editConfirmNote">
         <template #settings>
           <div class="cs">
             <div :ref="fieldRef('confirm', 'stance')" class="cs-row"><span class="setting-label">业务立场<span v-if="!stance" class="si-required-tag">请选择</span></span><SiSegmented :class="{ 'si-required-empty': !stance }" :model-value="stance" :options="stanceOptions" size="small" ariaLabel="业务立场" @update:model-value="chooseStance" /></div>
@@ -423,7 +455,7 @@ watch(progress, p => emit('progress', p), { immediate: true, deep: true })
               <span v-if="models.length === 1" class="cs-model">{{ models[0]!.display_name }}</span>
               <el-select v-else v-model="modelId" :class="{ 'si-required-empty': !modelId && models.length > 1 }" size="small" placeholder="选择审核模型" aria-label="审核模型" :loading="modelsLoading" :disabled="!models.length"><el-option v-for="m in models" :key="m.id" :value="m.id" :label="m.display_name" /></el-select>
             </div>
-            <el-input v-if="noteOpen" v-model="note" type="textarea" aria-label="本次补充说明" :rows="2" :maxlength="MAX_NOTE_LENGTH" show-word-limit placeholder="如：这是给土耳其客户的报价，请重点看付款条款" />
+            <div v-if="noteOpen" ref="confirmNote"><el-input v-model="note" type="textarea" aria-label="本次补充说明" :rows="2" :maxlength="MAX_NOTE_LENGTH" show-word-limit placeholder="如：这是给土耳其客户的报价，请重点看付款条款" /></div>
             <div class="links"><el-button v-if="!noteOpen" link type="primary" size="small" @click="noteOpen = true">＋ 添加补充说明</el-button><el-button link type="primary" size="small" :disabled="!stance" @click="reqDrawer = true">查看审核要求</el-button></div>
           </div>
         </template>

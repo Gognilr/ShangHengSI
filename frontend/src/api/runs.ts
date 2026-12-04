@@ -1,4 +1,5 @@
 import { http } from './http'
+import type { OutboundBlock } from './redaction'
 
 /** 回程文字中未能还原的标记（SPEC 9.9），位置为码点下标。 */
 export type MarkKind = 'variant' | 'unknown' | 'shared' | 'note' | 'date' | 'literal' | 'calc'
@@ -94,6 +95,7 @@ export interface RunReceipt {
   chars: number
   rechecks: number
   blocked: number
+  outbound_block?: OutboundBlock
 }
 
 export interface Coverage {

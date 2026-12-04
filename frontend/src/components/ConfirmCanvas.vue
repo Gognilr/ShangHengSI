@@ -647,12 +647,12 @@ const QUICK_PICK: UserCategory[] = ['PERSON', 'ORG', 'IM', 'ADDR']
 const QUICK_KIND: Record<string, string> = { PERSON: 'k-person', ORG: 'k-org', IM: 'k-contact', ADDR: 'k-addr' }
 
 // ---- 定位（4.4） ----
-async function locate(loc: string, text?: string, findingId?: string) {
+async function locate(loc: string, text?: string, findingId?: string, reviewBlock = false) {
   const file = loc === 'NOTE' ? sortedFiles.value[sortedFiles.value.length - 1] : sortedFiles.value.find(f => loc.startsWith(`F${f.seq}-`))
   if (!file) return
   // 原件视图下只切页签，由原件视图按 bbox 高亮
-  if (view.value === 'raw' && rawAvailable(file)) { activeId.value = file.id; return }
-  if (!textView.value) view.value = textViewName()
+  if (view.value === 'raw' && rawAvailable(file) && !reviewBlock) { activeId.value = file.id; return }
+  if (reviewBlock || !textView.value) view.value = textViewName()
   activeId.value = file.id
   await loadFile(file.id)
   unfolded.value = new Set(unfolded.value).add(file.id)
@@ -663,7 +663,8 @@ async function locate(loc: string, text?: string, findingId?: string) {
   box.scrollTop += node.getBoundingClientRect().top - box.getBoundingClientRect().top - 80
   const marked = findingId ? node.querySelector<HTMLElement>(`[data-fid="${CSS.escape(findingId)}"]:not(.ann-tag)`) : null
   const candidates = Array.from(node.querySelectorAll<HTMLElement>('[data-seg]'))
-  const target = marked ?? (findingId ? node : undefined) ?? (text ? candidates.find(el => (el.dataset.orig ?? el.textContent) === text) : undefined) ?? candidates[0] ?? node
+  const match = text ? candidates.find(el => (el.dataset.orig ?? el.textContent) === text) : undefined
+  const target = marked ?? (findingId ? node : undefined) ?? match ?? (reviewBlock ? node : candidates[0] ?? node)
   target.classList.add('flash')
   setTimeout(() => target.classList.remove('flash'), 1600)
 }

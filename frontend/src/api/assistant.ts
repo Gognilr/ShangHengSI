@@ -1,4 +1,5 @@
 import { http } from './http'
+import type { OutboundBlock } from './redaction'
 import type { TaskDetail, TaskFile, TaskListItem, Source, Stance } from './tasks'
 import type { OcrCorrection, PreviewNodes } from './preview'
 import type { Calc, ChatDecision, ChatPreview } from './chat'
@@ -155,6 +156,9 @@ export const assistantApi = {
   history: (query: { page?: number; q?: string; from?: string; to?: string; type?: 'review' | 'chat' | 'bid' | 'meeting' | 'translate' }) => http.get<HistoryPage>(`${base}/history`, query),
   runs: (id: string) => http.get<{ items: RunListItem[] }>(`${base}/${id}/runs`),
   createRun: (id: string, body: SessionRunInput) => http.post<RunCreated>(`${base}/${id}/runs`, body),
+  outboundBlock: (id: string) => http.get<OutboundBlock | null>(`${base}/${id}/runs/outbound-block`),
+  recheckReview: (id: string, body: SessionRunInput) =>
+    http.post<{ passed: true }>(`${base}/${id}/runs/outbound-block`, body),
   outboundReview: (id: string, query: { stance?: Stance; file_ids?: string[]; include_pending?: boolean; scope?: 'full' | 'delta'; main_file_id?: string } = {}) =>
     http.get<{ text: string; note: string | null; material_version: number; chars?: number; delta?: DeltaInfo }>(`${base}/${id}/outbound`,
       { mode: 'review', ...query, include_pending: query.include_pending ? 'true' : undefined }),

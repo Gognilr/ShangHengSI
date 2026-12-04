@@ -5,7 +5,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ApiError } from '@/api/http'
 import { previewApi, type OcrCorrection } from '@/api/preview'
-import { assistantApi, type DiffResult } from '@/api/assistant'
+import { assistantApi, type DiffResult, type SessionRunInput } from '@/api/assistant'
 import { diffParts, substantive } from '@/utils/drafts'
 import { localFindingsApi } from '@/api/localFindings'
 import {
@@ -13,6 +13,8 @@ import {
   redactionApi,
   type AutoKept,
   type ManualInput,
+  type OutboundBlock,
+  type OutboundBlockItem,
   type Party,
   type RedactionItemPos,
   type RedactionInfo,
@@ -38,6 +40,8 @@ import { useHotkeys } from '@/utils/hotkeys'
 import { DOC_TYPE_OPTIONS, KEPT_BY, REDACTION_KINDS, autoKeptReasonLabel, docTypeSourceLabel, redactionKind, suspectReasonLabel, toOptions } from '@/utils/labels'
 import { toast } from '@/utils/toast'
 import { nudgeField } from '@/utils/nudge'
+import { SETTING_TABS } from '@/utils/permissions'
+import { useAuthStore } from '@/stores/auth'
 
 /**
  * mode：review 审核任务；assistant 会话只确认；session-review 会话的“全面审核”确认页（V321-E-06）——
@@ -49,6 +53,7 @@ const props = withDefaults(defineProps<{
   stance?: string; fileIds?: string[]; picked?: string[]; mainId?: string; scope?: 'full' | 'delta'
   /** session-review：父页面的提交（确认 + 发起）；抛出的 ApiError 按错误码在本页显示 */
   submit?: () => Promise<RunCreated | void>
+  sessionInput?: () => SessionRunInput | undefined
   continueQuestion?: boolean
   allowOcr?: boolean
   /** session-review：父页面的未满足条件，非空时不能提交 */
@@ -74,8 +79,10 @@ const emit = defineEmits<{
   (e: 'nudge'): void
   /** 发送前复检拦下、还没处理的处数（顶部步骤条显示） */
   (e: 'blocked', n: number): void
+  (e: 'edit-note'): void
 }>()
 const sessionReview = computed(() => props.mode === 'session-review')
+const auth = useAuthStore()
 const assistant = computed(() => props.mode !== 'review')
 const nodeLoader = computed(() => assistant.value ? assistantApi.nodes : undefined)
 const docTypeOptions = toOptions(DOC_TYPE_OPTIONS)
@@ -149,6 +156,24 @@ const outboundNote = ref<string | null>(null)
 const outboundLoading = ref(false)
 const outboundError = ref('')
 const blockedReason = ref('')
+const reviewMode = computed(() => props.mode !== 'assistant')
+const block = ref<OutboundBlock | null>(null)
+const checking = ref(false)
+const checkError = ref('')
+const checkedReview = ref(false)
+let blockSeq = 0
+let checkSeq = 0
+const reviewInputKey = computed(() => JSON.stringify(sessionReview.value ? props.sessionInput?.() : [props.modelId, skipTemplate.value]))
+function invalidateCheck() {
+  ++checkSeq
+  checkedReview.value = false
+}
+function acceptBlock(record: OutboundBlock | null | undefined) {
+  if (!record?.items.length || (block.value && record.recorded_at < block.value.recorded_at)) return
+  if (record.recorded_at !== block.value?.recorded_at || (record.material_changed && !block.value?.material_changed)) invalidateCheck()
+  block.value = record
+  leaksShown.value = true
+}
 /** 出口复检拦截清单（V31-U5F-02）：提交被拦或上次轮次被拦时显示 */
 const leaksShown = ref(false)
 const leakPanel = ref<InstanceType<typeof LeakPanel>>()
@@ -159,9 +184,12 @@ function showLeaks(summary: string) {
   blockedReason.value = summary
   leaksShown.value = true
   void nextTick(() => leakBox.value?.scrollIntoView({ block: 'start', behavior: 'smooth' }))
-  void nextTick(() => leakPanel.value?.reload())
+  if (reviewMode.value) void loadBlocked()
+  else void nextTick(() => leakPanel.value?.reload(true))
 }
-watch(() => leaksShown.value ? leaksPending.value : 0, n => emit('blocked', n), { immediate: true })
+const needsRecheck = computed(() => leaksShown.value && (reviewMode.value ? !checkedReview.value : leaksPending.value > 0))
+watch(() => needsRecheck.value ? Math.max(1, block.value?.items.length ?? leaksPending.value) : 0,
+  n => emit('blocked', n), { immediate: true })
 const localCount = ref<number | null>(null)
 const loadLocal = () => localFindingsApi.list(props.task.id)
 const loading = ref(true)
@@ -169,6 +197,7 @@ const loadError = ref('')
 const submitting = ref(false)
 const submitError = ref('')
 const skipTemplate = ref(false)
+watch(reviewInputKey, invalidateCheck, { flush: 'sync' })
 const mainDocType = computed(() => files.value.find(f => f.is_main)?.doc_type ?? null)
 
 function applyRedaction(info: RedactionInfo) {
@@ -180,6 +209,7 @@ function applyRedaction(info: RedactionInfo) {
 async function loadSummary() { applyRedaction(await redactionApi.redaction(props.task.id)) }
 let outboundSeq = 0
 async function loadOutbound() {
+  invalidateCheck()
   const seq = ++outboundSeq
   outboundLoading.value = true
   outboundVersion.value = null
@@ -220,10 +250,47 @@ async function loadOutbound() {
   } finally { if (seq === outboundSeq) outboundLoading.value = false }
 }
 async function loadBlocked() {
-  const run = props.task.latest_run
-  if (run?.status !== 'blocked') return
-  try { showLeaks((await runsApi.get(run.id)).error_message ?? '') }
-  catch { showLeaks('') }
+  if (!reviewMode.value) return
+  const seq = ++blockSeq
+  try {
+    const current = await (sessionReview.value ? assistantApi : redactionApi).outboundBlock(props.task.id)
+    if (seq !== blockSeq) return
+    if (current?.items.length) acceptBlock(current)
+    else if (props.task.latest_run?.status === 'blocked' && !block.value) {
+      const run = await runsApi.get(props.task.latest_run.id)
+      if (seq !== blockSeq) return
+      if (run.receipt?.outbound_block) acceptBlock(run.receipt.outbound_block)
+      blockedReason.value = run.error_message ?? ''
+      leaksShown.value = true
+    }
+  } catch (e) {
+    if (seq === blockSeq) checkError.value = e instanceof ApiError ? e.message : '读取上次拦截失败，请刷新页面'
+  }
+}
+function ordinaryInput() {
+  return { use_template: !skipTemplate.value, model_id: props.modelId, expected_material_version: outboundVersion.value ?? undefined }
+}
+async function recheckReview() {
+  if (!canConfirm.value || checking.value || submitting.value || saving.value) {
+    nudgeMissing()
+    return
+  }
+  if (pendingDeletes.size()) { await pendingDeletes.flush(); return }
+  const sessionInput = props.sessionInput?.()
+  if (sessionReview.value && !sessionInput) return
+  ++blockSeq
+  const seq = ++checkSeq
+  checking.value = true
+  checkError.value = ''
+  try {
+    if (sessionReview.value && sessionInput) await assistantApi.recheckReview(props.task.id, sessionInput)
+    else await redactionApi.recheckReview(props.task.id, ordinaryInput())
+    if (seq === checkSeq) checkedReview.value = true
+  } catch (e) {
+    if (seq !== checkSeq) return
+    if (e instanceof ApiError && e.code === 'OUTBOUND_BLOCKED') handleError(e)
+    else checkError.value = e instanceof ApiError ? e.message : '复检失败，请重试'
+  } finally { checking.value = false }
 }
 async function loadLocalCount() {
   if (assistant.value) return
@@ -256,7 +323,7 @@ async function saveOcr(fileId: string, loc: string, body: OcrCorrection) {
     selectedId.value = null
     checked.value = []
     submitError.value = ''
-    if (leaksShown.value) void leakPanel.value?.reload()
+    if (leaksShown.value && !reviewMode.value) void leakPanel.value?.reload()
     await loadAll(true)
     emit('stale')
   } catch (e) {
@@ -271,11 +338,17 @@ async function saveOcr(fileId: string, loc: string, body: OcrCorrection) {
 /** 拦截清单处理成功后：以返回值刷新，并重读签约方（可能出现新的方）和外发文本。 */
 async function afterChange(info: RedactionInfo) {
   applyRedaction(info)
-  if (leaksShown.value) void leakPanel.value?.reload()
+  if (leaksShown.value && !reviewMode.value) void leakPanel.value?.reload()
   try {
     const [p] = await Promise.all([redactionApi.parties(props.task.id), loadOutbound()])
     parties.value = p.items
   } catch (e) { handleError(e) }
+}
+async function afterReviewChange(info?: RedactionInfo) {
+  invalidateCheck()
+  if (info) await afterChange(info)
+  else await loadOutbound()
+  await loadBlocked()
 }
 
 // ---- 保存队列（V31-U5F-03，设计 1.2 第 1 条）----
@@ -288,6 +361,7 @@ let latest: RedactionInfo | null = null
 let partiesTouched = false
 let failed: unknown = null
 function enqueue<T>(save: () => Promise<T>, done?: (r: T) => void): Promise<void> {
+  invalidateCheck()
   saving.value += 1
   submitError.value = ''
   tail = tail.then(async () => {
@@ -316,7 +390,10 @@ async function settle() {
     // 服务器按代号排序，改我方后代号变化会让刚点的那一行跳位；保持界面原有顺序
     const order = new Map(parties.value.map((x, i) => [x.id, i]))
     parties.value = [...p.items].sort((a, b) => (order.get(a.id) ?? order.size) - (order.get(b.id) ?? order.size))
-    if (leaksShown.value) void leakPanel.value?.reload()
+    if (leaksShown.value) {
+      if (reviewMode.value) void loadBlocked()
+      else void leakPanel.value?.reload()
+    }
   } catch { /* 网络中断：保持当前显示，下一次操作或刷新时对齐 */ }
   if (error) {
     handleError(error)
@@ -342,7 +419,16 @@ function handleError(e: unknown) {
   if (e instanceof ApiError) {
     const base = TASK_ERROR_MESSAGES[e.code] ?? RUN_ERROR_MESSAGES[e.code] ?? REDACTION_ERROR_MESSAGES[e.code] ?? e.message
     // 出口复检拦截：改为逐条列出的拦截清单，可定位、就地处理
-    if (e.code === 'OUTBOUND_BLOCKED') { submitError.value = ''; showLeaks(e.message); return }
+    if (e.code === 'OUTBOUND_BLOCKED') {
+      if (reviewMode.value) {
+        ++blockSeq
+        invalidateCheck()
+        acceptBlock((e.data as { outbound_block?: OutboundBlock } | undefined)?.outbound_block)
+      }
+      submitError.value = ''
+      showLeaks(e.message)
+      return
+    }
     submitError.value = base
     // 会话审核：材料变了或会话正忙时，会话本身（文件、轮次、状态）也可能变了，一并让外层刷新
     if (e.code === 'TASK_STATE_CONFLICT' || (sessionReview.value && ['MATERIAL_CHANGED', 'SESSION_BUSY', 'FILES_PARSING'].includes(e.code))) emit('stale')
@@ -694,6 +780,54 @@ const outboundLength = computed(() => outboundLoading.value || !outboundText.val
 const reqDrawer = ref(false)
 const localDrawer = ref(false)
 const outboundDrawer = ref(false)
+const generatedSource = ref('')
+const sourceSettings: Record<string, string> = {
+  company_profile: 'requirements', company_requirements: 'requirements',
+  company_template: 'templates', law_library: 'laws', redaction: 'redaction',
+}
+watch(outboundDrawer, open => { if (!open) generatedSource.value = '' })
+const noteDrawer = ref(false)
+const reviewNote = ref(props.task.user_note ?? '')
+const noteDraft = ref('')
+const noteSaving = ref(false)
+const noteError = ref('')
+watch(() => props.task.user_note, note => { reviewNote.value = note ?? '' })
+async function saveReviewNote() {
+  const value = noteDraft.value.trim()
+  if (noteSaving.value) return
+  noteSaving.value = true
+  noteError.value = ''
+  try {
+    const task = await tasksApi.patch(props.task.id, { user_note: value })
+    reviewNote.value = task.user_note ?? ''
+    noteDrawer.value = false
+    await loadAll(true)
+    emit('stale')
+  } catch (e) { noteError.value = e instanceof ApiError ? e.message : '补充说明保存失败' }
+  finally { noteSaving.value = false }
+}
+function openBlockSource(item: OutboundBlockItem) {
+  const loc = item.anchor_loc || item.loc
+  if (item.edit_source === 'parties') nudgeField(partiesSec.value)
+  else if (item.edit_source === 'user_note') {
+    if (sessionReview.value) emit('edit-note')
+    else { noteError.value = ''; noteDraft.value = reviewNote.value; noteDrawer.value = true }
+  } else if (loc && item.edit_source === 'file' && files.value.some(f => loc.startsWith(`F${f.seq}-`))) {
+    void canvas.value?.locate(loc, item.text, undefined, true)
+  } else {
+    const tab = SETTING_TABS.find(t => t.name === sourceSettings[item.edit_source])
+    if (tab && auth.can(...tab.perms)) {
+      window.open(`/settings/${tab.name}`, '_blank', 'noopener')
+    } else if (item.edit_source === 'company_requirements') {
+      reqDrawer.value = true
+    } else {
+      generatedSource.value = tab ? `请由有权限的人员在“设置 · ${tab.label}”中核对这一项，再重新复检。`
+        : item.edit_source === 'file' ? '请核对生成这段内容的原文件，修改后重新加入本轮。'
+        : '请核对本轮审核范围、材料和补充说明。该区块由系统生成。'
+      outboundDrawer.value = true
+    }
+  }
+}
 // 后台保存中也可以点；点击后先等保存队列清空，有失败则停在本页（已回滚并提示）
 const ourMissing = computed(() => !(assistant.value && !props.requireOurParty ? ourCount.value <= 1 : ourCount.value === 1))
 // 缺的只是用户该选的项（我方、父页面的立场 / 模型）时按钮仍可点，点击定位到缺项（V33-C-01）；等待类条件照旧禁用
@@ -734,7 +868,7 @@ function startSubmitClock() {
 onBeforeUnmount(() => window.clearInterval(submitTimer))
 
 async function confirmSend() {
-  if (!canConfirm.value || Date.now() - focusedByHotkeyAt < 600) return
+  if (!canConfirm.value || needsRecheck.value || checking.value || submitting.value || Date.now() - focusedByHotkeyAt < 600) return
   submitError.value = ''
   submitting.value = true
   submitStep.value = saving.value ? 'saving' : pendingDeletes.size() ? 'files' : 'sending'
@@ -743,14 +877,17 @@ async function confirmSend() {
     // 先等后台保存全部完成；有失败时界面已回滚并提示，停在本页
     if (saving.value) {
       await tail
-      if (submitError.value || !canConfirm.value) return
+      if (submitError.value || !canConfirm.value || needsRecheck.value) return
     }
     // 撤销期内删除的文件仍在服务器上：先真删并等重算完成，用户看到更新后的回执再确认
     if (pendingDeletes.size()) { submitStep.value = 'files'; await pendingDeletes.flush(); return }
     submitStep.value = 'sending'
     if (sessionReview.value) rememberedToast(await props.submit?.())
     else if (assistant.value) await assistantApi.confirm(props.task.id)
-    else rememberedToast(await runsApi.create(props.task.id, !skipTemplate.value, props.modelId, outboundVersion.value ?? undefined))
+    else {
+      const body = ordinaryInput()
+      rememberedToast(await runsApi.create(props.task.id, body.use_template, body.model_id, body.expected_material_version))
+    }
     emit('confirmed')
   } catch (e) { handleError(e) }
   finally { submitting.value = false; window.clearInterval(submitTimer) }
@@ -789,7 +926,7 @@ useHotkeys({
 }, { enabled: computed(() => !assistant.value || sessionReview.value) })
 /** 工具条“去确认 / 去处理”（二版 6.7）：被拦截时滚到拦截卡，否则滚到右栏底部的主按钮并闪一下 */
 function focusConfirm() {
-  if (leaksShown.value && leaksPending.value && leakBox.value) { nudgeField(leakBox.value); return }
+  if (needsRecheck.value && leakBox.value) { nudgeField(leakBox.value); return }
   const box = confirmBox.value
   if (!box) return
   box.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
@@ -803,7 +940,7 @@ defineExpose({ focusConfirm })
 <template>
   <div class="wb" @dragenter.prevent="onDragEnter" @dragover.prevent @dragleave="onDragLeave" @drop.prevent="onDrop">
     <div class="canvas">
-      <ConfirmCanvas ref="canvas" :diff-loader="sessionReview ? diffLoader : undefined" :ai-view="true" :node-loader="nodeLoader" :task-id="task.id" :files="visibleFiles" :items="redactedItems" :suspects="suspects" :note="task.user_note" :selected-suspect-id="selectedId" :locked="locked" :protected-count="replacedTotal" :kind-filter="kindPick"
+      <ConfirmCanvas ref="canvas" :diff-loader="sessionReview ? diffLoader : undefined" :ai-view="true" :node-loader="nodeLoader" :task-id="task.id" :files="visibleFiles" :items="redactedItems" :suspects="suspects" :note="reviewNote || null" :selected-suspect-id="selectedId" :locked="locked" :protected-count="replacedTotal" :kind-filter="kindPick"
         :raw-loader="sessionReview ? assistantApi.raw : undefined" :correct-ocr="canCorrectOcr ? saveOcr : undefined" :ocr-version="outboundVersion"
         :ocr-busy="loading || outboundLoading || locked || saving > 0 || submitting" @ocr-editing="ocrEditing = $event" @manual="onManual" @revoke="onRevoke" @keep="s => keepOne(s, true)" @restore="restoreOne" @replace="replaceOne" @adjust="onAdjust">
         <template #bar>
@@ -819,7 +956,13 @@ defineExpose({ focusConfirm })
     <aside v-loading="loading" class="rail" :style="{ flexBasis: `${railWidth}px` }">
       <div class="rail-scroll si-stagger">
         <SiNotice v-if="loadError" type="error" :closable="false" :title="loadError" />
-        <div v-if="leaksShown" ref="leakBox"><LeakPanel ref="leakPanel" :task-id="task.id" :files="files" :locked="locked || saving > 0" :summary="blockedReason" @locate="(loc, text) => canvas?.locate(loc, text)" @changed="afterChange" @pending="leaksPending = $event" @parties="nudgeField(partiesSec)" /></div>
+        <div v-if="leaksShown" ref="leakBox">
+          <LeakPanel ref="leakPanel" :task-id="task.id" :files="files" :locked="locked || saving > 0 || submitting || checking || noteSaving || (reviewMode && outboundLoading)"
+            :summary="blockedReason" :review="reviewMode" :record="block" :passed="checkedReview" :checking="checking" :check-error="checkError"
+            @locate="(loc, text) => canvas?.locate(loc, text)" @changed="afterChange" @pending="leaksPending = $event"
+            @parties="nudgeField(partiesSec)" @source="openBlockSource" @review-changed="afterReviewChange" @recheck="recheckReview" />
+        </div>
+        <p v-else-if="checkError" class="err" role="status">{{ checkError }}</p>
 
         <!-- ① 签约方与我方 -->
         <section ref="partiesSec" class="rp-card">
@@ -969,7 +1112,7 @@ defineExpose({ focusConfirm })
           <li v-if="parties.length" class="ok"><CircleCheck :size="15" :stroke-width="1.75" />签约方已列出，可在上方核对</li>
           <li v-if="suspects.length" class="info"><CircleDot :size="15" :stroke-width="1.75" /><template v-if="suspectsKept">{{ suspects.length }} 处拿不准的：遮住 {{ suspects.length - suspectsKept }} 处，保留原文 {{ suspectsKept }} 处</template><template v-else>{{ suspects.length }} 处拿不准的已默认遮住</template></li>
           <li v-if="sessionReview && blocker" class="todo"><CircleDot :size="15" :stroke-width="1.75" /><button v-if="blockerChoice" type="button" class="cond-link" @click="emit('nudge')">{{ blocker }}</button><template v-else>{{ blocker }}</template></li>
-          <li v-if="leaksShown && leaksPending" class="todo"><CircleDot :size="15" :stroke-width="1.75" /><button type="button" class="cond-link" @click="nudgeField(leakBox)">还有 {{ leaksPending }} 处拦截未处理</button></li>
+          <li v-if="needsRecheck" class="todo"><CircleDot :size="15" :stroke-width="1.75" /><button type="button" class="cond-link" @click="nudgeField(leakBox)">查看拦截与处理清单</button></li>
           <li v-if="waiting || parsingFiles" class="todo"><CircleDot :size="15" :stroke-width="1.75" />文件正在读取，请稍候</li>
           <li v-if="failedFiles" class="todo"><CircleDot :size="15" :stroke-width="1.75" />有读取失败的文件，请先删除</li>
           <li v-if="ocrEditing" class="info"><CircleDot :size="15" :stroke-width="1.75" />请先保存或取消扫描文字校对</li>
@@ -982,14 +1125,20 @@ defineExpose({ focusConfirm })
         </p>
         <div ref="confirmBox" class="confirm-btn" :class="{ flash: confirmFlash }">
           <p v-if="continueQuestion && !submitting" class="hint">确认后继续已提交的提问。<el-button link type="primary" @click="emit('cancel-waiting')">取消续发</el-button></p>
-          <el-button type="primary" size="large" :disabled="submitting || !readyExceptChoices || (leaksShown && leaksPending > 0)" @click="onConfirmClick"><Send :size="16" :stroke-width="1.75" />{{ submitting ? '正在提交…' : leaksShown ? '重新发送' : assistant && !sessionReview ? (continueQuestion ? '确认并继续发送' : '确认遮住') : '确认发送并开始审核' }}</el-button>
+          <el-button type="primary" size="large" :disabled="submitting || checking || !readyExceptChoices || needsRecheck" @click="onConfirmClick"><Send :size="16" :stroke-width="1.75" />{{ submitting ? '正在提交…' : assistant && !sessionReview ? (continueQuestion ? '确认并继续发送' : '确认遮住') : '确认发送并开始审核' }}</el-button>
         </div>
       </div>
     </aside>
 
-    <RequirementsDrawer v-model="reqDrawer" :stance="task.stance" :source="task.source" :doc-type="mainDocType" :user-note="task.user_note" />
+    <RequirementsDrawer v-model="reqDrawer" :stance="task.stance" :source="task.source" :doc-type="mainDocType" :user-note="reviewNote || null" />
+    <el-drawer v-model="noteDrawer" title="修改本次补充说明" size="480px" append-to-body>
+      <el-input v-model="noteDraft" aria-label="本次补充说明" type="textarea" :rows="5" :maxlength="500" show-word-limit />
+      <p v-if="noteError" role="alert">{{ noteError }}</p>
+      <template #footer><el-button @click="noteDrawer = false">取消</el-button><el-button type="primary" :loading="noteSaving" @click="saveReviewNote">保存补充说明</el-button></template>
+    </el-drawer>
     <el-drawer v-model="localDrawer" title="本地校验结果" size="560px" append-to-body><LocalCheckList :loader="loadLocal" :load-key="task.id" @count="localCount = $event" /></el-drawer>
     <el-drawer v-model="outboundDrawer" :title="scope === 'delta' ? '将发送的变化与问题' : '将发送的全文'" size="640px" append-to-body>
+      <p v-if="generatedSource">{{ generatedSource }}</p>
       <p v-if="outboundNote" class="hint">{{ outboundNote }}</p>
       <pre class="outbound">{{ outboundText }}</pre>
     </el-drawer>

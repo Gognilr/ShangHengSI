@@ -99,7 +99,46 @@ export interface Leak {
 }
 export interface LeakList { items: Leak[]; other: number }
 
+export interface OutboundBlockItem {
+  loc: string | null
+  anchor_loc?: string
+  file_id?: string
+  cell?: string | null
+  page?: number | null
+  section: string
+  label: string
+  category: string
+  action: 'locate_and_replace' | 'edit_source'
+  edit_source: string
+  request?: number
+  request_start: number
+  request_end: number
+  char_start?: number
+  char_end?: number
+  replace_category?: UserCategory | null
+  keepable: boolean
+  before?: string
+  text?: string
+  after?: string
+}
+
+export interface OutboundBlock {
+  recorded_at: string
+  material_version: number
+  material_changed?: boolean
+  stage: 'submission' | 'gateway'
+  delivery: 'not_sent' | 'partially_sent'
+  sent_calls: number
+  message: string
+  items: OutboundBlockItem[]
+}
+
+export interface ReviewCheckInput { use_template: boolean; model_id?: number; expected_material_version?: number }
+
 export const redactionApi = {
+  outboundBlock: (id: string) => http.get<OutboundBlock | null>(`/tasks/${id}/runs/outbound-block`),
+  recheckReview: (id: string, body: ReviewCheckInput) =>
+    http.post<{ passed: true }>(`/tasks/${id}/runs/outbound-block`, body),
   /** 撤销“已记住”的保留词（只删本人的记忆行，V321-E-07） */
   forgetKept: (taskId: string, hashes: string[]) => http.post<void>(`/tasks/${taskId}/redaction/forget-kept`, { hashes }),
   parties: (taskId: string) => http.get<{ items: Party[] }>(`/tasks/${taskId}/parties`),
@@ -112,7 +151,7 @@ export const redactionApi = {
   /** 每次最多 200 组，任一 id 不属于本任务时整批 404。 */
   batchSuspects: (taskId: string, ids: number[], decision: 'ignore' | 'reset') =>
     http.post<RedactionInfo>(`/tasks/${taskId}/redaction/suspects/batch`, { ids, decision }),
-  manual: (taskId: string, body: { loc: string; char_start: number; char_end: number; category: UserCategory; remember?: boolean }) =>
+  manual: (taskId: string, body: ManualInput & { remember?: boolean; block_recorded_at?: string }) =>
     http.post<RedactionInfo>(`/tasks/${taskId}/redaction/manual`, body),
   revoke: (taskId: string, body: { loc: string; char_start: number; char_end: number }) =>
     http.post<RedactionInfo>(`/tasks/${taskId}/redaction/revoke`, body),
@@ -130,6 +169,6 @@ export const redactionApi = {
   outbound: (taskId: string) => http.get<{ text: string; note: string | null; material_version: number }>(`/tasks/${taskId}/redaction/outbound`),
   leaks: (taskId: string) => http.get<LeakList>(`/tasks/${taskId}/redaction/leaks`),
   /** 确认这一处可以发送（只限电话、人名等重扫命中；已替换内容与金额不可豁免）。 */
-  keepLeak: (taskId: string, body: { loc: string; char_start: number; char_end: number }) =>
+  keepLeak: (taskId: string, body: { loc: string; char_start: number; char_end: number; block_recorded_at?: string }) =>
     http.post<LeakList>(`/tasks/${taskId}/redaction/leaks/keep`, body),
 }
