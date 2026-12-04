@@ -59,6 +59,38 @@ class DocxImage:
 
 
 @dataclass
+class DocxGridCell:
+    loc: str
+    row: int
+    column: int
+    col_span: int
+    row_span: int = 1
+    merge_master_loc: str | None = None  # 纵向延续格指向主格；普通空格仍有自己的 loc
+
+
+@dataclass
+class DocxGridRow:
+    row: int
+    grid_before: int
+    grid_after: int
+    cells: list[DocxGridCell] = field(default_factory=list)
+
+
+@dataclass
+class DocxGridTable:
+    loc: str
+    parent_loc: str | None
+    column_count: int
+    rows: list[DocxGridRow] = field(default_factory=list)
+
+
+@dataclass
+class DocxGrid:
+    tables: list[DocxGridTable] = field(default_factory=list)
+    version: int = 1
+
+
+@dataclass
 class ParsedFile:
     nodes: list[ParsedNode]
     page_count: int | None
@@ -67,6 +99,7 @@ class ParsedFile:
     ocr_pages: int = 0  # 本文件实际做了 OCR 的页数（图片记 1）
     ocr_pending: list[int] = field(default_factory=list)  # 延后识别的页码 / DOCX 图片序号（标书投标文件，V34-B-04）
     images: list[DocxImage] = field(default_factory=list)  # DOCX 正文内嵌图片，未经尺寸筛选（V35-C-01）
+    docx_grid: DocxGrid | None = None
 
 
 # 解析限制与阈值（SPEC 8.5、8.7）

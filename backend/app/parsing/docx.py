@@ -26,9 +26,11 @@ from io import BytesIO
 
 from lxml import etree
 
-from app.parsing.model import DocxImage, ParsedFile, ParsedNode, ParseError, strip_invisible
+from app.parsing.model import (
+    DocxGrid, DocxGridCell, DocxGridRow, DocxGridTable, DocxImage, ParsedFile, ParsedNode, ParseError, strip_invisible,
+)
 
-PARSER_VERSION = "docx-4"  # 识别 Word 勾选符号，保留分区的隐藏区间
+PARSER_VERSION = "docx-5"  # 正文表格逻辑网格
 
 # 与上传检查（SPEC 17.6）相同的解压上限；这里再查一次，不依赖调用方
 MAX_ARCHIVE_BYTES = 200 * 1024 * 1024
@@ -271,7 +273,8 @@ class _W:
 
     _NAMES = (
         "abstractNum", "abstractNumId", "basedOn", "body", "br", "cellDel", "cellIns", "commentReference", "cr",
-        "customXml", "default", "delText", "document", "drawing", "footerReference", "gridBefore", "gridSpan",
+        "customXml", "default", "delText", "document", "drawing", "footerReference", "gridAfter", "gridBefore",
+        "gridCol", "gridSpan", "tblGrid", "vMerge",
         "headerReference", "id", "ilvl", "ins", "isLgl", "lvl", "lvlOverride", "lvlRestart", "lvlText", "moveFrom",
         "moveTo", "name", "noBreakHyphen", "num", "numFmt", "numId", "numPr", "numStyleLink", "object",
         "outlineLvl", "p", "pPr", "pStyle", "pict", "ptab", "r", "rPr", "rPrChange", "sdt", "sdtContent", "sectPr",
@@ -604,6 +607,7 @@ class _DocxParser:
         self.embedded_objects: set[etree._Element] = set()
         self.p = 0  # 正文段落序号
         self.t = 0  # 正文顶层表格序号
+        self.grid = DocxGrid()
         self.comments: dict[str, etree._Element] = {}
         self.emitted_comments: set[str] = set()
         self.track = track
@@ -685,7 +689,7 @@ class _DocxParser:
         warnings = self._warnings(nodes, bool(notes))
         if self.track:
             return TrackedDocx(nodes=nodes, page_count=None, has_revisions=self.has_revisions,
-                               warnings=warnings, document=root,
+                               warnings=warnings, document=root, docx_grid=self.grid,
                                node_paragraphs=self.node_paragraphs, images=images)
         if self.preserve_whitespace:
             omitted = notes + (["批注"] if self.comments else [])
@@ -694,9 +698,9 @@ class _DocxParser:
             if self.embedded_objects:
                 omitted.append("嵌入对象")
             return ComparisonDocx(nodes=nodes, page_count=None, has_revisions=self.has_revisions,
-                                  warnings=warnings, images=images, omitted=omitted)
+                                  warnings=warnings, images=images, omitted=omitted, docx_grid=self.grid)
         return ParsedFile(nodes=nodes, page_count=None, has_revisions=self.has_revisions,
-                          warnings=warnings, images=images)
+                          warnings=warnings, images=images, docx_grid=self.grid)
 
     def _images(self, nodes: list[ParsedNode], rels) -> tuple[list[ParsedNode], list[DocxImage]]:
         """取出图片占位节点：同一图片文件只列第一次出现；关系缺失或不是图片的仍按嵌入对象提示。"""
@@ -859,11 +863,10 @@ class _DocxParser:
                 self.has_revisions = True
             yield tr, inserted
 
-    def _cells(self, tr: etree._Element):
-        """行中接受修订后仍存在的单元格：(tc, 所在网格列, 有修订)。"""
+    def _cells(self, tr: etree._Element, grid_before: int):
+        """行中接受修订后仍存在的单元格：(tc, 所在网格列, 横跨, 有修订)。"""
         w = self.w
-        tr_pr = tr.find(w.trPr)
-        col = 1 + max(0, _int(_child_val(tr_pr, w.gridBefore, w.val), 0))
+        col = 1 + grid_before
         for tc in self._items(tr, (w.tc,)):
             tc_pr = tc.find(w.tcPr)
             span = max(1, _int(_child_val(tc_pr, w.gridSpan, w.val), 1))
@@ -873,7 +876,7 @@ class _DocxParser:
             inserted = tc_pr is not None and tc_pr.find(w.cellIns) is not None
             if inserted:
                 self.has_revisions = True
-            yield tc, col, inserted
+            yield tc, col, span, inserted
             col += span
 
     @staticmethod
@@ -946,11 +949,36 @@ class _DocxParser:
         out.extend(self._side_nodes(para.side, loc))
 
     def _table(self, tbl: etree._Element, prefix: str, parent: str | None, out: list[ParsedNode]) -> None:
-        r = 0
-        for tr, row_inserted in self._rows(tbl):
-            r += 1
-            for tc, col, cell_inserted in self._cells(tr):
-                self._cell(tc, f"{prefix}-R{r}-C{col}", parent, out, row_inserted or cell_inserted)
+        w = self.w
+        table = DocxGridTable(prefix, parent, len(tbl.findall(f"{w.tblGrid}/{w.gridCol}")))
+        self.grid.tables.append(table)
+        previous_merges: dict[tuple[int, int], DocxGridCell] = {}
+        for r, (tr, row_inserted) in enumerate(self._rows(tbl), 1):
+            tr_pr = tr.find(w.trPr)
+            before = max(0, _int(_child_val(tr_pr, w.gridBefore, w.val), 0))
+            after = max(0, _int(_child_val(tr_pr, w.gridAfter, w.val), 0))
+            row = DocxGridRow(r, before, after)
+            table.rows.append(row)
+            end = before
+            merges: dict[tuple[int, int], DocxGridCell] = {}
+            for tc, col, span, cell_inserted in self._cells(tr, before):
+                cell = DocxGridCell(f"{prefix}-R{r}-C{col}", r, col, span)
+                row.cells.append(cell)
+                end = col + span - 1
+                merge = tc.find(f"{w.tcPr}/{w.vMerge}")
+                if merge is not None:
+                    key = (col, span)
+                    mode = merge.get(w.val, "continue")
+                    if mode == "restart":
+                        merges[key] = cell
+                    elif mode == "continue" and (master := previous_merges.get(key)) is not None:
+                        master.row_span += 1
+                        cell.merge_master_loc = master.loc
+                        merges[key] = master
+                        continue
+                self._cell(tc, cell.loc, parent, out, row_inserted or cell_inserted)
+            table.column_count = max(table.column_count, end + after)
+            previous_merges = merges
 
     def _cell(self, tc: etree._Element, loc: str, parent: str | None, out: list[ParsedNode], rev: bool) -> None:
         """单元格的直接段落合成一个节点（多段用换行连接）；嵌套表格单独编号，排在该单元格之后。"""
@@ -1067,7 +1095,7 @@ class _DocxParser:
         items: list[_FlatParagraph] = []
         side: list[tuple] = []
         for tr, row_inserted in self._rows(tbl):
-            for tc, _col, cell_inserted in self._cells(tr):
+            for tc, _col, _span, cell_inserted in self._cells(tr, 0):
                 sub_items, sub_side = self._flatten(tc)
                 inserted = row_inserted or cell_inserted
                 items.extend((t, r or inserted, h, "" if inserted else b, [] if inserted else v)
