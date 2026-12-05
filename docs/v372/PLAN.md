@@ -19,7 +19,7 @@
 | V372-W-03 | 全部预览、勾选和翻页联动 | W-02 | GPT-6.1 Sol · high | Claude Sonnet · high | 混合纸型和未勾票可浏览，打印范围正确 | 已完成（2026-12-04，Codex，[报告](reports/V372-W-03.md)） |
 | V372-W-04 | 紧凑顶栏、三栏对齐及清单总额 | W-03 | Claude Sonnet · high | GPT-6.1 Sol · high | 真实路由宽窄窗走查 | 已完成（2026-12-04，Codex，[报告](reports/V372-W-04.md)） |
 | V372-W-05 | 首页 Windows 客户端下载 | W-04 | GPT-6.1 Sol · high | Claude Sonnet · high | 普通员工实际下载并比对四包哈希 | 已完成（2026-12-04，Codex，[报告](reports/V372-W-05.md)） |
-| V372-Z | 集中复核与候选交付 | V372、V373 全部实施卡 | Claude Opus · high | GPT-6.1 Sol · high | 发票专项、联合候选及现场状态，等待发布决定 | 候选待审（2026-12-05，Codex，[联合报告](../v373/reports/V373-Z.md)，全量 1，修后专项 0） |
+| V372-Z | 集中复核与候选交付 | V372、V373 全部实施卡 | Claude Opus · high | GPT-6.1 Sol · high | 发票专项、联合候选及现场状态，等待发布决定 | 候选待审（2026-12-05，Codex，[联合报告](../v373/reports/V373-Z.md)，现场核验完成，全量 1，修后专项 0） |
 
 ## 二、任务卡
 
