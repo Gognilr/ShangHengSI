@@ -4,7 +4,7 @@
 
 企业商务文件 AI 智能审查助手：在公司局域网内使用的商务文件初审工具，适用于合同、报价单、订单、询价函和各类函件。
 
-**源码版本 V3.6.1** · [阶段复核](docs/v36/reports/V36-Z.md)。
+**源码版本 V3.7.3** · [阶段复核](docs/v373/reports/V373-Z.md)。
 
 敏感信息不出内网：文件在本地解析、校验并**自动脱敏**，发给云端大模型的只有脱敏后的文本；审核结果在本地还原成真实名称后再展示。
 
@@ -38,8 +38,15 @@
 | 标书初审 | 招标方对 3～5 家投标文件做资格、符合性审查与串标线索初审（V3.4 新增） |
 | 会议纪要 | 会议录音在本地转写并生成纪要 |
 | 翻译 | 文件与粘贴文本翻译，本地运行 |
-| 发票管家 | 本机识别国内发票，预览并下载 Excel 清单，批次内容仅在内存中暂存并自动清除。 |
+| 发票管家 | 本机识别国内发票，生成清单并排版打印：按 A4 / 凭证纸分组出纸、每组确认后继续，可存 PDF、导出 Excel 清单；另有 Windows 桌面客户端「商衡发票管家」。批次内容仅在内存中暂存并自动清除。 |
 | 历史记录 | 全部历史审核任务与会话（V3.2 起由“审核历史”改称） |
+
+V3.7.x 亮点
+
+- **发票打印上线（V3.7.0）**：发票管家新增离线排版打印，清单与打印版面共用同一批文件，按 A4 / 240×140mm 凭证纸分组出纸、每组确认后才继续，支持手动配纸、左装订、PDF 保存与 Excel 导出；配套 Windows 桌面客户端「商衡发票管家」（Tauri，标准版与 OCR 版）随仓发布，V3.7.1 完成双端界面优化，V3.7.2 补齐网页端自动配纸与预览联动。
+- **出口复检加固（V3.7.3）**：普通审核与会话审核的发送前复检全流程实测——拦截、定位替换、单独复检、明确确认后才入队。
+- **DOCX 表格保真（V3.7.3）**：横跨、纵跨、嵌套表的脱敏、还原与批注都落回原格。
+- V3.7.3 已于 2026-12-05 正式发布，生产服务器完成升级并通过现场核验（发票打印实测纸幅、目标打印机出纸）。
 
 V3.6.0 亮点
 
@@ -92,7 +99,8 @@ V3.5.0 亮点
 | 后端 | Python 3.12、FastAPI、Uvicorn、Pydantic v2 |
 | 数据库与任务队列 | PostgreSQL 16（同时用 `SELECT … FOR UPDATE SKIP LOCKED` 承担任务队列） |
 | ORM 与迁移 | SQLAlchemy 2、Alembic、psycopg 3 |
-| 解析 | python-docx + lxml、openpyxl、pdfplumber、RapidOCR（onnxruntime CPU 推理） |
+| 解析 | python-docx + lxml、openpyxl、pdfplumber、RapidOCR（PP-OCRv6 模型，onnxruntime CPU 推理） |
+| 桌面客户端 | Tauri 2 + 原生 HTML/CSS/JS（商衡发票管家，`fapiao-print-master/`） |
 | 加密 | cryptography（AES-256-GCM）、argon2-cffi（argon2id） |
 | 大模型 | 任意 OpenAI 兼容的 Chat Completions 接口（如 DeepSeek），只在网关中通过 `httpx` 调用 |
 | 部署 | Docker Compose v2、Caddy 2（HTTPS 与静态文件） |
@@ -120,12 +128,13 @@ converter / transcriber / translator
 ```text
 backend/    FastAPI 应用、worker、Alembic 迁移、资源文件、测试
 frontend/   Vue 3 单页应用
+fapiao-print-master/  商衡发票管家 Windows 桌面客户端（Tauri）
 converter/  离线旧格式转换服务（不接网络）
 transcriber/ 离线录音转写服务（不接网络）
 translator/ 离线本地翻译服务（不接网络）
 deploy/     docker-compose.yml、Caddyfile、.env.example
 docs/       SPEC.md（完整规格）、TASKS.md（任务清单）、open_questions.md、design/、
-            各版本目录（v2/ … v33/）、acceptance/（安装与升级记录）、ops/（运维说明）
+            各版本目录（v2/ … v373/）、acceptance/（安装与升级记录）、ops/（运维说明）
 ```
 
 ## 快速开始（开发环境）
@@ -165,7 +174,7 @@ docker run --rm --network aireview-test -e TEST_DATABASE_URL=postgresql://postgr
 
 ## 项目状态
 
-最新正式发布为 V3.5.1 质量修复版（2026-11-26）。见 [V3.5.1 发布报告](docs/v351/reports/V351-Z.md)及[服务器升级记录](docs/acceptance/V3.5.1升级记录.md)。
+最新正式发布为 V3.7.3（2026-12-05），生产服务器已由 V3.7.1 升级至 V3.7.3 并完成现场核验。见 [V3.7.3 发布报告](docs/v373/reports/V373-Z.md)。
 
 ## 文档
 
