@@ -117,3 +117,22 @@ def test_table_continued_on_next_page_checked_as_one(repeat_header):
     tables, results = _checks(parsed)
     assert [(t.table, t.rows_checked, t.row_errors, t.total_ok) for t in tables] == [("F1-PG1-T1", 3, 0, True)]
     assert results == []
+
+
+def test_scanned_pdf_page_with_rowspan_table_and_tail_note():
+    """V38-S-01：扫描 PDF 页中的有线跨行报价表产出主格 table_cell（无重复延续格）且表尾备注归还 ocr_block。"""
+    from pathlib import Path
+
+    fixture = Path(__file__).resolve().parent / "fixtures" / "ocr_eval" / "quotation_rowspan_stamp_skew.png"
+
+    def scanned_page(c):
+        c.drawImage(str(fixture), 36, H - 460, width=523, height=361)
+
+    parsed = parse_pdf(_pdf([scanned_page]), 1)
+    cells = {n.loc: n for n in parsed.nodes if n.kind == "table_cell"}
+    assert "计算节点" in cells["F1-PG1-T1-R2-C1"].text and "F1-PG1-T1-R3-C1" not in cells
+    assert "网络设备" in cells["F1-PG1-T1-R4-C1"].text and "F1-PG1-T1-R5-C1" not in cells
+    assert "合计" in cells["F1-PG1-T1-R6-C1"].text and "F1-PG1-T1-R6-C2" not in cells
+    assert "64,500.00" in cells["F1-PG1-T1-R6-C5"].text
+    blocks = [n.text for n in parsed.nodes if n.kind == "ocr_block"]
+    assert any("有效期三十日" in t for t in blocks)
