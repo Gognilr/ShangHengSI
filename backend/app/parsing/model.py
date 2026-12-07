@@ -90,6 +90,66 @@ class DocxGrid:
     version: int = 1
 
 
+def build_grid_table(
+    loc: str,
+    row_count: int,
+    column_count: int,
+    cells: list[tuple[int, int, int, int]],
+    *,
+    parent_loc: str | None = None,
+) -> DocxGridTable:
+    """按 (row, col, row_span, col_span)（1-based）组装 version=1 逻辑网格表，延续格指向主格 loc。"""
+    masters: dict[tuple[int, int], tuple[int, int]] = {}
+    covered: dict[tuple[int, int], tuple[int, int, int]] = {}
+    for row, col, row_span, col_span in cells:
+        r_span = max(1, int(row_span))
+        c_span = max(1, int(col_span))
+        masters[(row, col)] = (r_span, c_span)
+        for rr in range(row, row + r_span):
+            for cc in range(col, col + c_span):
+                if (rr, cc) != (row, col):
+                    covered[(rr, cc)] = (row, col, c_span)
+
+    grid_rows: list[DocxGridRow] = []
+    for r in range(1, row_count + 1):
+        row_cells: list[DocxGridCell] = []
+        c = 1
+        while c <= column_count:
+            if (r, c) in masters:
+                r_span, c_span = masters[(r, c)]
+                row_cells.append(
+                    DocxGridCell(
+                        loc=f"{loc}-R{r}-C{c}",
+                        row=r,
+                        column=c,
+                        col_span=c_span,
+                        row_span=r_span,
+                    )
+                )
+                c += c_span
+            elif (r, c) in covered:
+                mr, mc, c_span = covered[(r, c)]
+                if c == mc:
+                    row_cells.append(
+                        DocxGridCell(
+                            loc=f"{loc}-R{r}-C{c}",
+                            row=r,
+                            column=c,
+                            col_span=c_span,
+                            row_span=1,
+                            merge_master_loc=f"{loc}-R{mr}-C{mc}",
+                        )
+                    )
+                    c += c_span
+                else:
+                    c += 1
+            else:
+                row_cells.append(DocxGridCell(loc=f"{loc}-R{r}-C{c}", row=r, column=c, col_span=1, row_span=1))
+                c += 1
+        grid_rows.append(DocxGridRow(row=r, grid_before=0, grid_after=0, cells=row_cells))
+    return DocxGridTable(loc=loc, parent_loc=parent_loc, column_count=column_count, rows=grid_rows)
+
+
 @dataclass
 class ParsedFile:
     nodes: list[ParsedNode]
