@@ -1,0 +1,181 @@
+"""将 CAP4 主表投影为查重所需的最少字段。不遍历子表、定义或审批历史。"""
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Literal
+from zoneinfo import ZoneInfo
+
+DEFAULT_FIELDS = {
+    "order_number": "申报编号",
+    "declared_at": "申报日期",
+    "payment_status": "支付情况",
+    "paid_at": "支付时间",
+    "attachment_ref": "电子发票附件",
+}
+DEFAULT_PAID = ("已支付",)
+DEFAULT_UNCONFIRMED = ("未支付", "未确认支付", "待支付")
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
+_ID = re.compile(r"-?[0-9]{1,64}")  # 含可能的前导零，不能按格式长度截断标识
+# 禁止把明显不应收集的原字段改名映射到报销编号等持久字段。
+_PRIVATE = re.compile(r"银行|账号|帐号|卡号|账户|审批意见|审核意见|身份证|密码|口令|bank|account|password", re.I)
+
+
+class MappingError(ValueError):
+    """不携带传入字段名和值；可安全将原因码写入诊断回执。"""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def validate_mapping(field_map: dict | None) -> dict[str, str]:
+    if field_map is None:
+        field_map = {}
+    if not isinstance(field_map, dict) or not field_map.keys() <= DEFAULT_FIELDS.keys():
+        raise MappingError("OA_FIELD_MAP_INVALID")
+    result = dict(DEFAULT_FIELDS)
+    for key, name in field_map.items():
+        if (not isinstance(name, str) or not name or len(name) > 80 or name != name.strip()
+                or not name.isprintable() or _PRIVATE.search(name)):
+            raise MappingError("OA_FIELD_MAP_INVALID")
+        result[key] = name
+    if len(set(result.values())) != len(result):
+        raise MappingError("OA_FIELD_MAP_AMBIGUOUS")
+    return result
+
+
+def validate_payment_values(paid_values, unconfirmed_values) -> None:
+    for group in (paid_values, unconfirmed_values):
+        if (not isinstance(group, (tuple, list)) or not 1 <= len(group) <= 12
+                or any(not isinstance(v, str) or not v or len(v) > 48 or v != v.strip()
+                       or not v.isprintable() for v in group)
+                or len(set(group)) != len(group)):
+            raise MappingError("OA_PAYMENT_VALUES_INVALID")
+    if set(paid_values) & set(unconfirmed_values):
+        raise MappingError("OA_PAYMENT_VALUES_INVALID")
+
+
+@dataclass(frozen=True, repr=False)
+class MappedForm:
+    order_number: str
+    declared_at: datetime | None
+    payment_status: Literal["paid", "unconfirmed", "unknown"]
+    paid_at: datetime | None
+    attachment_ref: str
+
+
+@dataclass(frozen=True, repr=False)
+class AttachmentRef:
+    file_id: str
+    filename: str
+    extension: str
+    size: int | None
+
+
+def _id(value) -> str:
+    # JSON 整数由 Python 精确读取；已有文本不能经 int 或浮点，避免丢符号和前导零。
+    if type(value) not in (int, str) or not _ID.fullmatch(str(value)):
+        raise MappingError("OA_ID_INVALID")
+    return str(value)
+
+
+def _value(row):
+    raw = row.get("value")
+    return row.get("displayValue") if raw is None or raw == "" else raw
+
+
+def _date(value) -> datetime | None:
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or len(value) > 48:
+        raise MappingError("OA_DATE_INVALID")
+    try:
+        when = datetime.fromisoformat(value.strip())
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=_SHANGHAI)
+        return when.astimezone(UTC)
+    except (OverflowError, ValueError):
+        raise MappingError("OA_DATE_INVALID") from None
+
+
+def _payment(row, paid_values, unconfirmed_values):
+    # 同时支持字段原值与显示值；有一个是模板配置的业务值即可，两者相互矛盾则绝不判已支付。
+    states = set()
+    for raw in (row.get("value"), row.get("displayValue")):
+        if type(raw) not in (int, str):
+            continue
+        value = str(raw).strip()
+        if value in paid_values:
+            states.add("paid")
+        if value in unconfirmed_values:
+            states.add("unconfirmed")
+    return states.pop() if len(states) == 1 else "unknown"
+
+
+def map_form(detail: dict, field_map: dict | None = None, *, paid_values=DEFAULT_PAID,
+             unconfirmed_values=DEFAULT_UNCONFIRMED) -> MappedForm:
+    validate_payment_values(paid_values, unconfirmed_values)
+    fields = validate_mapping(field_map)
+    form = detail.get("formContent") if isinstance(detail, dict) else None
+    values = form.get("values") if isinstance(form, dict) else None
+    if not isinstance(values, list):
+        raise MappingError("OA_FORM_STRUCTURE_INVALID")
+    labels = {name: key for key, name in fields.items()}
+    picked = {}
+    for row in values:
+        label = row.get("displayName") if isinstance(row, dict) else None
+        if not isinstance(label, str) or label not in labels:
+            continue
+        key = labels[label]
+        if key in picked:
+            raise MappingError("OA_FIELD_AMBIGUOUS")
+        picked[key] = row
+    if not {"order_number", "payment_status", "attachment_ref"} <= picked.keys():
+        raise MappingError("OA_FIELD_MISSING")
+    number = _value(picked["order_number"])
+    if type(number) not in (str, int) or not str(number).strip() or len(str(number)) > 128:
+        raise MappingError("OA_ORDER_NUMBER_INVALID")
+    ref = picked["attachment_ref"].get("value")  # 绝不以显示文件名、附件公共数组或 displayValue 猜关联 ID
+    if ref is None or ref == "":
+        raise MappingError("OA_ATTACHMENT_REF_EMPTY")
+    return MappedForm(
+        str(number).strip(), _date(_value(picked.get("declared_at", {}))),
+        _payment(picked["payment_status"], paid_values, unconfirmed_values),
+        _date(_value(picked.get("paid_at", {}))), _id(ref),
+    )
+
+
+def match_attachments(rows: list, flow_id: str, attachment_ref: str) -> tuple[AttachmentRef, ...]:
+    """空集合表示“未验证”；只取指定控件，若附带流程归属还须与请求的流程一致。"""
+    flow, ref = _id(flow_id), _id(attachment_ref)
+    if not isinstance(rows, list):
+        raise MappingError("OA_ATTACHMENTS_INVALID")
+    matched: dict[str, AttachmentRef] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise MappingError("OA_ATTACHMENTS_INVALID")
+        sub = row.get("subReference")
+        if sub is None or sub == "":
+            continue
+        if _id(sub) != ref:
+            continue
+        if row.get("reference") not in (None, "") and _id(row["reference"]) != flow:
+            raise MappingError("OA_ATTACHMENT_FLOW_MISMATCH")
+        file_id = _id(row.get("fileUrl"))  # id 是附件记录 ID，不能作为下载 ID
+        name = row.get("filename")
+        if (not isinstance(name, str) or not name or not name.isprintable() or len(name) > 255
+                or "/" in name or "\\" in name):
+            raise MappingError("OA_ATTACHMENT_NAME_INVALID")
+        ext = row.get("extension") or name.rpartition(".")[2]
+        if not isinstance(ext, str) or not re.fullmatch(r"[A-Za-z0-9]{1,16}", ext.lstrip(".")):
+            raise MappingError("OA_ATTACHMENT_EXTENSION_INVALID")
+        size = row.get("size")
+        if size is not None:
+            if type(size) not in (int, str) or not re.fullmatch(r"[0-9]{1,20}", str(size)):
+                raise MappingError("OA_ATTACHMENT_SIZE_INVALID")
+            size = int(size)
+        item = AttachmentRef(file_id, name, ext.lstrip(".").lower(), size)
+        if file_id in matched and matched[file_id] != item:
+            raise MappingError("OA_ATTACHMENT_CONFLICT")
+        matched[file_id] = item
+    return tuple(matched.values())
