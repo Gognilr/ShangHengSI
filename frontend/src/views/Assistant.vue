@@ -239,9 +239,9 @@ onBeforeUnmount(() => { document.removeEventListener('visibilitychange', visibil
   <div v-else v-loading="loading" class="assistant-page" :class="{ 'is-home': (session && homeLike) || (!session && !id), 'is-review': mode === 'review' }">
     <SiNotice v-if="error" class="page-error" type="error" :closable="false" :title="error" />
     <template v-if="session">
-      <!-- 只加了文件、还没发出第一条消息：保持首页构图，文件标签在输入框里（澄明 8.2） -->
+      <!-- 只加了文件、还没发出第一条消息：保持首页底置构图，文件标签在输入框里（V39Q-13） -->
       <WorkbenchHome v-if="homeLike" busy :has-files="session.files.length > 0" v-model:template="template" @review="seeResult">
-        <Composer v-if="canAsk" ref="askComposer" :key="id" :active="mode === 'ask'" :confirmed-tick="confirmedTick" @waiting="askWaiting = $event" v-model:template="template" hero :session="session" :generating="generating" :asr-enabled="session.asr_enabled" show-templates :uploading="uploading" :initial="initial" @sent="sent" @stop="stop" @busy="refresh" @files="addFiles" @open="openFile" @remove="filePanel?.remove($event)" @confirm="filePanel?.openConfirm()" @retry="filePanel?.retryMedia($event)" />
+        <Composer v-if="canAsk" ref="askComposer" :key="id" :active="mode === 'ask'" :confirmed-tick="confirmedTick" @waiting="askWaiting = $event" v-model:template="template" :session="session" :generating="generating" :asr-enabled="session.asr_enabled" show-templates :uploading="uploading" :initial="initial" @sent="sent" @stop="stop" @busy="refresh" @files="addFiles" @open="openFile" @remove="filePanel?.remove($event)" @confirm="filePanel?.openConfirm()" @retry="filePanel?.retryMedia($event)" />
       </WorkbenchHome>
       <template v-else>
         <header class="chat-head">
@@ -281,9 +281,9 @@ onBeforeUnmount(() => { document.removeEventListener('visibilitychange', visibil
         </ReviewPane>
       </template>
     </template>
-    <!-- 工作台首页（澄明 8.2） -->
+    <!-- 工作台首页（V39Q-13） -->
     <WorkbenchHome v-else-if="!loading && !id" v-model:template="template" @review="router.push('/review')">
-      <Composer v-model:template="template" hero :session="null" :generating="null" :asr-enabled="sessions.asrEnabled" show-templates :uploading="homeUpload" @start="start" />
+      <Composer v-model:template="template" :session="null" :generating="null" :asr-enabled="sessions.asrEnabled" show-templates :uploading="homeUpload" @start="start" />
     </WorkbenchHome>
     <DraftDialog v-model:open="draftOpen" :anchor="anchor" :message="draftMessage" @saved="draftUpdate?.($event)" />
     <FilePanel v-if="session" ref="filePanel" :key="id" v-model:open="drawerOpen" :session="session" :review-mode="mode === 'review'" :continue-question="askWaiting" @refresh="refresh" @attachments-confirmed="attachmentsConfirmed" @cancel-waiting="cancelWaiting" @review-confirm="openReviewConfirm" />
@@ -292,8 +292,8 @@ onBeforeUnmount(() => { document.removeEventListener('visibilitychange', visibil
 <style scoped>
 .danger-item { color: var(--el-color-danger); }
 .assistant-page { position: relative; display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; }
-/* 首页与只加了文件的会话：整页可纵向滚动，氛围光在顶部 */
-.assistant-page.is-home { display: block; overflow-y: auto; }
+/* 首页与对话页共用满屏纵向弹性布局，确保发出首条消息进入对话页时底部输入框原地不动、零跳动（V39Q-13） */
+.assistant-page.is-home { display: flex; flex-direction: column; overflow: hidden; }
 .page-error { position: absolute; top: 12px; left: 50%; z-index: 3; width: min(760px, calc(100% - 48px)); transform: translateX(-50%); }
 /* 对话页（澄明 8.3）：顶部 64px 工具条，中间一栏 800，输入框固定在底部 */
 .chat-head { display: flex; flex: none; align-items: center; gap: 12px; height: 64px; padding: 0 24px; border-bottom: 1px solid var(--si-hair); background: var(--si-surface-1); }
@@ -310,7 +310,7 @@ onBeforeUnmount(() => { document.removeEventListener('visibilitychange', visibil
 .chat-head :deep(.el-button + .el-button), .chat-head :deep(.el-dropdown) { margin-left: 0; }
 .files-label { margin-left: 6px; }
 .review-note { display: flex; align-items: center; justify-content: center; gap: 12px; width: min(800px, calc(100% - 48px)); margin: 16px auto 0; padding: 8px 14px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-card); background: var(--si-card-2); color: var(--si-ink-2); font: var(--si-font-body); box-sizing: border-box; }
-.dock { flex: none; width: min(800px, calc(100% - 48px)); margin: 0 auto; padding: 0 0 14px; }
+.dock { flex: none; width: min(760px, calc(100% - 48px)); margin: 0 auto; padding: 0 0 14px; }
 .dock-note { margin: 8px 0 0; color: var(--si-ink-4); font: var(--si-font-caption); font-size: calc(12.5px * var(--si-fs)); text-align: center; }
 .is-review .review-pane { flex: 1; min-height: 0; }
 </style>

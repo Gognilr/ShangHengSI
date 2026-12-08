@@ -1,18 +1,15 @@
 <script setup lang="ts">
 import SiBadge from '@/components/ui/SiBadge.vue'
-// 工作台首页（澄明 8.2，二版 6.4）：氛围光 → 问候 → 输入框（插槽）→ 快捷开始 → 四张物件模块卡 → 待你处理（迷你往返线）→ 出口信任条。
-// busy：已加入文件、还没发出第一条消息的会话，只留问候、输入框、快捷开始与“只在本机”说明。
-// 数据只取本人已有的接口（历史记录第一页、等你处理计数、会议与翻译列表、标书列表），失败时卡片照常可点、只是不写状态。
+// 工作台首页（V39Q-13，Web 与桌面端共用）：顶部轻量化问候与出口信任条 → 中间聚焦「待你处理」（最多 5 条，无待办时一行清爽空态）→ 底部居中固定问答输入框（宽 760）+ 紧贴其上的 4 个快捷开始小胶囊。
+// busy：已加入文件、还没发出第一条消息的会话，中间仅保留“只在本机”提示，输入框原地不动。
 import { computed, onBeforeUnmount, onMounted, ref, type Component } from 'vue'
 import { useRouter } from 'vue-router'
-import { AudioLines, Columns2, EyeOff, FileSearch, FileX, ListChecks, Lock, PenLine, ShieldAlert } from '@lucide/vue'
-import { assistantApi, isReviewSession, sessionLocation, type HistoryItem, type MyStats, type Template, type Waiting } from '@/api/assistant'
-import { bidApi } from '@/api/bid'
+import { AudioLines, CheckCircle2, Columns2, EyeOff, FileSearch, FileX, ListChecks, Lock, PenLine, ShieldAlert } from '@lucide/vue'
+import { assistantApi, sessionLocation, type HistoryItem, type MyStats, type Template } from '@/api/assistant'
 import { useAuthStore } from '@/stores/auth'
 import SiLogo from '@/components/brand/SiLogo.vue'
 import SiCount from '@/components/ui/SiCount.vue'
 import SiTrip from '@/components/ui/SiTrip.vue'
-import SiIllus, { type IllusKind } from '@/components/brand/illus/SiIllus.vue'
 import { rowTrip, type Trip } from '@/utils/trip'
 
 const props = defineProps<{ busy?: boolean; hasFiles?: boolean; template: Template | null }>()
@@ -48,60 +45,23 @@ function pickQuick(item: Quick) {
   emit('update:template', props.template === item.template ? null : item.template)
 }
 
-// ---- 模块卡与待你处理的数据 ----
-const history = ref<HistoryItem[]>([]), waiting = ref<Waiting | null>(null), stats = ref<MyStats | null>(null)
-const lastMeeting = ref<{ title: string; at: string } | null>(null), lastTranslate = ref<{ title: string; at: string } | null>(null)
-const lastBid = ref<{ title: string; at: string } | null>(null), bidChecking = ref(0)
-const asrEnabled = ref(true), mtEnabled = ref(false), loaded = ref(false)
-const TZ = 'Asia/Shanghai'
+// ---- 待你处理与出口信任条数据 ----
+const history = ref<HistoryItem[]>([]), stats = ref<MyStats | null>(null), loaded = ref(false)
 onMounted(async () => {
   if (props.busy) return
-  const skip = Promise.reject(new Error('skip'))
-  skip.catch(() => undefined)
-  const [h, w, m, t, b, st] = await Promise.allSettled([
-    assistantApi.history({ page: 1 }), assistantApi.waiting(),
-    can('use.meeting') ? assistantApi.list(1, '', 'meeting') : skip,
-    assistantApi.list(1, '', 'translate'),
-    can('use.bid') ? bidApi.list() : skip,
+  const [h, st] = await Promise.allSettled([
+    assistantApi.history({ page: 1 }),
     assistantApi.stats(),
   ])
   if (h.status === 'fulfilled') history.value = h.value.items
-  if (w.status === 'fulfilled') waiting.value = w.value
-  const real = (i: { title: string; file_count: number }) => i.file_count > 0 || i.title !== '新会话'
-  if (m.status === 'fulfilled') { asrEnabled.value = m.value.asr_enabled; const x = m.value.items.find(real); if (x) lastMeeting.value = { title: x.title, at: x.last_activity_at } }
-  if (t.status === 'fulfilled') { mtEnabled.value = t.value.mt_enabled; const x = t.value.items.find(real); if (x) lastTranslate.value = { title: x.title, at: x.last_activity_at } }
-  if (b.status === 'fulfilled') { bidChecking.value = b.value.checking_count; const x = b.value.items[0]; if (x) lastBid.value = { title: x.title, at: x.last_activity_at } }
   if (st.status === 'fulfilled') stats.value = st.value
   loaded.value = true
 })
-const monthDay = new Intl.DateTimeFormat('zh-CN', { timeZone: TZ, month: '2-digit', day: '2-digit' })
-const md = (at: string) => monthDay.format(new Date(at)).replace('/', '-')
-const last = (x: { title: string; at: string } | null) => x ? `上次：${x.title} ${md(x.at)}` : ''
 
 type ModKey = 'review' | 'bid' | 'meet' | 'trans'
-interface Mod { key: ModKey; to: string; title: string; desc: string; status: string; warn: boolean }
-// 物件插画：一叠纸、开标桌、声纹带、对开两页（规范第三节第 3 条），悬停整张卡时动
-const ILLUS: Record<ModKey, IllusKind> = { review: 'stack', bid: 'table', meet: 'voiceprint', trans: 'spread' }
-const reviewed = (r: HistoryItem) => r.kind === 'review' || isReviewSession(r)
-const mods = computed<Mod[]>(() => {
-  const w = waiting.value, list: Mod[] = []
-  if (can('use.review')) {
-    const running = history.value.filter(r => reviewed(r) && r.reviewing).length, lastReview = history.value.find(reviewed)
-    list.push({ key: 'review', to: '/review', title: '文件审核', desc: '合同、报价、订单、函件，逐条给出意见', warn: !!w?.review,
-      status: w?.review ? `${w.review} 份等你确认` : running ? `${running} 份审核中` : lastReview ? last({ title: lastReview.title, at: lastReview.last_activity_at }) : '拖入文件即可开始' })
-  }
-  if (can('use.bid')) list.push({ key: 'bid', to: '/bid', title: '标书初审', desc: '开标时找出否决类问题与串标线索', warn: !!w?.bid,
-    status: w?.bid ? `${w.bid} 个项目等你确认` : bidChecking.value ? `${bidChecking.value} 个项目初审中` : last(lastBid.value) || '新建项目即可开始' })
-  if (can('use.meeting')) list.push({ key: 'meet', to: '/meeting', title: '会议纪要', desc: '本机转写录音，整理议题、决议与待办', warn: !!w?.meeting,
-    status: w?.meeting ? `${w.meeting} 场待校对` : last(lastMeeting.value) || (asrEnabled.value ? '录音只在本机转写' : '转写服务未启用') })
-  // 翻译与侧栏一致，对所有人显示（没有云端翻译权限时页面内说明）
-  list.push({ key: 'trans', to: '/translate', title: '翻译', desc: '本地翻译不外发，或遮住名称后云端翻译', warn: !!w?.translate,
-    status: w?.translate ? `${w.translate} 份等你确认` : last(lastTranslate.value) || (mtEnabled.value ? '本地翻译 · 不外发' : '遮住名称后云端翻译') })
-  return list
-})
 
-// 待你处理：只列要你动手的事（待确认、被拦截、转写待校对、读取失败），最多 5 条，没有就整块不显示。
-// 每行一条迷你往返线，卡住的那一站是琥珀（失败为红），行尾按钮就是解法
+// 待你处理：只列要你动手的事（待确认、被拦截、转写待校对、读取失败），最多 5 条。
+// 每行一条迷你往返线，卡住的那一站是琥珀（失败为红），行尾按钮就是解法。
 interface Todo { id: string; mod: ModKey; icon: Component; title: string; text: string; trip: Trip; action: string; primary: boolean; open: () => void }
 function open(r: HistoryItem) {
   if (r.kind === 'bid') { void router.push(`/bid/${r.id}`); return }
@@ -124,32 +84,38 @@ const todos = computed<Todo[]>(() => history.value.flatMap<Todo>(r => {
 <template>
   <div class="hub">
     <div class="aura si-glow" aria-hidden="true"><i /><i /><i /></div>
-    <div class="hub-in" :class="{ 'si-stagger': !busy }">
+    <div class="hub-top">
       <div class="greet">
-        <SiLogo size="greet" mark-only intro class="greet-mark" />
-        <h1 class="greet-title">{{ greeting }}</h1>
-        <p class="greet-sub">把合同、标书或录音交给我。原件和真实名称只留在本机。</p>
+        <div class="greet-row">
+          <SiLogo size="nav" mark-only intro class="greet-mark" />
+          <h1 class="greet-title">{{ greeting }}</h1>
+        </div>
+        <!-- 轻量化出口信任条：一条迷你出口线（青、青、紫三点）加三组数字，取不到时写两句事实 -->
+        <p v-if="!busy && stats" class="trust">
+          <svg class="exit" viewBox="0 0 64 12" aria-hidden="true"><path class="xl" d="M5 6H32" /><path class="xm" d="M32 6H59" /><circle class="xl" cx="5" cy="6" r="4" /><circle class="xl" cx="32" cy="6" r="4" /><circle class="xm" cx="59" cy="6" r="4" /></svg>
+          <span>本月本机遮住<b class="num"><SiCount :value="stats.masked" /></b>处</span><i />
+          <span>发送前复检拦截<b class="num"><SiCount :value="stats.blocked" /></b>次</span><i />
+          <span>经网关发出<b class="num"><SiCount :value="stats.calls" /></b>次</span>
+        </p>
+        <p v-else class="trust">
+          <svg class="exit" viewBox="0 0 64 12" aria-hidden="true"><path class="xl" d="M5 6H32" /><path class="xm" d="M32 6H59" /><circle class="xl" cx="5" cy="6" r="4" /><circle class="xl" cx="32" cy="6" r="4" /><circle class="xm" cx="59" cy="6" r="4" /></svg>
+          <span>原件和真实名称只留在本机</span><i />
+          <span>发给模型前遮住名称与金额，并做发送前复检</span>
+        </p>
       </div>
-      <div class="composer-slot"><slot /></div>
-      <div v-if="quick.length" class="quick" role="group" aria-label="快捷开始">
-        <button v-for="item in quick" :key="item.key" type="button" :class="{ active: item.template && template === item.template }" :aria-pressed="item.template ? template === item.template : undefined" @click="pickQuick(item)">
-          <component :is="item.icon" :size="16" :stroke-width="1.75" aria-hidden="true" />{{ item.label }}
-        </button>
-      </div>
-      <p v-if="busy && hasFiles" class="busy-note"><span class="local-tag"><Lock :size="13" :stroke-width="2" />只在本机</span>读取和遮住都在公司服务器上完成。可以离开页面，处理完会在“待你处理”里提醒。</p>
-      <template v-else>
-        <nav v-if="mods.length" class="mods" aria-label="开始一项工作" :style="{ '--cols': mods.length }">
-          <router-link v-for="mod in mods" :key="mod.key" :to="mod.to" class="mod si-hov" :class="`m-${mod.key}`">
-            <div class="illus"><SiIllus :kind="ILLUS[mod.key]" /></div>
-            <div class="mod-b">
-              <b>{{ mod.title }}</b>
-              <p>{{ mod.desc }}</p>
-              <span class="mod-st" :class="{ warn: mod.warn }"><i v-if="mod.warn" />{{ loaded ? mod.status : '' }}</span>
-            </div>
-          </router-link>
-        </nav>
+    </div>
+
+    <div class="hub-mid" :class="{ 'is-empty': !busy && loaded && !todos.length }">
+      <p v-if="busy && hasFiles" class="busy-note">
+        <span class="local-tag"><Lock :size="13" :stroke-width="2" />只在本机</span>
+        读取和遮住都在公司服务器上完成。可以离开页面，处理完会在“待你处理”里提醒。
+      </p>
+      <template v-else-if="!busy">
         <section v-if="todos.length" class="todo" aria-label="待你处理">
-          <h2 class="todo-h">待你处理<SiBadge tone="warning" class="num">{{ todos.length }}</SiBadge></h2>
+          <div class="todo-bar">
+            <h2 class="todo-h">待你处理<SiBadge tone="warning" class="num">{{ todos.length }}</SiBadge></h2>
+            <router-link v-if="todos.length > 5" to="/history" class="todo-more">查看全部</router-link>
+          </div>
           <div class="todo-list">
             <div v-for="t in todos.slice(0, 5)" :key="t.id" class="td">
               <span class="si-mod-icon td-ic" :class="`m-${t.mod}`"><component :is="t.icon" :size="18" :stroke-width="1.75" /></span>
@@ -159,87 +125,91 @@ const todos = computed<Todo[]>(() => history.value.flatMap<Todo>(r => {
             </div>
           </div>
         </section>
-        <!-- 信任条（二版 6.4）：一条迷你出口线（青、青、紫三点）加三组数字，本人本月（GET /assistant/sessions/stats）；取不到时写两句事实 -->
-        <p v-if="stats" class="trust">
-          <svg class="exit" viewBox="0 0 64 12" aria-hidden="true"><path class="xl" d="M5 6H32" /><path class="xm" d="M32 6H59" /><circle class="xl" cx="5" cy="6" r="4" /><circle class="xl" cx="32" cy="6" r="4" /><circle class="xm" cx="59" cy="6" r="4" /></svg>
-          <span>本月本机遮住<b class="num"><SiCount :value="stats.masked" /></b>处</span><i />
-          <span>发送前复检拦截<b class="num"><SiCount :value="stats.blocked" /></b>次</span><i />
-          <span>经网关发出<b class="num"><SiCount :value="stats.calls" /></b>次</span>
-        </p>
-        <p v-else-if="loaded" class="trust">
-          <svg class="exit" viewBox="0 0 64 12" aria-hidden="true"><path class="xl" d="M5 6H32" /><path class="xm" d="M32 6H59" /><circle class="xl" cx="5" cy="6" r="4" /><circle class="xl" cx="32" cy="6" r="4" /><circle class="xm" cx="59" cy="6" r="4" /></svg>
-          <span>原件和真实名称只留在本机</span><i />
-          <span>发给模型前遮住名称与金额，并做发送前复检</span>
+        <p v-else-if="loaded" class="todo-empty" role="status">
+          <CheckCircle2 :size="15" :stroke-width="1.75" aria-hidden="true" />
+          <span>当前没有待你处理的事项，可直接拖入文件或向商衡提问。</span>
         </p>
       </template>
+    </div>
+
+    <div class="hub-dock">
+      <div v-if="quick.length" class="quick" role="group" aria-label="快捷开始">
+        <button v-for="item in quick" :key="item.key" type="button" :class="{ active: item.template && template === item.template }" :aria-pressed="item.template ? template === item.template : undefined" @click="pickQuick(item)">
+          <component :is="item.icon" :size="15" :stroke-width="1.75" aria-hidden="true" />{{ item.label }}
+        </button>
+      </div>
+      <div class="composer-slot"><slot /></div>
+      <p class="dock-note">模型只看到遮住名称后的文字。AI 建议请结合原文核实。</p>
     </div>
   </div>
 </template>
 
 <style scoped>
-.hub { position: relative; min-height: 100%; display: flex; flex-direction: column; }
-/* 氛围光：顶部约 420px，底部渐隐到画布 */
-.aura { bottom: auto; height: 440px; }
-/* 光斑尺寸与位置照设计稿（preview-pages.css .aura）：首屏上方可见的三团光 */
-.aura > i:nth-child(1) { left: 8%; top: -260px; width: 720px; height: 520px; aspect-ratio: auto; }
-.aura > i:nth-child(2) { left: auto; right: 6%; top: -220px; width: 640px; height: 480px; aspect-ratio: auto; }
-.aura > i:nth-child(3) { left: 40%; top: -120px; width: 520px; height: 360px; aspect-ratio: auto; }
-.aura::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 160px; background: linear-gradient(transparent, var(--si-bg-canvas)); }
-.hub-in { position: relative; z-index: 1; max-width: 1040px; margin: 0 auto; flex: 1 0 auto; width: 100%; box-sizing: border-box; padding: 10vh 40px 28px; display: flex; flex-direction: column; align-items: center; }
-.greet { display: flex; flex-direction: column; align-items: center; text-align: center; }
-.greet-mark { margin-bottom: 18px; }
-.greet-title { margin: 0; font: var(--si-font-greeting); letter-spacing: -.02em; color: var(--si-ink-1); overflow-wrap: anywhere; }
-.greet-sub { margin: 10px 0 0; font: 400 calc(16px * var(--si-fs))/calc(26px * var(--si-fs)) var(--si-font-sans); color: var(--si-ink-3); }
-.composer-slot { width: 760px; max-width: 100%; margin-top: 36px; }
-.quick { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-top: 16px; }
-.quick button { display: inline-flex; align-items: center; gap: 8px; height: 36px; padding: 0 14px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-badge); background: var(--si-surface-1); color: var(--si-ink-2); font: var(--si-font-label-sm); cursor: pointer; transition: transform var(--si-d3) var(--si-ease-out), box-shadow var(--si-d3) var(--si-ease-out), border-color var(--si-d2), color var(--si-d2), background-color var(--si-d2); }
-.quick button svg { color: var(--si-brand-2); }
-.quick button:hover { transform: translateY(-2px); box-shadow: var(--si-shadow-2); border-color: var(--si-hair-strong); color: var(--si-ink-1); }
-.quick button.active { border-color: var(--si-brand-line); background: var(--si-blue-tint); color: var(--si-blue-ink); }
-.busy-note { display: flex; align-items: center; justify-content: center; gap: 8px; width: 760px; max-width: 100%; margin: 16px 0 0; font: var(--si-font-caption); color: var(--si-ink-3); }
-.local-tag { display: inline-flex; flex: none; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: var(--si-radius-badge); background: var(--si-blue-tint); color: var(--si-blue-ink); font: var(--si-font-badge); }
+.hub { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+/* 氛围光：顶部收紧至 280px，底部渐隐到画布 */
+.aura { bottom: auto; height: 280px; }
+.aura > i:nth-child(1) { left: 8%; top: -220px; width: 640px; height: 420px; aspect-ratio: auto; }
+.aura > i:nth-child(2) { left: auto; right: 6%; top: -200px; width: 580px; height: 400px; aspect-ratio: auto; }
+.aura > i:nth-child(3) { left: 40%; top: -110px; width: 460px; height: 300px; aspect-ratio: auto; }
+.aura::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 120px; background: linear-gradient(transparent, var(--si-bg-canvas)); }
 
-/* 模块卡：插画在上（模块浅底 + 线条），悬停时插画动起来 */
-.m-review { --mc: var(--si-m-review); --mc-soft: var(--si-m-review-soft); }
-.m-bid { --mc: var(--si-m-bid); --mc-soft: var(--si-m-bid-soft); }
-.m-meet { --mc: var(--si-m-meet); --mc-soft: var(--si-m-meet-soft); }
-.m-trans { --mc: var(--si-m-trans); --mc-soft: var(--si-m-trans-soft); }
-.mods { display: grid; grid-template-columns: repeat(var(--cols), minmax(0, 240px)); justify-content: center; gap: 16px; width: 100%; margin-top: 56px; }
-.mod { display: flex; flex-direction: column; min-height: 208px; overflow: hidden; border: 1px solid var(--si-hair); border-radius: var(--si-radius-sheet); background: var(--si-surface-1); box-shadow: var(--si-shadow-1); color: inherit; text-decoration: none; transition: transform var(--si-d3) var(--si-ease-out), box-shadow var(--si-d3) var(--si-ease-out), border-color var(--si-d2); }
-.mod:hover, .mod:focus-visible { transform: translateY(-3px); box-shadow: var(--si-shadow-2); border-color: var(--si-hair-strong); }
-.illus { height: 112px; padding: 6px 10px 0; box-sizing: border-box; background: linear-gradient(180deg, color-mix(in srgb, var(--mc-soft) 70%, transparent), transparent); }
-.illus :deep(.si-illus) { display: block; width: 100%; height: 100%; }
-.mod-b { display: flex; flex: 1; flex-direction: column; gap: 4px; padding: 14px 18px 16px; }
-.mod-b b { font: var(--si-font-h2); color: var(--si-ink-1); }
-.mod-b p { margin: 0; font: var(--si-font-body); color: var(--si-ink-3); }
-.mod-st { display: flex; align-items: center; gap: 6px; min-height: 20px; margin-top: auto; padding-top: 8px; font: var(--si-font-caption); color: var(--si-ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.mod-st.warn { color: var(--si-warn-ink); font-weight: 500; }
-.mod-st i { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--si-warn); }
+.hub-top { position: relative; z-index: 1; flex: none; width: min(760px, calc(100% - 48px)); margin: 0 auto; padding: 36px 0 12px; }
+.greet { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; }
+.greet-row { display: inline-flex; align-items: center; justify-content: center; gap: 12px; }
+.greet-mark { flex: none; }
+.greet-title { margin: 0; font: var(--si-font-h1); letter-spacing: -.015em; color: var(--si-ink-1); overflow-wrap: anywhere; }
 
-/* 待你处理：一张卡，每行一个主按钮 */
-.todo { width: 880px; max-width: 100%; margin-top: 56px; }
-.todo-h { display: flex; align-items: center; gap: 10px; margin: 0 0 16px; font: var(--si-font-h3); color: var(--si-ink-1); }
-.todo-list { overflow: hidden; border: 1px solid var(--si-hair); border-radius: var(--si-radius-card); background: var(--si-surface-1); box-shadow: var(--si-shadow-1); }
-.td { display: flex; align-items: center; gap: 14px; padding: 14px 20px; border-bottom: 1px solid var(--si-hair-faint); transition: background-color var(--si-d2); }
-.td:last-child { border-bottom: 0; }
-.td:hover { background: var(--si-hover-bg); }
-.td-ic { width: 36px; height: 36px; border-radius: var(--si-radius-control); }
-.td-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.td-main b { font: var(--si-font-h3); font-size: calc(15px * var(--si-fs)); color: var(--si-ink-1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.td-main span { font: var(--si-font-caption); color: var(--si-ink-3); }
-.td-trip { flex: none; width: 220px; }
-.td :deep(.el-button) { margin-left: 0; }
-
-/* 页脚信任条：迷你出口线 + 三组数字 */
-.trust { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 12px 22px; margin: auto 0 0; padding-top: 32px; font: var(--si-font-meta); color: var(--si-ink-3); }
+/* 轻量化出口信任条 */
+.trust { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px 16px; margin: 0; font: var(--si-font-caption); color: var(--si-ink-3); }
 .trust > span { display: inline-flex; align-items: baseline; }
-.trust b { margin: 0 4px; font: var(--si-font-label); font-weight: 600; color: var(--si-ink-1); }
-.trust > i { width: 1px; height: 14px; background: var(--si-hair-strong); }
-.exit { flex: none; width: 64px; height: 12px; overflow: visible; }
+.trust b { margin: 0 4px; font: var(--si-font-label-sm); font-weight: 600; color: var(--si-ink-1); }
+.trust > i { width: 1px; height: 12px; background: var(--si-hair-strong); }
+.exit { flex: none; width: 56px; height: 12px; overflow: visible; }
 .exit path { fill: none; stroke-width: 2; stroke-linecap: round; }
 .exit path.xl { stroke: var(--si-trip-l); }
 .exit path.xm { stroke: var(--si-trip-m); }
 .exit circle.xl { fill: var(--si-trip-l); }
 .exit circle.xm { fill: var(--si-trip-m); }
-@media (max-width: 1100px) { .mods { grid-template-columns: repeat(2, minmax(0, 240px)); } }
+
+/* 中间聚焦区：待你处理清单或一行清爽空态 */
+.hub-mid { position: relative; z-index: 1; flex: 1; min-height: 0; overflow-y: auto; width: min(760px, calc(100% - 48px)); margin: 0 auto; padding: 16px 0 12px; display: flex; flex-direction: column; justify-content: flex-start; }
+.hub-mid.is-empty { justify-content: center; }
+
+.busy-note { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; margin: auto 0; font: var(--si-font-caption); color: var(--si-ink-3); }
+.local-tag { display: inline-flex; flex: none; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: var(--si-radius-badge); background: var(--si-blue-tint); color: var(--si-blue-ink); font: var(--si-font-badge); }
+
+/* 待你处理：一张卡，最多 5 条，每行一条迷你往返线与一键直达按钮 */
+.m-review { --mc: var(--si-m-review); --mc-soft: var(--si-m-review-soft); }
+.m-bid { --mc: var(--si-m-bid); --mc-soft: var(--si-m-bid-soft); }
+.m-meet { --mc: var(--si-m-meet); --mc-soft: var(--si-m-meet-soft); }
+.m-trans { --mc: var(--si-m-trans); --mc-soft: var(--si-m-trans-soft); }
+.todo { width: 100%; }
+.todo-bar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+.todo-h { display: flex; align-items: center; gap: 10px; margin: 0; font: var(--si-font-h3); color: var(--si-ink-1); }
+.todo-more { font: var(--si-font-caption); color: var(--si-brand-2); text-decoration: none; }
+.todo-more:hover { text-decoration: underline; }
+.todo-list { overflow: hidden; border: 1px solid var(--si-hair); border-radius: var(--si-radius-card); background: var(--si-surface-1); box-shadow: var(--si-shadow-1); }
+.td { display: flex; align-items: center; gap: 14px; padding: 12px 18px; border-bottom: 1px solid var(--si-hair-faint); transition: background-color var(--si-d2); }
+.td:last-child { border-bottom: 0; }
+.td:hover { background: var(--si-hover-bg); }
+.td-ic { width: 34px; height: 34px; border-radius: var(--si-radius-control); }
+.td-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.td-main b { font: var(--si-font-h3); font-size: calc(14.5px * var(--si-fs)); color: var(--si-ink-1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.td-main span { font: var(--si-font-caption); color: var(--si-ink-3); }
+.td-trip { flex: none; width: 200px; }
+.td :deep(.el-button) { margin-left: 0; }
+
+/* 无待办清爽一行空态（不留大片死白） */
+.todo-empty { display: inline-flex; align-items: center; justify-content: center; gap: 8px; align-self: center; margin: 0; padding: 8px 16px; border: 1px solid var(--si-hair-faint); border-radius: var(--si-radius-badge); background: var(--si-surface-1); color: var(--si-ink-3); font: var(--si-font-caption); }
+.todo-empty svg { flex: none; color: var(--si-ok); }
+
+/* 底部居中固定问答框（宽 760）+ 紧贴其上的 4 个快捷开始小胶囊，与对话页 .dock 像素级对齐实现零跳动 */
+.hub-dock { position: relative; z-index: 1; flex: none; width: min(760px, calc(100% - 48px)); margin: 0 auto; padding: 8px 0 14px; }
+.quick { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-bottom: 10px; }
+.quick button { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-badge); background: var(--si-surface-1); color: var(--si-ink-2); font: var(--si-font-caption); cursor: pointer; transition: transform var(--si-d3) var(--si-ease-out), box-shadow var(--si-d3) var(--si-ease-out), border-color var(--si-d2), color var(--si-d2), background-color var(--si-d2); }
+.quick button svg { color: var(--si-brand-2); }
+.quick button:hover { transform: translateY(-1px); box-shadow: var(--si-shadow-1); border-color: var(--si-hair-strong); color: var(--si-ink-1); }
+.quick button.active { border-color: var(--si-brand-line); background: var(--si-blue-tint); color: var(--si-blue-ink); }
+.composer-slot { width: 100%; }
+.dock-note { margin: 8px 0 0; color: var(--si-ink-4); font: var(--si-font-caption); font-size: calc(12.5px * var(--si-fs)); text-align: center; }
 </style>
