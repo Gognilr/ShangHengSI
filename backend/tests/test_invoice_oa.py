@@ -1,0 +1,210 @@
+"""V39-I-02：设置 API 用虚构的五接口 OA 回放；不会访问实际网络或业务数据。"""
+import json
+import logging
+from pathlib import Path
+
+import httpx
+import pytest
+from sqlalchemy import func, select
+
+from app.db.models import (
+    AuditLog, InvoiceIdentity, InvoiceOAAttachment, InvoiceOAConnection, InvoiceOAOrder,
+    InvoiceOATemplate, InvoiceRiskEvent, InvoiceSource,
+)
+from app.invoice_oa import client as oa_client, config_service
+from app.security.crypto import decrypt_text
+from tests.test_invoice_folder import actor  # noqa: F401
+from tests.test_tasks_api import files_dir  # noqa: F401
+
+# 测试专用的虚构身份、地址和财务字段；所有请求经 MockTransport 截获。
+BASE = "https://192.168.230.201:9443/seeyon"
+PASSWORD, BAD_PASSWORD = "fake-OA-pass-V39", "fake-OA-wrong-V39"
+TOKEN, BOUND = "mock-rest-token-012345", "mock-bound-token-678901"
+FLOW = "-9007199254740912345"
+FILE = "-9007199254740912343"
+CONTROL = "0009007199254740912344"
+PRIVATE_FORM, PRIVATE_BANK = "FICTITIOUS-ORDER-1789", "FICTITIOUS-BANK-ONLY-IN-MOCK"
+PDF = (Path(__file__).parent / "fixtures" / "invoice" / "vat_special.pdf").read_bytes()
+
+
+class Replay:
+    mode = "ok"
+
+    def __init__(self):
+        self.calls = []
+
+    def respond(self, req):
+        path = req.url.path.removeprefix("/seeyon/rest/")
+        assert req.url.host == "192.168.230.201"
+        self.calls.append((req.method, path))
+        if path == "token":
+            assert req.method == "POST"
+            body = json.loads(req.content)
+            if body["password"] != PASSWORD:
+                return httpx.Response(401, json={"success": False, "message": BAD_PASSWORD})
+            return httpx.Response(200, json={"id": BOUND, "bindingUser": {"id": "fictional-user"}}
+                                  if body.get("loginName") else {"id": TOKEN, "bindingUser": None})
+        assert req.method == "GET"
+        token = req.url.params["token"]
+        if path.startswith("flow/FromFinish/"):
+            assert token == TOKEN
+            return httpx.Response(200, json=[] if self.mode == "empty" else [int(FLOW)])
+        if path == f"flow/data/{FLOW}":
+            assert token == TOKEN
+            detail = {"formContent": {"values": [
+                {"displayName": "申报编号", "value": PRIVATE_FORM},
+                {"displayName": "电子发票附件", "value": CONTROL},
+                {"displayName": "支付情况", "value": "已支付"},
+                {"displayName": "申报日期", "value": "2026-01-02"},
+                {"displayName": "支付时间", "value": "2026-01-03"},
+                {"displayName": "银行账号", "value": PRIVATE_BANK},
+            ]}, "attachmentList": []}
+            return httpx.Response(200, json=detail)
+        if path == f"coll/attachments/{FLOW}/0":
+            assert token == TOKEN
+            if self.mode == "2248":
+                return httpx.Response(200, json={"success": False, "code": 2248, "message": PRIVATE_BANK})
+            return httpx.Response(200, json=[
+                {"reference": FLOW, "subReference": "8", "id": "910", "fileUrl": "911",
+                 "filename": "other.pdf", "extension": "pdf", "size": len(PDF)},
+                {"reference": FLOW, "subReference": "9" if self.mode == "unmatched" else CONTROL,
+                 "id": "912", "fileUrl": int(FILE), "filename": "虚构附件.pdf", "extension": "pdf", "size": len(PDF)},
+            ])
+        if path == f"attachment/file/{FILE}":
+            assert token == BOUND
+            if self.mode == "html":
+                return httpx.Response(200, content=b"<html>not a PDF</html>".ljust(len(PDF)))
+            return httpx.Response(200, content=PDF, headers={"content-type": "application/pdf"})
+        pytest.fail("诊断链出现意外的请求")
+
+
+URL = "/api/v1/admin/invoice-oa"
+STEPS = ["network", "rest_login", "flow_list", "flow_detail", "mapping", "attachments", "bound_login", "download"]
+
+
+@pytest.fixture
+def replay(monkeypatch):
+    target = Replay()
+    monkeypatch.setenv("INVOICE_OA_ALLOWED_BASE_URLS", BASE)
+    real = oa_client.OAClient
+
+    def offline(base_url, **kwargs):
+        return real(base_url, transport=httpx.MockTransport(target.respond), **kwargs)
+
+    monkeypatch.setattr(config_service, "OAClient", offline)
+    return target
+
+
+def _config():
+    return {"base_url": BASE, "rest_username": "mock-integration", "login_name": "mock-reader",
+            "password": PASSWORD, "enabled": True, "templates": [
+                {"company": "虚构甲公司", "template_code": "MOCK_A", "enabled": True, "field_map": {}},
+                {"company": "虚构乙公司", "template_code": "MOCK_B", "enabled": True, "field_map": {}},
+            ]}
+
+
+def _diagnose(config):
+    return {"config": config, "template_code": "MOCK_A", "start": "2026-01-01", "end": "2026-01-07",
+            "sample_flow_id": FLOW}
+
+
+def _request(actor, method, route, payload):
+    client, csrf = actor
+    return client.request(method, URL + route, json=payload, headers={"X-CSRF-Token": csrf})
+
+
+def _no_sensitive(text):
+    for value in (PASSWORD, BAD_PASSWORD, TOKEN, BOUND, FLOW, FILE, CONTROL, PRIVATE_FORM, PRIVATE_BANK):
+        assert value not in text, "响应、日志或审计含有本不应提供给管理端的内容"
+
+
+def test_admin_guard_persisted_password_and_non_destructive_replacement(replay, actor, files_dir, db_sessionmaker, caplog):
+    caplog.set_level(logging.INFO)
+    admin = actor("oa_admin", "sys.invoice_oa")
+    accountant = actor("accountant", "content.invoice_audit", "sys.ops")
+    conf = _config()
+    # 管理财务风险、运维权限均不自动获得 OA 密码、连接配置与诊断权限。
+    assert accountant[0].get(URL + "/config").status_code == 403
+    assert _request(accountant, "POST", "/diagnose", _diagnose(conf)).status_code == 403
+    assert _request(accountant, "PUT", "/config", conf).status_code == 403
+    assert replay.calls == []
+    assert admin[0].get(URL + "/config").json()["connection"] is None
+    saved = _request(admin, "PUT", "/config", conf)
+    assert saved.is_success, saved.text
+    assert replay.calls.count(("POST", "token")) == 2
+    public = admin[0].get(URL + "/config").json()
+    assert public["connection"]["password_set"] and {t["template_code"] for t in public["templates"]} == {"MOCK_A", "MOCK_B"}
+    with db_sessionmaker() as db:
+        ciphertext = db.scalars(select(InvoiceOAConnection.rest_password_enc)).one()
+        assert decrypt_text(ciphertext) == PASSWORD and PASSWORD.encode() not in ciphertext
+    # 错口令不能替换已验证的密文；省略密码却更换账号也不能向新身份投递旧凭据。
+    rejected = _request(admin, "PUT", "/config", {**conf, "password": BAD_PASSWORD})
+    assert rejected.is_client_error or rejected.is_server_error
+    conf.pop("password")
+    retained = _request(admin, "POST", "/diagnose", _diagnose(conf))
+    assert retained.is_success and retained.json()["status"] == "passed"  # 仍能使用原先验证过的密码
+    before = len(replay.calls)
+    switched = _request(admin, "POST", "/diagnose", _diagnose({**conf, "rest_username": "mock-other"}))
+    assert not switched.is_success or switched.json()["status"] != "passed"
+    assert len(replay.calls) == before
+    with db_sessionmaker() as db:
+        row = db.scalars(select(InvoiceOAConnection)).one()
+        assert row.rest_password_enc == ciphertext and row.rest_username == "mock-integration"
+        audit = list(db.scalars(select(AuditLog.detail)))
+        assert {"invoice_oa_config", "invoice_oa_diagnose"} <= set(db.scalars(select(AuditLog.action)))
+    _no_sensitive(saved.text + rejected.text + retained.text + switched.text + json.dumps(public, ensure_ascii=False)
+                  + json.dumps(audit, ensure_ascii=False) + caplog.text)
+
+
+def test_eight_step_receipt_exact_attachment_and_no_business_import(replay, actor, files_dir, db_sessionmaker, caplog):
+    caplog.set_level(logging.INFO)
+    admin = actor("diagnostician", "sys.invoice_oa")
+    result = _request(admin, "POST", "/diagnose", _diagnose(_config()))
+    assert result.is_success, result.text
+    receipt = result.json()
+    assert receipt["status"] == "passed" and receipt["field_verified"] is False
+    assert [(step["key"], step["status"]) for step in receipt["steps"]] == [(key, "passed") for key in STEPS]
+    assert replay.calls == [
+        ("POST", "token"), ("GET", "flow/FromFinish/MOCK_A/2026-01-01/2026-01-07"),
+        ("GET", f"flow/data/{FLOW}"), ("GET", f"coll/attachments/{FLOW}/0"), ("POST", "token"),
+        ("GET", f"attachment/file/{FILE}"),
+    ]
+    # 诊断不是导入：不留候选配置、明细、单据、附件、身份、风险或下载的原件。
+    with db_sessionmaker() as db:
+        for table in (InvoiceOAConnection, InvoiceOATemplate, InvoiceOAOrder, InvoiceOAAttachment,
+                      InvoiceIdentity, InvoiceSource, InvoiceRiskEvent):
+            assert db.scalar(select(func.count()).select_from(table)) == 0
+        audit = list(db.scalars(select(AuditLog.detail)))
+    assert not any(p.is_file() for p in files_dir.rglob("*"))
+    _no_sensitive(result.text + json.dumps(audit, ensure_ascii=False) + caplog.text)
+
+
+@pytest.mark.parametrize("mode,step,outcome", [
+    ("401", "rest_login", "failed"),
+    ("empty", "flow_list", "unverified"),
+    ("2248", "attachments", "failed"),
+    ("unmatched", "attachments", "unverified"),
+    ("html", "download", "failed"),
+])
+def test_diagnostic_short_circuit_and_sanitized_evidence(mode, step, outcome, replay, actor, files_dir, caplog):
+    caplog.set_level(logging.INFO)
+    replay.mode = mode
+    admin = actor("diagnostician", "sys.invoice_oa")
+    conf = _config()
+    if mode == "401":
+        conf["password"] = BAD_PASSWORD
+    result = _request(admin, "POST", "/diagnose", _diagnose(conf))
+    assert result.is_success, result.text
+    receipt = result.json()
+    assert receipt["status"] == outcome and receipt["field_verified"] is False
+    steps = receipt["steps"]
+    i = STEPS.index(step)
+    assert [s["key"] for s in steps] == STEPS
+    assert all(s["status"] == "passed" for s in steps[:i])
+    assert steps[i]["status"] == outcome
+    assert all(s["status"] == "unverified" for s in steps[i + 1:])
+    if mode in ("401", "2248"):
+        assert steps[i]["code"] == {"401": "unauthorized", "2248": "permission_2248"}[mode]
+    assert all(s["code"] == "NOT_RUN" for s in steps[i + 1:])
+    assert (("GET", f"attachment/file/{FILE}") in replay.calls) == (step == "download")
+    _no_sensitive(result.text + caplog.text)
