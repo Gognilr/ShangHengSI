@@ -117,10 +117,18 @@
 3. **双层零手动严格证书校验（绝不提供“跳过/忽略全部证书错误”）**：
    * Rust 后台 HTTP 客户端直接以内置 `root.crt` 为唯一信任锚，不碰系统证书库。
    * WebView2 主界面在 `V39-A-00` 实测二选一：**首选**通过 WebView2 `ServerCertificateErrorDetected` 底层回调结合内置 `root.crt` 做严格密码学验签（免修改系统根证书库、安全范围仅限商衡主机）；**备选**由 NSIS 安装器在安装阶段静默自动导入本机受信任根证书存储（`LocalMachine\Root`）。仅服务器换发新证书且客户端尚未更新时退回内置提示页。
-   * **V39-A-00 实测结论（2026-12-08）**：方案 1 已在真实 WebView2 `158.0.4370.61` 与 V3.8.0 Docker 栈实测通过（`ICoreWebView2_14::add_ServerCertificateErrorDetected` + CryptoAPI `hExclusiveRoot` + `CERT_CHAIN_POLICY_SSL`），主文档/XHR/`<img>`/下载/2MB 上传进度全部直通，伪造 CA（`0x800B0109`）、错误 SAN（`0x800B010F`）与跨源均返回 `CANCEL` 严格拒绝。推荐定案方案 1，免改系统根证书库，待用户确认。
+   * **V39-A-00 实测结论与最终定案（2026-12-08，已确认）**：方案 1 已在真实 WebView2 `158.0.4370.61` 与 V3.8.0 Docker 栈实测通过（`ICoreWebView2_14::add_ServerCertificateErrorDetected` + CryptoAPI `hExclusiveRoot` + `CERT_CHAIN_POLICY_SSL`），主文档/XHR/`<img>`/下载/2MB 上传进度全部直通，伪造 CA（`0x800B0109`）、错误 SAN（`0x800B010F`）与跨源均返回 `CANCEL` 严格拒绝。用户已拍板定案方案 1，并明确以下安全约束：
+     1. 根证书只能经可信安装包注入或管理员核验指纹后导入，绝不直接信任服务器首次返回的证书（TOFU 禁止）；
+     2. 完整校验证书链、有效期、服务器域名/IP（SAN）与服务器认证用途（`AUTHTYPE_SERVER`）；仅放行已配置的商衡 HTTPS 来源，禁止全局忽略证书错误；
+     3. Rust 后台 HTTP 客户端采用与 WebView2 一致的信任根及服务器身份校验策略；
+     4. 服务器地址或内置信任根变更时，必须调用 WebView2 `ClearServerCertificateErrorActions` 清除旧的 `AlwaysAllow` 放行缓存并重新验证（同时注意 `ServerCertificateErrorDetected` 仅在系统默认校验失败时触发，切换服务器时须同步隔离缓存并重验）。
 
-## V39Q-15 · Tauri 2 远端同源 IPC 显式声明与重启无感恢复机制
+## V39Q-15 · Tauri 2 远端同源 IPC、客户端版本策略与双侧会话恢复安全约束
 
-2026-12-08，V39-A-00。POC 实测发现两项工程定案：
-1. **Tauri 2 远端 IPC 白名单机制**：当主窗口加载远端 HTTPS 来源（`capabilities[].remote.urls`）时，Tauri 2 默认拒绝所有自定义 `#[tauri::command]`（报错 `not allowed. Plugin not found`）。`V39-A-01` 必须在 `desktop/src-tauri/build.rs` 中通过 `tauri_build::AppManifest::new().commands(&[...])` 显式列出最小原生命令，并在 capability 中仅对锁定的单一企业 HTTPS 来源按 `allow-<cmd>` 逐条放行。
-2. **重启/隔夜 WebView2 会话恢复机制**：现有 Web 会话 Cookie 无 `Max-Age`，重启后 WebView2 会丢失会话 Cookie。实测采用 **Rust 后台从 Windows Credential Manager（DPAPI 加密）读取设备令牌 → 换取短时单次 `resume-ticket` → WebView2 换发绑定同一 `device_session_id` 的 HttpOnly Cookie**，实测通过隔夜模拟、重启恢复及退出/改密/强踢/停用四类撤销双侧同步 401，且不存明文密码、不读网页 Cookie。
+2026-12-08，V39-A-00，**已确认**。随 `V39-A-00` 报告拍板定案，纳入 `V39-A-01` 实施与验收：
+1. **客户端版本号策略**：与商衡服务端主次版本对齐，首版 `3.9.0`；客户端与服务端允许独立发布补丁版本（如服务端 `3.9.2`、客户端 `3.9.1`），实际兼容性由服务端声明的最低兼容客户端版本及能力契约判定，独立发票管家保留原有独立版本体系。
+2. **Tauri 2 远端 IPC 与 `frontend/src/platform/` 白名单**：实测确认 Tauri 2 对 `capabilities[].remote.urls` 远端 HTTPS 来源默认拒绝自定义 `#[tauri::command]`。`V39-A-01` 须在 `desktop/src-tauri/build.rs` 通过 `tauri_build::AppManifest::new().commands(&[...])` 显式声明最小类型化命令集，并在 capability 中仅对锁定的单一企业 HTTPS 来源按 `allow-<cmd>` 逐条放行；前端业务页禁止直接依赖 Tauri API，不提前抽象无业务需求的平台接口，严禁开放通用 Shell、任意路径读写或任意 URL 请求。
+3. **双侧设备会话恢复机制（`V39Q-03` 细化）**：采用 **Rust 持久设备令牌（Windows 当前用户级 DPAPI / Credential Manager 保存，不暴露给 JS、不直接作为通用管理员运维凭据）+ 一次性 `resume-ticket`** 方案：
+   * 设备令牌默认有效期 `30 天`（管理员可配 `7–90 天`），服务端仅存令牌 SHA-256 哈希；
+   * `resume-ticket` 有效期 **`60 秒`**，**单次原子化消费**，优先通过 **HTTPS POST 请求体** 传输，绝不放入 URL 查询参数；
+   * WebView2 同源兑换后由服务端经 `Set-Cookie` 恢复现有 `HttpOnly; Secure; SameSite=Lax` 会话 Cookie，与 Rust 设备令牌绑定同一逻辑设备会话；退出、改密、强踢、停用时两侧同步失效（401），每次业务请求按服务端当前权限实时校验。
