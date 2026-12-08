@@ -1,7 +1,14 @@
-import type { DesktopAppInfo, DesktopServerInfo, PlatformAdapter } from './contracts'
+import type {
+  DesktopAppInfo,
+  DesktopNotifyPayload,
+  DesktopSaveResult,
+  DesktopServerInfo,
+  PlatformAdapter,
+} from './contracts'
 
 interface TauriInternals {
   invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>
+  transformCallback?: (callback: (payload: unknown) => void, once?: boolean) => number
 }
 
 function getTauriInternals(): TauriInternals | null {
@@ -18,6 +25,16 @@ async function invokeDesktop<T>(cmd: string, args?: Record<string, unknown>): Pr
   const internals = getTauriInternals()
   if (!internals) throw new Error('当前非商衡桌面客户端环境')
   return internals.invoke<T>(cmd, args)
+}
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  const buf = new Uint8Array(await blob.arrayBuffer())
+  const CHUNK = 0x8000
+  const parts: string[] = []
+  for (let i = 0; i < buf.length; i += CHUNK) {
+    parts.push(String.fromCharCode(...buf.subarray(i, i + CHUNK)))
+  }
+  return btoa(parts.join(''))
 }
 
 /** 商衡正式桌面客户端（Tauri 2 同源 WebView2）平台适配实现。 */
@@ -63,6 +80,88 @@ export const desktopPlatform: PlatformAdapter = {
     },
     async openServerSettings() {
       await invokeDesktop<void>('desktop_open_server_settings')
+    },
+    async getAutostart() {
+      try {
+        return await invokeDesktop<boolean>('desktop_get_autostart')
+      } catch {
+        return false
+      }
+    },
+    async setAutostart(enabled: boolean) {
+      return await invokeDesktop<boolean>('desktop_set_autostart', { enabled })
+    },
+  },
+  file: {
+    async saveBlob(blob: Blob, filename: string): Promise<DesktopSaveResult> {
+      try {
+        const base64Data = await blobToBase64(blob)
+        const res = await invokeDesktop<{ status: 'saved' | 'cancelled'; fileName?: string }>('desktop_save_file', {
+          filename,
+          base64Data,
+        })
+        return { status: res.status, fileName: res.fileName }
+      } catch {
+        return { status: 'unsupported' }
+      }
+    },
+  },
+  print: {
+    async printCurrentPage() {
+      try {
+        await invokeDesktop<void>('desktop_print_window')
+      } catch {
+        window.print()
+      }
+    },
+  },
+  window: {
+    async openUrl(url: string) {
+      await invokeDesktop<void>('desktop_open_url', { url })
+    },
+  },
+  notify: {
+    async send(payload: DesktopNotifyPayload) {
+      try {
+        await invokeDesktop<void>('desktop_notify', { payload })
+      } catch {
+        // 通知失败不阻断业务主流程
+      }
+    },
+    onNavigate(handler: (route: string) => void) {
+      const internals = getTauriInternals()
+      if (!internals || typeof internals.transformCallback !== 'function') {
+        return () => {}
+      }
+      let unlistenId: number | null = null
+      let disposed = false
+      const cbId = internals.transformCallback((event: unknown) => {
+        const payload = (event as { payload?: unknown })?.payload
+        if (typeof payload === 'string' && payload.startsWith('/')) {
+          handler(payload)
+        }
+      })
+      void internals
+        .invoke<number>('plugin:event|listen', {
+          event: 'desktop:navigate',
+          target: { kind: 'Any' },
+          handler: cbId,
+        })
+        .then(id => {
+          if (disposed) {
+            void internals.invoke('plugin:event|unlisten', { event: 'desktop:navigate', eventId: id })
+          } else {
+            unlistenId = id
+          }
+        })
+        .catch(() => {})
+
+      return () => {
+        disposed = true
+        if (unlistenId !== null) {
+          void internals.invoke('plugin:event|unlisten', { event: 'desktop:navigate', eventId: unlistenId }).catch(() => {})
+        }
+      }
     },
   },
 }

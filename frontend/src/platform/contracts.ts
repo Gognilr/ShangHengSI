@@ -1,4 +1,4 @@
-/** 商衡SI 平台适配层最小类型化契约（V39-A-01 / V39Q-15）。
+/** 商衡SI 平台适配层最小类型化契约（V39-A-01 / V39-A-02 / V39Q-15）。
  *
  * 业务页面禁止直接检测 Tauri 全局对象或调用底层 IPC，统一通过本契约访问桌面原生能力。
  */
@@ -15,6 +15,17 @@ export interface DesktopServerInfo {
   isDefault: boolean
 }
 
+export interface DesktopSaveResult {
+  status: 'saved' | 'cancelled' | 'unsupported'
+  fileName?: string
+}
+
+export interface DesktopNotifyPayload {
+  title: string
+  body: string
+  route?: string
+}
+
 export interface PlatformDeviceSession {
   /** 登录成功后将 60 秒一次性 bindCode 交给 Rust 后台换取并持久化设备令牌（令牌绝不经过 JS）。 */
   bindAfterLogin(bindCode: string): Promise<boolean>
@@ -29,10 +40,38 @@ export interface PlatformApp {
   getServerInfo(): Promise<DesktopServerInfo | null>
   /** 打开独立本地可信“服务器设置 / 切换服务器”小窗。 */
   openServerSettings(): Promise<void>
+  getAutostart(): Promise<boolean>
+  setAutostart(enabled: boolean): Promise<boolean>
+}
+
+export interface PlatformFile {
+  /** 桌面端弹出原生系统“另存为”对话框保存文件；Web 端返回 unsupported 交既有逻辑。 */
+  saveBlob(blob: Blob, filename: string): Promise<DesktopSaveResult>
+}
+
+export interface PlatformPrint {
+  /** 调起当前页面打印（桌面端走 WebView2 原生打印桥接，Web 端走 window.print）。 */
+  printCurrentPage(): Promise<void>
+}
+
+export interface PlatformWindow {
+  /** 打开站内路径或外链（桌面端站内走受控同源子窗，仅 https:/http: 外链交系统浏览器）。 */
+  openUrl(url: string): Promise<void>
+}
+
+export interface PlatformNotify {
+  /** 发送原生桌面通知（桌面端 Rust 层强制脱敏票号与金额）。 */
+  send(payload: DesktopNotifyPayload): Promise<void>
+  /** 监听来自桌面通知/托盘的站内安全跳转事件（调用方须先校验登录态与权限）。 */
+  onNavigate(handler: (route: string) => void): () => void
 }
 
 export interface PlatformAdapter {
   readonly isDesktop: boolean
   readonly deviceSession: PlatformDeviceSession
   readonly app: PlatformApp
+  readonly file: PlatformFile
+  readonly print: PlatformPrint
+  readonly window: PlatformWindow
+  readonly notify: PlatformNotify
 }

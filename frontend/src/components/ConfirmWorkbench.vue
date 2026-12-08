@@ -4,6 +4,7 @@ import { Ban, Bookmark, Check, ChevronDown, ChevronRight, CircleCheck, CircleDot
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ApiError } from '@/api/http'
+import { platform } from '@/platform'
 import { previewApi, type OcrCorrection } from '@/api/preview'
 import { assistantApi, type DiffResult, type SessionRunInput } from '@/api/assistant'
 import { diffParts, substantive } from '@/utils/drafts'
@@ -817,7 +818,7 @@ function openBlockSource(item: OutboundBlockItem) {
   } else {
     const tab = SETTING_TABS.find(t => t.name === sourceSettings[item.edit_source])
     if (tab && auth.can(...tab.perms)) {
-      window.open(`/settings/${tab.name}`, '_blank', 'noopener')
+      void platform.window.openUrl(`/settings/${tab.name}`)
     } else if (item.edit_source === 'company_requirements') {
       reqDrawer.value = true
     } else {

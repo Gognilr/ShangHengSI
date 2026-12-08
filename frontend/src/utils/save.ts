@@ -1,4 +1,5 @@
 import { ElMessage } from 'element-plus'
+import { platform } from '@/platform'
 import { saveInto } from '@/utils/workFolder'
 
 type SaveHandle = { name: string; createWritable(): Promise<{ write(data: Blob): Promise<void>; close(): Promise<void>; abort(): Promise<void> }> }
@@ -43,6 +44,17 @@ async function saveAs(blob: Blob, filename: string): Promise<'saved' | 'cancelle
  * 区分保存、取消和普通下载，供调用方更新导出状态。
  */
 export async function saveBlob(blob: Blob, filename: string): Promise<SaveResult> {
+  if (platform.isDesktop) {
+    const res = await platform.file.saveBlob(blob, filename)
+    if (res.status === 'saved') {
+      ElMessage.success(`已保存：${res.fileName ?? filename}`)
+      return 'saved'
+    }
+    if (res.status === 'cancelled') {
+      ElMessage.info('已取消保存')
+      return 'cancelled'
+    }
+  }
   try {
     const saved = await saveInto(blob, filename)
     if (saved) { ElMessage.success(`已保存到工作文件夹：${saved}`); return 'saved' }

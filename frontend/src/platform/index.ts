@@ -4,10 +4,16 @@ import { webPlatform } from './web'
 
 export type {
   DesktopAppInfo,
+  DesktopNotifyPayload,
+  DesktopSaveResult,
   DesktopServerInfo,
   PlatformAdapter,
   PlatformApp,
   PlatformDeviceSession,
+  PlatformFile,
+  PlatformNotify,
+  PlatformPrint,
+  PlatformWindow,
 } from './contracts'
 
 /** 全局唯一平台适配入口（业务页一律由此导入，禁止散落环境判断）。 */

@@ -1,4 +1,5 @@
 import { onScopeDispose, readonly, shallowRef } from 'vue'
+import { platform } from '@/platform'
 import { saveBlob } from '@/utils/save'
 import { canvasBlob, loadPdfLib } from './assets'
 import { readInvoiceSource, type InvoiceFace, type InvoicePrintSource, type RenderableFace } from './faces'
@@ -203,7 +204,7 @@ export function useInvoicePrint() {
           for (const img of images) area.appendChild(img.cloneNode())
         }
         window.addEventListener('afterprint', cleanup, { once: true })
-        window.print()
+        await platform.print.printCurrentPage()
       } catch (error) {
         cleanup()
         throw error

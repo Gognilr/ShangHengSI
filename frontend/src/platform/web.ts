@@ -24,5 +24,34 @@ export const webPlatform: PlatformAdapter = {
     async openServerSettings() {
       // 浏览器端无服务器切换窗口
     },
+    async getAutostart() {
+      return false
+    },
+    async setAutostart() {
+      return false
+    },
+  },
+  file: {
+    async saveBlob() {
+      return { status: 'unsupported' }
+    },
+  },
+  print: {
+    async printCurrentPage() {
+      window.print()
+    },
+  },
+  window: {
+    async openUrl(url: string) {
+      window.open(url, '_blank', 'noopener')
+    },
+  },
+  notify: {
+    async send() {
+      // 浏览器端默认不发系统通知
+    },
+    onNavigate() {
+      return () => {}
+    },
   },
 }

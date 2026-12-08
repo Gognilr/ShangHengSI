@@ -1,11 +1,28 @@
 <script setup lang="ts">
+import { onBeforeUnmount, onMounted } from 'vue'
+import { useRouter } from 'vue-router'
 import { ServerOff } from '@lucide/vue'
 import EmptyState from '@/components/EmptyState.vue'
 import SiToast from '@/components/ui/SiToast.vue'
+import { platform } from '@/platform'
 import { useAuthStore } from '@/stores/auth'
 // 短提示（澄明 8.10）：底部居中的深色胶囊，1.8 秒后消失
 const messageConfig = { placement: 'bottom' as const, duration: 1800, offset: 32 }
 const auth = useAuthStore()
+const router = useRouter()
+
+// 桌面通知点击跳转（V39-A-02）：跳转前先校验当前会话登录态与改密状态，路由守卫再校验页面权限
+let stopNotifyNav: (() => void) | null = null
+onMounted(() => {
+  stopNotifyNav = platform.notify.onNavigate(route => {
+    if (!auth.isLoggedIn || auth.mustChangePassword) return
+    void router.push(route)
+  })
+})
+onBeforeUnmount(() => {
+  stopNotifyNav?.()
+  stopNotifyNav = null
+})
 </script>
 
 <template>
