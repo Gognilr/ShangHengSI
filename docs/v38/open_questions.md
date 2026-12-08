@@ -35,3 +35,10 @@ V3.8 在 `V38-G-01` 中将 PDF 文字表、扫描表、图片表与 DOCX 内嵌�
 1. **严格矩形校验优先于容错强拼**：当扫描断线导致并查集连通分量构成非矩形（如 L 形）时，宁可整表安全回退 `ocr_block` 也不做外接矩形强拼，确保不串列、不吞字；在仓库外 Cat 1 冻结语料 7 页（1,199 格）实测 99.50%，未发生误拒。
 2. **局部小框门槛**：要求有效有线表至少含 4 个非空单元格（`MIN_TABLE_CELLS = 4`）、水平落入率 ≥ 80%、格内非空白字符保留量 ≥ 95%，普通扫描对照页误检率为 0/14。
 3. **跨度结构与 `version=1` 网格桥接**：`ocr_table.Cell` 保留 `row_span`/`col_span`，`ocr_table.Table` 保留 `column_count`/`row_count`/`bbox` 并通过 `model.build_grid_table` 导出 `DocxGridTable`，供 `V38-G-01` 直接装配落库，不改动既有 `image.py`/`pdf.py` 调用签名。
+
+## V38Q-07 · 文字页无线框信息表、双栏 XY-Cut 与延后页眉页脚实现口径
+
+2026-12-08，V38-S-02。落地 `pdf.py`、`ocr.py`、`image.py` 与 `bid/pipeline.py` 时明确以下口径：
+1. **文字页表格跨度与空主格**：`pdf.extract_page_tables` 产出的 `PdfTable` 保留空主格及 `row_span`/`col_span` 并提供 `to_grid_table(loc)` 供 `V38-G-01` 装配 `version=1` 网格；`_parse_text_page` 仍只为非空单元格生成 `ParsedNode`，保持历史节点口径兼容。
+2. **文字页双栏不破坏既有单栏页**：文字页先按词块间距构造保留栏缝的行视图跑 `ocr.split_two_columns`；未检出双栏时 100% 回退既有 `page.extract_text_lines()`，确保非双栏页零回归。页顶/页底 12% 内的居中短标题与页码不阻断正文栏缝，页尾 30% 签字栏不触发双栏切分。
+3. **延后 OCR 页眉页脚补标与版本号**：标书投标文件全部 `ocr_pending` 页落库后立即按整份 PDF 页面高度与全部非表格节点补跑 `pdf._mark_running`；同步升级解析标识为 `pdf-2`、`image-2`。
