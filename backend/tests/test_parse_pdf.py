@@ -7,7 +7,7 @@ import pytest
 import yaml
 
 from app.parsing.model import ParseError
-from app.parsing.pdf import MSG_CORRUPT, MSG_TOO_MANY_PAGES, inspect_pdf, parse_pdf
+from app.parsing.pdf import MSG_CORRUPT, MSG_TOO_MANY_PAGES, PARSER_VERSION, inspect_pdf, parse_pdf
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "pdf"
 MANIFEST = yaml.safe_load((FIXTURES / "manifest.yaml").read_text(encoding="utf-8"))["samples"]
@@ -52,6 +52,7 @@ def test_manifest_blocks_and_tables(name):
 
 
 def test_locs_unique_and_format():
+    assert PARSER_VERSION == "pdf-2"
     parsed = parse_pdf(data_of("text_contract"), 2)
     locs = [n.loc for n in parsed.nodes]
     assert len(set(locs)) == len(locs)

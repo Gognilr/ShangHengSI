@@ -96,7 +96,7 @@ def test_log_has_no_text(monkeypatch, caplog):
     with caplog.at_level("DEBUG"):
         parse_image(data_of("quotation_clear"), 1)
     assert "机密报价" not in caplog.text
-    assert image_mod.PARSER_VERSION == "image-1"
+    assert image_mod.PARSER_VERSION == "image-2"
 
 
 OCR_EVAL = Path(__file__).resolve().parent / "fixtures" / "ocr_eval"

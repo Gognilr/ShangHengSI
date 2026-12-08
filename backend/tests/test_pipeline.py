@@ -260,7 +260,7 @@ def test_parse_all_five_formats(db_sessionmaker, make_task):
         t = db.get(Task, task.id)
         assert (t.status, t.error_message) == ("awaiting_confirm", None)
         files = db.scalars(select(TaskFile).where(TaskFile.task_id == task.id).order_by(TaskFile.seq)).all()
-        assert [f.parser_version for f in files] == ["docx-5", "xlsx-2", "pdf-1", "image-1", "image-1"]
+        assert [f.parser_version for f in files] == ["docx-5", "xlsx-2", "pdf-2", "image-2", "image-2"]
         assert [f.page_count for f in files][1:] == [None, 2, 1, 1]
         assert files[1].doc_type == "quotation" and files[2].doc_type == "contract"
         assert all(f.doc_type_source == "auto" for f in files)
@@ -296,7 +296,7 @@ def test_parse_scanned_pdf_local_only(db_sessionmaker, make_task):
     with db_sessionmaker() as db:
         assert db.get(Task, task.id).status == "completed_local"
         f = db.scalar(select(TaskFile).where(TaskFile.task_id == task.id))
-        assert (f.parser_version, f.page_count) == ("pdf-1", 2)
+        assert (f.parser_version, f.page_count) == ("pdf-2", 2)
         assert f.warnings[0] == "第 1、2 页为扫描页，已用 OCR 识别"
         assert any("OCR 识别置信度低" in w for w in f.warnings)
         nodes = db.scalars(select(DocNode).where(DocNode.task_id == task.id)).all()
