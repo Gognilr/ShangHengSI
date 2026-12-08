@@ -18,6 +18,8 @@ const ALLOWED_COMMANDS: &[&str] = &[
     "desktop_print_window",
     "desktop_open_url",
     "desktop_notify",
+    "desktop_check_update",
+    "desktop_install_update",
     "settings_get_state",
     "settings_preview_cert",
     "settings_save_server",
@@ -25,9 +27,11 @@ const ALLOWED_COMMANDS: &[&str] = &[
 ];
 
 fn main() {
-    // 出包构建参数注入默认企业 HTTPS 地址与公开 root.crt（源码仓库绝不写死真实企业 IP 或证书）
+    // 出包构建参数注入默认企业 HTTPS 地址、公开 root.crt 与更新验签公钥（源码仓库绝不写死真实企业 IP、证书或任何私钥）
     println!("cargo:rerun-if-env-changed=SHANGHENG_DEFAULT_SERVER_URL");
     println!("cargo:rerun-if-env-changed=SHANGHENG_SITE_CA_PATH");
+    println!("cargo:rerun-if-env-changed=SHANGHENG_UPDATER_PUBKEY_PATH");
+    println!("cargo:rerun-if-env-changed=SHANGHENG_UPDATER_PUBKEY_PEM");
 
     let default_url = env::var("SHANGHENG_DEFAULT_SERVER_URL")
         .unwrap_or_default()
@@ -44,10 +48,26 @@ fn main() {
         _ => String::new(),
     };
 
+    let updater_pubkey_pem = match env::var("SHANGHENG_UPDATER_PUBKEY_PATH") {
+        Ok(path) if !path.trim().is_empty() => {
+            println!("cargo:rerun-if-changed={}", path.trim());
+            fs::read_to_string(path.trim()).unwrap_or_else(|e| {
+                panic!("无法读取构建参数 SHANGHENG_UPDATER_PUBKEY_PATH 指定的更新公钥 {path}: {e}")
+            })
+        }
+        _ => env::var("SHANGHENG_UPDATER_PUBKEY_PEM")
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+    };
+    if updater_pubkey_pem.contains("PRIVATE KEY") {
+        panic!("禁止将更新签名私钥打入客户端，请仅通过 SHANGHENG_UPDATER_PUBKEY_PATH 注入公开公钥");
+    }
+
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("missing OUT_DIR"));
     let generated = format!(
-        "pub const EMBEDDED_DEFAULT_SERVER_URL: &str = {:?};\npub const EMBEDDED_SITE_CA_PEM: &str = {:?};\n",
-        default_url, default_ca_pem
+        "pub const EMBEDDED_DEFAULT_SERVER_URL: &str = {:?};\npub const EMBEDDED_SITE_CA_PEM: &str = {:?};\npub const EMBEDDED_UPDATER_PUBKEY_PEM: &str = {:?};\n",
+        default_url, default_ca_pem, updater_pubkey_pem
     );
     fs::write(out_dir.join("embedded_defaults.rs"), generated)
         .expect("write embedded_defaults.rs");

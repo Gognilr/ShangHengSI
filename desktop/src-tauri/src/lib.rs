@@ -8,6 +8,7 @@ pub mod print;
 pub mod session;
 pub mod single_instance;
 pub mod tray;
+pub mod update;
 
 use crate::cert::CertPreview;
 use crate::config::{
@@ -19,6 +20,7 @@ use crate::download::SaveFileResult;
 use crate::notify::{NotifyPayload, SafeNotification};
 use crate::print::UrlAction;
 use crate::single_instance::{SingleInstanceGuard, SingleInstanceOutcome};
+use crate::update::{UpdateCheckResult, UpdateCheckStatus};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -90,7 +92,9 @@ fn register_remote_capability(app: &AppHandle, origin: &str) -> Result<(), Strin
         .permission("allow-desktop-save-file")
         .permission("allow-desktop-print-window")
         .permission("allow-desktop-open-url")
-        .permission("allow-desktop-notify");
+        .permission("allow-desktop-notify")
+        .permission("allow-desktop-check-update")
+        .permission("allow-desktop-install-update");
 
     app.add_capability(cap)
         .map_err(|e| format!("注册远端同源安全白名单失败: {e}"))
@@ -302,6 +306,104 @@ pub fn request_explicit_quit(app: &AppHandle) {
     app.exit(0);
 }
 
+/// 从系统托盘触发检查更新（独立后台线程，绝不阻塞 UI）：
+/// - 发现已签名且与公司服务器兼容的新版本时弹出原生确认框展示更新说明；
+/// - 用户确认后下载、严格验签、安全停止后台任务并落盘状态、拉起安装包并退出当前进程；
+/// - 验签失败或服务端不兼容时明确提示并保持原安装不变，绝不循环重启。
+pub fn trigger_tray_update_check(app: &AppHandle) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        let state = app_handle.state::<AppState>();
+        let Some(cfg) = state.effective.read().ok().and_then(|g| g.clone()) else {
+            app_handle
+                .dialog()
+                .message("尚未配置公司服务器地址，请先在「服务器设置」中完成配置。")
+                .title("检查更新 · 商衡SI")
+                .kind(MessageDialogKind::Info)
+                .blocking_show();
+            return;
+        };
+        let local_data_dir = state.local_data_dir.clone();
+        let res = update::check_for_update(&cfg);
+
+        match res.status {
+            UpdateCheckStatus::Available => {
+                let latest = res.latest_version.as_deref().unwrap_or("新版本");
+                let notes = res
+                    .notes
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("包含功能与稳定性改进。");
+                let prompt = format!(
+                    "发现新的商衡SI 正式客户端 v{latest}（当前电脑 v{}）。\n\n更新说明：\n{notes}\n\n确认后将从公司服务器下载并严格校验安装包签名，随后停止后台任务并启动安装。",
+                    res.current_version
+                );
+                let accepted = app_handle
+                    .dialog()
+                    .message(prompt)
+                    .title("发现新版本 · 商衡SI")
+                    .kind(MessageDialogKind::Info)
+                    .buttons(MessageDialogButtons::OkCancelCustom(
+                        "立即更新".into(),
+                        "稍后再说".into(),
+                    ))
+                    .blocking_show();
+                if !accepted {
+                    return;
+                }
+                match update::download_and_prepare_install(&cfg, &local_data_dir) {
+                    Ok((installer_path, _manifest)) => {
+                        if let Err(err) = update::launch_verified_installer(&installer_path) {
+                            app_handle
+                                .dialog()
+                                .message(format!("无法启动安装程序：{err}"))
+                                .title("更新失败 · 商衡SI")
+                                .kind(MessageDialogKind::Error)
+                                .blocking_show();
+                            return;
+                        }
+                        request_explicit_quit(&app_handle);
+                    }
+                    Err(err) => {
+                        app_handle
+                            .dialog()
+                            .message(format!("更新已中止，已保留当前电脑原安装：\n{err}"))
+                            .title("更新校验未通过 · 商衡SI")
+                            .kind(MessageDialogKind::Error)
+                            .blocking_show();
+                    }
+                }
+            }
+            UpdateCheckStatus::Incompatible => {
+                app_handle
+                    .dialog()
+                    .message(res.message)
+                    .title("版本暂不兼容 · 商衡SI")
+                    .kind(MessageDialogKind::Warning)
+                    .blocking_show();
+            }
+            UpdateCheckStatus::UpToDate | UpdateCheckStatus::Unconfigured => {
+                app_handle
+                    .dialog()
+                    .message(res.message)
+                    .title("检查更新 · 商衡SI")
+                    .kind(MessageDialogKind::Info)
+                    .blocking_show();
+            }
+            UpdateCheckStatus::Error => {
+                app_handle
+                    .dialog()
+                    .message(res.message)
+                    .title("检查更新失败 · 商衡SI")
+                    .kind(MessageDialogKind::Warning)
+                    .blocking_show();
+            }
+        }
+    });
+}
+
 // ---- 远端同源主窗口最小类型化命令（仅对单一锁定 HTTPS origin 放行） ----
 
 #[tauri::command]
@@ -413,6 +515,48 @@ fn desktop_notify(app: AppHandle, payload: NotifyPayload) -> SafeNotification {
     notify::send_notification(&app, &payload)
 }
 
+#[tauri::command]
+async fn desktop_check_update(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
+    let cfg = state
+        .effective
+        .read()
+        .map_err(|_| "读取服务器配置失败".to_string())?
+        .clone()
+        .ok_or_else(|| "尚未配置公司服务器地址".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || update::check_for_update(&cfg))
+        .await
+        .map_err(|e| format!("检查更新任务异常: {e}"))
+}
+
+#[tauri::command]
+async fn desktop_install_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let cfg = state
+        .effective
+        .read()
+        .map_err(|_| "读取服务器配置失败".to_string())?
+        .clone()
+        .ok_or_else(|| "尚未配置公司服务器地址".to_string())?;
+    let local_data_dir = state.local_data_dir.clone();
+    let (installer_path, manifest) =
+        tauri::async_runtime::spawn_blocking(move || {
+            update::download_and_prepare_install(&cfg, &local_data_dir)
+        })
+        .await
+        .map_err(|e| format!("下载更新任务异常: {e}"))??;
+
+    update::launch_verified_installer(&installer_path)?;
+    let ver = manifest.version;
+    let app_for_exit = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        request_explicit_quit(&app_for_exit);
+    });
+    Ok(ver)
+}
+
 // ---- 仅限本地可信 server-settings 窗口的命令 ----
 
 #[tauri::command]
@@ -521,6 +665,8 @@ pub fn run() {
             desktop_print_window,
             desktop_open_url,
             desktop_notify,
+            desktop_check_update,
+            desktop_install_update,
             settings_get_state,
             settings_preview_cert,
             settings_save_server,

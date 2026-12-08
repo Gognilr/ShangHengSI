@@ -8,6 +8,9 @@ use crate::cert;
 use crate::config::EffectiveConfig;
 use crate::cred;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::path::Path;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -112,6 +115,88 @@ fn https_post_json(
     json_body: Option<&str>,
     bearer_token: Option<&str>,
 ) -> Result<(u16, Vec<u8>), String> {
+    let mut out = Vec::new();
+    let status = https_request_sink(
+        cfg,
+        "POST",
+        path,
+        json_body.map(str::as_bytes),
+        Some("Content-Type: application/json\r\n"),
+        bearer_token,
+        4 * 1024 * 1024,
+        &mut |chunk| {
+            out.extend_from_slice(chunk);
+            Ok(())
+        },
+    )?;
+    Ok((status, out))
+}
+
+/// 通过与主窗口一致的独占根严格验签 WinHTTP 发起同源 HTTPS GET（禁重定向、限制最大体积）。
+pub fn https_get_bytes(
+    cfg: &EffectiveConfig,
+    path: &str,
+    max_bytes: usize,
+) -> Result<(u16, Vec<u8>), String> {
+    let mut out = Vec::new();
+    let status = https_request_sink(cfg, "GET", path, None, None, None, max_bytes, &mut |chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok((status, out))
+}
+
+/// 通过与主窗口一致的独占根严格验签 WinHTTP 流式下载同源 HTTPS 资源至本地文件，返回 `(status, bytes_written, sha256_hex)`。
+pub fn https_download_to_file(
+    cfg: &EffectiveConfig,
+    path: &str,
+    dest: &Path,
+    max_bytes: usize,
+) -> Result<(u16, u64, String), String> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建临时下载目录失败: {e}"))?;
+    }
+    let mut file = std::fs::File::create(dest).map_err(|e| format!("创建临时安装包文件失败: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+
+    let res = https_request_sink(cfg, "GET", path, None, None, None, max_bytes, &mut |chunk| {
+        file.write_all(chunk)
+            .map_err(|e| format!("写入临时安装包失败: {e}"))?;
+        hasher.update(chunk);
+        total += chunk.len() as u64;
+        Ok(())
+    });
+
+    match res {
+        Ok(status) => {
+            let _ = file.flush();
+            drop(file);
+            if status != 200 {
+                let _ = std::fs::remove_file(dest);
+            }
+            Ok((status, total, hex::encode(hasher.finalize())))
+        }
+        Err(err) => {
+            drop(file);
+            let _ = std::fs::remove_file(dest);
+            Err(err)
+        }
+    }
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn https_request_sink(
+    cfg: &EffectiveConfig,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    extra_headers: Option<&str>,
+    bearer_token: Option<&str>,
+    max_bytes: usize,
+    on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<u16, String> {
     use std::ffi::c_void;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -213,7 +298,7 @@ fn https_post_json(
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let method_w: Vec<u16> = "POST\0".encode_utf16().collect();
+    let method_w: Vec<u16> = method.encode_utf16().chain(std::iter::once(0)).collect();
     let path_w: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
 
     unsafe {
@@ -287,14 +372,19 @@ fn https_post_json(
             );
         }
 
-        let mut headers = String::from("Content-Type: application/json\r\n");
+        let mut headers = String::new();
+        if let Some(h) = extra_headers {
+            headers.push_str(h);
+        }
         if let Some(tok) = bearer_token {
             headers.push_str(&format!("Authorization: Bearer {tok}\r\n"));
         }
-        let headers_w: Vec<u16> = headers.encode_utf16().collect();
-        let _ = WinHttpAddRequestHeaders(request, &headers_w, WINHTTP_ADDREQ_FLAG_ADD);
+        if !headers.is_empty() {
+            let headers_w: Vec<u16> = headers.encode_utf16().collect();
+            let _ = WinHttpAddRequestHeaders(request, &headers_w, WINHTTP_ADDREQ_FLAG_ADD);
+        }
 
-        let body_bytes = json_body.unwrap_or("").as_bytes();
+        let body_bytes = body.unwrap_or(&[]);
         let send_res = WinHttpSendRequest(
             request,
             None,
@@ -338,18 +428,20 @@ fn https_post_json(
             ptr::null_mut(),
         );
 
-        let mut resp_body = Vec::new();
+        let mut total_read: usize = 0;
+        let mut sink_err: Option<String> = None;
         loop {
             let mut avail = 0u32;
             if WinHttpQueryDataAvailable(request, &mut avail).is_err() || avail == 0 {
                 break;
             }
-            let mut chunk = vec![0u8; avail as usize];
+            let to_read = (avail as usize).min(64 * 1024);
+            let mut chunk = vec![0u8; to_read];
             let mut read = 0u32;
             if WinHttpReadData(
                 request,
                 chunk.as_mut_ptr() as *mut c_void,
-                avail,
+                to_read as u32,
                 &mut read,
             )
             .is_err()
@@ -357,14 +449,25 @@ fn https_post_json(
             {
                 break;
             }
-            resp_body.extend_from_slice(&chunk[..read as usize]);
+            total_read = total_read.saturating_add(read as usize);
+            if total_read > max_bytes {
+                sink_err = Some(format!("响应体积超过安全上限（{max_bytes} 字节）"));
+                break;
+            }
+            if let Err(e) = on_chunk(&chunk[..read as usize]) {
+                sink_err = Some(e);
+                break;
+            }
         }
 
         let _ = WinHttpCloseHandle(request);
         let _ = WinHttpCloseHandle(connect);
         let _ = WinHttpCloseHandle(session);
 
-        Ok((status_code as u16, resp_body))
+        if let Some(err) = sink_err {
+            return Err(err);
+        }
+        Ok(status_code as u16)
     }
 }
 
@@ -375,5 +478,20 @@ fn https_post_json(
     _json_body: Option<&str>,
     _bearer_token: Option<&str>,
 ) -> Result<(u16, Vec<u8>), String> {
+    Err("仅支持 Windows 桌面客户端".into())
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
+fn https_request_sink(
+    _cfg: &EffectiveConfig,
+    _method: &str,
+    _path: &str,
+    _body: Option<&[u8]>,
+    _extra_headers: Option<&str>,
+    _bearer_token: Option<&str>,
+    _max_bytes: usize,
+    _on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<u16, String> {
     Err("仅支持 Windows 桌面客户端".into())
 }

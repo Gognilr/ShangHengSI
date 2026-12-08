@@ -1,10 +1,9 @@
-//! 系统托盘完整能力（V39-A-02）：
-//! - 菜单：打开商衡SI、发票夹状态占位、检查更新占位、开机自启开关、服务器设置、退出登录、完全退出；
+//! 系统托盘完整能力（V39-A-02 / V39-A-03）：
+//! - 菜单：打开商衡SI、发票夹状态占位、检查更新（内网独立签名更新通道）、开机自启开关、服务器设置、退出登录、完全退出；
 //! - 多维状态 Tooltip 与状态文案；
 //! - 关闭主窗口最小化到托盘（首次提示行为）。
 
 use crate::autostart;
-use crate::notify::{self, NotifyPayload};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager};
@@ -115,17 +114,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
         .on_menu_event(move |app, event| match event.id().as_ref() {
             MENU_SHOW => show_main_window(app),
             MENU_CHECK_UPDATE => {
-                notify::send_notification(
-                    app,
-                    &NotifyPayload {
-                        title: "商衡SI 版本信息".into(),
-                        body: format!(
-                            "当前版本 {}，自动更新通道将在下一阶段接入。",
-                            crate::APP_VERSION
-                        ),
-                        route: None,
-                    },
-                );
+                crate::trigger_tray_update_check(app);
             }
             MENU_AUTOSTART => {
                 let next = !autostart::is_enabled();
