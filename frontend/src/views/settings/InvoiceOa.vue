@@ -51,8 +51,22 @@ function apply(s: OaState) {
   s.templates.forEach(add)
   if (!s.templates.some(t => t.template_code === sample.template_code)) sample.template_code = s.templates[0]?.template_code ?? ''
 }
+// 仅显示本地错误文案；OA 原始错误、URL 和凭据不进入界面。
+const reasons: Record<string, string> = {
+  unauthorized: '认证失败（401），请核对 REST 账号、密码和服务器出口放行。',
+  permission_2248: '接口权限不足（2248），请核对表单流程、文档中心授权。',
+  redirect: 'OA 返回了重定向，已停止请求。请配置直接访问地址。', binding: 'OA 未确认专用人员绑定，请核对人员账号。',
+  tls: '服务器未能验证 HTTPS 证书，请核对信任链。', length: '下载长度超限或与附件记录不符。',
+  NO_FLOWS: '指定日期范围没有已结束流程。', SAMPLE_NOT_IN_RANGE: '该样本不在本次模板和日期范围内。',
+  SAMPLE_NOT_SELECTED: '未选择获授权的样本。', PAYMENT_STATUS_UNKNOWN: '支付状态未匹配，请核对模板的支付标记。',
+  NO_MATCHING_ATTACHMENT: '找不到与电子发票控件匹配的附件。', NO_SAMPLE_PDF: '此样本没有可验证的 PDF 附件。',
+  OA_ORIGIN_NOT_ALLOWED: '此 OA 地址不在商衡服务器的允许列表中。',
+  OA_SAMPLE_RANGE_INVALID: '请选择配置内的模板；区间含首尾最多 93 天。', OA_TEMPLATE_IN_USE: '已同步模板不能删除、更换来源或改属公司；可先停用。',
+}
 function message(e: unknown) {
   if (!(e instanceof ApiError)) return '请求未完成，请稍后重试。'
+  const known = reasons[e.code] ?? (e.code.startsWith('OA_TEST_') ? reasons[e.code.slice(8).toLowerCase()] : undefined)
+  if (known) return known
   if (e.status === 403) return '没有配置权限，或服务器拒绝了当前操作。请核对授权及受控地址。'
   if (e.status === 422 || e.status === 400) return '配置未被接受，请核对必填项、模板与日期。'
   if (e.status === 409) return '不能覆盖现有配置。请核对已收录模板及其公司归属。'
@@ -74,11 +88,12 @@ function candidate(): OaCandidate | null {
   if (!form.base_url.trim() || !form.rest_username.trim() || !form.login_name.trim()) return fail('请填写 OA 基础地址、REST 账号和专用绑定人员。')
   if (isHttp.value && !form.allow_http) return fail('HTTP 会以明文传输凭据。未确认受控内网风险时请使用 HTTPS。')
   if (!reuse.value && !password.value) return fail('首次配置或更换地址、REST 账号、绑定人员时，请输入 REST 密码。')
+  if (!templates.value.length) return fail('请至少添加一个已确认的公司模板。')
   const list: OaTemplate[] = []
   for (const t of templates.value) {
     const code = t.template_code.trim()
     if (!/^[A-Za-z0-9_]{1,20}$/.test(code) || !t.company.trim()) return fail('每个模板都需填写公司名和 1 至 20 位字母、数字或下划线组成的编号。')
-    if (list.some(x => x.template_code === code)) return fail('两个模板不能使用同一编号。')
+    if (list.some(x => x.template_code === code || x.company === t.company.trim())) return fail('两个模板不能使用相同的编号或公司名。')
     const paid = markers(t.paidText), unconfirmed = markers(t.unconfirmedText)
     if ([paid, unconfirmed].some(v => !v.length || v.length > 12 || v.some(m => m.length > 40)) || paid.some(m => unconfirmed.includes(m))) return fail('支付标记分两组，每组 1 至 12 项，各项不超过 40 字且不能重叠。')
     const map = Object.fromEntries(Object.entries(t.field_map).map(([k,v]) => [k, v.trim()]).filter(([,v]) => v))
@@ -102,11 +117,11 @@ async function diagnose() {
   error.value = ''; diagnosis.value = null
   const body = candidate()
   if (!body) return
-  if (!body.templates.some(t => t.template_code === sample.template_code) || !sample.start || !sample.end || sample.end < sample.start) {
-    error.value = '请选择一个已填写的模板和有效的起止日期。'; return
+  if (!body.templates.some(t => t.template_code === sample.template_code) || !sample.start || !sample.end || sample.end < sample.start || Date.parse(sample.end) - Date.parse(sample.start) > 92 * 86400000) {
+    error.value = '请选择已填写的模板；日期范围含首尾最多 93 天。'; return
   }
   const id = sample.flow.trim()
-  if (id && !/^-?\d+$/.test(id)) { error.value = '样本流程 ID 只能包含十进制数字，可带负号。'; return }
+  if (id && !/^-?\d{1,32}$/.test(id)) { error.value = '样本流程 ID 为 1 至 32 位十进制数字，可带负号。'; return }
   busy.value = 'diagnose'
   try { const d = await invoiceOa.diagnose(body, { template_code: sample.template_code, start: sample.start, end: sample.end,
     ...(id ? { sample_flow_id: id } : {}) }); if (alive) diagnosis.value = d }
@@ -159,11 +174,11 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
           <el-form-item label="待验模板"><el-select v-model="sample.template_code" placeholder="选择待验模板"><el-option v-for="t in templates.filter(t => t.template_code.trim())" :key="t.row" :label="t.company || t.template_code" :value="t.template_code.trim()" /></el-select></el-form-item>
           <el-form-item label="样本起始日"><el-date-picker v-model="sample.start" type="date" value-format="YYYY-MM-DD" placeholder="选择起始日" /></el-form-item>
           <el-form-item label="样本结束日"><el-date-picker v-model="sample.end" type="date" value-format="YYYY-MM-DD" placeholder="选择结束日" /></el-form-item>
-          <el-form-item label="样本流程 ID"><el-input v-model="sample.flow" type="text" maxlength="64" autocomplete="off" placeholder="选填，仅限获授权样本" /><p class="hint">留空只检查列表；没有样本时，后续步骤标为未验证。</p></el-form-item>
+          <el-form-item label="样本流程 ID"><el-input v-model="sample.flow" type="text" maxlength="33" autocomplete="off" placeholder="选填，仅限获授权样本" /><p class="hint">留空只检查列表；没有样本时，后续步骤标为未验证。</p></el-form-item>
           <el-button :disabled="!!busy" @click="diagnose">{{ busy === 'diagnose' ? '正在从服务器诊断…' : '运行分步诊断' }}</el-button>
           <ol class="steps" aria-label="八步诊断结果" aria-live="polite">
             <li v-for="(r,i) in rows" :key="r.key">
-              <span class="number">{{ i + 1 }}</span><span class="step-name">{{ r.title }}<small v-if="r.result?.status === 'failed'">{{ r.tip }}</small></span>
+              <span class="number">{{ i + 1 }}</span><span class="step-name">{{ r.title }}<small v-if="r.result && reasons[r.result.code]">{{ reasons[r.result.code] }}</small><small v-else-if="r.result?.status === 'failed'">{{ r.tip }}</small></span>
               <span v-if="r.result?.count != null" class="count">{{ r.result.count }} 项</span>
               <SiBadge :tone="r.result?.status === 'passed' ? 'ok' : r.result?.status === 'failed' ? 'danger' : 'neutral'">{{ r.result ? stepLabel[r.result.status] : diagnosis ? '未验证' : '未检测' }}</SiBadge>
             </li>
