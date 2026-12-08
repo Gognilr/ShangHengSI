@@ -6,11 +6,14 @@ use url::Url;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_defaults.rs"));
 
-/// 持久化到本地应用数据目录的服务器覆写配置（不包含密码或设备令牌）。
+/// 持久化到本地应用数据目录的服务器覆写配置与本地偏好（不包含密码或设备令牌）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StoredConfig {
     pub server_url: Option<String>,
     pub ca_pem: Option<String>,
+    /// 首次关闭主窗口最小化到托盘后置为 true，避免每次关闭重复打扰。
+    #[serde(default)]
+    pub tray_hint_shown: bool,
 }
 
 /// 当前生效的单一锁定商衡服务器配置。

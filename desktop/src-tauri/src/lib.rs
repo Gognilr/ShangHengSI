@@ -1,7 +1,12 @@
+pub mod autostart;
 pub mod cert;
 pub mod config;
 pub mod cred;
+pub mod download;
+pub mod notify;
+pub mod print;
 pub mod session;
+pub mod single_instance;
 pub mod tray;
 
 use crate::cert::CertPreview;
@@ -10,20 +15,30 @@ use crate::config::{
     normalize_server_url, resolve_effective_config, save_stored_config, EffectiveConfig,
     StoredConfig,
 };
+use crate::download::SaveFileResult;
+use crate::notify::{NotifyPayload, SafeNotification};
+use crate::print::UrlAction;
+use crate::single_instance::{SingleInstanceGuard, SingleInstanceOutcome};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
 use tauri::ipc::CapabilityBuilder;
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::webview::NewWindowResponse;
+use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 pub const APP_IDENTIFIER: &str = "com.shangheng.si";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// 运行期共享状态：当前生效的单一锁定服务器配置与本地数据目录。
+static CHILD_WINDOW_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+/// 运行期共享状态：当前生效的单一锁定服务器配置、本地数据目录、显式退出标志与单实例锁句柄。
 pub struct AppState {
     pub local_data_dir: PathBuf,
     pub effective: RwLock<Option<EffectiveConfig>>,
+    pub explicit_quit: AtomicBool,
+    pub _single_instance: Mutex<Option<SingleInstanceGuard>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -53,7 +68,7 @@ pub struct SettingsStateOut {
 
 /// 为当前锁定的单一企业 HTTPS origin 注册最小类型化远端 IPC 白名单（V39Q-15）：
 /// - `local(false)` + `remote(format!("{origin}/*"))`；
-/// - 仅放行本卡 6 条 `allow-desktop-*` 命令，绝不放行 `settings_*` 或任何通用文件/Shell/HTTP 权限。
+/// - 仅逐条放行最小类型化 `allow-desktop-*` 命令，绝不放行 `settings_*`、通用 Shell、任意路径读写或任意 URL 请求。
 fn register_remote_capability(app: &AppHandle, origin: &str) -> Result<(), String> {
     let mut h = Sha256::new();
     h.update(origin.as_bytes());
@@ -69,20 +84,73 @@ fn register_remote_capability(app: &AppHandle, origin: &str) -> Result<(), Strin
         .permission("allow-desktop-open-server-settings")
         .permission("allow-desktop-bind-device")
         .permission("allow-desktop-request-resume-ticket")
-        .permission("allow-desktop-clear-device-credential");
+        .permission("allow-desktop-clear-device-credential")
+        .permission("allow-desktop-get-autostart")
+        .permission("allow-desktop-set-autostart")
+        .permission("allow-desktop-save-file")
+        .permission("allow-desktop-print-window")
+        .permission("allow-desktop-open-url")
+        .permission("allow-desktop-notify");
 
     app.add_capability(cap)
         .map_err(|e| format!("注册远端同源安全白名单失败: {e}"))
 }
 
+/// 在站内打开同源受控子窗口（如 `/settings/...`、`/manual.pdf`），继承同一 HTTPS 来源锁定与严格证书验签。
+fn open_internal_child_window(
+    app: &AppHandle,
+    local_data_dir: &std::path::Path,
+    cfg: &EffectiveConfig,
+    target_url: url::Url,
+) -> Result<(), String> {
+    if !is_same_origin(target_url.as_str(), &cfg.origin) {
+        return Err("拒绝在站内窗口打开非同源地址".into());
+    }
+    let seq = CHILD_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed);
+    let label = format!("sub-{seq}");
+    let profile_dir = local_data_dir.join("webview2").join(cfg.webview_profile_key());
+    let nav_origin = cfg.origin.clone();
+
+    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(target_url))
+        .title("商衡SI")
+        .inner_size(1200.0, 800.0)
+        .min_inner_size(900.0, 620.0)
+        .center()
+        .data_directory(profile_dir)
+        .on_navigation(move |u| is_same_origin(u.as_str(), &nav_origin));
+
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder
+            .icon(icon.clone())
+            .map_err(|e| format!("设置子窗口图标失败: {e}"))?;
+    }
+
+    let win = builder
+        .build()
+        .map_err(|e| format!("创建站内子窗口失败: {e}"))?;
+
+    #[cfg(windows)]
+    {
+        cert::attach_webview2_cert_handler(
+            win.as_ref(),
+            cfg.origin.clone(),
+            cfg.host.clone(),
+            cfg.ca_pem.clone(),
+        )?;
+    }
+    Ok(())
+}
+
 /// 打开或重建主业务窗口 `main`：
 /// - 已配置服务器地址时直达商衡 HTTPS 登录页，使用按 `origin + cert_sha256` 隔离的 WebView2 缓存目录；
 /// - 严格锁定导航范围至单一 HTTPS origin，防止任何外部跳转；
-/// - 挂载 `ICoreWebView2_14::add_ServerCertificateErrorDetected` 独占根严格验签。
+/// - 拦截 `window.open` / `target="_blank"`：站内同源走受控站内子窗，仅 `https:`/`http:` 外链交系统浏览器；
+/// - 拦截关闭事件最小化到托盘，首次最小化时发脱敏提示。
 fn create_or_recreate_main_window(
     app: &AppHandle,
     local_data_dir: &std::path::Path,
     cfg_opt: Option<EffectiveConfig>,
+    start_hidden: bool,
 ) -> Result<(), String> {
     if let Some(old_win) = app.get_webview_window("main") {
         #[cfg(windows)]
@@ -107,16 +175,19 @@ fn create_or_recreate_main_window(
     };
 
     let nav_origin = locked_cfg.as_ref().map(|c| c.origin.clone());
+    let new_win_app = app.clone();
+    let new_win_dir = local_data_dir.to_path_buf();
+    let new_win_cfg = locked_cfg.clone();
 
     let mut builder = WebviewWindowBuilder::new(app, "main", webview_url)
         .title("商衡SI")
         .inner_size(1360.0, 860.0)
         .min_inner_size(1024.0, 680.0)
         .center()
+        .visible(!start_hidden)
         .data_directory(profile_dir)
         .on_navigation(move |target_url| {
             let s = target_url.as_str();
-            // 允许本地内置兜底页
             if target_url.scheme() == "tauri" || s.starts_with("http://tauri.localhost") {
                 return true;
             }
@@ -124,15 +195,61 @@ fn create_or_recreate_main_window(
                 return is_same_origin(s, origin);
             }
             false
+        })
+        .on_new_window(move |target_url, _features| {
+            let locked_origin = new_win_cfg.as_ref().map(|c| c.origin.as_str());
+            match print::classify_url(target_url.as_str(), locked_origin) {
+                Ok(UrlAction::InternalUrl(u)) => {
+                    if let (Some(cfg), Ok(parsed)) = (new_win_cfg.as_ref(), url::Url::parse(&u)) {
+                        let _ = open_internal_child_window(&new_win_app, &new_win_dir, cfg, parsed);
+                    }
+                }
+                Ok(UrlAction::ExternalHttp(u)) => {
+                    let _ = print::open_external_browser(&u);
+                }
+                _ => {}
+            }
+            NewWindowResponse::Deny
         });
 
     if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone()).map_err(|e| format!("设置窗口图标失败: {e}"))?;
+        builder = builder
+            .icon(icon.clone())
+            .map_err(|e| format!("设置窗口图标失败: {e}"))?;
     }
 
     let win = builder
         .build()
         .map_err(|e| format!("创建主窗口失败: {e}"))?;
+
+    // 关闭主窗口时最小化到托盘（仅「完全退出」真正结束进程）
+    let close_app = app.clone();
+    let close_win = win.clone();
+    win.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            let state = close_app.state::<AppState>();
+            if state.explicit_quit.load(Ordering::SeqCst) {
+                return;
+            }
+            api.prevent_close();
+            let _ = close_win.hide();
+
+            // 首次关闭到托盘时发出一次性脱敏提示并记录标记
+            let mut stored = load_stored_config(&state.local_data_dir);
+            if !stored.tray_hint_shown {
+                stored.tray_hint_shown = true;
+                let _ = save_stored_config(&state.local_data_dir, &stored);
+                notify::send_notification(
+                    &close_app,
+                    &NotifyPayload {
+                        title: "商衡SI 已在后台运行".into(),
+                        body: "主窗口已最小化到系统托盘，点击托盘图标可随时打开，右键可完全退出。".into(),
+                        route: None,
+                    },
+                );
+            }
+        }
+    });
 
     #[cfg(windows)]
     if let Some(cfg) = locked_cfg {
@@ -175,7 +292,14 @@ pub fn logout_and_reload(app: &AppHandle) {
     if let Some(cfg) = cfg_opt.clone() {
         session::logout_device(&cfg);
     }
-    let _ = create_or_recreate_main_window(app, &state.local_data_dir, cfg_opt);
+    let _ = create_or_recreate_main_window(app, &state.local_data_dir, cfg_opt, false);
+}
+
+/// 从托盘触发完全退出：置显式退出标志后优雅结束应用。
+pub fn request_explicit_quit(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    state.explicit_quit.store(true, Ordering::SeqCst);
+    app.exit(0);
 }
 
 // ---- 远端同源主窗口最小类型化命令（仅对单一锁定 HTTPS origin 放行） ----
@@ -236,6 +360,59 @@ fn desktop_clear_device_credential(state: State<'_, AppState>) -> Result<(), Str
     Ok(())
 }
 
+#[tauri::command]
+fn desktop_get_autostart() -> bool {
+    autostart::is_enabled()
+}
+
+#[tauri::command]
+fn desktop_set_autostart(enabled: bool) -> Result<bool, String> {
+    autostart::set_enabled(enabled)
+}
+
+#[tauri::command]
+fn desktop_save_file(
+    app: AppHandle,
+    filename: String,
+    base64_data: String,
+) -> Result<SaveFileResult, String> {
+    download::save_base64_via_dialog(&app, &filename, &base64_data)
+}
+
+#[tauri::command]
+fn desktop_print_window(app: AppHandle) -> Result<(), String> {
+    print::print_main_window(&app)
+}
+
+#[tauri::command]
+fn desktop_open_url(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<(), String> {
+    let cfg_opt = state.effective.read().ok().and_then(|g| g.clone());
+    let locked_origin = cfg_opt.as_ref().map(|c| c.origin.as_str());
+    match print::classify_url(&url, locked_origin)? {
+        UrlAction::InternalPath(path) => {
+            let cfg = cfg_opt.ok_or_else(|| "尚未配置服务器地址".to_string())?;
+            let full = url::Url::parse(&format!("{}{}", cfg.origin, path))
+                .map_err(|_| "站内地址构造失败".to_string())?;
+            open_internal_child_window(&app, &state.local_data_dir, &cfg, full)
+        }
+        UrlAction::InternalUrl(full_str) => {
+            let cfg = cfg_opt.ok_or_else(|| "尚未配置服务器地址".to_string())?;
+            let full = url::Url::parse(&full_str).map_err(|_| "站内地址无效".to_string())?;
+            open_internal_child_window(&app, &state.local_data_dir, &cfg, full)
+        }
+        UrlAction::ExternalHttp(ext) => print::open_external_browser(&ext),
+    }
+}
+
+#[tauri::command]
+fn desktop_notify(app: AppHandle, payload: NotifyPayload) -> SafeNotification {
+    notify::send_notification(&app, &payload)
+}
+
 // ---- 仅限本地可信 server-settings 窗口的命令 ----
 
 #[tauri::command]
@@ -270,15 +447,13 @@ fn settings_save_server(
     ca_pem: Option<String>,
 ) -> Result<(), String> {
     let (normalized_origin, _, _) = normalize_server_url(&server_url)?;
+    let existing = load_stored_config(&state.local_data_dir);
     let validated_pem = match ca_pem.as_deref().map(str::trim) {
         Some(p) if !p.is_empty() => {
             cert::inspect_pem(p)?;
             Some(p.to_string())
         }
-        _ => {
-            // 保留已保存的自定义证书（如有）
-            load_stored_config(&state.local_data_dir).ca_pem
-        }
+        _ => existing.ca_pem,
     };
 
     // 切换服务器或证书前：注销旧设备会话、清除旧 DPAPI 凭据
@@ -290,6 +465,7 @@ fn settings_save_server(
     let stored = StoredConfig {
         server_url: Some(normalized_origin),
         ca_pem: validated_pem,
+        tray_hint_shown: existing.tray_hint_shown,
     };
     save_stored_config(&state.local_data_dir, &stored)?;
     let new_effective = resolve_effective_config(&stored);
@@ -299,7 +475,7 @@ fn settings_save_server(
     }
 
     // 清除 WebView2 AlwaysAllow 缓存并重建隔离缓存目录的主窗口
-    create_or_recreate_main_window(&app, &state.local_data_dir, new_effective)?;
+    create_or_recreate_main_window(&app, &state.local_data_dir, new_effective, false)?;
     if let Some(win) = app.get_webview_window("server-settings") {
         let _ = win.close();
     }
@@ -317,11 +493,19 @@ fn settings_reset_default(app: AppHandle, state: State<'_, AppState>) -> Result<
     if let Ok(mut guard) = state.effective.write() {
         *guard = new_effective.clone();
     }
-    create_or_recreate_main_window(&app, &state.local_data_dir, new_effective)?;
+    create_or_recreate_main_window(&app, &state.local_data_dir, new_effective, false)?;
     Ok(())
 }
 
 pub fn run() {
+    // 单实例锁：若已有商衡SI客户端运行，唤起已有主窗口并立即退出
+    let guard = match single_instance::acquire() {
+        SingleInstanceOutcome::Primary(g) => g,
+        SingleInstanceOutcome::AlreadyRunning => return,
+    };
+
+    let mut guard_slot = Some(guard);
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
@@ -331,12 +515,18 @@ pub fn run() {
             desktop_bind_device,
             desktop_request_resume_ticket,
             desktop_clear_device_credential,
+            desktop_get_autostart,
+            desktop_set_autostart,
+            desktop_save_file,
+            desktop_print_window,
+            desktop_open_url,
+            desktop_notify,
             settings_get_state,
             settings_preview_cert,
             settings_save_server,
             settings_reset_default,
         ])
-        .setup(|app| {
+        .setup(move |app| {
             let local_data_dir = app
                 .path()
                 .app_local_data_dir()
@@ -344,13 +534,28 @@ pub fn run() {
             let stored = load_stored_config(&local_data_dir);
             let effective = resolve_effective_config(&stored);
 
+            // 开机自启时若已配置服务器，则静默驻留托盘（未登录时绝不主动访问企业数据）
+            let start_hidden = autostart::is_autostart_launch() && effective.is_some();
+
+            let taken_guard = guard_slot.take();
+            if let Some(ref g) = taken_guard {
+                g.spawn_activation_listener(app.handle().clone());
+            }
+
             app.manage(AppState {
                 local_data_dir: local_data_dir.clone(),
                 effective: RwLock::new(effective.clone()),
+                explicit_quit: AtomicBool::new(false),
+                _single_instance: Mutex::new(taken_guard),
             });
 
             tray::setup_tray(app.handle())?;
-            create_or_recreate_main_window(app.handle(), &local_data_dir, effective)?;
+            create_or_recreate_main_window(
+                app.handle(),
+                &local_data_dir,
+                effective,
+                start_hidden,
+            )?;
             Ok(())
         })
         .run(tauri::generate_context!())
