@@ -42,3 +42,10 @@ V3.8 在 `V38-G-01` 中将 PDF 文字表、扫描表、图片表与 DOCX 内嵌�
 1. **文字页表格跨度与空主格**：`pdf.extract_page_tables` 产出的 `PdfTable` 保留空主格及 `row_span`/`col_span` 并提供 `to_grid_table(loc)` 供 `V38-G-01` 装配 `version=1` 网格；`_parse_text_page` 仍只为非空单元格生成 `ParsedNode`，保持历史节点口径兼容。
 2. **文字页双栏不破坏既有单栏页**：文字页先按词块间距构造保留栏缝的行视图跑 `ocr.split_two_columns`；未检出双栏时 100% 回退既有 `page.extract_text_lines()`，确保非双栏页零回归。页顶/页底 12% 内的居中短标题与页码不阻断正文栏缝，页尾 30% 签字栏不触发双栏切分。
 3. **延后 OCR 页眉页脚补标与版本号**：标书投标文件全部 `ocr_pending` 页落库后立即按整份 PDF 页面高度与全部非表格节点补跑 `pdf._mark_running`；同步升级解析标识为 `pdf-2`、`image-2`。
+
+## V38Q-08 · 统一 `version=1` 表格逻辑网格接入、重解析与跨度核对口径
+
+2026-12-08，V38-G-01。打通 PDF 文字表、扫描表、图片表与 DOCX 内嵌图片表的 `version=1` 逻辑网格时明确以下实现口径：
+1. **统一落库与旧任务 `reparse`**：`pdf.py`、`image.py` 始终输出 `DocxGrid(version=1)`（无表时 `tables=[]`），以此与历史旧任务的 `docx_grid=None` 区分；`tasks/service.py` 的 `reparse_docx_task` 与 `_docx_grid_notices` 同步覆盖 `pdf` / `jpg` / `png`，旧任务保持原回退行为，调用 `POST /tasks/{id}/reparse` 后获得新网格。
+2. **多级表头纵跨格与信息列槽位**：`redaction/tables.py:docx_contexts` 对仅在多级表头内部纵跨的列头（`row + row_span - 1 <= 表头块末行`）按列头处理，向数据行延伸的非已知列名格仍作纵向分组；`information_slots` 结合网格表头路径补充敏感信息列槽位；`outbound.py` 对凡命中网格上下文的表格（含 `F\d+-PG\d+-T\d+`、`F\d+-IM\d+-T\d+`）输出表头/分组/单位后缀与 `SourceSpan`。
+3. **跨页续表、金额核对与确认页保序**：`continued_tables` 放开至含 ≥2 个已知信息列名的非纯报价跨页信息表，有网格时按 `column_count` 与共享主格列边界对齐；`checks/amounts.py` 防护纵跨分组名含“合计/总计”误截断数据行，排除广义小计行并支持横跨合并合计格；`ConfirmCanvas.vue` 按 `populatedRoots` 保序渲染乱序合并网格，并在 `locate` 中经 `masterByCell` 将延续格定位落回主格。
