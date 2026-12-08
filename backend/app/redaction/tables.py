@@ -115,11 +115,24 @@ def docx_contexts(nodes: list[_Node], grids: list[dict]) -> dict[str, DocxCellCo
         rows = [[cell for cell in row['cells'] if not cell['merge_master_loc'] and texts.get(cell['loc'])]
                 for row in table['rows']]
         header_rows = set()
+        def is_alternating(row_cells) -> bool:
+            if any(c['row_span'] > 1 or c['col_span'] > 1 for c in row_cells):
+                return False
+            flags = [known(label(c)) for c in row_cells]
+            return (len(flags) >= 2 and flags[0] and not all(flags)
+                    and all(not (a and b) for a, b in zip(flags, flags[1:])))
+
+        def is_total(row_cells) -> bool:
+            return bool(row_cells and _TOTAL_ROW.search(label(row_cells[0])))
+
         for i, cells in enumerate(rows):
             labels = [label(cell) for cell in cells if cell['row_span'] == 1]
+            has_quote_header = any(header_kind(t) in ('PRICE', 'AMOUNT') for t in labels)
+            known_count = sum(map(known, labels))
             if (not labels or any(_numeric_cell(label(cell)) for cell in cells)
-                    or not (any(header_kind(t) in ('PRICE', 'AMOUNT') for t in labels)
-                            or sum(map(known, labels)) >= 2)):
+                    or is_total(cells)
+                    or not (has_quote_header
+                            or (known_count >= 2 and known_count * 2 > len(labels) and not is_alternating(cells)))):
                 continue
             if not header_rows and i >= HEADER_SCAN_ROWS:
                 break
@@ -130,6 +143,7 @@ def docx_contexts(nodes: list[_Node], grids: list[dict]) -> dict[str, DocxCellCo
             while previous >= 0 and previous not in header_rows:
                 parents = rows[previous]
                 if (not parents or any(_numeric_cell(label(c)) for c in parents)
+                        or is_total(parents) or is_alternating(parents)
                         or any(c['row'] + c['row_span'] - 1 > current_row_no for c in parents)
                         or not (len(parents) < len(cells) or any(c['col_span'] > 1 for c in parents))):
                     break

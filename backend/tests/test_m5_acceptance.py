@@ -18,7 +18,7 @@ from app.main import API_PREFIX
 from app.parsing.model import with_clause_no
 from app.redaction.engine import load_redaction_map
 from app.redaction.restore import restore
-from app.redaction.tables import is_docx_table, table_cell
+from app.redaction.tables import table_cell
 from app.review import service
 from app.security.crypto import decrypt_text
 from tests.acceptance_support import (
@@ -38,9 +38,9 @@ DOC_LINE = re.compile(r"^\[(F\d+-[^\]]+)\] ?(.*)$", re.MULTILINE)
 
 
 def _source_quote(loc: str, line: str) -> str:
-    # DOCX 单元格的表头说明跟在脱敏正文之后，模拟模型只从原格正文摘引。
+    # 带 version=1 网格的表格单元格（DOCX/PDF/图片）表头说明跟在脱敏正文之后，模拟模型只从原格正文摘引。
     cell = table_cell(loc)
-    if cell is None or not is_docx_table(cell[0]):
+    if cell is None:
         return line
     _, col, row = cell
     return line.rsplit(f" 【第 {row} 行第 {col} 列", 1)[0]
