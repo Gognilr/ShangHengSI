@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { authApi, type AdminAlert, type User } from '@/api/auth'
 import { ApiError, setCsrfToken } from '@/api/http'
+import { platform } from '@/platform'
 import type { Perm } from '@/utils/permissions'
 
 /** 登录状态。会话本身在服务端（HttpOnly Cookie），这里只保存当前用户和 CSRF 令牌。 */
@@ -31,8 +32,19 @@ export const useAuthStore = defineStore('auth', () => {
     setCsrfToken('')
   }
 
-  /** 向服务端确认当前登录状态；未登录不算错误。连不上服务器（502、断网等）时抛出，loaded 保持不变。 */
-  async function refresh(): Promise<void> {
+  /** 桌面端登录或改密后通过 60 秒一次性 bind_code 绑定持久设备会话（令牌绝不经过 JS）。 */
+  async function bindDesktopDevice(): Promise<void> {
+    if (!platform.isDesktop || !user.value || user.value.must_change_password) return
+    try {
+      const { bind_code } = await authApi.createDeviceBindCode()
+      await platform.deviceSession.bindAfterLogin(bind_code)
+    } catch {
+      // 设备绑定失败不阻断正常业务登录
+    }
+  }
+
+  /** 向服务端确认当前登录状态；未登录不算错误。桌面端 401 时尝试凭一次性 resume-ticket 自动恢复同一设备会话。 */
+  async function refresh(allowDesktopResume = true): Promise<void> {
     try {
       const me = await authApi.me()
       if (user.value?.id !== me.user.id) dismissedAlerts.value.clear()
@@ -42,6 +54,20 @@ export const useAuthStore = defineStore('auth', () => {
       setCsrfToken(me.csrf_token)
     } catch (e) {
       if (!(e instanceof ApiError && e.status === 401)) throw e
+      if (allowDesktopResume && platform.isDesktop) {
+        const ticket = await platform.deviceSession.requestResumeTicket()
+        if (ticket) {
+          try {
+            const resumed = await authApi.resumeWithTicket(ticket)
+            user.value = resumed.user
+            setCsrfToken(resumed.csrf_token)
+            await refresh(false)
+            return
+          } catch {
+            // 恢复票据无效或设备会话已被撤销，落回登录页
+          }
+        }
+      }
       clear()
     }
     loaded.value = true
@@ -80,7 +106,8 @@ export const useAuthStore = defineStore('auth', () => {
     setCsrfToken(res.csrf_token)
     loaded.value = true
     // 管理员提醒只在 /auth/me 里返回
-    await refresh()
+    await refresh(false)
+    await bindDesktopDevice()
   }
 
   async function logout(): Promise<void> {
@@ -88,13 +115,20 @@ export const useAuthStore = defineStore('auth', () => {
       await authApi.logout()
     } finally {
       clear()
+      if (platform.isDesktop) {
+        await platform.deviceSession.clearLocalCredential()
+      }
     }
   }
 
   async function changePassword(oldPassword: string, newPassword: string): Promise<void> {
     await authApi.changePassword(oldPassword, newPassword)
-    // 改密成功后服务端清除“须改密”标记，重新读取
-    await refresh()
+    // 改密成功后服务端已吊销旧设备凭据并清除“须改密”标记，重新读取并在桌面端重建绑定
+    if (platform.isDesktop) {
+      await platform.deviceSession.clearLocalCredential()
+    }
+    await refresh(false)
+    await bindDesktopDevice()
   }
 
   return {

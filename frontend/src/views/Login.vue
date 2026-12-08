@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import type { FormInstance, FormRules, InputInstance } from 'element-plus'
-import { BookOpen, Check, EyeOff, HardDrive, Lock, ShieldCheck, Sparkle, Undo2, User } from '@lucide/vue'
+import { BookOpen, Check, EyeOff, HardDrive, Lock, Server, ShieldCheck, Sparkle, Undo2, User } from '@lucide/vue'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ApiError } from '@/api/http'
 import SiLogo from '@/components/brand/SiLogo.vue'
+import { platform } from '@/platform'
 import { useAuthStore } from '@/stores/auth'
 import { useFx } from '@/utils/motion'
 import { toast } from '@/utils/toast'
@@ -143,6 +144,12 @@ async function quit() {
   await auth.logout()
 }
 
+function openServerSettings() {
+  void platform.app.openServerSettings().catch(() => {
+    toast('无法打开服务器设置窗口')
+  })
+}
+
 /* ---- 品牌区开场往返线：纸 → 遮住 → 星点 → 还原，约 2.6 秒走完定格 ---- */
 const STOPS = [
   { x: 70, zone: 'l', icon: HardDrive, title: '原件不出内网', sub: '在本机读取' },
@@ -203,7 +210,7 @@ const tripAria = STOPS.map((s, i) => `第 ${i + 1} 站 ${s.title}`).join('，')
                 <el-button type="primary" native-type="submit" :loading="submitting" class="submit">登录</el-button>
               </el-form>
               <div class="cert-link">
-                <a :href="certUrl" target="_blank" rel="noopener"><ShieldCheck :size="16" :stroke-width="1.75" /><span>下载根证书</span></a>
+                <a v-if="!platform.isDesktop" :href="certUrl" target="_blank" rel="noopener"><ShieldCheck :size="16" :stroke-width="1.75" /><span>下载根证书</span></a>
                 <a href="/manual.pdf" download="系统使用说明书.pdf"><BookOpen :size="16" :stroke-width="1.75" /><span>下载使用说明</span></a>
               </div>
             </div>
@@ -230,6 +237,10 @@ const tripAria = STOPS.map((s, i) => `第 ${i + 1} 站 ${s.title}`).join('，')
             </div>
           </Transition>
         </section>
+        <button v-if="platform.isDesktop" type="button" class="server-corner" @click="openServerSettings">
+          <Server :size="14" :stroke-width="1.75" />
+          <span>服务器设置 / 切换服务器</span>
+        </button>
       </div>
     </div>
   </div>
@@ -271,7 +282,9 @@ html[data-fx="full"] .lt-labels > div { animation: lt-rise 400ms var(--si-ease-o
 @keyframes lt-pop { from { opacity: 0; transform: scale(.4); } }
 @keyframes lt-rise { from { opacity: 0; transform: translateY(6px); } }
 
-.login-pane { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; padding: 40px 24px; box-sizing: border-box; min-width: 0; }
+.login-pane { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; padding: 40px 24px; box-sizing: border-box; min-width: 0; }
+.server-corner { position: absolute; right: 20px; bottom: 16px; display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border: 0; border-radius: var(--si-radius-control); background: transparent; color: var(--si-ink-3); font: var(--si-font-meta); cursor: pointer; transition: color var(--si-d1) var(--si-ease-out), background var(--si-d1) var(--si-ease-out); }
+.server-corner:hover { color: var(--si-ink-1); background: var(--si-hover); }
 .pane-logo { display: none; }
 .login-form { width: 400px; max-width: 100%; padding: 36px 36px 28px; overflow: hidden; border-radius: var(--si-radius-sheet); box-shadow: var(--si-shadow-2); box-sizing: border-box; }
 h1 { font: var(--si-font-title-lg); margin: 0 0 6px; }

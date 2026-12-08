@@ -12,7 +12,7 @@ export interface User {
   must_change_password: boolean
 }
 
-/** 登录设备：本人在线会话 */
+/** 登录设备：本人在线会话（区分浏览器与桌面端） */
 export interface Device {
   id: string
   ip: string | null
@@ -20,6 +20,10 @@ export interface Device {
   created_at: string
   last_seen_at: string
   current: boolean
+  client_type?: 'web' | 'desktop'
+  device_name?: string | null
+  client_version?: string | null
+  expires_at?: string | null
 }
 
 /** 新 IP 登录提醒；没有时 ip 为 null */
@@ -55,4 +59,8 @@ export const authApi = {
   // 定时查询，不触发全局 401 跳转（过期由下一次正常请求处理）
   notice: () => http.get<LoginNotice>('/auth/notice', undefined, { silent401: true }),
   dismissNotice: () => http.post<void>('/auth/notice/dismiss'),
+  // 桌面持久设备会话（V39-A-01）：仅传输 60 秒一次性票据，设备令牌绝不经过 JS
+  createDeviceBindCode: () => http.post<{ bind_code: string; expires_in: number }>('/auth/device/bind-code'),
+  resumeWithTicket: (ticket: string) =>
+    http.post<LoginResult>('/auth/device/resume', { ticket }, { silent401: true }),
 }

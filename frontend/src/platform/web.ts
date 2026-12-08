@@ -1,0 +1,28 @@
+import type { PlatformAdapter } from './contracts'
+
+/** 普通浏览器环境的默认降级实现：零副作用，保持既有 Web 行为不变。 */
+export const webPlatform: PlatformAdapter = {
+  isDesktop: false,
+  deviceSession: {
+    async bindAfterLogin() {
+      return false
+    },
+    async requestResumeTicket() {
+      return null
+    },
+    async clearLocalCredential() {
+      // 浏览器端无本地设备凭据
+    },
+  },
+  app: {
+    async getAppInfo() {
+      return null
+    },
+    async getServerInfo() {
+      return null
+    },
+    async openServerSettings() {
+      // 浏览器端无服务器切换窗口
+    },
+  },
+}

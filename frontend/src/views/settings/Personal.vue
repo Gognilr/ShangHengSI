@@ -7,6 +7,7 @@ import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { authApi, type Device } from '@/api/auth'
 import { ApiError } from '@/api/http'
+import { platform } from '@/platform'
 import { useAuthStore } from '@/stores/auth'
 import { formatDateTime } from '@/utils/time'
 import AppearancePanel from '@/components/AppearancePanel.vue'
@@ -38,6 +39,9 @@ async function endDevice(d: Device) {
     await authApi.endDevice(d.id)
     if (d.current) {
       auth.clear()
+      if (platform.isDesktop) {
+        await platform.deviceSession.clearLocalCredential()
+      }
       await router.replace({ name: 'login' })
       return
     }
@@ -84,7 +88,11 @@ async function endOthers() {
         <ul class="si-rows narrow devices">
           <li v-for="d in devices" :key="d.id" class="si-row">
             <div class="si-row-value">
-              <div class="title">{{ d.browser }}<SiBadge v-if="d.current" tone="success">本机</SiBadge></div>
+              <div class="title">
+                {{ d.browser }}
+                <SiBadge :tone="d.client_type === 'desktop' ? 'info' : 'neutral'">{{ d.client_type === 'desktop' ? '桌面端' : '浏览器' }}</SiBadge>
+                <SiBadge v-if="d.current" tone="success">本机</SiBadge>
+              </div>
               <div class="meta num">{{ d.ip ?? '地址未知' }} · 登录于 {{ formatDateTime(d.created_at) }} · 最近活动 {{ formatDateTime(d.last_seen_at) }}</div>
             </div>
             <el-button link type="primary" :disabled="busy" @click="endDevice(d)">退出</el-button>
