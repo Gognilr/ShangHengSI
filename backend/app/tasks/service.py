@@ -39,6 +39,7 @@ from app.tasks.schemas import (
 MAX_FILES = 10
 PAGE_SIZE = 20
 _WORD_EXTS = ("docx", "doc", "wps", "rtf")
+_GRID_EXTS = (*_WORD_EXTS, "pdf", "jpg", "png")
 _OLD_DOCX_GRID = "旧版解析，合并关系未知"
 _REPARSE_ORIGINAL_DELETED = "原件已按保留期限删除，无法重新解析"
 
@@ -370,8 +371,8 @@ def reparse_docx_task(db: DbSession, task: Task, ip: str | None) -> TaskReparsed
     if task.status in ("parsing", "reviewing") or task_busy(db, task.id):
         raise AppError(409, "TASK_STATE_CONFLICT", "请等待当前任务处理完成后再重新解析")
     files = db.scalars(select(TaskFile).where(TaskFile.task_id == task.id).order_by(TaskFile.seq)).all()
-    if not any(file.ext in _WORD_EXTS for file in files):
-        raise AppError(409, "DOCX_REPARSE_UNAVAILABLE", "任务中没有可重新解析的 Word 文件")
+    if not any(file.ext in _GRID_EXTS for file in files):
+        raise AppError(409, "DOCX_REPARSE_UNAVAILABLE", "任务中没有可重新解析的 Word、PDF 或图片文件")
     if any(file.original_deleted_at is not None for file in files):
         raise AppError(409, "ORIGINAL_DELETED", _REPARSE_ORIGINAL_DELETED)
 
@@ -644,7 +645,7 @@ def _ocr_editable(text: str | None) -> bool:
 
 def _docx_grid_notices(file: TaskFile, *, parsed: bool) -> list[str]:
     notices = []
-    if file.ext in _WORD_EXTS:
+    if file.ext in _GRID_EXTS:
         if parsed and file.docx_grid is None:
             notices.append(_OLD_DOCX_GRID)
         if file.original_deleted_at is not None:

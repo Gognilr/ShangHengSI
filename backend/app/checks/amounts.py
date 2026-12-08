@@ -15,6 +15,7 @@ _CURRENCY_TOKEN = re.compile(
     "|".join(r"(?<![A-Za-z])" + re.escape(k) + r"(?![A-Za-z])" if k.isascii() and k[0].isalpha()
              else re.escape(k) for k in sorted(_CURRENCY, key=len, reverse=True)), re.IGNORECASE)
 _TOTAL = re.compile(r"合计|总计|\btotal\b", re.IGNORECASE)
+_SUBTOTAL = re.compile(r"小计|\bsubtotal\b", re.IGNORECASE)
 _AMOUNTS = ("amount", "amount_excl", "amount_incl")
 
 
@@ -72,6 +73,7 @@ class _Table:
     columns: dict[str, int]
     total_row: int | None
     origin: dict[int, tuple[str, int]] | None = None  # 跨页续表：逻辑行号 → (原表格标识, 原行号)（V34-D-03）
+    spans: dict[tuple[int, int], tuple[int, int]] | None = None  # (逻辑行号, 列号) → (row_span, col_span)
 
     def where(self, row: int) -> str:
         """给用户看的行位置，续表行写原表格与原行号。"""
@@ -87,6 +89,27 @@ class _Table:
 
     def node(self, row: int, kind: str) -> CheckNode | None:
         return self.rows[row].get(self.columns.get(kind, -1))
+
+    def total_node(self) -> CheckNode | None:
+        if self.total_row is None:
+            return None
+        direct = self.node(self.total_row, self.amount)
+        if direct is not None:
+            return direct
+        target_col = self.columns.get(self.amount, -1)
+        row_cells = self.rows.get(self.total_row, {})
+        if self.spans and target_col > 0:
+            for col, node in sorted(row_cells.items()):
+                _rs, cs = self.spans.get((self.total_row, col), (1, 1))
+                if col <= target_col < col + cs:
+                    return node
+        # 无网格时：合计行若金额格横跨至单价/数量列，取目标列左侧紧邻且右侧无其他格的数值格。
+        if target_col > 0 and row_cells:
+            floor_col = min((self.columns[k] for k in ("qty", "price") if k in self.columns), default=target_col)
+            rightmost = max(row_cells)
+            if floor_col <= rightmost < target_col and parse_number(row_cells[rightmost].text) is not None:
+                return row_cells[rightmost]
+        return None
 
     def text(self, row: int, kind: str) -> str:
         node = self.node(row, kind)
@@ -106,41 +129,111 @@ class _Table:
         row = self.rows[self.header]
         return row[min(row)].loc
 
+    def _is_subtotal_row(self, row: int) -> bool:
+        cells = self.rows.get(row, {})
+        if not any(_SUBTOTAL.search(n.text) for n in cells.values()):
+            return False
+        return not (parse_number(self.text(row, "qty")) is not None and parse_number(self.text(row, "price")) is not None)
+
     @property
     def data_rows(self) -> list[int]:
         # Q-91：保留金额/单价有文字但都无法解析的行，必须报告无法核验，不能静默忽略。
         return [r for r in sorted(self.rows) if r > self.header and (self.total_row is None or r < self.total_row)
-                and not any(n.text.strip().endswith("小计") for n in self.rows[r].values())
+                and not self._is_subtotal_row(r)
                 and (self.text(r, "price").strip() or self.text(r, self.amount).strip())]
 
 
-def _scan_tables(nodes: list[CheckNode]) -> list[_Table]:
+def _grid_header(rows: dict[int, dict[int, CheckNode]], spans: dict[tuple[int, int], tuple[int, int]], start: int) -> tuple[dict[int, str], int]:
+    """有 version=1 网格时，按主格实际 col_span / row_span 向下合并相邻多级纯文字表头（最多 3 行）。"""
+    def is_text_row(r: int) -> bool:
+        cells = rows.get(r)
+        if not cells:
+            return False
+        texts = [n.text.strip() for n in cells.values() if n.text.strip()]
+        return bool(texts) and all(parse_number(t) is None for t in texts)
+
+    if not is_text_row(start):
+        return {c: n.text.strip() for c, n in rows[start].items()}, start
+
+    end = start
+    while end - start < 2 and is_text_row(end + 1):
+        # 仅当上行存在跨列或跨行表头，或下行全为无数字的二级表头且含至少一个已知列名时才合并。
+        upper = rows.get(end, {})
+        has_span = any(spans.get((end, c), (1, 1))[0] > 1 or spans.get((end, c), (1, 1))[1] > 1 for c in upper)
+        lower_texts = [n.text.strip() for n in rows[end + 1].values() if n.text.strip()]
+        if has_span or any(column_kind(t) for t in lower_texts):
+            end += 1
+        else:
+            break
+
+    labels: dict[int, list[str]] = {}
+    for r in range(start, end + 1):
+        for col, node in sorted(rows.get(r, {}).items()):
+            text = node.text.strip()
+            if not text:
+                continue
+            _rs, cs = spans.get((r, col), (1, 1))
+            for cc in range(col, col + max(1, cs)):
+                parts = labels.setdefault(cc, [])
+                if text not in parts:
+                    parts.append(text)
+    return {col: " ".join(parts) for col, parts in labels.items()}, end
+
+
+def _scan_tables(nodes: list[CheckNode], *, grids: list[dict] | None = None) -> list[_Table]:
     grouped: dict[str, tuple[int, dict[int, dict[int, CheckNode]]]] = {}
     for node in nodes:
         cell = table_cell(node.loc)
         if cell:
             name, col, row = cell
             grouped.setdefault(name, (node.file_seq, {}))[1].setdefault(row, {})[_col_number(col)] = node
+    raw_spans: dict[str, dict[tuple[int, int], tuple[int, int]]] = {}
+    if grids:
+        for grid in grids:
+            if isinstance(grid, dict) and grid.get("version") == 1:
+                for tbl in grid.get("tables") or ():
+                    tloc = tbl.get("loc") if isinstance(tbl, dict) else None
+                    if not tloc:
+                        continue
+                    sp: dict[tuple[int, int], tuple[int, int]] = {}
+                    for r_obj in tbl.get("rows") or ():
+                        for c_obj in r_obj.get("cells") or ():
+                            if not c_obj.get("merge_master_loc"):
+                                sp[(int(c_obj["row"]), int(c_obj["column"]))] = (
+                                    max(1, int(c_obj.get("row_span", 1))),
+                                    max(1, int(c_obj.get("col_span", 1))),
+                                )
+                    raw_spans[tloc] = sp
     origins: dict[str, dict[int, tuple[str, int]]] = {}
-    for group in continued_tables(nodes):  # 跨页续表拼成一张逻辑表，loc 不变（V34-D-03）
+    merged_spans: dict[str, dict[tuple[int, int], tuple[int, int]]] = {k: dict(v) for k, v in raw_spans.items()}
+    for group in continued_tables(nodes, grids=grids):  # 跨页续表拼成一张逻辑表，loc 不变（V34-D-03）
         head = group[0][0]
         if head not in grouped:
             continue
         rows = grouped[head][1]
         origin = origins[head] = {r: (head, r) for r in rows}
+        head_sp = merged_spans.setdefault(head, {})
         for name, skip in group[1:]:
             more = grouped.pop(name, (0, {}))[1]
+            more_sp = merged_spans.pop(name, {})
             offset = max(rows)
             for i, r in enumerate(sorted(more)[skip:], 1):
                 rows[offset + i] = more[r]
                 origin[offset + i] = (name, r)
+                for col in more[r]:
+                    if (r, col) in more_sp:
+                        head_sp[(offset + i, col)] = more_sp[(r, col)]
     out = []
     for name, (seq, rows) in grouped.items():
+        sp = merged_spans.get(name) or None
         candidates = []
         for row in sorted(r for r in rows if r <= 10):
             columns = {}
-            from app.checks.finance import merged_header
-            labels, header_end = merged_header(rows, row)
+            if sp:
+                labels, header_end = _grid_header(rows, sp, row)
+            else:
+                from app.checks.finance import merged_header
+                labels, header_end = merged_header(rows, row)
             for col, label in sorted(labels.items()):
                 kind = column_kind(label)
                 if kind:
@@ -156,9 +249,14 @@ def _scan_tables(nodes: list[CheckNode]) -> list[_Table]:
         for row in sorted(r for r in rows if r > header):
             first = next((n.text for _, n in sorted(rows[row].items()) if n.text.strip()), "")
             if _TOTAL.search(first):
+                # 含数量和单价的数据行（如纵跨分组名含“合计/总计”）不是合计行。
+                qty_n = rows[row].get(columns.get("qty", -1))
+                price_n = rows[row].get(columns.get("price", -1))
+                if qty_n is not None and price_n is not None and parse_number(qty_n.text) is not None and parse_number(price_n.text) is not None:
+                    continue
                 total = row
                 break
-        out.append(_Table(name, seq, rows, header, columns, total, origins.get(name)))
+        out.append(_Table(name, seq, rows, header, columns, total, origins.get(name), sp))
     return out
 
 
@@ -204,15 +302,26 @@ def _tax_checks(table: _Table, row: int) -> list[CheckResult]:
 
 def _check_table(table: _Table) -> tuple[QuoteTableCheck, list[CheckResult]]:
     checked, skipped, errors, results = 0, [], 0, []
-    total = parse_number(table.text(table.total_row, table.amount)) if table.total_row is not None else None
+    total_cell = table.total_node()
+    total = parse_number(total_cell.text) if total_cell is not None else None
     info = QuoteTableCheck(table.name, table.file_seq, table.recognized, 0, [], 0, total, None, _currency(table))
     if not table.recognized:
         text = "未识别报价表结构，未做金额核验"
         return info, [_result("L-INFO", table, [table.first_loc], text, text)]
     amounts = []
     tax_results = []
+    amount_col = table.columns.get(table.amount, -1)
+    merged_amount_rows: set[int] = set()
+    if table.spans and amount_col > 0:
+        for (r, c), (rs, _cs) in table.spans.items():
+            if c == amount_col and rs > 1:
+                merged_amount_rows.update(range(r, r + rs))
     for row in table.data_rows:
         qty, price, amount = (parse_number(table.text(row, k)) for k in ("qty", "price", table.amount))
+        if row in merged_amount_rows:
+            if amount is not None:
+                amounts.append(amount)
+            continue
         amounts.append(amount)
         if qty is None or price is None or amount is None:
             skipped.append(row)
@@ -227,14 +336,14 @@ def _check_table(table: _Table) -> tuple[QuoteTableCheck, list[CheckResult]]:
                                        [table.node(row, k).loc for k in (table.amount, "qty", "price")], detail,
                                        f"{table.where(row)}：数量×单价与金额不一致，差异约 {pct_diff(actual, expected)}"))
         tax_results += _tax_checks(table, row)
-    has_subtotals = any(any(n.text.strip().endswith("小计") for n in row.values()) for row in table.rows.values())
-    if total is not None and amounts and not has_subtotals and all(x is not None for x in amounts):
+    has_subtotals = any(table._is_subtotal_row(r) for r in table.rows if r > table.header)
+    if total is not None and total_cell is not None and amounts and not has_subtotals and all(x is not None for x in amounts):
         expected, actual = rounded(sum((rounded(x) for x in amounts), Decimal(0))), rounded(total)
         info.total_ok = abs(actual - expected) <= CENT
         if not info.total_ok:
             detail = (f"报价表 {table.name} 合计行（{table.where(table.total_row)}）：各行金额之和 {money(expected)}，"
                       f"合计 {money(actual)}，相差 {money(abs(actual - expected))}")
-            results.append(_result("L-02", table, [table.node(table.total_row, table.amount).loc], detail,
+            results.append(_result("L-02", table, [total_cell.loc], detail,
                                    f"{table.name} 合计行：各行金额之和与合计不一致，差异约 {pct_diff(actual, expected)}"))
     if table.total_row is not None:
         tax_results += _tax_checks(table, table.total_row)
@@ -253,24 +362,24 @@ def _check_table(table: _Table) -> tuple[QuoteTableCheck, list[CheckResult]]:
     return info, results
 
 
-def _evaluate_tables(nodes: list[CheckNode]) -> tuple[list[QuoteTableCheck], list[CheckResult]]:
+def _evaluate_tables(nodes: list[CheckNode], *, grids: list[dict] | None = None) -> tuple[list[QuoteTableCheck], list[CheckResult]]:
     tables, results = [], []
     # 精度随输入长度增加，避免很长但有效的十进制数因默认 28 位精度而被截断。
     with localcontext() as ctx:
         ctx.prec = max(28, sum(len(n.text) for n in nodes) + 8)
-        for table in _scan_tables(nodes):
+        for table in _scan_tables(nodes, grids=grids):
             info, findings = _check_table(table)
             tables.append(info)
             results += findings
     return tables, results
 
 
-def find_tables(nodes: list[CheckNode]) -> list[QuoteTableCheck]:
-    return _evaluate_tables(nodes)[0]
+def find_tables(nodes: list[CheckNode], *, grids: list[dict] | None = None) -> list[QuoteTableCheck]:
+    return _evaluate_tables(nodes, grids=grids)[0]
 
 
-def check_tables(nodes: list[CheckNode], files: list[CheckFile]) -> tuple[list[QuoteTableCheck], list[CheckResult]]:
-    tables, results = _evaluate_tables(nodes)
+def check_tables(nodes: list[CheckNode], files: list[CheckFile], *, grids: list[dict] | None = None) -> tuple[list[QuoteTableCheck], list[CheckResult]]:
+    tables, results = _evaluate_tables(nodes, grids=grids)
     for file in files:
         if file.ext in XLSX_EXTS and WARN_FORMULA in file.warnings:
             text = f"F{file.seq} 含未计算的公式，相关金额无法核验"

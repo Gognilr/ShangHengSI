@@ -4,7 +4,7 @@
 节点 text 是原文（入库时加密）；自动编号产生的编号只放在 clause_no，不放进 text。
 """
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 
 INVISIBLE = dict.fromkeys(
@@ -148,6 +148,38 @@ def build_grid_table(
                 c += 1
         grid_rows.append(DocxGridRow(row=r, grid_before=0, grid_after=0, cells=row_cells))
     return DocxGridTable(loc=loc, parent_loc=parent_loc, column_count=column_count, rows=grid_rows)
+
+
+_PG_TABLE_LOC = re.compile(r"^F(\d+)-PG(\d+)-T(\d+)$")
+_IM_TABLE_LOC = re.compile(r"^F(\d+)-IM(\d+)-T(\d+)$")
+
+
+def merge_grid_tables(existing: dict | None, new_tables: list[DocxGridTable]) -> dict | None:
+    """将新增的 version=1 逻辑网格表增量合并进已有 docx_grid JSONB 字典（按 loc 去重、保持页/图顺序）。"""
+    if not new_tables:
+        return existing
+    if isinstance(existing, dict) and existing.get("version") == 1 and isinstance(existing.get("tables"), list):
+        base = [dict(t) for t in existing["tables"] if isinstance(t, dict) and t.get("loc")]
+    else:
+        base = []
+    by_loc = {t["loc"]: t for t in base}
+    order = {t["loc"]: idx for idx, t in enumerate(base)}
+    for tbl in new_tables:
+        d = asdict(tbl)
+        loc = d["loc"]
+        if loc not in order:
+            order[loc] = len(order)
+        by_loc[loc] = d
+
+    def sort_key(item: dict) -> tuple[int, int, int, int, str]:
+        loc = item["loc"]
+        if m := _PG_TABLE_LOC.fullmatch(loc):
+            return (0, int(m[1]), int(m[2]), int(m[3]), loc)
+        if m := _IM_TABLE_LOC.fullmatch(loc):
+            return (2, int(m[1]), int(m[2]), int(m[3]), loc)
+        return (1, order.get(loc, 0), 0, 0, loc)
+
+    return {"version": 1, "tables": sorted(by_loc.values(), key=sort_key)}
 
 
 @dataclass

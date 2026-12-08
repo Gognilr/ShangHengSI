@@ -12,7 +12,7 @@ from PIL import Image, ImageOps
 
 from app.parsing import ocr, ocr_table
 from app.parsing.docx import manual_clause_no
-from app.parsing.model import LOW_OCR_CONF, ParsedFile, ParsedNode, ParseError, is_app_watermark
+from app.parsing.model import LOW_OCR_CONF, DocxGrid, DocxGridTable, ParsedFile, ParsedNode, ParseError, is_app_watermark
 
 PARSER_VERSION = "image-2"
 MAX_OCR_SIDE = 4000  # 长边超过时先等比缩小再识别
@@ -36,7 +36,14 @@ def _open(data: bytes) -> Image.Image:
         raise ParseError(MSG_UNREADABLE) from None
 
 
-def ocr_nodes(img: Image.Image, prefix: str, page: int | None) -> tuple[list[ParsedNode], list[float]]:
+def ocr_nodes(
+    img: Image.Image,
+    prefix: str,
+    page: int | None,
+    *,
+    grid_tables: list[DocxGridTable] | None = None,
+    parent_loc: str | None = None,
+) -> tuple[list[ParsedNode], list[float]]:
     """识别一张图片，返回 (节点, 各块与单元格的置信度)。loc 为 {prefix}-B{块} / {prefix}-T{表}-R{行}-C{列}，
     bbox 为原图像素；ord 按块顺序从 1 编号，由调用方重排。图片文件与 DOCX 内嵌图片（V35-C-01）共用。"""
     width, height = img.size
@@ -89,11 +96,17 @@ def ocr_nodes(img: Image.Image, prefix: str, page: int | None) -> tuple[list[Par
             )
             continue
         table_no += 1
+        table_loc = f"{prefix}-T{table_no}"
+        if grid_tables is not None:
+            gt = content.to_grid_table(table_loc)
+            if parent_loc is not None:
+                gt.parent_loc = parent_loc
+            grid_tables.append(gt)
         for cell in content.cells:
             confs.append(cell.conf)
             nodes.append(
                 ParsedNode(
-                    loc=f"{prefix}-T{table_no}-R{cell.row}-C{cell.col}", ord=len(nodes) + 1, kind="table_cell",
+                    loc=f"{table_loc}-R{cell.row}-C{cell.col}", ord=len(nodes) + 1, kind="table_cell",
                     part="body", text=cell.text, page=page, bbox=cell.bbox, ocr_conf=cell.conf,
                 )
             )
@@ -103,12 +116,20 @@ def ocr_nodes(img: Image.Image, prefix: str, page: int | None) -> tuple[list[Par
 def parse_image(data: bytes, file_seq: int) -> ParsedFile:
     img = _open(data)
     started = time.monotonic()
+    grid_tables: list[DocxGridTable] = []
     try:
-        nodes, confs = ocr_nodes(img, f"F{file_seq}-PG1", 1)
+        nodes, confs = ocr_nodes(img, f"F{file_seq}-PG1", 1, grid_tables=grid_tables)
     except Exception:  # noqa: BLE001
         raise ParseError(MSG_UNREADABLE) from None
     log.info("image ocr: blocks=%d elapsed=%.1fs", len(nodes), time.monotonic() - started)
     if not nodes:
         raise ParseError(MSG_NO_TEXT)
     low = any(c < LOW_OCR_CONF for c in confs)
-    return ParsedFile(nodes=nodes, page_count=1, has_revisions=False, warnings=[MSG_LOW_CONF] if low else [], ocr_pages=1)
+    return ParsedFile(
+        nodes=nodes,
+        page_count=1,
+        has_revisions=False,
+        warnings=[MSG_LOW_CONF] if low else [],
+        ocr_pages=1,
+        docx_grid=DocxGrid(tables=grid_tables),
+    )

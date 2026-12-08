@@ -125,7 +125,7 @@ def build(parties: list[PartyInfo], nodes: list[tuple[str, str | None, str]],
             line = node_line(loc, clause_no, text)
             spans = [SourceSpan(0, len(line), "document", loc)]
             _record_text(spans, len(line), loc, text)
-            if docx is not None and (pos := table_cell(loc)) and is_docx_table(pos[0]):
+            if docx is not None and (pos := table_cell(loc)) and (loc in docx or is_docx_table(pos[0])):
                 line += _docx_suffix(len(line), spans, visible, docx.get(loc), pos[2], pos[1])
             lines.append(line)
             if line_sources is not None:

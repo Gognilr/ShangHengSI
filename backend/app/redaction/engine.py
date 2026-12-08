@@ -631,7 +631,8 @@ def compute(
         cross_parts += [(first, a, b, ent.key), (second, c, d, ent.key)]
 
     # 第 2 步：签约方信息块
-    slots = tables.information_slots(nodes, _complete_label, _has_label)
+    docx = tables.docx_contexts(nodes, docx_grids or [])
+    slots = tables.information_slots(nodes, _complete_label, _has_label, docx=docx)
     adjacent = _adjacent_information(nodes, slots)
     public_parties = set()
     for i, n in enumerate(nodes):
@@ -777,7 +778,6 @@ def compute(
             a_pat = _user_pattern(a) if a_by in ("user", "derived") else _alias_pattern(a) if a_by == "alias" else P.name_pattern(a)
             pool.append((ent, a_pat, a_by, a_term))
 
-    docx = tables.docx_contexts(nodes, docx_grids or [])
     if docx:
         hints = tables.table_hints(nodes, docx=docx)
         qty_hints = tables.table_hints(nodes, with_qty=True, docx=docx) if mask_quantity else {}
@@ -1508,12 +1508,15 @@ def new_shift_days(db: Session, texts: Sequence[str] = ()) -> int:
     return secrets.choice(shift_choices(texts))
 
 
-def outbound_text(nodes: list[NodeIn], parties: list[outbound.PartyInfo], redacted: dict[str, str]) -> str:
+def outbound_text(nodes: list[NodeIn], parties: list[outbound.PartyInfo], redacted: dict[str, str],
+                  *, docx_grids: list[dict] | None = None) -> str:
     """9.7 外发文本：【主体说明】+ 各正文节点一行，报价明细表整表换成一行汇总。nodes 为原文。"""
+    docx = tables.docx_contexts(nodes, docx_grids) if docx_grids else None
     return outbound.build(
         parties,
         [(n.loc, n.clause_no, redacted.get(n.loc, "")) for n in nodes],
-        quotes.find_quote_tables(nodes, redacted),
+        quotes.find_quote_tables(nodes, redacted, docx=docx),
+        docx=docx,
     )
 
 
@@ -1912,7 +1915,8 @@ def _uncovered_table_org(db: Session, task: Task, items: list[RedactionItem]) ->
         .where(DocNode.task_id == task.id, DocNode.part == 'body', DocNode.text_enc.is_not(None),
                DocNode.kind.in_(('table_cell', 'sheet_cell')), *_scope(task)))
     nodes = [NodeIn(loc, _recognition_view(crypto.decrypt_text(blob))) for loc, blob in rows]
-    slots = tables.information_slots(nodes, _complete_label, _has_label)
+    docx = tables.docx_contexts(nodes, _docx_grids(db, task))
+    slots = tables.information_slots(nodes, _complete_label, _has_label, docx=docx)
     occupied: dict[str, list[tuple[int, int]]] = {}
     for item in items:
         occupied.setdefault(item.loc, []).append((item.char_start, item.char_end))

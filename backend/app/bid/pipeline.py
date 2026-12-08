@@ -10,6 +10,7 @@ import json
 import logging
 import time
 import uuid
+from dataclasses import asdict
 from types import SimpleNamespace
 
 from sqlalchemy import delete, select, text
@@ -19,7 +20,7 @@ from app.bid.service import LIMITS, OCR_RECHECK_FAILED, lock_task, originals_exp
 from app.db.base import utcnow
 from app.db.models import BidImage, BidProject, DocNode, Task, TaskClauseVector, TaskFile
 from app.parsing import docx, docx_images, pdf
-from app.parsing.model import ParseError
+from app.parsing.model import ParseError, merge_grid_tables
 from app.security import crypto
 from app.tasks import storage
 
@@ -143,6 +144,7 @@ def parse_project(db, task_id):
                                text_enc=crypto.encrypt_text(n.text), formula_enc=crypto.encrypt_text(n.formula) if n.formula else None)
                        for n in parsed.nodes)
             file.parser_version, file.page_count = version, parsed.page_count
+            file.docx_grid = asdict(parsed.docx_grid) if parsed.docx_grid is not None else None
             file.warnings, file.has_revisions = parsed.warnings, parsed.has_revisions
             images = meta.pop("images")
             file.meta_enc = crypto.encrypt_text(json.dumps(meta, ensure_ascii=False, default=str))
@@ -259,8 +261,9 @@ def _ocr_file(db, task_id, file_id, pages):
     db.commit()
     wrote, last = False, time.monotonic()
     with ocr_slot():
-        found = (docx_images.ocr_pending(data, seq, pages) if is_docx
-                 else pdf.ocr_pages(data, seq, pages, existing, password=password))
+        grid_tables: dict[int, list] = {}
+        found = (docx_images.ocr_pending(data, seq, pages, grid_tables=grid_tables) if is_docx
+                 else pdf.ocr_pages(data, seq, pages, existing, password=password, grid_tables=grid_tables))
         for page_no, nodes, confs in found:
             db.execute(text(f"SELECT pg_advisory_xact_lock({_LOCK})"))
             file = db.get(TaskFile, file_id, populate_existing=True)
@@ -276,6 +279,9 @@ def _ocr_file(db, task_id, file_id, pages):
                                ord=n.ord if is_docx else page_no * _PAGE_GAP + _PAGE_GAP // 2 + i,
                                kind=n.kind, part=n.part, text_enc=crypto.encrypt_text(n.text), clause_no=n.clause_no,
                                parent_loc=n.parent_loc, page=n.page, bbox=n.bbox, ocr_conf=n.ocr_conf))
+            new_grids = grid_tables.pop(page_no, [])
+            if new_grids:
+                file.docx_grid = merge_grid_tables(file.docx_grid, new_grids)
             meta["ocr_pending"] = [p for p in meta["ocr_pending"] if p != page_no]
             meta["ocr_pages"] = meta.get("ocr_pages", 0) + 1
             done = meta.setdefault("ocr_done", [])

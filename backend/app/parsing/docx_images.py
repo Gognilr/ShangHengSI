@@ -12,7 +12,7 @@ import zipfile
 from io import BytesIO
 
 from app.parsing import docx, image
-from app.parsing.model import LOW_OCR_CONF, DocxImage, ParsedFile, ParsedNode
+from app.parsing.model import LOW_OCR_CONF, DocxGrid, DocxGridTable, DocxImage, ParsedFile, ParsedNode
 
 # 证照尺寸：短边、长边像素下限（印章、签名、徽标、项目符号等小图不识别）与文件大小下限
 MIN_SHORT_PX = 240
@@ -61,11 +61,20 @@ def _read(data: bytes, target: str) -> bytes:
         return zf.read(info)
 
 
-def recognize(data: bytes, file_seq: int, no: int, img: DocxImage) -> tuple[list[ParsedNode], list[float]]:
+def recognize(
+    data: bytes,
+    file_seq: int,
+    no: int,
+    img: DocxImage,
+    *,
+    grid_tables: list[DocxGridTable] | None = None,
+) -> tuple[list[ParsedNode], list[float]]:
     """识别第 no 张图片（select 中的序号）。图片读不出或识别失败只返回空，不影响整份文件。"""
     try:
         pic = image._open(_read(data, img.target))
-        nodes, confs = image.ocr_nodes(pic, f"F{file_seq}-IM{no}", None)
+        nodes, confs = image.ocr_nodes(
+            pic, f"F{file_seq}-IM{no}", None, grid_tables=grid_tables, parent_loc=img.parent_loc
+        )
     except Exception:  # noqa: BLE001 —— 单张图片失败不阻断，不带异常内容
         return [], []
     for n in nodes:
@@ -89,9 +98,10 @@ def ocr_inline(data: bytes, parsed: ParsedFile, file_seq: int, budget: int, on_o
     todo = picks[:max(0, budget)]
     started = time.monotonic()
     inserts: dict[int, list[ParsedNode]] = {}
+    img_grids: list[DocxGridTable] = []
     low = False
     for no, img in enumerate(todo, start=1):
-        nodes, confs = recognize(data, file_seq, no, img)
+        nodes, confs = recognize(data, file_seq, no, img, grid_tables=img_grids)
         low = low or any(c < LOW_OCR_CONF for c in confs)
         inserts.setdefault(img.after, []).extend(nodes)
         if on_ocr is not None:
@@ -103,6 +113,11 @@ def ocr_inline(data: bytes, parsed: ParsedFile, file_seq: int, budget: int, on_o
     for i, node in enumerate(merged, start=1):
         node.ord = i
     parsed.nodes = merged
+    if img_grids:
+        if parsed.docx_grid is None:
+            parsed.docx_grid = DocxGrid(tables=img_grids)
+        else:
+            parsed.docx_grid.tables.extend(img_grids)
     parsed.ocr_pages += len(todo)
     if todo:
         log.info("docx images ocr: images=%d elapsed=%.1fs", len(todo), time.monotonic() - started)
@@ -130,14 +145,25 @@ def defer(data: bytes, parsed: ParsedFile, budget: int) -> ParsedFile:
     return parsed
 
 
-def ocr_pending(data: bytes, file_seq: int, nos: list[int]):
+def ocr_pending(
+    data: bytes,
+    file_seq: int,
+    nos: list[int],
+    *,
+    grid_tables: dict[int, list[DocxGridTable]] | None = None,
+):
     """延后识别：逐张产出 (序号, 新节点, 置信度)，节点 ord 已按 pending_ord 排好。"""
     picks = select(data, docx.parse_docx(data, file_seq))
     for no in nos:
         if no > len(picks):
+            if grid_tables is not None:
+                grid_tables[no] = []
             yield no, [], []
             continue
-        nodes, confs = recognize(data, file_seq, no, picks[no - 1])
+        page_grids: list[DocxGridTable] = []
+        nodes, confs = recognize(data, file_seq, no, picks[no - 1], grid_tables=page_grids)
+        if grid_tables is not None:
+            grid_tables[no] = page_grids
         for i, n in enumerate(nodes, start=1):
             n.ord = pending_ord(picks, no, i)
         yield no, nodes, confs

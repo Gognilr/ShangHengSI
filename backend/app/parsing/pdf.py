@@ -12,7 +12,7 @@ import logging
 import math
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from types import SimpleNamespace
 
 import pdfplumber
@@ -23,6 +23,7 @@ from app.parsing.docx import manual_clause_no
 from app.parsing.model import (
     LOW_OCR_CONF,
     MAX_PDF_PAGES,
+    DocxGrid,
     DocxGridTable,
     ParsedFile,
     ParsedNode,
@@ -795,7 +796,13 @@ def _section_of_box(bbox, body_top: float, body_bot: float, split_x: float) -> i
     return 1 if cx < split_x else 2
 
 
-def _parse_text_page(page, page_no: int, file_seq: int, nodes: list[ParsedNode]):
+def _parse_text_page(
+    page,
+    page_no: int,
+    file_seq: int,
+    nodes: list[ParsedNode],
+    grid_tables: list[DocxGridTable] | None = None,
+):
     tables = extract_page_tables(page)
     items: list[tuple[tuple[int, float], str, object]] = []  # ((section, top), 类型, 内容)
     table_boxes = [t.bbox for t in tables]
@@ -842,12 +849,15 @@ def _parse_text_page(page, page_no: int, file_seq: int, nodes: list[ParsedNode])
             )
         else:
             table_no += 1
+            table_loc = f"F{file_seq}-PG{page_no}-T{table_no}"
+            if grid_tables is not None:
+                grid_tables.append(content.to_grid_table(table_loc))
             for cell in content.cells:
                 if not cell.text:
                     continue
                 nodes.append(
                     ParsedNode(
-                        loc=f"F{file_seq}-PG{page_no}-T{table_no}-R{cell.row}-C{cell.col}", ord=len(nodes) + 1,
+                        loc=f"{table_loc}-R{cell.row}-C{cell.col}", ord=len(nodes) + 1,
                         kind="table_cell", part="body", text=cell.text, page=page_no,
                         bbox=cell.bbox,
                     )
@@ -885,9 +895,9 @@ def _mark_running(nodes: list[ParsedNode], heights: dict[int, float]) -> None:
                     n.part = band
 
 
-def _continued_warnings(nodes: list[ParsedNode]) -> list[str]:
+def _continued_warnings(nodes: list[ParsedNode], grids: list[dict] | None = None) -> list[str]:
     out = []
-    for group in table_tools.continued_tables(nodes):
+    for group in table_tools.continued_tables(nodes, grids=grids):
         pages = [int(re.search(r"-PG(\d+)-", name)[1]) for name, _skip in group]
         out.append(f"第 {pages[0]}–{pages[-1]} 页表格按续表合并核对")
     return out
@@ -922,7 +932,14 @@ def _crop_lines(img, scale: float, regions):
     return canvas, lines
 
 
-def _parse_scanned_page(pdfium_doc, page_no: int, file_seq: int, nodes: list[ParsedNode], regions=None) -> list[float]:
+def _parse_scanned_page(
+    pdfium_doc,
+    page_no: int,
+    file_seq: int,
+    nodes: list[ParsedNode],
+    regions=None,
+    grid_tables: list[DocxGridTable] | None = None,
+) -> list[float]:
     """OCR 一页，追加 ocr_block 与线框表格的 table_cell 节点（V34-D-02），返回各块、各单元格的置信度。
     regions 非空时只识别这些图片区域：区域内几乎没有矢量文字，不再按已有节点去重（图片常放在表格单元格里）。"""
     img, scale = _render_page(pdfium_doc, page_no)
@@ -984,11 +1001,14 @@ def _parse_scanned_page(pdfium_doc, page_no: int, file_seq: int, nodes: list[Par
             )
             continue
         table_no += 1
+        table_loc = f"F{file_seq}-PG{page_no}-T{table_no}"
+        if grid_tables is not None:
+            grid_tables.append(content.to_grid_table(table_loc))
         for cell in content.cells:
             confs.append(cell.conf)
             nodes.append(
                 ParsedNode(
-                    loc=f"F{file_seq}-PG{page_no}-T{table_no}-R{cell.row}-C{cell.col}", ord=len(nodes) + 1,
+                    loc=f"{table_loc}-R{cell.row}-C{cell.col}", ord=len(nodes) + 1,
                     kind="table_cell", part="body", text=cell.text, page=page_no, bbox=cell.bbox, ocr_conf=cell.conf,
                 )
             )
@@ -1001,7 +1021,15 @@ def page_heights(data: bytes, *, password: str | None = None, max_pages: int | N
         return {i: float(p.height) for i, p in enumerate(pdf.pages, start=1)}
 
 
-def ocr_pages(data: bytes, file_seq: int, pages: list[int], existing: list[ParsedNode], *, password: str | None = None):
+def ocr_pages(
+    data: bytes,
+    file_seq: int,
+    pages: list[int],
+    existing: list[ParsedNode],
+    *,
+    password: str | None = None,
+    grid_tables: dict[int, list[DocxGridTable]] | None = None,
+):
     """延后识别（标书投标文件）：逐页 OCR，产出 (页码, 新节点, 置信度或 None)。existing 为该文件已有的文字节点，用于去掉已有文字的区域。"""
     import pypdfium2
 
@@ -1013,7 +1041,10 @@ def ocr_pages(data: bytes, file_seq: int, pages: list[int], existing: list[Parse
                 regions = None if _is_scanned(page) or _is_mixed(page) else _image_regions(page)
                 nodes = [n for n in existing if n.page == page_no]
                 before = len(nodes)
-                confs = _parse_scanned_page(doc, page_no, file_seq, nodes, regions)
+                page_grids: list[DocxGridTable] = []
+                confs = _parse_scanned_page(doc, page_no, file_seq, nodes, regions, grid_tables=page_grids)
+                if grid_tables is not None:
+                    grid_tables[page_no] = page_grids
                 # 只识别图片区域的页没识别到文字（照片）不算空白页：置信度给 None
                 yield page_no, nodes[before:], None if regions and not confs else confs
     finally:
@@ -1025,6 +1056,7 @@ def parse_pdf(data: bytes, file_seq: int, on_ocr=None, *, password: str | None =
     """defer_ocr：扫描页与图文混排页不在此识别，页码放进 ocr_pending，由调用方随后用 ocr_pages 补上。
     region_budget：只识别图片区域的页最多识别几页（剩余 OCR 名额），超出的只提示；None 不限。"""
     nodes: list[ParsedNode] = []
+    grid_tables: list[DocxGridTable] = []
     pending: list[int] = []
     scanned: list[int] = []
     mixed: list[int] = []
@@ -1043,7 +1075,7 @@ def parse_pdf(data: bytes, file_seq: int, on_ocr=None, *, password: str | None =
                 is_scanned = _is_scanned(page)
                 regions = None
                 if not is_scanned:
-                    _parse_text_page(page, page_no, file_seq, nodes)
+                    _parse_text_page(page, page_no, file_seq, nodes, grid_tables=grid_tables)
                     if not _is_mixed(page) and not (regions := _image_regions(page)):
                         continue
                     if regions and region_budget is not None:
@@ -1059,7 +1091,7 @@ def parse_pdf(data: bytes, file_seq: int, on_ocr=None, *, password: str | None =
 
                     pdfium_doc = pypdfium2.PdfDocument(data, password=password)
                 (scanned if is_scanned else mixed).append(page_no)
-                confs = _parse_scanned_page(pdfium_doc, page_no, file_seq, nodes, regions)
+                confs = _parse_scanned_page(pdfium_doc, page_no, file_seq, nodes, regions, grid_tables=grid_tables)
                 if on_ocr is not None:
                     on_ocr(len(scanned) + len(mixed))  # 已 OCR 的页数（V321-E-06）
                 if not confs:
@@ -1095,6 +1127,7 @@ def parse_pdf(data: bytes, file_seq: int, on_ocr=None, *, password: str | None =
         warnings.append(f"第 {p} 页未识别到文字")
     if over:
         warnings.append(f"另有 {len(over)} 页中的图片超出 OCR 页数上限，未识别文字")
-    warnings += _continued_warnings(nodes)
+    grid = DocxGrid(tables=grid_tables)
+    warnings += _continued_warnings(nodes, grids=[asdict(grid)] if grid_tables else None)
     return ParsedFile(nodes=nodes, page_count=page_count, has_revisions=False, warnings=warnings, ocr_pages=len(scanned) + len(mixed),
-                      ocr_pending=pending)
+                      ocr_pending=pending, docx_grid=grid)

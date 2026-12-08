@@ -92,6 +92,12 @@ class DocxCellContext:
     kind: str | None = None
 
 
+def _known_header_label(text: str) -> bool:
+    norm = _cell_norm(text).rstrip(":：")
+    return bool(header_kind(text) or norm in _OTHER_COLUMNS or information_category(text)
+                or _UNIT_HEADER.fullmatch(norm))
+
+
 def docx_contexts(nodes: list[_Node], grids: list[dict]) -> dict[str, DocxCellContext]:
     """用主格的实际列范围继承表头；纵跨的数据分组只作用于覆盖的行。"""
     texts = {n.loc: n.text.strip() for n in nodes}
@@ -103,9 +109,7 @@ def docx_contexts(nodes: list[_Node], grids: list[dict]) -> dict[str, DocxCellCo
     def label(cell):
         return texts[cell['loc']]
 
-    def known(text):
-        return bool(header_kind(text) or text in _OTHER_COLUMNS or information_category(text)
-                    or _UNIT_HEADER.fullmatch(text))
+    known = _known_header_label
 
     for table in (table for grid in grids if grid.get('version') == 1 for table in grid['tables']):
         rows = [[cell for cell in row['cells'] if not cell['merge_master_loc'] and texts.get(cell['loc'])]
@@ -120,15 +124,23 @@ def docx_contexts(nodes: list[_Node], grids: list[dict]) -> dict[str, DocxCellCo
             if not header_rows and i >= HEADER_SCAN_ROWS:
                 break
             header_rows.add(i)
-            # 紧邻的上层短表头可以只占其中几列，按实际跨度关联。
+            current_row_no = table['rows'][i]['row']
+            # 紧邻的上层短表头可以只占其中几列，或含仅在表头区域内纵跨的列头，按实际跨度关联。
             previous = i - 1
             while previous >= 0 and previous not in header_rows:
                 parents = rows[previous]
-                if (not parents or len(parents) >= len(cells)
-                        or any(_numeric_cell(label(c)) or c['row_span'] > 1 for c in parents)):
+                if (not parents or any(_numeric_cell(label(c)) for c in parents)
+                        or any(c['row'] + c['row_span'] - 1 > current_row_no for c in parents)
+                        or not (len(parents) < len(cells) or any(c['col_span'] > 1 for c in parents))):
                     break
                 header_rows.add(previous)
                 previous -= 1
+
+        def header_block_end(idx: int) -> int:
+            end = idx
+            while end + 1 in header_rows:
+                end += 1
+            return table['rows'][end]['row']
 
         paths: dict[int, list[str]] = {}
         vertical = []
@@ -138,10 +150,11 @@ def docx_contexts(nodes: list[_Node], grids: list[dict]) -> dict[str, DocxCellCo
             if i in header_rows:
                 if i - 1 not in header_rows:
                     paths.clear()
+                block_end = header_block_end(i)
                 for cell in cells:
                     loc = cell['loc']
-                    # 跨到数据行的分组不是后续各行的列头。已知列名仍按列头处理。
-                    if cell['row_span'] > 1 and not known(label(cell)):
+                    # 跨到数据行的分组不是后续各行的列头；已知列名或仅在多级表头内纵跨的格仍按列头处理。
+                    if cell['row'] + cell['row_span'] - 1 > block_end and not known(label(cell)):
                         vertical.append(cell)
                         result[loc] = DocxCellContext()
                         continue
@@ -156,7 +169,8 @@ def docx_contexts(nodes: list[_Node], grids: list[dict]) -> dict[str, DocxCellCo
             for cell in cells:
                 all_paths = [tuple(paths.get(col, ())) for col in columns(cell)]
                 headers = all_paths[0] if all(p == all_paths[0] for p in all_paths) else ()
-                kinds = [header_kind(texts[path[-1]]) for path in all_paths if path]
+                kinds = [k for path in all_paths if path
+                         if (k := next((hk for h in reversed(path) if (hk := header_kind(texts[h]))), None))]
                 # 横跨不同列的数字仍须遮住，但不推断唯一的列头或作为已归属的单价计行。
                 kind = next((k for k in ('AMOUNT', 'PRICE', 'QTY') if k in kinds), None)
                 groups = tuple(c['loc'] for c in vertical if c['column'] + c['col_span'] <= cell['column'])
@@ -220,10 +234,12 @@ def information_category(label: str) -> str | None:
 
 def information_slots(
     nodes: list[_Node], complete_label: Callable[[str], bool], has_label: Callable[[str], bool],
+    *, docx: dict[str, DocxCellContext] | None = None,
 ) -> dict[int, tuple[str, str | None]]:
     """给表格值借用左邻标签或本列列头。类别用于限制新增列头所提供的证据。"""
     result = {}
-    for rows in _rows(nodes).values():
+    row_map = _rows(nodes)
+    for rows in row_map.values():
         headers = {}
         for row in sorted(rows):
             cells = rows[row]
@@ -256,6 +272,40 @@ def information_slots(
                         result[i] = (label, category)
                 elif col - 1 in typed:
                     result[i] = typed[col - 1]
+    if docx:
+        texts = {n.loc: n.text.strip() for n in nodes}
+        total_locs = {
+            nodes[i].loc
+            for rows in row_map.values()
+            for cells in rows.values()
+            if _is_total_row(nodes, cells)
+            for i, _ in cells
+        }
+        for i, node in enumerate(nodes):
+            ctx = docx.get(node.loc)
+            if ctx is None:
+                continue
+            if ctx.header:
+                result.pop(i, None)
+                continue
+            if i in result:
+                continue
+            text = node.text.strip()
+            if not text or complete_label(text) or has_label(text):
+                continue
+            for h_loc in reversed(ctx.headers):
+                h_text = texts.get(h_loc, "")
+                if not h_text:
+                    continue
+                key = _cell_norm(h_text).rstrip(":：")
+                if key in _INFORMATION_HEADERS:
+                    label, category = _INFORMATION_HEADERS[key]
+                    if node.loc not in total_locs and text.casefold() not in _EMPTY_VALUES:
+                        result[i] = (label, category)
+                    break
+                if complete_label(h_text):
+                    result[i] = (h_text, None)
+                    break
     return result
 
 
@@ -325,22 +375,30 @@ def _cell_norm(text: str) -> str:
     return re.sub(r"\s+", "", text)
 
 
-def continued_tables(nodes) -> list[list[tuple[str, int]]]:
-    """跨页续表（V34-D-03）：PDF 中被分页切断的同一张表。返回 [[(表格标识, 去掉的重复表头行数), ...]]，只列两张以上的。
+def continued_tables(nodes, *, grids: list[dict] | None = None) -> list[list[tuple[str, int]]]:
+    """跨页续表（V34-D-03 + V38-G-01）：PDF 中被分页切断的同一张表。返回 [[(表格标识, 去掉的重复表头行数), ...]]，只列两张以上的。
 
-    条件：前表是本页最下面的表、续表是下一页最上面的表；列数相同且各列左边界、表格左右边界对齐（容差 max(6 点, 表宽 2%)）；
-    前表前 20 行内有单价或金额表头行；续表开头没有表头，或开头几行与前表表头行逐列相同（这些行记为重复表头，不计入数据行）。
-    节点只按 loc、text、bbox 使用，不加字段、不改 loc；没有 bbox 的节点不参与。
+    条件：前表是本页最下面的表、续表是下一页最上面的表；列数相同（有 version=1 网格时按网格列数与主格列边界对齐）且表格左右边界对齐
+    （容差 max(6 点, 表宽 2%)）；前表前 20 行内有单价/金额表头或 ≥2 个已知信息表列名；续表开头没有表头，或开头几行与前表表头行逐列相同
+    （这些行记为重复表头，不计入数据行）。节点只按 loc、text、bbox 使用，不加字段、不改 loc；没有 bbox 的节点不参与。
     """
+    grid_cols: dict[str, int] = {}
+    if grids:
+        for grid in grids:
+            if isinstance(grid, dict) and grid.get("version") == 1:
+                for tbl in grid.get("tables") or ():
+                    if isinstance(tbl, dict) and tbl.get("loc") and tbl.get("column_count"):
+                        grid_cols[tbl["loc"]] = int(tbl["column_count"])
+
     info: dict[str, dict] = {}
     for n in nodes:
         cell = table_cell(n.loc)
         bbox = getattr(n, "bbox", None)
         if cell is None or not bbox or not (m := _PAGE_TABLE.match(cell[0])):
             continue
-        t = info.setdefault(cell[0], {"file": cell[0].split("-", 1)[0], "page": int(m["page"]), "rows": {}, "left": {}, "box": list(bbox)})
-        t["rows"].setdefault(cell[2], {})[_col_number(cell[1])] = n
+        t = info.setdefault(cell[0], {"name": cell[0], "file": cell[0].split("-", 1)[0], "page": int(m["page"]), "rows": {}, "left": {}, "box": list(bbox)})
         col = _col_number(cell[1])
+        t["rows"].setdefault(cell[2], {})[col] = n
         t["left"][col] = min(t["left"].get(col, bbox[0]), bbox[0])
         box = t["box"]
         t["box"] = [min(box[0], bbox[0]), min(box[1], bbox[1]), max(box[2], bbox[2]), max(box[3], bbox[3])]
@@ -354,19 +412,31 @@ def continued_tables(nodes) -> list[list[tuple[str, int]]]:
             if r > HEADER_SCAN_ROWS:
                 break
             texts = [n.text for n in rows[r].values()]
-            if any(header_kind(x) in ("PRICE", "AMOUNT") for x in texts) and not any(_numeric_cell(x) for x in texts):
+            if not any(_numeric_cell(x) for x in texts) and (
+                any(header_kind(x) in ("PRICE", "AMOUNT") for x in texts)
+                or sum(1 for x in texts if _known_header_label(x)) >= 2
+            ):
                 # 表头行及其上下各一行（两行表头、标题行）都可能在续页重复出现
                 return [{c: _cell_norm(n.text) for c, n in rows[x].items()} for x in sorted(rows) if r - 1 <= x <= r + 1]
         return []
 
     def continues(a, b, heads) -> int | None:
-        if len(a["left"]) < 2 or set(b["left"]) - set(a["left"]) or max(a["left"]) != max(b["left"]):
-            return None
         tol = max(6.0, 0.02 * (a["box"][2] - a["box"][0]))
         if abs(a["box"][0] - b["box"][0]) > tol or abs(a["box"][2] - b["box"][2]) > tol:
             return None
-        if any(abs(a["left"][c] - b["left"][c]) > tol for c in b["left"]):
-            return None
+        col_a = grid_cols.get(a["name"])
+        col_b = grid_cols.get(b["name"])
+        if col_a is not None and col_b is not None:
+            if col_a < 2 or col_a != col_b:
+                return None
+            shared = set(a["left"]) & set(b["left"])
+            if not shared or any(abs(a["left"][c] - b["left"][c]) > tol for c in shared):
+                return None
+        else:
+            if len(a["left"]) < 2 or set(b["left"]) - set(a["left"]) or max(a["left"]) != max(b["left"]):
+                return None
+            if any(abs(a["left"][c] - b["left"][c]) > tol for c in b["left"]):
+                return None
         if not heads:
             return None
         skip = 0
@@ -376,7 +446,8 @@ def continued_tables(nodes) -> list[list[tuple[str, int]]]:
                 skip += 1
                 continue
             values = list(b["rows"][r].values())
-            if any(header_kind(n.text) for n in values) and not any(_numeric_cell(n.text) for n in values) and \
+            if (any(header_kind(n.text) for n in values) or sum(1 for n in values if _known_header_label(n.text)) >= 2) and \
+                    not any(_numeric_cell(n.text) for n in values) and \
                     not _TOTAL_ROW.search(" ".join(n.text for n in values)):
                 return None  # 续页另起一张表（有自己的不同表头）
             break

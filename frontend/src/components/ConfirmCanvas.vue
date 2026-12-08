@@ -401,15 +401,21 @@ const wordGrid = computed(() => {
   const roots: DocxGridTable[] = []
   const children = new Map<string, DocxGridTable[]>()
   const rootByCell = new Map<string, DocxGridTable>()
+  const masterByCell = new Map<string, string>()
   for (const table of grid?.version === 1 ? grid.tables : []) {
     const parent = table.parent_loc
-    const root = parent ? rootByCell.get(parent) : table
-    if (!root) continue
-    if (parent) children.set(parent, [...children.get(parent) ?? [], table])
+    const parentRoot = parent ? rootByCell.get(parent) : undefined
+    const root = parentRoot ?? table
+    if (parentRoot && parent) children.set(parent, [...children.get(parent) ?? [], table])
     else roots.push(table)
-    for (const row of table.rows) for (const cell of row.cells) rootByCell.set(cell.loc, root)
+    for (const row of table.rows) {
+      for (const cell of row.cells) {
+        rootByCell.set(cell.loc, root)
+        if (cell.merge_master_loc) masterByCell.set(cell.loc, cell.merge_master_loc)
+      }
+    }
   }
-  return { roots, children, rootByCell }
+  return { roots, children, rootByCell, masterByCell }
 })
 
 const blocks = computed<Block[]>(() => {
@@ -421,10 +427,15 @@ const blocks = computed<Block[]>(() => {
   const diffing = view.value === 'diff'
   const { byLoc, before, after } = diffMaps.value
   const { roots, rootByCell } = wordGrid.value
+  const populatedRoots = new Set<DocxGridTable>()
+  for (const node of nodes) {
+    const root = rootByCell.get(node.loc)
+    if (root) populatedRoots.add(root)
+  }
   const grids = new Map<DocxGridTable, Extract<Block, { t: 'grid' }>>()
   let nextRoot = 0
-  const appendGrid = () => {
-    const table = roots[nextRoot++]!
+  const appendGrid = (table: DocxGridTable) => {
+    if (grids.has(table)) return
     const block = { t: 'grid' as const, table, cells: new Map<string, NodeView>() }
     grids.set(table, block)
     flat.push(block)
@@ -439,7 +450,11 @@ const blocks = computed<Block[]>(() => {
     if (root) {
       if (!grids.has(root)) {
         flush()
-        while (!grids.has(root)) appendGrid()
+        while (nextRoot < roots.length && roots[nextRoot] !== root && !populatedRoots.has(roots[nextRoot]!)) {
+          appendGrid(roots[nextRoot++]!)
+        }
+        appendGrid(root)
+        while (nextRoot < roots.length && grids.has(roots[nextRoot]!)) nextRoot++
       }
       grids.get(root)!.cells.set(node.loc, nv)
       if (diffing) stash.push(...before.get(node.loc) ?? [], ...after.get(node.loc) ?? [])
@@ -466,7 +481,7 @@ const blocks = computed<Block[]>(() => {
     if (tail) stash.push(...tail)
   }
   flush()
-  while (nextRoot < roots.length) appendGrid()
+  while (nextRoot < roots.length) appendGrid(roots[nextRoot++]!)
   if (nodes.length <= FOLD_LIMIT || unfolded.value.has(activeId.value)) return flat
   // 长文档：只显示有替换或保留文字的块，其余折叠
   // 结果页另外保留有问题标注或本地校验位置的块
@@ -531,10 +546,19 @@ const WordGrid: FunctionalComponent<{ table: DocxGridTable; cells: Map<string, N
           column = cell.column + cell.col_span
           if (cell.merge_master_loc) continue
           const nv = cells.get(cell.loc)
+          const pickable = !!nv && canPickOcr(nv.node)
           rendered.push(h('td', {
             key: cell.loc, rowspan: cell.row_span, colspan: cell.col_span,
-            'data-node': dn(layer, cell.loc), class: nv && nodeClass(nv),
+            'data-node': dn(layer, cell.loc),
+            class: [nv && nodeClass(nv), { 'ocr-picked': pickedOcr.value === cell.loc, 'ocr-pickable': pickable && nv.node.ocr_editable }],
+            tabindex: layer !== 'c' && pickable ? 0 : undefined,
             'data-fid': nv?.bar ? nv.tags?.[0]?.id : undefined,
+            onKeydown: (e: KeyboardEvent) => {
+              if (e.key === 'Enter' && e.target === e.currentTarget && nv) {
+                e.preventDefault()
+                openOcr(nv.node)
+              }
+            },
           }, [...(nv ? slots.default?.({ nv }) ?? [] : []),
             ...(wordGrid.value.children.get(cell.loc) ?? []).map(renderTable)]))
         }
@@ -752,7 +776,8 @@ async function locate(loc: string, text?: string, findingId?: string, reviewBloc
   unfolded.value = new Set(unfolded.value).add(file.id)
   await nextTick()
   const box = scroller.value
-  const node = box?.querySelector<HTMLElement>(`[data-node="${CSS.escape(loc)}"]`)
+  const targetLoc = wordGrid.value.masterByCell.get(loc) ?? loc
+  const node = box?.querySelector<HTMLElement>(`[data-node="${CSS.escape(targetLoc)}"]`)
   if (!box || !node) return
   box.scrollTop += node.getBoundingClientRect().top - box.getBoundingClientRect().top - 80
   const marked = findingId ? node.querySelector<HTMLElement>(`[data-fid="${CSS.escape(findingId)}"]:not(.ann-tag)`) : null
@@ -831,7 +856,7 @@ const ticks = computed<SpectrumTick[]>(() => {
   if (view.value === 'diff') {
     list.forEach((b, i) => {
       const pos = (i + 0.5) / list.length
-      const views = b.t === 'node' ? [b.nv] : b.t === 'para' ? b.nvs : b.t === 'table' ? b.rows.flatMap(r => r.cells) : []
+      const views = b.t === 'node' ? [b.nv] : b.t === 'para' ? b.nvs : b.t === 'table' ? b.rows.flatMap(r => r.cells) : b.t === 'grid' ? Array.from(b.cells.values()) : []
       for (const nv of views) if (nv.diff && nv.diff.type !== 'format') out.push({ pos, kind: nv.diff.untracked ? 'chg-u' : 'chg', loc: nv.node.loc })
       if (b.t === 'gone') for (const c of b.changes) out.push({ pos, kind: c.untracked ? 'chg-u' : 'chg', loc: `gone:${c.id}` })
     })
@@ -840,7 +865,7 @@ const ticks = computed<SpectrumTick[]>(() => {
   if (!isResult.value) return []
   list.forEach((b, i) => {
     const pos = (i + 0.5) / list.length
-    const views = b.t === 'node' ? [b.nv] : b.t === 'para' ? b.nvs : b.t === 'table' ? b.rows.flatMap(r => r.cells) : []
+    const views = b.t === 'node' ? [b.nv] : b.t === 'para' ? b.nvs : b.t === 'table' ? b.rows.flatMap(r => r.cells) : b.t === 'grid' ? Array.from(b.cells.values()) : []
     let cap = false
     for (const nv of views) {
       for (const a of nv.tags ?? []) out.push({ pos, kind: (['high', 'medium', 'low'].includes(a.severity) ? a.severity : 'low') as SpectrumTick['kind'], loc: nv.node.loc, fid: a.id, title: `${a.no} ${a.title ?? ''}`.trim() })
