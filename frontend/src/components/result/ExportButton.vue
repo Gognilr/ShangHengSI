@@ -12,7 +12,7 @@ import { useFx } from '@/utils/motion'
 /** changes：有上一稿的文件（V35-D-02），批注版可同时标出与上一稿的变化，默认勾上 */
 const props = defineProps<{ task: TaskDetail; run: RunDetail | null; exportReason: string; exporting: string; deleting: boolean; savedTick: number
   changes?: { seq: number; total: number; untracked: number } | null }>()
-const emit = defineEmits<{ report: [format?: 'issue-list']; annotated: [seq: number, includeChanges: boolean] }>()
+const emit = defineEmits<{ report: [format?: 'issue-list']; annotated: [seq: number, includeChanges: boolean]; revised: [seq: number] }>()
 const withChanges = ref(true)
 const fx = useFx()
 
@@ -32,6 +32,7 @@ function onCommand(command: string) {
   if (kind === 'report') emit('report')
   else if (kind === 'issue-list') emit('report', 'issue-list')
   else if (kind === 'annotated') emit('annotated', Number(seq), props.changes?.seq === Number(seq) && withChanges.value)
+  else if (kind === 'revised') emit('revised', Number(seq))
 }
 </script>
 
@@ -52,6 +53,9 @@ function onCommand(command: string) {
             <div class="item"><span class="name">问题清单</span><span class="sub">{{ fileReason || 'Word · 原页码与条款、问题与依据、建议条文' }}</span></div>
           </el-dropdown-item>
           <template v-for="file in files" :key="file.id">
+            <el-dropdown-item :command="`revised:${file.seq}`" :disabled="!!fileReason">
+              <div class="item"><span class="name" :title="file.original_name">修订版：{{ file.original_name }}</span><span class="sub">{{ fileReason || '原件不改，生成 Word 原生修订痕迹' }}</span></div>
+            </el-dropdown-item>
             <el-dropdown-item :command="`annotated:${file.seq}`" :disabled="!!fileReason">
               <div class="item"><span class="name" :title="file.original_name">批注版：{{ file.original_name }}</span><span class="sub">{{ fileReason || '原件不改，问题挂在批注' }}</span></div>
             </el-dropdown-item>
@@ -59,7 +63,7 @@ function onCommand(command: string) {
               <el-checkbox v-model="withChanges" size="small">同时标出与上一稿的变化（{{ changes.total }} 处<template v-if="changes.untracked">，未留痕 {{ changes.untracked }} 处</template>）</el-checkbox>
             </li>
           </template>
-          <el-dropdown-item v-if="!localOnly" disabled divided><span class="hint-line">批注版支持 Word 与 WPS 文字文件</span></el-dropdown-item>
+          <el-dropdown-item v-if="!localOnly" disabled divided><span class="hint-line">批注版与修订版支持 Word 与 WPS 文字文件</span></el-dropdown-item>
         </el-dropdown-menu>
       </template>
     </el-dropdown>

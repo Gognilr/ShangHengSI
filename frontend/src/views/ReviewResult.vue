@@ -13,11 +13,12 @@ import SplitHandle, { readStoredWidth } from '@/components/SplitHandle.vue'
 import type { CanvasAnnotation } from '@/components/ConfirmCanvas.vue'
 import FindingsRail, { type Zone } from '@/components/result/FindingsRail.vue'
 import ResultCanvas from '@/components/result/ResultCanvas.vue'
+import RevisionConfirmDialog from '@/components/result/RevisionConfirmDialog.vue'
 import NotFound from '@/views/NotFound.vue'
 import { ApiError } from '@/api/http'
 import { localFindingsApi, type LocalFinding } from '@/api/localFindings'
 import { reportApi } from '@/api/report'
-import { runsApi, type Finding, type RunDetail, type RunListItem } from '@/api/runs'
+import { canAnnotateRunFile, runsApi, type Finding, type RunDetail, type RunListItem } from '@/api/runs'
 import { tasksApi, type TaskDetail } from '@/api/tasks'
 import { formatDate } from '@/utils/time'
 
@@ -243,6 +244,35 @@ async function exportAnnotated(seq: number) {
   } catch (e) { exportError(e) } finally { exporting.value = '' }
 }
 
+// ---- DOCX 原生修订版（V39-D-01）----
+const revisionOpen = ref(false)
+const revisionSeq = ref(0)
+const revisionFileName = ref('')
+const revisionFindingIds = ref<string[]>([])
+const revisableFiles = computed(() => (task.value?.files ?? []).filter(file => canAnnotateRunFile(run.value, file)))
+const reviseEnabled = computed(() => !localOnly.value && !!run.value && ['completed', 'partial'].includes(run.value.status) && revisableFiles.value.length > 0 && !exportReason.value && !deleting.value)
+
+function openRevisionDialog(seq: number, findingIds: string[] = []) {
+  if (!task.value || !run.value || deleting.value || exportReason.value) return
+  const target = task.value.files.find(file => file.seq === seq && canAnnotateRunFile(run.value, file))
+  if (!target) return
+  revisionSeq.value = target.seq
+  revisionFileName.value = target.original_name
+  revisionFindingIds.value = findingIds
+  revisionOpen.value = true
+}
+
+function onReviseFinding(f: Finding) {
+  const match = f.locs[0]?.match(/^F(\d+)-/)
+  const seq = match ? Number(match[1]) : (revisableFiles.value[0]?.seq ?? 0)
+  if (!seq) return
+  openRevisionDialog(seq, [f.id])
+}
+
+function onRevisionSaved() {
+  savedTick.value++
+}
+
 async function remove() {
   if (!task.value || deleting.value) return
   const current = task.value
@@ -296,7 +326,7 @@ onMounted(() => {
     <template v-else-if="task">
       <ResultToolbar :task="task" :run="run" :rounds="rounds" :selected-run="selectedRun" :req-version="reqVersion" :warnings="expiryWarnings"
         :export-reason="exportReason" :exporting="exporting" :saved-tick="savedTick" :deleting="deleting"
-        @select-run="selectRun" @export-report="exportReport" @export-annotated="exportAnnotated" @remove="remove">
+        @select-run="selectRun" @export-report="exportReport" @export-annotated="exportAnnotated" @export-revised="openRevisionDialog($event)" @remove="remove">
         <template #before-export><ChatPanel ref="chat" :key="task.id" :task-id="task.id" :disabled="deleting" /></template>
         <el-button v-if="task.status === 'reviewed' && task.policy === 'ai' && !task.files.some((f) => f.original_deleted_at)" :disabled="deleting" @click="rerunOpen = true"><template #icon><RotateCw :size="16" :stroke-width="1.75" /></template>重新审核</el-button>
       </ResultToolbar>
@@ -311,11 +341,20 @@ onMounted(() => {
         <div class="rail-col" :style="{ flexBasis: `${railWidth}px` }">
           <FindingsRail v-model:severity="fSeverity" v-model:category="fCategory" v-model:handling="fHandling" v-model:zone="zone"
             :task-id="task.id" :run="run" :run-loading="runLoading" :run-error="runError" :local-only="localOnly" :findings="findings"
-            :selected-id="selectedId" :ask-enabled="askEnabled" :local-loader="localLoader" :fresh="fresh"
-            @select="onSelect" @local-select="onLocalSelect" @updated="onUpdated" @ask="ask" @ai-notice="onAiNotice" />
+            :selected-id="selectedId" :ask-enabled="askEnabled" :revise-enabled="reviseEnabled" :local-loader="localLoader" :fresh="fresh"
+            @select="onSelect" @revise="onReviseFinding" @local-select="onLocalSelect" @updated="onUpdated" @ask="ask" @ai-notice="onAiNotice" />
         </div>
       </div>
       <ReRunDialog v-model="rerunOpen" :task="task" />
+      <RevisionConfirmDialog
+        v-if="run"
+        v-model="revisionOpen"
+        :run-id="run.id"
+        :file-seq="revisionSeq"
+        :file-name="revisionFileName"
+        :initial-finding-ids="revisionFindingIds"
+        @saved="onRevisionSaved"
+      />
     </template>
     <div v-else-if="loading" class="split">
       <div class="canvas-col"><div class="blank-paper si-paper" /></div>

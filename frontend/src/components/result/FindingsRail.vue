@@ -32,6 +32,7 @@ const props = defineProps<{
   selectedId: string
   askEnabled: boolean
   discussEnabled?: boolean
+  reviseEnabled?: boolean
   localLoader: () => Promise<{ items: LocalFinding[] }>
   fresh: boolean
   /** 顶部模型徽标 */
@@ -51,6 +52,7 @@ const emit = defineEmits<{
   updated: [f: Finding]
   ask: [prefill: string]
   discuss: [f: Finding]
+  revise: [f: Finding]
   aiNotice: []
   askTab: []
   diffTab: []
@@ -215,9 +217,9 @@ watch(() => props.selectedId, async (id) => {
             </div>
           </div>
           <TransitionGroup name="si-list" tag="div" class="cards" :appear="stagger">
-            <FindingCard v-for="(f, i) in live" :key="f.id" :data-finding="f.id" :finding="f" :no="no(f)" :selected="f.id === selectedId" :ask-enabled="askEnabled" :discuss-enabled="discussEnabled"
+            <FindingCard v-for="(f, i) in live" :key="f.id" :data-finding="f.id" :finding="f" :no="no(f)" :selected="f.id === selectedId" :ask-enabled="askEnabled" :discuss-enabled="discussEnabled" :revise-enabled="reviseEnabled"
               :style="stagger && i < 8 ? { transitionDelay: `${i * 45}ms` } : undefined"
-              @select="emit('select', $event)" @updated="emit('updated', $event)" @handled="onHandled" @ask="emit('ask', $event)" @discuss="emit('discuss', $event)" />
+              @select="emit('select', $event)" @updated="emit('updated', $event)" @handled="onHandled" @ask="emit('ask', $event)" @discuss="emit('discuss', $event)" @revise="emit('revise', $event)" />
           </TransitionGroup>
           <section v-if="resolved.length" class="resolved">
             <button type="button" class="calc-h" :aria-expanded="resolvedOpen" @click="resolvedOpen = !resolvedOpen">

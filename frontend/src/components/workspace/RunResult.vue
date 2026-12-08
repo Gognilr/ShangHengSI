@@ -18,6 +18,7 @@ import ExportButton from '@/components/result/ExportButton.vue'
 import FindingsRail, { type Zone } from '@/components/result/FindingsRail.vue'
 import ReceiptStrip from '@/components/result/ReceiptStrip.vue'
 import ResultCanvas from '@/components/result/ResultCanvas.vue'
+import RevisionConfirmDialog from '@/components/result/RevisionConfirmDialog.vue'
 import SplitHandle, { readStoredWidth } from '@/components/SplitHandle.vue'
 import { docTypeLabel, runStatusLabel, sourceLabel, stanceLabel } from '@/utils/labels'
 import { formatDateTime } from '@/utils/time'
@@ -174,6 +175,35 @@ async function exportAnnotated(seq: number, includeChanges = true) {
   } catch (e) { exportError(e) } finally { exporting.value = '' }
 }
 
+// ---- DOCX 原生修订版（V39-D-01）----
+const revisionOpen = ref(false)
+const revisionSeq = ref(0)
+const revisionFileName = ref('')
+const revisionFindingIds = ref<string[]>([])
+const revisableFiles = computed(() => task.value.files.filter(file => canAnnotateRunFile(run.value, file)))
+const reviseEnabled = computed(() => doneRun.value && revisableFiles.value.length > 0 && !exportReason.value)
+
+function openRevisionDialog(seq: number, findingIds: string[] = []) {
+  if (!run.value || exportReason.value) return
+  const target = task.value.files.find(file => file.seq === seq && canAnnotateRunFile(run.value, file))
+  if (!target) return
+  revisionSeq.value = target.seq
+  revisionFileName.value = target.original_name
+  revisionFindingIds.value = findingIds
+  revisionOpen.value = true
+}
+
+function onReviseFinding(f: Finding) {
+  const match = f.locs[0]?.match(/^F(\d+)-/)
+  const seq = match ? Number(match[1]) : (revisableFiles.value[0]?.seq ?? 0)
+  if (!seq) return
+  openRevisionDialog(seq, [f.id])
+}
+
+function onRevisionSaved() {
+  savedTick.value++
+}
+
 // ---- 收尾（V321-E-05）：待处理归零后顶部给出下一步，不让人自己找导出入口 ----
 const doneRun = computed(() => !!run.value && ['completed', 'partial'].includes(run.value.status))
 const handled = computed(() => {
@@ -297,7 +327,7 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
         </el-tooltip>
         <input ref="draftPicker" type="file" hidden :accept="DOC_ACCEPT" @change="onDraftPicked">
         <ExportButton :task="task" :run="run" :export-reason="exportReason" :exporting="exporting" :deleting="false" :saved-tick="savedTick"
-          :changes="exportChanges" @report="exportReport" @annotated="exportAnnotated" />
+          :changes="exportChanges" @report="exportReport" @annotated="exportAnnotated" @revised="openRevisionDialog($event)" />
       </div>
     </Teleport>
     <div v-if="wrapUp && wrapUpClosed !== run?.id" class="wrap-up" role="status">
@@ -332,22 +362,31 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
           :ask-tab="canAsk && !session.review_running" :selected-id="pickedChange" @pick="onPickChange" @findings-tab="railTab = 'findings'" @ask-tab="emit('ask')" />
         <FindingsRail v-show="!discussing && railTab === 'findings'" v-model:severity="fSeverity" v-model:category="fCategory" v-model:handling="fHandling" v-model:zone="zone"
           :task-id="session.id" :run="run" :run-loading="runLoading" :run-error="runError" :local-only="false" :findings="findings"
-          :selected-id="selectedId" :ask-enabled="false" :discuss-enabled="discussEnabled" :local-loader="localLoader" :fresh="fresh"
+          :selected-id="selectedId" :ask-enabled="false" :discuss-enabled="discussEnabled" :revise-enabled="reviseEnabled" :local-loader="localLoader" :fresh="fresh"
           :model-name="modelShort" :ask-tab="canAsk && !session.review_running" @ask-tab="emit('ask')"
           :diff-count="diffFile?.prev_file_id ? (diff ? substantive(diff).length : null) : undefined" @diff-tab="railTab = 'diff'"
-          @select="onSelect" @discuss="onDiscuss" @local-select="onLocalSelect" @updated="onUpdated" @ai-notice="onAiNotice" />
+          @select="onSelect" @discuss="onDiscuss" @revise="onReviseFinding" @local-select="onLocalSelect" @updated="onUpdated" @ai-notice="onAiNotice" />
         <section v-if="discussed" class="discuss" aria-label="讨论问题">
           <header class="discuss-head">
             <el-button link type="primary" size="small" @click="emit('closeDiscuss')">← 返回问题列表</el-button>
             <span class="discuss-title">讨论问题 {{ noOf(discussed.id) }}</span>
           </header>
           <div class="discuss-card">
-            <FindingCard :finding="discussed" :no="noOf(discussed.id)" :selected="cardOpen" @select="cardOpen = !cardOpen" @updated="onUpdated" />
+            <FindingCard :finding="discussed" :no="noOf(discussed.id)" :selected="cardOpen" :revise-enabled="reviseEnabled" @select="cardOpen = !cardOpen" @updated="onUpdated" @revise="onReviseFinding" />
           </div>
           <div class="discuss-body"><slot name="discussion" :finding="discussed" :no="noOf(discussed.id)" :update="onUpdated" :locate="locateLoc" /></div>
         </section>
       </div>
     </div>
+    <RevisionConfirmDialog
+      v-if="run"
+      v-model="revisionOpen"
+      :run-id="run.id"
+      :file-seq="revisionSeq"
+      :file-name="revisionFileName"
+      :initial-finding-ids="revisionFindingIds"
+      @saved="onRevisionSaved"
+    />
   </div>
 </template>
 

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import SiBadge from '@/components/ui/SiBadge.vue'
 import { ElMessage, type InputInstance } from 'element-plus'
-import { BookOpen, Check, Copy, MapPin, MessageSquare, Undo2 } from '@lucide/vue'
+import { BookOpen, Check, Copy, FileDiff, MapPin, MessageSquare, Undo2 } from '@lucide/vue'
 import { computed, nextTick, ref, watch } from 'vue'
 import { sharedContentApi } from '@/api/sharedContent'
 import { ApiError } from '@/api/http'
@@ -15,12 +15,13 @@ import { CARRY_LABELS, CITE_TAG, categoryLabel, citeStatusLabel, severityLabel }
  * 问题卡片（V31-U3 3.5，澄明 8.4 ③）：等级、位置、序号 → 一句话结论 → 为什么 → 依据 → 建议条文（可复制）→ 采纳 / 忽略 / 追问。
  * 收起时只显示结论和两行说明，选中时展开全文；模型文字一律经 MarkedText 纯文本渲染。
  */
-const props = defineProps<{ finding: Finding; no: string; selected?: boolean; askEnabled?: boolean; discussEnabled?: boolean }>()
+const props = defineProps<{ finding: Finding; no: string; selected?: boolean; askEnabled?: boolean; discussEnabled?: boolean; reviseEnabled?: boolean }>()
 const emit = defineEmits<{
   (e: 'updated', f: Finding): void
   (e: 'select', f: Finding): void
   (e: 'ask', prefill: string): void
   (e: 'discuss', f: Finding): void
+  (e: 'revise', f: Finding): void
   /** 点了“采纳”或“忽略”并已保存：问题栏收起本条、展开下一条待处理（V33-C-02） */
   (e: 'handled', f: Finding): void
 }>()
@@ -188,6 +189,7 @@ async function copy(text: string) {
         <el-button v-else size="small" text :disabled="saving" @click="setStatus('pending')"><Undo2 :size="14" :stroke-width="1.75" />{{ status === 'adopted' ? '取消采纳' : '取消忽略' }}</el-button>
         <el-button v-if="askEnabled" size="small" text @click="emit('ask', `关于问题 ${no}「${f.title}」：`)"><MessageSquare :size="14" :stroke-width="1.75" />追问</el-button>
         <el-button v-else-if="discussEnabled" size="small" text @click="emit('discuss', f)"><MessageSquare :size="14" :stroke-width="1.75" />追问</el-button>
+        <el-button v-if="reviseEnabled && auth.can('use.export') && !f.missing && f.cite_status === 'verified' && (f.suggested_text || f.discussed_text) && status !== 'ignored'" size="small" text @click="emit('revise', f)"><FileDiff :size="14" :stroke-width="1.75" />生成修订</el-button>
         <span v-if="saving || savedMark" class="saved-mark" role="status">{{ saving ? '保存中…' : '已保存' }}</span>
         <el-button v-if="!editingNote" class="note-btn" link size="small" :disabled="saving" @click="editNote">{{ f.handling_note ? '改备注' : '加备注' }}</el-button>
       </div>

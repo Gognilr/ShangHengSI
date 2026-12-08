@@ -111,12 +111,24 @@ async function request<T>(method: Method, path: string, opts: RequestOptions = {
 }
 
 /** 取二进制响应（原件预览与导出下载）：带 Cookie、统一处理 401 和错误码，并持桌面端下载忙态守卫。 */
-async function requestDownload(path: string): Promise<{ blob: Blob; filename: string; headers: Headers }> {
+async function requestDownload(
+  path: string,
+  opts?: { method?: 'GET' | 'POST'; body?: unknown },
+): Promise<{ blob: Blob; filename: string; headers: Headers }> {
   const releaseDownloadGuard = platform.lifecycle.acquireBusyGuard('download')
   try {
+    const method = opts?.method ?? 'GET'
+    const headers: Record<string, string> = {}
+    if (opts?.body !== undefined) headers['Content-Type'] = 'application/json'
+    if (method !== 'GET' && csrfToken) headers['X-CSRF-Token'] = csrfToken
     let res: Response
     try {
-      res = await fetch(API_PREFIX + path, { method: 'GET', credentials: 'same-origin' })
+      res = await fetch(API_PREFIX + path, {
+        method,
+        headers,
+        credentials: 'same-origin',
+        body: opts?.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      })
     } catch {
       throw new ApiError(0, 'NETWORK_ERROR', '无法连接服务器，请检查网络后重试')
     }
@@ -184,6 +196,7 @@ export const http = {
   postFormWithProgress,
   getBlob: async (path: string) => (await requestDownload(path)).blob,
   getDownload: (path: string) => requestDownload(path),
+  postDownload: (path: string, body?: unknown) => requestDownload(path, { method: 'POST', body }),
   get: <T>(path: string, query?: RequestOptions['query'], opts?: Pick<RequestOptions, 'silent401'>) =>
     request<T>('GET', path, { query, ...opts }),
   post: <T>(path: string, body?: unknown, opts?: Pick<RequestOptions, 'silent401'>) =>
