@@ -34,7 +34,10 @@ pytestmark = pytest.mark.usefixtures("env")
 
 
 @pytest.fixture
-def rotation(db_engine, db_sessionmaker, make_user, ready_task, tmp_path):
+def rotation(db_engine, db_sessionmaker, make_user, ready_task, tmp_path, monkeypatch):
+    from app.redaction import ner
+    # 只替换本测试无关的 GLiNER 推理；实际解析、加密落库及下方虚构 NER 密文照常轮换。
+    monkeypatch.setattr(ner, "recognize", lambda text: [])
     owner = make_user("rotate_owner")
     task = ready_task(owner, user_note="虚构轮换补充说明")
     with db_sessionmaker() as db:
