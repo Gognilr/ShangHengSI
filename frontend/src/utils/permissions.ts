@@ -19,6 +19,7 @@ export const SETTING_TABS: { name: string; label: string; search?: string; perms
   { name: 'bid-categories', label: '标书分类', perms: ['content.bid_categories'] },
   { name: 'redaction', label: '脱敏', perms: ['redaction.names', 'redaction.words', 'redaction.parties', 'content.terms'] },
   { name: 'data', label: '数据', perms: ['sys.data'] },
+  { name: 'invoice-oa', label: '发票与 OA', search: '发票与 OA（只读连接、报销模板、分步诊断）', perms: ['sys.invoice_oa'] },
 ]
 
 /** 首页按使用权限依次取工作台、文件审核、标书初审、会议纪要；最后是人人可用的本地翻译。 */

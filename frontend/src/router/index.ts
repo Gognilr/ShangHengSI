@@ -71,6 +71,7 @@ export const router = createRouter({
             { path: 'knowledge', name: 'settings-knowledge', component: () => import('@/views/settings/Knowledge.vue') },
             { path: 'bid-categories', name: 'settings-bid-categories', component: () => import('@/views/settings/BidCategories.vue') },
             { path: 'redaction', name: 'settings-redaction', component: () => import('@/views/settings/Redaction.vue') },
+            { path: 'invoice-oa', name: 'settings-invoice-oa', component: () => import('@/views/settings/InvoiceOa.vue') },
             { path: 'data', name: 'settings-data', component: () => import('@/views/settings/Data.vue') },
           ],
         },
