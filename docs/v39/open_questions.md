@@ -117,3 +117,10 @@
 3. **双层零手动严格证书校验（绝不提供“跳过/忽略全部证书错误”）**：
    * Rust 后台 HTTP 客户端直接以内置 `root.crt` 为唯一信任锚，不碰系统证书库。
    * WebView2 主界面在 `V39-A-00` 实测二选一：**首选**通过 WebView2 `ServerCertificateErrorDetected` 底层回调结合内置 `root.crt` 做严格密码学验签（免修改系统根证书库、安全范围仅限商衡主机）；**备选**由 NSIS 安装器在安装阶段静默自动导入本机受信任根证书存储（`LocalMachine\Root`）。仅服务器换发新证书且客户端尚未更新时退回内置提示页。
+   * **V39-A-00 实测结论（2026-12-08）**：方案 1 已在真实 WebView2 `158.0.4370.61` 与 V3.8.0 Docker 栈实测通过（`ICoreWebView2_14::add_ServerCertificateErrorDetected` + CryptoAPI `hExclusiveRoot` + `CERT_CHAIN_POLICY_SSL`），主文档/XHR/`<img>`/下载/2MB 上传进度全部直通，伪造 CA（`0x800B0109`）、错误 SAN（`0x800B010F`）与跨源均返回 `CANCEL` 严格拒绝。推荐定案方案 1，免改系统根证书库，待用户确认。
+
+## V39Q-15 · Tauri 2 远端同源 IPC 显式声明与重启无感恢复机制
+
+2026-12-08，V39-A-00。POC 实测发现两项工程定案：
+1. **Tauri 2 远端 IPC 白名单机制**：当主窗口加载远端 HTTPS 来源（`capabilities[].remote.urls`）时，Tauri 2 默认拒绝所有自定义 `#[tauri::command]`（报错 `not allowed. Plugin not found`）。`V39-A-01` 必须在 `desktop/src-tauri/build.rs` 中通过 `tauri_build::AppManifest::new().commands(&[...])` 显式列出最小原生命令，并在 capability 中仅对锁定的单一企业 HTTPS 来源按 `allow-<cmd>` 逐条放行。
+2. **重启/隔夜 WebView2 会话恢复机制**：现有 Web 会话 Cookie 无 `Max-Age`，重启后 WebView2 会丢失会话 Cookie。实测采用 **Rust 后台从 Windows Credential Manager（DPAPI 加密）读取设备令牌 → 换取短时单次 `resume-ticket` → WebView2 换发绑定同一 `device_session_id` 的 HttpOnly Cookie**，实测通过隔夜模拟、重启恢复及退出/改密/强踢/停用四类撤销双侧同步 401，且不存明文密码、不读网页 Cookie。
