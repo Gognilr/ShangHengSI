@@ -4,7 +4,7 @@
 
 An AI-assisted first-pass reviewer for business documents (contracts, quotations, orders, inquiries and letters), designed to run inside a company LAN.
 
-**Source version: V3.6.1** · [Stage review](docs/v36/reports/V36-Z.md).
+**Source version: V3.7.3** · [Stage review](docs/v373/reports/V373-Z.md).
 
 Sensitive information never leaves the internal network: documents are parsed, checked and **redacted locally**. Only the redacted text is sent to a cloud LLM, and the results are restored to real names locally before they are shown.
 
@@ -38,8 +38,15 @@ The sidebar is grouped by task (V3.4: one entry per job):
 | Bid Pre-screening | For the tendering side: compare 3–5 bids against the tender for qualification, compliance and collusion signals (new in V3.4) |
 | Meeting Minutes | Transcribe meeting audio locally and generate minutes |
 | Translation | Translate documents and pasted text; runs locally |
-| Invoice Organizer | Recognize domestic invoices locally, preview the batch and download an Excel list. Batch contents are held in memory and cleared automatically. |
+| Invoice Organizer | Recognize domestic invoices locally, build the list and lay out printing: jobs are grouped by paper (A4 / voucher) and each group waits for confirmation before continuing; save to PDF or export an Excel list. A Windows desktop client, “Shangheng Invoice”, is also available. Batch contents are held in memory and cleared automatically. |
 | History | All past review tasks and sessions (called "Review history" before V3.2) |
+
+V3.7.x highlights:
+
+- **Invoice printing (V3.7.0)**: the Invoice Organizer gains an offline print-layout engine. The list and the print layout share the same batch; jobs are grouped by paper (A4 / 240×140 mm voucher paper) and each group continues only after confirmation. Manual paper assignment, binding edge, PDF saving and Excel export are supported. The Windows desktop client “Shangheng Invoice” (Tauri; standard and OCR editions) ships in this repo; V3.7.1 polished both interfaces and V3.7.2 added automatic paper matching and linked preview/selection on the web side.
+- **Stronger outbound re-check (V3.7.3)**: the pre-send check for both document reviews and session reviews was exercised end to end — block, locate-and-replace, re-check on its own, enqueue only after explicit confirmation.
+- **DOCX table fidelity (V3.7.3)**: redaction, restoration and annotations land back in the original cells of horizontally merged, vertically merged and nested tables.
+- V3.7.3 was released on 2026-12-05; the production server was upgraded and field-verified (invoice paper sizes and output on the target printer).
 
 V3.6.0 highlights:
 
@@ -92,7 +99,8 @@ Review dimensions: wording, logic, legal, compliance & sanctions, and commercial
 | Backend | Python 3.12, FastAPI, Uvicorn, Pydantic v2 |
 | Database & queue | PostgreSQL 16 (also the job queue, via `SELECT … FOR UPDATE SKIP LOCKED`) |
 | ORM & migrations | SQLAlchemy 2, Alembic, psycopg 3 |
-| Parsing | python-docx + lxml, openpyxl, pdfplumber, RapidOCR (onnxruntime, CPU) |
+| Parsing | python-docx + lxml, openpyxl, pdfplumber, RapidOCR (PP-OCRv6 models, onnxruntime, CPU) |
+| Desktop client | Tauri 2 + plain HTML/CSS/JS (Shangheng Invoice, `fapiao-print-master/`) |
 | Crypto | cryptography (AES-256-GCM), argon2-cffi (argon2id) |
 | LLM | Any OpenAI-compatible Chat Completions API (e.g. DeepSeek), called through `httpx` in the gateway only |
 | Deployment | Docker Compose v2, Caddy 2 (HTTPS + static files) |
@@ -120,12 +128,13 @@ converter / transcriber / translator
 ```text
 backend/    FastAPI app, worker, Alembic migrations, resources, tests
 frontend/   Vue 3 single-page app
+fapiao-print-master/  Shangheng Invoice Windows desktop client (Tauri)
 converter/  offline legacy-format conversion service (no network)
 transcriber/ offline audio transcription service (no network)
 translator/ offline local translation service (no network)
 deploy/     docker-compose.yml, Caddyfile, .env.example
 docs/       SPEC.md (full specification), TASKS.md (task list), open_questions.md, design/,
-            per-version folders (v2/ … v33/), acceptance/ (install & upgrade records), ops/
+            per-version folders (v2/ … v373/), acceptance/ (install & upgrade records), ops/
 ```
 
 ## Getting started (development)
@@ -165,7 +174,7 @@ docker run --rm --network aireview-test -e TEST_DATABASE_URL=postgresql://postgr
 
 ## Project status
 
-The latest published release is V3.5.1 (quality fixes, 2026-11-26). See the [V3.5.1 release report](docs/v351/reports/V351-Z.md) and [server upgrade record](docs/acceptance/V3.5.1升级记录.md).
+The latest published release is V3.7.3 (2026-12-05); the production server was upgraded from V3.7.1 to V3.7.3 and field-verified. See the [V3.7.3 release report](docs/v373/reports/V373-Z.md).
 
 ## Documentation
 
