@@ -199,6 +199,7 @@ services:
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./downloads/windows:/srv/downloads/windows:ro
+      - ./downloads/desktop:/srv/downloads/desktop:ro
       - ./caddy:/etc/caddy/fragments:ro
       - ./secrets/ca:/run/site-ca:ro
       - ./certs:/etc/caddy/certs:ro

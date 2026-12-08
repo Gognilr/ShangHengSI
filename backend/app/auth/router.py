@@ -1,4 +1,5 @@
 """认证接口：/api/v1/auth/*（SPEC 19.2）；登录设备、新 IP 提醒与桌面持久设备会话（V31-U5F 7.2、V39-A-01）。"""
+import os
 import re
 import uuid
 
@@ -9,6 +10,7 @@ from sqlalchemy.orm import Session as DbSession
 from app.admin.alerts import admin_alerts
 from app.audit import service as audit
 from app.auth.schemas import (
+    ClientVersionOut,
     DeviceBindCodeOut,
     DeviceBindIn,
     DeviceBindOut,
@@ -51,6 +53,31 @@ from app.security.sessions import (
 )
 
 router = APIRouter(prefix="/auth")
+client_router = APIRouter(prefix="/client")
+
+_SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-[A-Za-z0-9.-]+)?$")
+_DEFAULT_MIN_CLIENT_VERSION = "3.9.0"
+
+
+def _resolve_min_client_version(server_version: str) -> str:
+    """按 V39Q-15 主次版本对齐策略计算最低兼容桌面客户端版本（允许通过 MIN_CLIENT_VERSION 显式覆写）。"""
+    override = os.environ.get("MIN_CLIENT_VERSION", "").strip()
+    if override and _SEMVER_RE.match(override):
+        return override
+    m = _SEMVER_RE.match((server_version or "").strip())
+    if m:
+        return f"{m.group(1)}.{m.group(2)}.0"
+    return _DEFAULT_MIN_CLIENT_VERSION
+
+
+@client_router.get("/version", response_model=ClientVersionOut)
+def client_version() -> ClientVersionOut:
+    """正式桌面客户端兼容版本信息（独立于发票管家 /api/v1/invoice/windows-client）。"""
+    server_version = (get_settings().app_version or "dev").strip() or "dev"
+    return ClientVersionOut(
+        server_version=server_version,
+        min_client_version=_resolve_min_client_version(server_version),
+    )
 
 
 @router.post("/login", response_model=LoginOut)

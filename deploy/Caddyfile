@@ -82,6 +82,40 @@ http://{$SITE_ADDRESS:localhost} {
 		respond "安装包不存在" 404
 	}
 
+	# 正式桌面客户端独立签名更新通道（V39-A-03），与独立发票管家 /downloads/windows/ 彻底隔离。
+	# 仅放行更新清单、清单签名与正式安装包；绝不暴露私钥或任意其他文件，缺失直接 404 不回落 SPA。
+	@desktop_manifest path /downloads/desktop/latest.json /downloads/desktop/latest.json.sig
+	handle @desktop_manifest {
+		uri strip_prefix /downloads/desktop
+		root * /srv/downloads/desktop
+		@desktop_manifest_file file {path}
+		handle @desktop_manifest_file {
+			header Cache-Control "no-store"
+			file_server
+		}
+		handle {
+			respond "更新元数据不存在" 404
+		}
+	}
+	@desktop_installer path_regexp desktop_installer ^/downloads/desktop/ShanghengSI-[0-9]+\.[0-9]+\.[0-9]+(-rc[1-9][0-9]*)?-x64-setup\.exe$
+	handle @desktop_installer {
+		uri strip_prefix /downloads/desktop
+		root * /srv/downloads/desktop
+		@desktop_installer_file file {path}
+		handle @desktop_installer_file {
+			header Content-Disposition attachment
+			header Cache-Control "no-store"
+			file_server
+		}
+		handle {
+			respond "客户端安装包不存在" 404
+		}
+	}
+	@desktop_path path /downloads/desktop /downloads/desktop/*
+	handle @desktop_path {
+		respond "安装包不存在" 404
+	}
+
 	# 前端静态文件（frontend/Dockerfile 构建进镜像的 /srv/frontend）；单页应用，找不到的路径回到 index.html
 	handle {
 		@manifest path *.webmanifest

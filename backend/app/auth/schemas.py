@@ -120,3 +120,12 @@ class MeOut(BaseModel):
     alerts: list[AlertOut] = []
     # 系统版本（发布包构建时的 APP_VERSION），账号菜单“关于”显示
     version: str = ""
+
+
+class ClientVersionOut(BaseModel):
+    """正式桌面客户端版本兼容契约（V39-A-03 / V39Q-15）。"""
+
+    server_version: str
+    min_client_version: str
+    desktop_channel_path: str = "/downloads/desktop/latest.json"
+    desktop_download_prefix: str = "/downloads/desktop/"

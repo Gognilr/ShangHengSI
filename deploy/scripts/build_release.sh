@@ -4,10 +4,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT/scripts/lib.sh"
 repo="$(cd "$ROOT/.." && pwd)"
 version="${1:-}"
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[1-9][0-9]*)?$ ]] || die '用法：build_release.sh 版本（可带 -rc1） --models 目录 [--out 目录] [--base 上一版发布包目录] [--windows-release Windows 客户端发布根目录]'
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[1-9][0-9]*)?$ ]] || die '用法：build_release.sh 版本（可带 -rc1） --models 目录 [--out 目录] [--base 上一版发布包目录] [--windows-release Windows 独立发票客户端发布根目录] [--desktop-release 正式桌面客户端发布目录]'
 shift
 out="$repo/release"
-models="" base="" windows_release=""
+models="" base="" windows_release="" desktop_release=""
 while [ "$#" -gt 0 ]; do
   [ "$#" -ge 2 ] || die '缺少参数值'
   case "$1" in
@@ -15,6 +15,7 @@ while [ "$#" -gt 0 ]; do
     --models) [ -z "$models" ] || die '模型目录参数重复'; models="$2" ;;
     --base) [ -z "$base" ] || die '基准包参数重复'; base="$2" ;;
     --windows-release) [ -z "$windows_release" ] || die 'Windows 客户端发布目录参数重复'; windows_release="$2" ;;
+    --desktop-release) [ -z "$desktop_release" ] || die '正式桌面客户端发布目录参数重复'; desktop_release="$2" ;;
     *) die '未知参数' ;;
   esac
   shift 2
@@ -43,6 +44,34 @@ stage_windows_packages() {
     (cd "$destination" && printf '%s  %s\n' "$digest" "$stable" | sha256sum -c -) || die "Windows 客户端文件校验失败：$file"
   done
   printf '{"version":"%s"}\n' "$client_version" > "$destination/version.json"
+}
+
+# 收录正式桌面客户端签名更新通道产物（V39-A-03），绝不触碰独立发票四包，严禁收录任何私钥。
+stage_desktop_release() {
+  local release="$1" destination="$2" installer digest
+  [ -d "$release" ] || die "正式桌面客户端发布目录不存在：$release"
+  [ -f "$release/latest.json" ] && [ -s "$release/latest.json.sig" ] || die '正式桌面客户端发布目录须含 latest.json 与非空 latest.json.sig'
+  if find "$release" -maxdepth 2 -type f \( -name '*.key' -o -name '*.pem' \) | grep -q .; then
+    die '正式桌面客户端发布目录禁止包含 .key 或 .pem 密钥文件'
+  fi
+  read -r installer digest < <("${py[@]}" -c '
+import json, re, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+pkg = m.get("package") or {}
+fn = pkg.get("filename", "")
+sha = pkg.get("sha256", "")
+if not re.fullmatch(r"ShanghengSI-[0-9]+\.[0-9]+\.[0-9]+(-rc[1-9][0-9]*)?-x64-setup\.exe", fn):
+    sys.exit("invalid filename")
+if not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+    sys.exit("invalid sha256")
+if not pkg.get("signature"):
+    sys.exit("missing package signature")
+print(fn, sha.lower())
+' "$(host_path "$release/latest.json")" | tr -d '\r') || die 'latest.json 格式、文件名、SHA-256 或包签名不合法'
+  [ -f "$release/$installer" ] || die "正式桌面客户端安装包不存在：$installer"
+  mkdir -p "$destination"
+  cp "$release/latest.json" "$release/latest.json.sig" "$release/$installer" "$destination/"
+  (cd "$destination" && printf '%s  %s\n' "$digest" "$installer" | sha256sum -c -) || die "正式桌面客户端安装包 SHA-256 校验失败：$installer"
 }
 
 # 构建机 Python 3.11+（V33-A-01）：以能真正执行为准，Windows 应用商店的占位程序会执行失败而被跳过；PYTHON=命令 可指定。
@@ -159,6 +188,7 @@ chmod +x "$package/scripts/"*.sh
 if [ -f "$repo/docs/ops/运维说明.md" ]; then cp "$repo/docs/ops/运维说明.md" "$package/docs/"; else info '警告：M8-04 运维说明尚未生成'; fi
 printf '%s\n' "$version" > "$package/VERSION"
 if [ -n "$windows_release" ]; then stage_windows_packages "$windows_release" "$package/downloads/windows"; fi
+if [ -n "$desktop_release" ]; then stage_desktop_release "$desktop_release" "$package/downloads/desktop"; fi
 (cd "$package" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS && sha256sum -c SHA256SUMS)
 # M8-05：归档内属主统一为 root，避免以 root 解包时保留开发机的 uid（脚本会以 root 执行）。
 tar -czf "$package.tar.gz" --owner=0 --group=0 --numeric-owner -C "$out" "$package_name"

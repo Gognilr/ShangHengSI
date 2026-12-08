@@ -605,3 +605,25 @@ def test_desktop_revocations_invalidate_both_sides(api, login, make_user, db_ses
         s.commit()
     assert w5.get(ME).status_code == 401
     assert api.post(DEVICE_PING, headers={"Authorization": f"Bearer {b5['device_token']}"}).status_code == 401
+
+
+def test_client_version_endpoint_and_override(api, monkeypatch):
+    """V39-A-03：正式客户端版本兼容接口返回主次版本对齐口径，且支持 MIN_CLIENT_VERSION 覆写。"""
+    get_settings.cache_clear()
+    monkeypatch.setenv("APP_VERSION", "3.9.2")
+    monkeypatch.delenv("MIN_CLIENT_VERSION", raising=False)
+    r = api.get(f"{API_PREFIX}/client/version")
+    assert r.status_code == 200
+    assert r.json() == {
+        "server_version": "3.9.2",
+        "min_client_version": "3.9.0",
+        "desktop_channel_path": "/downloads/desktop/latest.json",
+        "desktop_download_prefix": "/downloads/desktop/",
+    }
+
+    monkeypatch.setenv("MIN_CLIENT_VERSION", "3.9.1")
+    r2 = api.get(f"{API_PREFIX}/client/version")
+    assert r2.status_code == 200
+    assert r2.json()["min_client_version"] == "3.9.1"
+
+    get_settings.cache_clear()
