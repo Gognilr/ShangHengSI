@@ -30,6 +30,7 @@ from app.tasks.router import router as tasks_router
 from app.tasks.search import router as search_router
 from app.bid.router import router as bid_router
 from app.invoice.router import router as invoice_router
+from app.invoice_folder.router import router as invoice_folder_router
 
 API_PREFIX = "/api/v1"
 
@@ -48,6 +49,7 @@ def build_api_router() -> APIRouter:
     router.include_router(tasks_router)
     router.include_router(bid_router)
     router.include_router(invoice_router)
+    router.include_router(invoice_folder_router)
     router.include_router(search_router)
     router.include_router(review_router)
     router.include_router(redaction_router)

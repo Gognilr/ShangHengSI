@@ -1,0 +1,379 @@
+"""企业查重持久层。原文件只在本次解析内存中出现，不进入旧批次、任务队列或模型。"""
+import hashlib
+import json
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from io import BytesIO
+from zipfile import BadZipFile, ZipFile
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import exists, or_, select, text
+from sqlalchemy.orm import Session
+
+from app.db.models import (
+    InvoiceIdentity, InvoiceOAConnection, InvoiceOATemplate, InvoiceOAOrder, InvoiceOAAttachment,
+    InvoiceOrderLink, InvoiceRiskEvent, InvoiceSource, InvoiceSyncState,
+)
+from app.invoice import intake, recognize
+from app.invoice.model import Invoice
+from app.invoice_folder import matcher
+from app.invoice_folder.identity import IdentityError, NormalizedIdentity, normalize_invoice
+from app.invoice_folder.schemas import FileObservation, Manifest
+from app.security import crypto
+from app.security.errors import AppError, NotFoundError
+
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
+MAX_OCR_PAGES = 20
+_MAX_OFD_EXPANDED = 40 * 1024 * 1024
+
+
+def _key(*parts) -> str:
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _write_lock(db: Session):
+    # 单机、受限批量。仅短登记事务串行，避免两个并发上传均先读到“未重复”。
+    # OA 与本地必须同锁（跨来源），与离线主密钥轮换无关。
+    db.execute(text("SELECT pg_advisory_xact_lock(1936289908, 3901)"))
+
+
+def _summary(norm: NormalizedIdentity, inv: Invoice) -> dict:
+    values = {"amount": norm.amount, "tax": norm.tax, "total": norm.total}
+    return {"number": norm.number, "code": norm.code, "date": inv.date,
+            **{k: str(v) if v is not None else None for k, v in values.items()}}
+
+
+def _identity(db: Session, norm: NormalizedIdentity, inv: Invoice) -> InvoiceIdentity:
+    digest = crypto.invoice_identity_hmac(norm.canonical)
+    obj = db.scalar(select(InvoiceIdentity).where(InvoiceIdentity.identity_hmac == digest))
+    if obj is None:
+        obj = InvoiceIdentity(identity_hmac=digest, canonical_enc=crypto.encrypt_text(norm.canonical),
+                              summary_enc=crypto.encrypt_text(json.dumps(_summary(norm, inv))), kind=norm.kind)
+        db.add(obj)
+        db.flush()
+    return obj
+
+
+def _parse(extension: str, data: bytes, budget: int) -> recognize.FileResult:
+    """复用既有嗅探及解析；丢弃上传文件名，固定原因码入库。"""
+    from app.worker import ocr_slot
+
+    ext = intake.EXTS.get(extension.lower().lstrip("."))
+    if not ext or ext == "zip" or len(data) > intake.MAX_FILE_BYTES:
+        return recognize.FileResult(failures=[(None, "UNSUPPORTED_OR_TOO_LARGE")])
+    try:
+        if ext == "ofd":
+            with ZipFile(BytesIO(data)) as archive:
+                entries = archive.infolist()
+                if (len(entries) > intake.MAX_ZIP_ENTRIES
+                        or sum(i.file_size for i in entries) > _MAX_OFD_EXPANDED):
+                    return recognize.FileResult(failures=[(None, "ARCHIVE_LIMIT")])
+        inputs, _ = intake.collect([("input." + ext, data)])
+        if not inputs:
+            return recognize.FileResult(failures=[(None, "INVALID_FILE")])
+        with ocr_slot():
+            return recognize.recognize("input." + ext, ext, data, ocr_budget=budget)
+    except (AppError, BadZipFile):
+        return recognize.FileResult(failures=[(None, "INVALID_FILE")])
+    except Exception:  # 第三方 PDF/OCR 例外可能含敏感原文，绝不回显、写日志。
+        return recognize.FileResult(failures=[(None, "PARSE_ERROR")])
+
+
+@dataclass
+class _Observation:
+    file_sha256: str
+    owner_id: uuid.UUID | None = None
+    device_id: str | None = None
+    meta: FileObservation | None = None
+    attachment: InvoiceOAAttachment | None = None
+
+
+def _source(db, obs, identity, slot, parse_status):
+    meta, att = obs.meta, obs.attachment
+    # 同目录内同一内容的重命名或请求重发不产生新的收录。原始路径永远不入库。
+    origin = (["oa", str(att.id)] if att else
+              ["local", str(obs.owner_id), obs.device_id, meta.directory_digest])
+    key = _key("observation-v1", *origin, obs.file_sha256, str(identity.id) if identity else slot)
+    obj = db.scalar(select(InvoiceSource).where(InvoiceSource.occurrence_key == key))
+    if obj is not None:
+        if meta:
+            obj.path_digest = meta.path_digest  # 同目录重命名的最新摘要
+        return obj, False
+    obj = InvoiceSource(identity_id=identity.id if identity else None, occurrence_key=key,
+                        owner_id=obs.owner_id, device_id=obs.device_id, file_sha256=obs.file_sha256,
+                        source_kind="oa" if att else "local", attachment_id=att.id if att else None,
+                        is_baseline=meta.is_baseline if meta else False,
+                        directory_digest=meta.directory_digest if meta else None,
+                        path_digest=meta.path_digest if meta else None, parse_status=parse_status)
+    db.add(obj)
+    db.flush()
+    return obj, True
+
+
+def coverage(db: Session) -> dict:
+    """只有两家公司所有启用模板的连续成功区间交集可作覆盖证明。"""
+    rows = db.execute(select(InvoiceOATemplate.company, InvoiceSyncState)
+                      .join(InvoiceOAConnection, InvoiceOAConnection.id == InvoiceOATemplate.connection_id)
+                      .outerjoin(InvoiceSyncState, InvoiceSyncState.template_id == InvoiceOATemplate.id)
+                      .where(InvoiceOATemplate.enabled, InvoiceOAConnection.enabled)).all()
+    ready = len({company for company, _ in rows}) >= 2
+    states = [state for _, state in rows if state and state.covered_from and state.covered_to]
+    complete = bool(states) and len(states) == len(rows)
+    start = max(s.covered_from for s in states) if complete else None
+    end = min(s.covered_to for s in states) if complete else None
+    ready = bool(ready and complete and start <= end and end >= datetime.now(_SHANGHAI).date()
+                 and not any(s.failures or s.next_retry_at for s in states))
+    return {"covered_from": start, "covered_to": end, "complete": ready}
+
+
+def _covered(scope, invoice_date):
+    if not scope["complete"]:
+        return False
+    try:
+        issued = date.fromisoformat(invoice_date)
+    except (TypeError, ValueError):
+        return False
+    return scope["covered_from"] <= issued <= scope["covered_to"]
+
+
+def _local(row):
+    return matcher.LocalFact(str(row.id), row.observed_at, row.is_baseline)
+
+
+def _evidence(db, identity_id):
+    orders = db.scalars(select(InvoiceOAOrder).join(InvoiceOrderLink, InvoiceOrderLink.order_id == InvoiceOAOrder.id)
+                        .where(InvoiceOrderLink.identity_id == identity_id)).all()
+    return [matcher.OrderFact(str(o.id), o.company, o.payment_status == "paid", o.declared_at, o.paid_at)
+            for o in orders]
+
+
+def _persist(db, identity_id, notice, sources):
+    target = uuid.UUID(notice.local_key) if notice.local_key else None
+    key = _key("risk-v1", str(identity_id), notice.kind, notice.local_key, notice.order_keys)
+    obj = db.scalar(select(InvoiceRiskEvent).where(InvoiceRiskEvent.event_key == key))
+    created = obj is None
+    if created:
+        obj = InvoiceRiskEvent(event_key=key, risk_type=notice.kind, severity=notice.severity, identity_id=identity_id,
+                               source_id=target, source_ids=[str(s.id) for s in sources], order_ids=list(notice.order_keys),
+                               is_late=notice.late)
+        db.add(obj)
+        db.flush()
+    elif notice.severity == "high" and obj.severity == "medium" and obj.status == "open":
+        obj.severity = "high"
+    return obj, created
+
+
+def _source_events(db, source):
+    if not source.identity_id:
+        return []
+    return db.scalars(select(InvoiceRiskEvent).where(
+        InvoiceRiskEvent.identity_id == source.identity_id,
+        or_(InvoiceRiskEvent.source_id == source.id, InvoiceRiskEvent.risk_type == "cross_order"))
+        .order_by(InvoiceRiskEvent.created_at, InvoiceRiskEvent.id)).all()
+
+
+def _current_status(db, source, covered, events):
+    if not source.identity_id:
+        return "pending", source.parse_status
+    if events:
+        return "risk", "RISK_FOUND" if covered else "COVERAGE_INCOMPLETE"
+    # 只按 OA 晚到规则重算，不把后来正常关联的单据当成重复；日期不明不报绿。
+    decision = matcher.evaluate(trigger="oa", orders=_evidence(db, source.identity_id),
+                                locals=[_local(source)], coverage_ok=covered)
+    return decision.status, decision.reason
+
+
+def _analyze(db, identity, source, obs, fresh, covered):
+    locals_ = db.scalars(select(InvoiceSource).where(InvoiceSource.identity_id == identity.id,
+                                                    InvoiceSource.source_kind == "local")
+                         .order_by(InvoiceSource.observed_at, InvoiceSource.id)).all()
+    att = obs.attachment
+    if att is not None and not db.scalar(select(exists().where(InvoiceOrderLink.identity_id == identity.id,
+                                                              InvoiceOrderLink.order_id == att.order_id))):
+        db.add(InvoiceOrderLink(identity_id=identity.id, order_id=att.order_id))
+        db.flush()
+    if att is None and not fresh:
+        # 网络重试不是一次新的“收票”；尤其不能把后来正常生成的一张 OA 单变成历史重报。
+        events = _source_events(db, source)
+        status, reason = _current_status(db, source, covered, events)
+        return status, reason, events, []
+    previous = [s for s in locals_ if s.id != source.id and not (
+        s.owner_id == source.owner_id and s.device_id == source.device_id and s.path_digest == source.path_digest)]
+    decision = matcher.evaluate(trigger="oa" if att else "local", orders=_evidence(db, identity.id),
+                                locals=[_local(s) for s in locals_], current_local=None if att else _local(source),
+                                local_duplicate=bool(previous), coverage_ok=covered)
+    events, new_ids = [], []
+    for notice in decision.notices:
+        evidence = [source]
+        if notice.kind == "local_duplicate":
+            evidence = [*previous, source]
+        elif notice.local_key and notice.local_key != str(source.id):
+            evidence = [*evidence, *(s for s in locals_ if str(s.id) == notice.local_key)]
+        event, created = _persist(db, identity.id, notice, evidence)
+        events.append(event)
+        if created:
+            new_ids.append(str(event.id))
+    return decision.status, decision.reason, events, new_ids
+
+
+def _record(db, obs, result, scope):
+    out = []
+    seen = set()
+    failures = [(f"page:{p}:{i}", "PARSE_UNVERIFIED") for i, (p, _) in enumerate(result.failures)]
+    for i, inv in enumerate(result.invoices):
+        try:
+            norm = normalize_invoice(inv)
+        except IdentityError as exc:
+            failures.append((f"identity:{i}", exc.reason))
+            continue
+        if norm.canonical in seen:
+            continue   # 同一份文件重复展示同一张票，不是两次收票
+        seen.add(norm.canonical)
+        identity = _identity(db, norm, inv)
+        src, fresh = _source(db, obs, identity, "", "recognized")
+        status, reason, events, new_ids = _analyze(db, identity, src, obs, fresh, _covered(scope, inv.date))
+        out.append({"source_id": str(src.id), "status": status, "reason": reason, "recognized": True,
+                    "new_event_ids": new_ids,
+                    "events": [_event_view(db, e, audit=False) for e in events]})
+    if not seen and not failures:
+        failures.append(("empty", "PARSE_UNVERIFIED"))
+    for slot, reason in failures:
+        src, _ = _source(db, obs, None, slot, reason)
+        out.append({"source_id": str(src.id), "status": "pending", "reason": reason, "recognized": False,
+                    "events": [], "new_event_ids": []})
+    return out
+
+
+def ingest_local(db: Session, user, manifest: Manifest, files: list[tuple[str, bytes]]) -> dict:
+    if len(files) != len(manifest.files):
+        raise AppError(422, "MANIFEST_MISMATCH", "文件与观察清单不匹配")
+    parsed = []
+    budget = MAX_OCR_PAGES
+    for (ext, data), meta in zip(files, manifest.files):
+        if len(data) > intake.MAX_FILE_BYTES:
+            raise AppError(413, "FILE_TOO_LARGE", "单个文件不能超过 20 MB")
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != meta.file_sha256:
+            raise AppError(409, "FILE_SHA256_MISMATCH", "文件已改变，请重新送检")
+        result = _parse(ext, data, budget)
+        budget = max(0, budget - result.ocr_pages)
+        parsed.append((_Observation(digest, user.id, manifest.device_id, meta), result))
+    files.clear()
+    _write_lock(db)
+    scope = coverage(db)
+    items, file_results = [], []
+    for i, (obs, res) in enumerate(parsed):
+        rows = _record(db, obs, res, scope)
+        states = {r["status"] for r in rows}
+        # 一文件多票允许部分命中；其余页未识别时，整份文件决不能判通过。
+        file_results.append({"file_index": i, "status": "risk" if "risk" in states else
+                             "pending" if "pending" in states else "clear",
+                             "parse_complete": all(row["recognized"] for row in rows)})
+        items.extend({"file_index": i, **row} for row in rows)
+    db.commit()
+    return {"items": items, "files": file_results, "coverage": scope}
+
+
+def ingest_oa_attachment(db: Session, attachment: InvoiceOAAttachment, extension: str, data: bytes) -> list[dict]:
+    """I-03 仅交入已结束报销单；由同步事务提交，失败可整体回滚。"""
+    digest = hashlib.sha256(data).hexdigest()
+    if attachment.file_sha256 is not None and digest != attachment.file_sha256:
+        raise AppError(409, "FILE_SHA256_MISMATCH", "OA 附件摘要不匹配")
+    result = _parse(extension, data, MAX_OCR_PAGES)
+    _write_lock(db)
+    db.flush()
+    attachment.file_sha256 = digest
+    items = _record(db, _Observation(digest, attachment=attachment), result, coverage(db))
+    flags = {row["recognized"] for row in items}
+    attachment.parse_status = "partial" if len(flags) > 1 else "recognized" if True in flags else "unrecognized"
+    return items
+
+
+def refresh_oa_order(db: Session, order: InvoiceOAOrder) -> None:
+    """支付复查只更新业务状态与告警，无须重新下载附件；调用者提交。"""
+    _write_lock(db)
+    db.flush()
+    for iid in db.scalars(select(InvoiceOrderLink.identity_id).where(InvoiceOrderLink.order_id == order.id)):
+        local_sources = db.scalars(select(InvoiceSource).where(InvoiceSource.identity_id == iid,
+                                                               InvoiceSource.source_kind == "local")).all()
+        decision = matcher.evaluate(trigger="oa", orders=_evidence(db, iid), locals=map(_local, local_sources))
+        for notice in decision.notices:
+            evidence = [s for s in local_sources if str(s.id) == notice.local_key]
+            _persist(db, iid, notice, evidence)
+
+
+def _short(value):
+    return ("••••" + value[-4:]) if value and len(value) > 4 else "••••" if value else None
+
+
+def _business_date(value):
+    return value.astimezone(_SHANGHAI).date() if value else None
+
+
+def _event_view(db, event, *, audit):
+    ids = [uuid.UUID(x) for x in event.order_ids]
+    orders = db.scalars(select(InvoiceOAOrder).where(InvoiceOAOrder.id.in_(ids))
+                        .order_by(InvoiceOAOrder.id)).all() if ids else []
+    evidence = []
+    for order in orders:
+        number = crypto.decrypt_text(order.order_number_enc) if order.order_number_enc else None
+        item = {"company": order.company, "order_number": number if audit else _short(number),
+                "payment_status": order.payment_status, "paid_date": _business_date(order.paid_at),
+                "source": "OA"}
+        if audit:
+            item.update(order_id=str(order.id), flow_id=order.flow_id, declared_date=_business_date(order.declared_at))
+        evidence.append(item)
+    view = {"id": str(event.id), "risk_type": event.risk_type, "severity": event.severity,
+            "status": event.status, "is_late": event.is_late, "created_at": event.created_at,
+            "cross_company": len({o.company for o in orders}) > 1, "orders": evidence}
+    if audit:
+        view.update(identity_id=str(event.identity_id), source_ids=event.source_ids,
+                    verified_by=event.verified_by, verified_at=event.verified_at,
+                    note=crypto.decrypt_text(event.note_enc) if event.note_enc else None)
+        identity = db.get(InvoiceIdentity, event.identity_id) if event.identity_id else None
+        view["invoice"] = json.loads(crypto.decrypt_text(identity.summary_enc)) if identity and identity.summary_enc else None
+    return view
+
+
+def list_events(db, owner_id, *, offset, limit):
+    # source_id 指向本次收票；跨报销单事件没有特定目标，只对自己曾收录该票的人可见。
+    q = select(InvoiceRiskEvent)
+    if owner_id is not None:
+        owned = select(InvoiceSource.id).where(InvoiceSource.owner_id == owner_id)
+        my_identities = select(InvoiceSource.identity_id).where(InvoiceSource.owner_id == owner_id,
+                                                               InvoiceSource.identity_id.is_not(None))
+        q = q.where(or_(InvoiceRiskEvent.source_id.in_(owned),
+                        (InvoiceRiskEvent.risk_type == "cross_order") & InvoiceRiskEvent.identity_id.in_(my_identities)))
+    results = db.scalars(q.order_by(InvoiceRiskEvent.created_at.desc(), InvoiceRiskEvent.id)
+                         .offset(offset).limit(limit))
+    return {"items": [_event_view(db, e, audit=owner_id is None) for e in results]}
+
+
+def my_sources(db, owner_id, *, offset, limit):
+    query = (select(InvoiceSource).where(InvoiceSource.owner_id == owner_id)
+             .order_by(InvoiceSource.observed_at.desc(), InvoiceSource.id).offset(offset).limit(limit))
+    scope = coverage(db)
+    items = []
+    for s in db.scalars(query):
+        identity = db.get(InvoiceIdentity, s.identity_id) if s.identity_id else None
+        info = json.loads(crypto.decrypt_text(identity.summary_enc)) if identity and identity.summary_enc else {}
+        events = _source_events(db, s)
+        covered = bool(identity and _covered(scope, info.get("date")))
+        status, reason = _current_status(db, s, covered, events)
+        items.append({"source_id": str(s.id), "observed_at": s.observed_at, "is_baseline": s.is_baseline,
+                      "number_hint": _short(info.get("number")), "parse_status": s.parse_status,
+                      "status": status, "reason": reason})
+    return {"items": items, "coverage": scope}
+
+
+def verify(db, user, event_id: uuid.UUID, note):
+    event = db.scalar(select(InvoiceRiskEvent).where(InvoiceRiskEvent.id == event_id).with_for_update())
+    if event is None:
+        raise NotFoundError("EVENT_NOT_FOUND", "风险事件不存在")
+    if event.status != "verified":
+        event.status, event.verified_at, event.verified_by = "verified", datetime.now(UTC), user.id
+        event.note_enc = crypto.encrypt_text(note) if note else None
+    result = _event_view(db, event, audit=True)
+    db.commit()
+    return result
