@@ -20,7 +20,7 @@ from app.security.deps import (
     owned_task,
     owned_task_file,
 )
-from app.security.permissions import require
+from app.security.permissions import ensure_builtin_roles, require, user_permissions
 
 BASE = f"{API_PREFIX}/_test"
 
@@ -223,3 +223,41 @@ def test_admin_endpoints_allowed_for_admin(world, login):
 def test_admin_modifying_requests_still_need_csrf(world, login):
     c, _ = login("carl")
     assert c.put(f"{BASE}/admin/ping").status_code == 403
+
+# V39Q-06：角色管理可以分配这些权限，但任何内置角色都不能默认拥有。
+_INVOICE_OPS_CODES = {"use.invoice_folder", "content.invoice_audit", "sys.invoice_oa", "sys.ops"}
+
+
+def test_explicit_permissions_absent_on_seed_and_repair(db_sessionmaker):
+    with db_sessionmaker() as s:
+        roles = ensure_builtin_roles(s)
+        assert set(roles) == {"user", "biz_admin", "sys_admin"}
+        assert all(_INVOICE_OPS_CODES.isdisjoint(r.permissions) for r in roles.values())
+
+        # 现存的自定义权限保持不变；缺失角色按默认配置补建。
+        roles["user"].permissions = ["use.review"]
+        for key in ("biz_admin", "sys_admin"):
+            s.delete(roles[key])
+        s.flush()
+        restored = ensure_builtin_roles(s)
+        assert set(restored) == set(roles)
+        assert restored["user"].permissions == ["use.review"]
+        assert all(_INVOICE_OPS_CODES.isdisjoint(r.permissions) for r in restored.values())
+
+
+def test_explicit_grant_independent_of_ownership(world, login, db_sessionmaker):
+    admin, csrf = login("carl")
+    url = f"{API_PREFIX}/admin/roles"
+    catalog = admin.get(url).json()
+    assert _INVOICE_OPS_CODES <= {p["code"] for p in catalog["permissions"]}
+    assert all(_INVOICE_OPS_CODES.isdisjoint(r["permissions"]) for r in catalog["items"])
+    role = next(r for r in catalog["items"] if r["builtin"] == "sys_admin")
+    for extra in (["sys.ops"], sorted(_INVOICE_OPS_CODES)):
+        granted = admin.put(f"{url}/{role['id']}", headers={"X-CSRF-Token": csrf},
+                            json={"name": role["name"], "permissions": role["permissions"] + extra})
+        assert granted.status_code == 200, granted.text
+        with db_sessionmaker() as s:
+            assert user_permissions(s, world["carl"].id) & _INVOICE_OPS_CODES == set(extra)
+        # 即使同时拥有发票审计、OA 与运维权限，也不得读取他人的审核轮次。
+        foreign = admin.get(f"{API_PREFIX}/runs/{world['a']['run']}")
+        assert foreign.status_code == 404

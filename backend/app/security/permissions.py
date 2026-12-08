@@ -24,12 +24,14 @@ PERMISSIONS: list[tuple[str, str, str]] = [
     ("use.meeting", "会议纪要", "使用"),
     ("use.translate", "翻译（云端）", "使用"),
     ("use.export", "导出报告", "使用"),
+    ("use.invoice_folder", "本机发票夹", "使用"),
     ("content.requirements", "审核要求", "内容维护"),
     ("content.templates", "公司范本", "内容维护"),
     ("content.kb", "知识库（公共库）", "内容维护"),
     ("content.terms", "术语表", "内容维护"),
     ("content.laws", "法规库（含确认同步变更）", "内容维护"),
     ("content.bid_categories", "标书分类", "内容维护"),
+    ("content.invoice_audit", "企业发票风险审计", "内容维护"),
     ("redaction.names", "已记住的名称", "脱敏维护"),
     ("redaction.words", "自定义敏感词与识别设置", "脱敏维护"),
     ("redaction.parties", "我方主体", "脱敏维护"),
@@ -37,11 +39,16 @@ PERMISSIONS: list[tuple[str, str, str]] = [
     ("sys.models", "模型", "系统"),
     ("sys.data", "数据（备份、保留期、系统状态）", "系统"),
     ("sys.lawsync", "法规同步开关", "系统"),
+    ("sys.invoice_oa", "发票 OA 同步配置", "系统"),
+    ("sys.ops", "服务器运维", "系统"),
 ]
 CODES = [code for code, _, _ in PERMISSIONS]
-USE = [c for c in CODES if c.startswith("use.")]
-CONTENT = [c for c in CODES if c.startswith("content.") or c.startswith("redaction.")]
-SYSTEM = [c for c in CODES if c.startswith("sys.")]
+# V39Q-06：四项能力可在角色管理中单独授予，但不能因前缀而随安装或补建角色默认放权。
+EXPLICIT_ONLY = frozenset({"use.invoice_folder", "content.invoice_audit", "sys.invoice_oa", "sys.ops"})
+_DEFAULT_CODES = [c for c in CODES if c not in EXPLICIT_ONLY]
+USE = [c for c in _DEFAULT_CODES if c.startswith("use.")]
+CONTENT = [c for c in _DEFAULT_CODES if c.startswith("content.") or c.startswith("redaction.")]
+SYSTEM = [c for c in _DEFAULT_CODES if c.startswith("sys.")]
 
 ROLE_USER, ROLE_BIZ, ROLE_SYS = "user", "biz_admin", "sys_admin"
 # 内置角色的默认值（第七节分工表）：业务管理员维护内容与脱敏，系统管理员管账号、模型、数据与法规同步开关
