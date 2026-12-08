@@ -376,3 +376,36 @@ def test_u5f07_roles_migration_keeps_permissions():
     finally:
         with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
             admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+def test_0066_keeps_installed_roles_and_grants_unchanged():
+    """包含已调整的内置角色、自定义角色和角色成员的旧库：升级只建查重域。"""
+    explicit = {"use.invoice_folder", "content.invoice_audit", "sys.invoice_oa", "sys.ops"}
+    name = "aireview_test_" + uuid.uuid4().hex[:10]
+    with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE "{name}"')
+    url = _url_for(name)
+    cfg = _alembic(url)
+    try:
+        command.upgrade(cfg, "0065")
+        with psycopg.connect(url, autocommit=True) as conn:
+            uid = _insert_user(conn)
+            conn.execute("""UPDATE roles SET permissions = '["use.export"]' WHERE builtin = 'user'""")
+            rid = conn.execute("""
+                INSERT INTO roles(name,permissions,created_at,updated_at)
+                VALUES ('虚构归档员','["use.export"]',now(),now()) RETURNING id
+            """).fetchone()[0]
+            conn.execute("INSERT INTO user_roles(user_id,role_id) VALUES (%s,%s)", (uid, rid))
+            read_roles = "SELECT id,name,builtin,permissions FROM roles ORDER BY id"
+            read_grants = "SELECT user_id,role_id FROM user_roles ORDER BY user_id,role_id"
+            before = conn.execute(read_roles).fetchall()
+            assignments = conn.execute(read_grants).fetchall()
+        command.upgrade(cfg, "0066")
+        with psycopg.connect(url, autocommit=True) as conn:
+            after = conn.execute(read_roles).fetchall()
+            assert after == before
+            assert all(explicit.isdisjoint(permissions) for _, _, _, permissions in after)
+            assert conn.execute(read_grants).fetchall() == assignments
+    finally:
+        with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')

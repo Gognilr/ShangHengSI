@@ -1,4 +1,4 @@
-"""全部 36 张表的 ORM 模型，含 V2 任务内排除、NER 缓存与法规、向量、范本、会话与知识库表。
+"""业务表 ORM 模型，含独立的企业发票查重域。
 
 约定见 SPEC 18.1：时间 timestamptz（UTC）；枚举用 varchar + CHECK；_enc 结尾为主密钥加密后的 bytea；
 任务下属表的 task_id 外键均 ON DELETE CASCADE。
@@ -1135,3 +1135,182 @@ class KbChunk(Base):
     heading_enc: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
     text_enc: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     embedding: Mapped[Optional[Any]] = mapped_column(Vector(1024))
+
+
+# ---- V3.9 企业发票查重域（独立于临时批量打印工具） ----
+
+
+class InvoiceIdentity(Base):
+    """全公司共享身份；票号（含前导零、负号）和 Decimal 金额只写入密文。"""
+
+    __tablename__ = "invoice_identities"
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    identity_hmac: Mapped[str] = mapped_column(CHAR(64), unique=True)
+    canonical_enc: Mapped[bytes] = mapped_column(LargeBinary)
+    summary_enc: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
+    kind: Mapped[str] = mapped_column(String(32), server_default="unknown")
+    confidence: Mapped[str] = mapped_column(String(24), server_default="verified")
+    created_at: Mapped[datetime] = _ts_now()
+
+
+class InvoiceOAConnection(Base):
+    """只保存对接所需的配置，密码通过主密钥加密。"""
+
+    __tablename__ = "invoice_oa_connections"
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    base_url: Mapped[str] = mapped_column(Text)
+    adapter: Mapped[str] = mapped_column(String(40), server_default="seeyon")
+    rest_username: Mapped[str] = mapped_column(String(128))
+    rest_password_enc: Mapped[bytes] = mapped_column(LargeBinary)
+    login_name: Mapped[str] = mapped_column(String(128))
+    enabled: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+
+
+class InvoiceOATemplate(Base):
+    """两家公司分别配置模板；映射只含字段名，不存报销单原始 JSON。"""
+
+    __tablename__ = "invoice_oa_templates"
+    __table_args__ = (
+        UniqueConstraint("connection_id", "template_code"),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    connection_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("invoice_oa_connections.id"))
+    template_code: Mapped[str] = mapped_column(Text)
+    company: Mapped[str] = mapped_column(String(128))
+    field_map: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    enabled: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+
+
+class InvoiceOAOrder(Base):
+    """OA 长整数标识保留文本原值；仅保存本次风险判断所需的报销摘要。"""
+
+    __tablename__ = "invoice_oa_orders"
+    __table_args__ = (
+        CheckConstraint("payment_status IN ('paid', 'unconfirmed')", name="payment_status_valid"),
+        UniqueConstraint("template_id", "flow_id"),
+        Index("ix_invoice_oa_orders_template_id_payment_status", "template_id", "payment_status"),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    template_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("invoice_oa_templates.id"))
+    flow_id: Mapped[str] = mapped_column(Text)
+    order_number_enc: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
+    company: Mapped[str] = mapped_column(String(128))
+    payment_status: Mapped[str] = mapped_column(String(20), server_default="unconfirmed")
+    paid_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
+    declared_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
+
+
+class InvoiceOAAttachment(Base):
+    """同一 OA 附件可解析出多张票，只保留引用与识别状态。"""
+
+    __tablename__ = "invoice_oa_attachments"
+    __table_args__ = (
+        UniqueConstraint("order_id", "file_id"),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    order_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("invoice_oa_orders.id"))
+    file_id: Mapped[str] = mapped_column(Text)
+    file_name_enc: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
+    file_sha256: Mapped[Optional[str]] = mapped_column(CHAR(64))
+    parse_status: Mapped[str] = mapped_column(String(32), server_default="pending")
+
+
+class InvoiceSource(Base):
+    """每条观测对应文件中的一张票或一个待核验结果，不留文件原文和原始路径。"""
+
+    __tablename__ = "invoice_sources"
+    __table_args__ = (
+        CheckConstraint("source_kind IN ('local', 'oa')", name="source_kind_valid"),
+        CheckConstraint(
+            "(source_kind = 'local' AND attachment_id IS NULL) OR "
+            "(source_kind = 'oa' AND attachment_id IS NOT NULL AND owner_id IS NULL)",
+            name="origin_valid",
+        ),
+        Index("ix_invoice_sources_identity_id_observed_at", "identity_id", "observed_at"),
+        Index("ix_invoice_sources_owner_id_observed_at", "owner_id", "observed_at"),
+        Index("ix_invoice_sources_attachment_id", "attachment_id"),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    identity_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("invoice_identities.id"))
+    source_kind: Mapped[str] = mapped_column(String(8))
+    owner_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("users.id", ondelete="SET NULL"))
+    device_id: Mapped[Optional[str]] = mapped_column(String(128))
+    file_sha256: Mapped[str] = mapped_column(CHAR(64))
+    path_digest: Mapped[Optional[str]] = mapped_column(CHAR(64))
+    directory_digest: Mapped[Optional[str]] = mapped_column(CHAR(64))
+    attachment_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("invoice_oa_attachments.id"))
+    occurrence_key: Mapped[str] = mapped_column(CHAR(64), unique=True)
+    observed_at: Mapped[datetime] = _ts_now()
+    is_baseline: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    recognition_version: Mapped[str] = mapped_column(String(40), server_default="1")
+    parse_status: Mapped[str] = mapped_column(String(32), server_default="pending")
+
+
+class InvoiceOrderLink(Base):
+    """关联粒度是身份与报销单，而非附件；防止同一单据复印件产生重复报警。"""
+
+    __tablename__ = "invoice_order_links"
+    __table_args__ = (
+        UniqueConstraint("identity_id", "order_id"),
+        Index("ix_invoice_order_links_order_id", "order_id"),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    identity_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("invoice_identities.id"))
+    order_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("invoice_oa_orders.id"))
+
+
+class InvoiceSyncState(Base):
+    """每个模板独立记已成功覆盖的连续时间段；失败列表不存异常原文。"""
+
+    __tablename__ = "invoice_sync_state"
+    __table_args__ = (
+        CheckConstraint(
+            "(covered_from IS NULL AND covered_to IS NULL) OR "
+            "(covered_from IS NOT NULL AND covered_to IS NOT NULL AND covered_from <= covered_to)",
+            name="coverage_valid",
+        ),
+    )
+
+    template_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("invoice_oa_templates.id"), primary_key=True)
+    window_cursor: Mapped[Optional[str]] = mapped_column(Text)
+    covered_from: Mapped[Optional[date]] = mapped_column(Date)
+    covered_to: Mapped[Optional[date]] = mapped_column(Date)
+    failures: Mapped[list] = _jsonb_list()
+    next_retry_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
+    unpaid_cursor: Mapped[Optional[str]] = mapped_column(Text)
+    updated_at: Mapped[datetime] = _ts_updated()
+
+
+class InvoiceRiskEvent(Base):
+    """重复同步按稳定事件键合并；核实只改变本条事件，历史不删除。"""
+
+    __tablename__ = "invoice_risk_events"
+    __table_args__ = (
+        CheckConstraint("severity IN ('low', 'medium', 'high')", name="severity_valid"),
+        CheckConstraint("status IN ('open', 'verified')", name="status_valid"),
+        Index("ix_invoice_risk_events_identity_id_created_at", "identity_id", "created_at"),
+        Index("ix_invoice_risk_events_source_id", "source_id"),
+        Index("ix_invoice_risk_events_status_created_at", "status", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    event_key: Mapped[str] = mapped_column(CHAR(64), unique=True)
+    identity_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("invoice_identities.id"))
+    source_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("invoice_sources.id"))
+    risk_type: Mapped[str] = mapped_column(String(48))
+    is_late: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    severity: Mapped[str] = mapped_column(String(10))
+    source_ids: Mapped[list] = _jsonb_list()
+    order_ids: Mapped[list] = _jsonb_list()
+    status: Mapped[str] = mapped_column(String(12), server_default="open")
+    verified_by: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("users.id", ondelete="SET NULL"))
+    verified_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
+    note_enc: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
+    created_at: Mapped[datetime] = _ts_now()
