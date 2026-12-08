@@ -20,10 +20,19 @@ from pdfminer.pdfdocument import PDFPasswordIncorrect
 
 from app.parsing import ocr, ocr_table
 from app.parsing.docx import manual_clause_no
-from app.parsing.model import LOW_OCR_CONF, MAX_PDF_PAGES, ParsedFile, ParsedNode, ParseError, is_app_watermark
+from app.parsing.model import (
+    LOW_OCR_CONF,
+    MAX_PDF_PAGES,
+    DocxGridTable,
+    ParsedFile,
+    ParsedNode,
+    ParseError,
+    build_grid_table,
+    is_app_watermark,
+)
 from app.redaction import tables as table_tools
 
-PARSER_VERSION = "pdf-1"
+PARSER_VERSION = "pdf-2"
 TEXT_PAGE_MIN_CHARS = 20  # SPEC 8.5，去掉空白后的字符数
 
 MSG_CORRUPT = "PDF 文件无法读取，可能已损坏或已加密"
@@ -189,16 +198,500 @@ def _merge_blocks(lines: list[dict]) -> list[tuple[str, list[float]]]:
 
 
 _TEXT_STRATEGY = {"vertical_strategy": "text", "horizontal_strategy": "text"}
+WORD_MERGE_X = 3.5  # 无线框信息表词块水平合并阈值（pt，V38-P-01 实测建议 ≤ 3.5 pt）
+_PAREN_SUFFIX = re.compile(r"[（(][^）)]{0,16}[）)]")
+_SENTENCE_PUNCT = re.compile(r"[。；;？?！!]")
+_DATE_LIKE = re.compile(r"(?:19|20)\d{2}[-/.年]\d{1,2}")
 
 
-def _text_tables(page) -> list:
-    """受限 text 兜底（V34-D-03）：无线框的报价表。只取表头行（前 5 行内，含单价 / 数量 / 金额 / 合计中的两类）到数据结束的行，
-    且至少 3 列各有 2 个以上纯数字单元格；不满足的整张丢弃，避免把普通正文切成单元格。"""
+@dataclass
+class PdfTableCell:
+    row: int  # 1-based
+    col: int  # 1-based
+    row_span: int
+    col_span: int
+    text: str
+    bbox: list[float]
+
+
+@dataclass
+class PdfTable:
+    bbox: tuple[float, float, float, float]
+    row_count: int
+    column_count: int
+    cells: list[PdfTableCell]
+
+    def to_grid_table(self, loc: str) -> DocxGridTable:
+        """导出 version=1 逻辑网格表（供 V38-G-01 复用；空主格保留格位，被合并子格指向左上主格）。"""
+        return build_grid_table(
+            loc,
+            self.row_count,
+            self.column_count,
+            [(c.row, c.col, c.row_span, c.col_span) for c in self.cells],
+        )
+
+
+def _cluster_coords(values: list[float], tol: float = 1.5) -> list[float]:
+    if not values:
+        return []
+    ordered = sorted(values)
+    groups: list[list[float]] = [[ordered[0]]]
+    for v in ordered[1:]:
+        if v - groups[-1][-1] <= tol:
+            groups[-1].append(v)
+        else:
+            groups.append([v])
+    return [sum(g) / len(g) for g in groups]
+
+
+def _nearest_idx(coords: list[float], target: float) -> int:
+    return min(range(len(coords)), key=lambda i: abs(coords[i] - target))
+
+
+def _same_bbox(a, b, tol: float = 1.0) -> bool:
+    if a is None or b is None:
+        return False
+    return all(abs(x - y) <= tol for x, y in zip(a, b))
+
+
+def _extract_table_spans(table) -> PdfTable:
+    """从 pdfplumber Table 同步计算每格的 row_span / col_span（V38-S-02）。
+
+    空主格保留格位；被合并覆盖的 None（或重复同 bbox）子格归属左上主格，不重复产出。
+    """
+    raw_rows = table.extract() or []
+    nrows = len(table.rows)
+    ncols = max((len(r.cells) for r in table.rows), default=0)
+    if nrows == 0 or ncols == 0:
+        return PdfTable(bbox=tuple(table.bbox), row_count=0, column_count=0, cells=[])
+
+    all_xs = [v for r in table.rows for c in r.cells if c is not None for v in (c[0], c[2])]
+    all_ys = [v for r in table.rows for c in r.cells if c is not None for v in (c[1], c[3])]
+    xs = _cluster_coords(all_xs, tol=1.5)
+    ys = _cluster_coords(all_ys, tol=1.5)
+
+    col_x0: list[float | None] = []
+    for j in range(ncols):
+        vals = [r.cells[j][0] for r in table.rows if j < len(r.cells) and r.cells[j] is not None]
+        col_x0.append(min(vals) if vals else (xs[j] if len(xs) == ncols + 1 else None))
+    row_y0: list[float | None] = []
+    for i in range(nrows):
+        vals = [c[1] for c in table.rows[i].cells if c is not None]
+        row_y0.append(min(vals) if vals else (ys[i] if len(ys) == nrows + 1 else None))
+
+    covered: set[tuple[int, int]] = set()
+    out_cells: list[PdfTableCell] = []
+    for i, row in enumerate(table.rows):
+        for j, cell_bbox in enumerate(row.cells):
+            if cell_bbox is None or (i, j) in covered:
+                continue
+            x0, top, x1, bottom = cell_bbox
+            if len(xs) == ncols + 1:
+                col_span = max(1, min(ncols - j, _nearest_idx(xs, x1) - j))
+            else:
+                col_span = 1
+                for k in range(j + 1, ncols):
+                    if col_x0[k] is not None and col_x0[k] < x1 - 1.5:
+                        col_span += 1
+                    else:
+                        break
+            # 不覆盖同行中独立非空单元格
+            for cc in range(j + 1, min(ncols, j + col_span)):
+                other = row.cells[cc] if cc < len(row.cells) else None
+                if other is not None and not _same_bbox(other, cell_bbox):
+                    col_span = cc - j
+                    break
+
+            if len(ys) == nrows + 1:
+                row_span = max(1, min(nrows - i, _nearest_idx(ys, bottom) - i))
+            else:
+                row_span = 1
+                for r in range(i + 1, nrows):
+                    if row_y0[r] is not None and row_y0[r] < bottom - 1.5:
+                        row_span += 1
+                    else:
+                        break
+            # 不覆盖下方独立非空单元格
+            for rr in range(i + 1, min(nrows, i + row_span)):
+                conflict = False
+                for cc in range(j, min(len(table.rows[rr].cells), j + col_span)):
+                    other = table.rows[rr].cells[cc]
+                    if other is not None and not _same_bbox(other, cell_bbox):
+                        conflict = True
+                        break
+                if conflict:
+                    row_span = rr - i
+                    break
+
+            for rr in range(i, i + row_span):
+                for cc in range(j, j + col_span):
+                    covered.add((rr, cc))
+
+            raw_text = raw_rows[i][j] if i < len(raw_rows) and j < len(raw_rows[i]) else ""
+            text = _WS.sub(" ", raw_text or "").strip()
+            out_cells.append(
+                PdfTableCell(
+                    row=i + 1,
+                    col=j + 1,
+                    row_span=row_span,
+                    col_span=col_span,
+                    text=text,
+                    bbox=[round(x0, 2), round(top, 2), round(x1, 2), round(bottom, 2)],
+                )
+            )
+    return PdfTable(bbox=tuple(table.bbox), row_count=nrows, column_count=ncols, cells=out_cells)
+
+
+def _known_info_header(text: str) -> bool:
+    """复用 redaction/tables.py 已知表头词表判断是否为信息表列名。"""
+    s = _WS.sub("", text or "").rstrip(":：")
+    if not s or len(s) > 18 or table_tools._numeric_cell(s) or _SENTENCE_PUNCT.search(s):
+        return False
+    if (table_tools.header_kind(s) or table_tools.information_category(s)
+            or s in table_tools._OTHER_COLUMNS or table_tools._UNIT_HEADER.fullmatch(s)):
+        return True
+    core = _PAREN_SUFFIX.sub("", s).rstrip(":：")
+    if not core or core == s:
+        return False
+    return bool(table_tools.header_kind(core) or table_tools.information_category(core)
+                or core in table_tools._OTHER_COLUMNS or table_tools._UNIT_HEADER.fullmatch(core))
+
+
+def _visual_lines_for_info(page) -> list[list[list]]:
+    """按 ≤ 3.5 pt 词块合并阈值构建视觉行，每行是按 x0 排序的段列表 [x0, top, x1, bottom, text]。"""
+    words = page.extract_words(x_tolerance=3.0, y_tolerance=3.0, keep_blank_chars=False) or []
+    words = [w for w in words if (w.get("text") or "").strip()]
+    if not words:
+        return []
+    words.sort(key=lambda w: ((w["top"] + w["bottom"]) / 2, w["x0"]))
+    rows: list[list[dict]] = []
+    for w in words:
+        cy = (w["top"] + w["bottom"]) / 2
+        h = max(1.0, w["bottom"] - w["top"])
+        placed = False
+        for row in reversed(rows[-3:]):
+            r_top = min(x["top"] for x in row)
+            r_bot = max(x["bottom"] for x in row)
+            r_cy = (r_top + r_bot) / 2
+            r_h = max(1.0, r_bot - r_top)
+            overlap = min(w["bottom"], r_bot) - max(w["top"], r_top)
+            if abs(cy - r_cy) <= 0.5 * max(h, r_h) or overlap >= 0.4 * min(h, r_h):
+                row.append(w)
+                placed = True
+                break
+        if not placed:
+            rows.append([w])
+    rows.sort(key=lambda r: min(w["top"] for w in r))
+    vlines: list[list[list]] = []
+    for row in rows:
+        row.sort(key=lambda w: w["x0"])
+        segs: list[list] = []
+        for w in row:
+            txt = _WS.sub(" ", w["text"]).strip()
+            if segs and w["x0"] - segs[-1][2] <= WORD_MERGE_X:
+                segs[-1][2] = max(segs[-1][2], float(w["x1"]))
+                segs[-1][1] = min(segs[-1][1], float(w["top"]))
+                segs[-1][3] = max(segs[-1][3], float(w["bottom"]))
+                segs[-1][4] = _join([segs[-1][4], txt])
+            else:
+                segs.append([float(w["x0"]), float(w["top"]), float(w["x1"]), float(w["bottom"]), txt])
+        if segs:
+            vlines.append(segs)
+    return vlines
+
+
+def _is_info_header_segs(segs: list[list]) -> bool:
+    if len(segs) < 3:
+        return False
+    full_text = " ".join(s[4] for s in segs)
+    if manual_clause_no(full_text) is not None or _SENTENCE_PUNCT.search(full_text):
+        return False
+    if any(table_tools._numeric_cell(s[4]) or len(_WS.sub("", s[4])) > 18 for s in segs):
+        return False
+    known = sum(1 for s in segs if _known_info_header(s[4]))
+    return known >= 2 and (known >= 3 or known / len(segs) >= 0.4)
+
+
+def _merge_header_rows(row1: list[list], row2: list[list]) -> list[list] | None:
+    """尝试把两行折行表头按 X 重叠合并为单行表头段列表。"""
+    if not row1 or not row2:
+        return None
+    full2 = " ".join(s[4] for s in row2)
+    if manual_clause_no(full2) is not None or _SENTENCE_PUNCT.search(full2):
+        return None
+    if any(table_tools._numeric_cell(s[4]) or _DATE_LIKE.search(s[4]) for s in row2):
+        return None
+    merged = [list(s) for s in row1]
+    for s2 in row2:
+        cx2 = (s2[0] + s2[2]) / 2
+        best_idx = None
+        best_score = -1.0
+        for idx, m in enumerate(merged):
+            ov = min(m[2], s2[2]) - max(m[0], s2[0])
+            if ov > 0:
+                if ov > best_score:
+                    best_score, best_idx = ov, idx
+            else:
+                dist = abs(cx2 - (m[0] + m[2]) / 2)
+                if dist <= max(18.0, (m[2] - m[0]) * 0.8) and best_score < 0:
+                    best_idx = idx
+        if best_idx is not None:
+            m = merged[best_idx]
+            m[0] = min(m[0], s2[0])
+            m[1] = min(m[1], s2[1])
+            m[2] = max(m[2], s2[2])
+            m[3] = max(m[3], s2[3])
+            m[4] = _join([m[4], s2[4]])
+        else:
+            merged.append(list(s2))
+    merged.sort(key=lambda s: s[0])
+    # 合并后列区间不能严重重叠
+    for a, b in zip(merged, merged[1:]):
+        if a[2] - b[0] > 4.0:
+            return None
+    return merged
+
+
+def _assign_seg_col(seg: list, col_ranges: list[list[float]]) -> int:
+    """将词段映射到最匹配的列索引。"""
+    ncols = len(col_ranges)
+    mids = [(col_ranges[k][1] + col_ranges[k + 1][0]) / 2 for k in range(ncols - 1)]
+    sx0, sx1 = seg[0], seg[2]
+    scx = (sx0 + sx1) / 2
+    best_col, best_ov = 0, -1.0
+    for k in range(ncols):
+        left = float("-inf") if k == 0 else mids[k - 1]
+        right = float("inf") if k == ncols - 1 else mids[k]
+        ov = min(sx1, right) - max(sx0, left)
+        if ov > best_ov:
+            best_ov, best_col = ov, k
+    if best_ov > 0:
+        return best_col
+    for k, mid in enumerate(mids):
+        if scx < mid:
+            return k
+    return ncols - 1
+
+
+def _info_text_tables(page, occupied_boxes: list[tuple[float, float, float, float]]) -> list[PdfTable]:
+    """无线框信息表兜底（V38-S-02）：复用已知表头词表，支持两行折行表头与首列空缺续行归并。"""
+    vlines = _visual_lines_for_info(page)
+    if len(vlines) < 3:
+        return []
+    page_w = float(page.width)
+    # 过滤掉已落入报价表区域的视觉行
+    if occupied_boxes:
+        def _line_in_occ(segs):
+            x0 = min(s[0] for s in segs)
+            top = min(s[1] for s in segs)
+            x1 = max(s[2] for s in segs)
+            bot = max(s[3] for s in segs)
+            cx, cy = (x0 + x1) / 2, (top + bot) / 2
+            return any(b[0] <= cx <= b[2] and b[1] <= cy <= b[3] for b in occupied_boxes)
+        vlines = [ln for ln in vlines if not _line_in_occ(ln)]
+    if len(vlines) < 3:
+        return []
+
+    heights = [max(s[3] for s in ln) - min(s[1] for s in ln) for ln in vlines]
+    med_h = sorted(heights)[len(heights) // 2] if heights else 10.0
+
+    tables: list[PdfTable] = []
+    i = 0
+    while i < len(vlines) - 2:
+        segs1 = vlines[i]
+        header_segs = None
+        body_start = i + 1
+
+        single_ok = _is_info_header_segs(segs1)
+        if i + 1 < len(vlines):
+            gap12 = min(s[1] for s in vlines[i + 1]) - max(s[3] for s in segs1)
+            if gap12 <= max(6.0, 1.3 * med_h):
+                merged = _merge_header_rows(segs1, vlines[i + 1])
+                if merged and _is_info_header_segs(merged):
+                    known1 = sum(1 for s in segs1 if _known_info_header(s[4]))
+                    known_m = sum(1 for s in merged if _known_info_header(s[4]))
+                    if not single_ok or (len(vlines[i + 1]) <= len(segs1) and known_m >= known1):
+                        header_segs = merged
+                        body_start = i + 2
+                elif merged and not single_ok and i + 2 < len(vlines):
+                    gap23 = min(s[1] for s in vlines[i + 2]) - max(s[3] for s in vlines[i + 1])
+                    if gap23 <= max(6.0, 1.3 * med_h):
+                        merged3 = _merge_header_rows(merged, vlines[i + 2])
+                        if merged3 and _is_info_header_segs(merged3):
+                            header_segs = merged3
+                            body_start = i + 3
+        if header_segs is None and single_ok:
+            header_segs = [list(s) for s in segs1]
+
+        if header_segs is None:
+            i += 1
+            continue
+
+        # 吸收表头后紧邻的 1~2 行折行表头续行（如某列文字折成 2~3 行，避免触发 sparse 截断）
+        for _ in range(2):
+            if body_start >= len(vlines):
+                break
+            nxt = vlines[body_start]
+            gap_h = min(s[1] for s in nxt) - max(s[3] for s in header_segs)
+            if gap_h > max(6.0, 1.3 * med_h) or len(nxt) >= len(header_segs):
+                break
+            merged_nxt = _merge_header_rows(header_segs, nxt)
+            if merged_nxt and len(merged_nxt) == len(header_segs) and _is_info_header_segs(merged_nxt):
+                header_segs = merged_nxt
+                body_start += 1
+            else:
+                break
+
+        ncols = len(header_segs)
+        col_ranges = [[s[0], s[2]] for s in header_segs]
+        data_rows: list[list[list | None]] = []  # 每行为 ncols 个 [x0, top, x1, bottom, text] 或 None
+        sparse = 0
+        last_bot = max(s[3] for s in header_segs)
+        total_segs = 0
+        aligned_segs = 0
+        j = body_start
+        while j < len(vlines):
+            segs = vlines[j]
+            line_top = min(s[1] for s in segs)
+            line_bot = max(s[3] for s in segs)
+            line_gap = line_top - last_bot
+            if line_gap > max(40.0, 3.8 * med_h):
+                break
+            line_w = max(s[2] for s in segs) - min(s[0] for s in segs)
+            # 宽段落（单格且超过页面宽度 55%）或单格叙述行判定
+            is_wide_para = len(segs) == 1 and (line_w > page_w * 0.55 or len(_WS.sub("", segs[0][4])) > 28)
+            if is_wide_para:
+                sparse += 1
+                if sparse >= 2:
+                    break
+                j += 1
+                continue
+
+            # 如果当前行恰好等于表头列数且分布合理，允许平滑扩展列槽范围（不重叠）
+            if len(segs) == ncols:
+                can_expand = True
+                for k in range(ncols - 1):
+                    if segs[k][2] >= segs[k + 1][0]:
+                        can_expand = False
+                        break
+                if can_expand:
+                    for k in range(ncols):
+                        if k == 0 or segs[k][0] > col_ranges[k - 1][1]:
+                            col_ranges[k][0] = min(col_ranges[k][0], segs[k][0])
+                        if k == ncols - 1 or segs[k][2] < col_ranges[k + 1][0]:
+                            col_ranges[k][1] = max(col_ranges[k][1], segs[k][2])
+
+            mapped: list[list | None] = [None] * ncols
+            row_aligned = 0
+            for seg in segs:
+                col = _assign_seg_col(seg, col_ranges)
+                # 检查是否与该列槽存在合理对齐（中心或边界不剧烈偏离）
+                c_left, c_right = col_ranges[col]
+                if seg[2] >= c_left - 25.0 and seg[0] <= c_right + 25.0:
+                    row_aligned += 1
+                if mapped[col] is None:
+                    mapped[col] = list(seg)
+                else:
+                    m = mapped[col]
+                    m[0] = min(m[0], seg[0])
+                    m[1] = min(m[1], seg[1])
+                    m[2] = max(m[2], seg[2])
+                    m[3] = max(m[3], seg[3])
+                    m[4] = _join([m[4], seg[4]])
+
+            filled = [k for k, cell in enumerate(mapped) if cell is not None]
+            # 首列空缺续行归并
+            if data_rows and 0 not in filled and 1 <= len(filled) < ncols and (
+                len(filled) <= 2 or line_gap <= max(8.0, 1.3 * med_h)
+            ):
+                prev = data_rows[-1]
+                for k in filled:
+                    cell = mapped[k]
+                    if prev[k] is None:
+                        prev[k] = cell
+                    else:
+                        p = prev[k]
+                        p[0] = min(p[0], cell[0])
+                        p[1] = min(p[1], cell[1])
+                        p[2] = max(p[2], cell[2])
+                        p[3] = max(p[3], cell[3])
+                        p[4] = _join([p[4], cell[4]])
+                total_segs += len(segs)
+                aligned_segs += row_aligned
+                last_bot = line_bot
+                sparse = 0
+                j += 1
+                continue
+
+            if len(filled) >= 3:
+                data_rows.append(mapped)
+                total_segs += len(segs)
+                aligned_segs += row_aligned
+                last_bot = line_bot
+                sparse = 0
+            elif len(filled) == 2 and data_rows and line_gap <= max(10.0, 1.5 * med_h):
+                # 偶发缺列的稀疏数据行，先记录但不重置多列门槛
+                data_rows.append(mapped)
+                total_segs += len(segs)
+                aligned_segs += row_aligned
+                last_bot = line_bot
+                sparse = 0
+            else:
+                sparse += 1
+                if sparse >= 2:
+                    break
+            j += 1
+
+        # 验收门槛：后续连续 ≥ 2 行每行 ≥ 3 列稳定对齐
+        dense_run = max_run = 0
+        for row in data_rows:
+            if sum(1 for c in row if c is not None) >= 3:
+                dense_run += 1
+                max_run = max(max_run, dense_run)
+            else:
+                dense_run = 0
+        align_ratio = aligned_segs / max(1, total_segs)
+        if max_run >= 2 and align_ratio >= 0.8:
+            all_rows: list[list[list | None]] = [header_segs] + data_rows
+            all_boxes = [c for r in all_rows for c in r if c is not None]
+            bbox = (
+                min(b[0] for b in all_boxes),
+                min(b[1] for b in all_boxes),
+                max(b[2] for b in all_boxes),
+                max(b[3] for b in all_boxes),
+            )
+            cells: list[PdfTableCell] = []
+            for r_idx, row in enumerate(all_rows, start=1):
+                for c_idx, cell in enumerate(row, start=1):
+                    if cell is None:
+                        continue
+                    cells.append(
+                        PdfTableCell(
+                            row=r_idx,
+                            col=c_idx,
+                            row_span=1,
+                            col_span=1,
+                            text=cell[4],
+                            bbox=[round(cell[0], 2), round(cell[1], 2), round(cell[2], 2), round(cell[3], 2)],
+                        )
+                    )
+            tables.append(PdfTable(bbox=bbox, row_count=len(all_rows), column_count=ncols, cells=cells))
+            i = j
+        else:
+            i += 1
+    return tables
+
+
+def _text_tables(page) -> list[PdfTable]:
+    """受限 text 兜底（V34-D-03 + V38-S-02）：
+    1. 无线框报价表：前 5 行内含单价/数量/金额/合计两类表头，且 ≥3 列各有 ≥2 个纯数字单元格；
+    2. 无线框信息表：复用 redaction/tables.py 已知表头词表，表头无纯数字，后续连续 ≥2 行每行 ≥3 列稳定对齐。
+    不满足条件的整张丢弃，避免把普通正文切成单元格。"""
+    out: list[PdfTable] = []
     try:
         found = page.find_tables(_TEXT_STRATEGY)
     except Exception:  # noqa: BLE001 —— 兜底失败不影响原有解析
-        return []
-    out = []
+        found = []
     for t in found:
         texts = [[_WS.sub(" ", c or "").strip() for c in row] for row in t.extract()]
         cells = [row.cells for row in t.rows]
@@ -223,22 +716,117 @@ def _text_tables(page) -> list:
         boxes = [b for i in keep for b in cells[i] if b is not None]
         bbox = (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes))
         rows = [texts[i] for i in keep]
-        out.append(SimpleNamespace(bbox=bbox, extract=lambda rows=rows: rows,
-                                   rows=[SimpleNamespace(cells=cells[i]) for i in keep]))
+        fake = SimpleNamespace(bbox=bbox, extract=lambda rows=rows: rows,
+                               rows=[SimpleNamespace(cells=cells[i]) for i in keep])
+        out.append(_extract_table_spans(fake))
+
+    try:
+        info_tables = _info_text_tables(page, [t.bbox for t in out])
+    except Exception:  # noqa: BLE001
+        info_tables = []
+    out.extend(info_tables)
+    out.sort(key=lambda t: t.bbox[1])
     return out
 
 
-def _parse_text_page(page, page_no: int, file_seq: int, nodes: list[ParsedNode]):
-    tables = page.find_tables() or _text_tables(page)
-    items: list[tuple[float, str, object]] = []  # (top, 类型, 内容)
+def extract_page_tables(page) -> list[PdfTable]:
+    """提取文字页表格（线框表优先并计算 row_span/col_span，无线框时走受限 text 兜底）。"""
+    ruled = page.find_tables()
+    if ruled:
+        return [_extract_table_spans(t) for t in ruled]
+    return _text_tables(page)
 
-    for t in tables:
-        items.append((t.bbox[1], "table", t))
+
+def _column_lines_for_text_page(page, table_boxes: list[tuple[float, float, float, float]]) -> list[dict]:
+    """按词块构建不跨大栏缝合并的行（供双栏 XY-Cut 检测；非双栏页回退 extract_text_lines）。"""
+    words = page.extract_words(x_tolerance=3.0, y_tolerance=3.0, keep_blank_chars=False) or []
+    words = [w for w in words if (w.get("text") or "").strip() and not any(_in_bbox(w, b) for b in table_boxes)]
+    if not words:
+        return []
+    words.sort(key=lambda w: ((w["top"] + w["bottom"]) / 2, w["x0"]))
+    rows: list[list[dict]] = []
+    for w in words:
+        cy = (w["top"] + w["bottom"]) / 2
+        h = max(1.0, w["bottom"] - w["top"])
+        placed = False
+        for row in reversed(rows[-3:]):
+            r_top = min(x["top"] for x in row)
+            r_bot = max(x["bottom"] for x in row)
+            r_cy = (r_top + r_bot) / 2
+            r_h = max(1.0, r_bot - r_top)
+            overlap = min(w["bottom"], r_bot) - max(w["top"], r_top)
+            if abs(cy - r_cy) <= 0.5 * max(h, r_h) or overlap >= 0.4 * min(h, r_h):
+                row.append(w)
+                placed = True
+                break
+        if not placed:
+            rows.append([w])
+    out: list[dict] = []
+    for row in rows:
+        row.sort(key=lambda w: w["x0"])
+        h = max(1.0, max(w["bottom"] for w in row) - min(w["top"] for w in row))
+        gap_limit = max(12.0, 1.1 * h)
+        segs: list[dict] = []
+        for w in row:
+            txt = _WS.sub(" ", w["text"]).strip()
+            if segs and w["x0"] - segs[-1]["x1"] <= gap_limit:
+                segs[-1]["x1"] = max(segs[-1]["x1"], float(w["x1"]))
+                segs[-1]["top"] = min(segs[-1]["top"], float(w["top"]))
+                segs[-1]["bottom"] = max(segs[-1]["bottom"], float(w["bottom"]))
+                segs[-1]["text"] = _join([segs[-1]["text"], txt])
+            else:
+                segs.append({
+                    "x0": float(w["x0"]),
+                    "top": float(w["top"]),
+                    "x1": float(w["x1"]),
+                    "bottom": float(w["bottom"]),
+                    "text": txt,
+                })
+        out.extend(segs)
+    return out
+
+
+def _section_of_box(bbox, body_top: float, body_bot: float, split_x: float) -> int:
+    cx = (bbox[0] + bbox[2]) / 2
+    if bbox[3] <= body_top + 2.0:
+        return 0
+    if bbox[1] >= body_bot - 2.0:
+        return 3
+    return 1 if cx < split_x else 2
+
+
+def _parse_text_page(page, page_no: int, file_seq: int, nodes: list[ParsedNode]):
+    tables = extract_page_tables(page)
+    items: list[tuple[tuple[int, float], str, object]] = []  # ((section, top), 类型, 内容)
     table_boxes = [t.bbox for t in tables]
-    lines = [ln for ln in page.extract_text_lines() if ln["text"].strip() and not any(_in_bbox(ln, b) for b in table_boxes)]
-    for text, bbox in _merge_blocks(lines):
-        if not is_app_watermark(text):
-            items.append((bbox[1], "block", (text, bbox)))
+
+    col_lines = _column_lines_for_text_page(page, table_boxes)
+    split = ocr.split_two_columns(
+        col_lines,
+        float(page.width),
+        float(page.height),
+        get_bbox=lambda d: [d["x0"], d["top"], d["x1"], d["bottom"]],
+        get_text=lambda d: d["text"],
+    )
+    if split is not None:
+        top_lns, left_lns, right_lns, bot_lns, split_x = split
+        body_lns = left_lns + right_lns
+        body_top = min(ln["top"] for ln in body_lns)
+        body_bot = max(ln["bottom"] for ln in body_lns)
+        for t in tables:
+            sec = _section_of_box(t.bbox, body_top, body_bot, split_x)
+            items.append(((sec, t.bbox[1]), "table", t))
+        for sec, group in ((0, top_lns), (1, left_lns), (2, right_lns), (3, bot_lns)):
+            for text, bbox in _merge_blocks(group):
+                if not is_app_watermark(text):
+                    items.append(((sec, bbox[1]), "block", (text, bbox)))
+    else:
+        for t in tables:
+            items.append(((0, t.bbox[1]), "table", t))
+        lines = [ln for ln in page.extract_text_lines() if ln["text"].strip() and not any(_in_bbox(ln, b) for b in table_boxes)]
+        for text, bbox in _merge_blocks(lines):
+            if not is_app_watermark(text):
+                items.append(((0, bbox[1]), "block", (text, bbox)))
 
     items.sort(key=lambda it: it[0])
     block_no = table_no = 0
@@ -254,21 +842,16 @@ def _parse_text_page(page, page_no: int, file_seq: int, nodes: list[ParsedNode])
             )
         else:
             table_no += 1
-            rows = content.extract()
-            for i, row in enumerate(content.rows):
-                for j, cell_bbox in enumerate(row.cells):
-                    if cell_bbox is None:
-                        continue
-                    text = _WS.sub(" ", (rows[i][j] or "")).strip()
-                    if not text:
-                        continue
-                    nodes.append(
-                        ParsedNode(
-                            loc=f"F{file_seq}-PG{page_no}-T{table_no}-R{i + 1}-C{j + 1}", ord=len(nodes) + 1,
-                            kind="table_cell", part="body", text=text, page=page_no,
-                            bbox=[round(cell_bbox[0], 2), round(cell_bbox[1], 2), round(cell_bbox[2], 2), round(cell_bbox[3], 2)],
-                        )
+            for cell in content.cells:
+                if not cell.text:
+                    continue
+                nodes.append(
+                    ParsedNode(
+                        loc=f"F{file_seq}-PG{page_no}-T{table_no}-R{cell.row}-C{cell.col}", ord=len(nodes) + 1,
+                        kind="table_cell", part="body", text=cell.text, page=page_no,
+                        bbox=cell.bbox,
                     )
+                )
 
 
 RUNNING_BAND = 0.08  # 页眉 / 页脚带：页顶、页底各 8%
@@ -362,11 +945,29 @@ def _parse_scanned_page(pdfium_doc, page_no: int, file_seq: int, nodes: list[Par
     rest = [ln for i, ln in enumerate(lines) if i not in used]
     first_no = max((int(n.loc.rsplit('-B', 1)[1]) for n in existing if re.search(r'-B\d+$', n.loc)), default=0) + 1
     table_no = max((int(m[1]) for n in existing if (m := re.search(r'-T(\d+)-R\d+-C\d+$', n.loc))), default=0)
-    items = [(t.top, "table", t) for t in tables]
-    for block in ocr.merge_lines(rest):
-        text, bbox, conf = ocr.block_of(block)
-        if not overlaps(bbox) and not is_app_watermark(text):
-            items.append((bbox[1], "block", (text, bbox, conf)))
+    page_w, page_h = img.width / scale, img.height / scale
+    split = ocr.split_two_columns(rest, page_w, page_h)
+    items: list[tuple[tuple[int, float], str, object]] = []
+    if split is not None:
+        top_lns, left_lns, right_lns, bot_lns, split_x = split
+        body_lns = left_lns + right_lns
+        body_top = min(ln.bbox[1] for ln in body_lns)
+        body_bot = max(ln.bbox[3] for ln in body_lns)
+        for t in tables:
+            t_box = t.bbox if t.bbox else [0.0, t.top, page_w, t.top]
+            sec = _section_of_box(t_box, body_top, body_bot, split_x)
+            items.append(((sec, t.top), "table", t))
+        for sec, group in ((0, top_lns), (1, left_lns), (2, right_lns), (3, bot_lns)):
+            for block in ocr.merge_lines(group):
+                text, bbox, conf = ocr.block_of(block)
+                if not overlaps(bbox) and not is_app_watermark(text):
+                    items.append(((sec, bbox[1]), "block", (text, bbox, conf)))
+    else:
+        items = [((0, t.top), "table", t) for t in tables]
+        for block in ocr.merge_lines(rest):
+            text, bbox, conf = ocr.block_of(block)
+            if not overlaps(bbox) and not is_app_watermark(text):
+                items.append(((0, bbox[1]), "block", (text, bbox, conf)))
     items.sort(key=lambda it: it[0])
     confs: list[float] = []
     block_no = first_no - 1
@@ -392,6 +993,12 @@ def _parse_scanned_page(pdfium_doc, page_no: int, file_seq: int, nodes: list[Par
                 )
             )
     return confs
+
+
+def page_heights(data: bytes, *, password: str | None = None, max_pages: int | None = None) -> dict[int, float]:
+    """返回 PDF 全部页面的显示高度 {页码(1-based): height}，供延后 OCR 补跑 _mark_running。"""
+    with _open(data, password, max_pages) as pdf:
+        return {i: float(p.height) for i, p in enumerate(pdf.pages, start=1)}
 
 
 def ocr_pages(data: bytes, file_seq: int, pages: list[int], existing: list[ParsedNode], *, password: str | None = None):

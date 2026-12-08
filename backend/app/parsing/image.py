@@ -14,7 +14,7 @@ from app.parsing import ocr, ocr_table
 from app.parsing.docx import manual_clause_no
 from app.parsing.model import LOW_OCR_CONF, ParsedFile, ParsedNode, ParseError, is_app_watermark
 
-PARSER_VERSION = "image-1"
+PARSER_VERSION = "image-2"
 MAX_OCR_SIDE = 4000  # 长边超过时先等比缩小再识别
 
 MSG_UNREADABLE = "图片无法读取"
@@ -52,8 +52,25 @@ def ocr_nodes(img: Image.Image, prefix: str, page: int | None) -> tuple[list[Par
         for ln in lines:
             ln.bbox = [round(v / ratio, 2) for v in ln.bbox]
     rest = ocr.clean_lines([ln for i, ln in enumerate(lines) if i not in used], LOW_OCR_CONF)
-    items = [(t.top, "table", t) for t in tables]
-    items += [(b[1][1], "block", b) for b in map(ocr.block_of, ocr.merge_lines(rest)) if not is_app_watermark(b[0])]
+    split = ocr.split_two_columns(rest, float(width), float(height))
+    items: list[tuple[tuple[int, float], str, object]] = []
+    if split is not None:
+        top_lns, left_lns, right_lns, bot_lns, split_x = split
+        body_lns = left_lns + right_lns
+        body_top = min(ln.bbox[1] for ln in body_lns)
+        body_bot = max(ln.bbox[3] for ln in body_lns)
+        for t in tables:
+            t_box = t.bbox if t.bbox else [0.0, t.top, float(width), t.top]
+            cx = (t_box[0] + t_box[2]) / 2
+            sec = 0 if t_box[3] <= body_top + 2.0 else 3 if t_box[1] >= body_bot - 2.0 else (1 if cx < split_x else 2)
+            items.append(((sec, t.top), "table", t))
+        for sec, group in ((0, top_lns), (1, left_lns), (2, right_lns), (3, bot_lns)):
+            for b in map(ocr.block_of, ocr.merge_lines(group)):
+                if not is_app_watermark(b[0]):
+                    items.append(((sec, b[1][1]), "block", b))
+    else:
+        items = [((0, t.top), "table", t) for t in tables]
+        items += [((0, b[1][1]), "block", b) for b in map(ocr.block_of, ocr.merge_lines(rest)) if not is_app_watermark(b[0])]
     items.sort(key=lambda it: it[0])
 
     nodes: list[ParsedNode] = []

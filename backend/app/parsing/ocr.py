@@ -198,3 +198,138 @@ def block_of(block: list[OcrLine]) -> tuple[str, list[float], float]:
         round(max(b.bbox[2] for b in block), 2), round(max(b.bbox[3] for b in block), 2),
     ]
     return text, bbox, round(min(b.conf for b in block), 4)
+
+
+_COL_MIN_LINES = 4
+_COL_BAND_L = 0.35
+_COL_BAND_R = 0.65
+_SEAM_NOISE_L = 0.48
+_SEAM_NOISE_R = 0.52
+_SIGN_TAIL_KW = re.compile(r"签字|签名|签章|盖章|法定代表|授权代表|委托代理|日期|甲方|乙方|发包人|承包人")
+
+
+def split_two_columns(
+    lines: list,
+    page_width: float,
+    page_height: float,
+    *,
+    get_bbox=None,
+    get_text=None,
+) -> tuple[list, list, list, list, float] | None:
+    """确定性 XY-Cut 栏缝投影（V38-S-02）：检测双栏正文，返回 (跨栏顶行, 左栏行, 右栏行, 跨栏底行, split_x)。
+
+    条件：
+    1. 先过滤中缝（48%–52%）单字印章噪点（仅不阻断栏缝检测，仍保留在对应栏中输出）；
+    2. 页面中部（35%–65%）存在无跨栏文字块穿过的空白带（宽度 ≥ max(6, 1.2% 页宽)）；
+    3. 左右两侧各 ≥ 4 行独立正文且纵向重叠；
+    4. 底部签章左右并排（位于页尾且行数少或为签字栏）保持原顺序，返回 None。
+    """
+    if len(lines) < _COL_MIN_LINES * 2 or page_width <= 0 or page_height <= 0:
+        return None
+    if get_bbox is None:
+        get_bbox = lambda ln: ln.bbox  # noqa: E731
+    if get_text is None:
+        get_text = lambda ln: ln.text  # noqa: E731
+
+    entries = [(ln, get_bbox(ln), re.sub(r"\s+", "", get_text(ln) or "")) for ln in lines]
+    band_l, band_r = page_width * _COL_BAND_L, page_width * _COL_BAND_R
+    seam_l, seam_r = page_width * _SEAM_NOISE_L, page_width * _SEAM_NOISE_R
+
+    def _is_mid_noise(box, txt: str) -> bool:
+        cx = (box[0] + box[2]) / 2
+        return seam_l <= cx <= seam_r and len(txt) <= 1
+
+    clean = [(ln, b, t) for ln, b, t in entries if not _is_mid_noise(b, t)]
+    if len(clean) < _COL_MIN_LINES * 2:
+        return None
+
+    # 初步分离明显跨栏宽行（宽度 > 45% 页宽且跨过中轴 42%–58%，或位于页顶/页底 12% 且落入中部 35%–65%）
+    spanning: list[tuple] = []
+    candidates: list[tuple] = []
+    for item in clean:
+        _ln, b, _t = item
+        w = b[2] - b[0]
+        cy = (b[1] + b[3]) / 2
+        cross_center = b[0] < page_width * 0.42 and b[2] > page_width * 0.58 and w > page_width * 0.45
+        edge_span = (cy <= page_height * 0.12 or cy >= page_height * 0.88) and b[0] < band_r and b[2] > band_l
+        if cross_center or edge_span:
+            spanning.append(item)
+        else:
+            candidates.append(item)
+
+    if len(candidates) < _COL_MIN_LINES * 2:
+        return None
+
+    # 计算候选行在 [band_l, band_r] 内的 X 轴占用区间，找出最大空白带
+    occupied = sorted(
+        (max(band_l, b[0]), min(band_r, b[2]))
+        for _ln, b, _t in candidates
+        if b[2] > band_l and b[0] < band_r
+    )
+    merged_occ: list[list[float]] = []
+    for lo, hi in occupied:
+        if merged_occ and lo <= merged_occ[-1][1]:
+            merged_occ[-1][1] = max(merged_occ[-1][1], hi)
+        else:
+            merged_occ.append([lo, hi])
+
+    gaps: list[tuple[float, float]] = []
+    cursor = band_l
+    for lo, hi in merged_occ:
+        if lo > cursor:
+            gaps.append((cursor, lo))
+        cursor = max(cursor, hi)
+    if band_r > cursor:
+        gaps.append((cursor, band_r))
+
+    min_gap_w = max(6.0, page_width * 0.012)
+    valid_gaps = [g for g in gaps if g[1] - g[0] >= min_gap_w]
+    if not valid_gaps:
+        return None
+
+    # 优先选最宽且靠近页面中轴的空白带
+    gap_l, gap_r = max(valid_gaps, key=lambda g: (g[1] - g[0]) - 0.15 * abs((g[0] + g[1]) / 2 - page_width / 2))
+    split_x = (gap_l + gap_r) / 2
+
+    left_cands = [it for it in candidates if it[1][2] <= split_x]
+    right_cands = [it for it in candidates if it[1][0] >= split_x]
+    if len(left_cands) < _COL_MIN_LINES or len(right_cands) < _COL_MIN_LINES:
+        return None
+
+    l_top, l_bot = min(it[1][1] for it in left_cands), max(it[1][3] for it in left_cands)
+    r_top, r_bot = min(it[1][1] for it in right_cands), max(it[1][3] for it in right_cands)
+    y_ov = min(l_bot, r_bot) - max(l_top, r_top)
+    min_h = min(l_bot - l_top, r_bot - r_top)
+    if y_ov <= 0 or (min_h > 0 and y_ov < 0.25 * min_h):
+        return None
+
+    body_top = min(l_top, r_top)
+    body_bot = max(l_bot, r_bot)
+
+    # 若存在跨栏文字块穿过双栏主体内部，则不构成贯通栏缝
+    for _ln, b, _t in spanning:
+        cy = (b[1] + b[3]) / 2
+        if body_top < cy < body_bot:
+            return None
+
+    # 底部签章左右并排防护：全部位于页尾签字栏区域且行数少或含签字栏特征时保持既有顺序
+    if body_top >= page_height * 0.70:
+        if len(left_cands) < 6 and len(right_cands) < 6:
+            return None
+        sign_hits = sum(1 for _ln, _b, t in left_cands + right_cands if _SIGN_TAIL_KW.search(t))
+        if sign_hits >= 2:
+            return None
+
+    top_lines, left_lines, right_lines, bottom_lines = [], [], [], []
+    for ln, b, _t in entries:
+        cx = (b[0] + b[2]) / 2
+        cy = (b[1] + b[3]) / 2
+        if b[3] <= body_top + 2.0 and (b[0] < split_x < b[2] or cy < body_top):
+            top_lines.append(ln)
+        elif b[1] >= body_bot - 2.0 and (b[0] < split_x < b[2] or cy > body_bot):
+            bottom_lines.append(ln)
+        elif cx < split_x:
+            left_lines.append(ln)
+        else:
+            right_lines.append(ln)
+    return top_lines, left_lines, right_lines, bottom_lines, split_x

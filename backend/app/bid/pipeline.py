@@ -10,6 +10,7 @@ import json
 import logging
 import time
 import uuid
+from types import SimpleNamespace
 
 from sqlalchemy import delete, select, text
 
@@ -212,6 +213,37 @@ def _recheck(db, task_id, *, force=True):
         db.rollback()
 
 
+def _mark_deferred_running(db, file_id, data: bytes, password: str | None) -> int:
+    """延后 OCR 完成后按整份 PDF 页面高度与全部非表格节点补跑 pdf._mark_running（V38-S-02）。"""
+    heights = pdf.page_heights(data, password=password, max_pages=LIMITS["pdf_pages"])
+    if not heights:
+        return 0
+    rows = list(
+        db.scalars(
+            select(DocNode).where(DocNode.file_id == file_id, DocNode.kind.in_(("paragraph", "ocr_block")))
+        )
+    )
+    if not rows:
+        return 0
+    proxies = [
+        SimpleNamespace(
+            page=r.page,
+            kind=r.kind,
+            bbox=r.bbox,
+            text=crypto.decrypt_text(r.text_enc),
+            part=r.part,
+        )
+        for r in rows
+    ]
+    pdf._mark_running(proxies, heights)
+    updated = 0
+    for row, proxy in zip(rows, proxies):
+        if proxy.part in ("header", "footer") and row.part != proxy.part:
+            row.part = proxy.part
+            updated += 1
+    return updated
+
+
 def _ocr_file(db, task_id, file_id, pages):
     """逐页识别一个文件，每页单独提交；文件被移除或重新解析时停下。返回是否写入了新页。"""
     from app.parsing.model import LOW_OCR_CONF, ParsedNode
@@ -265,6 +297,9 @@ def _ocr_file(db, task_id, file_id, pages):
                     warnings += [f"第 {p} 页 OCR 识别置信度低，请核对原件" for p in meta.get("ocr_low", [])[:5]]
                     warnings += [f"第 {p} 页未识别到文字" for p in meta.get("ocr_empty", [])]
                 file.warnings = warnings
+                if not is_docx:
+                    db.flush()
+                    _mark_deferred_running(db, file_id, data, password)
             file.meta_enc = crypto.encrypt_text(json.dumps(meta, ensure_ascii=False, default=str))
             db.commit()
             wrote = True
