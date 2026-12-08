@@ -1,9 +1,9 @@
 """认证接口的入参与出参（SPEC 19.2）。"""
 import uuid
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session as DbSession
 
 from app.db.models import User
@@ -52,6 +52,49 @@ class DeviceOut(BaseModel):
     created_at: datetime
     last_seen_at: datetime
     current: bool
+    client_type: Literal["web", "desktop"] = "web"
+    device_name: Optional[str] = None
+    client_version: Optional[str] = None
+    expires_at: Optional[datetime] = None
+
+
+class DeviceBindCodeOut(BaseModel):
+    bind_code: str
+    expires_in: int = 60
+
+
+class DeviceBindIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    bind_code: str = Field(min_length=16, max_length=128)
+    device_name: str = Field(default="商衡桌面端", min_length=1, max_length=120)
+    client_version: Optional[str] = Field(default=None, max_length=40)
+
+
+class DeviceBindOut(BaseModel):
+    device_session_id: uuid.UUID
+    device_token: str
+    expires_at: datetime
+    user: UserOut
+
+
+class DeviceResumeTicketOut(BaseModel):
+    ticket: str
+    expires_in: int = 60
+    device_session_id: uuid.UUID
+    expires_at: datetime
+
+
+class DeviceResumeIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ticket: str = Field(min_length=16, max_length=128)
+
+
+class DevicePingOut(BaseModel):
+    device_session_id: uuid.UUID
+    expires_at: datetime
+    user: UserOut
 
 
 class NoticeOut(BaseModel):

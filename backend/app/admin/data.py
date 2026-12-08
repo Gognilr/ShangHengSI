@@ -517,3 +517,41 @@ def audit_logs(
                                     target_type=log.target_type, target_id=log.target_id, detail=log.detail,
                                     ip=str(log.ip) if log.ip is not None else None) for log,name in rows],
                      total=total, page=page, page_size=PAGE_SIZE)
+
+
+# ---------------------------------------------------------------- 桌面持久设备会话有效期（V39-A-01）
+
+
+class DesktopSessionSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    days: int = Field(ge=7, le=90)
+
+
+@router.get("/settings/desktop-session", response_model=DesktopSessionSettings, dependencies=[Depends(_data)])
+def get_desktop_session_settings(db: DbSession = Depends(get_db)) -> DesktopSessionSettings:
+    raw = int(get_setting(db, "auth.desktop_session_days") or 30)
+    return DesktopSessionSettings(days=max(7, min(90, raw)))
+
+
+@router.put("/settings/desktop-session", response_model=DesktopSessionSettings, dependencies=[Depends(_data)])
+def put_desktop_session_settings(
+    body: DesktopSessionSettings,
+    request: Request,
+    admin: User = Depends(current_user),
+    db: DbSession = Depends(get_db),
+) -> DesktopSessionSettings:
+    key = "auth.desktop_session_days"
+    if get_setting(db, key) != body.days:
+        set_setting(db, key, body.days, admin.id)
+        audit.record(
+            db,
+            "setting_update",
+            user_id=admin.id,
+            target_type="setting",
+            target_id="desktop_session",
+            detail={"keys": [key], "days": body.days},
+            ip=client_ip(request),
+        )
+    db.commit()
+    return body

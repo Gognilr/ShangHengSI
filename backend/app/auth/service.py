@@ -81,6 +81,7 @@ def change_password(db: DbSession, ctx: AuthContext, old_password: str, new_pass
         raise AppError(422, "PASSWORD_UNCHANGED", "新密码不能与原密码相同")
     user.password_hash = hash_password(new_password)
     user.must_change_password = False
+    # 改密后同步吊销其他浏览器会话及全部旧桌面设备凭据（本端 WebView 会话保留，必要时可重新绑定）
     delete_user_sessions(db, user.id, keep_token_hash=ctx.session.token_hash)
     audit.record(db, "password_change", user_id=user.id, target_type="user", target_id=str(user.id), ip=ip)
     db.commit()

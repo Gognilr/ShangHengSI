@@ -438,3 +438,170 @@ def test_random_password_is_strong():
     passwords = {cli.random_password() for _ in range(50)}
     assert len(passwords) == 50
     assert all(is_strong_password(p) and len(p) == 16 for p in passwords)
+
+
+# ---------------------------------------------------------------- 桌面持久设备会话（V39-A-01）
+
+DEVICE_BIND_CODE = f"{API_PREFIX}/auth/device/bind-code"
+DEVICE_BIND = f"{API_PREFIX}/auth/device/bind"
+DEVICE_RESUME_TICKET = f"{API_PREFIX}/auth/device/resume-ticket"
+DEVICE_RESUME = f"{API_PREFIX}/auth/device/resume"
+DEVICE_PING = f"{API_PREFIX}/auth/device/ping"
+DEVICE_LOGOUT = f"{API_PREFIX}/auth/device/logout"
+DESKTOP_SESSION_SETTING = f"{API_PREFIX}/admin/settings/desktop-session"
+
+
+def _bind_desktop(web_client, csrf, rust_client, device_name="PC-TEST-01", version="3.9.0"):
+    r_code = web_client.post(DEVICE_BIND_CODE, headers={"X-CSRF-Token": csrf})
+    assert r_code.status_code == 200
+    bind_code = r_code.json()["bind_code"]
+    r_bind = rust_client.post(
+        DEVICE_BIND,
+        json={"bind_code": bind_code, "device_name": device_name, "client_version": version},
+    )
+    assert r_bind.status_code == 200
+    return bind_code, r_bind.json()
+
+
+def test_desktop_device_session_issue_config_and_renew(api, login, make_user, db_sessionmaker):
+    from app.db.models import DeviceSession
+
+    make_user("desk_admin", role="admin")
+    admin_c, admin_csrf = login("desk_admin")
+
+    # 系统配置默认 30 天，支持 7–90 天，越界返回 422
+    assert admin_c.get(DESKTOP_SESSION_SETTING).json() == {"days": 30}
+    assert admin_c.put(DESKTOP_SESSION_SETTING, json={"days": 6}, headers={"X-CSRF-Token": admin_csrf}).status_code == 422
+    assert admin_c.put(DESKTOP_SESSION_SETTING, json={"days": 91}, headers={"X-CSRF-Token": admin_csrf}).status_code == 422
+    r_set = admin_c.put(DESKTOP_SESSION_SETTING, json={"days": 45}, headers={"X-CSRF-Token": admin_csrf})
+    assert r_set.status_code == 200 and r_set.json() == {"days": 45}
+
+    make_user("desk_u1")
+    web_c, csrf = login("desk_u1")
+    bind_code, bound = _bind_desktop(web_c, csrf, api, device_name="WIN-OFFICE-01")
+    dev_token = bound["device_token"]
+    dev_id = bound["device_session_id"]
+
+    # bind_code 原子单次消费，重放返回 401
+    assert api.post(DEVICE_BIND, json={"bind_code": bind_code, "device_name": "REPLAY"}).status_code == 401
+
+    # 数据库仅存设备令牌 SHA-256，不存明文，有效期按 45 天计算
+    with db_sessionmaker() as s:
+        ds = s.scalar(select(DeviceSession))
+        days_left = s.scalar(text("SELECT extract(epoch FROM expires_at - now()) / 86400 FROM device_sessions"))
+    assert ds is not None
+    assert ds.token_hash == hashlib.sha256(dev_token.encode()).hexdigest()
+    assert ds.token_hash != dev_token
+    assert 44.9 < float(days_left) <= 45.0
+
+    # Rust 后台 ping 续期设备会话，不影响普通 Web 会话 8 小时上限
+    with db_sessionmaker() as s:
+        s.execute(text("UPDATE device_sessions SET expires_at = now() + interval '5 days'"))
+        s.execute(text("UPDATE sessions SET expires_at = now() + interval '2 hours' WHERE device_session_id IS NOT NULL"))
+        s.commit()
+    r_ping = api.post(DEVICE_PING, headers={"Authorization": f"Bearer {dev_token}"})
+    assert r_ping.status_code == 200
+    assert r_ping.json()["device_session_id"] == dev_id
+    with db_sessionmaker() as s:
+        dev_days = s.scalar(text("SELECT extract(epoch FROM expires_at - now()) / 86400 FROM device_sessions"))
+        web_hours = s.scalar(text("SELECT extract(epoch FROM expires_at - now()) / 3600 FROM sessions WHERE device_session_id IS NOT NULL"))
+    assert 44.9 < float(dev_days) <= 45.0
+    assert float(web_hours) < 2.5
+
+
+def test_desktop_resume_ticket_atomic_once_and_expiry(api, login, make_user, db_sessionmaker):
+    make_user("desk_u2")
+    web_c, csrf = login("desk_u2")
+    _, bound = _bind_desktop(web_c, csrf, api, device_name="WIN-LAPTOP")
+    dev_token = bound["device_token"]
+    dev_id = bound["device_session_id"]
+
+    # 模拟隔夜：WebView2 会话 8 小时过期（401），Rust 设备会话仍有效
+    with db_sessionmaker() as s:
+        s.execute(text("UPDATE sessions SET expires_at = now() - interval '1 minute' WHERE device_session_id IS NOT NULL"))
+        s.commit()
+    assert web_c.get(ME).status_code == 401
+
+    # Rust 换取 60 秒一次性 resume-ticket，WebView2 同源 POST 兑换恢复同一设备会话
+    r_tk = api.post(DEVICE_RESUME_TICKET, headers={"Authorization": f"Bearer {dev_token}"})
+    assert r_tk.status_code == 200
+    ticket = r_tk.json()["ticket"]
+    assert r_tk.json()["expires_in"] == 60
+
+    r_res = web_c.post(DEVICE_RESUME, json={"ticket": ticket})
+    assert r_res.status_code == 200
+    assert "HttpOnly" in r_res.headers["set-cookie"]
+    assert web_c.get(ME).status_code == 200
+
+    # 同一 ticket 第二次消费必须 401（原子单次消费）
+    assert web_c.post(DEVICE_RESUME, json={"ticket": ticket}).status_code == 401
+
+    # 超时票据必须 401
+    r_tk2 = api.post(DEVICE_RESUME_TICKET, headers={"Authorization": f"Bearer {dev_token}"})
+    expired_ticket = r_tk2.json()["ticket"]
+    with db_sessionmaker() as s:
+        s.execute(text("UPDATE device_tickets SET expires_at = now() - interval '1 second'"))
+        s.commit()
+    assert web_c.post(DEVICE_RESUME, json={"ticket": expired_ticket}).status_code == 401
+
+    # 恢复后的会话仍归属同一桌面设备，登录设备列表中仅显示 1 条 desktop 记录
+    devices = web_c.get(f"{API_PREFIX}/auth/sessions").json()
+    assert len(devices) == 1
+    assert devices[0]["id"] == dev_id
+    assert devices[0]["client_type"] == "desktop"
+    assert devices[0]["current"] is True
+
+
+def test_desktop_revocations_invalidate_both_sides(api, login, make_user, db_sessionmaker):
+    # 1) WebView2 侧退出登录 → Rust 设备令牌立即 401
+    make_user("desk_rev1")
+    w1, csrf1 = login("desk_rev1")
+    _, b1 = _bind_desktop(w1, csrf1, api, device_name="PC-1")
+    assert w1.post(LOGOUT, headers={"X-CSRF-Token": csrf1}).status_code == 204
+    assert w1.get(ME).status_code == 401
+    assert api.post(DEVICE_PING, headers={"Authorization": f"Bearer {b1['device_token']}"}).status_code == 401
+
+    # 2) Rust 侧退出登录 → WebView2 会话立即 401
+    make_user("desk_rev2")
+    w2, csrf2 = login("desk_rev2")
+    _, b2 = _bind_desktop(w2, csrf2, api, device_name="PC-2")
+    assert api.post(DEVICE_LOGOUT, headers={"Authorization": f"Bearer {b2['device_token']}"}).status_code == 204
+    assert w2.get(ME).status_code == 401
+    assert api.post(DEVICE_PING, headers={"Authorization": f"Bearer {b2['device_token']}"}).status_code == 401
+
+    # 3) 在浏览器修改密码 → 桌面端 WebView2 与 Rust 两侧均 401
+    make_user("desk_rev3")
+    w3, csrf3 = login("desk_rev3")
+    _, b3 = _bind_desktop(w3, csrf3, api, device_name="PC-3")
+    browser_c, browser_csrf = login("desk_rev3")
+    r_pw = browser_c.post(
+        PASSWORD,
+        json={"old_password": DEFAULT_PASSWORD, "new_password": "NewPass12345"},
+        headers={"X-CSRF-Token": browser_csrf},
+    )
+    assert r_pw.status_code == 204
+    assert w3.get(ME).status_code == 401
+    assert api.post(DEVICE_PING, headers={"Authorization": f"Bearer {b3['device_token']}"}).status_code == 401
+
+    # 4) 在浏览器“登录设备”单端踢出桌面端 → 两侧均 401，且列表清晰区分 desktop 与 web
+    make_user("desk_rev4")
+    w4, csrf4 = login("desk_rev4")
+    _, b4 = _bind_desktop(w4, csrf4, api, device_name="PC-4")
+    b_web, b_web_csrf = login("desk_rev4")
+    dev_list = b_web.get(f"{API_PREFIX}/auth/sessions").json()
+    types = {d["client_type"] for d in dev_list}
+    assert types == {"web", "desktop"}
+    desktop_row = next(d for d in dev_list if d["client_type"] == "desktop")
+    assert b_web.delete(f"{API_PREFIX}/auth/sessions/{desktop_row['id']}", headers={"X-CSRF-Token": b_web_csrf}).status_code == 204
+    assert w4.get(ME).status_code == 401
+    assert api.post(DEVICE_PING, headers={"Authorization": f"Bearer {b4['device_token']}"}).status_code == 401
+
+    # 5) 账号停用 → 两侧均 401
+    u5 = make_user("desk_rev5")
+    w5, csrf5 = login("desk_rev5")
+    _, b5 = _bind_desktop(w5, csrf5, api, device_name="PC-5")
+    with db_sessionmaker() as s:
+        s.execute(text("UPDATE users SET status = 'disabled' WHERE id = :id"), {"id": u5.id})
+        s.commit()
+    assert w5.get(ME).status_code == 401
+    assert api.post(DEVICE_PING, headers={"Authorization": f"Bearer {b5['device_token']}"}).status_code == 401

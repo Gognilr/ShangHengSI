@@ -1,4 +1,4 @@
-"""认证接口：/api/v1/auth/*（SPEC 19.2）；登录设备与新 IP 提醒（V31-U5F 7.2）。"""
+"""认证接口：/api/v1/auth/*（SPEC 19.2）；登录设备、新 IP 提醒与桌面持久设备会话（V31-U5F 7.2、V39-A-01）。"""
 import re
 import uuid
 
@@ -8,23 +8,44 @@ from sqlalchemy.orm import Session as DbSession
 
 from app.admin.alerts import admin_alerts
 from app.audit import service as audit
-from app.config import get_settings
-from app.auth.schemas import DeviceOut, LoginIn, LoginOut, MeOut, NoticeOut, PasswordChangeIn, UserOut
+from app.auth.schemas import (
+    DeviceBindCodeOut,
+    DeviceBindIn,
+    DeviceBindOut,
+    DeviceOut,
+    DevicePingOut,
+    DeviceResumeIn,
+    DeviceResumeTicketOut,
+    LoginIn,
+    LoginOut,
+    MeOut,
+    NoticeOut,
+    PasswordChangeIn,
+    UserOut,
+)
 from app.auth.service import authenticate, change_password
-from app.db.models import Session as UserSession
+from app.config import get_settings
 from app.db.base import utcnow
+from app.db.models import DeviceSession, User
+from app.db.models import Session as UserSession
 from app.db.session import get_db
 from app.security.errors import AppError, NotFoundError
 from app.security.permissions import user_permissions
 from app.security.sessions import (
     SESSION_COOKIE,
     AuthContext,
+    DeviceAuthContext,
     auth_context,
     clear_session_cookie,
     client_ip,
+    consume_device_ticket,
+    delete_device_session,
     delete_session,
     delete_user_sessions,
+    device_auth_context,
+    issue_device_ticket,
     load_session,
+    new_device_session,
     new_session,
     set_session_cookie,
 )
@@ -50,7 +71,11 @@ def login(body: LoginIn, request: Request, response: Response, db: DbSession = D
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
 def logout(ctx: AuthContext = Depends(auth_context), db: DbSession = Depends(get_db)) -> Response:
-    db.delete(ctx.session)
+    if ctx.session.device_session_id is not None:
+        # 桌面端退出：同步吊销设备凭据与关联 WebView2 会话
+        delete_device_session(db, ctx.session.device_session_id)
+    else:
+        db.delete(ctx.session)
     db.commit()
     response = Response(status_code=status.HTTP_204_NO_CONTENT)
     clear_session_cookie(response)
@@ -72,8 +97,187 @@ def password(
     ctx: AuthContext = Depends(auth_context),
     db: DbSession = Depends(get_db),
 ) -> Response:
-    # 改密成功后其他设备全部退出（auth.service.change_password）
+    # 改密成功后其他设备及旧桌面设备凭据全部退出（auth.service.change_password）
     change_password(db, ctx, body.old_password, body.new_password, client_ip(request))
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ---- 桌面持久设备会话与一次性恢复票据（V39-A-01） ----
+
+
+@router.post("/device/bind-code", response_model=DeviceBindCodeOut)
+def create_device_bind_code(
+    ctx: AuthContext = Depends(auth_context),
+    db: DbSession = Depends(get_db),
+) -> DeviceBindCodeOut:
+    """已登录 WebView2 申请 60 秒一次性绑定码，交由 Rust 后台换取设备令牌（令牌绝不经过 JS）。"""
+    if ctx.user.must_change_password:
+        raise AppError(403, "PASSWORD_CHANGE_REQUIRED", "请先修改密码")
+    code = issue_device_ticket(db, purpose="bind", user_id=ctx.user.id, session_id=ctx.session.id)
+    db.commit()
+    return DeviceBindCodeOut(bind_code=code, expires_in=60)
+
+
+@router.post("/device/bind", response_model=DeviceBindOut)
+def bind_device(
+    body: DeviceBindIn,
+    request: Request,
+    db: DbSession = Depends(get_db),
+) -> DeviceBindOut:
+    """Rust 后台凭 60 秒一次性 bind_code 换取持久设备令牌，与原 WebView2 会话绑定为同一逻辑设备。"""
+    ticket = consume_device_ticket(db, body.bind_code, purpose="bind")
+    if ticket is None or ticket.session_id is None:
+        db.commit()
+        raise AppError(401, "INVALID_BIND_CODE", "设备绑定码无效或已过期")
+    user = db.get(User, ticket.user_id)
+    if user is None or user.status != "active":
+        delete_user_sessions(db, ticket.user_id)
+        db.commit()
+        raise AppError(401, "DEVICE_UNAUTHORIZED", "账号已停用或不存在")
+    if user.must_change_password:
+        db.commit()
+        raise AppError(403, "PASSWORD_CHANGE_REQUIRED", "请先修改密码")
+    now = utcnow()
+    web_session = db.scalar(
+        select(UserSession).where(
+            UserSession.id == ticket.session_id,
+            UserSession.user_id == user.id,
+            UserSession.expires_at > now,
+        )
+    )
+    if web_session is None:
+        db.commit()
+        raise AppError(401, "UNAUTHORIZED", "登录会话已失效，请重新登录")
+    old_device_id = web_session.device_session_id
+    if old_device_id is not None:
+        web_session.device_session_id = None
+        db.flush()
+        delete_device_session(db, old_device_id)
+    ip = client_ip(request)
+    device_token, ds = new_device_session(
+        db,
+        user.id,
+        ip,
+        device_name=body.device_name,
+        client_version=body.client_version,
+        user_agent=request.headers.get("user-agent"),
+        bind_session=web_session,
+    )
+    audit.record(
+        db,
+        "device_session_bind",
+        user_id=user.id,
+        target_type="device_session",
+        target_id=str(ds.id),
+        detail={"device_name": ds.device_name, "client_version": ds.client_version},
+        ip=ip,
+    )
+    db.commit()
+    return DeviceBindOut(
+        device_session_id=ds.id,
+        device_token=device_token,
+        expires_at=ds.expires_at,
+        user=UserOut.of(db, user),
+    )
+
+
+@router.post("/device/resume-ticket", response_model=DeviceResumeTicketOut)
+def create_device_resume_ticket(
+    dctx: DeviceAuthContext = Depends(device_auth_context),
+    db: DbSession = Depends(get_db),
+) -> DeviceResumeTicketOut:
+    """Rust 后台凭设备令牌换取 60 秒单次有效 resume-ticket，供 WebView2 同源 POST 恢复 Cookie。"""
+    ticket = issue_device_ticket(
+        db,
+        purpose="resume",
+        user_id=dctx.user.id,
+        device_session_id=dctx.device_session.id,
+    )
+    db.commit()
+    return DeviceResumeTicketOut(
+        ticket=ticket,
+        expires_in=60,
+        device_session_id=dctx.device_session.id,
+        expires_at=dctx.device_session.expires_at,
+    )
+
+
+@router.post("/device/resume", response_model=LoginOut)
+def resume_device_session(
+    body: DeviceResumeIn,
+    request: Request,
+    response: Response,
+    db: DbSession = Depends(get_db),
+) -> LoginOut:
+    """WebView2 通过同源 HTTPS POST 请求体消费一次性 resume-ticket，恢复同一设备会话的 HttpOnly Cookie。"""
+    ticket = consume_device_ticket(db, body.ticket, purpose="resume")
+    if ticket is None or ticket.device_session_id is None:
+        db.commit()
+        raise AppError(401, "INVALID_RESUME_TICKET", "会话恢复票据无效或已过期")
+    now = utcnow()
+    ds = db.scalar(
+        select(DeviceSession).where(
+            DeviceSession.id == ticket.device_session_id,
+            DeviceSession.user_id == ticket.user_id,
+            DeviceSession.expires_at > now,
+        )
+    )
+    user = db.get(User, ticket.user_id)
+    if ds is None or user is None or user.status != "active":
+        if user is None or user.status != "active":
+            delete_user_sessions(db, ticket.user_id)
+        db.commit()
+        raise AppError(401, "DEVICE_UNAUTHORIZED", "设备会话已失效，请重新登录")
+    old_token = request.cookies.get(SESSION_COOKIE)
+    if old_token:
+        delete_session(db, old_token)
+    ip = client_ip(request)
+    token, row = new_session(
+        db,
+        user.id,
+        ip,
+        request.headers.get("user-agent"),
+        device_session_id=ds.id,
+    )
+    ds.last_seen_at = now
+    if ip:
+        ds.ip = ip
+    db.commit()
+    set_session_cookie(response, token)
+    return LoginOut(user=UserOut.of(db, user), csrf_token=row.csrf_token)
+
+
+@router.post("/device/ping", response_model=DevicePingOut)
+def device_ping(
+    dctx: DeviceAuthContext = Depends(device_auth_context),
+    db: DbSession = Depends(get_db),
+) -> DevicePingOut:
+    """Rust 后台探活、续期设备会话并按当前权限实时校验账号状态。"""
+    return DevicePingOut(
+        device_session_id=dctx.device_session.id,
+        expires_at=dctx.device_session.expires_at,
+        user=UserOut.of(db, dctx.user),
+    )
+
+
+@router.post("/device/logout", status_code=status.HTTP_204_NO_CONTENT)
+def device_logout(
+    request: Request,
+    dctx: DeviceAuthContext = Depends(device_auth_context),
+    db: DbSession = Depends(get_db),
+) -> Response:
+    """Rust 侧退出登录：同步吊销设备凭据与关联的 WebView2 会话。"""
+    delete_device_session(db, dctx.device_session.id)
+    audit.record(
+        db,
+        "session_end",
+        user_id=dctx.user.id,
+        target_type="device_session",
+        target_id=str(dctx.device_session.id),
+        detail={"scope": "desktop_logout"},
+        ip=client_ip(request),
+    )
+    db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -96,26 +300,90 @@ def browser_label(ua: str | None) -> str:
 
 @router.get("/sessions", response_model=list[DeviceOut])
 def my_sessions(ctx: AuthContext = Depends(auth_context), db: DbSession = Depends(get_db)) -> list[DeviceOut]:
-    rows = db.scalars(select(UserSession).where(UserSession.user_id == ctx.user.id, UserSession.expires_at > utcnow())
-                      .order_by(UserSession.last_seen_at.desc())).all()
-    return [DeviceOut(id=r.id, ip=str(r.ip) if r.ip else None, browser=browser_label(r.user_agent),
-                      created_at=r.created_at, last_seen_at=r.last_seen_at,
-                      current=r.token_hash == ctx.session.token_hash) for r in rows]
+    now = utcnow()
+    web_rows = db.scalars(
+        select(UserSession)
+        .where(UserSession.user_id == ctx.user.id, UserSession.expires_at > now)
+        .order_by(UserSession.last_seen_at.desc())
+    ).all()
+    dev_rows = db.scalars(
+        select(DeviceSession)
+        .where(DeviceSession.user_id == ctx.user.id, DeviceSession.expires_at > now)
+        .order_by(DeviceSession.last_seen_at.desc())
+    ).all()
+
+    linked_last_seen: dict[uuid.UUID, object] = {}
+    items: list[DeviceOut] = []
+    for r in web_rows:
+        if r.device_session_id is not None:
+            prev = linked_last_seen.get(r.device_session_id)
+            if prev is None or r.last_seen_at > prev:
+                linked_last_seen[r.device_session_id] = r.last_seen_at
+            continue
+        items.append(
+            DeviceOut(
+                id=r.id,
+                ip=str(r.ip) if r.ip else None,
+                browser=browser_label(r.user_agent),
+                created_at=r.created_at,
+                last_seen_at=r.last_seen_at,
+                current=r.token_hash == ctx.session.token_hash,
+                client_type="web",
+                expires_at=r.expires_at,
+            )
+        )
+
+    for ds in dev_rows:
+        linked_at = linked_last_seen.get(ds.id)
+        last_seen = linked_at if (linked_at is not None and linked_at > ds.last_seen_at) else ds.last_seen_at
+        label = f"商衡桌面端 · {ds.device_name}"
+        if ds.client_version:
+            label = f"{label} (v{ds.client_version})"
+        items.append(
+            DeviceOut(
+                id=ds.id,
+                ip=str(ds.ip) if ds.ip else None,
+                browser=label,
+                created_at=ds.created_at,
+                last_seen_at=last_seen,
+                current=ctx.session.device_session_id == ds.id,
+                client_type="desktop",
+                device_name=ds.device_name,
+                client_version=ds.client_version,
+                expires_at=ds.expires_at,
+            )
+        )
+
+    items.sort(key=lambda item: item.last_seen_at, reverse=True)
+    return items
 
 
 @router.delete("/sessions/{sid}", status_code=status.HTTP_204_NO_CONTENT)
 def end_session(sid: str, request: Request, ctx: AuthContext = Depends(auth_context),
                 db: DbSession = Depends(get_db)) -> Response:
-    """退出此设备；不是本人的会话一律 404。退出本机等同于注销。"""
+    """退出此设备；不是本人的会话一律 404。退出桌面端时同步吊销两侧会话与设备凭据。"""
     try:
         key = uuid.UUID(sid)
     except ValueError:
         raise NotFoundError("SESSION_NOT_FOUND", "登录设备不存在") from None
+
+    current = False
     row = db.scalar(select(UserSession).where(UserSession.id == key, UserSession.user_id == ctx.user.id))
-    if row is None:
-        raise NotFoundError("SESSION_NOT_FOUND", "登录设备不存在")
-    current = row.token_hash == ctx.session.token_hash
-    db.delete(row)
+    if row is not None:
+        current = row.token_hash == ctx.session.token_hash or (
+            row.device_session_id is not None and row.device_session_id == ctx.session.device_session_id
+        )
+        if row.device_session_id is not None:
+            delete_device_session(db, row.device_session_id)
+        else:
+            db.delete(row)
+    else:
+        ds = db.scalar(select(DeviceSession).where(DeviceSession.id == key, DeviceSession.user_id == ctx.user.id))
+        if ds is None:
+            raise NotFoundError("SESSION_NOT_FOUND", "登录设备不存在")
+        current = ctx.session.device_session_id == ds.id
+        delete_device_session(db, ds.id)
+
     audit.record(db, "session_end", user_id=ctx.user.id, target_type="user", target_id=str(ctx.user.id),
                  detail={"scope": "one"}, ip=client_ip(request))
     db.commit()
@@ -128,7 +396,12 @@ def end_session(sid: str, request: Request, ctx: AuthContext = Depends(auth_cont
 @router.post("/sessions/logout-others", status_code=status.HTTP_204_NO_CONTENT)
 def end_other_sessions(request: Request, ctx: AuthContext = Depends(auth_context),
                        db: DbSession = Depends(get_db)) -> Response:
-    delete_user_sessions(db, ctx.user.id, keep_token_hash=ctx.session.token_hash)
+    delete_user_sessions(
+        db,
+        ctx.user.id,
+        keep_token_hash=ctx.session.token_hash,
+        keep_device_session_id=ctx.session.device_session_id,
+    )
     ctx.session.notice_ip = ctx.session.notice_at = None
     audit.record(db, "session_end", user_id=ctx.user.id, target_type="user", target_id=str(ctx.user.id),
                  detail={"scope": "others"}, ip=client_ip(request))

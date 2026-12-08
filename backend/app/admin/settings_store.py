@@ -37,6 +37,7 @@ DEFAULTS: dict[str, Any] = {
     "retention.audit_days": 0,
     "retention.unfinished_days": 30,
     "retention.review_pending": False,
+    "auth.desktop_session_days": 30,
 }
 
 

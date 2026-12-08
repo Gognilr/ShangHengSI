@@ -18,10 +18,18 @@ CSRF_HEADER = "X-CSRF-Token"
 UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 # 与 main.API_PREFIX + auth 路由保持一致；main 依赖本模块，这里不能反向导入
 EXEMPT_PATHS = frozenset({"/api/v1/auth/login"})
+# 不依赖 Cookie 的桌面设备凭据与一次性票据入口（各自强制校验高熵设备令牌或 60 秒单次票据）
+DEVICE_TOKEN_PATHS = frozenset({
+    "/api/v1/auth/device/bind",
+    "/api/v1/auth/device/resume-ticket",
+    "/api/v1/auth/device/resume",
+    "/api/v1/auth/device/ping",
+    "/api/v1/auth/device/logout",
+})
 
 
 def csrf_guard(request: Request, db: DbSession = Depends(get_db)) -> None:
-    if request.method not in UNSAFE_METHODS or request.url.path in EXEMPT_PATHS:
+    if request.method not in UNSAFE_METHODS or request.url.path in EXEMPT_PATHS or request.url.path in DEVICE_TOKEN_PATHS:
         return
     # 修改类请求必须已登录；未登录返回 401
     ctx = resolve_auth(request, db)

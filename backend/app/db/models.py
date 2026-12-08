@@ -244,7 +244,22 @@ class UserRole(Base):
     role_id: Mapped[int] = mapped_column(Integer, ForeignKey("roles.id"), primary_key=True, index=True)
 
 
-# ---- 18.4 sessions ----
+# ---- 18.4 sessions 与桌面持久设备会话（V39-A-01） ----
+class DeviceSession(Base):
+    __tablename__ = "device_sessions"
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    token_hash: Mapped[str] = mapped_column(CHAR(64), nullable=False, unique=True)
+    device_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    client_version: Mapped[Optional[str]] = mapped_column(String(40))
+    ip: Mapped[Optional[str]] = mapped_column(INET)
+    user_agent: Mapped[Optional[str]] = mapped_column(String(300))
+    created_at: Mapped[datetime] = _ts_now()
+    last_seen_at: Mapped[datetime] = _ts_now()
+    expires_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, nullable=False)
+
+
 class Session(Base):
     __tablename__ = "sessions"
 
@@ -261,6 +276,29 @@ class Session(Base):
     # 本账号在新 IP 登录时给其他在线会话的提醒，本会话关闭提醒后清空
     notice_ip: Mapped[Optional[str]] = mapped_column(INET)
     notice_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
+    # 关联的桌面持久设备会话（V39-A-01）；普通浏览器会话为空
+    device_session_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid, ForeignKey("device_sessions.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+
+
+class DeviceTicket(Base):
+    """桌面端 60 秒有效、单次原子消费的绑定码 / 恢复票据（V39-A-01）。"""
+
+    __tablename__ = "device_tickets"
+    __table_args__ = (enum_check("purpose", ["bind", "resume"]),)
+
+    token_hash: Mapped[str] = mapped_column(CHAR(64), primary_key=True)
+    purpose: Mapped[str] = mapped_column(String(10), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    session_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid, ForeignKey("sessions.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    device_session_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid, ForeignKey("device_sessions.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    created_at: Mapped[datetime] = _ts_now()
+    expires_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, nullable=False)
 
 
 # ---- 18.5 tasks ----
