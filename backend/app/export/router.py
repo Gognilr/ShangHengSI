@@ -10,6 +10,8 @@ from app.db.models import ReviewRun, Task, TaskFile, User
 from app.export.annotated_docx import build_annotated
 from app.db.session import get_db
 from app.export.report_docx import build_issue_list, build_local_report, build_run_report
+from app.export.revised_docx import generate_revised, preview_revisions
+from app.export.schemas import RevisionGenerateRequest, RevisionPreviewRequest, RevisionPreviewResponse
 from app.security.permissions import require
 from app.security.deps import current_user, owned_run, owned_task
 from app.security.errors import AppError
@@ -32,6 +34,50 @@ def annotated(file_seq: int = Query(..., ge=1), include_changes: bool = True, ru
     response = _response(filename, content)
     response.headers["X-SI-Total"] = str(total)
     response.headers["X-SI-Unanchored"] = str(unanchored)
+    return response
+
+
+@router.post("/runs/{rid}/revisions/preview", response_model=RevisionPreviewResponse, dependencies=[Depends(_export)])
+def revisions_preview(
+    body: RevisionPreviewRequest,
+    run: ReviewRun = Depends(owned_run),
+    db: Session = Depends(get_db),
+):
+    file = db.scalar(select(TaskFile).where(TaskFile.task_id == run.task_id, TaskFile.seq == body.file_seq))
+    if file is None:
+        raise AppError(404, "NOT_FOUND", "文件不存在")
+    return preview_revisions(db, run, file, body)
+
+
+@router.post("/runs/{rid}/revisions/generate", dependencies=[Depends(_export)])
+def revisions_generate(
+    body: RevisionGenerateRequest,
+    run: ReviewRun = Depends(owned_run),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    file = db.scalar(select(TaskFile).where(TaskFile.task_id == run.task_id, TaskFile.seq == body.file_seq))
+    if file is None:
+        raise AppError(404, "NOT_FOUND", "文件不存在")
+    filename, content, applied, skipped, skip_reasons = generate_revised(db, run, file, body)
+    audit.record(
+        db,
+        "export_revised",
+        user_id=user.id,
+        target_type="run",
+        target_id=str(run.id),
+        detail={
+            "run_no": run.run_no,
+            "file_seq": file.seq,
+            "applied": applied,
+            "skipped": skipped,
+            "skip_reasons": skip_reasons,
+        },
+    )
+    db.commit()
+    response = _response(filename, content)
+    response.headers["X-SI-Applied"] = str(applied)
+    response.headers["X-SI-Skipped"] = str(skipped)
     return response
 
 
