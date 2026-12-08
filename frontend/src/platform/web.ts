@@ -66,4 +66,12 @@ export const webPlatform: PlatformAdapter = {
       throw new Error('仅正式桌面客户端支持安装更新')
     },
   },
+  lifecycle: {
+    acquireBusyGuard() {
+      return () => {}
+    },
+    reportRoute() {
+      // 浏览器端无需上报托盘恢复路由
+    },
+  },
 }

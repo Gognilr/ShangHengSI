@@ -1,4 +1,5 @@
 import type {
+  BusyGuardKind,
   DesktopAppInfo,
   DesktopNotifyPayload,
   DesktopSaveResult,
@@ -7,8 +8,16 @@ import type {
   PlatformAdapter,
 } from './contracts'
 
+interface TauriInvokeOptions {
+  headers?: Record<string, string>
+}
+
 interface TauriInternals {
-  invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>
+  invoke<T = unknown>(
+    cmd: string,
+    args?: Record<string, unknown> | Uint8Array | ArrayBuffer,
+    options?: TauriInvokeOptions,
+  ): Promise<T>
   transformCallback?: (callback: (payload: unknown) => void, once?: boolean) => number
 }
 
@@ -22,20 +31,27 @@ export function isDesktopRuntime(): boolean {
   return getTauriInternals() !== null
 }
 
-async function invokeDesktop<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+async function invokeDesktop<T>(
+  cmd: string,
+  args?: Record<string, unknown> | Uint8Array | ArrayBuffer,
+  options?: TauriInvokeOptions,
+): Promise<T> {
   const internals = getTauriInternals()
   if (!internals) throw new Error('当前非商衡桌面客户端环境')
-  return internals.invoke<T>(cmd, args)
+  return internals.invoke<T>(cmd, args, options)
 }
 
-async function blobToBase64(blob: Blob): Promise<string> {
-  const buf = new Uint8Array(await blob.arrayBuffer())
-  const CHUNK = 0x8000
-  const parts: string[] = []
-  for (let i = 0; i < buf.length; i += CHUNK) {
-    parts.push(String.fromCharCode(...buf.subarray(i, i + CHUNK)))
+let busyGuardSeq = 0
+
+function acquireDesktopBusyGuard(kind: BusyGuardKind): () => void {
+  const token = `${kind}-${++busyGuardSeq}-${Date.now().toString(36)}`
+  let released = false
+  void invokeDesktop<number>('desktop_set_busy_guard', { token, kind, active: true }).catch(() => {})
+  return () => {
+    if (released) return
+    released = true
+    void invokeDesktop<number>('desktop_set_busy_guard', { token, kind, active: false }).catch(() => {})
   }
-  return btoa(parts.join(''))
 }
 
 /** 商衡正式桌面客户端（Tauri 2 同源 WebView2）平台适配实现。 */
@@ -95,15 +111,19 @@ export const desktopPlatform: PlatformAdapter = {
   },
   file: {
     async saveBlob(blob: Blob, filename: string): Promise<DesktopSaveResult> {
+      const release = acquireDesktopBusyGuard('download')
       try {
-        const base64Data = await blobToBase64(blob)
-        const res = await invokeDesktop<{ status: 'saved' | 'cancelled'; fileName?: string }>('desktop_save_file', {
-          filename,
-          base64Data,
-        })
+        const bytes = new Uint8Array(await blob.arrayBuffer())
+        const res = await invokeDesktop<{ status: 'saved' | 'cancelled'; fileName?: string }>(
+          'desktop_save_file',
+          bytes,
+          { headers: { 'x-si-filename': encodeURIComponent(filename) } },
+        )
         return { status: res.status, fileName: res.fileName }
       } catch {
         return { status: 'unsupported' }
+      } finally {
+        release()
       }
     },
   },
@@ -179,6 +199,13 @@ export const desktopPlatform: PlatformAdapter = {
     },
     async installAndRestart(): Promise<string> {
       return await invokeDesktop<string>('desktop_install_update')
+    },
+  },
+  lifecycle: {
+    acquireBusyGuard: acquireDesktopBusyGuard,
+    reportRoute(route: string) {
+      if (!route || !route.startsWith('/') || route.startsWith('/login')) return
+      void invokeDesktop<void>('desktop_report_route', { route }).catch(() => {})
     },
   },
 }

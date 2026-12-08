@@ -1,8 +1,8 @@
-//! 原生文件保存对话框桥接（V39-A-02）：
+//! 原生文件保存对话框桥接（V39-A-02 / V39-A-04）：
 //! - 严禁向远端页面开放任意路径读写；
-//! - 前端仅传入建议文件名与待导出字节（经严格清洗文件名与大小上限校验），保存目标路径必须由用户在原生系统对话框中亲选。
+//! - V39-A-04 升级为 Tauri 2 原始二进制 IPC（`InvokeBody::Raw`）直接写盘，彻底消除 Base64 膨胀与多次拷贝；
+//! - 文件名经 UTF-8 百分号解码与严格清洗，保存目标路径必须由用户在原生系统对话框中亲选。
 
-use base64::Engine;
 use serde::Serialize;
 use std::fs;
 use std::path::Path;
@@ -19,16 +19,40 @@ pub struct SaveFileResult {
     pub file_name: Option<String>,
 }
 
+/// 解码 HTTP 请求头 `x-si-filename` 中的 UTF-8 百分号编码（非法序列安全回退原文）。
+pub fn decode_percent_filename(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// 清洗前端建议的文件名：
 /// - 仅保留最后一段文件名，剥离路径穿越与目录前缀；
 /// - 替换 Windows 非法文件名字符；
 /// - 限制长度，空名回退 `"导出文件"`。
 pub fn sanitize_filename(raw: &str) -> String {
-    let base = raw
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
 
     let mut cleaned: String = base
         .chars()
@@ -50,6 +74,14 @@ pub fn sanitize_filename(raw: &str) -> String {
     cleaned
 }
 
+/// 校验原始导出字节大小上限。
+pub fn validate_save_size(len: usize) -> Result<(), String> {
+    if len > MAX_SAVE_BYTES {
+        return Err("导出文件超过桌面端单次保存上限（64 MB）".into());
+    }
+    Ok(())
+}
+
 fn filter_for_extension(ext: &str) -> Option<(&'static str, &'static [&'static str])> {
     match ext {
         "docx" => Some(("Word 文档", &["docx"])),
@@ -62,22 +94,13 @@ fn filter_for_extension(ext: &str) -> Option<(&'static str, &'static [&'static s
     }
 }
 
-/// 解码 Base64 并弹出 Windows 原生「另存为」对话框保存文件。
-pub fn save_base64_via_dialog(
+/// 接收原始二进制字节并弹出 Windows 原生「另存为」对话框直接写盘（零 Base64 拷贝）。
+pub fn save_raw_bytes_via_dialog(
     app: &AppHandle,
     filename: &str,
-    base64_data: &str,
+    bytes: &[u8],
 ) -> Result<SaveFileResult, String> {
-    // 粗略估算 Base64 体积，提前拦截超大负载
-    if base64_data.len() > MAX_SAVE_BYTES / 3 * 4 + 16 {
-        return Err("导出文件超过桌面端单次保存上限（64 MB）".into());
-    }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(base64_data.trim())
-        .map_err(|_| "导出数据编码无效".to_string())?;
-    if bytes.len() > MAX_SAVE_BYTES {
-        return Err("导出文件超过桌面端单次保存上限（64 MB）".into());
-    }
+    validate_save_size(bytes.len())?;
 
     let safe_name = sanitize_filename(filename);
     let ext = Path::new(&safe_name)
@@ -102,7 +125,7 @@ pub fn save_base64_via_dialog(
         .into_path()
         .map_err(|_| "无法解析所选保存路径".to_string())?;
 
-    fs::write(&path_buf, &bytes).map_err(|e| format!("写入文件失败: {e}"))?;
+    fs::write(&path_buf, bytes).map_err(|e| format!("写入文件失败: {e}"))?;
 
     let saved_name = path_buf
         .file_name()
@@ -123,8 +146,29 @@ mod tests {
     #[test]
     fn sanitize_filename_strips_traversal_and_invalid_chars() {
         assert_eq!(sanitize_filename("../../evil:file?.docx"), "evil_file_.docx");
-        assert_eq!(sanitize_filename(r"C:\Windows\System32\report.pdf"), "report.pdf");
+        assert_eq!(
+            sanitize_filename(r"C:\Windows\System32\report.pdf"),
+            "report.pdf"
+        );
         assert_eq!(sanitize_filename("   ...  "), "导出文件");
-        assert_eq!(sanitize_filename("审核报告_2026.docx"), "审核报告_2026.docx");
+        assert_eq!(
+            sanitize_filename("审核报告_2026.docx"),
+            "审核报告_2026.docx"
+        );
+    }
+
+    #[test]
+    fn decode_percent_filename_handles_utf8_cjk_and_sanitizes() {
+        let encoded = "%E5%AE%A1%E6%A0%B8%E6%8A%A5%E5%91%8A_2026.docx";
+        let decoded = decode_percent_filename(encoded);
+        assert_eq!(decoded, "审核报告_2026.docx");
+        assert_eq!(sanitize_filename(&decoded), "审核报告_2026.docx");
+    }
+
+    #[test]
+    fn validate_save_size_enforces_limit() {
+        assert!(validate_save_size(0).is_ok());
+        assert!(validate_save_size(MAX_SAVE_BYTES).is_ok());
+        assert!(validate_save_size(MAX_SAVE_BYTES + 1).is_err());
     }
 }

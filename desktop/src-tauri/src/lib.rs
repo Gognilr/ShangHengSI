@@ -552,10 +552,22 @@ fn desktop_set_autostart(enabled: bool) -> Result<bool, String> {
 #[tauri::command]
 fn desktop_save_file(
     app: AppHandle,
-    filename: String,
-    base64_data: String,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<SaveFileResult, String> {
-    download::save_base64_via_dialog(&app, &filename, &base64_data)
+    let raw_name = request
+        .headers()
+        .get("x-si-filename")
+        .and_then(|v| v.to_str().ok())
+        .map(download::decode_percent_filename)
+        .unwrap_or_else(|| "导出文件".to_string());
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => {
+            download::save_raw_bytes_via_dialog(&app, &raw_name, bytes)
+        }
+        tauri::ipc::InvokeBody::Json(_) => {
+            Err("桌面端保存仅接受原始二进制 IPC 数据（禁止 Base64 编码）".into())
+        }
+    }
 }
 
 #[tauri::command]
