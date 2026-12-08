@@ -3,7 +3,7 @@ import hashlib
 import json
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from io import BytesIO
 from zipfile import BadZipFile, ZipFile
 from zoneinfo import ZoneInfo
@@ -87,20 +87,23 @@ class _Observation:
     device_id: str | None = None
     meta: FileObservation | None = None
     attachment: InvoiceOAAttachment | None = None
+    received_at: datetime | None = None
 
 
 def _source(db, obs, identity, slot, parse_status):
     meta, att = obs.meta, obs.attachment
-    # 同目录内同一内容的重命名或请求重发不产生新的收录。原始路径永远不入库。
+    # 监听器给新条目分配独立 UUID，同目录重命名与重投保留；不把同目录、同内容的两个副本混为一条。
     origin = (["oa", str(att.id)] if att else
-              ["local", str(obs.owner_id), obs.device_id, meta.directory_digest])
+              ["local", str(obs.owner_id), obs.device_id, meta.directory_digest, str(meta.instance_id)])
     key = _key("observation-v1", *origin, obs.file_sha256, str(identity.id) if identity else slot)
     obj = db.scalar(select(InvoiceSource).where(InvoiceSource.occurrence_key == key))
     if obj is not None:
         if meta:
             obj.path_digest = meta.path_digest  # 同目录重命名的最新摘要
         return obj, False
-    obj = InvoiceSource(identity_id=identity.id if identity else None, occurrence_key=key,
+    receipt = obs.received_at or datetime.now(UTC)
+    obj = InvoiceSource(observed_at=(meta.observed_at if meta else None) or receipt, received_at=receipt,
+                        identity_id=identity.id if identity else None, occurrence_key=key,
                         owner_id=obs.owner_id, device_id=obs.device_id, file_sha256=obs.file_sha256,
                         source_kind="oa" if att else "local", attachment_id=att.id if att else None,
                         is_baseline=meta.is_baseline if meta else False,
@@ -113,17 +116,26 @@ def _source(db, obs, identity, slot, parse_status):
 
 def coverage(db: Session) -> dict:
     """只有两家公司所有启用模板的连续成功区间交集可作覆盖证明。"""
-    rows = db.execute(select(InvoiceOATemplate.company, InvoiceSyncState)
+    rows = db.execute(select(InvoiceOATemplate.id, InvoiceOATemplate.company, InvoiceSyncState)
                       .join(InvoiceOAConnection, InvoiceOAConnection.id == InvoiceOATemplate.connection_id)
                       .outerjoin(InvoiceSyncState, InvoiceSyncState.template_id == InvoiceOATemplate.id)
                       .where(InvoiceOATemplate.enabled, InvoiceOAConnection.enabled)).all()
-    ready = len({company for company, _ in rows}) >= 2
-    states = [state for _, state in rows if state and state.covered_from and state.covered_to]
+    ready = len({company for _, company, _ in rows}) >= 2
+    states = [state for _, _, state in rows if state and state.covered_from and state.covered_to]
     complete = bool(states) and len(states) == len(rows)
     start = max(s.covered_from for s in states) if complete else None
     end = min(s.covered_to for s in states) if complete else None
     ready = bool(ready and complete and start <= end and end >= datetime.now(_SHANGHAI).date()
                  and not any(s.failures or s.next_retry_at for s in states))
+    if ready:
+        # 模板游标成功不能掩盖附件级解析缺口。确认是非发票的附件由同步器显式标记 ignored。
+        # 未知申报日按可能在范围内处理；日期统一按业务时区切分，不能按数据库会话时区隐式截断。
+        boundary = datetime.combine(start, datetime.min.time(), _SHANGHAI)
+        gap = select(InvoiceOAAttachment.id).join(InvoiceOAOrder, InvoiceOAOrder.id == InvoiceOAAttachment.order_id).where(
+            InvoiceOAOrder.template_id.in_([tid for tid, _, _ in rows]),
+            or_(InvoiceOAOrder.declared_at.is_(None), InvoiceOAOrder.declared_at >= boundary),
+            InvoiceOAAttachment.parse_status.notin_(("recognized", "ignored")))
+        ready = not db.scalar(select(gap.exists()))
     return {"covered_from": start, "covered_to": end, "complete": ready}
 
 
@@ -138,7 +150,7 @@ def _covered(scope, invoice_date):
 
 
 def _local(row):
-    return matcher.LocalFact(str(row.id), row.observed_at, row.is_baseline)
+    return matcher.LocalFact(str(row.id), row.observed_at, row.is_baseline, row.received_at)
 
 
 def _evidence(db, identity_id):
@@ -199,10 +211,12 @@ def _analyze(db, identity, source, obs, fresh, covered):
         status, reason = _current_status(db, source, covered, events)
         return status, reason, events, []
     previous = [s for s in locals_ if s.id != source.id and not (
-        s.owner_id == source.owner_id and s.device_id == source.device_id and s.path_digest == source.path_digest)]
+        s.owner_id == source.owner_id and s.device_id == source.device_id and
+        s.directory_digest == source.directory_digest and s.path_digest == source.path_digest)]
     decision = matcher.evaluate(trigger="oa" if att else "local", orders=_evidence(db, identity.id),
                                 locals=[_local(s) for s in locals_], current_local=None if att else _local(source),
-                                local_duplicate=bool(previous), coverage_ok=covered)
+                                local_duplicate=bool(previous), coverage_ok=covered,
+                                historical_local=bool(obs.meta and obs.meta.observed_at))
     events, new_ids = [], []
     for notice in decision.notices:
         evidence = [source]
@@ -217,9 +231,8 @@ def _analyze(db, identity, source, obs, fresh, covered):
     return decision.status, decision.reason, events, new_ids
 
 
-def _record(db, obs, result, scope):
-    out = []
-    seen = set()
+def _classify(result):
+    valid, seen = [], set()
     failures = [(f"page:{p}:{i}", "PARSE_UNVERIFIED") for i, (p, _) in enumerate(result.failures)]
     for i, inv in enumerate(result.invoices):
         try:
@@ -230,14 +243,22 @@ def _record(db, obs, result, scope):
         if norm.canonical in seen:
             continue   # 同一份文件重复展示同一张票，不是两次收票
         seen.add(norm.canonical)
+        valid.append((norm, inv))
+    if not valid and not failures:
+        failures.append(("empty", "PARSE_UNVERIFIED"))
+    return valid, failures
+
+
+def _record(db, obs, classified, scope):
+    out = []
+    valid, failures = classified
+    for norm, inv in valid:
         identity = _identity(db, norm, inv)
         src, fresh = _source(db, obs, identity, "", "recognized")
         status, reason, events, new_ids = _analyze(db, identity, src, obs, fresh, _covered(scope, inv.date))
         out.append({"source_id": str(src.id), "status": status, "reason": reason, "recognized": True,
                     "new_event_ids": new_ids,
                     "events": [_event_view(db, e, audit=False) for e in events]})
-    if not seen and not failures:
-        failures.append(("empty", "PARSE_UNVERIFIED"))
     for slot, reason in failures:
         src, _ = _source(db, obs, None, slot, reason)
         out.append({"source_id": str(src.id), "status": "pending", "reason": reason, "recognized": False,
@@ -245,7 +266,20 @@ def _record(db, obs, result, scope):
     return out
 
 
-def ingest_local(db: Session, user, manifest: Manifest, files: list[tuple[str, bytes]]) -> dict:
+def ingest_local(db: Session, user, manifest: Manifest, files: list[tuple[str, bytes]], *,
+                 allow_baseline=False, observed_not_before: datetime | None = None) -> dict:
+    """baseline 只供 I-04 服务端一次性授权绑定流程使用；普通请求绝不自行宣布历史基线。"""
+    if any(m.is_baseline for m in manifest.files) and not allow_baseline:
+        raise AppError(403, "BASELINE_NOT_AUTHORIZED", "未取得首次目录导入授权")
+    receipt = datetime.now(UTC)
+    for m in manifest.files:
+        if m.observed_at is None:
+            continue
+        if observed_not_before is None:
+            raise AppError(403, "DEVICE_OBSERVATION_REQUIRED", "离线收录时间只接受已绑定设备的提交")
+        if not max(receipt - timedelta(days=30), observed_not_before) <= m.observed_at <= receipt:
+            raise AppError(422, "INVALID_OBSERVED_AT", "观察时间超出设备绑定后的近期范围")
+
     if len(files) != len(manifest.files):
         raise AppError(422, "MANIFEST_MISMATCH", "文件与观察清单不匹配")
     parsed = []
@@ -258,7 +292,7 @@ def ingest_local(db: Session, user, manifest: Manifest, files: list[tuple[str, b
             raise AppError(409, "FILE_SHA256_MISMATCH", "文件已改变，请重新送检")
         result = _parse(ext, data, budget)
         budget = max(0, budget - result.ocr_pages)
-        parsed.append((_Observation(digest, user.id, manifest.device_id, meta), result))
+        parsed.append((_Observation(digest, user.id, manifest.device_id, meta, received_at=receipt), _classify(result)))
     files.clear()
     _write_lock(db)
     scope = coverage(db)
@@ -280,14 +314,14 @@ def ingest_oa_attachment(db: Session, attachment: InvoiceOAAttachment, extension
     digest = hashlib.sha256(data).hexdigest()
     if attachment.file_sha256 is not None and digest != attachment.file_sha256:
         raise AppError(409, "FILE_SHA256_MISMATCH", "OA 附件摘要不匹配")
-    result = _parse(extension, data, MAX_OCR_PAGES)
+    classified = _classify(_parse(extension, data, MAX_OCR_PAGES))
     _write_lock(db)
     db.flush()
     attachment.file_sha256 = digest
-    items = _record(db, _Observation(digest, attachment=attachment), result, coverage(db))
-    flags = {row["recognized"] for row in items}
-    attachment.parse_status = "partial" if len(flags) > 1 else "recognized" if True in flags else "unrecognized"
-    return items
+    valid, failures = classified
+    attachment.parse_status = "unrecognized" if not valid else "partial" if failures else "recognized"
+    # 先确定本次附件是否构成缺口，再判覆盖；游标推进与结果由同一同步事务提交。
+    return _record(db, _Observation(digest, attachment=attachment), classified, coverage(db))
 
 
 def refresh_oa_order(db: Session, order: InvoiceOAOrder) -> None:
@@ -361,7 +395,8 @@ def my_sources(db, owner_id, *, offset, limit):
         events = _source_events(db, s)
         covered = bool(identity and _covered(scope, info.get("date")))
         status, reason = _current_status(db, s, covered, events)
-        items.append({"source_id": str(s.id), "observed_at": s.observed_at, "is_baseline": s.is_baseline,
+        items.append({"source_id": str(s.id), "observed_at": s.observed_at,
+                      "received_at": s.received_at, "is_baseline": s.is_baseline,
                       "number_hint": _short(info.get("number")), "parse_status": s.parse_status,
                       "status": status, "reason": reason})
     return {"items": items, "coverage": scope}

@@ -6,6 +6,7 @@ from collections import Counter
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
+from uuid import NAMESPACE_OID, UUID, uuid5
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -14,11 +15,13 @@ from sqlalchemy import func, select
 from app.config import get_settings
 from app.db.base import utcnow
 from app.db.models import (
-    InvoiceIdentity, InvoiceOAConnection, InvoiceOATemplate, InvoiceOAOrder, InvoiceOAAttachment,
-    InvoiceOrderLink, InvoiceRiskEvent, InvoiceSource, InvoiceSyncState, LlmCall, Role, UserRole,
+    DeviceSession, InvoiceIdentity, InvoiceOAConnection, InvoiceOATemplate, InvoiceOAOrder, InvoiceOAAttachment,
+    InvoiceOrderLink, InvoiceRiskEvent, InvoiceSource, InvoiceSyncState, LlmCall, Role, User, UserRole,
 )
-from app.invoice_folder.service import ingest_oa_attachment
+from app.invoice_folder.schemas import Manifest
+from app.invoice_folder.service import ingest_local, ingest_oa_attachment
 from app.security.crypto import decrypt_text, encrypt_text
+from tests.test_auth import _bind_desktop
 from tests.test_tasks_api import files_dir  # noqa: F401
 
 F = Path(__file__).parent / "fixtures" / "invoice"
@@ -50,18 +53,23 @@ def _hash(value):
     return hashlib.sha256(value).hexdigest()
 
 
-def _post(actor, files, *, folder="inbox", baseline=False, claimed_hash=None):
-    client, csrf = actor
-    manifest = {
-        "device_id": "fixture-device",
+def _manifest(files, *, device_id="fixture-device", folder="inbox", baseline=False, claimed_hash=None, **observation):
+    return {
+        "device_id": device_id,
         "files": [
             {"file_sha256": claimed_hash or _hash(data), "directory_digest": _hash(folder.encode()),
-             "path_digest": _hash(f"{folder}/{name}".encode()), "is_baseline": baseline}
+             "path_digest": _hash(f"{folder}/{name}".encode()),
+             "instance_id": str(uuid5(NAMESPACE_OID, f"fixture:{folder}/{name}")),
+             "is_baseline": baseline, **observation}
             for name, data in files
         ],
     }
+
+
+def _post(actor, files, **kwargs):
+    client, csrf = actor
     return client.post(
-        URL + "/ingest", data={"manifest": json.dumps(manifest)},
+        URL + "/ingest", data={"manifest": json.dumps(_manifest(files, **kwargs))},
         files=[("files", (name, data, "application/octet-stream")) for name, data in files],
         headers={"X-CSRF-Token": csrf},
     )
@@ -174,14 +182,28 @@ def test_baseline_rename_replay_and_local_copy(actor, templates, db_sessionmaker
     with db_sessionmaker.begin() as db:
         order = _order(db, templates[0], "-000000000000000001", utcnow() - timedelta(days=5), paid=True)
         _attach(db, order, "-000000000000000002")
-    first = _items(_post(clerk, files, baseline=True))
+    entry_id = str(uuid5(NAMESPACE_OID, "fixture:original-entry"))
+    assert _post(clerk, files, baseline=True, instance_id=entry_id).status_code == 403
+
+    def trusted_baseline(files, **kwargs):
+        # 只有已经授权的首次目录绑定才能调用服务层基线入口；普通入站不能自行免报警。
+        manifest = Manifest.model_validate_json(json.dumps(_manifest(files, baseline=True, **kwargs)))
+        with db_sessionmaker() as db:
+            user = db.scalars(select(User).where(User.username == "clerk")).one()
+            return ingest_local(db, user, manifest, [("xml", data) for _, data in files], allow_baseline=True)["items"]
+
+    first = trusted_baseline(files, instance_id=entry_id)
     assert first[0]["status"] == "clear" and not _events(first)
-    assert not _events(_items(_post(clerk, [("renamed.xml", _xml())], baseline=True)))
-    copy = _items(_post(clerk, files, folder="archive", baseline=True))
-    assert _events(copy) == ["local_duplicate"]
-    _items(_post(clerk, files, folder="archive", baseline=True))  # 重投不能重报警
+    renamed, = _items(_post(clerk, [("renamed.xml", _xml())], instance_id=entry_id))
+    assert renamed["source_id"] == first[0]["source_id"] and not renamed["events"] and not renamed["new_event_ids"]
+    copy = trusted_baseline([("copy.xml", _xml())])  # 同目录的独立条目是复收，不是上个条目重命名
+    assert _events(copy) == ["local_duplicate"] and copy[0]["new_event_ids"]
+    retry = _items(_post(clerk, [("copy.xml", _xml())]))
+    assert retry[0]["source_id"] == copy[0]["source_id"] and not retry[0]["new_event_ids"]
+    elsewhere = trusted_baseline(files, folder="archive")
+    assert _events(elsewhere) == ["local_duplicate"]
     with db_sessionmaker() as db:
-        assert db.scalars(select(InvoiceRiskEvent.risk_type)).all() == ["local_duplicate"]
+        assert db.scalars(select(InvoiceRiskEvent.risk_type)).all() == ["local_duplicate"] * 2
 
 
 def test_late_oa_and_normal_single_order_link(actor, templates, db_sessionmaker):
@@ -193,7 +215,7 @@ def test_late_oa_and_normal_single_order_link(actor, templates, db_sessionmaker)
         # 固定历史收录时间，无需 sleep；同样都是晚同步，只有早于收票的历史记录应补报。
         seen = utcnow() - timedelta(days=7)
         for src in db.scalars(select(InvoiceSource)):
-            src.observed_at = seen
+            src.observed_at = src.received_at = seen
         earlier = _order(db, templates[0], "-000001", seen - timedelta(days=2), paid=True)
         later = _order(db, templates[1], "000002", seen + timedelta(days=2), paid=False)
         attach = _attach(db, earlier, "000003")
@@ -208,6 +230,47 @@ def test_late_oa_and_normal_single_order_link(actor, templates, db_sessionmaker)
         db.get(InvoiceSyncState, templates[1]).failures = [{"code": "TEST_WINDOW_FAILED"}]
     incomplete, = _items(_post(clerk, [("unchecked.xml", _xml("26999000000000000010"))]))
     assert incomplete["status"] == "pending" and incomplete["reason"] == "COVERAGE_INCOMPLETE"
+
+
+def test_offline_observation_uses_detection_time_not_queue_delivery(api, actor, templates, db_sessionmaker):
+    clerk = actor("offline", "use.invoice_folder")
+    seen = utcnow() - timedelta(days=4)
+    # 离线检测时此单尚不存在；先同步了支付，再投递客户端积压的检测，不能误称曾经报销。
+    with db_sessionmaker.begin() as db:
+        order = _order(db, templates[0], "00075", seen + timedelta(days=2), paid=True)
+        _attach(db, order, "00076")
+    files = [("offline.xml", _xml())]
+    assert 400 <= _post(clerk, files, observed_at=seen.isoformat()).status_code < 500  # 未绑定 Web 不能倒填时间
+    _, binding = _bind_desktop(clerk[0], clerk[1], api)
+    device_id = binding["device_session_id"]
+    with db_sessionmaker.begin() as db:
+        db.get(DeviceSession, UUID(device_id)).created_at = seen - timedelta(days=1)
+    first, = _items(_post(clerk, files, device_id=device_id, observed_at=seen.isoformat()))
+    retry, = _items(_post(clerk, files, device_id=device_id, observed_at=seen.isoformat()))
+    listed, = _items(clerk[0].get(URL + "/sources"))
+    assert first["source_id"] == retry["source_id"] == listed["source_id"]
+    # 检测时间由客户端报告，OA 单落在两种时间之间：不误报已报销，也不武断判通过。
+    assert {(row["status"], row["reason"]) for row in (first, retry, listed)} == {
+        ("pending", "OBSERVATION_TIME_UNCERTAIN")}
+    assert not first["events"] and not retry["new_event_ids"] and not _items(clerk[0].get(URL + "/risks"))
+    with db_sessionmaker() as db:
+        assert db.scalars(select(InvoiceSource.observed_at).where(InvoiceSource.source_kind == "local")).one() == seen
+
+
+def test_unknown_oa_chronology_stays_pending_on_retry_and_sources(actor, templates, db_sessionmaker):
+    clerk = actor("clerk", "use.invoice_folder")
+    files = [("unknown-date.xml", _xml())]
+    initial, = _items(_post(clerk, files))
+    assert initial["status"] == "clear"  # 两模板覆盖完整，但此时 OA 尚未入库
+    with db_sessionmaker.begin() as db:
+        order = _order(db, templates[0], "00119", None, paid=False)
+        _attach(db, order, "00120")
+    retry, = _items(_post(clerk, files))
+    listed, = _items(clerk[0].get(URL + "/sources"))
+    for row in (retry, listed):
+        assert row["source_id"] == initial["source_id"]
+        assert (row["status"], row["reason"]) == ("pending", "OA_CHRONOLOGY_UNKNOWN")
+    assert retry["new_event_ids"] == [] and _items(clerk[0].get(URL + "/risks")) == []
 
 
 def test_cross_company_access_and_non_destructive_verification(actor, templates, db_sessionmaker):

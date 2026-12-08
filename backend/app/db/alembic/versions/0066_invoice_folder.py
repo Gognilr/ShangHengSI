@@ -82,6 +82,7 @@ def upgrade():
         sa.Column("attachment_id", sa.Uuid, sa.ForeignKey("invoice_oa_attachments.id"), nullable=True),
         sa.Column("occurrence_key", sa.CHAR(64), unique=True, nullable=False),
         sa.Column("observed_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("received_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
         sa.Column("is_baseline", sa.Boolean, server_default=sa.text("false"), nullable=False),
         sa.Column("recognition_version", sa.String(40), server_default="1", nullable=False),
         sa.Column("parse_status", sa.String(32), server_default="pending", nullable=False),

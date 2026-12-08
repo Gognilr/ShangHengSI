@@ -9,10 +9,12 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
-from app.db.models import User
+from app.db.base import utcnow
+from app.db.models import DeviceSession, User
 from app.db.session import get_db
 from app.invoice_folder import service
 from app.invoice_folder.schemas import MAX_BYTES, MAX_FILES, Manifest, VerifyRequest
+from app.security.sessions import AuthContext, require_auth
 from app.security.errors import AppError
 from app.security.permissions import require
 
@@ -66,14 +68,21 @@ async def _read(request):
 
 
 @router.post("/ingest")
-async def ingest(request: Request, response: Response, user: User = Depends(_folder), db: Session = Depends(get_db)):
+async def ingest(request: Request, response: Response, user: User = Depends(_folder),
+                 ctx: AuthContext = Depends(require_auth), db: Session = Depends(get_db)):
     if not _slots.acquire(blocking=False):
         raise AppError(429, "INVOICE_FOLDER_BUSY", "发票解析繁忙，请稍后重试")
     files = []
     try:
         manifest, files = await _read(request)
         response.headers["Cache-Control"] = "no-store"
-        return await run_in_threadpool(service.ingest_local, db, user, manifest, files)
+        not_before = None
+        if any(m.observed_at is not None for m in manifest.files):
+            did = ctx.session.device_session_id
+            device = db.get(DeviceSession, did) if did and str(did) == manifest.device_id else None
+            if device is not None and device.user_id == user.id and device.expires_at > utcnow():
+                not_before = device.created_at
+        return await run_in_threadpool(service.ingest_local, db, user, manifest, files, observed_not_before=not_before)
     finally:
         files.clear()
         _slots.release()

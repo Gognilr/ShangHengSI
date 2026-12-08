@@ -10,6 +10,7 @@ class LocalFact:
     key: str  # 收录记录 ID，不是文件哈希；一份文件可有多票，一张票可有多个来源
     observed_at: datetime
     baseline: bool = False
+    received_at: datetime | None = None  # 服务端首见；离线观察时间仅是设备报告
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,7 @@ def evaluate(
     *, trigger: Literal["local", "oa"], orders: Iterable[OrderFact] = (),
     locals: Iterable[LocalFact] = (), current_local: LocalFact | None = None,
     local_duplicate: bool = False, parse_ok: bool = True, coverage_ok: bool = True,
+    historical_local: bool = False,
 ) -> Decision:
     """本地触发传 current_local；OA 同步传全部相关 local 来源；同一报销单的多个附件只计一次。
 
@@ -71,25 +73,38 @@ def evaluate(
         notices.append(Notice("cross_order", "high" if any(o.paid for o in by_key.values()) else "medium",
                               None, keys, cross_company=len(companies) > 1))
 
-    chronology_unknown = False
+    chronology_unknown = observation_uncertain = False
     sources = (current_local,) if trigger == "local" else sorted(locals, key=lambda s: s.key)
     for source in sources:
         if source.baseline:
             continue  # 历史基线只复核本地复收/跨报销单，不能因匹配到历史付款而刷屏。
         for key in keys:
             order = by_key[key]
-            if trigger == "local":
+            if trigger == "local" and not historical_local:
                 paid = order.paid
             else:
-                # 迟到数据按业务日期判，不按入库先后。单据收票后才存在时是正常关联。
+                # 对迟到的 OA 或离线上传，按业务日期而非送达顺序归因。
                 paid = order.paid and order.paid_at is not None and order.paid_at < source.observed_at
                 if not paid and (order.existed_at is None or order.existed_at >= source.observed_at):
-                    chronology_unknown |= order.existed_at is None
+                    # 单据或付款出现在“设备观察～服务端收到”之间，不足以指称历史重报。
+                    business_dates = [t for t in (order.existed_at, order.paid_at if order.paid else None)
+                                      if t is not None]
+                    if (source.received_at is not None and source.received_at > source.observed_at
+                            and any(source.observed_at <= t <= source.received_at for t in business_dates)):
+                        observation_uncertain = True
+                    elif not business_dates:
+                        chronology_unknown = True
                     continue
             notices.append(Notice("oa_paid" if paid else "oa_closed", "high" if paid else "medium",
                                   source.key, (key,), late=trigger == "oa"))
 
-    reason = "COVERAGE_INCOMPLETE" if not coverage_ok else "OA_CHRONOLOGY_UNKNOWN" if chronology_unknown else ""
+    reason = ""
+    if not coverage_ok:
+        reason = "COVERAGE_INCOMPLETE"
+    elif observation_uncertain:
+        reason = "OBSERVATION_TIME_UNCERTAIN"
+    elif chronology_unknown:
+        reason = "OA_CHRONOLOGY_UNKNOWN"
     if notices:
         return Decision("risk", tuple(notices), reason or "RISK_FOUND")
     if reason:

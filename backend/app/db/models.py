@@ -1247,6 +1247,8 @@ class InvoiceSource(Base):
     attachment_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("invoice_oa_attachments.id"))
     occurrence_key: Mapped[str] = mapped_column(CHAR(64), unique=True)
     observed_at: Mapped[datetime] = _ts_now()
+    # 服务器首收时间，重放或离线补送时不得被设备提供的观察时间改写。
+    received_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, server_default=text("now()"))
     is_baseline: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     recognition_version: Mapped[str] = mapped_column(String(40), server_default="1")
     parse_status: Mapped[str] = mapped_column(String(32), server_default="pending")
