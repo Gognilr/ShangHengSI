@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>商衡SI · 桌面客户端</title>
+  <style>
+    :root {
+      --si-bg-canvas: #F3F6F9;
+      --si-surface: #FFFFFF;
+      --si-hair: #E1E6ED;
+      --si-ink-1: #0E1726;
+      --si-ink-2: #334155;
+      --si-ink-3: #5E6B7E;
+      --si-brand: #078A76;
+      --si-brand-hover: #067564;
+      --si-danger: #E5484D;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      background: var(--si-bg-canvas);
+      color: var(--si-ink-2);
+      font: 400 14px/22px "Segoe UI", "Microsoft YaHei UI", sans-serif;
+    }
+    .card {
+      width: 480px;
+      max-width: 100%;
+      padding: 32px;
+      border-radius: 14px;
+      border: 1px solid var(--si-hair);
+      background: var(--si-surface);
+      box-shadow: 0 8px 24px rgba(14, 23, 38, 0.06);
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 20px;
+      line-height: 28px;
+      font-weight: 600;
+      color: var(--si-ink-1);
+    }
+    p { margin: 0 0 18px; color: var(--si-ink-3); }
+    .meta {
+      margin-bottom: 20px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: var(--si-bg-canvas);
+      font-size: 13px;
+      color: var(--si-ink-2);
+      word-break: break-all;
+    }
+    .meta strong { color: var(--si-ink-1); }
+    .actions { display: flex; gap: 12px; }
+    button {
+      height: 38px;
+      padding: 0 16px;
+      border-radius: 10px;
+      border: 1px solid var(--si-hair);
+      background: var(--si-surface);
+      color: var(--si-ink-1);
+      font: 500 14px/1 "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      cursor: pointer;
+    }
+    button.primary {
+      border-color: transparent;
+      background: var(--si-brand);
+      color: #FFFFFF;
+    }
+    button.primary:hover { background: var(--si-brand-hover); }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>商衡SI 桌面客户端</h1>
+    <p id="desc">尚未配置企业商衡服务器地址，或服务器证书未通过严格校验。请打开服务器设置核对地址与公司根证书指纹。</p>
+    <div class="meta" id="info">正在读取配置…</div>
+    <div class="actions">
+      <button class="primary" id="btn-settings" type="button">服务器设置</button>
+      <button id="btn-reload" type="button">重新连接</button>
+    </div>
+  </main>
+  <script>
+    const invoke = window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke;
+    async function refresh() {
+      if (!invoke) return;
+      try {
+        const st = await invoke('settings_get_state');
+        const el = document.getElementById('info');
+        if (st.serverUrl) {
+          el.innerHTML = '<strong>当前地址：</strong>' + st.serverUrl +
+            '<br/><strong>根证书指纹：</strong>' + (st.certSha256 || '未内置（需管理员导入）');
+        } else {
+          el.textContent = '当前未配置默认企业服务器地址。';
+        }
+      } catch (e) {
+        document.getElementById('info').textContent = '读取配置失败：' + e;
+      }
+    }
+    document.getElementById('btn-settings').addEventListener('click', () => {
+      if (invoke) invoke('desktop_open_server_settings');
+    });
+    document.getElementById('btn-reload').addEventListener('click', () => {
+      location.reload();
+    });
+    refresh();
+  </script>
+</body>
+</html>

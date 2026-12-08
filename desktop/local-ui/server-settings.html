@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>服务器设置 · 商衡SI</title>
+  <style>
+    :root {
+      --si-bg-canvas: #F3F6F9;
+      --si-surface: #FFFFFF;
+      --si-hair: #E1E6ED;
+      --si-ink-1: #0E1726;
+      --si-ink-2: #334155;
+      --si-ink-3: #5E6B7E;
+      --si-brand: #078A76;
+      --si-brand-hover: #067564;
+      --si-danger: #E5484D;
+      --si-ok: #1FA05A;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      background: var(--si-bg-canvas);
+      color: var(--si-ink-2);
+      font: 400 14px/22px "Segoe UI", "Microsoft YaHei UI", sans-serif;
+    }
+    .panel {
+      padding: 20px 22px;
+      border-radius: 14px;
+      border: 1px solid var(--si-hair);
+      background: var(--si-surface);
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 18px;
+      line-height: 26px;
+      font-weight: 600;
+      color: var(--si-ink-1);
+    }
+    .sub {
+      margin: 0 0 16px;
+      font-size: 13px;
+      color: var(--si-ink-3);
+    }
+    label {
+      display: block;
+      margin: 14px 0 6px;
+      font-weight: 600;
+      color: var(--si-ink-1);
+    }
+    input[type="url"], textarea {
+      width: 100%;
+      padding: 9px 12px;
+      border: 1px solid var(--si-hair);
+      border-radius: 10px;
+      background: var(--si-surface);
+      color: var(--si-ink-1);
+      font: 400 13px/20px "Consolas", "Segoe UI", monospace;
+    }
+    textarea { min-height: 112px; resize: vertical; }
+    .fp {
+      margin-top: 8px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--si-bg-canvas);
+      font: 400 12px/18px "Consolas", monospace;
+      color: var(--si-ink-2);
+      word-break: break-all;
+    }
+    .msg {
+      margin-top: 12px;
+      min-height: 20px;
+      font-size: 13px;
+    }
+    .msg.err { color: var(--si-danger); }
+    .msg.ok { color: var(--si-ok); }
+    .actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 18px;
+    }
+    .right { display: flex; gap: 10px; }
+    button {
+      height: 36px;
+      padding: 0 14px;
+      border-radius: 10px;
+      border: 1px solid var(--si-hair);
+      background: var(--si-surface);
+      color: var(--si-ink-1);
+      font: 500 14px/1 "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      cursor: pointer;
+    }
+    button.primary {
+      border-color: transparent;
+      background: var(--si-brand);
+      color: #FFFFFF;
+    }
+    button.primary:hover { background: var(--si-brand-hover); }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+  </style>
+</head>
+<body>
+  <div class="panel">
+    <h1>服务器设置 / 切换服务器</h1>
+    <p class="sub">仅支持公司内网 HTTPS 地址；切换服务器将自动注销旧会话、清除证书放行缓存并隔离本地缓存。</p>
+
+    <label for="serverUrl">商衡服务器 HTTPS 地址</label>
+    <input id="serverUrl" type="url" placeholder="https://172.16.x.x" autocomplete="off" />
+
+    <label for="caPem">公司公开根证书（root.crt PEM，留空则沿用当前或出包内置证书）</label>
+    <textarea id="caPem" placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"></textarea>
+    <div class="fp" id="fpBox">当前信任根指纹：读取中…</div>
+
+    <div class="msg" id="msg"></div>
+
+    <div class="actions">
+      <button id="btnReset" type="button" hidden>恢复出包默认</button>
+      <div class="right">
+        <button id="btnPreview" type="button">核验指纹</button>
+        <button id="btnSave" class="primary" type="button">保存并切换</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    const urlInput = document.getElementById('serverUrl');
+    const caInput = document.getElementById('caPem');
+    const fpBox = document.getElementById('fpBox');
+    const msgEl = document.getElementById('msg');
+    const btnReset = document.getElementById('btnReset');
+    const btnSave = document.getElementById('btnSave');
+
+    function setMsg(text, kind) {
+      msgEl.textContent = text || '';
+      msgEl.className = 'msg' + (kind ? ' ' + kind : '');
+    }
+
+    async function loadState() {
+      try {
+        const st = await invoke('settings_get_state');
+        urlInput.value = st.serverUrl || '';
+        fpBox.textContent = '当前信任根指纹：' + (st.certSha256 || '未设置（请粘贴管理员分发的公开 root.crt）');
+        btnReset.hidden = !st.hasEmbeddedDefault;
+      } catch (e) {
+        setMsg('读取设置失败：' + e, 'err');
+      }
+    }
+
+    document.getElementById('btnPreview').addEventListener('click', async () => {
+      setMsg('', '');
+      const pem = caInput.value.trim();
+      if (!pem) {
+        setMsg('请先粘贴公司公开 root.crt 内容后再核验指纹。', 'err');
+        return;
+      }
+      try {
+        const res = await invoke('settings_preview_cert', { pem });
+        fpBox.textContent = '待导入证书 SHA-256 指纹（共 ' + res.certCount + ' 张）：' + res.sha256;
+        setMsg('证书格式有效，请与管理员公布的指纹核对一致后再保存。', 'ok');
+      } catch (e) {
+        setMsg(String(e), 'err');
+      }
+    });
+
+    btnSave.addEventListener('click', async () => {
+      setMsg('', '');
+      btnSave.disabled = true;
+      try {
+        const pem = caInput.value.trim();
+        await invoke('settings_save_server', {
+          serverUrl: urlInput.value.trim(),
+          caPem: pem.length ? pem : null,
+        });
+        setMsg('已切换服务器并重新加载登录页。', 'ok');
+      } catch (e) {
+        setMsg(String(e), 'err');
+      } finally {
+        btnSave.disabled = false;
+      }
+    });
+
+    btnReset.addEventListener('click', async () => {
+      setMsg('', '');
+      try {
+        await invoke('settings_reset_default');
+        caInput.value = '';
+        await loadState();
+        setMsg('已恢复出包默认服务器设置。', 'ok');
+      } catch (e) {
+        setMsg(String(e), 'err');
+      }
+    });
+
+    loadState();
+  </script>
+</body>
+</html>

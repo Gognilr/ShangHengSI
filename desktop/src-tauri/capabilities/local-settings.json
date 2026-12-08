@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "local-settings",
+  "description": "仅对本地内置可信窗口（服务器设置小窗与兜底提示页）开放配置命令，绝不放行远端网页。",
+  "local": true,
+  "windows": ["server-settings", "main"],
+  "permissions": [
+    "core:default",
+    "allow-desktop-open-server-settings",
+    "allow-settings-get-state",
+    "allow-settings-preview-cert",
+    "allow-settings-save-server",
+    "allow-settings-reset-default"
+  ]
+}
