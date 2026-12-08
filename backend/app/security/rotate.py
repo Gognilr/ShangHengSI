@@ -1,12 +1,14 @@
 """停服主密钥轮换（V2-C-07）。显式使用两把密钥，不改变进程内主密钥缓存。"""
 import hashlib
+import hmac
 import os
 import re
 import sys
 import tempfile
 from pathlib import Path
 
-from sqlalchemy import and_, select, tuple_, update
+from sqlalchemy import and_, func, select, tuple_, update
+from sqlalchemy.exc import IntegrityError
 
 from app.db.base import Base
 from app.db import models  # noqa: F401  注册全部元数据
@@ -47,8 +49,74 @@ def _tables():
     return groups.items()
 
 
+# 轮换的中间表示与真实索引（小写 hex）完全不相交；长度不变且可逆。
+# 整个发票身份表只用一个事务；即便新旧索引的值交换，也不会撞唯一约束。
+_HEX = "0123456789abcdef"
+_STAGED = "GHIJKLMNOPQRSTUV"
+_STAGE_TRANS = str.maketrans(_HEX, _STAGED)
+
+
+def _preserve_onupdate(table, values):
+    return {**{col.name: col for col in table.c if col.onupdate is not None}, **values}
+
+
+def _check_invoice_index(canonical, digest, key, location):
+    expected = crypto.invoice_identity_hmac(canonical, key=key)
+    if not isinstance(digest, str) or not digest.isascii() or not hmac.compare_digest(digest, expected):
+        raise RotationError(f"发票身份索引校验失败：{location}")
+
+
+def _rotate_invoices(engine, table, columns, old_key, new_key, batch_size):
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql("LOCK TABLE invoice_identities IN EXCLUSIVE MODE")
+            last = None
+            while True:
+                q = select(table.c.id, table.c.identity_hmac, *columns).order_by(table.c.id).limit(batch_size)
+                if last is not None:
+                    q = q.where(table.c.id > last)
+                rows = conn.execute(q).mappings().all()
+                if not rows:
+                    break
+                for row in rows:
+                    location = f"{table.name} 主键 {row['id']}"
+                    active_key = new_key
+                    try:
+                        try:
+                            canonical = crypto.decrypt_text(row["canonical_enc"], key=new_key)
+                        except crypto.DecryptionError:
+                            active_key = old_key
+                            canonical = crypto.decrypt_text(row["canonical_enc"], key=old_key)
+                    except (crypto.DecryptionError, UnicodeError):
+                        raise RotationError(f"无法解密：{location}") from None
+                    _check_invoice_index(canonical, row["identity_hmac"], active_key, location)
+                    values = {}
+                    if active_key == old_key:
+                        values["canonical_enc"] = crypto.encrypt_text(canonical, key=new_key)
+                        digest = crypto.invoice_identity_hmac(canonical, key=new_key)
+                        values["identity_hmac"] = digest.translate(_STAGE_TRANS)
+                    for col in columns:
+                        if col.name != "canonical_enc" and row[col.name] is not None:
+                            rotated = _rotate_blob(row[col.name], old_key, new_key, location)
+                            if rotated is not None:
+                                values[col.name] = rotated
+                    if values:
+                        conn.execute(update(table).where(table.c.id == row["id"]).values(_preserve_onupdate(table, values)))
+                last = rows[-1]["id"]
+            idx = table.c.identity_hmac
+            conn.execute(update(table).where(func.left(idx, 1).in_(list(_STAGED))).values(_preserve_onupdate(
+                table, {"identity_hmac": func.translate(idx, _STAGED, _HEX)},
+            )))
+    except IntegrityError:
+        # 报错不能显示 SQL 参数（含密文、摘要等）；失败时无中间索引可见。
+        raise RotationError("发票身份索引冲突：invoice_identities 已回滚") from None
+
+
 def _rotate_database(engine, old_key, new_key, batch_size):
     for table, columns in _tables():
+        if table.name == "invoice_identities":
+            _rotate_invoices(engine, table, columns, old_key, new_key, batch_size)
+            continue
         keys = list(table.primary_key)
         last = None
         while True:
@@ -71,8 +139,7 @@ def _rotate_database(engine, old_key, new_key, batch_size):
                                 values[column.name] = changed
                     if values:
                         # 仅更换密文，不改变业务修改时间等 Python onupdate 字段。
-                        values.update({col.name: col for col in table.c if col.onupdate is not None and col.name not in values})
-                        conn.execute(update(table).where(and_(*(key == value for key, value in zip(keys, pk)))).values(**values))
+                        conn.execute(update(table).where(and_(*(key == value for key, value in zip(keys, pk)))).values(_preserve_onupdate(table, values)))
                 last = [rows[-1][key.name] for key in keys]
             _after_batch()
 
@@ -154,7 +221,19 @@ def rotate_key(engine, files_dir, old_key, new_key, *, batch_size=500):
 def verify_key(engine, files_dir, key):
     for table, columns in _tables():
         with engine.connect() as conn:
+            if table.name == "invoice_identities":
+                # 查重依赖索引而非密文能解开即可；流式全量验证，不依赖抽样。
+                q = select(table.c.id, table.c.canonical_enc, table.c.identity_hmac)
+                for row in conn.execute(q.execution_options(yield_per=500)):
+                    location = f"{table.name} 主键 {row.id}"
+                    try:
+                        canonical = crypto.decrypt_text(row.canonical_enc, key=key)
+                    except (crypto.DecryptionError, UnicodeError):
+                        raise RotationError(f"校验失败：{location}") from None
+                    _check_invoice_index(canonical, row.identity_hmac, key, location)
             for col in columns:
+                if table.name == "invoice_identities" and col.name == "canonical_enc":
+                    continue
                 rows = conn.execute(select(*table.primary_key, col).where(col.is_not(None)).order_by(*table.primary_key).limit(20)).mappings()
                 for row in rows:
                     try:

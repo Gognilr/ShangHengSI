@@ -7,11 +7,14 @@
 主密钥、明文都不得出现在日志、异常消息中。
 """
 import base64
+import hmac
 import os
 from functools import lru_cache
 from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from app.config import get_settings, read_secret_file
@@ -45,6 +48,18 @@ def get_master_key() -> bytes:
 def check_master_key() -> None:
     """启动时调用：主密钥缺失或长度不对时抛出异常，阻止 app 和 worker 启动。"""
     get_master_key()
+
+
+def invoice_identity_hmac(canonical: str, *, key: bytes | None = None) -> str:
+    """V39Q-05：只对已规范化的票据身份做索引；域标识是持久格式的一部分。"""
+    master = get_master_key() if key is None else key
+    if len(master) != KEY_SIZE:
+        raise ValueError("主密钥长度不正确")
+    index_key = HKDF(
+        algorithm=hashes.SHA256(), length=32, salt=None,
+        info=b"ShangHengSI/invoice-folder/identity-hmac/v1",
+    ).derive(master)
+    return hmac.digest(index_key, canonical.encode("utf-8"), "sha256").hex()
 
 
 def encrypt(plaintext: bytes, *, key: bytes | None = None, aad: bytes | None = None) -> bytes:

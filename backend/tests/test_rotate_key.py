@@ -175,3 +175,86 @@ def test_v2c07_metadata_includes_future_columns(rotation):
 # V2Q-75（C-09 审核修订）：只处理按存储规则命名的原件，其他条目不读不改；不合格原件在改库前报错。
 
 
+
+
+def test_v39_invoice_lookup_after_rotation_and_index_verification(db_engine, tmp_path):
+    from app.security import rotate
+
+    # 独立 RFC 5869/SHA-256 固定向量：域标识/编码变动不能静默改写历史索引格式。
+    assert crypto.invoice_identity_hmac("digital:00000000000000000001", key=bytes(range(32))) == (
+        "ea7ac79547a025099cb52b9706c7b514a0785d7fb7e2311d6ca636c4b43c4661"
+    )
+    table = Base.metadata.tables["invoice_identities"]
+    old, new = crypto.get_master_key(), b"I" * 32
+    canonicals = ["digital:00000000000000000001", "traditional:000000000001:00000002"]
+    files = tmp_path / "invoice-rotation"
+    files.mkdir()
+    with db_engine.begin() as conn:
+        for canonical in canonicals:
+            conn.execute(table.insert().values(
+                canonical_enc=crypto.encrypt_text(canonical, key=old),
+                identity_hmac=crypto.invoice_identity_hmac(canonical, key=old),
+                summary_enc=crypto.encrypt_text("虚构票面摘要", key=old),
+            ))
+    rotate.verify_key(db_engine, files, old)
+    rotate.rotate_key(db_engine, files, old, new, batch_size=1)
+    rotate.verify_key(db_engine, files, new)
+
+    def snapshot():
+        with db_engine.connect() as conn:
+            return conn.execute(select(table).order_by(table.c.id)).mappings().all()
+
+    for canonical in canonicals:
+        with db_engine.connect() as conn:
+            def lookup(key):
+                return conn.execute(select(table).where(
+                    table.c.identity_hmac == crypto.invoice_identity_hmac(canonical, key=key)
+                )).mappings().one_or_none()
+            assert lookup(old) is None
+            hit = lookup(new)
+            assert crypto.decrypt_text(hit["canonical_enc"], key=new) == canonical
+            assert crypto.decrypt_text(hit["summary_enc"], key=new) == "虚构票面摘要"
+
+    before = snapshot()
+    rotate.rotate_key(db_engine, files, old, new, batch_size=1)
+    assert snapshot() == before  # 重跑不改 nonce，也不漂移 HMAC。
+    with db_engine.begin() as conn:
+        conn.execute(update(table).where(table.c.id == before[0]["id"]).values(identity_hmac="0" * 64))
+    with pytest.raises(rotate.RotationError, match="发票身份索引校验失败"):
+        rotate.verify_key(db_engine, files, new)
+
+
+def test_v39_rotation_atomic_when_identity_keys_exchange(db_engine, tmp_path, monkeypatch):
+    from app.security import rotate
+    from uuid import UUID
+
+    table = Base.metadata.tables["invoice_identities"]
+    old, new = crypto.get_master_key(), b"X" * 32
+    files = tmp_path / "invoice-exchange"
+    files.mkdir()
+    rows = ["fictional:00001", "fictional:00002"]
+    digest = {s: crypto.invoice_identity_hmac(s, key=old) for s in rows}
+    with db_engine.begin() as conn:
+        for i, s in enumerate(rows, 1):
+            conn.execute(table.insert().values(id=UUID(int=i), canonical_enc=crypto.encrypt_text(s, key=old),
+                                               identity_hmac=digest[s] if i == 1 else "0" * 64))
+
+    # 第二行损坏：即使第一行已处理，外部仍只能看到旧索引 + 旧密文。
+    with pytest.raises(rotate.RotationError, match="发票身份索引校验失败"):
+        rotate.rotate_key(db_engine, files, old, new, batch_size=1)
+    with db_engine.begin() as conn:
+        first = conn.execute(select(table).where(table.c.id == UUID(int=1))).mappings().one()
+        assert first["identity_hmac"] == digest[rows[0]]
+        assert crypto.decrypt_text(first["canonical_enc"], key=old) == rows[0]
+        conn.execute(update(table).where(table.c.id == UUID(int=2)).values(identity_hmac=digest[rows[1]]))
+
+    # 人为制造新旧索引互换，确定性覆盖立即唯一约束（不用等待随机碰撞）。
+    swapped = {rows[0]: digest[rows[1]], rows[1]: digest[rows[0]]}
+    real_hmac = crypto.invoice_identity_hmac
+    monkeypatch.setattr(crypto, "invoice_identity_hmac",
+                        lambda s, *, key: swapped[s] if key == new else real_hmac(s, key=key))
+    rotate.rotate_key(db_engine, files, old, new, batch_size=1)
+    rotate.verify_key(db_engine, files, new)
+    with db_engine.connect() as conn:
+        for i, s in enumerate(rows, 1):
+            assert conn.scalar(select(table.c.id).where(table.c.identity_hmac == swapped[s])) == UUID(int=i)
