@@ -20,6 +20,8 @@ const ALLOWED_COMMANDS: &[&str] = &[
     "desktop_notify",
     "desktop_check_update",
     "desktop_install_update",
+    "desktop_set_busy_guard",
+    "desktop_report_route",
     "settings_get_state",
     "settings_preview_cert",
     "settings_save_server",

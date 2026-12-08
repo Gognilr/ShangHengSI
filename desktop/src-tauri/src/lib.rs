@@ -3,6 +3,7 @@ pub mod cert;
 pub mod config;
 pub mod cred;
 pub mod download;
+pub mod lifecycle;
 pub mod notify;
 pub mod print;
 pub mod session;
@@ -17,6 +18,7 @@ use crate::config::{
     StoredConfig,
 };
 use crate::download::SaveFileResult;
+use crate::lifecycle::{LifecycleController, LifecyclePhase};
 use crate::notify::{NotifyPayload, SafeNotification};
 use crate::print::UrlAction;
 use crate::single_instance::{SingleInstanceGuard, SingleInstanceOutcome};
@@ -35,10 +37,11 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 static CHILD_WINDOW_SEQ: AtomicUsize = AtomicUsize::new(1);
 
-/// 运行期共享状态：当前生效的单一锁定服务器配置、本地数据目录、显式退出标志与单实例锁句柄。
+/// 运行期共享状态：当前生效的单一锁定服务器配置、本地数据目录、生命周期控制器、显式退出标志与单实例锁句柄。
 pub struct AppState {
     pub local_data_dir: PathBuf,
     pub effective: RwLock<Option<EffectiveConfig>>,
+    pub lifecycle: LifecycleController,
     pub explicit_quit: AtomicBool,
     pub _single_instance: Mutex<Option<SingleInstanceGuard>>,
 }
@@ -94,7 +97,9 @@ fn register_remote_capability(app: &AppHandle, origin: &str) -> Result<(), Strin
         .permission("allow-desktop-open-url")
         .permission("allow-desktop-notify")
         .permission("allow-desktop-check-update")
-        .permission("allow-desktop-install-update");
+        .permission("allow-desktop-install-update")
+        .permission("allow-desktop-set-busy-guard")
+        .permission("allow-desktop-report-route");
 
     app.add_capability(cap)
         .map_err(|e| format!("注册远端同源安全白名单失败: {e}"))
@@ -146,15 +151,16 @@ fn open_internal_child_window(
 }
 
 /// 打开或重建主业务窗口 `main`：
-/// - 已配置服务器地址时直达商衡 HTTPS 登录页，使用按 `origin + cert_sha256` 隔离的 WebView2 缓存目录；
+/// - 已配置服务器地址时直达商衡 HTTPS 登录页（或二级销毁唤醒时的同源最近路由），使用按 `origin + cert_sha256` 隔离的 WebView2 缓存目录；
 /// - 严格锁定导航范围至单一 HTTPS origin，防止任何外部跳转；
 /// - 拦截 `window.open` / `target="_blank"`：站内同源走受控站内子窗，仅 `https:`/`http:` 外链交系统浏览器；
-/// - 拦截关闭事件最小化到托盘，首次最小化时发脱敏提示。
+/// - 拦截关闭事件最小化到托盘，无活动守卫时立即一级释放 WebView2 并启动长闲置二级销毁倒计时。
 fn create_or_recreate_main_window(
     app: &AppHandle,
     local_data_dir: &std::path::Path,
     cfg_opt: Option<EffectiveConfig>,
     start_hidden: bool,
+    restore_route: Option<&str>,
 ) -> Result<(), String> {
     if let Some(old_win) = app.get_webview_window("main") {
         #[cfg(windows)]
@@ -167,7 +173,13 @@ fn create_or_recreate_main_window(
     let (webview_url, profile_dir, locked_cfg) = match cfg_opt {
         Some(cfg) => {
             register_remote_capability(app, &cfg.origin)?;
-            let url = cfg.login_url()?;
+            let url = match restore_route.and_then(lifecycle::sanitize_internal_route) {
+                Some(route) => url::Url::parse(&format!("{}{}", cfg.origin, route))
+                    .ok()
+                    .filter(|u| is_same_origin(u.as_str(), &cfg.origin))
+                    .unwrap_or(cfg.login_url()?),
+                None => cfg.login_url()?,
+            };
             let dir = local_data_dir.join("webview2").join(cfg.webview_profile_key());
             (WebviewUrl::External(url), dir, Some(cfg))
         }
@@ -238,6 +250,11 @@ fn create_or_recreate_main_window(
             api.prevent_close();
             let _ = close_win.hide();
 
+            // 无活动忙态守卫时立即执行 WebView2 一级释放并启动长闲置二级销毁计时（V39Q-18）
+            if let Some(epoch) = state.lifecycle.enter_tray() {
+                lifecycle::trigger_suspend_and_schedule_destroy(&close_app, epoch);
+            }
+
             // 首次关闭到托盘时发出一次性脱敏提示并记录标记
             let mut stored = load_stored_config(&state.local_data_dir);
             if !stored.tray_hint_shown {
@@ -265,7 +282,45 @@ fn create_or_recreate_main_window(
         )?;
     }
 
+    let state = app.state::<AppState>();
+    state.lifecycle.mark_initial_phase(if start_hidden {
+        LifecyclePhase::HiddenBusy
+    } else {
+        LifecyclePhase::Active
+    });
+
     Ok(())
+}
+
+/// 唤醒主窗口（托盘点击、单实例唤起或通知点击）：
+/// - 若主窗口存在（含一级挂起态）：先 `Resume()` + 恢复 `NORMAL` 内存级别再显示聚焦；
+/// - 若主窗口已在长闲置二级释放中销毁（或静默开机自启尚未创建）：重建主窗口并恢复最近站内路由（前端经 `resume-ticket` 无感恢复会话）。
+pub fn wake_main_window(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    state.lifecycle.mark_active();
+
+    if let Some(win) = app.get_webview_window("main") {
+        lifecycle::apply_webview2_resume(win.as_ref());
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+        return;
+    }
+
+    let cfg_opt = state.effective.read().ok().and_then(|g| g.clone());
+    let restore_route = state.lifecycle.last_route();
+    let _ = create_or_recreate_main_window(
+        app,
+        &state.local_data_dir,
+        cfg_opt,
+        false,
+        restore_route.as_deref(),
+    );
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
 }
 
 /// 打开独立本地可信「服务器设置 / 切换服务器」小窗。
@@ -289,14 +344,15 @@ pub fn open_server_settings_window(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// 从托盘触发退出登录：同步注销服务端设备会话与本机 DPAPI 凭据并重载至登录页。
+/// 从托盘触发退出登录：同步注销服务端设备会话与本机 DPAPI 凭据、立即清理忙态与路由并重载至登录页。
 pub fn logout_and_reload(app: &AppHandle) {
     let state = app.state::<AppState>();
+    state.lifecycle.reset_for_logout();
     let cfg_opt = state.effective.read().ok().and_then(|g| g.clone());
     if let Some(cfg) = cfg_opt.clone() {
         session::logout_device(&cfg);
     }
-    let _ = create_or_recreate_main_window(app, &state.local_data_dir, cfg_opt, false);
+    let _ = create_or_recreate_main_window(app, &state.local_data_dir, cfg_opt, false, None);
 }
 
 /// 从托盘触发完全退出：置显式退出标志后优雅结束应用。
@@ -454,12 +510,33 @@ fn desktop_request_resume_ticket(state: State<'_, AppState>) -> Result<Option<St
 
 #[tauri::command]
 fn desktop_clear_device_credential(state: State<'_, AppState>) -> Result<(), String> {
+    state.lifecycle.reset_for_logout();
     if let Ok(guard) = state.effective.read() {
         if let Some(cfg) = guard.as_ref() {
             cred::delete_device_token(&cfg.origin);
         }
     }
     Ok(())
+}
+
+#[tauri::command]
+fn desktop_set_busy_guard(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    token: String,
+    kind: String,
+    active: bool,
+) -> usize {
+    let (count, suspend_epoch) = state.lifecycle.set_busy_guard(&token, &kind, active);
+    if let Some(epoch) = suspend_epoch {
+        lifecycle::trigger_suspend_and_schedule_destroy(&app, epoch);
+    }
+    count
+}
+
+#[tauri::command]
+fn desktop_report_route(state: State<'_, AppState>, route: String) {
+    state.lifecycle.report_route(&route);
 }
 
 #[tauri::command]
@@ -600,7 +677,8 @@ fn settings_save_server(
         _ => existing.ca_pem,
     };
 
-    // 切换服务器或证书前：注销旧设备会话、清除旧 DPAPI 凭据
+    // 切换服务器或证书前：注销旧设备会话、清除旧 DPAPI 凭据与生命周期状态
+    state.lifecycle.reset_for_logout();
     let old_cfg = state.effective.read().ok().and_then(|g| g.clone());
     if let Some(old) = old_cfg {
         session::logout_device(&old);
@@ -619,7 +697,7 @@ fn settings_save_server(
     }
 
     // 清除 WebView2 AlwaysAllow 缓存并重建隔离缓存目录的主窗口
-    create_or_recreate_main_window(&app, &state.local_data_dir, new_effective, false)?;
+    create_or_recreate_main_window(&app, &state.local_data_dir, new_effective, false, None)?;
     if let Some(win) = app.get_webview_window("server-settings") {
         let _ = win.close();
     }
@@ -628,6 +706,7 @@ fn settings_save_server(
 
 #[tauri::command]
 fn settings_reset_default(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.lifecycle.reset_for_logout();
     let old_cfg = state.effective.read().ok().and_then(|g| g.clone());
     if let Some(old) = old_cfg {
         session::logout_device(&old);
@@ -637,7 +716,7 @@ fn settings_reset_default(app: AppHandle, state: State<'_, AppState>) -> Result<
     if let Ok(mut guard) = state.effective.write() {
         *guard = new_effective.clone();
     }
-    create_or_recreate_main_window(&app, &state.local_data_dir, new_effective, false)?;
+    create_or_recreate_main_window(&app, &state.local_data_dir, new_effective, false, None)?;
     Ok(())
 }
 
@@ -667,6 +746,8 @@ pub fn run() {
             desktop_notify,
             desktop_check_update,
             desktop_install_update,
+            desktop_set_busy_guard,
+            desktop_report_route,
             settings_get_state,
             settings_preview_cert,
             settings_save_server,
@@ -688,20 +769,30 @@ pub fn run() {
                 g.spawn_activation_listener(app.handle().clone());
             }
 
+            let lifecycle_ctrl = LifecycleController::default();
+            if start_hidden {
+                lifecycle_ctrl.mark_initial_phase(LifecyclePhase::Destroyed);
+            }
+
             app.manage(AppState {
                 local_data_dir: local_data_dir.clone(),
                 effective: RwLock::new(effective.clone()),
+                lifecycle: lifecycle_ctrl,
                 explicit_quit: AtomicBool::new(false),
                 _single_instance: Mutex::new(taken_guard),
             });
 
             tray::setup_tray(app.handle())?;
-            create_or_recreate_main_window(
-                app.handle(),
-                &local_data_dir,
-                effective,
-                start_hidden,
-            )?;
+            // 开机静默自启时不预创建 WebView2 主窗口（零渲染进程内存），待用户点击托盘时按需创建
+            if !start_hidden {
+                create_or_recreate_main_window(
+                    app.handle(),
+                    &local_data_dir,
+                    effective,
+                    false,
+                    None,
+                )?;
+            }
             Ok(())
         })
         .run(tauri::generate_context!())

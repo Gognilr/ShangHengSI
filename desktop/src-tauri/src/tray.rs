@@ -6,7 +6,7 @@
 use crate::autostart;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 pub const TRAY_ID: &str = "main-tray";
 pub const MENU_SHOW: &str = "tray_show";
@@ -160,11 +160,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
 }
 
 pub fn show_main_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
-    }
+    crate::wake_main_window(app);
 }
 
 #[cfg(test)]
