@@ -64,8 +64,12 @@ export const useAuthStore = defineStore('auth', () => {
             await refresh(false)
             return
           } catch {
-            // 恢复票据无效或设备会话已被撤销，落回登录页
+            // 恢复票据无效或设备会话已被撤销，立即清理本地凭据与路由记录并落回登录页
+            void platform.deviceSession.clearLocalCredential()
           }
+        } else {
+          // Rust 侧未能换取有效票据（设备会话已被撤销/过期），同步清理本地状态
+          void platform.deviceSession.clearLocalCredential()
         }
       }
       clear()

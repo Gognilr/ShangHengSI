@@ -11,17 +11,29 @@ const messageConfig = { placement: 'bottom' as const, duration: 1800, offset: 32
 const auth = useAuthStore()
 const router = useRouter()
 
-// 桌面通知点击跳转（V39-A-02）：跳转前先校验当前会话登录态与改密状态，路由守卫再校验页面权限
+// 桌面通知点击跳转（V39-A-02）与最近站内路由同步（V39-A-04 长闲置销毁后重建恢复）
 let stopNotifyNav: (() => void) | null = null
+let stopRouteSync: (() => void) | null = null
 onMounted(() => {
   stopNotifyNav = platform.notify.onNavigate(route => {
     if (!auth.isLoggedIn || auth.mustChangePassword) return
     void router.push(route)
   })
+  stopRouteSync = router.afterEach(to => {
+    if (auth.isLoggedIn && !auth.mustChangePassword && !to.meta.public) {
+      platform.lifecycle.reportRoute(to.fullPath)
+    }
+  })
+  const current = router.currentRoute.value
+  if (auth.isLoggedIn && !auth.mustChangePassword && !current.meta.public) {
+    platform.lifecycle.reportRoute(current.fullPath)
+  }
 })
 onBeforeUnmount(() => {
   stopNotifyNav?.()
   stopNotifyNav = null
+  stopRouteSync?.()
+  stopRouteSync = null
 })
 </script>
 

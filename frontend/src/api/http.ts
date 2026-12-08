@@ -2,6 +2,7 @@
  * 请求封装（SPEC 19.1）：前缀 /api/v1；修改类请求自动带 X-CSRF-Token；
  * 401 时清除登录状态并跳转登录页；错误统一为 ApiError（code / message 来自后端）。
  */
+import { platform } from '@/platform'
 
 export const API_PREFIX = '/api/v1'
 
@@ -68,6 +69,7 @@ async function request<T>(method: Method, path: string, opts: RequestOptions = {
   if (opts.body !== undefined && !opts.form) headers['Content-Type'] = 'application/json'
   if (method !== 'GET' && csrfToken) headers['X-CSRF-Token'] = csrfToken
 
+  const releaseUploadGuard = opts.form ? platform.lifecycle.acquireBusyGuard('upload') : null
   let res: Response
   try {
     res = await fetch(url, {
@@ -79,65 +81,75 @@ async function request<T>(method: Method, path: string, opts: RequestOptions = {
       body: opts.form ?? (opts.body !== undefined ? JSON.stringify(opts.body) : undefined),
     })
   } catch {
+    releaseUploadGuard?.()
     throw new ApiError(0, 'NETWORK_ERROR', '无法连接服务器，请检查网络后重试')
   }
-
-  if (res.ok) {
-    if (res.status === 204) return undefined as T
-    return read(res)
-  }
-
-  let code = 'HTTP_ERROR'
-  let message = `请求失败（${res.status}）`
-  let responseData: unknown
   try {
-    const data = (await res.json()) as { code?: string; message?: string }
-    responseData = data
-    if (data.code) code = data.code
-    if (data.message) message = data.message
-  } catch {
-    // 响应不是 JSON（如网关错误页），保留默认说明
-  }
+    if (res.ok) {
+      if (res.status === 204) return undefined as T
+      return await read(res)
+    }
 
-  if (res.status === 401 && !opts.silent401) hooks.onUnauthorized()
-  if (res.status === 403 && code === 'PASSWORD_CHANGE_REQUIRED') hooks.onPasswordChangeRequired()
-  throw new ApiError(res.status, code, message, responseData)
+    let code = 'HTTP_ERROR'
+    let message = `请求失败（${res.status}）`
+    let responseData: unknown
+    try {
+      const data = (await res.json()) as { code?: string; message?: string }
+      responseData = data
+      if (data.code) code = data.code
+      if (data.message) message = data.message
+    } catch {
+      // 响应不是 JSON（如网关错误页），保留默认说明
+    }
+
+    if (res.status === 401 && !opts.silent401) hooks.onUnauthorized()
+    if (res.status === 403 && code === 'PASSWORD_CHANGE_REQUIRED') hooks.onPasswordChangeRequired()
+    throw new ApiError(res.status, code, message, responseData)
+  } finally {
+    releaseUploadGuard?.()
+  }
 }
 
-/** 取二进制响应（原件预览）：带 Cookie、统一处理 401 和错误码，不要求 JSON。 */
+/** 取二进制响应（原件预览与导出下载）：带 Cookie、统一处理 401 和错误码，并持桌面端下载忙态守卫。 */
 async function requestDownload(path: string): Promise<{ blob: Blob; filename: string; headers: Headers }> {
-  let res: Response
+  const releaseDownloadGuard = platform.lifecycle.acquireBusyGuard('download')
   try {
-    res = await fetch(API_PREFIX + path, { method: 'GET', credentials: 'same-origin' })
-  } catch {
-    throw new ApiError(0, 'NETWORK_ERROR', '无法连接服务器，请检查网络后重试')
-  }
-  if (res.ok) {
-    const disposition = res.headers.get('Content-Disposition') ?? ''
-    const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1]
-    const fallback = /filename="([^"]+)"/i.exec(disposition)?.[1] ?? 'report.docx'
-    let filename = fallback
-    try { if (encoded) filename = decodeURIComponent(encoded) } catch { /* 使用响应头中的回退文件名 */ }
-    return { blob: await res.blob(), filename, headers: res.headers }
-  }
+    let res: Response
+    try {
+      res = await fetch(API_PREFIX + path, { method: 'GET', credentials: 'same-origin' })
+    } catch {
+      throw new ApiError(0, 'NETWORK_ERROR', '无法连接服务器，请检查网络后重试')
+    }
+    if (res.ok) {
+      const disposition = res.headers.get('Content-Disposition') ?? ''
+      const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1]
+      const fallback = /filename="([^"]+)"/i.exec(disposition)?.[1] ?? 'report.docx'
+      let filename = fallback
+      try { if (encoded) filename = decodeURIComponent(encoded) } catch { /* 使用响应头中的回退文件名 */ }
+      return { blob: await res.blob(), filename, headers: res.headers }
+    }
 
-  let code = 'HTTP_ERROR'
-  let message = `请求失败（${res.status}）`
-  try {
-    const data = (await res.json()) as { code?: string; message?: string }
-    if (data.code) code = data.code
-    if (data.message) message = data.message
-  } catch {
-    // 响应不是 JSON，保留默认说明
+    let code = 'HTTP_ERROR'
+    let message = `请求失败（${res.status}）`
+    try {
+      const data = (await res.json()) as { code?: string; message?: string }
+      if (data.code) code = data.code
+      if (data.message) message = data.message
+    } catch {
+      // 响应不是 JSON，保留默认说明
+    }
+    if (res.status === 401) hooks.onUnauthorized()
+    if (res.status === 403 && code === 'PASSWORD_CHANGE_REQUIRED') hooks.onPasswordChangeRequired()
+    throw new ApiError(res.status, code, message)
+  } finally {
+    releaseDownloadGuard()
   }
-  if (res.status === 401) hooks.onUnauthorized()
-  if (res.status === 403 && code === 'PASSWORD_CHANGE_REQUIRED') hooks.onPasswordChangeRequired()
-  throw new ApiError(res.status, code, message)
 }
 
-/** 助手大文件上传；与普通请求共用 Cookie、CSRF 和会话失效处理。 */
+/** 助手大文件上传；与普通请求共用 Cookie、CSRF 和会话失效处理，上传期间持桌面端忙态守卫。 */
 export function postFormWithProgress<T>(path: string, form: FormData, onProgress: (loaded: number, total: number) => void): Promise<T> {
-  return new Promise((resolve, reject) => {
+  const releaseUploadGuard = platform.lifecycle.acquireBusyGuard('upload')
+  return new Promise<T>((resolve, reject) => {
     const xhr = new XMLHttpRequest()
     xhr.open('POST', API_PREFIX + path)
     xhr.withCredentials = true
@@ -163,6 +175,8 @@ export function postFormWithProgress<T>(path: string, form: FormData, onProgress
       reject(new ApiError(xhr.status, code, data?.message ?? `请求失败（${xhr.status}）`, data))
     }
     xhr.send(form)
+  }).finally(() => {
+    releaseUploadGuard()
   })
 }
 

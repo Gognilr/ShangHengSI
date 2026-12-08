@@ -866,7 +866,24 @@ function startSubmitClock() {
   submitSeconds.value = 0
   submitTimer = window.setInterval(() => { submitSeconds.value += 1 }, 1000)
 }
-onBeforeUnmount(() => window.clearInterval(submitTimer))
+// 确认页未保存编辑或保存进行中时持桌面端忙态守卫，防止进托盘误挂起/销毁（V39-A-04 / V39Q-18）
+const hasUnsavedWork = computed(() =>
+  ocrEditing.value || !!editingParty.value || noteDrawer.value || saving.value > 0 || ocrSaving.value || noteSaving.value || draftSaving.value
+)
+let releaseEditGuard: (() => void) | null = null
+watch(hasUnsavedWork, (active) => {
+  if (active && !releaseEditGuard) {
+    releaseEditGuard = platform.lifecycle.acquireBusyGuard('editing')
+  } else if (!active && releaseEditGuard) {
+    releaseEditGuard()
+    releaseEditGuard = null
+  }
+}, { immediate: true })
+onBeforeUnmount(() => {
+  window.clearInterval(submitTimer)
+  releaseEditGuard?.()
+  releaseEditGuard = null
+})
 
 async function confirmSend() {
   if (!canConfirm.value || needsRecheck.value || checking.value || submitting.value || Date.now() - focusedByHotkeyAt < 600) return

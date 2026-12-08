@@ -22,8 +22,12 @@ interface FileState { loading: boolean; error: string; nodes: PreviewNode[]; ima
 
 const states = reactive<Record<string, FileState>>({})
 const pdfDocs = new Map<string, PDFDocumentProxy>() // 不放进响应式状态
-const pdfTasks: PDFDocumentLoadingTask[] = []
+const pdfTasks = new Map<string, PDFDocumentLoadingTask>()
 const rendered = new Set<string>()
+const renderedPages = new Map<number, string>()
+const visiblePages = new Set<number>()
+const KEEP_PAGE_MARGIN = 4 // 视口外画布回收窗口：仅保留可视页及前后各 4 页（V39-A-04 / V39Q-18）
+let anchorPage = 1
 const body = ref<HTMLElement | null>(null)
 const viewWidth = ref(600)
 const state = computed(() => states[props.file.id])
@@ -95,8 +99,14 @@ async function openPdf(fileId: string, st: FileState, data: ArrayBuffer) {
   const pdfjs = await import('pdfjs-dist')
   pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl
   const task = pdfjs.getDocument({ data })
-  pdfTasks.push(task)
+  pdfTasks.set(fileId, task)
   const doc = await task.promise
+  if (props.file.id !== fileId) {
+    // 异步加载期间用户已切换文件，立即销毁避免残留内存
+    pdfTasks.delete(fileId)
+    void task.destroy()
+    return
+  }
   pdfDocs.set(fileId, doc)
   const pages: PdfPage[] = []
   for (let n = 1; n <= doc.numPages; n++) {
@@ -106,16 +116,84 @@ async function openPdf(fileId: string, st: FileState, data: ArrayBuffer) {
   st.pdfPages = pages
 }
 
-// ---- PDF：只渲染进入可视区域的页 ----
+/** 释放非当前文件的 PDF 文档实例与图片对象 URL，防止多文件切换后内存持续累积。 */
+function releaseOtherFiles(keepFileId: string) {
+  for (const [id, task] of [...pdfTasks.entries()]) {
+    if (id === keepFileId) continue
+    pdfTasks.delete(id)
+    pdfDocs.delete(id)
+    void task.destroy()
+  }
+  for (const id of Object.keys(states)) {
+    if (id === keepFileId) continue
+    const st = states[id]
+    if (st?.imageUrl) URL.revokeObjectURL(st.imageUrl)
+    delete states[id]
+  }
+}
+
+/** 清零指定页 canvas 的像素缓冲，归还渲染进程/GPU 内存。 */
+function clearPageCanvas(pageNum: number) {
+  const canvas = body.value?.querySelector<HTMLCanvasElement>(`canvas[data-page="${pageNum}"]`)
+  if (canvas && (canvas.width > 0 || canvas.height > 0)) {
+    canvas.width = 0
+    canvas.height = 0
+  }
+  const key = renderedPages.get(pageNum)
+  if (key) {
+    rendered.delete(key)
+    renderedPages.delete(pageNum)
+  }
+}
+
+/** 回收离屏过远（可视页范围前后各 4 页之外）的 `<canvas>` 像素缓冲。 */
+function pruneOffscreenCanvases() {
+  if (!isPdf.value || renderedPages.size === 0) return
+  let minKeep: number
+  let maxKeep: number
+  if (visiblePages.size > 0) {
+    let minVis = Infinity
+    let maxVis = -Infinity
+    for (const p of visiblePages) {
+      if (p < minVis) minVis = p
+      if (p > maxVis) maxVis = p
+    }
+    anchorPage = Math.round((minVis + maxVis) / 2)
+    minKeep = minVis - KEEP_PAGE_MARGIN
+    maxKeep = maxVis + KEEP_PAGE_MARGIN
+  } else {
+    minKeep = anchorPage - KEEP_PAGE_MARGIN
+    maxKeep = anchorPage + KEEP_PAGE_MARGIN
+  }
+  for (const pageNum of [...renderedPages.keys()]) {
+    if (pageNum < minKeep || pageNum > maxKeep) {
+      clearPageCanvas(pageNum)
+    }
+  }
+}
+
+// ---- PDF：只渲染进入可视区域的页，并回收窗口外离屏画布 ----
 let observer: IntersectionObserver | null = null
 function observePages() {
   observer?.disconnect()
   observer = null
   rendered.clear()
+  renderedPages.clear()
+  visiblePages.clear()
   const root = body.value
   if (!root || !isPdf.value) return
   observer = new IntersectionObserver((entries) => {
-    for (const en of entries) if (en.isIntersecting) void renderPage(props.file.id, Number((en.target as HTMLElement).dataset.page))
+    for (const en of entries) {
+      const pageNum = Number((en.target as HTMLElement).dataset.page)
+      if (!Number.isFinite(pageNum)) continue
+      if (en.isIntersecting) {
+        visiblePages.add(pageNum)
+        void renderPage(props.file.id, pageNum)
+      } else {
+        visiblePages.delete(pageNum)
+      }
+    }
+    pruneOffscreenCanvases()
   }, { root, rootMargin: '200px 200px' })
   root.querySelectorAll('.pdf-page').forEach(el => observer?.observe(el))
 }
@@ -125,6 +203,7 @@ async function renderPage(fileId: string, n: number) {
   const key = `${fileId}:${n}:${paperWidth.value}`
   if (rendered.has(key)) return
   rendered.add(key)
+  let off: HTMLCanvasElement | null = null
   try {
     const doc = pdfDocs.get(fileId)
     const canvas = body.value?.querySelector<HTMLCanvasElement>(`canvas[data-page="${n}"]`)
@@ -134,17 +213,24 @@ async function renderPage(fileId: string, n: number) {
     let scale = (paperWidth.value / base.width) * Math.min(window.devicePixelRatio || 1, 2)
     scale = Math.min(scale, Math.sqrt(MAX_PIXELS / (base.width * base.height)))
     const viewport = page.getViewport({ scale })
-    // 先画到离屏画布再一次贴上，缩放时不闪白
-    const off = document.createElement('canvas')
+    // 先画到离屏画布再一次贴上，缩放时不闪白；贴完立即清零离屏画布释放缓冲
+    off = document.createElement('canvas')
     off.width = Math.floor(viewport.width)
     off.height = Math.floor(viewport.height)
     await page.render({ canvas: off, viewport }).promise
-    if (!rendered.has(key)) return // 期间又缩放了
+    if (!rendered.has(key) || props.file.id !== fileId) return // 期间已缩放或切换文件
     canvas.width = off.width
     canvas.height = off.height
     canvas.getContext('2d')?.drawImage(off, 0, 0)
+    renderedPages.set(n, key)
+    pruneOffscreenCanvases()
   } catch {
     rendered.delete(key) // 切换文件或卸载时取消；再次进入可视区会重试
+  } finally {
+    if (off) {
+      off.width = 0
+      off.height = 0
+    }
   }
 }
 
@@ -191,7 +277,14 @@ function afterLayout() { observePages(); scrollToHighlight() }
 
 watch(() => props.highlight, () => void nextTick(scrollToHighlight))
 watch(() => props.focusPage, () => void nextTick(afterLayout))
-watch(() => props.file.id, async () => { zoom.value = 1; await loadFile(props.file); await nextTick(); afterLayout() }, { immediate: true })
+watch(() => props.file.id, async (nextId) => {
+  zoom.value = 1
+  anchorPage = 1
+  releaseOtherFiles(nextId)
+  await loadFile(props.file)
+  await nextTick()
+  afterLayout()
+}, { immediate: true })
 
 function pct(v: number, total: number): string { return `${(v / total) * 100}%` }
 function boxStyle(bbox: number[], w: number, h: number) {
@@ -215,9 +308,16 @@ onBeforeUnmount(() => {
   clearTimeout(zoomTimer)
   resizeObs?.disconnect()
   observer?.disconnect()
+  body.value?.querySelectorAll<HTMLCanvasElement>('canvas').forEach(c => {
+    c.width = 0
+    c.height = 0
+  })
+  rendered.clear()
+  renderedPages.clear()
+  visiblePages.clear()
   for (const st of Object.values(states)) if (st.imageUrl) URL.revokeObjectURL(st.imageUrl)
-  for (const task of pdfTasks) void task.destroy()
-  pdfTasks.length = 0
+  for (const task of pdfTasks.values()) void task.destroy()
+  pdfTasks.clear()
   pdfDocs.clear()
 })
 defineExpose({ drawCrop })

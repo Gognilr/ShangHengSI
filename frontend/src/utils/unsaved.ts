@@ -1,7 +1,8 @@
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { ApiError } from '@/api/http'
+import { platform } from '@/platform'
 
 /** 页面上的一个可保存的节：dirty 与服务端值是否不同；save 失败须抛出；discard 恢复为服务端值。 */
 export interface UnsavedSection { dirty: () => boolean; save: () => Promise<void>; discard: () => void }
@@ -33,8 +34,21 @@ export function useUnsaved(sections: UnsavedSection[]) {
     } catch { return false }
   })
   const beforeUnload = (event: BeforeUnloadEvent) => { if (dirty.value) event.preventDefault() }
+  let releaseEditGuard: (() => void) | null = null
+  watch(() => dirty.value || saving.value, (active) => {
+    if (active && !releaseEditGuard) {
+      releaseEditGuard = platform.lifecycle.acquireBusyGuard('editing')
+    } else if (!active && releaseEditGuard) {
+      releaseEditGuard()
+      releaseEditGuard = null
+    }
+  }, { immediate: true })
   onMounted(() => window.addEventListener('beforeunload', beforeUnload))
-  onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload))
+  onBeforeUnmount(() => {
+    window.removeEventListener('beforeunload', beforeUnload)
+    releaseEditGuard?.()
+    releaseEditGuard = null
+  })
 
   return { dirty, saving, saveAll, discardAll }
 }
