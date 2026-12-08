@@ -26,14 +26,14 @@ class Evaluation:
 
 
 def evaluate(nodes: list[CheckNode], files: list[CheckFile], today: date, laws: LawIndex | None = None,
-             aliases=()) -> Evaluation:
-    tables, results = check_tables(nodes, files)
+             aliases=(), *, grids: list[dict] | None = None) -> Evaluation:
+    tables, results = check_tables(nodes, files, grids=grids)
     from app.checks.finance import check_finance
     from app.checks.formula import check_formulas
     results += check_finance(nodes)
     results += check_formulas(nodes)
     results += check_uppercase(nodes)
-    results += check_consistency(nodes, files, tables, aliases)
+    results += check_consistency(nodes, files, tables, aliases, grids=grids)
     results += check_content(nodes)
     results += check_dates(nodes, today)
     results += check_installments(nodes, files)
@@ -56,6 +56,11 @@ def load_inputs(db, task_id: uuid.UUID) -> tuple[list[CheckNode], list[CheckFile
     return nodes, [CheckFile(f.seq, f.is_main, f.ext, f.doc_type, list(f.warnings or [])) for f in files]
 
 
+def _load_grids(db, task_id: uuid.UUID, *, seqs: set[int] | None = None) -> list[dict]:
+    query = select(TaskFile.seq, TaskFile.docx_grid).where(TaskFile.task_id == task_id, TaskFile.docx_grid.is_not(None))
+    return [g for seq, g in db.execute(query).all() if isinstance(g, dict) and (seqs is None or seq in seqs)]
+
+
 def run_checks(db, task, today: date) -> None:
     nodes, files = load_inputs(db, task.id)
     if task.status in ('draft', 'awaiting_confirm') and task.latest_run_id is None:
@@ -63,11 +68,12 @@ def run_checks(db, task, today: date) -> None:
                                  TaskFile.parser_version.is_not(None), TaskFile.parse_error.is_(None))))
         nodes = [n for n in nodes if n.file_seq in parsed]
         files = [f for f in files if f.seq in parsed]
+    grids = _load_grids(db, task.id, seqs={f.seq for f in files})
     titles = {title for node in nodes for title in re.findall(r'《([^《》]+)》', node.text)}
     from app.redaction.engine import _load_terms
     aliases = [(term.text, term.alias_of) for term in (_load_terms(db) if len(files) >= 2 else [])
                if term.kind == 'learned' and term.alias_of]
-    evaluation = evaluate(nodes, files, today, laws=load_laws(db, titles), aliases=aliases)
+    evaluation = evaluate(nodes, files, today, laws=load_laws(db, titles), aliases=aliases, grids=grids)
     file_ids = dict(db.execute(select(TaskFile.seq, TaskFile.id).where(TaskFile.task_id == task.id)).all())
     loc_files = dict(db.execute(select(DocNode.loc, DocNode.file_id).where(DocNode.task_id == task.id)).all())
     db.execute(delete(LocalFinding).where(LocalFinding.task_id == task.id))
@@ -84,11 +90,12 @@ def run_table_checks(db, task) -> None:
     from app.checks.finance import check_finance
     from app.checks.formula import check_formulas
     nodes, files = load_inputs(db, task.id)
-    eligible = {f.seq for f in files if f.ext in ('xlsx', 'xls', 'docx', 'doc', 'pdf')}
+    eligible = {f.seq for f in files if f.ext in ('xlsx', 'xls', 'docx', 'doc', 'pdf', 'jpg', 'png')}
     nodes = [n for n in nodes if n.file_seq in eligible and table_cell(n.loc)]
     table_files = {n.file_seq for n in nodes}
     files = [f for f in files if f.seq in eligible and (f.ext in ('xls', 'xlsx') or f.seq in table_files)]
-    _, results = check_tables(nodes, files)
+    grids = _load_grids(db, task.id, seqs={f.seq for f in files})
+    _, results = check_tables(nodes, files, grids=grids)
     results += check_uppercase(nodes) + check_finance(nodes) + check_formulas(nodes)
     results = soften_ocr(results, nodes)
     db.execute(delete(LocalFinding).where(LocalFinding.task_id == task.id))
@@ -102,11 +109,11 @@ def run_table_checks(db, task) -> None:
     db.flush()
 
 
-def table_notes(nodes, files) -> dict[str, str]:
-    tables, _ = check_tables(nodes, files)
-    cross = check_consistency(nodes, files, tables)
+def table_notes(nodes, files, *, grids: list[dict] | None = None) -> dict[str, str]:
+    tables, _ = check_tables(nodes, files, grids=grids)
+    cross = check_consistency(nodes, files, tables, grids=grids)
     total = contract_amount(nodes, files)
-    compared = {t.table for t in compared_tables(nodes, files, tables)}
+    compared = {t.table for t in compared_tables(nodes, files, tables, grids=grids)}
     notes = {}
     for table in tables:
         if not table.recognized:

@@ -74,7 +74,7 @@ def _load(db, task_id, *, lock_files=False):
     nodes = defaultdict(list)
     seqs = {i: f.seq for i, f in files.items()}
     rows = db.execute(select(DocNode.file_id, DocNode.loc, DocNode.page, DocNode.text_enc, DocNode.kind, DocNode.ocr_conf, DocNode.bbox)
-                      .where(DocNode.task_id == task_id, DocNode.part != "comment").order_by(DocNode.file_id, DocNode.ord)).all()
+                      .where(DocNode.task_id == task_id, DocNode.part.in_(("body", "textbox"))).order_by(DocNode.file_id, DocNode.ord)).all()
     rows.sort(key=lambda r: seqs.get(r[0], 0))  # 按文件录入顺序，文件内按 ord（稳定排序）
     # 受邀单位名单所在节点不作招标文件基线：否则各家名称与名单上的电话、联系人进入基线，混装与联系信息相同静默失效（V34Q-56）
     skip_tables, skip_locs = _invitee_skip(db, task_id)
@@ -292,12 +292,12 @@ def check_external_names(bidders, nodes, invitees, title):
             prefix = ""
             if cell and cell[1].isdigit():
                 table, col, row = cell
-                if previous and previous[:4] == (file_id, table, int(col) - 1, row):
+                if previous and previous[:3] == (file_id, table, row) and int(col) > previous[3]:
                     prefix = previous[4]
                 else:
                     label_text = body.strip(" ：:") + "："
                     if _PROJECT_FIELD.fullmatch(label_text) or _OWNER_FIELD.fullmatch(label_text):
-                        label_cell = file_id, table, int(col), row, label_text
+                        label_cell = file_id, table, row, int(col), label_text
                         continue
             text = prefix + body
             if match := _PROJECT_FIELD.match(text):
@@ -561,10 +561,14 @@ def _pricing_step(db, task, bidders, nodes, files, *, quote_only=False):
         return [compliance.BidNode(loc, text, files[file_id].seq, None, kind=kind, ocr_conf=conf, bbox=bbox, file_id=file_id, page=page)
                 for file_id, loc, page, text, kind, conf, bbox in nodes.get(owner, ())]
 
+    def bid_grids(owner):
+        return [f.docx_grid for f in files.values() if f.bidder_id == owner and isinstance(f.docx_grid, dict)]
+
     per = {b.id: bid_nodes(b.id) for b in bidders}
+    per_grids = {b.id: bid_grids(b.id) for b in bidders}
     analysis, clues, facts = pricing.analyze([b.id for b in bidders], per, None, None,
                                              lambda n: _where(n.file_id, n.loc, n.page, n.text, 0, len(n.text)), manual,
-                                             mode=mode, tender_nodes=bid_nodes(None))
+                                             mode=mode, tender_nodes=bid_nodes(None), per_bidder_grids=per_grids)
     # 条款 → 检查：多个报价、大小写按文字；★ / 否决条款中的工期类与类似业绩按条款参数（V35-E-01）
     kinds, params = {}, {}
     for r, kind, param in R.key_params(db, task.id):
@@ -604,7 +608,7 @@ def _pricing_step(db, task, bidders, nodes, files, *, quote_only=False):
         done, total = ocr_progress(bidder_files)
         partial = done < total or any(f.parser_version is None for f in bidder_files.values())
         issues, verdicts = compliance.evaluate(b.id, per[b.id], facts[b.id], params, project.opening_date, place,
-                                               mode=mode, partial=partial)
+                                               mode=mode, partial=partial, grids=per_grids[b.id])
         for it in issues:
             linked = kinds.get(it["kind"], [None])[0]
             items.append(_item("issue", (b.id,), it["type"], it["level"], it["article"], it["title"], it["rows"],

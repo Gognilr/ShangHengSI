@@ -95,7 +95,7 @@ def labelled_rates(nodes, mode):
                 text = unicodedata.normalize("NFKC", n.text).strip(" ：:")
                 if not fields.fullmatch(text):
                     continue
-                right = cells.get(col + 1)
+                right = next((cells[c] for c in sorted(cells) if c > col), None)
                 if right and rate_value(right.text) is not None:
                     add(unicodedata.normalize("NFKC", right.text), right, "(%)" not in text)
                 elif below := rows.get(row + 1, {}).get(col):
@@ -163,7 +163,7 @@ def _tax_quotes(nodes):
                     add(horizontal, k, raw, label, n)
                 else:
                     columns[col] = (k, label)
-                    if right := cells.get(col + 1):
+                    if right := next((cells[c] for c in sorted(cells) if c > col), None):
                         add(horizontal, k, right.text, label, right)
             if horizontal:
                 groups.append((horizontal, True))
@@ -210,7 +210,26 @@ def _column_index(col):
     return int(col) if col.isdecimal() else column_index_from_string(col)
 
 
-def labelled_totals(nodes):
+def _grid_row_spans(grids):
+    """从 version=1 网格提取 {(table_loc, col_int, row_int): row_span}。"""
+    spans = {}
+    for grid in grids or ():
+        if not isinstance(grid, dict) or grid.get("version") != 1:
+            continue
+        for tbl in grid.get("tables") or ():
+            tloc = tbl.get("loc") if isinstance(tbl, dict) else None
+            if not tloc:
+                continue
+            for r_obj in tbl.get("rows") or ():
+                for c_obj in r_obj.get("cells") or ():
+                    if not c_obj.get("merge_master_loc"):
+                        rs = max(1, int(c_obj.get("row_span", 1)))
+                        if rs > 1:
+                            spans[(tloc, int(c_obj["column"]), int(c_obj["row"]))] = rs
+    return spans
+
+
+def labelled_totals(nodes, *, grids=None):
     """[(值, 币种, node)]：总价标签、报价页的服务费，支持表头同列与同页相邻节点。
 
     宽泛标签仅用于有报价标题的页（无页码的 Word 用最近标题）；优先小写，无小写时取大写。
@@ -218,6 +237,7 @@ def labelled_totals(nodes):
     """
     out, column_hits, summarized = [], set(), set()
     cells = {}
+    row_spans = _grid_row_spans(grids)
     quote_pages = set()
     # 扫描件的页眉（“××项目计量泵商务报价单”每页都有）不能让每一页都算报价页（V34-B-08c）
     heads = Counter()
@@ -295,12 +315,22 @@ def labelled_totals(nodes):
             cell = table_cell(n.loc)
             if found is None and cell and not _CURRENCY_TOKEN.sub("", value_text).strip(' :()万元人民币含增值税小写'):
                 table, col, row = cell
-                # 单独标签格优先同行右侧；列标题则取下一行同列。
+                # 单独标签格优先同行右侧；列标题则取下一行同列（含纵跨表头行）。
                 current_col = _column_index(col)
-                right = [(_column_index(k[2]), v) for k, v in cells.items()
-                         if k[0] == n.file_seq and k[1] == table and k[3] == row and _column_index(k[2]) > current_col]
-                candidates = [min(right, key=lambda pair: pair[0])[1]] if right else []
-                below = cells.get((n.file_seq, table, col, row + 1))
+                right = sorted(((_column_index(k[2]), v) for k, v in cells.items()
+                                if k[0] == n.file_seq and k[1] == table and k[3] == row and _column_index(k[2]) > current_col),
+                               key=lambda pair: pair[0])
+                candidates = []
+                if right:
+                    candidates.append(right[0][1])
+                    # 紧邻右格若仅为币种/单位/小写修饰格（如“元”“小写”），再看下一右格
+                    first_clean = _CURRENCY_TOKEN.sub("", unicodedata.normalize("NFKC", right[0][1].text)).strip(" :()万元人民币含增值税小写")
+                    if not first_clean and len(right) > 1:
+                        candidates.append(right[1][1])
+                rs = row_spans.get((table, current_col, row), 1)
+                below = cells.get((n.file_seq, table, col, row + rs)) or (
+                    cells.get((n.file_seq, table, col, row + 1)) if rs > 1 else None
+                )
                 if below:
                     candidates.append(below)
                 for candidate in candidates:
@@ -318,7 +348,7 @@ def labelled_totals(nodes):
                     target = nxt
             if found:
                 out.append((*found, target))
-                if cell and target is not cells.get((n.file_seq, cell[0], cell[1], cell[2] + 1)):
+                if cell and id(target) not in column_hits:
                     summarized.add((n.file_seq, cell[0]))
     # 表中已有明确合计行时，列标题下第一项的“总价”属于分项金额。
     return [(v, c, n) for v, c, n in out
@@ -326,7 +356,7 @@ def labelled_totals(nodes):
 
 
 def _name_col(table):
-    for row in (table.header - 1, table.header):
+    for row in range(max(1, table.header - 2), table.header + 1):
         for col, node in sorted(table.rows.get(row, {}).items()):
             if _NAME.search(node.text) and col not in table.columns.values():
                 return col
@@ -403,12 +433,12 @@ def _component_table(table):
     return replace(table, rows=rows)
 
 
-def quote_tables(nodes):
+def quote_tables(nodes, *, grids=None):
     """已识别的报价表：[(表, 检查结果, 分项 [(键, 名称, 单价, 金额, node)])]；以及 L-01、L-02 结果。"""
     out, results = [], []
     with localcontext() as ctx:
         ctx.prec = max(28, sum(len(n.text) for n in nodes) + 8)
-        for table in _scan_tables(nodes):
+        for table in _scan_tables(nodes, grids=grids):
             if not table.recognized:
                 continue
             calculation = _component_table(table)
@@ -687,7 +717,7 @@ def _tax_totals(totals, pairs, tax_included, table_total):
 
 
 def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, manual=None, *,
-            mode="fixed", rate_limit=None, tax_included=None, tender_nodes=()):
+            mode="fixed", rate_limit=None, tax_included=None, tender_nodes=(), per_bidder_grids=None):
     """返回 (报价分析 JSON, 线索, 每家 {总价, 币种, 多个总价, 表, L 结果, 异常低价})。bidders 为按录入顺序的 id；
     place(node) 给出证据位置（总价规律线索用，可省）。"""
     rate = mode in RATE_LABELS
@@ -699,7 +729,8 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
                            "rate_limit_label": RATE_LIMIT_LABELS.get(mode)}
     for b in bidders:
         nodes = per_bidder_nodes.get(b, [])
-        tables, results = ([], []) if rate else quote_tables(nodes)
+        grids = (per_bidder_grids or {}).get(b)
+        tables, results = ([], []) if rate else quote_tables(nodes, grids=grids)
         main = _main(tables)
         table_total = None
         if main is not None:
@@ -709,7 +740,7 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
         tax_found = [] if rate else list(_tax_quotes(nodes))
         tax_pairs = [pair for pair, _total in tax_found]
         tax_totals = [pair for pair, is_total in tax_found if is_total]
-        totals = labelled_rates(nodes, mode) if rate else _tax_totals(labelled_totals(nodes), tax_totals, tax_included, table_total)
+        totals = labelled_rates(nodes, mode) if rate else _tax_totals(labelled_totals(nodes, grids=grids), tax_totals, tax_included, table_total)
         distinct = sorted({v if rate else rounded(v) for v, _c, _n in totals})
         separate_scopes = not rate and separate_quote_scopes(nodes, totals)
         total = distinct[0] if len(distinct) == 1 else None

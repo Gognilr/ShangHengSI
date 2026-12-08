@@ -19,7 +19,7 @@ from app.checks.model import CheckNode
 from app.checks.numbers import CENT, money, rounded
 from app.parsing.model import LOW_OCR_CONF
 from app.redaction.detect import chinese_upper_value
-from app.redaction.tables import table_cell
+from app.redaction.tables import continued_tables, table_cell
 
 
 @dataclass(frozen=True)
@@ -47,7 +47,7 @@ _TERM_LINE = re.compile(
 )
 _PERFORMANCE = re.compile(r"类似(?:项目|工程|合同)?业绩|类似项目情况")
 _PERFORMANCE_TITLE = re.compile(
-    r"^(?:[\d一二三四五六七八九十.、()]+)?(?:近年|已完成的)?"
+    r"^(?:(?:附?表[\d一二三四五六七八九十.\-—]*|[\d一二三四五六七八九十.、()]+)[:：]?)?(?:近年|近[三五]年|已完成的)?"
     r"(?:类似(?:项目|工程|合同)?业绩(?:一览|汇总|情况)?表|类似项目情况表)$"
 )
 _PERFORMANCE_HEADERS = {
@@ -200,20 +200,71 @@ def _num(text):
     return Decimal(text.replace(",", ""))
 
 
-def _table_rows(nodes):
-    tables = defaultdict(lambda: defaultdict(dict))
-    title = None
+def _extract_grid_spans(grids):
+    """提取 {table_loc: {(row, col_str): (row_span, col_span)}}。"""
+    out = {}
+    for grid in grids or ():
+        if not isinstance(grid, dict) or grid.get("version") != 1:
+            continue
+        for tbl in grid.get("tables") or ():
+            tloc = tbl.get("loc") if isinstance(tbl, dict) else None
+            if not tloc:
+                continue
+            sp = {}
+            for r_obj in tbl.get("rows") or ():
+                for c_obj in r_obj.get("cells") or ():
+                    if not c_obj.get("merge_master_loc"):
+                        rs = max(1, int(c_obj.get("row_span", 1)))
+                        cs = max(1, int(c_obj.get("col_span", 1)))
+                        if rs > 1 or cs > 1:
+                            sp[(int(c_obj["row"]), str(c_obj["column"]))] = (rs, cs)
+            out[tloc] = sp
+    return out
+
+
+def _table_rows(nodes, *, grids=None):
+    tables = {}
+    titles = []
     for node in nodes:
         if cell := table_cell(node.loc):
             table, col, row = cell
-            table_rows = tables[(node.file_seq, table)]
-            if not table_rows and title is not None and title.file_seq == node.file_seq:
-                table_rows[0] = {"title": title}
-            table_rows[row][col] = node
-            title = None
+            key = (node.file_seq, table)
+            table_rows = tables.setdefault(key, {})
+            if not table_rows and titles:
+                same = [t for t in titles if t.file_seq == node.file_seq and (node.page is None or t.page is None or t.page == node.page)]
+                if same:
+                    table_rows[0] = {f"title_{idx}": t for idx, t in enumerate(same)}
+            table_rows.setdefault(row, {})[col] = node
+            titles = []
         else:
-            title = node
-    return tables.values()
+            if len(node.text.strip()) <= 80:
+                titles = (titles + [node])[-3:]
+            else:
+                titles = []
+    spans_by_table = _extract_grid_spans(grids)
+    # 跨页续表拼接（V38-B-01）：复用 continued_tables，使跨页类似业绩表/承诺表连续核对
+    by_name = {table: (seq, table) for seq, table in tables}
+    merged_spans = {key: dict(spans_by_table.get(key[1], {})) for key in tables}
+    for group in continued_tables(nodes, grids=grids):
+        head_key = by_name.get(group[0][0])
+        if head_key is None or head_key not in tables:
+            continue
+        head_rows = tables[head_key]
+        head_sp = merged_spans.setdefault(head_key, {})
+        for name, skip in group[1:]:
+            more_key = by_name.get(name)
+            if more_key is None or more_key not in tables or more_key[0] != head_key[0]:
+                continue
+            more_rows = tables.pop(more_key)
+            more_sp = merged_spans.pop(more_key, {})
+            data_keys = sorted(k for k in more_rows if k > 0)
+            offset = max((k for k in head_rows if k > 0), default=0)
+            for idx, r in enumerate(data_keys[skip:], 1):
+                head_rows[offset + idx] = more_rows[r]
+                for col in more_rows[r]:
+                    if (r, col) in more_sp:
+                        head_sp[(offset + idx, col)] = more_sp[(r, col)]
+    return [(rows, merged_spans.get(key, {})) for key, rows in tables.items()]
 
 
 def _term_evidence(nodes, tables):
@@ -222,7 +273,7 @@ def _term_evidence(nodes, tables):
         for match in _TERM_LINE.finditer(node.text):
             if value := normalize_term(match["value"]):
                 hits[_term_kind(match["label"])].append((value, (node,)))
-    for rows in tables:
+    for rows, _spans in tables:
         label_col, response_col = None, None
         for row_no in sorted(k for k in rows if k):
             row = rows[row_no]
@@ -239,16 +290,18 @@ def _term_evidence(nodes, tables):
 
 
 def _performance_rows(tables, start, end, minimum):
-    """仅按有明确归属的表格及签订日期、合同金额表头核对。"""
+    """仅按有明确归属的表格及签订日期、合同金额表头核对；支持多级表头、跨页续表与项目名纵跨合并。"""
     records = defaultdict(list)
-    for rows in tables:
+    for rows, spans in tables:
         titled = any(_PERFORMANCE_TITLE.fullmatch(_compact(n.text)) for n in rows.get(0, {}).values())
         headers = {}
+        header_row = 0
+        carried_name = None  # (until_row, node)
         for row_no in sorted(k for k in rows if k):
             row = rows[row_no]
             texts = {col: _compact(node.text) for col, node in row.items()}
             if any(_PERFORMANCE_TITLE.fullmatch(t) for t in texts.values()):
-                titled, headers = True, {}
+                titled, headers, header_row, carried_name = True, {}, 0, None
                 continue
             if not titled:
                 continue
@@ -256,10 +309,27 @@ def _performance_rows(tables, start, end, minimum):
                      for key, pattern in _PERFORMANCE_HEADERS.items()}
             if found["name"]:
                 headers = {key: cells[0] for key, cells in found.items() if len(cells) == 1}
+                header_row = row_no
+                carried_name = None
+                continue
+            # 多级表头二级行：紧跟在 name 表头行之后，补充 date / amount 列头，不作数据行
+            if ("name" in headers and row_no == header_row + 1
+                    and any(found[k] for k in ("date", "amount"))
+                    and not row.get(headers["name"][0])):
+                for k in ("date", "amount"):
+                    if len(found[k]) == 1 and k not in headers:
+                        headers[k] = found[k][0]
+                header_row = row_no
                 continue
             if "name" not in headers:
                 continue
-            name = row.get(headers["name"][0])
+            name_col = headers["name"][0]
+            name = row.get(name_col)
+            if name is not None:
+                rs, _cs = spans.get((row_no, name_col), (1, 1))
+                carried_name = (row_no + rs - 1, name) if rs > 1 else None
+            elif carried_name is not None and row_no <= carried_name[0]:
+                name = carried_name[1]
             key = _compact(name.text) if name else ""
             if key in ("合计", "小计", "总计"):
                 headers = {}
@@ -299,10 +369,10 @@ def _performance_rows(tables, start, end, minimum):
     return records
 
 
-def _new_compliance(nodes, params, bidder, at, *, partial=False):
+def _new_compliance(nodes, params, bidder, at, *, partial=False, grids=None):
     """params 来自 ★ / 否决条款的参数（requirements.key_params）；没有对应条款的项不检查。"""
     verdicts, issues = {}, []
-    tables = _table_rows(nodes) if any(params.get(k) for k in (*TERM_LABELS, "performance_count")) else []
+    tables = _table_rows(nodes, grids=grids) if any(params.get(k) for k in (*TERM_LABELS, "performance_count")) else []
     terms = _term_evidence(nodes, tables) if any(params.get(k) for k in TERM_LABELS) else {}
     labels = {"construction_max": "工期", "delivery_max": "交货期", "warranty_min": "质保期", "defect_min": "缺陷责任期"}
 
@@ -479,7 +549,7 @@ def _evaluate_fixed_price(b, nodes, fact, at, issues, verdicts):
                              [{"label": "税价换算", "value": detail, "places": {b: evidence}}]))
 
 
-def evaluate(bidder_id, nodes, fact, params, opening: date, place, *, mode="fixed", partial=False):
+def evaluate(bidder_id, nodes, fact, params, opening: date, place, *, mode="fixed", partial=False, grids=None):
     """返回一家投标人的符合项问题与各检查判断；params 为 ★ / 否决条款的参数。"""
     issues, verdicts = [], {}
     b = str(bidder_id)
@@ -512,7 +582,7 @@ def evaluate(bidder_id, nodes, fact, params, opening: date, place, *, mode="fixe
         n = by_loc[r.locs[0]]
         issues.append(_issue("ai_instruction", "hint", "投标文件中有疑似写给 AI 的指令",
                              [{"label": "原文", "value": r.detail.split("：", 1)[-1][:300], "places": {b: [at(n)]}}]))
-    extra_issues, extra_verdicts = _new_compliance(nodes, params, b, at, partial=partial)
+    extra_issues, extra_verdicts = _new_compliance(nodes, params, b, at, partial=partial, grids=grids)
     issues.extend(extra_issues)
     verdicts.update(extra_verdicts)
     return issues, verdicts

@@ -45,35 +45,37 @@ def _total_row_matches(layout: _Table, value: Decimal) -> bool:
     return False
 
 
-def compared_tables(nodes: list[CheckNode], files: list[CheckFile], tables: list[QuoteTableCheck]) -> list[QuoteTableCheck]:
+def compared_tables(nodes: list[CheckNode], files: list[CheckFile], tables: list[QuoteTableCheck], *,
+                    grids: list[dict] | None = None) -> list[QuoteTableCheck]:
     """参与 L-05、L-06 比较的报价表：合计行金额可解析；主文件自身的表也参与（R1-09）。
     表格没有币种时，只有任务中带币种的金额仅有一种币种才参与（按合同币种比较）。"""
     total = contract_amount(nodes, files)
     if total is None:
         return []
-    layouts = {t.name: t for t in _scan_tables(nodes)}
+    layouts = {t.name: t for t in _scan_tables(nodes, grids=grids)}
     single = _single_currency(nodes)
     out = []
     for table in tables:
         if not table.recognized or table.total is None or (table.currency is None and not single):
             continue
         layout = layouts.get(table.table)
-        if layout is not None and layout.total_row is not None and layout.node(layout.total_row, layout.amount) is not None:
+        if layout is not None and layout.total_row is not None and layout.total_node() is not None:
             out.append(table)
     return out
 
 
 def check_consistency(nodes: list[CheckNode], files: list[CheckFile],
-                      tables: list[QuoteTableCheck], aliases=()) -> list[CheckResult]:
-    results = check_cross_files(nodes, files, aliases)
+                      tables: list[QuoteTableCheck], aliases=(), *,
+                      grids: list[dict] | None = None) -> list[CheckResult]:
+    results = check_cross_files(nodes, files, aliases, grids=grids)
     total = contract_amount(nodes, files)
     if total is None:
         return results
     location, currency, value = total
-    layouts = {t.name: t for t in _scan_tables(nodes)}
-    for table in compared_tables(nodes, files, tables):
+    layouts = {t.name: t for t in _scan_tables(nodes, grids=grids)}
+    for table in compared_tables(nodes, files, tables, grids=grids):
         layout = layouts[table.table]
-        locs = [location, layout.node(layout.total_row, layout.amount).loc]
+        locs = [location, layout.total_node().loc]
         if table.currency is not None and table.currency != currency:
             text = f"主文件合同总价币种为 {currency}，报价表 {table.table} 币种为 {table.currency}"
             results.append(CheckResult("L-06", SEVERITY["L-06"], locs, table.file_seq, text, text))
@@ -106,7 +108,8 @@ def _labelled_nodes(nodes):
         yield node, text
 
 
-def check_cross_files(nodes: list[CheckNode], files: list[CheckFile], aliases=()) -> list[CheckResult]:
+def check_cross_files(nodes: list[CheckNode], files: list[CheckFile], aliases=(), *,
+                      grids: list[dict] | None = None) -> list[CheckResult]:
     """L-17～19：只比较明确标注的值，不把没有标签的数字猜成账号或合同号。"""
     if len(files) < 2:
         return []
@@ -177,9 +180,13 @@ def check_cross_files(nodes: list[CheckNode], files: list[CheckFile], aliases=()
             report('L-19', a[0], b[0], '合同号', [a[2], b[2]])
 
     products = {}
-    for table in _scan_tables(nodes):
-        label_cols = [c for c, n in table.rows[table.header].items()
-                      if re.fullmatch(r'品名|产品名称|货物名称|商品名称|项目名称|名称|项目|(?i:item|description|product(?:\s+name)?)', n.text.strip())]
+    for table in _scan_tables(nodes, grids=grids):
+        label_cols = list(dict.fromkeys(
+            c for r in range(max(1, table.header - 2), table.header + 1)
+            for c, n in sorted(table.rows.get(r, {}).items())
+            if c not in table.columns.values()
+            and re.fullmatch(r'品名|产品名称|货物名称|商品名称|项目名称|名称|项目|(?i:item|description|product(?:\s+name)?)', n.text.strip())
+        ))
         if len(label_cols) != 1:
             continue
         currency = _currency(table)
