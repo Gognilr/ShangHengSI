@@ -1,4 +1,4 @@
-"""T-20：除 app/llm/gateway.py 与 app/lawsync/client.py 外，backend/app 不导入网络库（SPEC 5、23.2）。
+"""T-20：除模型网关、法规只读出口与内网发票 OA 五接口外，backend/app 不导入网络库（SPEC 5、23.2）。
 
 出口在网络层另有封堵，这里只做一条简单的源码检查。
 """
@@ -6,7 +6,7 @@ import ast
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
-ALLOWED = {APP_DIR / "llm" / "gateway.py", APP_DIR / "lawsync" / "client.py"}
+ALLOWED = {APP_DIR / "llm" / "gateway.py", APP_DIR / "lawsync" / "client.py", APP_DIR / "invoice_oa" / "client.py"}
 FORBIDDEN = {"httpx", "requests", "urllib.request", "urllib3", "http.client", "aiohttp", "socket"}
 
 
