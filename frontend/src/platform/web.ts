@@ -54,4 +54,16 @@ export const webPlatform: PlatformAdapter = {
       return () => {}
     },
   },
+  updater: {
+    async check() {
+      return {
+        status: 'unsupported',
+        currentVersion: '',
+        message: '仅正式桌面客户端支持检查更新。',
+      }
+    },
+    async installAndRestart() {
+      throw new Error('仅正式桌面客户端支持安装更新')
+    },
+  },
 }

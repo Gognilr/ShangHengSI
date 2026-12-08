@@ -26,6 +26,26 @@ export interface DesktopNotifyPayload {
   route?: string
 }
 
+export type DesktopUpdateStatus =
+  | 'up_to_date'
+  | 'available'
+  | 'incompatible'
+  | 'unconfigured'
+  | 'unsupported'
+  | 'error'
+
+export interface DesktopUpdateCheckResult {
+  status: DesktopUpdateStatus
+  currentVersion: string
+  latestVersion?: string | null
+  serverVersion?: string | null
+  minServerVersion?: string | null
+  minClientVersion?: string | null
+  notes?: string | null
+  packageSize?: number | null
+  message: string
+}
+
 export interface PlatformDeviceSession {
   /** 登录成功后将 60 秒一次性 bindCode 交给 Rust 后台换取并持久化设备令牌（令牌绝不经过 JS）。 */
   bindAfterLogin(bindCode: string): Promise<boolean>
@@ -66,6 +86,13 @@ export interface PlatformNotify {
   onNavigate(handler: (route: string) => void): () => void
 }
 
+export interface PlatformUpdater {
+  /** 通过内网独立签名更新通道检查当前电脑客户端是否有兼容新版本。 */
+  check(): Promise<DesktopUpdateCheckResult>
+  /** 下载并严格验签安装包，安全停止后台任务后拉起安装程序并退出当前进程。 */
+  installAndRestart(): Promise<string>
+}
+
 export interface PlatformAdapter {
   readonly isDesktop: boolean
   readonly deviceSession: PlatformDeviceSession
@@ -74,4 +101,5 @@ export interface PlatformAdapter {
   readonly print: PlatformPrint
   readonly window: PlatformWindow
   readonly notify: PlatformNotify
+  readonly updater: PlatformUpdater
 }

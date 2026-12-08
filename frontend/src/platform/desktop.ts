@@ -3,6 +3,7 @@ import type {
   DesktopNotifyPayload,
   DesktopSaveResult,
   DesktopServerInfo,
+  DesktopUpdateCheckResult,
   PlatformAdapter,
 } from './contracts'
 
@@ -162,6 +163,22 @@ export const desktopPlatform: PlatformAdapter = {
           void internals.invoke('plugin:event|unlisten', { event: 'desktop:navigate', eventId: unlistenId }).catch(() => {})
         }
       }
+    },
+  },
+  updater: {
+    async check(): Promise<DesktopUpdateCheckResult> {
+      try {
+        return await invokeDesktop<DesktopUpdateCheckResult>('desktop_check_update')
+      } catch (err) {
+        return {
+          status: 'error',
+          currentVersion: '',
+          message: err instanceof Error ? err.message : '检查更新失败',
+        }
+      }
+    },
+    async installAndRestart(): Promise<string> {
+      return await invokeDesktop<string>('desktop_install_update')
     },
   },
 }
