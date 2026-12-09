@@ -1335,3 +1335,24 @@ class InvoiceRiskEvent(Base):
     verified_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
     note_enc: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
     created_at: Mapped[datetime] = _ts_now()
+
+
+class InvoiceFolderBinding(Base):
+    """按所有者/已验证设备绑定。即使设备会话被撤销也留首次导入凭证，避免重登重发基线。"""
+    __tablename__ = "invoice_folder_bindings"
+    __table_args__ = (UniqueConstraint("owner_id", "device_id"),)
+    id: Mapped[uuid.UUID] = uuid_pk()
+    owner_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"))
+    device_id: Mapped[uuid.UUID] = mapped_column(Uuid)
+    generation: Mapped[uuid.UUID] = mapped_column(Uuid, unique=True)
+    root_digest: Mapped[str] = mapped_column(CHAR(64))
+    inventory_hash: Mapped[str] = mapped_column(CHAR(64))
+    inventory: Mapped[dict] = mapped_column(JSONB)
+    expires_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ)
+
+
+class InvoiceNoticeAck(Base):
+    """仅保存已投递的最小事件引用，不保存通知正文或文件路径。"""
+    __tablename__ = "invoice_notice_acks"
+    binding_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("invoice_folder_bindings.id", ondelete="CASCADE"), primary_key=True)
+    event_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("invoice_risk_events.id", ondelete="CASCADE"), primary_key=True)
