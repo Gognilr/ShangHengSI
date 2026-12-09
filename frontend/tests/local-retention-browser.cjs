@@ -25,8 +25,14 @@ const out = process.env.D02_SCREENSHOTS
 async function capture(page,n) {
   if (!out) return
   fs.mkdirSync(out,{recursive:true})
-  await page.evaluate(()=>document.fonts.ready)
-  await page.screenshot({path:path.join(out,n+'.png'),animations:'disabled'})
+  await page.evaluate(async()=>{
+    await document.fonts.ready
+    const intro=document.getAnimations().filter(a=>a.playState==='running' && Number.isFinite(a.effect?.getComputedTiming().endTime))
+    await Promise.race([Promise.allSettled(intro.map(a=>a.finished)), new Promise(r=>setTimeout(r,1800))])
+    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))
+  })
+  await page.waitForTimeout(550) // 给既有工作台首屏进入动效留下完成时间；不修改页面样式。
+  await page.screenshot({path:path.join(out,n+'.png'),animations:'allow'})
 }
 
 test('合成文件：双端保留方式、原件到期和改稿提示不会改变外发策略或覆盖历史',async()=>{
