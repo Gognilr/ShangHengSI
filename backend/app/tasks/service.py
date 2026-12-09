@@ -578,7 +578,8 @@ def task_detail(db: DbSession, task: Task) -> TaskDetail:
                 has_revisions=f.has_revisions,
                 warnings=[str(w) for w in (f.warnings or [])] + _docx_grid_notices(f, parsed=bool(f.parser_version)),
                 original_deleted_at=f.original_deleted_at,
-                storage_mode=f.storage_mode, sha256=f.sha256, temp_expires_at=f.temp_expires_at,
+                storage_mode=f.storage_mode, sha256=f.sha256 if f.storage_mode == "local" else None,
+                temp_expires_at=f.temp_expires_at,
                 temp_last_used_at=f.temp_last_used_at, temp_deleted_at=f.temp_deleted_at,
                 temp_available=storage.available(f),
                 annotatable=(f.original_deleted_at is None and

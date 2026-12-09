@@ -201,7 +201,12 @@ def test_native_authority_and_actual_archive_splits_server_and_temporary_origina
     other = _doc("合成长保留文件")
     res = web.post(f"{SESSIONS}/{archived_session}/files",files=[("files",("server.docx",other))],headers={"X-CSRF-Token":csrf})
     assert res.is_success, res.text
-    assert res.json()["files"][0]["storage_mode"] == "server"
+    server_detail = res.json()["files"][0]
+    assert server_detail["storage_mode"] == "server"
+    assert {"sha256", "storage_key", "converted_storage_key"}.isdisjoint(server_detail)
+    local_detail = web.get(f"{SESSIONS}/{tid}").json()["files"][0]
+    assert local_detail["storage_mode"] == "local" and local_detail["sha256"] == _sha(data)
+    assert {"storage_key", "converted_storage_key"}.isdisjoint(local_detail)
     no_perm = make_user("native_denied")
     denied_web, denied_csrf = login(no_perm.username)
     denied = _lease(api,denied_web,denied_csrf)

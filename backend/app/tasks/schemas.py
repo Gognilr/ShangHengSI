@@ -67,7 +67,8 @@ class TaskFileOut(BaseModel):
     warnings: list[str]
     original_deleted_at: datetime | None = None
     storage_mode: str = 'server'
-    sha256: str | None = None
+    # Only a local-retention binding needs a digest; omit the field entirely otherwise.
+    sha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
     temp_expires_at: datetime | None = None
     temp_last_used_at: datetime | None = None
     temp_deleted_at: datetime | None = None
