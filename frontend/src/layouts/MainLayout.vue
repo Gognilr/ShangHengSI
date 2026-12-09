@@ -65,7 +65,7 @@ const SECTIONS: { title: string; items: Menu[] }[] = [
   { title: '工具', items: [
     { key: 'meeting', to: '/meeting', label: '会议纪要', icon: Mic, mc: 'meet', perms: ['use.meeting'] },
     { key: 'translate', to: '/translate', label: '翻译', icon: Languages, mc: 'trans' },
-    { key: 'invoice', to: '/invoice', label: '发票管家', icon: ReceiptText, mc: 'inv', perms: ['use.export'] },
+    { key: 'invoice', to: '/invoice', label: '发票管家', icon: ReceiptText, mc: 'inv', perms: ['use.export', 'use.invoice_folder', 'content.invoice_audit'] },
   ] },
   { title: '', items: [{ key: 'history', to: '/history', label: '历史记录', icon: ClockFading }] },
 ]
@@ -83,7 +83,7 @@ const activeMenu = computed(() => {
   }
   if (path.startsWith('/meeting')) return 'meeting'
   if (path.startsWith('/translate')) return 'translate'
-  if (path === '/invoice') return 'invoice'
+  if (path === '/invoice' || path.startsWith('/invoice/')) return 'invoice'
   if (path.startsWith('/history')) return 'history'
   return ''
 })

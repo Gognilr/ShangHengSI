@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import InvoiceModeTabs from '@/components/invoice/InvoiceModeTabs.vue'
 // 本页持有一批原件和排版状态。浏览器只记服务器批次 ID，供刷新后查询清单。
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { ChevronRight, Download, Eraser, FileUp } from '@lucide/vue'
@@ -430,6 +431,7 @@ const folder = ref<HTMLElement>()
   <section v-if="showEntry" class="inv-entry si-stagger" @dragenter.prevent="onDragEnter" @dragover.prevent @dragleave="onDragLeave" @drop.prevent="onDrop">
     <header>
       <h1 class="entry-title">发票管家</h1>
+      <InvoiceModeTabs />
       <p class="entry-lede">选一次发票，即可在浏览器排版打印，也可生成 Excel 清单。</p>
     </header>
     <SiNotice v-if="notice" class="note" type="info" :title="notice" closable @close="notice = ''" />
@@ -466,6 +468,7 @@ const folder = ref<HTMLElement>()
 
   <!-- 识别中与结果：票夹收成上方一条窄带，下方是清单预览 -->
   <section v-else class="inv-work" aria-label="发票管家">
+    <InvoiceModeTabs />
     <header class="band">
       <div class="band-t">
         <h1>发票管家</h1>

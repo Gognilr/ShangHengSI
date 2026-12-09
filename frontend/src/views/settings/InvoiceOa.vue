@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ApiError } from '@/api/http'
 import { invoiceOa, type FieldKey, type OaCandidate, type OaDiagnosis, type OaState, type OaTemplate, type StepKey } from '@/api/invoiceOa'
+import InvoiceSyncPanel from '@/components/invoice/InvoiceSyncPanel.vue'
 import SettingSection from '@/components/SettingSection.vue'
 import SiBadge from '@/components/ui/SiBadge.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
@@ -41,7 +42,9 @@ function add(t?: OaTemplate) {
   templates.value.push({ ...row, field_map: { ...row.field_map }, row: ++sequence, existing: !!t,
     paidText: row.paid_values.join('、'), unconfirmedText: row.unconfirmed_values.join('、') })
 }
+const syncRevision = ref(0)
 function apply(s: OaState) {
+  syncRevision.value++
   state.value = s
   const c = s.connection
   Object.assign(form, { base_url: c?.base_url ?? '', rest_username: c?.rest_username ?? '', login_name: c?.login_name ?? '',
@@ -186,12 +189,14 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
           <p class="hint">诊断只验证本次所选样本，不代表历史同步已覆盖，也不替代服务器实际出口的现场验收。</p>
         </SettingSection>
       </el-form>
+      <InvoiceSyncPanel :key="syncRevision" class="sync-panel" />
       <SiNotice v-if="error" type="error" title="操作未完成" :description="error" />
     </template>
   </div>
 </template>
 
 <style scoped>
+.sync-panel { margin-top: 16px; }
 .oa { color: var(--si-ink-1); }
 .oa :deep(.el-form-item) { margin-bottom: 14px; }
 .oa :deep(.el-input), .oa :deep(.el-select) { max-width: 360px; }
