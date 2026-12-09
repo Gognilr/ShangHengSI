@@ -56,7 +56,7 @@ jobs:
           set -euo pipefail
           inputs="$RUNNER_TEMP/shsi-official-sources/$GROUP"; output="$RUNNER_TEMP/shsi-build-output/$GROUP"
           mkdir -p "$output"
-          args=(--rm --network none --cpus 2 --cap-drop ALL --security-opt no-new-privileges -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 -e OMP_NUM_THREADS=2 -e OPENBLAS_NUM_THREADS=2 -e HF_HUB_DISABLE_TELEMETRY=1 -v "$PWD/docs/v2/reports:/reports:ro")
+          args=(--rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp --cpus 2 --cap-drop ALL --security-opt no-new-privileges -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 -e OMP_NUM_THREADS=2 -e OPENBLAS_NUM_THREADS=2 -e HF_HUB_DISABLE_TELEMETRY=1 -v "$PWD/docs/v2/reports:/reports:ro")
           if test "$GROUP" = ner; then
             # The original exporter includes its input path in config JSON. This public container-only
             # path exactly reproduces the repository's 453-byte, SHA-256-verified configuration.
@@ -65,7 +65,9 @@ jobs:
               -v "$output:/evidence/exported/gliner" shsi-offline-eval python /reports/ner-selection/export_gliner.py \
               /evidence/models/urchade--gliner_multi-v2.1 /evidence/models/microsoft--mdeberta-v3-base /evidence/exported/gliner
           else
-            docker run "${args[@]}" -v "$inputs:/models/bge-m3/onnx:ro" -v "$output:/result" shsi-offline-eval \
+            # ORT performs shape inference in a sibling file next to the input graph. Never alter the verified upstream cache.
+            cp -a --reflink=auto "$inputs" "$RUNNER_TEMP/onnx-shape-work"
+            docker run "${args[@]}" -v "$RUNNER_TEMP/onnx-shape-work:/models/bge-m3/onnx" -v "$output:/result" shsi-offline-eval \
               python /reports/embedding-selection/export_onnx.py quantize /models/bge-m3/onnx/model.onnx /result/model.onnx
             cp "$inputs/tokenizer.json" "$output/tokenizer.json"
           fi
