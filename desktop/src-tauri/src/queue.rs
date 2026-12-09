@@ -160,7 +160,14 @@ impl Queue {
                 let clear = open_sealed(&tag(&scope, "manifest"), &bytes)?;
                 serde_json::from_slice(&clear).map_err(|_| BAD_STATE.to_owned())?
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => QueueState::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // 没有清单却有密文附件，可能是清单被误删。绝不能当成新队列后回收这些文件。
+                for entry in fs::read_dir(&dir).map_err(|_| IO_ERROR.to_owned())? {
+                    let entry = entry.map_err(|_| IO_ERROR.to_owned())?;
+                    if entry.file_name().to_string_lossy().ends_with(".bin") { return Err(BAD_STATE.into()); }
+                }
+                QueueState::default()
+            }
             Err(_) => return Err(IO_ERROR.into()),
         };
         let q = Self { dir, scope, state };
@@ -261,8 +268,8 @@ impl Queue {
         if n.binding_device_id.is_some() || n.baseline_bound {
             n.baseline_ready = true;
             n.baseline_bound = false;
-            n.binding_id = None;
-            n.previous_binding_id = None;
+            // 服务端仅允许原授权设备已撤销、同一用户及根目录显式接管既有绑定。
+            n.previous_binding_id = n.binding_id.take().or(n.previous_binding_id.take());
             n.notify_cursor = None;
             for p in &mut n.pending { p.baseline = false; }
         }
@@ -482,6 +489,11 @@ mod tests {
         // 即使同一 Windows 用户把整个密文清单复制到了另一商衡账户，也不能透传旧票据。
         fs::copy(a.dir.join("queue.dpapi"), b.dir.join("queue.dpapi")).unwrap();
         assert!(Queue::open(app, "mock-a", "owner-b").is_err());
+        let protected = a.blob_path(&a.state.pending[0].blob).unwrap();
+        fs::copy(&protected, b.dir.join(protected.file_name().unwrap())).unwrap();
+        fs::remove_file(b.dir.join("queue.dpapi")).unwrap();
+        assert!(Queue::open(app, "mock-a", "owner-b").is_err());
+        assert!(b.dir.join(protected.file_name().unwrap()).exists());
         remember_owner(app, "mock-a", "fake-token", "fixture-ids").unwrap();
         assert_eq!(remembered_owner(app, "mock-a", "fake-token").unwrap().as_deref(), Some("fixture-ids"));
         assert!(remembered_owner(app, "mock-a", "other-token").unwrap().is_none());
