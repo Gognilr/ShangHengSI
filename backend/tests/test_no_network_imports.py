@@ -25,3 +25,20 @@ def test_no_network_imports_outside_gateway_and_lawsync():
     violations = {str(p.relative_to(APP_DIR)): hits for p in sorted(APP_DIR.rglob("*.py"))
                   if p not in ALLOWED and (hits := _imports(p.read_text(encoding="utf-8")))}
     assert violations == {}
+
+
+def test_ops_agent_uses_only_the_fixed_unix_stream_socket():
+    source = (APP_DIR / "ops" / "agent_client.py").read_text(encoding="utf-8")
+    assert _imports(source) == ["socket"]
+    tree = ast.parse(source)
+    attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)
+             and isinstance(n.value, ast.Name) and n.value.id == "socket"}
+    assert attrs == {"socket","AF_UNIX","SOCK_STREAM","SOL_SOCKET","SO_PEERCRED"}
+    creators = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.unparse(n.func) == "socket.socket"]
+    assert len(creators) == 1
+    assert [ast.unparse(v) for v in creators[0].args] == ["socket.AF_UNIX","socket.SOCK_STREAM"]
+    assert not creators[0].keywords
+    targets = [n for n in ast.walk(tree) if isinstance(n, ast.Assign) and
+               any(isinstance(t, ast.Name) and t.id == "SOCKET_PATH" for t in n.targets)]
+    assert len(targets) == 1
+    assert ast.unparse(targets[0].value) == "Path('/run/aireview-ops/agent.sock')"
