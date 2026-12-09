@@ -1,7 +1,7 @@
 //! Rust 后台持久设备会话客户端（V39Q-03 / V39Q-14 / V39Q-15）：
 //! - 使用 Windows 原生 WinHTTP 发起到单一锁定商衡 HTTPS 来源的请求，禁止重定向；
 //! - 在 `WINHTTP_CALLBACK_STATUS_SENDING_REQUEST` 阶段（TLS 握手刚完成、HTTP 请求头/体尚未发送前）
-//!   提取服务器证书链并调用与 WebView2 一致的 `cert::verify_server_cert_chain`（`hExclusiveRoot` + `CERT_CHAIN_POLICY_SSL`）
+//!   提取服务器证书链并调用`cert::verify_server_cert_chain`（`hExclusiveRoot` + `CERT_CHAIN_POLICY_SSL`）
 //!   进行严格验签；验签不通过立即中止连接，绝不向未验证服务器发送设备令牌。
 
 use crate::cert;
@@ -132,7 +132,7 @@ fn https_post_json(
     Ok((status, out))
 }
 
-/// 通过与主窗口一致的独占根严格验签 WinHTTP 发起同源 HTTPS GET（禁重定向、限制最大体积）。
+/// 通过本机受控 WinHTTP（配置企业 CA 时仅信其根） 发起同源 HTTPS GET（禁重定向、限制最大体积）。
 pub fn https_get_bytes(
     cfg: &EffectiveConfig,
     path: &str,
@@ -178,7 +178,7 @@ pub(crate) fn folder_request(
     Ok((status, bytes))
 }
 
-/// 通过与主窗口一致的独占根严格验签 WinHTTP 流式下载同源 HTTPS 资源至本地文件，返回 `(status, bytes_written, sha256_hex)`。
+/// 通过本机受控 WinHTTP（配置企业 CA 时仅信其根） 流式下载同源 HTTPS 资源至本地文件，返回 `(status, bytes_written, sha256_hex)`。
 pub fn https_download_to_file(
     cfg: &EffectiveConfig,
     path: &str,
@@ -254,8 +254,7 @@ fn request_reader(
         WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
         WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpQueryOption,
         WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WinHttpWriteData,
-        WinHttpSetStatusCallback, SECURITY_FLAG_IGNORE_CERT_CN_INVALID,
-        SECURITY_FLAG_IGNORE_CERT_DATE_INVALID, SECURITY_FLAG_IGNORE_UNKNOWN_CA,
+        WinHttpSetStatusCallback, SECURITY_FLAG_IGNORE_UNKNOWN_CA,
         WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
         WINHTTP_CALLBACK_STATUS_SENDING_REQUEST, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_CONTEXT_VALUE,
         WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
@@ -269,6 +268,7 @@ fn request_reader(
     struct VerifyCtx {
         expected_host: String,
         trusted_roots: Vec<Vec<u8>>,
+        verified: AtomicBool,
         rejected: AtomicBool,
     }
 
@@ -329,6 +329,8 @@ fn request_reader(
         {
             vctx.rejected.store(true, Ordering::SeqCst);
             let _ = WinHttpCloseHandle(hrequest);
+        } else {
+            vctx.verified.store(true, Ordering::SeqCst);
         }
     }
 
@@ -399,14 +401,14 @@ fn request_reader(
         let vctx = Box::new(VerifyCtx {
             expected_host: cfg.host.clone(),
             trusted_roots,
+            verified: AtomicBool::new(false),
             rejected: AtomicBool::new(false),
         });
 
         // 仅当存在显式内置/导入的公开 root.crt 时，交由独占根回调严格验签
         if !vctx.trusted_roots.is_empty() {
-            let sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA
-                | SECURITY_FLAG_IGNORE_CERT_CN_INVALID
-                | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+            // 只把未经系统信任的签发根交给该请求的独占根校验；名称和有效期错误始终由系统拒绝。
+            let sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
             let previous = WinHttpSetStatusCallback(request, Some(cert_callback), WINHTTP_CALLBACK_STATUS_SENDING_REQUEST, 0);
             let ctx_ptr = (&*vctx as *const VerifyCtx) as usize;
             if previous.map(|f| f as usize) == Some(usize::MAX)
@@ -438,6 +440,13 @@ fn request_reader(
             let _ = WinHttpCloseHandle(connect);
             let _ = WinHttpCloseHandle(session);
             return Err("服务器证书未通过内置根证书严格校验，已中止连接".into());
+        }
+        // 不能以“尚未收到拒绝”冒充“已验证”。无肯定回执时不发送任何请求正文。
+        if !vctx.trusted_roots.is_empty() && !vctx.verified.load(Ordering::SeqCst) {
+            let _ = WinHttpCloseHandle(request);
+            let _ = WinHttpCloseHandle(connect);
+            let _ = WinHttpCloseHandle(session);
+            return Err("未取得公司根证书校验回执，已中止连接".into());
         }
         if send_res.is_err() {
             let _ = WinHttpCloseHandle(request);
