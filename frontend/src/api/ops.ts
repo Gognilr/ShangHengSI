@@ -43,8 +43,20 @@ export interface CacheRow { category: string; count: number; bytes: number; impa
 export interface PreviewRow extends CacheRow { preview_token: string }
 export interface CacheSummary { categories: CacheRow[]; total_bytes: number }
 export interface CachePreview { categories: PreviewRow[]; total_bytes: number }
+export interface StagedRelease {
+  id:string; sha256:string; expected_bytes:number; received_bytes:number; state:'uploading'|'staged'; expires_at:string
+}
+export interface StagingList {items:StagedRelease[];chunk_bytes:number;max_bytes:number}
+export interface ReleaseCheck {id:string;state:'pass'|'manual'|'blocked';code:string}
+export interface ReleasePreflight {package_id:string;version:string;base_version:string|null;sha256:string;state:'manual_review'|'blocked';remote_execution:false;checks:ReleaseCheck[];checked_at:string}
 const base = '/admin/ops'
+const releases=base+'/updates/packages'
 export const opsApi = {
+  packages:()=>http.get<StagingList>(releases),
+  stage:(signature:string)=>http.post<StagedRelease>(releases,{signature}),
+  append:(id:string,chunk:Blob,offset:number,signal:AbortSignal)=>http.putChunk<StagedRelease>(releases+'/'+encodeURIComponent(id)+'/content',chunk,offset,signal),
+  discardPackage:(id:string)=>http.deleteConfirmed<void>(releases+'/'+encodeURIComponent(id)),
+  preflight:(id:string)=>http.post<ReleasePreflight>(releases+'/'+encodeURIComponent(id)+'/preflight'),
   logs: (id: OpsTarget) => http.get<LogSummary>(base + '/logs/' + id),
   jobs: () => http.get<{items:ServiceJob[]}>(base + '/jobs'),
   job: (id:string) => http.get<ServiceJob>(base + '/jobs/' + encodeURIComponent(id)),

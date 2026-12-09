@@ -43,6 +43,7 @@ export function setHttpHooks(next: Hooks): void {
 interface RequestOptions {
   body?: unknown
   raw?: Blob
+  uploadOffset?: number
   encodedFileName?: string
   /** multipart 表单；浏览器自动生成 Content-Type 和分隔符，不能手动设置。 */
   form?: FormData
@@ -70,6 +71,7 @@ async function request<T>(method: Method, path: string, opts: RequestOptions = {
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (opts.body !== undefined && !opts.form) headers['Content-Type'] = 'application/json'
   if (opts.raw) headers['Content-Type'] = 'application/octet-stream'
+  if (opts.uploadOffset !== undefined) headers['X-Upload-Offset'] = String(opts.uploadOffset)
   if (opts.encodedFileName) headers['X-File-Name'] = opts.encodedFileName
   if (method !== 'GET' && csrfToken) headers['X-CSRF-Token'] = csrfToken
 
@@ -210,6 +212,8 @@ export const http = {
   postFormBlob: (path: string, form: FormData, signal?: AbortSignal) =>
     request<Blob>('POST', path, { form, signal }, res => res.blob()),
   put: <T>(path: string, body?: unknown) => request<T>('PUT', path, { body }),
+  putChunk: <T>(path: string, raw: Blob, uploadOffset: number, signal?: AbortSignal) => request<T>('PUT', path, {raw, uploadOffset, signal}),
+  deleteConfirmed: <T>(path: string) => request<T>('DELETE', path, {body:{confirm:true}}),
   patch: <T>(path: string, body?: unknown) => request<T>('PATCH', path, { body }),
   delete: <T>(path: string, opts?: Pick<RequestOptions, 'keepalive'>) => request<T>('DELETE', path, { ...opts }),
 }
