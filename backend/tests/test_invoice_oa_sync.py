@@ -148,6 +148,14 @@ def test_backfill_retry_isolation_overlap_and_order_risks(world, db_sessionmaker
         other = db.get(InvoiceSyncState, b)
         assert other.covered_from == mock.old and other.covered_to >= mock.old
         assert db.get(InvoiceSyncState, a).covered_to is None
+    # 暂停后不发请求；恢复沿已有水位走而非重建库。
+    with db_sessionmaker.begin() as db:
+        db.get(InvoiceSyncState, b).paused = True
+    attempts = len(mock.windows)
+    _tick(db_sessionmaker, b, now, mock, kind="history")
+    assert len(mock.windows) == attempts
+    with db_sessionmaker.begin() as db:
+        db.get(InvoiceSyncState, b).paused = False
     # 同一失败模板退避中不再次访问 OA，不影响另一家公司。
     attempts = len(mock.windows)
     _tick(db_sessionmaker, a, now, mock, kind="history")
@@ -198,11 +206,14 @@ def test_historical_ocr_yields_without_blocking_structured_documents(world, db_s
     ids, _, _, _ = world
     from reportlab.lib.pdfencrypt import StandardEncryption
     from reportlab.pdfgen.canvas import Canvas
+    from tests.fixtures.invoice.make_invoice_fixtures import FONT
 
     def memo(protected):
         buffer = io.BytesIO()
         pdf = Canvas(buffer, encrypt=StandardEncryption("fictional-only") if protected else None, invariant=1)
-        pdf.drawString(30, 700, "FICTIONAL TRAVEL ITINERARY. This attachment is not an invoice.")
+        pdf.setFont(FONT, 11)
+        pdf.drawString(30, 700, "出差行程计划单")
+        pdf.drawString(30, 670, "虚构样本：行程计划与会议安排、往返交通通知、参会时间地点等")
         pdf.showPage()
         pdf.save()
         return buffer.getvalue()
