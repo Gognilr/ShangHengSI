@@ -109,7 +109,7 @@ jobs:
             cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib capture_is_a_bounded_prefix -- --nocapture
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            npm --prefix fapiao-print-master ci --include=dev --no-audit --no-fund
+            npm --prefix fapiao-print-master ci --include=dev --no-audit --no-fund --registry=https://registry.npmjs.org --replace-registry-host=always
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             npm --prefix fapiao-print-master test
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -118,6 +118,37 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Hash only the native executable, not a signature or an installation/field acceptance.
           Get-ChildItem "$env:COMPONENT/src-tauri/target/release/*.exe" | Get-FileHash -Algorithm SHA256
+      - name: Package unsigned desktop NSIS for human review only
+        if: matrix.component == 'desktop'
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'tauri-cli'
+          npm install --registry=https://registry.npmjs.org --prefix $dir --no-audit --no-fund '@tauri-apps/cli@2.11.4'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location desktop
+          try {
+            & "$dir/node_modules/.bin/tauri.cmd" build --ci --bundles nsis
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+          $files = @(Get-ChildItem 'desktop/src-tauri/target/release/bundle/nsis/*setup.exe' -File)
+          if ($files.Count -ne 1) { throw 'expected one unsigned desktop NSIS package' }
+          if ((Get-AuthenticodeSignature $files[0].FullName).Status -ne 'NotSigned') { throw 'unexpected signature; refuse to publish a review artifact' }
+          $out = New-Item -Type Directory (Join-Path $env:RUNNER_TEMP 'unsigned-desktop-review')
+          $dst = Join-Path $out 'ShangHengSI-3.9.0-x64-UNSIGNED-REVIEW-ONLY.exe'
+          Copy-Item $files[0].FullName $dst
+          $digest = (Get-FileHash -Algorithm SHA256 $dst).Hash.ToLower()
+          "$digest  $(Split-Path -Leaf $dst)" | Set-Content -Encoding utf8 (Join-Path $out 'SHA256SUMS')
+          $env:SHSI_Z_CANDIDATE | Set-Content -Encoding ascii (Join-Path $out 'candidate.sha')
+          'Unsigned test installer. No updater signature, no trusted feed and no production release. Not an offline WebView2 runtime installer.' | Set-Content (Join-Path $out 'README.txt')
+          Write-Host "unsigned desktop NSIS SHA-256 $digest"
+      - name: Retain explicitly unsigned desktop review bundle; never publish a release
+        if: matrix.component == 'desktop'
+        uses: actions/upload-artifact@v4
+        with:
+          name: v39-z-UNSIGNED-desktop-review-only
+          path: ${{ runner.temp }}/unsigned-desktop-review/
+          if-no-files-found: error
+          retention-days: 7
   host-rehearsal:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -133,3 +164,53 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SHSI_Z_CANDIDATE"
           python3 -m unittest discover -s deploy/ops-agent -p test_ops_agent.py -v
           python3 deploy/ops-agent/tests/hosted_upgrade_vm.py
+
+  webview2-tls:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      SHSI_TLS_FIXTURE: '1'
+    steps:
+      - name: Check out exact candidate tree
+        shell: bash
+        run: |
+          git init
+          git remote add origin https://github.com/Gognilr/ShangHengSI.git
+          git -c protocol.version=2 fetch --no-tags --depth=1 origin "$SHSI_Z_CANDIDATE"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SHSI_Z_CANDIDATE"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build isolated host against the production trust handlers
+        shell: pwsh
+        working-directory: desktop/src-tauri
+        run: |
+          cargo build --locked --example hosted_webview_tls_probe --bin shangheng-si-desktop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise real WebView2 TLS navigation on synthetic loopback only
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check --quiet "cryptography==50.0.2" "pefile==2024.8.26"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -u desktop/tests/hosted_windows_loader.py desktop/src-tauri/target/debug/examples/hosted_webview_tls_probe.exe desktop/src-tauri/target/debug/shangheng-si-desktop.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location desktop/src-tauri
+          try {
+            cargo rustc --locked --example hosted_webview_tls_probe -- -C "link-arg=/MANIFEST:EMBED" -C "link-arg=/MANIFESTINPUT:$env:RUNNER_TEMP\shsi-candidate-activation.manifest"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+          python -u desktop/tests/hosted_webview_tls.py desktop/src-tauri/target/debug/examples/hosted_webview_tls_probe.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify the original unconfigured desktop binary opens a local window
+        if: always() && !cancelled()
+        shell: pwsh
+        run: |
+          python -u desktop/tests/hosted_windows_loader.py --offline-start desktop/src-tauri/target/debug/examples/hosted_webview_tls_probe.exe desktop/src-tauri/target/debug/shangheng-si-desktop.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
