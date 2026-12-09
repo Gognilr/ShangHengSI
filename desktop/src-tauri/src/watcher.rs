@@ -23,6 +23,11 @@ pub struct WatchIndex {
     uncertain_seed: BTreeSet<String>,
 }
 
+impl WatchIndex {
+    /// 首次成功枚举后才有值；包含根目录的物理身份，与发给服务端的文件观测完全一致。
+    pub fn directory_digest(&self) -> &str { &self.scope }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Seen {
     instance: String,
