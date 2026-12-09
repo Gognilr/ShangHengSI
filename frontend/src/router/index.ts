@@ -74,6 +74,7 @@ export const router = createRouter({
             { path: 'bid-categories', name: 'settings-bid-categories', component: () => import('@/views/settings/BidCategories.vue') },
             { path: 'redaction', name: 'settings-redaction', component: () => import('@/views/settings/Redaction.vue') },
             { path: 'invoice-oa', name: 'settings-invoice-oa', component: () => import('@/views/settings/InvoiceOa.vue') },
+            { path: 'ops', name: 'settings-ops', component: () => import('@/views/settings/Ops.vue'), meta: { perms: ['sys.ops'] } },
             { path: 'data', name: 'settings-data', component: () => import('@/views/settings/Data.vue') },
           ],
         },

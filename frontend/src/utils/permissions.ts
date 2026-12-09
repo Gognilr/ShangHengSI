@@ -20,6 +20,7 @@ export const SETTING_TABS: { name: string; label: string; search?: string; perms
   { name: 'redaction', label: '脱敏', perms: ['redaction.names', 'redaction.words', 'redaction.parties', 'content.terms'] },
   { name: 'data', label: '数据', perms: ['sys.data'] },
   { name: 'invoice-oa', label: '发票与 OA', search: '发票与 OA（只读连接、报销模板、分步诊断）', perms: ['sys.invoice_oa'] },
+  { name: 'ops', label: '系统运维', search: '系统运维（公司服务器、服务状态、模型校验、缓存清理）', perms: ['sys.ops'] },
 ]
 
 /** 首页按使用权限依次取工作台、文件审核、标书初审、会议纪要；最后是人人可用的本地翻译。 */
