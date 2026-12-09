@@ -29,7 +29,9 @@ ACTIONS = ("start", "stop", "restart")
 ID = re.compile(r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}")
 CID = re.compile(r"[0-9a-f]{64}")
 PS = '{{.ID}}|{{.Label "com.docker.compose.service"}}|{{.Label "com.docker.compose.oneoff"}}'
-INFO = '{{.Id}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{.HostConfig.NetworkMode}}'
+# inspect 的原始 JSON 对无 HEALTHCHECK 的容器省略 Health；缺省安全取值，
+# 只取公开状态，不输出 State（其中可能含健康探针原始输出）。
+INFO = '{{.Id}}|{{.State.Status}}|{{with index .State "Health"}}{{.Status}}{{end}}|{{.HostConfig.NetworkMode}}'
 # 只请求活动 app 内的公开 profile 开关，不读部署 .env、其他配置变量或密钥。
 PROFILES = '{{range .Config.Env}}{{if eq (index (split . "=") 0) "COMPOSE_PROFILES"}}{{println .}}{{end}}{{end}}'
 MAX_REQUEST = 1024
