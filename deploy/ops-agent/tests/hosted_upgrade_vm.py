@@ -176,6 +176,9 @@ def evidence():
 
 def main():
     require_vm()
+    # Compose reads the installed root:0600 .env, including for exec/ps. Escalate only
+    # this disposable test driver; raw() still pins the app peer to uid/gid 10001.
+    COMPOSE.insert(0,"sudo")
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as td:
         tmp=Path(td);disk(tmp);common,key,staging=install(tmp)
         before=evidence()
@@ -222,5 +225,7 @@ if __name__=="__main__":
     try:main()
     except sp.CalledProcessError as e:
         # Avoid emitting captured envs, package bytes, Docker logs or fixture keys.
-        print("synthetic VM command failed:", Path(str(e.cmd[0])).name,"exit",e.returncode,flush=True)
+        reason=(e.stderr or "").lower()
+        hints=[h for h in ("permission denied","no such file","invalid","not found","read-only","unknown","not permitted","not running","conflict","no space left","already exists","unable","missing","network","mount","failed") if h in reason]
+        print("synthetic VM command failed:", Path(str(e.cmd[0])).name,"exit",e.returncode,"fixed diagnostics",hints,flush=True)
         raise
