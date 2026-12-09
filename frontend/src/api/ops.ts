@@ -10,6 +10,18 @@ export function knownCategory(key: string): key is CacheCategory {
   return Object.hasOwn(CACHE_LABELS, key)
 }
 
+// 客户端只收窄服务端的白名单；不能靠新增按钮或改接口参数放宽宿主能力。
+export const SERVICE_LABELS = {
+  app:'应用服务', worker:'后台任务', web:'网页服务', converter:'文档转换', transcriber:'语音转写', translator:'本地翻译', db:'数据库',
+} as const
+export type OpsTarget = keyof typeof SERVICE_LABELS
+export type OpsAction = 'start' | 'stop' | 'restart'
+export const ACTION_LABELS: Record<OpsAction, string> = {start:'启动', stop:'停止', restart:'重启'}
+export function knownTarget(id: string): id is OpsTarget { return Object.hasOwn(SERVICE_LABELS,id) }
+export function knownAction(value: string): value is OpsAction { return Object.hasOwn(ACTION_LABELS,value) }
+export function localAllow(id: OpsTarget, action: OpsAction) {
+  return id !== 'db' && (action === 'restart' || id === 'transcriber' || id === 'translator')
+}
 export interface OpsStatus {
   version: string; observed_at: string; uptime_seconds: number | null
   process: { cpu_seconds: number | null; cpu_percent: number | null; rss_bytes: number | null }
@@ -17,17 +29,29 @@ export interface OpsStatus {
   disks: { key: string; free_bytes: number | null; total_bytes: number | null }[]
   queue: { queued: number | null; running: number | null }
   services: { id: string; state: string; evidence: string }[]
-  host: { state: string }
+  host: { state: string; cpu_percent?:number|null; memory_used_bytes?:number|null; memory_total_bytes?:number|null; disk_free_bytes?:number|null; disk_total_bytes?:number|null }
+  host_services?: HostService[]
   models_available: boolean
   models: { id:string; purpose:string; version:string; status:string; verification:string }[]
   diagnostics: { state:string; reason:string }
 }
+export interface HostService { id: string; state: string; health: string | null; actions: string[] }
+export interface LogSummary { target_id: string; sampled_lines: number; errors: number; warnings: number; other: number; truncated: boolean }
+export interface ServicePreview { action: OpsAction; target_id: OpsTarget; job_id: string; expires_at: string; preview_token: string; disconnect_expected: boolean }
+export interface ServiceJob { action: string; target_id: string; job_id: string; state: string; code: string | null }
 export interface CacheRow { category: string; count: number; bytes: number; impact: string }
 export interface PreviewRow extends CacheRow { preview_token: string }
 export interface CacheSummary { categories: CacheRow[]; total_bytes: number }
 export interface CachePreview { categories: PreviewRow[]; total_bytes: number }
 const base = '/admin/ops'
 export const opsApi = {
+  logs: (id: OpsTarget) => http.get<LogSummary>(base + '/logs/' + id),
+  jobs: () => http.get<{items:ServiceJob[]}>(base + '/jobs'),
+  job: (id:string) => http.get<ServiceJob>(base + '/jobs/' + encodeURIComponent(id)),
+  servicePreview: (target_id:OpsTarget,action:OpsAction) => http.post<ServicePreview>(base + '/services/preview',{target_id,action}),
+  serviceExecute: (p:ServicePreview) => http.post<ServiceJob>(base + '/services/execute',{
+    action:p.action,target_id:p.target_id,confirm:true,preview_token:p.preview_token,
+  }),
   status: () => http.get<OpsStatus>(base + '/status'),
   preview: () => http.get<CachePreview>(base + '/cache/preview'),
   cleanup: (categories: CacheCategory[], preview_tokens: Partial<Record<CacheCategory, string>>) =>
