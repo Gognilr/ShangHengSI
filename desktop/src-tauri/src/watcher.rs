@@ -34,7 +34,7 @@ struct Seen {
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Stamp { len: u64, mtime: u64 }
+struct Stamp { len: u64, mtime: u64, #[serde(default)] change: i64 }
 
 pub struct WatchItem {
     pub instance_id: String,
@@ -63,7 +63,7 @@ fn stamp(file: &File) -> Result<Stamp, String> {
     let md = file.metadata().map_err(|_| BUSY)?;
     if !md.is_file() { return Err(UNSAFE.into()); }
     let ts = md.modified().map_err(|_| BUSY)?.duration_since(UNIX_EPOCH).map_err(|_| BUSY)?;
-    Ok(Stamp { len: md.len(), mtime: ts.as_nanos().min(u64::MAX as u128) as u64 })
+    Ok(Stamp { len: md.len(), mtime: ts.as_nanos().min(u64::MAX as u128) as u64, change: disk::change(file) })
 }
 
 fn digest(b: &[u8]) -> String { hex::encode(Sha256::digest(b)) }
@@ -97,11 +97,22 @@ mod disk {
         attrs: u32, created: [u32;2], accessed: [u32;2], written: [u32;2],
         vol: u32, size_hi: u32, size_lo: u32, links: u32, index_hi: u32, index_lo: u32,
     }
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicInfo { created:i64, accessed:i64, written:i64, changed:i64, attributes:u32 }
+
     #[link(name="kernel32")]
     extern "system" {
         fn GetDriveTypeW(path: *const u16) -> u32;
         fn GetFileInformationByHandle(handle: *mut c_void, out: *mut Info) -> i32;
+        fn GetFileInformationByHandleEx(handle:*mut c_void, kind:i32, data:*mut c_void, size:u32)->i32;
         fn GetFinalPathNameByHandleW(handle: *mut c_void, buf: *mut u16, len: u32, flags: u32) -> u32;
+    }
+    pub fn change(f:&File)->i64 {
+        let mut info=BasicInfo::default();
+        let ok=unsafe { GetFileInformationByHandleEx(f.as_raw_handle(),0,
+            (&mut info as *mut BasicInfo).cast(), std::mem::size_of::<BasicInfo>() as u32) };
+        if ok==0 {0} else {info.changed}
     }
     pub fn fixed(p: &Path) -> Result<(), String> {
         // UNC、设备路径、无盘符与映射网络盘全部拒绝；只接受盘符的本地固定卷。
@@ -168,6 +179,9 @@ mod disk {
 mod disk {
     use super::*;
     use std::os::unix::fs::MetadataExt;
+    pub fn change(f:&File)->i64 {
+        f.metadata().map(|m|m.ctime().saturating_mul(1_000_000_000).saturating_add(m.ctime_nsec())).unwrap_or(0)
+    }
     pub fn fixed(_: &Path) -> Result<(),String> {
         if cfg!(test) { Ok(()) } else { Err(UNSAFE.into()) }
     }
@@ -369,6 +383,27 @@ mod tests {
         assert_eq!(r.pending,1);assert_eq!(r.emitted,0);
         let hit=take(root,&mut idx);assert_eq!(hit[0].instance_id,attempted);
         assert_eq!(hit[0].data,b"changed");assert!(!hit[0].baseline);
+    }
+
+    #[test]
+    fn does_not_read_hard_link_or_directory_redirect() {
+        let tmp=Temp::new(); let outside=Temp::new();
+        let hidden=outside.0.join("fixture.xml"); fs::write(&hidden,b"synthetic").unwrap();
+        fs::hard_link(&hidden,tmp.0.join("alias.xml")).unwrap();
+        let link=tmp.0.join("redirect");
+        #[cfg(windows)]
+        {
+            // 测试夹具只创建临时目录 junction，普通 Windows 用户可建，不要求管理员符号链接权限。
+            let made=std::process::Command::new("cmd.exe")
+                .args(["/D","/C","mklink","/J"]).arg(&link).arg(&outside.0).output().unwrap();
+            assert!(made.status.success(),"synthetic junction fixture unavailable");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside.0,&link).unwrap();
+        let mut idx=WatchIndex::default();
+        let stats=scan(&tmp.0,true,true,&mut idx,|_| panic!("unsafe item")).unwrap();
+        assert!(stats.skipped>=2);assert!(idx.files.is_empty());
+        assert!(validate_root(&link).is_err());
     }
 
     #[cfg(windows)]
