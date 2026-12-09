@@ -10,7 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const STABLE_MS: u64 = 650;
 const FILE_LIMIT: u64 = 20 * 1024 * 1024;
-const BATCH_LIMIT: u64 = 32 * 1024 * 1024;
+// 256 MiB 是加密磁盘队列上限，观察批次的原件总量至多与一份最大单票相等。
+const BATCH_LIMIT: u64 = FILE_LIMIT;
 const ENTRY_LIMIT: usize = 50_000;
 const UNSAFE: &str = "watch_path_unsafe";
 const BUSY: &str = "watch_path_unavailable";
@@ -237,10 +238,10 @@ mod directory_hint {
             // 固定祖先，确认实际句柄的路径和固定本地盘，才在同一目录上注册提示。
             let guards=anchors(path).ok()?;
             let actual=disk::final_path(guards.last()?,path).ok()?;
-            if &actual!=path || actual.parent().is_none() || disk::reject_cloud(&actual) {return None}
+            if actual.as_path()!=path || actual.parent().is_none() || disk::reject_cloud(&actual) {return None}
             let p:Vec<u16>=actual.as_os_str().encode_wide().chain(Some(0)).collect();
             // FILE_NAME、DIR_NAME、ATTRIBUTES、SIZE、LAST_WRITE；不因自己的读取/访问时间触发。
-            let h=unsafe {FindFirstChangeNotificationW(p.as_ptr(),i32::from(recursive),1|2|4|8|16)};
+            let h=unsafe {FindFirstChangeNotificationW(p.as_ptr(),if recursive {1} else {0},1|2|4|8|16)};
             if h.is_null() || h as isize == -1 {None} else {Some(Self(h as usize))}
         }
         pub fn changed(&self)->Result<bool,()>{
@@ -422,6 +423,25 @@ mod tests {
         let encrypted_payload=serde_json::to_vec(&idx).unwrap();
         let mut restored=serde_json::from_slice(&encrypted_payload).unwrap();
         assert!(take(root,&mut restored).is_empty());
+    }
+
+    #[test]
+    fn capture_is_a_bounded_prefix_without_marking_the_remainder_sent() {
+        let tmp=Temp::new();
+        for name in ["first.pdf","second.pdf","third.pdf"] {
+            let f=File::create(tmp.0.join(name)).unwrap();
+            f.set_len(8*1024*1024).unwrap();
+        }
+        let mut idx=WatchIndex::default();
+        assert!(take(&tmp.0,&mut idx).is_empty());settle(&mut idx);
+        let start=std::time::Instant::now();
+        let mut count=0;let mut bytes=0;
+        let a=scan(&tmp.0,true,true,&mut idx,|i|{count+=1;bytes+=i.data.len();Ok(())}).unwrap();
+        assert_eq!((count,bytes,a.pending),(2,16*1024*1024,1));
+        let b=scan(&tmp.0,true,true,&mut idx,|i|{count+=1;bytes+=i.data.len();Ok(())}).unwrap();
+        assert_eq!((count,bytes,b.pending),(3,24*1024*1024,0));
+        println!("synthetic_capture files={count} bytes={bytes} max_payload_batch={} elapsed_ms={}",
+                 BATCH_LIMIT,start.elapsed().as_millis());
     }
 
     #[cfg(windows)]
