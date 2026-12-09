@@ -44,6 +44,8 @@ pub struct QueueState {
     pub baseline_ready: bool,
     pub baseline_bound: bool,
     pub binding_id: Option<String>,
+    #[serde(default)]
+    pub binding_device_id: Option<String>,
     pub previous_binding_id: Option<String>,
     pub notify_cursor: Option<String>,
 }
@@ -53,7 +55,7 @@ impl Default for QueueState {
         Self {
             root: None, recursive: true, enabled: false, watch: WatchIndex::default(),
             pending: vec![], baseline_ready: false, baseline_bound: false,
-            binding_id: None, previous_binding_id: None, notify_cursor: None,
+            binding_id: None, binding_device_id: None, previous_binding_id: None, notify_cursor: None,
         }
     }
 }
@@ -180,7 +182,11 @@ impl Queue {
         if self.state.baseline_bound || self.state.pending.iter().any(|item| !item.baseline) {
             return Err("不能放弃已绑定目录或日常收票的待提交队列".into());
         }
-        let n = QueueState { previous_binding_id: self.state.previous_binding_id.clone(), ..QueueState::default() };
+        let n = QueueState {
+            previous_binding_id: self.state.previous_binding_id.clone(),
+            binding_device_id: self.state.binding_device_id.clone(),
+            ..QueueState::default()
+        };
         self.persist(n)?;
         self.gc()
     }
@@ -239,11 +245,29 @@ impl Queue {
             return Err("原发票夹还有待提交文件，请先恢复连接并完成提交，再更换目录".into());
         }
         let next = QueueState {
-            root: Some(root), recursive, enabled: true,
+            root: Some(root), recursive, enabled: true, binding_device_id: self.state.binding_device_id.clone(),
             previous_binding_id: self.state.binding_id.clone().or_else(|| self.state.previous_binding_id.clone()),
             ..QueueState::default()
         };
         self.persist(next)
+    }
+
+    /// 只能在可信的本机确认框内处理已经在线验证的同账号设备会话。
+    /// 新会话必须取得新的服务端绑定，未提交的旧票及原始观察时刻不能丢、不能改为现在。
+    pub fn bind_device_for_submission(&mut self, device_id: &str) -> Result<(), String> {
+        if device_id.is_empty() || device_id.len() > 128 { return Err(BAD_STATE.into()); }
+        if self.state.binding_device_id.as_deref() == Some(device_id) { return Ok(()); }
+        let mut n = self.state.clone();
+        if n.binding_device_id.is_some() || n.baseline_bound {
+            n.baseline_ready = true;
+            n.baseline_bound = false;
+            n.binding_id = None;
+            n.previous_binding_id = None;
+            n.notify_cursor = None;
+            for p in &mut n.pending { p.baseline = false; }
+        }
+        n.binding_device_id = Some(device_id.to_owned());
+        self.persist(n)
     }
 
     pub fn set_enabled(&mut self, enabled: bool) -> Result<(), String> {
@@ -383,4 +407,86 @@ pub fn remembered_owner(app_data: &Path, instance: &str, token: &str) -> Result<
     let clear = open_sealed(&tag(&slot, "context"), &bounded(&path, OVERHEAD)?)?;
     let hint: ScopeHint = serde_json::from_slice(&clear).map_err(|_| BAD_STATE.to_owned())?;
     Ok((hint.token_proof == id(&[&slot, token])).then_some(hint.context))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Sandbox(PathBuf);
+    impl Sandbox {
+        fn new() -> Self {
+            let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let root = std::env::temp_dir().join(format!("shsi-synthetic-queue-{}-{stamp}-{}",
+                std::process::id(), TEMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+    }
+    impl Drop for Sandbox { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+
+    fn sample() -> WatchItem {
+        let data = b"<synthetic-invoice>TEST_ONLY_NEVER_IN_CLEARTEXT</synthetic-invoice>".to_vec();
+        WatchItem { instance_id: "00000000-0000-4000-8000-000000000001".into(),
+            directory_digest: "a".repeat(64), path_digest: "b".repeat(64), extension: "xml".into(),
+            file_sha256: hex::encode(Sha256::digest(&data)), baseline: true, data }
+    }
+
+    #[test]
+    fn queue_survives_offline_restart_keeps_baseline_and_acks_only_after_confirmation() {
+        let sandbox = Sandbox::new();
+        let app = &sandbox.0;
+        let mut q = Queue::open(app, "server-with-pinned-ca", "owner-a").unwrap();
+        q.bind(app.join("synthetic-folder"), true).unwrap();
+        let item = sample();
+        q.commit_scan(WatchIndex::default(), std::slice::from_ref(&item), 10).unwrap();
+        q.finish_baseline_scan().unwrap();
+        assert!(q.next_ready(10).is_none());
+        let pending = q.state.pending[0].clone();
+        let cipher = fs::read(q.blob_path(&pending.blob).unwrap()).unwrap();
+        assert!(!cipher.windows(item.data.len()).any(|w| w == item.data));
+        assert_eq!(q.bytes(&pending).unwrap(), item.data);
+        // 模拟上次进程退出后留下的未被清单引用的快照。
+        let orphan = q.dir.join(format!("{}.bin", "c".repeat(64)));
+        fs::write(&orphan, &cipher).unwrap();
+        q.confirm_baseline("fixture-binding".into()).unwrap();
+        q.retry(&pending, 10).unwrap();
+        drop(q);
+        let mut reopened = Queue::open(app, "server-with-pinned-ca", "owner-a").unwrap();
+        assert!(!orphan.exists());
+        assert!(reopened.next_ready(14).is_none());
+        let retry = reopened.next_ready(15).unwrap();
+        assert_eq!(retry.observed_at, 10);
+        assert!(retry.baseline);
+        assert_eq!(retry.instance_id, item.instance_id);
+        assert_eq!(reopened.bytes(&retry).unwrap(), item.data);
+        assert!(reopened.discard_unbound_baseline().is_err());
+        reopened.ack(&retry).unwrap();
+        let reopened = Queue::open(app, "server-with-pinned-ca", "owner-a").unwrap();
+        assert_eq!(reopened.remaining_capacity(), (MAX_PENDING, MAX_BYTES as usize));
+        assert!(reopened.next_ready(15).is_none());
+    }
+
+    #[test]
+    fn scope_and_device_credential_cannot_reuse_another_account_snapshot_or_hint() {
+        let sandbox = Sandbox::new();
+        let app = &sandbox.0;
+        let mut a = Queue::open(app, "mock-a", "owner-a").unwrap();
+        a.bind(app.join("fake-root"), false).unwrap();
+        a.commit_scan(WatchIndex::default(), &[sample()], 1).unwrap();
+        let b = Queue::open(app, "mock-a", "owner-b").unwrap();
+        assert!(b.state.pending.is_empty());
+        let c = Queue::open(app, "mock-b", "owner-a").unwrap();
+        assert!(c.state.root.is_none());
+        // 即使同一 Windows 用户把整个密文清单复制到了另一商衡账户，也不能透传旧票据。
+        fs::copy(a.dir.join("queue.dpapi"), b.dir.join("queue.dpapi")).unwrap();
+        assert!(Queue::open(app, "mock-a", "owner-b").is_err());
+        remember_owner(app, "mock-a", "fake-token", "fixture-ids").unwrap();
+        assert_eq!(remembered_owner(app, "mock-a", "fake-token").unwrap().as_deref(), Some("fixture-ids"));
+        assert!(remembered_owner(app, "mock-a", "other-token").unwrap().is_none());
+        assert!(remembered_owner(app, "mock-b", "fake-token").unwrap().is_none());
+        a.discard_unbound_baseline().unwrap();
+        assert!(a.state.root.is_none() && a.state.pending.is_empty());
+    }
 }
