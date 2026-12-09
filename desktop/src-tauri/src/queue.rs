@@ -81,7 +81,7 @@ fn hash_ok(s: &str) -> bool {
 
 // 除了 DPAPI 当前用户/设备隔离，密文内还绑定实例、商衡账号、对象类别和摘要。
 #[cfg(windows)]
-fn seal(tag: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn seal(tag: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     let mut buf = Vec::with_capacity(tag.len() + data.len());
     buf.extend_from_slice(tag.as_bytes());
     buf.extend_from_slice(data);
@@ -89,7 +89,7 @@ fn seal(tag: &str, data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(windows)]
-fn open_sealed(tag: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn open_sealed(tag: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     let mut clear = crate::cred::dpapi_unprotect(data).map_err(|_| BAD_STATE.to_owned())?;
     if !clear.starts_with(tag.as_bytes()) { return Err(BAD_STATE.into()); }
     clear.drain(..tag.len());
@@ -97,16 +97,16 @@ fn open_sealed(tag: &str, data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(windows))]
-fn seal(_: &str, _: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn seal(_: &str, _: &[u8]) -> Result<Vec<u8>, String> {
     Err("离线发票夹仅在 Windows 正式客户端启用".into())
 }
 
 #[cfg(not(windows))]
-fn open_sealed(_: &str, _: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn open_sealed(_: &str, _: &[u8]) -> Result<Vec<u8>, String> {
     Err("离线发票夹仅在 Windows 正式客户端启用".into())
 }
 
-fn bounded(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn bounded(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     let f = File::open(path).map_err(|_| IO_ERROR.to_owned())?;
     let mut data = Vec::new();
     f.take(limit as u64 + 1).read_to_end(&mut data).map_err(|_| IO_ERROR.to_owned())?;
@@ -132,7 +132,7 @@ fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(not(windows))]
 fn replace(from: &Path, to: &Path) -> std::io::Result<()> { fs::rename(from, to) }
 
-fn atomic_cipher(path: &Path, cipher: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_cipher(path: &Path, cipher: &[u8]) -> Result<(), String> {
     let dir = path.parent().ok_or(IO_ERROR)?;
     let name = format!("stage-{}-{}", std::process::id(), TEMP_SEQ.fetch_add(1, Ordering::Relaxed));
     let temp = dir.join(name);

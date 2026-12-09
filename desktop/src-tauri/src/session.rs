@@ -217,13 +217,30 @@ pub fn https_download_to_file(
     }
 }
 
-#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn https_request_sink(
     cfg: &EffectiveConfig,
     method: &str,
     path: &str,
     body: Option<&[u8]>,
+    extra_headers: Option<&str>,
+    bearer_token: Option<&str>,
+    max_bytes: usize,
+    on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<u16, String> {
+    let bytes = body.unwrap_or(&[]);
+    let len = u32::try_from(bytes.len()).map_err(|_| "请求超过长度限制")?;
+    request_reader(cfg, method, path, &mut std::io::Cursor::new(bytes), len, extra_headers, bearer_token, max_bytes, on_chunk)
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn request_reader(
+    cfg: &EffectiveConfig,
+    method: &str,
+    path: &str,
+    reader: &mut dyn std::io::Read,
+    body_len: u32,
     extra_headers: Option<&str>,
     bearer_token: Option<&str>,
     max_bytes: usize,
@@ -414,9 +431,8 @@ fn https_request_sink(
             let _ = WinHttpAddRequestHeaders(request, &headers_w, WINHTTP_ADDREQ_FLAG_ADD);
         }
 
-        let body_bytes = body.unwrap_or(&[]);
         let context = (&*vctx as *const VerifyCtx) as usize;
-        let send_res = WinHttpSendRequest(request, None, None, 0, body_bytes.len() as u32, context);
+        let send_res = WinHttpSendRequest(request, None, None, 0, body_len, context);
 
         if vctx.rejected.load(Ordering::SeqCst) {
             let _ = WinHttpCloseHandle(connect);
@@ -431,15 +447,21 @@ fn https_request_sink(
         }
 
         // TLS 与固定来源验证完成后分块发送正文，不把文件编码进 JSON/Base64。
-        for chunk in body_bytes.chunks(64 * 1024) {
+        let mut left = body_len as usize;
+        let mut buffer = [0u8; 64 * 1024];
+        while left != 0 {
+            let n = left.min(buffer.len());
+            let chunk = &mut buffer[..n];
             let mut sent = 0;
-            if WinHttpWriteData(request, Some(chunk.as_ptr().cast()), chunk.len() as u32, &mut sent).is_err()
-                || sent as usize != chunk.len() {
+            if reader.read_exact(chunk).is_err()
+                || WinHttpWriteData(request, Some(chunk.as_ptr().cast()), n as u32, &mut sent).is_err()
+                || sent as usize != n {
                 let _ = WinHttpCloseHandle(request);
                 let _ = WinHttpCloseHandle(connect);
                 let _ = WinHttpCloseHandle(session);
                 return Err("发送公司服务器数据时连接中断".into());
             }
+            left -= n;
         }
         if WinHttpReceiveResponse(request, ptr::null_mut()).is_err() {
             let _ = WinHttpCloseHandle(request);
@@ -514,15 +536,52 @@ fn https_post_json(
 
 #[cfg(not(windows))]
 #[allow(clippy::too_many_arguments)]
-fn https_request_sink(
+fn request_reader(
     _cfg: &EffectiveConfig,
     _method: &str,
     _path: &str,
-    _body: Option<&[u8]>,
+    _reader: &mut dyn std::io::Read,
+    _body_len: u32,
     _extra_headers: Option<&str>,
     _bearer_token: Option<&str>,
     _max_bytes: usize,
     _on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<u16, String> {
     Err("仅支持 Windows 桌面客户端".into())
+}
+
+/// 本地原件固定协议，不向前端暴露任意 URL、请求头或设备凭据。
+pub(crate) fn original_context(cfg: &EffectiveConfig, token: &str) -> Result<Vec<u8>, String> {
+    let mut result = vec![];
+    let status=https_request_sink(cfg, "GET", "/api/v1/local-original/device/context", None, None,
+        Some(token), 16*1024, &mut |b| {result.extend_from_slice(b); Ok(())})?;
+    if status!=200{return Err("需要同一账号的有效文件审查权限".into())}
+    Ok(result)
+}
+
+pub(crate) fn original_stream(cfg:&EffectiveConfig, token:&str, session_id:&str, sha:&str,
+    target:crate::file_binding::Target<'_>, file:&mut std::fs::File, len:u32) -> Result<(u16,Vec<u8>),String> {
+    use crate::file_binding::Target;
+    if !crate::invoice_folder::uuid_text(session_id)||!crate::file_binding::valid_sha(sha){return Err("原件关联参数无效".into())}
+    let mut headers=format!("Content-Type: application/octet-stream\r\nX-Session-ID: {session_id}\r\nX-File-SHA256: {sha}\r\n");
+    let url=match target {
+        Target::New{name,previous}=>{
+            let safe=crate::file_binding::header_name(name)?;
+            headers.push_str(&format!("X-File-Name: {safe}\r\n"));
+            if let Some(id)=previous {
+                if !crate::invoice_folder::uuid_text(id){return Err("上一稿标识无效".into())}
+                headers.push_str(&format!("X-Previous-File-ID: {id}\r\n"));
+            }
+            "/api/v1/local-original/device/upload"
+        }
+        Target::Existing(id)=>{
+            if !crate::invoice_folder::uuid_text(id){return Err("原件标识无效".into())}
+            headers.push_str(&format!("X-Task-File-ID: {id}\r\n"));
+            "/api/v1/local-original/device/reassociate"
+        }
+    };
+    let mut buf=vec![];
+    let status=request_reader(cfg,"POST",url,file,len,Some(&headers),Some(token),32*1024,
+        &mut |b|{buf.extend_from_slice(b);Ok(())})?;
+    Ok((status,buf))
 }

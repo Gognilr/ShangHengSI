@@ -5,6 +5,7 @@ pub mod cred;
 pub mod download;
 pub mod lifecycle;
 mod invoice_folder;
+mod file_binding;
 mod watcher;
 mod queue;
 #[cfg(all(test, windows))]
@@ -105,6 +106,9 @@ fn register_remote_capability(app: &AppHandle, origin: &str) -> Result<(), Strin
         .permission("allow-desktop-install-update")
         .permission("allow-desktop-set-busy-guard")
         .permission("allow-desktop-report-route")
+        .permission("allow-desktop-binding-preference")
+        .permission("allow-desktop-binding-upload")
+        .permission("allow-desktop-binding-action")
         .permission("allow-desktop-invoice-bind")
         .permission("allow-desktop-invoice-pause")
         .permission("allow-desktop-invoice-status")
@@ -757,6 +761,9 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            file_binding::desktop_binding_preference,
+            file_binding::desktop_binding_upload,
+            file_binding::desktop_binding_action,
             invoice_folder::desktop_invoice_bind,
             invoice_folder::desktop_invoice_pause,
             invoice_folder::desktop_invoice_status,
@@ -811,6 +818,7 @@ pub fn run() {
                 _single_instance: Mutex::new(taken_guard),
             });
 
+            app.manage(file_binding::BindingRuntime::default());
             app.manage(invoice_folder::Runtime::default());
             invoice_folder::start(app.handle().clone());
             tray::setup_tray(app.handle())?;
