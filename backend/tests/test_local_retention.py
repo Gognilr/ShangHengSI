@@ -107,10 +107,11 @@ def test_expiry_lock_jobs_and_same_bytes_restore_only_temporary_lease(
     heads = {"X-CSRF-Token":csrf, "Content-Type":"application/octet-stream"}
     _expire(sm, fid)
     assert _cleanup(sm) == 0  # 上传后真实处理任务仍在队列，不能删。
-    with sm.begin() as db:
+    with sm() as db:
         job = db.scalars(select(Job).where(Job.type == "parse", Job.payload["task_id"].astext == tid)).one()
         pipeline.handle_parse(db, job.payload)
         job.status = "done"
+        db.commit()
     with sm.begin() as db:
         t = db.get(Task, UUID(tid))
         run = ReviewRun(task_id=t.id, run_no=1, status="completed", stance=t.stance, source=t.source,
@@ -170,7 +171,7 @@ def test_expiry_lock_jobs_and_same_bytes_restore_only_temporary_lease(
     assert not any(p.is_file() for p in durable.rglob("*"))
 
 
-def test_native_authority_and_backup_does_not_contain_local_original_or_conversion(
+def test_native_authority_and_actual_archive_splits_server_and_temporary_originals(
         local_file,volumes,api,make_user,login,db_sessionmaker):
     _,web,csrf,tid,fid,data,auth = local_file
     temp,durable,backup = volumes
