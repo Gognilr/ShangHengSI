@@ -15,7 +15,7 @@ const ENTRY_LIMIT: usize = 50_000;
 const UNSAFE: &str = "watch_path_unsafe";
 const BUSY: &str = "watch_path_unavailable";
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchIndex {
     scope: String,
     seq: u64,
@@ -23,7 +23,7 @@ pub struct WatchIndex {
     uncertain_seed: BTreeSet<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Seen {
     instance: String,
     path: String,
