@@ -6,7 +6,8 @@ import ast
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
-ALLOWED = {APP_DIR / "llm" / "gateway.py", APP_DIR / "lawsync" / "client.py", APP_DIR / "invoice_oa" / "client.py"}
+ALLOWED = {APP_DIR / "llm" / "gateway.py", APP_DIR / "lawsync" / "client.py", APP_DIR / "invoice_oa" / "client.py",
+           APP_DIR / "ops" / "agent_client.py"}  # 唯一固定 AF_UNIX；不得连接 TCP
 FORBIDDEN = {"httpx", "requests", "urllib.request", "urllib3", "http.client", "aiohttp", "socket"}
 
 
