@@ -134,8 +134,33 @@ def main():
                "import os;assert os.getuid()==10001 and not os.path.exists('/var/run/docker.sock');print('isolated')"])=="isolated"
     assert run(["sudo","stat","-Lc","%a:%g","/run/aireview-ops"])=="750:10001"
     assert run(["sudo","stat","-Lc","%a","/var/lib/aireview-ops"])=="700"
-    client_code="from app.ops.agent_client import call;import json;print(json.dumps(call(\'status\')))";
-    first=json.loads(run(COMPOSE+["exec","-T","app","python","-c",client_code]))
+    # Diagnose only fixed, synthetic paths and aggregate codes; never echo Docker envs, raw logs or endpoints.
+    import importlib.util
+    spec=importlib.util.spec_from_file_location("fixture_executor",HERE/"ops_agent.py")
+    mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
+    for stage,args in (("project-list",["ps","-a","--no-trunc","--filter","label=com.docker.compose.project=aireview","--format",mod.PS]),
+                       ("container-state",["inspect","--type","container","--format",mod.INFO,a]),
+                       ("profile-only",["inspect","--type","container","--format",mod.PROFILES,a])):
+        dr=sp.run(["docker",*args],capture_output=True,text=True,timeout=10)
+        hints=[word for word in ("Health","template","permission denied","not found","split","Id") if word in dr.stderr]
+        print("fixed inventory probe",stage,"exit",dr.returncode,"error-tags",hints,flush=True)
+    wire=raw({"action":"status"});print("agent status exchange:",wire.get("ok"),wire.get("code"),flush=True)
+    client_code="""import json,sys,socket,struct
+from pathlib import Path
+from app.ops import agent_client as ac
+p=ac.SOCKET_PATH
+for f in (p.parent,p):
+ m=f.lstat();print("metadata",oct(m.st_mode & 0o777),m.st_uid,m.st_gid,file=sys.stderr)
+with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
+ s.connect(str(p));peer=struct.unpack('3i',s.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12));print("peer matches socket uid/gid",peer[1]==p.lstat().st_uid,peer[2]==p.lstat().st_gid,file=sys.stderr)
+print(json.dumps(ac.call("status")))"""
+    cp=sp.run(COMPOSE+["exec","-T","app","python","-c",client_code],text=True,capture_output=True,timeout=20)
+    if cp.returncode:
+        for line in cp.stderr.splitlines():
+            if line.startswith(("metadata ","peer matches","ModuleNotFoundError:","PermissionError:","app.security.errors.AppError:")):
+                print(line[:140],flush=True)
+        raise AssertionError("fixed backend status call failed")
+    first=json.loads(cp.stdout)
     assert first["host"] and first["services"]
     print("PASS shipped unit active; socket 0660; app has only read-only agent directory and no Docker socket",flush=True)
     # Even a peer with filesystem group permission cannot use the endpoint on behalf of the app.
