@@ -121,6 +121,15 @@ test('合成文件：双端保留方式、原件到期和改稿提示不会改�
             await page.getByRole('button',{name:'作为新稿复审'}).first().waitFor()
             assert.ok(api.some(([p,m])=>p.endsWith('/reassociate')&&m==='POST'))
           }
+          // The active filename and marker must stay side by side; wide toolbars must not hide context.
+          const header=await page.locator('.chat-head').evaluate(el=>{
+            const rect=q=>el.querySelector(q).getBoundingClientRect(), head=el.getBoundingClientRect();
+            const file=rect('.file-heading .title'),badge=rect('.original-badge'),meta=rect('#ws-head-sub');
+            return {fileWidth:file.width,axis:Math.abs((file.top+file.height/2)-(badge.top+badge.height/2)),
+                    metadataVisible:meta.bottom<=head.bottom+1,overflow:el.scrollWidth-el.clientWidth}
+          })
+          assert.ok(header.fileWidth>80 && header.axis<8 && header.metadataVisible && header.overflow<=1,
+                    combo+': clipped active-file header '+JSON.stringify(header))
           await capture(page,combo+'-conflict')
           assert.ok(!api.some(([p,m])=>p.endsWith('/revisions/generate') || p.endsWith('/new-local-draft') || m==='PATCH'))
           assert.deepEqual(errors,[]);assert.deepEqual(outside,[])
