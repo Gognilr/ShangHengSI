@@ -1,17 +1,24 @@
 """只看本进程/容器可见的证据。不扫描主机进程，不连 Docker socket，不发网络探测。"""
+import base64
+import json
 import os
+import uuid
 import re
 import time
 from datetime import timedelta
 from pathlib import Path
 from threading import Lock
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from app.admin.data import _disk_usage
 from app.config import get_settings
 from app.db.base import utcnow
-from app.db.models import Job
+from app.db.models import AuditLog, Job
+from app.ops import agent_client
+from app.security import crypto
+from app.security.errors import AppError
+from app.audit import service as audit
 from app.local_models import inspect_models
 
 _SAMPLE_LOCK = Lock()
@@ -150,10 +157,152 @@ def status(db):
                 _service("converter", "observed", "SERVICE_HEARTBEAT") if converter else
                 _service("converter", "unavailable", "NO_RECENT_EVIDENCE"),
                 _model_service("translator", models, "mt"), _model_service("transcriber", models, "asr")]
+    try:
+        snapshot = agent_client.call("status")
+        host = {"state":"available", **snapshot["host"]}
+        host_services = snapshot["services"]
+        diagnostics = {"state":"available","reason":"AGENT_SUMMARY"}
+    except AppError:
+        host, host_services, diagnostics = {"state":"unavailable"}, [], {"state":"unavailable","reason":"NO_EXECUTOR"}
     return {"version": s.app_version, "observed_at": now, "uptime_seconds": _uptime(), "process": _process(),
             "memory": _memory(), "disks": [_disk("files", s.files_dir), _disk("temp_files", s.temp_files_dir),
                                          _disk("backup", s.backup_dir)],
             "queue": {k: counts.get(k, 0) for k in ("queued", "running")}, "services": services,
-            "host": {"state": "unavailable"}, "diagnostics": {"state": "unavailable", "reason": "NO_EXECUTOR"},
+            "host": host, "host_services": host_services, "diagnostics": diagnostics,
             "models": models, "models_available": ok}
+
+
+# 宿主维护的请求由本应用留审计，结果由独立宿主持久保存。断线只能查询，不重发。
+_PREVIEW_AAD = b"ShangHengSI/v39/ops-service-confirm/v1"
+_REQUEST = "ops_service_request"
+_UPDATE = "ops_service_result"
+_TERMINAL = {"succeeded", "failed", "interrupted"}
+
+
+def _for_action(action, target):
+    if not agent_client.permitted(action, target):
+        raise AppError(422, "OPS_ACTION_DENIED", "不允许对该服务执行此操作")
+
+
+def _idle(db):
+    if db.scalar(select(Job.id).where(Job.status.in_(("queued","running"))).limit(1)) is not None:
+        raise AppError(409, "OPS_BUSY", "存在排队或运行中的任务，不能执行维护")
+
+
+def _actual_target(action, target):
+    data = agent_client.call("status")
+    row = next((s for s in data["services"] if s["id"] == target), None)
+    if not row or row["state"] in ("unknown","missing","disabled") or action not in row["actions"]:
+        raise AppError(409, "OPS_NOT_DEPLOYED", "未取得允许此操作的实际部署证据")
+    return [row["state"], row["health"], sorted(row["actions"])]
+
+
+def service_preview(db, user, action, target):
+    _for_action(action, target)
+    _idle(db)
+    evidence = _actual_target(action, target)
+    jid, expires = uuid.uuid4().hex, utcnow() + timedelta(minutes=2)
+    payload = [str(user.id),action,target,jid,int(expires.timestamp()),evidence]
+    token = base64.urlsafe_b64encode(crypto.encrypt_text(json.dumps(payload),aad=_PREVIEW_AAD)).decode("ascii")
+    return {"job_id":jid, "action":action,"target_id":target,"preview_token":token,
+            "expires_at":expires,"disconnect_expected":target in ("app","web")}
+
+
+def _decode(user, action, target, token):
+    try:
+        blob = base64.b64decode(token,altchars=b"-_",validate=True)
+        owner, act, tid, jid, deadline, evidence = json.loads(crypto.decrypt_text(blob,aad=_PREVIEW_AAD))
+        if (owner != str(user.id) or act != action or tid != target or not agent_client.valid_job_id(jid)
+                or type(deadline) is not int or not utcnow().timestamp() < deadline):
+            raise ValueError("expired")
+        return jid, evidence
+    except (ValueError, TypeError, UnicodeError, crypto.DecryptionError):
+        raise AppError(409, "OPS_PREVIEW_STALE", "确认信息已变化或过期，请重新预检") from None
+
+
+def _request(db, jid):
+    return db.scalar(select(AuditLog).where(AuditLog.action == _REQUEST, AuditLog.target_type == "ops_job",
+                                            AuditLog.target_id == jid).order_by(AuditLog.id).limit(1))
+
+
+def _job(row):
+    return {"job_id":row.target_id, "target_id":row.detail["target_id"], "action":row.detail["action"],
+            "state":"unconfirmed", "code":"PENDING_CONFIRMATION"}
+
+
+def _last(db, row):
+    base = _job(row)
+    last = db.scalar(select(AuditLog).where(AuditLog.action == _UPDATE, AuditLog.target_type == "ops_job",
+                                            AuditLog.target_id == row.target_id).order_by(AuditLog.id.desc()).limit(1))
+    if last:
+        base.update(state=last.detail["state"], code=last.detail["code"])
+    return base
+
+
+def _observe(db, row, reply):
+    expected = _job(row)
+    if any(reply[k] != expected[k] for k in ("job_id","target_id","action")):
+        raise AppError(503, "OPS_AGENT_UNAVAILABLE", "宿主返回的任务与确认操作不一致")
+    # 多个窗口可以同时回读，既不重复写审计，也不让滞后到达的状态覆盖终态。
+    db.execute(text("SELECT pg_advisory_xact_lock(1936289910, hashtext(:jid))"), {"jid":row.target_id})
+    last = _last(db,row)
+    if last["state"] in _TERMINAL or (last["state"] == "running" and reply["state"] == "queued"):
+        db.commit()
+        return last
+    if (last["state"], last["code"]) != (reply["state"], reply["code"]):
+        audit.record(db,_UPDATE,user_id=row.user_id,target_type="ops_job",target_id=row.target_id,
+                     detail={"state":reply["state"],"code":reply["code"]})
+    db.commit()
+    return reply
+
+
+def execute(db, user, action, target, token, ip):
+    _for_action(action,target)
+    jid, evidence = _decode(user,action,target,token)
+    prior = _request(db,jid)
+    if prior:
+        return _last(db, prior)  # 相同确认不再提交给执行器
+    _idle(db)
+    if _actual_target(action,target) != evidence:
+        raise AppError(409,"OPS_PREVIEW_STALE","服务状态已变化，请重新预检")
+    if not db.scalar(text("SELECT pg_try_advisory_xact_lock(1936289908, 3900)")):
+        raise AppError(409,"OPS_BUSY","已有维护操作正在运行，请稍后再试")
+    prior = _request(db,jid)
+    if prior:
+        return _last(db, prior)
+    _idle(db)
+    audit.record(db,_REQUEST,user_id=user.id,target_type="ops_job",target_id=jid,ip=ip,
+                 detail={"target_id":target,"action":action})
+    db.commit()  # app 即使在发送之后立刻断开，仍有凭证查询；不持全局锁发执行指令。
+    row = _request(db,jid)
+    try:
+        reply = agent_client.call(action,target_id=target,job_id=jid)
+    except AppError as exc:
+        if exc.code in ("OPS_BUSY","OPS_NOT_DEPLOYED","OPS_AGENT_FORBIDDEN","OPS_ACTION_DENIED"):
+            code = {"OPS_BUSY":"BUSY","OPS_NOT_DEPLOYED":"NOT_DEPLOYED"}.get(exc.code,"FAILED")
+            _observe(db,row,{**_job(row),"state":"failed","code":code})
+            raise
+        return _job(row)  # 不知道宿主是否已受理，不重发，不报成功。
+    return _observe(db,row,reply)
+
+
+def job_status(db,jid):
+    if not agent_client.valid_job_id(jid) or not (row := _request(db,jid)):
+        raise AppError(404,"OPS_JOB_NOT_FOUND","未找到此维护任务")
+    last = _last(db,row)
+    if last["state"] in _TERMINAL:
+        return last  # 此前已从执行器取得的终态可离线回读
+    try:
+        reply = agent_client.call("job",job_id=jid)
+    except AppError as exc:
+        if exc.code not in ("OPS_JOB_NOT_FOUND","OPS_AGENT_UNAVAILABLE"):
+            raise
+        return _job(row)
+    return _observe(db,row,reply)
+
+
+def recent_jobs(db):
+    rows = db.scalars(select(AuditLog).where(AuditLog.action == _REQUEST,AuditLog.target_type == "ops_job")
+                      .order_by(AuditLog.id.desc()).limit(20)).all()
+    return {"items":[_last(db,row) for row in rows]}  # 这里不调用执行器，不因刷新重做维护
 
