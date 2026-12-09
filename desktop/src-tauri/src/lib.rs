@@ -4,6 +4,11 @@ pub mod config;
 pub mod cred;
 pub mod download;
 pub mod lifecycle;
+mod invoice_folder;
+mod watcher;
+mod queue;
+#[cfg(all(test, windows))]
+mod invoice_folder_e2e;
 pub mod notify;
 pub mod print;
 pub mod session;
@@ -99,7 +104,11 @@ fn register_remote_capability(app: &AppHandle, origin: &str) -> Result<(), Strin
         .permission("allow-desktop-check-update")
         .permission("allow-desktop-install-update")
         .permission("allow-desktop-set-busy-guard")
-        .permission("allow-desktop-report-route");
+        .permission("allow-desktop-report-route")
+        .permission("allow-desktop-invoice-bind")
+        .permission("allow-desktop-invoice-pause")
+        .permission("allow-desktop-invoice-status")
+        .permission("allow-desktop-invoice-take-notification");
 
     app.add_capability(cap)
         .map_err(|e| format!("注册远端同源安全白名单失败: {e}"))
@@ -346,6 +355,7 @@ pub fn open_server_settings_window(app: &AppHandle) -> Result<(), String> {
 
 /// 从托盘触发退出登录：同步注销服务端设备会话与本机 DPAPI 凭据、立即清理忙态与路由并重载至登录页。
 pub fn logout_and_reload(app: &AppHandle) {
+    app.state::<invoice_folder::Runtime>().clear();
     let state = app.state::<AppState>();
     state.lifecycle.reset_for_logout();
     let cfg_opt = state.effective.read().ok().and_then(|g| g.clone());
@@ -509,7 +519,8 @@ fn desktop_request_resume_ticket(state: State<'_, AppState>) -> Result<Option<St
 }
 
 #[tauri::command]
-fn desktop_clear_device_credential(state: State<'_, AppState>) -> Result<(), String> {
+fn desktop_clear_device_credential(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    app.state::<invoice_folder::Runtime>().clear();
     state.lifecycle.reset_for_logout();
     if let Ok(guard) = state.effective.read() {
         if let Some(cfg) = guard.as_ref() {
@@ -689,6 +700,7 @@ fn settings_save_server(
         _ => existing.ca_pem,
     };
 
+    app.state::<invoice_folder::Runtime>().clear();
     // 切换服务器或证书前：注销旧设备会话、清除旧 DPAPI 凭据与生命周期状态
     state.lifecycle.reset_for_logout();
     let old_cfg = state.effective.read().ok().and_then(|g| g.clone());
@@ -718,6 +730,7 @@ fn settings_save_server(
 
 #[tauri::command]
 fn settings_reset_default(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    app.state::<invoice_folder::Runtime>().clear();
     state.lifecycle.reset_for_logout();
     let old_cfg = state.effective.read().ok().and_then(|g| g.clone());
     if let Some(old) = old_cfg {
@@ -744,6 +757,10 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            invoice_folder::desktop_invoice_bind,
+            invoice_folder::desktop_invoice_pause,
+            invoice_folder::desktop_invoice_status,
+            invoice_folder::desktop_invoice_take_notification,
             desktop_get_app_info,
             desktop_get_server_info,
             desktop_open_server_settings,
@@ -794,6 +811,8 @@ pub fn run() {
                 _single_instance: Mutex::new(taken_guard),
             });
 
+            app.manage(invoice_folder::Runtime::default());
+            invoice_folder::start(app.handle().clone());
             tray::setup_tray(app.handle())?;
             // 开机静默自启时不预创建 WebView2 主窗口（零渲染进程内存），待用户点击托盘时按需创建
             if !start_hidden {

@@ -146,6 +146,38 @@ pub fn https_get_bytes(
     Ok((status, out))
 }
 
+/// 发票夹专用的固定设备端点；不暴露为 IPC，不接受业务页面提供的主机、路径或凭据。
+pub(crate) enum FolderEndpoint { Context, Bind, Ingest, Notifications, Ack }
+
+pub(crate) fn folder_request(
+    cfg: &EffectiveConfig, token: &str, endpoint: FolderEndpoint,
+    body: Option<&[u8]>, binding: Option<&str>, boundary: Option<&str>,
+) -> Result<(u16, Vec<u8>), String> {
+    use FolderEndpoint::*;
+    let (method, path) = match endpoint {
+        Context => ("GET", "/api/v1/invoice-folder/device/context"),
+        Bind => ("POST", "/api/v1/invoice-folder/device/bind"),
+        Ingest => ("POST", "/api/v1/invoice-folder/device/ingest"),
+        Notifications => ("GET", "/api/v1/invoice-folder/device/notifications"),
+        Ack => ("POST", "/api/v1/invoice-folder/device/notifications/ack"),
+    };
+    let mut headers = String::new();
+    if let Some(id) = binding {
+        if !crate::invoice_folder::uuid_text(id) { return Err("设备绑定无效".into()); }
+        headers.push_str(&format!("X-Invoice-Binding: {id}\r\n"));
+    }
+    if let Some(b) = boundary {
+        if b.is_empty() || b.len() > 68 || !b.bytes().all(|c| c.is_ascii_alphanumeric()) {
+            return Err("上传分隔符无效".into());
+        }
+        headers.push_str(&format!("Content-Type: multipart/form-data; boundary={b}\r\n"));
+    } else if body.is_some() { headers.push_str("Content-Type: application/json\r\n"); }
+    let mut bytes = Vec::new();
+    let status = https_request_sink(cfg, method, path, body, Some(&headers), Some(token),
+        4 * 1024 * 1024, &mut |part| { bytes.extend_from_slice(part); Ok(()) })?;
+    Ok((status, bytes))
+}
+
 /// 通过与主窗口一致的独占根严格验签 WinHTTP 流式下载同源 HTTPS 资源至本地文件，返回 `(status, bytes_written, sha256_hex)`。
 pub fn https_download_to_file(
     cfg: &EffectiveConfig,
@@ -204,7 +236,7 @@ fn https_request_sink(
     use windows::Win32::Networking::WinHttp::{
         WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
         WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpQueryOption,
-        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WinHttpWriteData,
         WinHttpSetStatusCallback, SECURITY_FLAG_IGNORE_CERT_CN_INVALID,
         SECURITY_FLAG_IGNORE_CERT_DATE_INVALID, SECURITY_FLAG_IGNORE_UNKNOWN_CA,
         WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
@@ -313,6 +345,10 @@ fn https_request_sink(
             return Err("初始化 WinHTTP 会话失败".into());
         }
 
+        if WinHttpSetTimeouts(session, 5000, 5000, 20000, 60000).is_err() {
+            let _ = WinHttpCloseHandle(session);
+            return Err("无法设置网络等待上限".into());
+        }
         let connect = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), cfg.port, 0);
         if connect.is_null() {
             let _ = WinHttpCloseHandle(session);
@@ -336,11 +372,12 @@ fn https_request_sink(
 
         // 严禁跨主机自动重定向
         let no_redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        let _ = WinHttpSetOption(
-            Some(request),
-            WINHTTP_OPTION_REDIRECT_POLICY,
-            Some(&no_redirect.to_ne_bytes()),
-        );
+        if WinHttpSetOption(Some(request), WINHTTP_OPTION_REDIRECT_POLICY, Some(&no_redirect.to_ne_bytes())).is_err() {
+            let _ = WinHttpCloseHandle(request);
+            let _ = WinHttpCloseHandle(connect);
+            let _ = WinHttpCloseHandle(session);
+            return Err("无法锁定公司服务器来源".into());
+        }
 
         let vctx = Box::new(VerifyCtx {
             expected_host: cfg.host.clone(),
@@ -353,23 +390,16 @@ fn https_request_sink(
             let sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA
                 | SECURITY_FLAG_IGNORE_CERT_CN_INVALID
                 | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
-            let _ = WinHttpSetOption(
-                Some(request),
-                WINHTTP_OPTION_SECURITY_FLAGS,
-                Some(&sec_flags.to_ne_bytes()),
-            );
+            let previous = WinHttpSetStatusCallback(request, Some(cert_callback), WINHTTP_CALLBACK_STATUS_SENDING_REQUEST, 0);
             let ctx_ptr = (&*vctx as *const VerifyCtx) as usize;
-            let _ = WinHttpSetOption(
-                Some(request),
-                WINHTTP_OPTION_CONTEXT_VALUE,
-                Some(&ctx_ptr.to_ne_bytes()),
-            );
-            WinHttpSetStatusCallback(
-                request,
-                Some(cert_callback),
-                WINHTTP_CALLBACK_STATUS_SENDING_REQUEST,
-                0,
-            );
+            if previous.map(|f| f as usize) == Some(usize::MAX)
+                || WinHttpSetOption(Some(request), WINHTTP_OPTION_CONTEXT_VALUE, Some(&ctx_ptr.to_ne_bytes())).is_err()
+                || WinHttpSetOption(Some(request), WINHTTP_OPTION_SECURITY_FLAGS, Some(&sec_flags.to_ne_bytes())).is_err() {
+                let _ = WinHttpCloseHandle(request);
+                let _ = WinHttpCloseHandle(connect);
+                let _ = WinHttpCloseHandle(session);
+                return Err("无法启用公司证书校验".into());
+            }
         }
 
         let mut headers = String::new();
@@ -385,18 +415,8 @@ fn https_request_sink(
         }
 
         let body_bytes = body.unwrap_or(&[]);
-        let send_res = WinHttpSendRequest(
-            request,
-            None,
-            if body_bytes.is_empty() {
-                None
-            } else {
-                Some(body_bytes.as_ptr() as *const c_void)
-            },
-            body_bytes.len() as u32,
-            body_bytes.len() as u32,
-            0,
-        );
+        let context = (&*vctx as *const VerifyCtx) as usize;
+        let send_res = WinHttpSendRequest(request, None, None, 0, body_bytes.len() as u32, context);
 
         if vctx.rejected.load(Ordering::SeqCst) {
             let _ = WinHttpCloseHandle(connect);
@@ -410,6 +430,17 @@ fn https_request_sink(
             return Err("发送 HTTPS 请求失败，请检查网络连接或服务器证书".into());
         }
 
+        // TLS 与固定来源验证完成后分块发送正文，不把文件编码进 JSON/Base64。
+        for chunk in body_bytes.chunks(64 * 1024) {
+            let mut sent = 0;
+            if WinHttpWriteData(request, chunk.as_ptr().cast(), chunk.len() as u32, &mut sent).is_err()
+                || sent as usize != chunk.len() {
+                let _ = WinHttpCloseHandle(request);
+                let _ = WinHttpCloseHandle(connect);
+                let _ = WinHttpCloseHandle(session);
+                return Err("发送公司服务器数据时连接中断".into());
+            }
+        }
         if WinHttpReceiveResponse(request, ptr::null_mut()).is_err() {
             let _ = WinHttpCloseHandle(request);
             let _ = WinHttpCloseHandle(connect);

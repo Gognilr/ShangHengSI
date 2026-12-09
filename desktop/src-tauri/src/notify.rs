@@ -231,3 +231,24 @@ mod tests {
         assert_eq!(validate_route(Some("/unknown")), None);
     }
 }
+
+/// 发票风险只发固定脱敏文本。路由与授权范围只在 Rust 内存里，点击时重新校验设备会话。
+#[cfg(windows)]
+pub(crate) fn invoice_toast(on_click: impl Fn() + Send + Sync + 'static) -> Result<(), String> {
+    use windows::{core::{HSTRING, IInspectable}, Data::Xml::Dom::XmlDocument, Foundation::TypedEventHandler,
+                  UI::Notifications::{ToastNotification, ToastNotificationManager}};
+    let xml = XmlDocument::new().map_err(|_|"系统通知不可用")?;
+    xml.LoadXml(&HSTRING::from("<toast><visual><binding template='ToastGeneric'><text>商衡SI</text><text>有发票收录记录需要核实，点击查看。</text></binding></visual></toast>"))
+        .map_err(|_|"系统通知不可用")?;
+    let toast = ToastNotification::CreateToastNotification(&xml).map_err(|_|"系统通知不可用")?;
+    toast.Activated(&TypedEventHandler::<ToastNotification,IInspectable>::new(move |_,_| {
+        on_click(); Ok(())
+    })).map_err(|_|"无法启用通知跳转")?;
+    let notifier=ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(crate::APP_IDENTIFIER))
+        .map_err(|_|"无法创建系统通知")?;
+    notifier.Show(&toast).map_err(|_|"系统通知未送达".into())
+}
+#[cfg(not(windows))]
+pub(crate) fn invoice_toast(_: impl Fn() + Send + Sync + 'static) -> Result<(), String> {
+    Err("系统通知仅支持正式 Windows 客户端".into())
+}

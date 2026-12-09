@@ -22,12 +22,16 @@ sha2 = "0.10.9"
 tauri = { version = "2.11.5", features = ["tray-icon"] }
 tauri-plugin-dialog = "2.7.3"
 thiserror = "2.0.20"
+time = { version = "0.3.55", features = ["formatting"] }
 url = "2.5.8"
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.38.2"
 windows-core = "0.61.2"
 windows = { version = "0.61.3", features = [
+  "Data_Xml_Dom",
+  "Foundation",
+  "UI_Notifications",
   "Win32_Foundation",
   "Win32_Networking_WinHttp",
   "Win32_Security_Credentials",
