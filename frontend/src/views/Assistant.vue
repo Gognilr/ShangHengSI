@@ -234,6 +234,7 @@ function visibility() {
 }
 onMounted(() => document.addEventListener('visibilitychange', visibility))
 onBeforeUnmount(() => { document.removeEventListener('visibilitychange', visibility); document.title = baseTitle; active = false; ++version; clearTimeout(timer); offsets.clear() })
+const reviewMainFile = computed(() => mode.value === 'review' ? (session.value?.files.find(f => !f.media && f.is_main) ?? session.value?.files.find(f => !f.media)) : undefined)
 </script>
 <template>
   <NotFound v-if="missing" kind="content" />
@@ -247,10 +248,16 @@ onBeforeUnmount(() => { document.removeEventListener('visibilitychange', visibil
       <template v-else>
         <header class="chat-head">
           <div class="title-col">
-            <button type="button" class="title" title="修改会话标题" @click="rename">{{ session.title }}</button>
-            <OriginalBadge v-if="mode === 'review' && session.files.some(f => !f.media)" :mode="(session.files.find(f => f.is_main) ?? session.files.find(f => !f.media))?.storage_mode" />
-            <span v-show="mode === 'review'" id="ws-head-sub"  class="head-sub" />
+            <div class="file-heading">
+              <button type="button" class="title" title="修改会话标题" @click="rename">{{ session.title }}</button>
+              <OriginalBadge v-if="reviewMainFile && session.title === reviewMainFile.original_name" :mode="reviewMainFile.storage_mode" />
+            </div>
+            <div v-if="reviewMainFile && session.title !== reviewMainFile.original_name" class="file-heading file-ref">
+              <span :title="reviewMainFile.original_name">{{ reviewMainFile.original_name }}</span><OriginalBadge :mode="reviewMainFile.storage_mode" />
+            </div>
+            <span v-show="mode === 'review'" id="ws-head-sub" class="head-sub" />
           </div>
+          <div class="chat-tools">
           <span v-if="modelLabel && mode === 'ask'" class="ai-tag"><Sparkle :size="13" :stroke-width="2" />{{ modelLabel }}</span>
           <span class="head-gap" />
           <SiTrip v-if="mode === 'review' && reviewTrip" :trip="reviewTrip" scale="bar" :since="reviewProgress?.since" :seconds="reviewProgress?.seconds" class="head-trip" @act="reviewPane?.focusConfirm()" />
@@ -262,6 +269,7 @@ onBeforeUnmount(() => { document.removeEventListener('visibilitychange', visibil
             <el-button size="small" aria-label="更多操作"><Ellipsis :size="14" :stroke-width="1.75" /></el-button>
             <template #dropdown><el-dropdown-menu><el-dropdown-item command="remove"><span class="danger-item">删除会话</span></el-dropdown-item></el-dropdown-menu></template>
           </el-dropdown>
+          </div>
         </header>
         <div v-if="canReview && mode === 'ask' && (session.review_running || reviewDone)" class="review-note" role="status">
           <span v-if="session.review_running">审核进行中，完成后可以提问。进度和已出现的问题在“全面审核”里看。</span>
@@ -305,7 +313,16 @@ onBeforeUnmount(() => { document.removeEventListener('visibilitychange', visibil
 .ai-tag svg { color: var(--si-ai); }
 .head-gap { flex: 1; }
 .title-col { flex: 0 1 auto; min-width: 0; max-width: 40%; display: flex; flex-direction: column; align-items: stretch; }
-.title-col .title { max-width: none; }
+.title-col .title { max-width: 100%; }
+.file-heading { display:flex; align-items:center; gap:6px; min-width:0; }
+.file-heading :deep(.original-badge) { flex:none; }
+.file-ref { font:var(--si-font-caption); color:var(--si-ink-2); }
+.file-ref > span:first-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.chat-tools { display:contents; }
+.is-review .chat-head { height:auto; min-height:64px; padding-block:8px; gap:8px 12px; flex-wrap:wrap; }
+.is-review .title-col { flex:1 1 19rem; min-width:min(17rem,100%); max-width:100%; }
+.is-review .chat-tools { display:flex; flex:1 1 max-content; flex-wrap:wrap; justify-content:flex-end; align-items:center; gap:6px 10px; }
+.is-review .chat-tools .head-gap { display:none; }
 .head-sub { max-width: 100%; overflow: hidden; color: var(--si-ink-3); font: var(--si-font-caption); text-overflow: ellipsis; white-space: nowrap; }
 .head-sub:empty, .head-actions:empty { display: none; }
 .head-actions { display: flex; align-items: center; gap: 8px; }
