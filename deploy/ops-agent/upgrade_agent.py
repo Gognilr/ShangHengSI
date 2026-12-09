@@ -318,7 +318,9 @@ def submit(job,resume):
             if not resume:
                 with database() as db:
                     db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,'queued','QUEUED',0)",[job[k] for k in FIELDS[:5]])
-            else: mark(jid,"queued","QUEUED")
+            else:
+                with database() as db:
+                    check(db.execute("UPDATE jobs SET state='queued',code='QUEUED' WHERE job_id=? AND state='manual_caddy'",(jid,)).rowcount==1,"CONFLICT")
             reply=receipt(jid)
             threading.Thread(target=run,args=(job,lock),daemon=True).start()
             return reply
@@ -373,7 +375,12 @@ def serve():
 
 def main(args):
     os.umask(0o077);check(os.geteuid()==0)
-    if args==["serve"]: return serve()
+    if args==["serve"]:
+        trusted(ROOT)
+        # systemd 外误启的第二个进程不能改回执、替换活动 socket 或再执行升级。
+        with (ROOT/"executor.lock").open("a+b") as singleton:
+            fcntl.flock(singleton,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            return serve()
     check(len(args) in (2,3) and ID.fullmatch(args[1]),"INVALID")
     cmd,jid=args[:2]
     job=receipt(jid);check(job is not None)
@@ -392,6 +399,11 @@ def main(args):
             check(cmd=="acknowledge" and len(args)==3 and args[2]==fp)
             w=ROOT/jid;tmp=w/".review.pending"
             tmp.unlink(missing_ok=True);write_new(tmp,fp.encode());os.replace(tmp,w/"review.json");syncdir(w)
+    elif cmd=="cancel-review" and len(args)==2:
+        # 撤回一个尚未停机的审阅停点；与并发恢复抢同一数据库条件，不接收包名或路径。
+        with database() as db:
+            check(db.execute("UPDATE jobs SET state='interrupted',code='INTERRUPTED',cleared=1 WHERE job_id=? AND state='manual_caddy'",(jid,)).rowcount==1,"CONFLICT")
+        if (ROOT/jid).exists(): shutil.rmtree(ROOT/jid)
     elif cmd=="close-recovery" and len(args)==2:
         check(job["state"] in ("failed","interrupted"))
         with database() as db: db.execute("UPDATE jobs SET cleared=1 WHERE job_id=?",(jid,))
