@@ -1,7 +1,7 @@
 """将 CAP4 主表投影为查重所需的最少字段。不遍历子表、定义或审批历史。"""
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -62,6 +62,8 @@ class MappedForm:
     payment_status: Literal["paid", "unconfirmed", "unknown"]
     paid_at: datetime | None
     attachment_ref: str
+    declared_day_only: bool = False
+    paid_day_only: bool = False
 
 
 @dataclass(frozen=True, repr=False)
@@ -84,16 +86,23 @@ def _value(row):
     return row.get("displayValue") if raw is None or raw == "" else raw
 
 
-def _date(value) -> datetime | None:
+def _date(value) -> tuple[datetime | None, bool]:
     if value is None or value == "":
-        return None
+        return None, False
     if not isinstance(value, str) or len(value) > 48:
         raise MappingError("OA_DATE_INVALID")
     try:
-        when = datetime.fromisoformat(value.strip())
+        raw = value.strip()
+        # 时间戳恰好在零点与只给出日期是两种不同的证据。
+        try:
+            date.fromisoformat(raw)
+            day_only = True
+        except ValueError:
+            day_only = False
+        when = datetime.fromisoformat(raw)
         if when.tzinfo is None:
             when = when.replace(tzinfo=_SHANGHAI)
-        return when.astimezone(UTC)
+        return when.astimezone(UTC), day_only
     except (OverflowError, ValueError):
         raise MappingError("OA_DATE_INVALID") from None
 
@@ -138,10 +147,12 @@ def map_form(detail: dict, field_map: dict | None = None, *, paid_values=DEFAULT
     ref = picked["attachment_ref"].get("value")  # 绝不以显示文件名、附件公共数组或 displayValue 猜关联 ID
     if ref is None or ref == "":
         raise MappingError("OA_ATTACHMENT_REF_EMPTY")
+    declared, declared_day = _date(_value(picked.get("declared_at", {})))
+    paid, paid_day = _date(_value(picked.get("paid_at", {})))
     return MappedForm(
-        str(number).strip(), _date(_value(picked.get("declared_at", {}))),
+        str(number).strip(), declared,
         _payment(picked["payment_status"], paid_values, unconfirmed_values),
-        _date(_value(picked.get("paid_at", {}))), _id(ref),
+        paid, _id(ref), declared_day, paid_day,
     )
 
 

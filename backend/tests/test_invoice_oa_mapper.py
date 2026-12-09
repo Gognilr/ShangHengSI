@@ -19,9 +19,12 @@ def test_template_projection_keeps_only_confirmed_fields_and_payment_meaning():
     cfg = {"order_number": "虚构单据号", "attachment_ref": "虚构票附件"}
     model = _detail(("虚构单据号", "00017", None), ("支付情况", "X", "已登记"),
                     ("虚构票附件", "-000000000000000021", "不是控件值"),
+                    ("申报日期", "2026-01-01T00:00:00+08:00", None),
                     ("支付时间", "2026-01-02", None), ("银行账户", "不要收集此值", None))
     data = map_form(model, cfg, paid_values=["已登记"])
-    assert asdict(data) == {"order_number": "00017", "payment_status": "paid", "declared_at": None,
+    assert asdict(data) == {"order_number": "00017", "payment_status": "paid",
+                            "declared_at": datetime(2025, 12, 31, 16, tzinfo=UTC),
+                            "declared_day_only": False, "paid_day_only": True,
                             "paid_at": datetime(2026, 1, 1, 16, tzinfo=UTC),
                             "attachment_ref": "-000000000000000021"}
     status = model["formContent"]["values"][1]

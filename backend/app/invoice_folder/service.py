@@ -116,6 +116,10 @@ def _source(db, obs, identity, slot, parse_status):
 
 def coverage(db: Session) -> dict:
     """只有两家公司所有启用模板的连续成功区间交集可作覆盖证明。"""
+    from app.invoice_oa.state import live_allowed
+
+    if not live_allowed():
+        return {"covered_from": None, "covered_to": None, "complete": False}
     rows = db.execute(select(InvoiceOATemplate.id, InvoiceOATemplate.company, InvoiceSyncState)
                       .join(InvoiceOAConnection, InvoiceOAConnection.id == InvoiceOATemplate.connection_id)
                       .outerjoin(InvoiceSyncState, InvoiceSyncState.template_id == InvoiceOATemplate.id)
@@ -126,7 +130,8 @@ def coverage(db: Session) -> dict:
     start = max(s.covered_from for s in states) if complete else None
     end = min(s.covered_to for s in states) if complete else None
     ready = bool(ready and complete and start <= end and end >= datetime.now(_SHANGHAI).date()
-                 and not any(s.failures or s.next_retry_at for s in states))
+                 and all(s.history_start and not s.paused and s.last_success_at
+                         and not s.failures and not s.next_retry_at for s in states))
     if ready:
         # 模板游标成功不能掩盖附件级解析缺口。确认是非发票的附件由同步器显式标记 ignored。
         # 未知申报日按可能在范围内处理；日期统一按业务时区切分，不能按数据库会话时区隐式截断。
@@ -156,7 +161,8 @@ def _local(row):
 def _evidence(db, identity_id):
     orders = db.scalars(select(InvoiceOAOrder).join(InvoiceOrderLink, InvoiceOrderLink.order_id == InvoiceOAOrder.id)
                         .where(InvoiceOrderLink.identity_id == identity_id)).all()
-    return [matcher.OrderFact(str(o.id), o.company, o.payment_status == "paid", o.declared_at, o.paid_at)
+    return [matcher.OrderFact(str(o.id), o.company, o.payment_status == "paid", o.declared_at, o.paid_at,
+                              declared_day_only=o.declared_day_only, paid_day_only=o.paid_day_only)
             for o in orders]
 
 
@@ -164,6 +170,16 @@ def _persist(db, identity_id, notice, sources):
     target = uuid.UUID(notice.local_key) if notice.local_key else None
     key = _key("risk-v1", str(identity_id), notice.kind, notice.local_key, notice.order_keys)
     obj = db.scalar(select(InvoiceRiskEvent).where(InvoiceRiskEvent.event_key == key))
+    if obj is None and notice.kind == "oa_closed":
+        # 在线收录时已实证过支付，晚到的日期粒度不足不能再为同一来源制造低等级历史提醒。
+        paid_key = _key("risk-v1", str(identity_id), "oa_paid", notice.local_key, notice.order_keys)
+        prior_paid = db.scalar(select(InvoiceRiskEvent).where(InvoiceRiskEvent.event_key == paid_key))
+        if prior_paid is not None:
+            return prior_paid, False
+    if obj is not None and obj.status == "verified" and notice.severity == "high" and obj.severity == "medium":
+        # 核实只确认原事件；新出现的高风险单独待办，并保持再次同步幂等。
+        key = _key("risk-escalation-v1", str(obj.id), "high")
+        obj = db.scalar(select(InvoiceRiskEvent).where(InvoiceRiskEvent.event_key == key))
     created = obj is None
     if created:
         obj = InvoiceRiskEvent(event_key=key, risk_type=notice.kind, severity=notice.severity, identity_id=identity_id,

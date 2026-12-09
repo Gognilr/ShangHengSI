@@ -3,6 +3,10 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
+from zoneinfo import ZoneInfo
+
+
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
 @dataclass(frozen=True)
@@ -20,6 +24,8 @@ class OrderFact:
     paid: bool
     existed_at: datetime | None = None  # 申报日期，不是抓取时间
     paid_at: datetime | None = None
+    declared_day_only: bool = False
+    paid_day_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -37,6 +43,26 @@ class Decision:
     status: Literal["clear", "risk", "pending"]
     notices: tuple[Notice, ...]
     reason: str  # stable code；clear 仅指在已同步范围内暂未发现重复
+
+
+def _relative(value: datetime | None, day_only: bool, source: LocalFact) -> str:
+    """对比业务证据与收票时间；日期范围不能当实际发生时刻。"""
+    if value is None:
+        return "unknown"
+    observed = source.observed_at
+    received = source.received_at or observed
+    if day_only:
+        day = value.astimezone(_SHANGHAI).date()
+        if day < observed.astimezone(_SHANGHAI).date():
+            return "before"
+        if day > received.astimezone(_SHANGHAI).date():
+            return "after"
+        return "same_day" if day == observed.astimezone(_SHANGHAI).date() else "window"
+    if value < observed:
+        return "before"
+    if received > observed and value <= received:
+        return "window"
+    return "after" if value > observed else "simultaneous"
 
 
 def evaluate(
@@ -84,15 +110,13 @@ def evaluate(
                 paid = order.paid
             else:
                 # 对迟到的 OA 或离线上传，按业务日期而非送达顺序归因。
-                paid = order.paid and order.paid_at is not None and order.paid_at < source.observed_at
-                if not paid and (order.existed_at is None or order.existed_at >= source.observed_at):
-                    # 单据或付款出现在“设备观察～服务端收到”之间，不足以指称历史重报。
-                    business_dates = [t for t in (order.existed_at, order.paid_at if order.paid else None)
-                                      if t is not None]
-                    if (source.received_at is not None and source.received_at > source.observed_at
-                            and any(source.observed_at <= t <= source.received_at for t in business_dates)):
+                payment = _relative(order.paid_at, order.paid_day_only, source) if order.paid else None
+                declaration = _relative(order.existed_at, order.declared_day_only, source)
+                paid = payment == "before"
+                if not paid and declaration != "before":
+                    if "window" in (payment, declaration):
                         observation_uncertain = True
-                    elif not business_dates:
+                    elif declaration != "after" or payment in ("same_day", "simultaneous"):
                         chronology_unknown = True
                     continue
             notices.append(Notice("oa_paid" if paid else "oa_closed", "high" if paid else "medium",

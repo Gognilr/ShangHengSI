@@ -100,8 +100,9 @@ def actor(make_user, db_sessionmaker, login):
 
 
 @pytest.fixture
-def templates(db_sessionmaker, files_dir):  # noqa: F811
-    # 只种本地数据，没有真实 OA、网络请求或真实凭据。
+def templates(db_sessionmaker, files_dir, monkeypatch):  # noqa: F811
+    # 只种本地数据，没有真实 OA、网络请求或真实凭据；仅在本用例中模拟已授权状态。
+    monkeypatch.setattr("app.invoice_oa.state.live_allowed", lambda: True)
     with db_sessionmaker.begin() as db:
         conn = InvoiceOAConnection(
             base_url="https://example.invalid", rest_username="fixture", login_name="fixture-reader",
@@ -115,7 +116,8 @@ def templates(db_sessionmaker, files_dir):  # noqa: F811
             db.add(tpl)
             db.flush()
             ids.append(tpl.id)
-            db.add(InvoiceSyncState(template_id=tpl.id, covered_from=date(2020, 1, 1),
+            db.add(InvoiceSyncState(template_id=tpl.id, history_start=date(2020, 1, 1), paused=False,
+                                    last_success_at=utcnow(), covered_from=date(2020, 1, 1),
                                     covered_to=max(date(2026, 11, 5), utcnow().astimezone(ZoneInfo("Asia/Shanghai")).date())))
     return ids
 
