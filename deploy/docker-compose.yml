@@ -17,6 +17,7 @@ x-backend: &backend
     APP_MASTER_KEY_FILE: /run/secrets/master_key
     BACKUP_PASSWORD_FILE: /run/secrets/backup_password
     FILES_DIR: /data/files
+    TEMP_FILES_DIR: /data/temp-files
     BACKUP_DIR: /backup
     OCR_MODEL_DIR: /usr/local/lib/python3.12/site-packages/rapidocr/models
     LOCAL_MODELS_FILE: /etc/aireview/models.yaml
@@ -75,6 +76,7 @@ services:
       - ../transcriber/models/asr/MANIFEST.sha256:/etc/aireview/model-manifests/asr.sha256:ro
       - ../translator/models/mt/MANIFEST.sha256:/etc/aireview/model-manifests/mt.sha256:ro
       - files_data:/data/files
+      - temp_files_data:/data/temp-files
       - ./secrets:/run/secrets:ro
       - convert_spool:/spool
       - invoice_mem:/invoice_mem
@@ -108,6 +110,7 @@ services:
       - ../transcriber/models/asr/MANIFEST.sha256:/etc/aireview/model-manifests/asr.sha256:ro
       - ../translator/models/mt/MANIFEST.sha256:/etc/aireview/model-manifests/mt.sha256:ro
       - files_data:/data/files
+      - temp_files_data:/data/temp-files
       - ${BACKUP_HOST_DIR:-./backup}:/backup
       - ./secrets:/run/secrets:ro
       - convert_spool:/spool
@@ -244,6 +247,8 @@ services:
 volumes:
   db_data:
   files_data:
+  # 普通磁盘卷，仅 app/worker 挂载。临时原件密文不进入 files_data 或备份档。
+  temp_files_data:
   caddy_data:
   caddy_config:
   # 内存盘（tmpfs），只在 worker 与 converter 之间交换待转换的旧格式文件，不落盘

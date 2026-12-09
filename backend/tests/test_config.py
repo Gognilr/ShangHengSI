@@ -46,3 +46,15 @@ def test_engine_pool_options_leave_app_defaults_unchanged(monkeypatch):
         ]
     finally:
         session.get_engine.cache_clear()
+
+
+def test_temp_copy_volume_disjoint_from_persistent_and_spool_roots(monkeypatch, tmp_path):
+    files, backup, spool, temp = [tmp_path / name for name in ("files", "backup", "spool", "temp")]
+    for key, value in (("FILES_DIR", files), ("BACKUP_DIR", backup), ("CONVERT_SPOOL_DIR", spool),
+                       ("TEMP_FILES_DIR", temp)):
+        monkeypatch.setenv(key, str(value))
+    assert load_settings().temp_files_dir == str(temp)
+    for bad in (files / "local", backup, spool / "local", tmp_path):
+        monkeypatch.setenv("TEMP_FILES_DIR", str(bad))
+        with pytest.raises(RuntimeError, match="TEMP_FILES_DIR"):
+            load_settings()

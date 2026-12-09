@@ -51,6 +51,41 @@ class Settings:
     worker_transcribe_concurrency: int = 1
     invoice_mem_dir: str = "/invoice_mem"  # 发票管家的内存盘（V36-I-01），只挂给 app 与 worker
 
+    temp_files_dir: str = "/data/temp-files"  # app/worker 共享的磁盘加密临时卷，不属于长期原件或备份
+
+
+def _temp_root() -> str:
+    raw = os.environ.get("TEMP_FILES_DIR", "/data/temp-files")
+    if not raw or not Path(raw).is_absolute():
+        raise RuntimeError("TEMP_FILES_DIR 必须是独立磁盘目录的绝对路径")
+    root = Path(raw).resolve()
+    others = (os.environ.get("FILES_DIR", "/data/files"), os.environ.get("BACKUP_DIR", "/backup"),
+              os.environ.get("CONVERT_SPOOL_DIR", "/spool"), os.environ.get("INVOICE_MEM_DIR", "/invoice_mem"),
+              "/dev/shm")
+    for other in others:
+        path = Path(other).resolve()
+        if root.is_relative_to(path) or path.is_relative_to(root):
+            raise RuntimeError("TEMP_FILES_DIR 不得与长期原件、备份或内存暂存目录重叠")
+    # Linux 容器允许任意位置挂载 tmpfs；仅排除 /spool 仍可能把大原件误放到内存盘。
+    mountinfo = Path("/proc/self/mountinfo")
+    if mountinfo.is_file():
+        best = (-1, "")
+        with mountinfo.open(encoding="utf-8", errors="surrogateescape") as rows:
+            for row in rows:
+                before, sep, after = row.partition(" - ")
+                if not sep:
+                    continue
+                parts = before.split()
+                if len(parts) < 5:
+                    continue
+                mount = Path(parts[4].replace(r"\040", " ").replace(r"\011", "\t")
+                             .replace(r"\012", "\n").replace(r"\134", "\\"))
+                if root.is_relative_to(mount) and len(mount.parts) >= best[0]:
+                    best = len(mount.parts), after.split()[0]
+        if best[1] in {"tmpfs", "ramfs"}:
+            raise RuntimeError("TEMP_FILES_DIR 不能是内存盘，请使用独立磁盘卷")
+    return str(root)
+
 
 def load_settings() -> Settings:
     """从环境变量构造配置。缺省值见 SPEC 20.3；连接串和密钥路径缺省为空，使用处负责检查。"""
@@ -59,6 +94,7 @@ def load_settings() -> Settings:
         master_key_file=os.environ.get("APP_MASTER_KEY_FILE", ""),
         backup_password_file=os.environ.get("BACKUP_PASSWORD_FILE", ""),
         files_dir=os.environ.get("FILES_DIR", "/data/files"),
+        temp_files_dir=_temp_root(),
         backup_dir=os.environ.get("BACKUP_DIR", "/backup"),
         ocr_model_dir=os.environ.get("OCR_MODEL_DIR", ""),
         worker_review_concurrency=_concurrency_env("WORKER_REVIEW_CONCURRENCY", 8),
