@@ -5,7 +5,7 @@ const ORIGIN='https://ops-fixture.invalid', dist=path.resolve(__dirname,'../dist
 const status={version:'3.9-fixture',observed_at:'2026-12-09T01:02:03Z',uptime_seconds:1800,
   process:{cpu_seconds:12,cpu_percent:null,rss_bytes:8192},memory:{used_bytes:null,limit_bytes:null},
   disks:[{key:'files',free_bytes:65536,total_bytes:131072}],queue:{queued:3,running:1},
-  services:[{id:'app',state:'available',evidence:'process'},{id:'worker',state:'unavailable',evidence:'NO_EXECUTOR'}],
+  services:[{id:'app',state:'running',evidence:'API_REQUEST'},{id:'worker',state:'unavailable',evidence:'NO_RECENT_EVIDENCE'}],
   host:{state:'unavailable'},diagnostics:{state:'unavailable',reason:'NO_EXECUTOR'},models_available:false,models:[]}
 const cats=['invoice_mem','temp_originals','temp_residue'], tokens=cats.map((_,i)=>(i+1).toString().repeat(64))
 const rows=cats.map((category,i)=>({category,count:i?0:1,bytes:i?0:2048,impact:'只处理符合期限的虚构缓存',preview_token:tokens[i]}))
