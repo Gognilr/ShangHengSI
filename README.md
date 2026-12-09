@@ -4,7 +4,7 @@
 
 An AI-assisted first-pass reviewer for business documents (contracts, quotations, orders, inquiries and letters), designed to run inside a company LAN.
 
-**Source version: V3.7.3** · [Stage review](docs/v373/reports/V373-Z.md).
+**Source candidate: V3.9.0 (under review, not released).** [V3.9 acceptance plan](docs/v39/PLAN.md) · [Previous release: V3.8.0](docs/v38/reports/V38-Z.md).
 
 Sensitive information never leaves the internal network: documents are parsed, checked and **redacted locally**. Only the redacted text is sent to a cloud LLM, and the results are restored to real names locally before they are shown.
 
@@ -174,7 +174,9 @@ docker run --rm --network aireview-test -e TEST_DATABASE_URL=postgresql://postgr
 
 ## Project status
 
-The latest published release is V3.7.3 (2026-12-05); the production server was upgraded from V3.7.1 to V3.7.3 and field-verified. See the [V3.7.3 release report](docs/v373/reports/V373-Z.md).
+The acceptance branch adds a Windows client sharing the Web UI, server-generated tracked changes in Word, optional local retention with hash-based reattachment, and an enterprise invoice folder with read-only OA integration. Office documents are still processed by the company server. [D-02](docs/v39/reports/V39-D-02.md) and [I-04](docs/v39/reports/V39-I-04.md) distinguish synthetic tests from office-PC and OA pilot checks.
+
+Host operations are optional; signed server upgrades require a separately enabled executor, explicit approval and a Caddy review gate. [O-03](docs/v39/reports/V39-O-03.md) includes a real, disposable Ubuntu VM rehearsal using fictional workloads. V3.9.0 has not been merged, tagged, signed for distribution or deployed to production. The live two-company OA pilot, a representative 24-hour low-memory office-PC observation and release acceptance remain separate gates.
 
 ## Documentation
 
