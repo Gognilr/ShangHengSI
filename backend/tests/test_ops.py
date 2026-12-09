@@ -136,6 +136,14 @@ def test_preview_then_clean_synthetic_cache_preserves_business_and_live_jobs(
     ref=operator.post(A+"/cache/cleanup",json={"categories":["invoice_mem"],"confirm":True,
                       "preview_tokens":{"invoice_mem":cats["invoice_mem"]["preview_token"]}})
     assert ref.status_code==403
+    # Same count and size, different eligible object: old consent must not authorize the replacement.
+    replacement=temp/(uuid4().hex+".tmp")
+    expired_residue.rename(replacement)
+    assert _confirm(operator,csrf,p,["invoice_mem","temp_residue"]).status_code==409
+    assert stale_invoice.exists() and replacement.exists()
+    expired_residue=replacement
+    p=preview()
+    cats=_rows(p)
     assert _confirm(operator,csrf,p,["invoice_mem"],confirm=False).status_code==422
     assert _confirm(operator,csrf,p,["invoice_mem"],path=str(backup)).status_code==422
     assert _confirm(operator,csrf,p,["invoice_mem","temp_residue"],preview_tokens={
