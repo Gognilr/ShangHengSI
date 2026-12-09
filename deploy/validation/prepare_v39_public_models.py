@@ -51,9 +51,9 @@ class OfficialCDN(HTTPRedirectHandler):
     def redirect_request(self,req,fp,code,msg,headers,url):
         u=urlsplit(url)
         if u.scheme!="https" or u.username or u.password or u.port not in (None,443) or not (
-                u.hostname=="huggingface.co" or u.hostname=="cas-bridge.xethub.hf.co" or
+                u.hostname=="huggingface.co" or u.hostname in {"cas-bridge.xethub.hf.co","us.aws.cdn.hf.co"} or
                 re.fullmatch(r"cdn-lfs(?:-[a-z0-9-]+)?\.(?:hf\.co|huggingface\.co)",u.hostname or "")):
-            raise ValueError("redirect outside official distribution hosts")
+            raise ValueError("redirect outside official distribution hosts: "+str(u.hostname))
         return super().redirect_request(req,fp,code,msg,headers,url)
 
 def fetch(group,cache):
