@@ -1,0 +1,54 @@
+[Unit]
+Description=ShangHeng SI restricted local maintenance agent
+After=local-fs.target docker.service
+RequiresMountsFor=/data/apps/aireview
+ConditionPathIsSocket=/var/run/docker.sock
+ConditionPathExists=/data/apps/aireview/docker-compose.yml
+
+[Service]
+Type=simple
+User=aireview-ops
+Group=aireview
+SupplementaryGroups=docker
+ExecStart=/usr/bin/python3 -I -B /usr/lib/aireview-ops/ops_agent.py
+WorkingDirectory=/var/lib/aireview-ops
+Environment=PATH=/usr/bin:/bin
+Environment=HOME=/nonexistent
+Environment=DOCKER_HOST=unix:///var/run/docker.sock
+Environment=DOCKER_CONFIG=/usr/lib/aireview-ops
+UMask=0077
+RuntimeDirectory=aireview-ops
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+StateDirectory=aireview-ops
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=60s
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+InaccessiblePaths=-/data/apps/aireview/.env -/data/apps/aireview/secrets -/data/apps/aireview/backup
+InaccessiblePaths=-/data/docker -/data/containerd -/var/lib/docker -/var/lib/containerd
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

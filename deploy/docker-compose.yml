@@ -77,6 +77,12 @@ services:
       - ../translator/models/mt/MANIFEST.sha256:/etc/aireview/model-manifests/mt.sha256:ro
       - files_data:/data/files
       - temp_files_data:/data/temp-files
+      # 默认为当前部署目录下的空目录。只有单独获准安装宿主执行器时才指向其专用 socket。
+      # 只读绑定目录而非 socket 文件，保证执行器重启、inode 更换后仍可连接。
+      - type: bind
+        source: ./.ops-socket
+        target: /run/aireview-ops
+        read_only: true
       - ./secrets:/run/secrets:ro
       - convert_spool:/spool
       - invoice_mem:/invoice_mem
