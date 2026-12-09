@@ -1,0 +1,240 @@
+"""V39-I-03：合成致远回放，验证持久游标、跨模板隔离与发票证据；绝不访问实际 OA。"""
+from collections import Counter
+from datetime import date, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import io
+
+import httpx
+import pytest
+from sqlalchemy import func, select
+
+from app import worker
+from app.db.base import utcnow
+from app.db.models import (
+    InvoiceIdentity, InvoiceOAAttachment, InvoiceOAConnection, InvoiceOAOrder,
+    InvoiceOATemplate, InvoiceOrderLink, InvoiceRiskEvent, InvoiceSource, InvoiceSyncState,
+)
+from app.invoice_oa import sync
+from app.invoice_oa.attachments import AttachmentRetry, process_attachment
+from app.invoice_oa.client import OAClient
+from app.invoice_oa.mapper import AttachmentRef
+from app.security.crypto import encrypt_text
+from tests.test_invoice_folder import actor  # noqa: F401
+from tests.test_tasks_api import files_dir  # noqa: F401
+
+BASE = "https://192.168.230.201:9443/seeyon"
+FIXTURES = Path(__file__).parent / "fixtures" / "invoice"
+XML = (FIXTURES / "vat_special.xml").read_bytes()
+FLOW_A, FLOW_B = "-90071992547400101", "00090071992547400202"
+ATT_A, ATT_COPY, ATT_B = "-0099900011", "0009990012", "0009990013"
+
+
+class MockOA:
+    def __init__(self, old):
+        self.old = old
+        self.fail_file = None
+        self.paid = set()
+        self.windows = []
+        self.details = []
+        self.downloads = []
+        self.hidden_from_increment = False
+
+    def factory(self, base_url, **kwargs):
+        assert base_url == BASE
+        return OAClient(base_url, transport=httpx.MockTransport(self.respond), **kwargs)
+
+    def respond(self, request):
+        assert request.url.host == "192.168.230.201"
+        path = request.url.path.removeprefix("/seeyon/rest/")
+        if path == "token":
+            assert request.method == "POST"
+            return httpx.Response(200, json={"id": "fake-token", "bindingUser": {"id": "mock-reader"}})
+        assert request.method == "GET"
+        if path.startswith("flow/FromFinish/"):
+            _, _, code, start, end = path.split("/")
+            start, end = date.fromisoformat(start), date.fromisoformat(end)
+            self.windows.append((code, start, end))
+            flow = {"MOCK_A": FLOW_A, "MOCK_B": FLOW_B}[code]
+            return httpx.Response(200, json=[flow] if start <= self.old <= end and not self.hidden_from_increment else [])
+        if path.startswith("flow/data/"):
+            flow = path.split("/")[-1]
+            assert flow in (FLOW_A, FLOW_B)
+            self.details.append(flow)
+            rows = {"申报编号": "虚构申请" + flow, "申报日期": self.old.isoformat(),
+                    "支付情况": "已支付" if flow in self.paid else "未支付",
+                    "支付时间": self.old.isoformat() if flow in self.paid else "", "电子发票附件": "00090001"}
+            return httpx.Response(200, json={"formContent": {"values": [
+                {"displayName": k, "value": v} for k, v in rows.items()]}})
+        if path.startswith("coll/attachments/"):
+            _, _, flow, end = path.split("/")
+            assert end == "0"
+            ids = [ATT_A, ATT_COPY] if flow == FLOW_A else [ATT_B]
+            return httpx.Response(200, json=[{"reference": flow, "subReference": "00090001", "fileUrl": key,
+                                              "filename": "虚构票.xml", "extension": "xml", "size": len(XML)} for key in ids])
+        if path.startswith("attachment/file/"):
+            key = path.split("/")[-1]
+            self.downloads.append(key)
+            if key == self.fail_file:
+                return httpx.Response(503)
+            return httpx.Response(200, content=XML)
+        pytest.fail("意外的 OA 路径")
+
+
+@pytest.fixture
+def world(db_sessionmaker, files_dir, monkeypatch):  # noqa: F811
+    # 只允许接入下面注入的同进程 MockTransport；不在部署配置设置开关。
+    monkeypatch.setenv("INVOICE_OA_ALLOWED_BASE_URLS", BASE)
+    now = utcnow()
+    today = now.astimezone(ZoneInfo("Asia/Shanghai")).date()
+    start = today - timedelta(days=36)
+    with db_sessionmaker.begin() as db:
+        conn = InvoiceOAConnection(base_url=BASE, rest_username="mock-rest", login_name="mock-reader",
+                                   rest_password_enc=encrypt_text("fixture-only"), enabled=True)
+        db.add(conn)
+        db.flush()
+        ids = []
+        for code, company in (("MOCK_A", "虚构甲"), ("MOCK_B", "虚构乙")):
+            tpl = InvoiceOATemplate(connection_id=conn.id, template_code=code, company=company, enabled=True)
+            db.add(tpl)
+            db.flush()
+            ids.append(tpl.id)
+            db.add(InvoiceSyncState(template_id=tpl.id, history_start=start, paused=False))
+    return ids, MockOA(start), now, today
+
+
+def _count(db, cls):
+    return db.scalar(select(func.count()).select_from(cls))
+
+
+def test_access_and_live_activation_are_separate(world, actor, monkeypatch, db_sessionmaker):
+    ids, _, _, _ = world
+    monkeypatch.delenv("INVOICE_OA_SYNC_APPROVED", raising=False)
+    oa = actor("oa-admin", "sys.invoice_oa")
+    staff = actor("accountant", "use.invoice_folder")
+    with db_sessionmaker.begin() as db:
+        db.get(InvoiceSyncState, ids[0]).paused = True
+    url = "/api/v1/admin/invoice-oa/sync"
+    assert staff[0].get(url).status_code == 403
+    assert oa[0].get(url).is_success
+    cover = "/api/v1/invoice-folder/coverage"
+    assert oa[0].get(cover).status_code == 403
+    response = staff[0].get(cover)
+    assert response.is_success and response.json()["ready"] is False
+    assert not any(k in response.text for k in ("mock-reader", "mock-rest", "MOCK_A", "fixture-only"))
+    attempt = oa[0].put(f"{url}/{ids[0]}", json={"paused": False}, headers={"X-CSRF-Token": oa[1]})
+    assert 400 <= attempt.status_code < 500
+    with db_sessionmaker() as db:
+        assert db.get(InvoiceSyncState, ids[0]).paused is True and _count(db, InvoiceOAOrder) == 0
+
+
+def _tick(factory, template_id, clock, mock, **kwargs):
+    with factory() as db:
+        return sync.run_template(db, template_id, now=clock, client_factory=mock.factory, **kwargs)
+
+
+def test_backfill_retry_isolation_overlap_and_order_risks(world, db_sessionmaker, monkeypatch):
+    (a, b), mock, now, today = world
+    monkeypatch.setenv("INVOICE_OA_SYNC_APPROVED", "1")  # 仅虚构工厂；不调用实际 OA
+    mock.fail_file = ATT_COPY
+    _tick(db_sessionmaker, a, now, mock, kind="history")
+    with db_sessionmaker() as db:
+        failed = db.get(InvoiceSyncState, a)
+        assert failed.covered_to is None and failed.failures and failed.next_retry_at
+        retry_at = failed.next_retry_at
+    _tick(db_sessionmaker, b, now, mock, kind="history")
+    with db_sessionmaker() as db:
+        other = db.get(InvoiceSyncState, b)
+        assert other.covered_from == mock.old and other.covered_to >= mock.old
+        assert db.get(InvoiceSyncState, a).covered_to is None
+    # 同一失败模板退避中不再次访问 OA，不影响另一家公司。
+    attempts = len(mock.windows)
+    _tick(db_sessionmaker, a, now, mock, kind="history")
+    assert len(mock.windows) == attempts
+    mock.fail_file = None
+    clock = max(now, retry_at) + timedelta(seconds=1)
+    for template in (a, b):
+        for _ in range(42):  # 以实际水位为准，避免将内部窗口尺寸写死
+            with db_sessionmaker() as db:
+                end = db.get(InvoiceSyncState, template).covered_to
+                if end is not None and end >= today:
+                    break
+            _tick(db_sessionmaker, template, clock, mock, kind="history")
+        with db_sessionmaker() as db:
+            state = db.get(InvoiceSyncState, template)
+            assert state.covered_from == mock.old and state.covered_to >= today
+            assert state.last_success_at and not state.failures
+    # 重跑/重叠窗口不增删历史；同单两附件不算两单，但两家不同报销单形成一条跨单风险。
+    with db_sessionmaker() as db:
+        assert _count(db, InvoiceIdentity) == 1 and _count(db, InvoiceOrderLink) == 2
+        assert _count(db, InvoiceOAAttachment) == 3 and _count(db, InvoiceSource) == 3
+        assert set(db.scalars(select(InvoiceOAOrder.flow_id))) == {FLOW_A, FLOW_B}
+        assert db.scalars(select(InvoiceRiskEvent.risk_type)).all() == ["cross_order"]
+        before = {row.id for row in db.scalars(select(InvoiceRiskEvent))}
+    _tick(db_sessionmaker, a, clock + timedelta(minutes=6), mock, kind="incremental")
+    with db_sessionmaker() as db:
+        assert {row.id for row in db.scalars(select(InvoiceRiskEvent))} == before
+        assert _count(db, InvoiceOrderLink) == 2
+
+    for code in ("MOCK_A", "MOCK_B"):
+        windows = sorted(set((lo, hi) for name, lo, hi in mock.windows if name == code and hi < today))
+        assert len(windows) > 1 and all(later[0] == earlier[1] for earlier, later in zip(windows, windows[1:]))
+    # 老单不在近窗返还的结果里；并未触发新报销。主动复查才能发现未支付变已支付。
+    mock.details.clear()
+    previous_downloads = Counter(mock.downloads)
+    mock.hidden_from_increment = True
+    mock.paid.add(FLOW_A)
+    _tick(db_sessionmaker, a, clock + timedelta(minutes=31), mock, kind="unpaid")
+    assert FLOW_A in mock.details and Counter(mock.downloads) == previous_downloads
+    with db_sessionmaker() as db:
+        changed = db.scalars(select(InvoiceOAOrder).where(InvoiceOAOrder.flow_id == FLOW_A)).one()
+        assert changed.payment_status == "paid" and changed.paid_at is not None
+        risk = db.scalars(select(InvoiceRiskEvent)).one()
+        assert risk.severity == "high" and risk.id in before
+
+
+def test_historical_ocr_yields_without_blocking_structured_documents(world, db_sessionmaker, files_dir):
+    ids, _, _, _ = world
+    from reportlab.lib.pdfencrypt import StandardEncryption
+    from reportlab.pdfgen.canvas import Canvas
+
+    def memo(protected):
+        buffer = io.BytesIO()
+        pdf = Canvas(buffer, encrypt=StandardEncryption("fictional-only") if protected else None, invariant=1)
+        pdf.drawString(30, 700, "FICTIONAL TRAVEL ITINERARY. This attachment is not an invoice.")
+        pdf.showPage()
+        pdf.save()
+        return buffer.getvalue()
+
+    documents = {
+        "1": ("xml", XML), "2": ("png", (FIXTURES / "scan.png").read_bytes()),
+        "3": ("pdf", (FIXTURES / "vat_special.pdf").read_bytes()),
+        "4": ("pdf", memo(False)), "5": ("pdf", memo(True)),
+    }
+
+    class Downloads:
+        def download(self, file_id, extension, *, expected_size=None):
+            ext, data = documents[file_id]
+            assert ext == extension and len(data) == expected_size
+            return data
+
+    def attachment(key):
+        ext, data = documents[key]
+        return AttachmentRef(key, "虚构样本." + ext, ext, len(data))
+
+    with db_sessionmaker.begin() as db:
+        order = InvoiceOAOrder(template_id=ids[0], flow_id="000701", company="虚构甲",
+                               payment_status="unconfirmed", declared_at=utcnow())
+        db.add(order)
+        db.flush()
+        with worker.parsing_priority(True):
+            for key in ("1", "3"):
+                assert process_attachment(db, Downloads(), order, attachment(key)) == "recognized"
+            with pytest.raises(AttachmentRetry) as error:
+                process_attachment(db, Downloads(), order, attachment("2"))
+            assert error.value.code == "ocr_deferred"
+        assert process_attachment(db, Downloads(), order, attachment("4")) == "ignored"
+        assert process_attachment(db, Downloads(), order, attachment("5")) == "unrecognized"
+        assert _count(db, InvoiceIdentity) == 1 and _count(db, InvoiceOrderLink) == 1
+    assert not any(p.is_file() for p in files_dir.rglob("*"))
