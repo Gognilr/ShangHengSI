@@ -97,7 +97,10 @@ def process_attachment(db, client, order, matched_ref, *, allow_ocr=True):
         return attachment.parse_status
     try:
         data = client.download(matched_ref.file_id, ext, expected_size=matched_ref.size)
-    except OAError:
+    except OAError as exc:
+        # 凭据/授权拒绝需管理员处理，不伪装成下载故障进入自动退避。
+        if exc.code in {"unauthorized", "forbidden", "permission_2248", "binding", "credentials"}:
+            raise
         raise AttachmentRetry("download_failed") from None
     result = _recognize(db, ext, data, allow_ocr)
     if any(reason == "PARSE_ERROR" for _, reason in result.failures):
