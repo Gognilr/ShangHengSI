@@ -77,6 +77,13 @@ services:
       - ../translator/models/mt/MANIFEST.sha256:/etc/aireview/model-manifests/mt.sha256:ro
       - files_data:/data/files
       - temp_files_data:/data/temp-files
+      # 离线包只暂存在 app 专用磁盘卷，不能作宿主部署目录、下载站或执行器输入。
+      - update_staging:/data/update-staging
+      # 独立的宿主公钥目录，仅 app 读；未配置时为空，不影响业务，预检必须拒绝。
+      - type: bind
+        source: /etc/aireview/release-trust
+        target: /etc/aireview/release-trust
+        read_only: true
       # 默认为当前部署目录下的空目录。只有单独获准安装宿主执行器时才指向其专用 socket。
       # 只读绑定目录而非 socket 文件，保证执行器重启、inode 更换后仍可连接。
       - type: bind
@@ -255,6 +262,8 @@ volumes:
   files_data:
   # 普通磁盘卷，仅 app/worker 挂载。临时原件密文不进入 files_data 或备份档。
   temp_files_data:
+  # 与 files_data、备份、离线模型和运维 socket 严格分开。
+  update_staging:
   caddy_data:
   caddy_config:
   # 内存盘（tmpfs），只在 worker 与 converter 之间交换待转换的旧格式文件，不落盘

@@ -33,7 +33,7 @@ RUN pip install -r requirements.txt && pip check \
     && groupadd --system --gid 10001 appuser \
     && useradd --system --uid 10001 --gid 10001 --no-create-home appuser \
     && mkdir -p /data/files /backup && chown appuser:appuser /data/files /backup \
-    && install -d -m 0700 -o appuser -g appuser /data/temp-files
+    && install -d -m 0700 -o appuser -g appuser /data/temp-files /data/update-staging
 COPY app ./app
 COPY alembic.ini ./
 COPY resources ./resources
