@@ -42,6 +42,7 @@ jobs:
           path: |
             ${{ runner.temp }}/v39-z-receipts/candidate.sha
             ${{ runner.temp }}/v39-z-receipts/summary.txt
+            ${{ runner.temp }}/v39-z-receipts/case-statuses.txt
             ${{ runner.temp }}/v39-z-receipts/pytest.exit
             ${{ runner.temp }}/v39-z-receipts/pytest.not-run
           if-no-files-found: error
