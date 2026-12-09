@@ -178,7 +178,8 @@ pub async fn desktop_binding_upload(app:AppHandle,window:WebviewWindow,owner_id:
         if !uuid_text(&conversation_id)||prev_file_id.as_deref().is_some_and(|s|!uuid_text(s)){return Err("会话标识无效".into())}
         let rt=app.state::<BindingRuntime>();let _guard=rt.0.lock().map_err(|_|"本机绑定不可用")?;
         let a=auth(&app,&window,&owner_id)?;
-        if !load::<Preference>(&a,"preference")?.is_some_and(|p|p.local){return Err("请先选择本地保留方式".into())}
+        // 从历史本地稿明确选择“作为新稿复审”不改未来新建任务的保留偏好。
+        if prev_file_id.is_none()&&!load::<Preference>(&a,"preference")?.is_some_and(|p|p.local){return Err("请先选择本地保留方式".into())}
         let Some(path)=pick(&app)? else{return Ok(Outcome::state("cancelled"))};
         let (mut f,sha,size)=match inspect(&path){Ok(data)=>data,Err(s)=>return Ok(Outcome::state(s))};
         let a=renew(&app,&window,&owner_id,&a)?;
@@ -240,6 +241,7 @@ mod tests{
         assert_eq!(inspect(&moved).unwrap().1,expected);
         let dummy=EffectiveConfig{origin:"https://example.invalid".into(),server_url:"https://example.invalid".into(),
             host:"example.invalid".into(),port:443,ca_pem:String::new(),cert_sha256:"mock-ca".into(),is_default:false};
+        assert_ne!(scope_id(&dummy,"mock-instance","user-A"),scope_id(&dummy,"other-instance","user-A"));
         let mut a=Auth{scope:scope_id(&dummy,"mock-instance","user-A"),cfg:dummy,token:"synthetic".into(),dir:dir.join("vault")};
         let r=Record{file_id:"synthetic".into(),session_id:"unit".into(),path:moved.clone(),sha256:expected.clone(),size_bytes:length,last_verified_at:clock()};
         store(&a,"fixture",&r).unwrap();
