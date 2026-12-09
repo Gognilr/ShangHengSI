@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { opsApi, type ReleasePreflight, type UpdateAssertions, type UpdateJob, type UpdatePreparation } from '@/api/ops'
+import { opsApi, type ReleasePreflight, type LogSummary, type UpdateAssertions, type UpdateJob, type UpdatePreparation } from '@/api/ops'
 import { ApiError } from '@/api/http'
 import { formatDateTime } from '@/utils/time'
 import SiNotice from '@/components/ui/SiNotice.vue'
@@ -9,6 +9,8 @@ const props=defineProps<{owner:string;open:boolean;report:ReleasePreflight|null;
 const shown=ref(false), available=ref(false), known=ref(false), history=ref<UpdateJob[]>([])
 const tracked=ref(''), receipt=ref<UpdateJob|null>(null), fresh=ref(false), noReceipt=ref(false)
 const progress=ref(''), error=ref(''), processing=ref(false), consent=ref<string[]>([])
+const serviceLogs=ref<{label:string;summary:LogSummary|null}[]>([]), readingLogs=ref(false)
+let logSeq=0
 const preview=ref<UpdatePreparation|null>(null), continuation=ref(false), entered=ref('')
 const labels:Record<UpdateJob['state'],string>={
   queued:'宿主已接收，等待执行',running:'宿主正在执行',manual_caddy:'已暂停：Caddy 配置须人工核对',
@@ -50,7 +52,7 @@ function poll(){clearTimeout(timer);if(!alive||!tracked.value||round>=12||docume
 async function read(id:string){
   if(!uid(id)||!alive)return
   noReceipt.value=false
-  if(tracked.value!==id){clearPlan();consent.value=[];receipt.value=null;round=0}
+  if(tracked.value!==id){++logSeq;readingLogs.value=false;serviceLogs.value=[];clearPlan();consent.value=[];receipt.value=null;round=0}
   const n=++readSeq;save(id);fresh.value=false;shown.value=true
   try{const j=await opsApi.updateJob(id);if(!alive||n!==readSeq)return
     if(!validJob(j)||j.job_id!==id)throw Error('invalid receipt')
@@ -95,7 +97,7 @@ async function submit(){
   if(!p||typed!==p.to_version||processing.value||Date.parse(p.expires_at)<=Date.now()||!(resume?canResume.value:canStart.value))return
   ++readSeq;++listSeq;clearTimeout(timer);++seq;processing.value=true;clearPlan();consent.value=[];error.value='';progress.value=''
   // Persist before transmitting. Even a lost HTTP response must resolve by querying the same job, never replaying.
-  save(p.job_id);fresh.value=false;receipt.value=null;round=0
+  ++logSeq;readingLogs.value=false;serviceLogs.value=[];save(p.job_id);fresh.value=false;receipt.value=null;round=0
   try{
     const j=resume?await opsApi.continueUpdate(p,typed):await opsApi.executeUpdate(p,typed)
     if(!alive)return
@@ -109,6 +111,18 @@ async function leaveMissing(){
   clearTimeout(timer);++readSeq;clearPlan();tracked.value='';receipt.value=null;fresh.value=false;noReceipt.value=false
   try{sessionStorage.removeItem(key)}catch{/* Read-only history still available. */}
   progress.value='';await list()
+}
+async function getServiceLogs(){
+  if(!tracked.value||!fresh.value||readingLogs.value)return
+  const n=++logSeq;readingLogs.value=true
+  const lines=await Promise.all((['app','web'] as const).map(async id=>{
+    const label=id==='app'?'应用服务':'网页服务'
+    try{const l=await opsApi.logs(id)
+      if(l.target_id!==id||![l.sampled_lines,l.errors,l.warnings,l.other].every(v=>Number.isSafeInteger(v)&&v>=0)||l.errors+l.warnings+l.other!==l.sampled_lines)throw Error('shape')
+      return {label,summary:l}
+    }catch{return {label,summary:null}}
+  }))
+  if(alive&&n===logSeq){serviceLogs.value=lines;readingLogs.value=false}
 }
 function reconnect(){if(tracked.value&&!processing.value){round=0;void read(tracked.value)}}
 function visible(){if(!document.hidden)reconnect()}
@@ -143,6 +157,14 @@ onBeforeUnmount(()=>{alive=false;++seq;++readSeq;++listSeq;clearTimeout(timer);c
           <label v-for="[k,label] in rechecks" :key="k"><input type="checkbox" v-model="consent" :value="k">{{label}}</label>
         </fieldset>
         <el-button v-if="known&&available" :disabled="!canResume" @click="prepare(true)">准备继续原任务</el-button>
+      </div>
+      <div v-if="fresh&&receipt" class="evidence">
+        <el-button size="small" :loading="readingLogs" @click="getServiceLogs">查看当前服务日志摘要</el-button>
+        <template v-if="serviceLogs.length"><p>当前服务近期采样，不是本任务的完整日志。只展示计数，不显示原文。</p>
+          <ul><li v-for="entry in serviceLogs" :key="entry.label">{{entry.label}}：
+            <template v-if="entry.summary">采样 {{entry.summary.sampled_lines}} 行，错误 {{entry.summary.errors}}，警告 {{entry.summary.warnings}}，其他 {{entry.summary.other}}。</template>
+            <template v-else>未取得可信摘要。</template></li></ul>
+        </template>
       </div>
       <p v-if="fresh&&receipt&&['failed','interrupted','unconfirmed'].includes(receipt.state)">先核实实际版本、服务与数据库健康。保留审计记录，按《运维说明》决定人工恢复；页面不会回滚、覆盖数据库或重试。</p>
       <details v-if="history.length"><summary>最近升级任务（{{history.length}}）</summary>
