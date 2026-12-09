@@ -120,6 +120,11 @@ def control(db: Session, template_id: UUID, changes: SyncControl, user_id: UUID)
             raise AppError(409, "OA_SYNC_NOT_APPROVED", "服务器尚未放行 OA 同步，不能继续")
         if not changes.paused and (not template.enabled or not db.get(InvoiceOAConnection, template.connection_id).enabled):
             raise AppError(409, "OA_SYNC_TEMPLATE_DISABLED", "请先启用连接和模板")
+        if not changes.paused and any(f.get("blocked") for f in state.failures):
+            # 明确继续仅解开权限/部署阻塞。不清空普通瞬时故障、原定退避或窗口进度。
+            state.failures = [f for f in state.failures if not f.get("blocked")]
+            retries = [datetime.fromisoformat(f["retry_at"]) for f in state.failures if f.get("retry_at")]
+            state.next_retry_at = min(retries) if retries else None
         state.paused = changes.paused
     if not state.paused and state.history_start is None:
         raise AppError(422, "OA_SYNC_START_REQUIRED", "继续同步前请先设置历史起始日期")
