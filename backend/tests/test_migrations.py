@@ -409,3 +409,36 @@ def test_0066_keeps_installed_roles_and_grants_unchanged():
     finally:
         with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
             admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+def test_0069_existing_originals_remain_permanent_and_keep_deletion_history():
+    """已有正常/已清理原件都保留原语义，绝不因升级被当作本地临时副本。"""
+    name = "aireview_test_" + uuid.uuid4().hex[:10]
+    with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE "{name}"')
+    url = _url_for(name)
+    cfg = _alembic(url)
+    try:
+        command.upgrade(cfg, "0068")
+        with psycopg.connect(url, autocommit=True) as conn:
+            task = _insert_task(conn, _insert_user(conn))
+            for seq, deleted in ((1, False), (2, True)):
+                conn.execute("""
+                    INSERT INTO task_files(task_id,seq,is_main,original_name,ext,size_bytes,sha256,
+                                           storage_key,original_deleted_at,created_at)
+                    VALUES (%s,%s,%s,'虚构.docx','docx',1,repeat('0',64),%s,
+                            CASE WHEN %s THEN now() ELSE NULL END,now())
+                """, (task, seq, seq == 1, uuid.uuid4().hex, deleted))
+            legacy = "SELECT id,storage_key,original_deleted_at FROM task_files WHERE task_id=%s ORDER BY seq"
+            before = conn.execute(legacy, (task,)).fetchall()
+        command.upgrade(cfg, "0069")
+        with psycopg.connect(url, autocommit=True) as conn:
+            assert conn.execute(legacy, (task,)).fetchall() == before
+            modes = conn.execute("""
+                SELECT storage_mode,temp_last_used_at,temp_expires_at,temp_deleted_at
+                FROM task_files WHERE task_id=%s ORDER BY seq
+            """, (task,)).fetchall()
+            assert modes == [("server", None, None, None)] * 2
+    finally:
+        with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
