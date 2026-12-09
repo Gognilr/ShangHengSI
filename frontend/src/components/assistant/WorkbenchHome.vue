@@ -109,13 +109,13 @@ const todos = computed<Todo[]>(() => {
         <!-- 轻量化出口信任条：一条迷你出口线（青、青、紫三点）加三组数字，取不到时写两句事实 -->
         <p v-if="!busy && stats" class="trust">
           <svg class="exit" viewBox="0 0 64 12" aria-hidden="true"><path class="xl" d="M5 6H32" /><path class="xm" d="M32 6H59" /><circle class="xl" cx="5" cy="6" r="4" /><circle class="xl" cx="32" cy="6" r="4" /><circle class="xm" cx="59" cy="6" r="4" /></svg>
-          <span>本月本机遮住<b class="num"><SiCount :value="stats.masked" /></b>处</span><i />
+          <span>本月公司服务器遮住<b class="num"><SiCount :value="stats.masked" /></b>处</span><i />
           <span>发送前复检拦截<b class="num"><SiCount :value="stats.blocked" /></b>次</span><i />
           <span>经网关发出<b class="num"><SiCount :value="stats.calls" /></b>次</span>
         </p>
         <p v-else class="trust">
           <svg class="exit" viewBox="0 0 64 12" aria-hidden="true"><path class="xl" d="M5 6H32" /><path class="xm" d="M32 6H59" /><circle class="xl" cx="5" cy="6" r="4" /><circle class="xl" cx="32" cy="6" r="4" /><circle class="xm" cx="59" cy="6" r="4" /></svg>
-          <span>原件和真实名称只留在本机</span><i />
+          <span>原件不出公司内网</span><i />
           <span>发给模型前遮住名称与金额，并做发送前复检</span>
         </p>
       </div>
@@ -123,7 +123,7 @@ const todos = computed<Todo[]>(() => {
 
     <div class="hub-mid" :class="{ 'is-empty': !busy && loaded && !todos.length }">
       <p v-if="busy && hasFiles" class="busy-note">
-        <span class="local-tag"><Lock :size="13" :stroke-width="2" />只在本机</span>
+        <span class="local-tag"><Lock :size="13" :stroke-width="2" />公司内网</span>
         读取和遮住都在公司服务器上完成。可以离开页面，处理完会在“待你处理”里提醒。
       </p>
       <template v-else-if="!busy">

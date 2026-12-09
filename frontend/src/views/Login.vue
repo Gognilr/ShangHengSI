@@ -152,7 +152,7 @@ function openServerSettings() {
 
 /* ---- 品牌区开场往返线：纸 → 遮住 → 星点 → 还原，约 2.6 秒走完定格 ---- */
 const STOPS = [
-  { x: 70, zone: 'l', icon: HardDrive, title: '原件不出内网', sub: '在本机读取' },
+  { x: 70, zone: 'l', icon: HardDrive, title: '原件不出内网', sub: '公司服务器读取' },
   { x: 210, zone: 'l', icon: EyeOff, title: '名称发出前遮住', sub: '换成代号再发送' },
   { x: 350, zone: 'm', icon: Sparkle, title: '模型只见代号', sub: '经网关复检后发出' },
   { x: 490, zone: 'l', icon: Undo2, title: '回到本机还原', sub: '换回真实名称' },
@@ -168,7 +168,7 @@ const tripAria = STOPS.map((s, i) => `第 ${i + 1} 站 ${s.title}`).join('，')
         <div class="brand-copy">
           <SiLogo size="hero" intro class="brand-mark" />
           <h2>商务文件的安全初审助手</h2>
-          <p class="brand-description">原件留在本机，真实名称遮住后才交给模型，结果回来在本机还原。</p>
+          <p class="brand-description">原件不出公司内网。公司服务器遮住真实名称，外部 AI 只接收脱敏内容，结果回到公司服务器还原。</p>
           <!-- 衡线标志的横线伸出纸边，延长成这条往返线：标志开场后 0.6 秒开始走 -->
           <div class="lb-trip" role="img" :aria-label="`一次往返：${tripAria}`">
             <svg viewBox="0 0 560 64" aria-hidden="true">

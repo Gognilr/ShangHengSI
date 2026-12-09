@@ -2,7 +2,12 @@
 import SiNotice from '@/components/ui/SiNotice.vue'
 // 文件审核首页（V34-A-03；澄明二版 6.6）：标题与一句说明 + 纸叠拖放区 + 按天的最近审核 5 条。
 // 拖入、点选或粘贴文件才建会话（不在进入页面时建空会话），上传后进入该会话的审核视图；底层仍是“工作空间就是会话”。
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
+import SiSegmented from '@/components/ui/SiSegmented.vue'
+import { platform } from '@/platform'
+import type { StorageMode } from '@/platform/contracts'
+import { useAuthStore } from '@/stores/auth'
+import { supplyOriginal } from '@/utils/originals'
 import { useRouter } from 'vue-router'
 import { ChevronRight, Ellipsis, FileText, Upload } from '@lucide/vue'
 import { assistantApi, type HistoryItem } from '@/api/assistant'
@@ -22,8 +27,48 @@ const picker = ref<HTMLInputElement>(), dragging = ref(false)
 const uploading = ref<number | null>(null), error = ref('')
 const recent = ref<HistoryItem[]>([])
 
+const auth = useAuthStore()
+const storageMode = ref<StorageMode>('server'), storageBusy = ref(false), storageReady = ref(!platform.isDesktop)
+const modeOptions = computed(() => [
+  {value: 'server' as const, label: '服务器保留', disabled: storageBusy.value || uploading.value !== null},
+  {value: 'local' as const, label: '本地保留', disabled: storageBusy.value || uploading.value !== null},
+])
+let prefSeq = 0
+async function preference(next?: StorageMode) {
+  if (!platform.isDesktop || !auth.user?.id) return
+  const owner = auth.user.id, seq = ++prefSeq
+  storageBusy.value = true
+  try {
+    const {mode} = await platform.originals.preference(owner, next)
+    if (seq === prefSeq && auth.user?.id === owner) { storageMode.value = mode; storageReady.value = true; error.value = '' }
+  } catch { if (seq === prefSeq) { storageReady.value = false; error.value = '无法确认本机原件设置。请重新选择保留方式或重新登录桌面端。' } }
+  finally { if (seq === prefSeq) storageBusy.value = false }
+}
+watch(() => auth.user?.id, () => {
+  ++prefSeq; storageReady.value = !platform.isDesktop; storageMode.value = 'server'
+  if (auth.user?.id) void preference()
+}, {immediate: true})
+async function choose() {
+  if (uploading.value !== null || !storageReady.value || storageBusy.value) return
+  if (storageMode.value !== 'local') { picker.value?.click(); return }
+  if (!auth.user) return
+  const owner = auth.user.id
+  uploading.value = 0; error.value = ''
+  try {
+    const created = await assistantApi.create('chat', true)
+    const bound = await platform.originals.upload(owner, created.id)
+    if (bound.status === 'cancelled') { await assistantApi.remove(created.id); return }
+    if (bound.status !== 'ready') throw new Error('原件未绑定，请确认文件仍可读取后再选。')
+    if (auth.user?.id !== owner) return
+    sessions.markReview(created.id)
+    await router.push({path: `/assistant/${created.id}`, query: {mode:'review'}})
+    void sessions.refresh()
+  } catch (e) { error.value = e instanceof ApiError ? e.message : '本机原稿未能绑定。请重新选择或检查连接。' }
+  finally { uploading.value = null }
+}
 async function upload(files: File[]) {
-  if (!files.length || uploading.value !== null) return
+  if (!files.length || uploading.value !== null || storageBusy.value || !storageReady.value) return
+  if (storageMode.value === 'local') { error.value = '本地保留需要绑定原稿。请点击「选择文件」，从系统文件窗口选择同一份原稿。'; return }
   if (files.some(f => /\.(mp3|m4a|wav|amr|aac|mp4)$/i.test(f.name))) { error.value = '录音请到“会议纪要”中处理'; return }
   error.value = ''; uploading.value = 0
   incoming.value = files.map(f => ({ name: f.name, size: sizeText(f.size) }))
@@ -64,7 +109,26 @@ const sizeText = (n: number) => n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` 
 // “⋯ → 传新一稿”（V35-D-02）：选好文件后传进那次审核，直接认作主文件所在链最新一稿的下一稿，再打开该会话
 const draftPicker = ref<HTMLInputElement>()
 const draftTarget = ref<HistoryItem | null>(null)
-function pickDraft(row: HistoryItem) { draftTarget.value = row; draftPicker.value?.click() }
+async function pickDraft(row: HistoryItem) {
+  if (uploading.value !== null) return
+  try {
+    const current = await assistantApi.get(row.id)
+    const docs = current.files.filter(f => !f.media)
+    let base = docs.find(f => f.is_main) ?? docs[0]
+    const seen = new Set<string>()
+    while (base && !seen.has(base.id)) { seen.add(base.id); const next = docs.find(f => f.prev_file_id === base!.id); if (!next) break; base = next }
+    if (!base) return
+    if (base.storage_mode === 'local' && platform.isDesktop && auth.user?.id) {
+      uploading.value = 0
+      const result = await platform.originals.upload(auth.user.id, row.id, base.id)
+      if (result.status === 'ready') open(row)
+      else if (result.status !== 'cancelled') error.value = '新稿未绑定，请重新选择。'
+      return
+    }
+    draftTarget.value = row; draftPicker.value?.click()
+  } catch { error.value = '无法读取本次审核的原件保留设置，请重试。' }
+  finally { uploading.value = null }
+}
 async function draftPicked(event: Event) {
   const input = event.target as HTMLInputElement, file = input.files?.[0], row = draftTarget.value
   input.value = ''
@@ -76,7 +140,8 @@ async function draftPicked(event: Event) {
     let base = docs.find(f => f.is_main) ?? docs[0]
     for (let next = base && docs.find(f => f.prev_file_id === base!.id); next; next = docs.find(f => f.prev_file_id === base!.id)) base = next
     if (!base) throw new Error('这次审核里没有可对照的文件')
-    await assistantApi.addFiles(row.id, [file], (loaded, total) => { uploading.value = Math.round(loaded / total * 100) }, [], base.id)
+    if (base.storage_mode === 'local') await supplyOriginal(row.id, base.id, file, true)
+    else await assistantApi.addFiles(row.id, [file], (loaded, total) => { uploading.value = Math.round(loaded / total * 100) }, [], base.id)
     sessions.markReview(row.id)
     await router.push({ path: `/assistant/${row.id}`, query: { mode: 'review' } })
   } catch (e) { error.value = e instanceof ApiError ? e.message : e instanceof Error ? e.message : '上传失败，请稍后重试' }
@@ -92,17 +157,21 @@ function open(row: HistoryItem) {
   <div class="page review-home si-stagger">
     <header class="head">
       <h1 class="entry-title">文件审核</h1>
-      <p class="entry-lede">合同、报价单、订单、函件都可以。原件只在本机读取，名称遮住、你确认后才交给模型。</p>
+      <p class="entry-lede">文件由公司内网服务器读取和脱敏。需要外部 AI 审核时，经你确认后仅发送脱敏内容。</p>
     </header>
     <SiNotice v-if="error" type="error" :closable="false" :title="error" class="err" />
+    <div v-if="platform.isDesktop" class="original-mode">
+      <b>原件保留方式</b><SiSegmented :model-value="storageMode" :options="modeOptions" ariaLabel="原件保留方式" @update:model-value="v => (v === 'server' || v === 'local') && preference(v)" />
+      <span>首次默认服务器保留。不改变是否使用外部 AI。</span>
+    </div>
     <!-- 纸叠（二版 6.6）：拖入时最上一张抬起；松手后纸滑进来，下方出现这份文件的迷你往返线 -->
-    <div class="pile si-hov" :class="{ dragging, busy: uploading !== null }" role="button" tabindex="0" :aria-disabled="uploading !== null" aria-label="选择要审核的文件"
-      @click="uploading === null && picker?.click()" @keydown.enter.self="uploading === null && picker?.click()" @dragenter.prevent="dragEnter" @dragover.prevent @dragleave="dragLeave" @drop.prevent="drop">
+    <div class="pile si-hov" :class="{ dragging, busy: uploading !== null }" role="button" tabindex="0" :aria-disabled="uploading !== null || !storageReady || storageBusy" aria-label="选择要审核的文件"
+      @click="choose()" @keydown.enter.self="choose()" @dragenter.prevent="dragEnter" @dragover.prevent @dragleave="dragLeave" @drop.prevent="drop">
       <SiIllus kind="stack" :on="dragging || uploading !== null" class="pile-obj" />
       <div class="pile-b">
         <h2>{{ dragging ? '松开即可加入' : '把文件放到这叠纸上' }}</h2>
-        <p class="ph">也可以点击选择，或按 Ctrl+V 粘贴。一次可以放多份，会在同一次审核里一起看。</p>
-        <div class="pa"><el-button type="primary" size="large" :disabled="uploading !== null" @click.stop="picker?.click()"><Upload :size="16" :stroke-width="1.75" />选择文件</el-button></div>
+        <p class="ph">{{ storageMode === 'local' ? '点击选择文件，在当前电脑上绑定原稿。' : '也可以点击选择，或按 Ctrl+V 粘贴。一次可以放多份，会在同一次审核里一起看。' }}</p>
+        <div class="pa"><el-button type="primary" size="large" :disabled="uploading !== null || !storageReady || storageBusy" @click.stop="choose()"><Upload :size="16" :stroke-width="1.75" />选择文件</el-button></div>
         <p class="pf">Word、PDF、扫描件、图片、Excel、WPS · 单个不超过 {{ MAX_FILE_MB }} MB</p>
         <TransitionGroup v-if="incoming.length" name="pile-in" tag="ul" class="pile-in" aria-live="polite">
           <li v-for="f in incoming" :key="f.name" class="pfile">
@@ -130,6 +199,8 @@ function open(row: HistoryItem) {
 </template>
 
 <style scoped>
+.original-mode { display:flex; align-items:center; flex-wrap:wrap; gap:12px; padding:8px 0 16px; color:var(--si-ink-1); font:var(--si-font-label); }
+.original-mode span { color:var(--si-ink-3); font:var(--si-font-meta); }
 /* 入口页（澄明第七节模板 ②）：内容宽 960 */
 .review-home { max-width: 960px; margin: 0 auto; padding: 48px 24px 64px; box-sizing: border-box; }
 .head { margin-bottom: 24px; }

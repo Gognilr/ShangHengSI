@@ -114,7 +114,17 @@ export interface PlatformInvoiceFolder {
   pause(ownerId: string, paused: boolean): Promise<InvoiceWatchState | null>
 }
 
+export type StorageMode = 'server' | 'local'
+export type OriginalAction = 'status' | 'restore' | 'rebind' | 'open' | 'folder'
+export type OriginalStatus = 'ready' | 'cancelled' | 'changed' | 'missing' | 'unavailable' | 'unbound'
+export interface BoundOriginal { status: OriginalStatus; fileId?: string; sha256?: string; name?: string; sizeBytes?: number }
+export interface PlatformOriginals {
+  preference(ownerId: string, mode?: StorageMode): Promise<{mode: StorageMode}>
+  upload(ownerId: string, conversationId: string, prevFileId?: string): Promise<BoundOriginal>
+  action(ownerId: string, conversationId: string, fileId: string, expectedSha256: string, action: OriginalAction): Promise<BoundOriginal>
+}
 export interface PlatformAdapter {
+  readonly originals: PlatformOriginals
   readonly invoiceFolder: PlatformInvoiceFolder
   readonly isDesktop: boolean
   readonly deviceSession: PlatformDeviceSession

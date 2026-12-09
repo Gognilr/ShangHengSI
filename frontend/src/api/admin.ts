@@ -302,6 +302,7 @@ export interface SystemStatus {
 export interface RetentionForecast { start: string; counts: number[]; total: number }
 
 export interface RetentionSettings {
+  temp_idle_hours: number
   original_days: number
   result_days: number
   outbound_days: number

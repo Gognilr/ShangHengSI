@@ -1,4 +1,5 @@
 import type {
+  BoundOriginal, StorageMode,
   BusyGuardKind,
   InvoiceWatchState,
   DesktopAppInfo,
@@ -69,6 +70,17 @@ function listenEvent(name: string, handler: (payload: unknown) => void): () => v
 /** 商衡正式桌面客户端（Tauri 2 同源 WebView2）平台适配实现。 */
 export const desktopPlatform: PlatformAdapter = {
   isDesktop: true,
+  originals: {
+    preference: (ownerId, mode) => invokeDesktop<{mode: StorageMode}>('desktop_binding_preference', { ownerId, mode }),
+    upload: async (ownerId, conversationId, prevFileId) => {
+      const done = acquireDesktopBusyGuard('upload')
+      try { return await invokeDesktop<BoundOriginal>('desktop_binding_upload', { ownerId, conversationId, prevFileId }) } finally { done() }
+    },
+    action: async (ownerId, conversationId, fileId, expectedSha256, action) => {
+      const done = action === 'restore' || action === 'rebind' ? acquireDesktopBusyGuard('upload') : () => {}
+      try { return await invokeDesktop<BoundOriginal>('desktop_binding_action', { ownerId, conversationId, fileId, expectedSha256, action }) } finally { done() }
+    },
+  },
   invoiceFolder: {
     takeNotification: ownerId => invokeDesktop<string | null>('desktop_invoice_take_notification', { ownerId }),
     onWake: handler => listenEvent('desktop:invoice-wake', handler),

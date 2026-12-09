@@ -42,6 +42,8 @@ export function setHttpHooks(next: Hooks): void {
 
 interface RequestOptions {
   body?: unknown
+  raw?: Blob
+  encodedFileName?: string
   /** multipart 表单；浏览器自动生成 Content-Type 和分隔符，不能手动设置。 */
   form?: FormData
   query?: Record<string, string | number | string[] | undefined>
@@ -67,9 +69,11 @@ async function request<T>(method: Method, path: string, opts: RequestOptions = {
 
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (opts.body !== undefined && !opts.form) headers['Content-Type'] = 'application/json'
+  if (opts.raw) headers['Content-Type'] = 'application/octet-stream'
+  if (opts.encodedFileName) headers['X-File-Name'] = opts.encodedFileName
   if (method !== 'GET' && csrfToken) headers['X-CSRF-Token'] = csrfToken
 
-  const releaseUploadGuard = opts.form ? platform.lifecycle.acquireBusyGuard('upload') : null
+  const releaseUploadGuard = opts.form || opts.raw ? platform.lifecycle.acquireBusyGuard('upload') : null
   let res: Response
   try {
     res = await fetch(url, {
@@ -78,7 +82,7 @@ async function request<T>(method: Method, path: string, opts: RequestOptions = {
       credentials: 'same-origin',
       keepalive: opts.keepalive,
       signal: opts.signal,
-      body: opts.form ?? (opts.body !== undefined ? JSON.stringify(opts.body) : undefined),
+      body: opts.raw ?? opts.form ?? (opts.body !== undefined ? JSON.stringify(opts.body) : undefined),
     })
   } catch {
     releaseUploadGuard?.()
@@ -194,6 +198,7 @@ export function postFormWithProgress<T>(path: string, form: FormData, onProgress
 
 export const http = {
   postFormWithProgress,
+  postRaw: <T>(path: string, file: File, asDraft = false) => request<T>('POST', path, {raw: file, encodedFileName: asDraft ? encodeURIComponent(file.name) : undefined}),
   getBlob: async (path: string) => (await requestDownload(path)).blob,
   getDownload: (path: string) => requestDownload(path),
   postDownload: (path: string, body?: unknown) => requestDownload(path, { method: 'POST', body }),

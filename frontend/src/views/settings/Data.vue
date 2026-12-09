@@ -136,7 +136,7 @@ async function runBackup() {
 }
 
 // ---- ② 原件保留期限 ----
-const retention = reactive<RetentionSettings>({ original_days: 30, result_days: 365, outbound_days: 180, audit_days: 0, unfinished_days: 30 })
+const retention = reactive<RetentionSettings>({ temp_idle_hours: 24, original_days: 30, result_days: 365, outbound_days: 180, audit_days: 0, unfinished_days: 30 })
 const retentionLoaded = ref(false)
 const retentionOptions = [30, 90, 180, 365, 0]
 const retentionFields: { key: keyof RetentionSettings; label: string }[] = [
@@ -169,12 +169,13 @@ async function saveRetention() {
 }
 const retentionSave = useAutoSave(saveRetention)
 async function changeRetention(key: keyof RetentionSettings) {
+  if (key === 'temp_idle_hours' && (!Number.isInteger(retention[key]) || retention[key] < 1 || retention[key] > 72)) { retention[key] = retentionBase[key]; return }
   if (retention[key] === retentionBase[key]) return
   if (days(retention[key]) < days(retentionBase[key])) {
-    const label = retentionFields.find(f => f.key === key)?.label ?? ''
-    const to = retention[key] === 0 ? '永久' : `${retention[key]} 天`
+    const label = key === 'temp_idle_hours' ? '临时原件' : retentionFields.find(f => f.key === key)?.label ?? ''
+    const to = key === 'temp_idle_hours' ? `${retention[key]} 小时` : retention[key] === 0 ? '永久' : `${retention[key]} 天`
     try {
-      await ElMessageBox.confirm(`将“${label}”的保留期缩短为 ${to}，超期的数据会在之后的清理中删除，无法恢复。`, '缩短保留期', { type: 'warning', confirmButtonText: '确认缩短', cancelButtonText: '取消' })
+      await ElMessageBox.confirm(`将“${label}”的保留期缩短为 ${to}，${key === 'temp_idle_hours' ? '仅清理空闲的加密工作副本，历史报告与本机原件不受影响。' : '超期的数据会在之后的清理中删除，无法恢复。'}`, '缩短保留期', { type: 'warning', confirmButtonText: '确认缩短', cancelButtonText: '取消' })
     } catch { retention[key] = retentionBase[key]; return }
   }
   retentionSave.schedule(0)
@@ -409,6 +410,10 @@ onBeforeUnmount(stopPolling)
       <SettingSection v-if="auth.can('sys.data')" title="数据保留" description="原件、审核结果和各类记录的保留期限。">
       <SiNotice v-if="retentionError" type="error" :closable="false" :title="retentionError" />
       <el-form label-width="110px" @submit.prevent>
+        <el-form-item label="临时原件空闲期">
+          <el-input-number v-model="retention.temp_idle_hours" aria-label="临时原件空闲小时" :min="1" :max="72" :step="1" :precision="0" :disabled="!retentionLoaded" @change="changeRetention('temp_idle_hours')" />
+          <span class="hint inline">小时（1–72，默认 24）。仅影响本地保留任务在公司服务器上的加密工作副本。</span>
+        </el-form-item>
         <el-form-item v-for="field in retentionFields" :key="field.key" :label="field.label">
           <el-select v-model="retention[field.key]" :disabled="!retentionLoaded" class="retention-select" :aria-label="field.label" @change="changeRetention(field.key)">
             <el-option v-if="!retentionOptions.includes(retention[field.key])" :value="retention[field.key]" :label="`${retention[field.key]} 天（旧版设置）`" />
