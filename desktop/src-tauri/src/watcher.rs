@@ -1,4 +1,4 @@
-//! 有界全量补扫也是监听心跳：不依赖单次 rename 通知，不把文件名/绝对路径交给 Web。
+//! 固定目录的 Win32 通知只表示「可能有变动」。来源身份与重投始终以有界安全补扫为准。
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -219,6 +219,54 @@ pub fn validate_root(path: &Path) -> Result<PathBuf,String> {
     Ok(root)
 }
 
+/// 不接收/缓存任何文件名，只监听用户已选根；丢失通知时仍按期对账。
+#[cfg(windows)]
+mod directory_hint {
+    use super::*;
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt};
+    #[link(name="kernel32")]
+    extern "system" {
+        fn FindFirstChangeNotificationW(p:*const u16,subtree:i32,filter:u32)->*mut c_void;
+        fn FindNextChangeNotification(h:*mut c_void)->i32;
+        fn FindCloseChangeNotification(h:*mut c_void)->i32;
+        fn WaitForSingleObject(h:*mut c_void,timeout:u32)->u32;
+    }
+    pub struct ChangeHint(usize);
+    impl ChangeHint {
+        pub fn open(path:&Path,recursive:bool)->Option<Self>{
+            // 固定祖先，确认实际句柄的路径和固定本地盘，才在同一目录上注册提示。
+            let guards=anchors(path).ok()?;
+            let actual=disk::final_path(guards.last()?,path).ok()?;
+            if &actual!=path || actual.parent().is_none() || disk::reject_cloud(&actual) {return None}
+            let p:Vec<u16>=actual.as_os_str().encode_wide().chain(Some(0)).collect();
+            // FILE_NAME、DIR_NAME、ATTRIBUTES、SIZE、LAST_WRITE；不因自己的读取/访问时间触发。
+            let h=unsafe {FindFirstChangeNotificationW(p.as_ptr(),i32::from(recursive),1|2|4|8|16)};
+            if h.is_null() || h as isize == -1 {None} else {Some(Self(h as usize))}
+        }
+        pub fn changed(&self)->Result<bool,()>{
+            let h=self.0 as *mut c_void;
+            match unsafe{WaitForSingleObject(h,0)} {
+                258=>Ok(false), // WAIT_TIMEOUT；不在持运行时锁时等待异步 I/O
+                0 if unsafe{FindNextChangeNotification(h)}!=0=>Ok(true),
+                _=>Err(()),
+            }
+        }
+    }
+    impl Drop for ChangeHint {
+        fn drop(&mut self){unsafe{FindCloseChangeNotification(self.0 as *mut c_void);}}
+    }
+}
+#[cfg(not(windows))]
+mod directory_hint {
+    use super::*;
+    pub struct ChangeHint;
+    impl ChangeHint {
+        pub fn open(_:&Path,_:bool)->Option<Self>{None}
+        pub fn changed(&self)->Result<bool,()>{Err(())}
+    }
+}
+pub use directory_hint::ChangeHint;
+
 fn ext(p: &Path) -> Option<String> {
     let x=p.extension().and_then(OsStr::to_str)?.to_ascii_lowercase();
     // ZIP 仅作不透明入站，由服务端统一校验并展开，桌面绝不解析票据。
@@ -374,6 +422,26 @@ mod tests {
         let encrypted_payload=serde_json::to_vec(&idx).unwrap();
         let mut restored=serde_json::from_slice(&encrypted_payload).unwrap();
         assert!(take(root,&mut restored).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn directory_hint_only_marks_dirty_then_inventory_proves_identity() {
+        let tmp=Temp::new(); let root=validate_root(&tmp.0).unwrap();
+        let hint=ChangeHint::open(&root,true).unwrap();
+        let mut idx=WatchIndex::default();
+        assert!(take(&root,&mut idx).is_empty());
+        fs::write(root.join("synthetic.xml"),b"sample").unwrap();
+        let end=std::time::Instant::now()+std::time::Duration::from_secs(4);
+        loop {
+            if hint.changed().unwrap(){break}
+            assert!(std::time::Instant::now()<end,"本地固定盘未收到目录变化提示");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(take(&root,&mut idx).is_empty());
+        settle(&mut idx);
+        let found=take(&root,&mut idx);assert_eq!(found.len(),1);assert!(!found[0].baseline);
+        assert!(take(&root,&mut idx).is_empty());
     }
 
     #[test]
