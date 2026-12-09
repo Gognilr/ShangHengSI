@@ -871,7 +871,8 @@ def patch(db: Session, task: Task, body: SessionPatch) -> SessionDetail:
     return result
 
 
-def add_files(db: Session, task: Task, raw: list, marks: list[int] | None = None, draft_of: str | None = None) -> SessionDetail:
+def add_files(db: Session, task: Task, raw: list, marks: list[int] | None = None, draft_of: str | None = None, *,
+              staged: tuple[str, str] | None = None) -> SessionDetail:
     """draft_of：结果页“传新一稿”（V35-D-02），新文件直接认作该文件所在链最新一稿的下一稿，不靠相似度。"""
     task = lock(db, task)
     _writable(db, task)
@@ -900,7 +901,7 @@ def add_files(db: Session, task: Task, raw: list, marks: list[int] | None = None
         if ext not in filecheck.AUDIO_EXTS:
             uploads.append(tasks.inspect_upload(name, source, get_settings().max_upload_mb * 1024 * 1024))
             continue
-        if task.purpose != 'meeting':  # V31Q-98：录音只在“会议纪要”中转写（V31-U5-07）
+        if staged is not None or task.purpose != 'meeting':  # V31Q-98：录音只在“会议纪要”中转写（V31-U5-07）
             raise AppError(422, 'AUDIO_MEETING_ONLY', '录音请到“会议纪要”中处理')
         if not asr_enabled():
             raise AppError(422, 'ASR_DISABLED', '录音转写未启用，请联系管理员')
@@ -922,14 +923,17 @@ def add_files(db: Session, task: Task, raw: list, marks: list[int] | None = None
         seq = max([task.last_file_seq or 0] + [f.seq for f in files])  # 高水位：移除后再上传不复用序号
         for up in uploads:
             audio = up.ext in filecheck.AUDIO_EXTS
-            key, digest = storage.save_audio(up.file) if audio else storage.save_original(up.file.read())
+            key, digest = staged or (storage.save_audio(up.file) if audio else storage.save_original(up.file.read()))
             saved.append(key)
             seq += 1
             row = TaskFile(task_id=task.id, seq=seq, is_main=not files and not rows, original_name=up.name,
                            ext=up.ext, size_bytes=up.size, sha256=digest, storage_key=key,
+                           storage_mode='local' if staged else 'server',
                            prev_file_id=draft_prev.id if draft_prev is not None else None,
                            media={"stage": "decoding", "progress": 0, "error": None,
                                   **({"marks": marks} if marks else {})} if audio else None)
+            if staged:
+                storage.refresh_temp(db, row)
             db.add(row)
             rows.append(row)
         task.last_file_seq = seq
@@ -945,7 +949,8 @@ def add_files(db: Session, task: Task, raw: list, marks: list[int] | None = None
     except BaseException:
         db.rollback()
         for key in saved:
-            storage.delete_original(key)
+            if not staged:
+                storage.delete_original(key)
         raise
 
 
@@ -966,7 +971,7 @@ def remove_file(db: Session, task: Task, file: TaskFile) -> SessionDetail:
     _not_reviewing(db, task)
     if task.status == "parsing":
         raise AppError(409, "SESSION_BUSY", "文件正在解析，请稍后移除")
-    db.refresh(file)
+    file = storage.lock_file(db, file)
     if _file_in_use(db, task, file):
         raise AppError(409, "FILE_IN_USE", "该文件已用于审核，不能移除；可在发送时不选它")
     # V31-U5F-04：已确认的文件也可移除；后续提问不再使用它，已有问答与对照表保留（历史回复仍能还原）。
@@ -994,12 +999,12 @@ def remove_file(db: Session, task: Task, file: TaskFile) -> SessionDetail:
         task.status, task.error_message = 'awaiting_confirm', None
     task.last_activity_at = utcnow()
     result = detail(db, task)
-    storage.delete_original(key)
+    storage.delete_original(key, storage_mode=file.storage_mode)
     storage.delete_pending_audio(file.id)
     if media_key:
         storage.delete_original(media_key)
     if converted_key:
-        storage.delete_original(converted_key)
+        storage.delete_original(converted_key, storage_mode=file.storage_mode)
     db.commit()
     return result
 

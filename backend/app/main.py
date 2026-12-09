@@ -46,6 +46,8 @@ def build_api_router() -> APIRouter:
     router.include_router(kb_router)
     router.include_router(auth_router)
     router.include_router(client_router)
+    from app.assistant.local_original import router as local_original_router
+    router.include_router(local_original_router)
     router.include_router(assistant_router)
     router.include_router(tasks_router)
     router.include_router(bid_router)
