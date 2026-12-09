@@ -70,12 +70,21 @@ set -e
 printf '%s\n' "$rc" > "$out/pytest.exit"
 # Re-read receipt and fail the job if runner timed out, pytest never collected, or pytest returned nonzero.
 python3 - "$out" <<'PY'
-import pathlib, sys, xml.etree.ElementTree as ET
+import pathlib, re, sys, xml.etree.ElementTree as ET
 p=pathlib.Path(sys.argv[1]); rc=int((p/"pytest.exit").read_text().strip())
 if not (p/"tests.xml").exists(): sys.exit(rc or 1)
 root=ET.parse(p/"tests.xml").getroot(); suites=root.findall("testsuite") if root.tag=="testsuites" else [root]
 a={k:sum(int(x.get(k,0)) for x in suites) for k in ("tests","errors","failures","skipped")}
 print("pytest rc readback:",rc,"cases:",a)
+# Only test identifiers: exception payloads can contain paths, fixture text or tokens.
+statuses=[]
+for case in root.iter("testcase"):
+    status=next((n.tag for n in case if n.tag in {"error","failure","skipped"}),None)
+    if not status: continue
+    base=case.get("classname","")+"::"+case.get("name","").split("[",1)[0]
+    if not re.fullmatch(r"[a-zA-Z0-9_.:]{1,240}",base): base="redacted_test_name"
+    statuses.append(status+" "+base)
+(p/"case-statuses.txt").write_text("\n".join(sorted(set(statuses)))+"\n")
 (p/"summary.txt").write_text("candidate="+(p/"candidate.sha").read_text()+"pytest_rc="+str(rc)+"\n"+str(a)+"\n")
-sys.exit(rc or int(a["tests"]<=0 or a["errors"]!=0 or a["failures"]!=0))
+sys.exit(rc or int(a["tests"]<=a["skipped"] or a["errors"]!=0 or a["failures"]!=0))
 PY
