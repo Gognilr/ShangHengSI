@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 use tauri::ipc::CapabilityBuilder;
 use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 pub const APP_IDENTIFIER: &str = "com.shangheng.si";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -105,6 +105,7 @@ fn register_remote_capability(app: &AppHandle, origin: &str) -> Result<(), Strin
         .permission("allow-desktop-notify")
         .permission("allow-desktop-check-update")
         .permission("allow-desktop-install-update")
+        .permission("allow-desktop-update-ack")
         .permission("allow-desktop-set-busy-guard")
         .permission("allow-desktop-report-route")
         .permission("allow-desktop-binding-preference")
@@ -126,6 +127,7 @@ fn open_internal_child_window(
     cfg: &EffectiveConfig,
     target_url: url::Url,
 ) -> Result<(), String> {
+    if app.state::<update_gate::Gate>().frozen(){return Err(update_gate::DEFER.into())}
     if !is_same_origin(target_url.as_str(), &cfg.origin) {
         return Err("拒绝在站内窗口打开非同源地址".into());
     }
@@ -204,6 +206,7 @@ fn create_or_recreate_main_window(
         ),
     };
 
+    let nav_app=app.clone();
     let nav_origin = locked_cfg.as_ref().map(|c| c.origin.clone());
     let new_win_app = app.clone();
     let new_win_dir = local_data_dir.to_path_buf();
@@ -217,6 +220,7 @@ fn create_or_recreate_main_window(
         .visible(!start_hidden)
         .data_directory(profile_dir)
         .on_navigation(move |target_url| {
+            if nav_app.state::<update_gate::Gate>().frozen(){return false}
             let s = target_url.as_str();
             if target_url.scheme() == "tauri" || s.starts_with("http://tauri.localhost") {
                 return true;
@@ -310,6 +314,7 @@ fn create_or_recreate_main_window(
 /// - 若主窗口存在（含一级挂起态）：先 `Resume()` + 恢复 `NORMAL` 内存级别再显示聚焦；
 /// - 若主窗口已在长闲置二级释放中销毁（或静默开机自启尚未创建）：重建主窗口并恢复最近站内路由（前端经 `resume-ticket` 无感恢复会话）。
 pub fn wake_main_window(app: &AppHandle) {
+    if app.state::<update_gate::Gate>().frozen(){return}
     let state = app.state::<AppState>();
     state.lifecycle.mark_active();
 
@@ -339,6 +344,7 @@ pub fn wake_main_window(app: &AppHandle) {
 
 /// 打开独立本地可信「服务器设置 / 切换服务器」小窗。
 pub fn open_server_settings_window(app: &AppHandle) -> Result<(), String> {
+    if app.state::<update_gate::Gate>().frozen(){return Err(update_gate::DEFER.into())}
     if let Some(win) = app.get_webview_window("server-settings") {
         let _ = win.show();
         let _ = win.set_focus();
@@ -360,6 +366,7 @@ pub fn open_server_settings_window(app: &AppHandle) -> Result<(), String> {
 
 /// 从托盘触发退出登录：同步注销服务端设备会话与本机 DPAPI 凭据、立即清理忙态与路由并重载至登录页。
 pub fn logout_and_reload(app: &AppHandle) {
+    if app.state::<update_gate::Gate>().frozen(){return}
     app.state::<invoice_folder::Runtime>().clear();
     let state = app.state::<AppState>();
     state.lifecycle.reset_for_logout();
@@ -396,7 +403,6 @@ pub fn trigger_tray_update_check(app: &AppHandle) {
                 .blocking_show();
             return;
         };
-        let local_data_dir = state.local_data_dir.clone();
         let res = update::check_for_update(&cfg);
 
         match res.status {
@@ -408,7 +414,7 @@ pub fn trigger_tray_update_check(app: &AppHandle) {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or("包含功能与稳定性改进。");
                 let prompt = format!(
-                    "发现新的商衡SI 正式客户端 v{latest}（当前电脑 v{}）。\n\n更新说明：\n{notes}\n\n确认后将从公司服务器下载并严格校验安装包签名，随后停止后台任务并启动安装。",
+                    "发现新的商衡SI 正式客户端 v{latest}（当前电脑 v{}）。\n\n更新说明：\n{notes}\n\n确认后将从公司服务器下载并严格校验安装包签名，仅在页面、传输和离线队列确认可安全停止后启动安装；有未完成工作时将推迟。",
                     res.current_version
                 );
                 let accepted = app_handle
@@ -424,27 +430,9 @@ pub fn trigger_tray_update_check(app: &AppHandle) {
                 if !accepted {
                     return;
                 }
-                match update::download_and_prepare_install(&cfg, &local_data_dir) {
-                    Ok((installer_path, _manifest)) => {
-                        if let Err(err) = update::launch_verified_installer(&installer_path) {
-                            app_handle
-                                .dialog()
-                                .message(format!("无法启动安装程序：{err}"))
-                                .title("更新失败 · 商衡SI")
-                                .kind(MessageDialogKind::Error)
-                                .blocking_show();
-                            return;
-                        }
-                        request_explicit_quit(&app_handle);
-                    }
-                    Err(err) => {
-                        app_handle
-                            .dialog()
-                            .message(format!("更新已中止，已保留当前电脑原安装：\n{err}"))
-                            .title("更新校验未通过 · 商衡SI")
-                            .kind(MessageDialogKind::Error)
-                            .blocking_show();
-                    }
+                if let Err(err)=install_if_quiet(&app_handle,&cfg){
+                    app_handle.dialog().message(err).title("更新未执行 · 商衡SI")
+                        .kind(MessageDialogKind::Warning).blocking_show();
                 }
             }
             UpdateCheckStatus::Incompatible => {
@@ -570,6 +558,9 @@ fn desktop_save_file(
     app: AppHandle,
     request: tauri::ipc::Request<'_>,
 ) -> Result<SaveFileResult, String> {
+    let gate=app.state::<update_gate::Gate>();
+    let _saving=gate.saving.try_lock().map_err(|_| "另有文件保存正在进行")?;
+    if gate.frozen(){return Err(update_gate::DEFER.into())}
     let raw_name = request
         .headers()
         .get("x-si-filename")
@@ -633,33 +624,67 @@ async fn desktop_check_update(state: State<'_, AppState>) -> Result<UpdateCheckR
         .map_err(|e| format!("检查更新任务异常: {e}"))
 }
 
-#[tauri::command]
-async fn desktop_install_update(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<String, String> {
-    let cfg = state
-        .effective
-        .read()
-        .map_err(|_| "读取服务器配置失败".to_string())?
-        .clone()
-        .ok_or_else(|| "尚未配置公司服务器地址".to_string())?;
-    let local_data_dir = state.local_data_dir.clone();
-    let (installer_path, manifest) =
-        tauri::async_runtime::spawn_blocking(move || {
-            update::download_and_prepare_install(&cfg, &local_data_dir)
-        })
-        .await
-        .map_err(|e| format!("下载更新任务异常: {e}"))??;
+fn current_update_window(app:&AppHandle,cfg:&EffectiveConfig)->Result<tauri::WebviewWindow,String>{
+    let windows=app.webview_windows();
+    if windows.len()!=1{return Err(update_gate::DEFER.into())}
+    let main=windows.get("main").ok_or(update_gate::DEFER)?;
+    if !main.is_visible().map_err(|_|update_gate::DEFER)? ||
+        !is_same_origin(main.url().map_err(|_|update_gate::DEFER)?.as_str(),&cfg.origin){
+        return Err(update_gate::DEFER.into())
+    }
+    Ok(main.clone())
+}
 
-    update::launch_verified_installer(&installer_path)?;
-    let ver = manifest.version;
-    let app_for_exit = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        request_explicit_quit(&app_for_exit);
-    });
-    Ok(ver)
+#[tauri::command]
+fn desktop_update_ack(app:AppHandle,window:tauri::WebviewWindow,nonce:String,ready:bool)->Result<(),String>{
+    let state=app.state::<AppState>();
+    let cfg=state.effective.read().map_err(|_|update_gate::DEFER)?;
+    if window.label()!="main"||nonce.len()!=32||!nonce.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c))
+        || !cfg.as_ref().is_some_and(|c|window.url().is_ok_and(|u|is_same_origin(u.as_str(),&c.origin))){
+        return Err(update_gate::DEFER.into())
+    }
+    app.state::<update_gate::Gate>().ack(&nonce,ready)
+}
+
+/// 托盘与应用内共用唯一入口。可并行继续原业务直至下载验签完成；随后只短时冻结。
+fn install_if_quiet(app:&AppHandle,cfg:&EffectiveConfig)->Result<String,String>{
+    let gate=app.state::<update_gate::Gate>();
+    let _serial=gate.serial.try_lock().map_err(|_|"另一项更新正在准备，请稍后重试")?;
+    let state=app.state::<AppState>();
+    current_update_window(app,cfg)?;
+    state.lifecycle.while_update_idle(||Ok(()))?;
+    let (installer,manifest)=update::download_and_prepare_install(cfg,&state.local_data_dir)?;
+    let challenge=update_gate::nonce()?;
+    let main=current_update_window(app,cfg)?;
+    let outcome=gate.quiesce(&challenge,std::time::Duration::from_secs(3),||
+        main.emit_to("main","desktop:update-quiesce",&challenge).map_err(|_|update_gate::DEFER.to_owned()),
+        ||{let _=main.emit_to("main","desktop:update-resume",&challenge);},||{
+            current_update_window(app,cfg)?;
+            let bound=state.effective.try_read().map_err(|_|update_gate::DEFER)?;
+            if !bound.as_ref().is_some_and(|c|c.origin==cfg.origin && c.cert_sha256==cfg.cert_sha256){return Err(update_gate::DEFER.into())}
+            let _saving=gate.saving.try_lock().map_err(|_|update_gate::DEFER)?;
+            app.state::<file_binding::BindingRuntime>().while_update_idle(||
+                app.state::<invoice_folder::Runtime>().checkpoint_for_update(||
+                    state.lifecycle.while_update_idle(||{
+                        let receipt=update::record_checked_install(&state.local_data_dir,APP_VERSION,&manifest.version,&installer,&manifest.package.sha256)?;
+                        if let Err(e)=update::launch_verified_installer(&installer,&manifest.package){
+                            let _=std::fs::remove_file(receipt);return Err(e)
+                        }
+                        state.explicit_quit.store(true,Ordering::Release);
+                        Ok(manifest.version.clone())
+                    })
+                )
+            )
+        })?;
+    // 已有明确安装许可、真实页面回执、成功落盘和启动回执才退出；绝不因缺 ACK 而替用户关闭。
+    app.exit(0);
+    Ok(outcome)
+}
+
+#[tauri::command]
+async fn desktop_install_update(app:AppHandle,state:State<'_,AppState>)->Result<String,String>{
+    let cfg=state.effective.read().map_err(|_|"读取服务器配置失败")?.clone().ok_or("尚未配置公司服务器地址")?;
+    tauri::async_runtime::spawn_blocking(move||install_if_quiet(&app,&cfg)).await.map_err(|_|"更新任务未正常结束")?
 }
 
 // ---- 仅限本地可信 server-settings 窗口的命令 ----
@@ -783,6 +808,7 @@ pub fn run() {
             desktop_notify,
             desktop_check_update,
             desktop_install_update,
+            desktop_update_ack,
             desktop_set_busy_guard,
             desktop_report_route,
             settings_get_state,
@@ -819,6 +845,7 @@ pub fn run() {
                 _single_instance: Mutex::new(taken_guard),
             });
 
+            app.manage(update_gate::Gate::default());
             app.manage(file_binding::BindingRuntime::default());
             app.manage(invoice_folder::Runtime::default());
             invoice_folder::start(app.handle().clone());

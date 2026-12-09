@@ -621,8 +621,8 @@ pub fn verify_downloaded_installer(
     Ok(())
 }
 
-/// 安装前安全停止后台任务并落盘状态（为后续发票夹离线队列预留统一停机落盘点）。
-pub fn flush_background_state_for_update(
+/// 仅记录已完成的停机点，不负责停止任务。正式调用必须持安装互斥、页面确认和原生队列停机锁。
+pub(crate) fn record_checked_install(
     local_data_dir: &Path,
     from_version: &str,
     to_version: &str,
@@ -646,7 +646,7 @@ pub fn flush_background_state_for_update(
     let state_path = updates_dir.join("pending-install.json");
     let json =
         serde_json::to_string_pretty(&state).map_err(|e| format!("序列化更新状态失败: {e}"))?;
-    fs::write(&state_path, json).map_err(|e| format!("落盘更新状态失败: {e}"))?;
+    crate::queue::atomic_cipher(&state_path,json.as_bytes()).map_err(|_| "无法可靠保存更新状态，已推迟安装")?;
     Ok(state_path)
 }
 
@@ -688,22 +688,22 @@ pub fn download_and_prepare_install(
         format!("准备安装包文件失败: {e}")
     })?;
 
-    flush_background_state_for_update(
-        local_data_dir,
-        APP_VERSION,
-        &plan.manifest.version,
-        &final_path,
-        &actual_sha,
-    )?;
-
+    // 这里只能证明下载和签名；实际停机成功后才由统一入口写收据并启动。
     Ok((final_path, plan.manifest))
 }
 
 /// 启动已通过签名校验的 NSIS 安装程序（不经 shell 拼接）。
-pub fn launch_verified_installer(installer_path: &Path) -> Result<(), String> {
-    if !installer_path.is_file() {
-        return Err("已验签的安装包不存在".into());
-    }
+pub(crate) fn launch_verified_installer(installer_path: &Path, signed:&UpdatePackage) -> Result<(), String> {
+    use std::io::Read;
+    let mut opts=fs::OpenOptions::new();opts.read(true);
+    #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;opts.share_mode(1);}
+    // 下载至实际启动可能跨越用户操作。持同一只读句柄禁止改写/删除，并重新核对已签清单摘要。
+    let mut held=opts.open(installer_path).map_err(|_|"已验签的安装包不可读取")?;
+    let meta=held.metadata().map_err(|_|"无法读取安装包元数据")?;
+    if !meta.is_file() || meta.len()!=signed.size || signed.size>MAX_INSTALLER_BYTES as u64{return Err("安装包已改变，已推迟安装".into())}
+    let mut chunk=[0u8;65536];let mut hash=Sha256::new();
+    loop{let n=held.read(&mut chunk).map_err(|_|"无法复核安装包")?;if n==0{break}hash.update(&chunk[..n]);}
+    if !hex::encode(hash.finalize()).eq_ignore_ascii_case(&signed.sha256){return Err("安装包摘要已改变，未启动".into())}
     std::process::Command::new(installer_path)
         .spawn()
         .map_err(|e| format!("启动安装程序失败: {e}"))?;
@@ -1002,7 +1002,7 @@ mod tests {
         assert!(!forged_part.exists());
 
         // 6. 安装前状态落盘验证
-        let state_file = flush_background_state_for_update(
+        let state_file = record_checked_install(
             &tmp_dir,
             "3.9.0",
             "3.9.1",

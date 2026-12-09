@@ -9,6 +9,12 @@ use tauri_plugin_dialog::{DialogExt,MessageDialogButtons};
 
 #[derive(Default)]
 pub struct BindingRuntime(Mutex<()>);
+impl BindingRuntime {
+    pub(crate) fn while_update_idle<T>(&self,proceed:impl FnOnce()->Result<T,String>)->Result<T,String>{
+        let guard=self.0.try_lock().map_err(|_|crate::update_gate::QUEUE)?;
+        let out=proceed();drop(guard);out
+    }
+}
 const EXTS:&[&str]=&["docx","doc","wps","rtf","pdf","xlsx","xls","et","jpg","jpeg","png"];
 const UNAVAILABLE:&str="unavailable";
 pub(crate) fn valid_sha(s:&str)->bool{s.len()==64 && s.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b))}
