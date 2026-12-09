@@ -26,17 +26,19 @@ def enqueue_due(db):
     now = datetime.now(UTC)
     for s in rows:
         tid = str(s.template_id)
-        active = select(exists().where(Job.type == JOB, Job.status.in_(("queued", "running")),
-                                       Job.payload["template_id"].astext == tid))
-        if sync.due_kind(s, now) and not db.scalar(active):
-            jobs.enqueue(db, JOB, {"template_id": tid})  # 不放账号、地址、token、报销单或附件标识
+        # 各模式单独去重，FIFO 队列使持续有增量/未支付复查时也不会饿死历史或另一家公司。
+        for mode in sync.due_modes(s, now):
+            active = select(exists().where(Job.type == JOB, Job.status.in_(("queued", "running")),
+                                           Job.payload["template_id"].astext == tid, Job.payload["mode"].astext == mode))
+            if not db.scalar(active):
+                jobs.enqueue(db, JOB, {"template_id": tid, "mode": mode})
     db.commit()
 
 
 @job_handler(JOB)
 def handle(db, payload):
     tid = uuid.UUID(str(payload["template_id"]))
-    sync.run_template(db, tid)
+    sync.run_template(db, tid, kind=payload.get("mode", "auto"))
 
 
 register_periodic("invoice_oa_due", enqueue_due, 30)

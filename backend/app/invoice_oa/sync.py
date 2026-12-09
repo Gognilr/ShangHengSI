@@ -88,16 +88,17 @@ def _due(s, mode, now):
     return (last is None or now - last >= _INTERVAL[mode]) and s.history_start <= today
 
 
-def due_kind(s, now):
+def due_modes(s, now):
     if s.paused or not s.history_start:
-        return None
+        return ()
     # 首轮先历史；其后把较短的支付/增量轮次插在历史窗口之间，避免多年回溯饿死今日任务。
     choices = ("history", "incremental", "unpaid", "paid") if _front(s) is None else (
         "incremental", "unpaid", "paid", "history")
-    for mode in choices:
-        if _due(s, mode, now):
-            return mode
-    return None
+    return tuple(mode for mode in choices if _due(s, mode, now))
+
+
+def due_kind(s, now):
+    return next(iter(due_modes(s, now)), None)
 
 
 def _failure(s, mode, code, now):
@@ -219,7 +220,11 @@ def _window(db, client, t, s, mode, now):
             s.covered_to = gap - timedelta(days=1)
     verified_hi = min(hi, gap - timedelta(days=1)) if gap else hi
     # 新增量窗不能跨越历史或人工核验缺口。只给连续、完成的区间签发覆盖。
-    if lo <= verified_hi:
+    historical_in_flight = bool(progress.get("history")) or any(
+        failure.get("mode") == "history" for failure in (s.failures or ()))
+    # 历史在重试或分片时，增量成功只能登记其自身数据，不能挪动历史的重试起点。
+    may_extend = mode == "history" or (s.covered_from is not None and not historical_in_flight)
+    if may_extend and lo <= verified_hi:
         if lo == s.history_start and s.covered_from is None:
             s.covered_from, s.covered_to = lo, verified_hi
         elif s.covered_to and lo <= s.covered_to + timedelta(days=1):
