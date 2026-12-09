@@ -22,6 +22,8 @@ MSG_PDF_BAD = "PDF 无法读取，可能已损坏"
 MSG_TOO_MANY_PAGES = f"PDF 超过 {MAX_PDF_PAGES} 页"
 MSG_IMAGE_BAD = "图片无法读取"
 MSG_NOT_INVOICE = "认不出是发票"
+MSG_NON_INVOICE = "确认是非发票辅助材料"
+MSG_OCR_DEFERRED = "后台识别让路"
 MSG_NO_NUMBER = "未读到发票号码"
 MSG_MULTI = "这一页像有多张发票，请分开后再传"
 MSG_OCR_FULL = "本批扫描件与照片已满 100 页，其余未识别"
@@ -35,13 +37,14 @@ class FileResult:
     page_count: int = 1
 
 
-def recognize(name: str, ext: str, data: bytes, *, ocr_budget: int, source_id: str | None = None) -> FileResult:
+def recognize(name: str, ext: str, data: bytes, *, ocr_budget: int, source_id: str | None = None,
+              continue_ocr=None) -> FileResult:
     if ext == "xml":
         return _single(name, structured.read_xml(data), source_id)
     if ext == "ofd":
         return _single(name, structured.read_ofd(data), source_id)
     if ext == "pdf":
-        return _read_pdf(name, data, ocr_budget, source_id)
+        return _read_pdf(name, data, ocr_budget, source_id, continue_ocr=continue_ocr)
     return _read_photo(name, data, ocr_budget, source_id)
 
 
@@ -133,7 +136,13 @@ def _page_invoices(name: str, segs: list[Seg], qrs, width: float, source: str,
             if layout.looks_like_invoice(rows):
                 res.failures.append((page, MSG_NO_NUMBER))
             elif len(groups) == 1:
-                res.failures.append((page, MSG_NOT_INVOICE))
+                # OA 仅在可读正文有明确的非票据标题时记“跳过”；看不清与普通的不匹配仍是待核验。
+                certain = False
+                if source_id == "oa" and not qrs:
+                    body = "".join("".join(s.text.split()) for s in group)
+                    certain = any(t in body for t in ("出差行程计划单", "会议签到表", "聊天记录截图")) and not any(
+                        t in body for t in ("发票", "电子客票", "报销凭证", "价税合计"))
+                res.failures.append((page, MSG_NON_INVOICE if certain else MSG_NOT_INVOICE))
             continue
         if not inv.kind and code is not None:
             inv.kind = layout.QR_KINDS.get(code.kind_code, "")
@@ -154,7 +163,7 @@ def _render(pdfium_doc, i: int, dpi: int):
         page.close()
 
 
-def _read_pdf(name: str, data: bytes, budget: int, source_id: str | None) -> FileResult:
+def _read_pdf(name: str, data: bytes, budget: int, source_id: str | None, *, continue_ocr=None) -> FileResult:
     import pdfplumber
     import pypdfium2
     from pdfminer.pdfdocument import PDFPasswordIncorrect
@@ -175,6 +184,9 @@ def _read_pdf(name: str, data: bytes, budget: int, source_id: str | None) -> Fil
         doc = pypdfium2.PdfDocument(data)
         try:
             for i in range(n):
+                if continue_ocr is not None and not continue_ocr():
+                    res.failures.append((i + 1, MSG_OCR_DEFERRED))
+                    return res
                 try:
                     page = pdf.pages[i].dedupe_chars()
                     text = "".join(c["text"] for c in page.chars if not c["text"].isspace())

@@ -2,6 +2,7 @@
 import hashlib
 import json
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from io import BytesIO
@@ -55,7 +56,7 @@ def _identity(db: Session, norm: NormalizedIdentity, inv: Invoice) -> InvoiceIde
     return obj
 
 
-def _parse(extension: str, data: bytes, budget: int) -> recognize.FileResult:
+def _parse(extension: str, data: bytes, budget: int, *, oa_direct=False, continue_ocr=None) -> recognize.FileResult:
     """复用既有嗅探及解析；丢弃上传文件名，固定原因码入库。"""
     from app.worker import ocr_slot
 
@@ -72,8 +73,11 @@ def _parse(extension: str, data: bytes, budget: int) -> recognize.FileResult:
         inputs, _ = intake.collect([("input." + ext, data)])
         if not inputs:
             return recognize.FileResult(failures=[(None, "INVALID_FILE")])
-        with ocr_slot():
-            return recognize.recognize("input." + ext, ext, data, ocr_budget=budget)
+        with nullcontext() if oa_direct else ocr_slot():
+            opts = {"source_id": "oa"} if oa_direct else {}
+            if continue_ocr is not None:
+                opts["continue_ocr"] = continue_ocr
+            return recognize.recognize("input." + ext, ext, data, ocr_budget=budget, **opts)
     except (AppError, BadZipFile):
         return recognize.FileResult(failures=[(None, "INVALID_FILE")])
     except Exception:  # 第三方 PDF/OCR 例外可能含敏感原文，绝不回显、写日志。
@@ -325,12 +329,13 @@ def ingest_local(db: Session, user, manifest: Manifest, files: list[tuple[str, b
     return {"items": items, "files": file_results, "coverage": scope}
 
 
-def ingest_oa_attachment(db: Session, attachment: InvoiceOAAttachment, extension: str, data: bytes) -> list[dict]:
+def ingest_oa_attachment(db: Session, attachment: InvoiceOAAttachment, extension: str, data: bytes, *,
+                         result: recognize.FileResult | None = None) -> list[dict]:
     """I-03 仅交入已结束报销单；由同步事务提交，失败可整体回滚。"""
     digest = hashlib.sha256(data).hexdigest()
     if attachment.file_sha256 is not None and digest != attachment.file_sha256:
         raise AppError(409, "FILE_SHA256_MISMATCH", "OA 附件摘要不匹配")
-    classified = _classify(_parse(extension, data, MAX_OCR_PAGES))
+    classified = _classify(result if result is not None else _parse(extension, data, MAX_OCR_PAGES))
     _write_lock(db)
     db.flush()
     attachment.file_sha256 = digest

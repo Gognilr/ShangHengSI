@@ -95,6 +95,32 @@ def parsing_priority(enabled):
                     pass
 
 
+def primary_ocr_pending(db):
+    """运行中的解析及已到期的解析/标书任务优先；不等待尚未到运行时间的任务。"""
+    from sqlalchemy import or_, select
+    from app.db.models import Job
+    with _parse_lock:
+        if _parse_active:
+            return True
+    due = select(Job.id).where(
+        Job.type.in_(("parse", "bid")),
+        or_(Job.status == "running", (Job.status == "queued") & (Job.run_after <= func.clock_timestamp())),
+    )
+    return bool(db.scalar(select(due.exists())))
+
+
+@contextmanager
+def low_priority_ocr_slot(db):
+    """不排队争抢主线 OCR 锁。多页附件在页边界再次检查并尽快退出。"""
+    if primary_ocr_pending(db) or not _ocr_lock.acquire(blocking=False):
+        yield False
+        return
+    try:
+        yield not primary_ocr_pending(db)
+    finally:
+        _ocr_lock.release()
+
+
 def ocr_slot() -> ContextManager:
     """全局 OCR 锁：同一时间最多 1 个 OCR 任务（SPEC 21，M3 使用）。"""
     return _ocr_lock
