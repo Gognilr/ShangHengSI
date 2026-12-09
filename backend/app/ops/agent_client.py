@@ -1,6 +1,7 @@
 """唯一的受控宿主通道：固定本地 Unix socket、固定动作、定长帧。不接受地址或命令字符串。"""
 import json
 import math
+import re
 import socket
 import stat
 import struct
@@ -114,6 +115,31 @@ def _validated(action, target, jid, data):
     return data
 
 
+_VERSION = re.compile(r"(?:0|[1-9][0-9]{0,7})\.(?:0|[1-9][0-9]{0,7})\.(?:0|[1-9][0-9]{0,7})(?:-rc[1-9][0-9]{0,7})?")
+_SHA = re.compile(r"[0-9a-f]{64}")
+_UP_CODES = {"queued":{"QUEUED"}, "running":{"RUNNING"}, "manual_caddy":{"MANUAL_CADDY"},
+             "succeeded":{"OK"}, "failed":{"FAILED","EVIDENCE_CHANGED","UNAVAILABLE","BUSY"},
+             "interrupted":{"INTERRUPTED"}}
+
+
+def _version(value):
+    return type(value) is str and _VERSION.fullmatch(value)
+
+
+def _upgrade_reply(action, jid, data):
+    if action == "upgrade_ready":
+        _exact(data, "ready")
+        if data["ready"] is not True:
+            raise ValueError("unavailable")
+        return data
+    _exact(data, "job_id","package_id","sha256","from_version","to_version","state","code")
+    if (data["job_id"] != jid or not valid_job_id(data["package_id"]) or not _SHA.fullmatch(data["sha256"])
+            or not all(_version(data[k]) for k in ("from_version","to_version"))
+            or data["code"] not in _UP_CODES.get(data["state"], ())):
+        raise ValueError("upgrade")
+    return data
+
+
 def _pairs(items):
     out = {}
     for k,v in items:
@@ -155,8 +181,17 @@ def _exchange(payload, wait):
         return bytes(buf)
 
 
-def call(action, *, target_id=None, job_id=None):
-    if action in ("status","release_context") and target_id is None and job_id is None:
+def call(action, *, target_id=None, job_id=None, **release):
+    if (action == "upgrade_submit" and target_id is None and valid_job_id(job_id)
+            and set(release) == {"package_id","sha256","from_version","to_version"}
+            and valid_job_id(release["package_id"]) and type(release["sha256"]) is str
+            and _SHA.fullmatch(release["sha256"]) and all(_version(release[k]) for k in ("from_version","to_version"))):
+        req = {"action":action, "job_id":job_id, **release}
+    elif release:
+        raise AppError(422, "OPS_ACTION_DENIED", "发布参数不被接受")
+    elif action in ("upgrade_job","upgrade_resume") and target_id is None and valid_job_id(job_id):
+        req = {"action":action, "job_id":job_id}
+    elif action in ("status","release_context","upgrade_ready") and target_id is None and job_id is None:
         req = {"action":action}
     elif action == "logs" and target_id in SERVICES and job_id is None:
         req = {"action":action, "target_id":target_id}
@@ -177,6 +212,11 @@ def call(action, *, target_id=None, job_id=None):
             http, code = _ERRORS[res["code"]]
             raise AppError(http, code, "宿主执行器未接受此次操作")
         _exact(res, "ok","data")
+        if action.startswith("upgrade_"):
+            out = _upgrade_reply(action, job_id, res["data"])
+            if release and any(out[k] != v for k,v in release.items()):
+                raise ValueError("different release")
+            return out
         return _validated(action,target_id,job_id,res["data"])
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError, struct.error):
         raise AppError(503, "OPS_AGENT_UNAVAILABLE", "未取得可信的宿主执行器响应") from None

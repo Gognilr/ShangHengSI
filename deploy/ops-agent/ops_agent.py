@@ -36,6 +36,11 @@ INFO = '{{.Id}}|{{.State.Status}}|{{with index .State "Health"}}{{.Status}}{{end
 # 只请求活动 app 内的公开 profile 开关，不读部署 .env、其他配置变量或密钥。
 PROFILES = '{{range .Config.Env}}{{if eq (index (split . "=") 0) "COMPOSE_PROFILES"}}{{println .}}{{end}}{{end}}'
 MAX_REQUEST = 1024
+UPGRADE_SOCKET = Path("/run/aireview-upgrade/agent.sock")
+RELEASE_VERSION = re.compile(r"(?:0|[1-9][0-9]{0,7})\.(?:0|[1-9][0-9]{0,7})\.(?:0|[1-9][0-9]{0,7})(?:-rc[1-9][0-9]{0,7})?")
+UPGRADE_KEYS = {"upgrade_ready":{"action"}, "upgrade_job":{"action","job_id"},
+                "upgrade_resume":{"action","job_id"},
+                "upgrade_submit":{"action","job_id","package_id","sha256","from_version","to_version"}}
 
 
 class Refused(Exception):
@@ -57,8 +62,13 @@ def request(data):
         raise Refused("INVALID")
     action = data.get("action")
     keys = {"status": {"action"}, "release_context": {"action"}, "logs": {"action", "target_id"}, "job": {"action", "job_id"}}
+    keys.update(UPGRADE_KEYS)
     needed = keys.get(action, {"action", "target_id", "job_id"} if action in ACTIONS else None)
     if set(data) != needed or ("job_id" in data and not ID.fullmatch(data["job_id"])):
+        raise Refused("INVALID")
+    if action == "upgrade_submit" and (
+            not ID.fullmatch(data["package_id"]) or not CID.fullmatch(data["sha256"])
+            or not all(RELEASE_VERSION.fullmatch(data[k]) for k in ("from_version","to_version"))):
         raise Refused("INVALID")
     target = data.get("target_id")
     if target is not None and target not in SERVICES:
@@ -422,9 +432,71 @@ def host_metrics():
     return result
 
 
+def _upgrade_relay(data):
+    # 不读发布卷、不运行脚本。仅与单独由主机管理员启用的 root 服务对话。
+    path = UPGRADE_SOCKET
+    try:
+        parent, entry = path.parent.lstat(), path.lstat()
+        if (parent.st_uid != 0 or entry.st_uid != 0 or parent.st_gid != 10001 or entry.st_gid != 10001
+                or not stat.S_ISDIR(parent.st_mode) or stat.S_IMODE(parent.st_mode) != 0o750
+                or not stat.S_ISSOCK(entry.st_mode) or stat.S_IMODE(entry.st_mode) != 0o660):
+            raise Refused("UNAVAILABLE")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(4)
+            sock.connect(str(path))
+            if struct.unpack("3i",sock.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))[1] != 0:
+                raise Refused("FORBIDDEN")
+            sock.sendall(json.dumps(data,separators=(",",":")).encode("ascii")+b"\n")
+            raw = bytearray()
+            deadline = time.monotonic()+4
+            while len(raw) < 2048 and b"\n" not in raw:
+                left = deadline-time.monotonic()
+                if left<=0: raise ValueError()
+                sock.settimeout(left)
+                block = sock.recv(2048-len(raw))
+                if not block: raise ValueError()
+                raw.extend(block)
+        if raw.count(b"\n")!=1 or not raw.endswith(b"\n"): raise ValueError()
+        res = json.loads(raw,object_pairs_hook=pairs)
+        if res.get("ok") is not True or set(res) != {"ok","data"}:
+            code = res.get("code")
+            if res.get("ok") is False and code in ("INVALID","FORBIDDEN","NOT_FOUND","CONFLICT","BUSY","NOT_DEPLOYED"):
+                raise Refused(code)
+            raise Refused("UNAVAILABLE")
+        out = res["data"]
+        if data["action"] == "upgrade_ready":
+            if out != {"ready":True} or type(out["ready"]) is not bool: raise ValueError()
+        else:
+            if (set(out) != {"job_id","package_id","sha256","from_version","to_version","state","code"}
+                    or out["job_id"]!=data["job_id"] or not ID.fullmatch(out["package_id"])
+                    or not CID.fullmatch(out["sha256"]) or not all(RELEASE_VERSION.fullmatch(out[k]) for k in ("from_version","to_version"))
+                    or out["code"] not in {"queued":{"QUEUED"},"running":{"RUNNING"},"manual_caddy":{"MANUAL_CADDY"},
+                        "succeeded":{"OK"},"failed":{"BUSY","FAILED","UNAVAILABLE","EVIDENCE_CHANGED"},
+                        "interrupted":{"INTERRUPTED"}}.get(out["state"],())
+                    or any(out[k]!=v for k,v in data.items() if k != "action")):
+                raise ValueError()
+        return out
+    except (OSError,ValueError,KeyError,TypeError,AttributeError,struct.error):
+        raise Refused("UNAVAILABLE") from None
+
+
+def _maintenance_lock(state):
+    fd=os.open(state / "maintenance.lock",os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK,0o600)
+    try:
+        s=os.fstat(fd)
+        if not stat.S_ISREG(s.st_mode) or s.st_uid!=os.geteuid() or s.st_nlink!=1 or stat.S_IMODE(s.st_mode)!=0o600:
+            raise Refused("UNAVAILABLE")
+        return os.fdopen(fd,"r+b")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 class Agent:
     def __init__(self, state, docker=None):
         self.state = state
+        with _maintenance_lock(state):
+            pass  # 与独立受控升级服务共享同一锁 inode。
         self.docker = docker or Docker()
         self.mutex = threading.Lock()
         with self.database() as db:
@@ -480,7 +552,7 @@ class Agent:
                 if previous["target_id"] != target or previous["action"] != action:
                     raise Refused("CONFLICT")
                 return previous
-            lock = (self.state / "maintenance.lock").open("a+b")
+            lock = _maintenance_lock(self.state)
             try:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -503,6 +575,8 @@ class Agent:
 
     def handle(self, data):
         action, target, job_id = request(data)
+        if action in UPGRADE_KEYS:
+            return _upgrade_relay(data)
         if action == "release_context":
             return self.docker.release_context()
         if action == "job":
