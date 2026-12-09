@@ -1,5 +1,6 @@
 import { onBeforeUnmount, ref } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
+import { platform } from '@/platform'
 import { ApiError } from '@/api/http'
 
 export type SaveStatus = 'idle' | 'saving' | 'saved' | 'error'
@@ -14,12 +15,16 @@ export function useAutoSave(save: () => Promise<void>, idleMs = 1000) {
   const message = ref('')
   let timer: ReturnType<typeof setTimeout> | null = null
   let running = false
-  let again = false
+  let again = false, unmounted = false
+  let release: (() => void) | null = null
+  const hold = () => { release ??= platform.lifecycle.acquireBusyGuard('editing') }
+  const drop = () => { release?.(); release = null }
   let fadeTimer: ReturnType<typeof setTimeout> | null = null
 
   async function run() {
     timer = null
     if (running) { again = true; return }
+    hold()
     running = true
     status.value = 'saving'
     message.value = ''
@@ -34,14 +39,16 @@ export function useAutoSave(save: () => Promise<void>, idleMs = 1000) {
     } finally {
       running = false
       if (again) { again = false; void run() }
+      else if (!timer && (unmounted || status.value !== 'error')) drop()
     }
   }
   function schedule(delay = idleMs) {
+    hold()
     if (timer) clearTimeout(timer)
     timer = setTimeout(() => { void run() }, delay)
   }
   function flush() { if (timer) { clearTimeout(timer); void run() } }
   onBeforeRouteLeave(() => { flush() })
-  onBeforeUnmount(() => { flush(); if (fadeTimer) clearTimeout(fadeTimer) })
+  onBeforeUnmount(() => { unmounted = true; flush(); if (!running) drop(); if (fadeTimer) clearTimeout(fadeTimer) })
   return { status, message, schedule, retry: () => run(), flush }
 }

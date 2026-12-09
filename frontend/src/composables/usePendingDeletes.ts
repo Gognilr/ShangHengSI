@@ -1,5 +1,6 @@
 import { onBeforeUnmount, onMounted } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
+import { platform } from '@/platform'
 import { dismissToast, toast } from '@/utils/toast'
 
 const UNDO_MS = 5000
@@ -7,6 +8,7 @@ const UNDO_MS = 5000
 interface Pending {
   run: (opts: { keepalive: boolean }) => Promise<unknown>
   onError?: (error: unknown) => void
+  release: () => void
   timer: ReturnType<typeof setTimeout>
 }
 
@@ -18,18 +20,19 @@ interface Pending {
 export function usePendingDeletes() {
   const pending = new Map<string, Pending>()
 
-  function execute(key: string, keepalive = false): Promise<void> {
+  async function execute(key: string, keepalive = false): Promise<void> {
     const item = pending.get(key)
-    if (!item) return Promise.resolve()
+    if (!item) return
     pending.delete(key)
     clearTimeout(item.timer)
-    return item.run({ keepalive }).then(() => undefined, (e) => item.onError?.(e))
+    try { await item.run({ keepalive }) } catch (e) { item.onError?.(e) } finally { item.release() }
   }
 
   function schedule(key: string, run: Pending['run'], options: { label: string; onUndo: () => void; onError?: (e: unknown) => void }) {
-    for (const other of [...pending.keys()]) execute(other)
+    const release = platform.lifecycle.acquireBusyGuard('editing')
+    for (const other of [...pending.keys()]) void execute(other)
     const timer = setTimeout(() => execute(key), UNDO_MS)
-    pending.set(key, { run, onError: options.onError, timer })
+    pending.set(key, { run, onError: options.onError, timer, release })
     toast(options.label, {
       duration: UNDO_MS,
       action: {
@@ -40,7 +43,7 @@ export function usePendingDeletes() {
           clearTimeout(item.timer)
           pending.delete(key)
           dismissToast()
-          options.onUndo()
+          try { options.onUndo() } finally { item.release() }
         },
       },
     })
