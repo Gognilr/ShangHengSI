@@ -72,6 +72,19 @@ def _store():
         raise _error(503,"OPS_UPDATE_STAGE_UNSAFE") from None
     try:
         s=os.fstat(d)
+        root=STAGING_DIR.resolve()
+        cfg=get_settings()
+        # 即使卷挂错，也不把业务/备份/在途目录当暂存区使用。目录 FD 始终固定。
+        for path in (cfg.files_dir,cfg.temp_files_dir,cfg.backup_dir,cfg.convert_spool_dir,cfg.invoice_mem_dir,TRUST_DIR):
+            protected=Path(path).resolve()
+            if root==protected or root in protected.parents or protected in root.parents:
+                raise _error(503,"OPS_UPDATE_STAGE_UNSAFE")
+            try:
+                other=protected.stat()
+            except FileNotFoundError:
+                continue
+            if (s.st_dev,s.st_ino)==(other.st_dev,other.st_ino):
+                raise _error(503,"OPS_UPDATE_STAGE_UNSAFE")
         if s.st_uid != os.geteuid() or s.st_mode & 0o077:
             raise _error(503,"OPS_UPDATE_STAGE_UNSAFE")
         try:
@@ -331,8 +344,19 @@ def preflight(db,pid,user_id):
             raise _error(409,"OPS_UPDATE_INCOMPLETE")
         # 每次从同一文件描述符、重新用仓外固定公钥校验；从不信任浏览器摘要或上次的结果。
         with _open(d,pid+".pkg",os.O_RDONLY) as fd, os.fdopen(os.dup(fd),"rb") as source:
-            info=_release(verify_archive,source,m["signature"].encode("utf-8"),public_key_pem=_public_key(),
-                          expected_digest=m["sha256"],expected_size=m["expected_bytes"])
+            pin=_public_key()
+            # 在解析压缩流前核对实际字节，拒绝把任意未签名输入送入 tar/gzip。
+            actual=hashlib.sha256()
+            size=0
+            while block:=source.read(1024**2):
+                size+=len(block)
+                if size>m["expected_bytes"]: raise _error(422,"ARCHIVE_DIGEST")
+                actual.update(block)
+            if size!=m["expected_bytes"] or actual.hexdigest()!=m["sha256"]:
+                raise _error(422,"ARCHIVE_DIGEST")
+            source.seek(0)
+            info=_release(verify_archive,source,m["signature"].encode("utf-8"),public_key_pem=pin,
+                          expected_digest=actual.hexdigest(),expected_size=size)
         try:
             ctx=agent_client.call("release_context")
         except AppError:
