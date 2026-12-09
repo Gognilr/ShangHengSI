@@ -17,7 +17,7 @@ test('授权明确、丢回执只查询、Caddy人工继续与恢复证据',asyn
  const ctx=await browser.newContext({viewport:{width:1440,height:960},colorScheme:desktop?'dark':'light',
    reducedMotion:desktop?'reduce':'no-preference',serviceWorkers:'block'})
  const p=await ctx.newPage(),outside=[],errors=[],unknown=[],mode=desktop?'desktop-dark-xl':'web-light'
- const jobId='1000000000004000b000000000000007',target='3.9.1',asserted={snapshot_confirmed:true,window_confirmed:true,backup_confirmed:true,recovery_confirmed:true}
+ const jobId='1000000000004000b000000000000007',target=desktop?'3.9.1-rc2':'3.9.1',asserted={snapshot_confirmed:true,window_confirmed:true,backup_confirmed:true,recovery_confirmed:true}
  let gate=false,job=null,prepared=0,executed=0,continued=0,reprepared=0,queries=0
  const identity={job_id:jobId,package_id:id,sha256:digest,to_version:target,from_version:'3.9.0'}
  const prep=()=>({...identity,preview_token:'synthetic-token',expires_at:new Date(Date.now()+60000).toISOString(),caddy_review:true})
@@ -41,7 +41,7 @@ test('授权明确、丢回执只查询、Caddy人工继续与恢复证据',asyn
    else if(q===packages+'/'+id+'/preflight'&&method==='POST'){preflight++;const blocked=desktop
      const checks=['signature','archive','version','base_images','disk','backup','caddy','pve_snapshot','maintenance_window','recovery'].map((key,i)=>({
        id:key,state:i>=7?'manual':(blocked&&key==='caddy'?'blocked':'pass'),code:key==='caddy'&&blocked?'CADDY_REVIEW_REQUIRED':['SIGNATURE_VERIFIED','ARCHIVE_VERIFIED','VERSION_NEWER','BASE_IMAGES_VERIFIED','DISK_SUFFICIENT','BACKUP_VERIFIED','CADDY_UNCHANGED','PVE_SNAPSHOT_REQUIRED','WINDOW_CONFIRMATION_REQUIRED','SSH_RECOVERY_GUIDE'][i]}))
-     body={package_id:id,version:'3.9.1',base_version:'3.9.0',sha256:digest,state:blocked?'blocked':'manual_review',remote_execution:false,checks,checked_at:when}}
+     body={package_id:id,version:target,base_version:'3.9.0',sha256:digest,state:blocked?'blocked':'manual_review',remote_execution:false,checks,checked_at:when}}
    else if(q===api+'/updates/capability'&&method==='GET')body={available:gate}
    else if(q===api+'/updates/jobs'&&method==='GET')body={items:job?[job]:[]}
    else if(q===packages+'/'+id+'/prepare'&&method==='POST'){assert.deepEqual(req.postDataJSON(),asserted);prepared++;body=prep()}

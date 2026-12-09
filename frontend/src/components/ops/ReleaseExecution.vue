@@ -28,7 +28,7 @@ const rechecks=[
 ] as const
 const uid=(v:unknown):v is string=>typeof v==='string'&&/^[a-f0-9]{32}$/.test(v)
 const sha=(v:unknown):v is string=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v)
-const version=(v:unknown):v is string=>typeof v==='string'&&/^\d{1,5}(?:\.\d{1,5}){2}$/.test(v)
+const version=(v:unknown):v is string=>typeof v==='string'&&/^(?:0|[1-9]\d{0,7})(?:\.(?:0|[1-9]\d{0,7})){2}(?:-rc[1-9]\d{0,7})?$/.test(v)
 function ident(v:UpdateJob|UpdatePreparation){return !!v&&uid(v.job_id)&&uid(v.package_id)&&sha(v.sha256)&&version(v.to_version)&&version(v.from_version)}
 const stateCodes:Record<UpdateJob['state'],string[]>={
   unconfirmed:['PENDING_CONFIRMATION','UNAVAILABLE'],queued:['QUEUED'],running:['RUNNING'],manual_caddy:['MANUAL_CADDY'],
@@ -177,7 +177,7 @@ onBeforeUnmount(()=>{alive=false;++seq;++readSeq;++listSeq;clearTimeout(timer);c
         <p>当前版本 <b>{{preview.from_version}}</b> → 目标版本 <b>{{preview.to_version}}</b>。宿主将重新检查前置条件，在维护锁内执行；网页或桌面端可能短暂断线。</p>
         <p v-if="preview.caddy_review">配置有差异，将暂停交由人工通过 SSH 核对。没有自动覆盖或回滚。</p>
         <p>包 SHA-256：<code>{{preview.sha256}}</code><br>二次确认截至 {{formatDateTime(preview.expires_at)}}（北京时间）。</p>
-        <label class="version">输入目标版本号以确认<el-input v-model="entered" aria-label="目标版本号" autocomplete="off" :maxlength="20"/></label>
+        <label class="version">输入目标版本号以确认<el-input v-model="entered" aria-label="目标版本号" autocomplete="off" :maxlength="44"/></label>
       </template>
       <template #footer><el-button @click="clearPlan">取消</el-button><el-button type="primary" :disabled="processing||!preview||entered!==preview.to_version" @click="submit">{{continuation?'确认继续原任务':'确认提交升级'}}</el-button></template>
     </el-dialog>
