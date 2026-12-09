@@ -433,7 +433,7 @@ fn https_request_sink(
         // TLS 与固定来源验证完成后分块发送正文，不把文件编码进 JSON/Base64。
         for chunk in body_bytes.chunks(64 * 1024) {
             let mut sent = 0;
-            if WinHttpWriteData(request, chunk.as_ptr().cast(), chunk.len() as u32, &mut sent).is_err()
+            if WinHttpWriteData(request, Some(chunk.as_ptr().cast()), chunk.len() as u32, &mut sent).is_err()
                 || sent as usize != chunk.len() {
                 let _ = WinHttpCloseHandle(request);
                 let _ = WinHttpCloseHandle(connect);

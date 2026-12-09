@@ -4,7 +4,7 @@ use crate::config::EffectiveConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{path::Path, sync::Mutex, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{sync::Mutex, time::{Duration, SystemTime, UNIX_EPOCH}};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 
@@ -67,7 +67,11 @@ fn auth(app:&AppHandle,g:&mut Inner,interactive:bool)->Result<Auth,String>{
             (s,true)
         }
         Err(_)|Ok((500..=599,_))=> (cached.ok_or("公司服务器不可用，尚未建立设备绑定")?,false),
-        _=>{*g=Inner::default();return Err("设备会话或发票夹权限已失效".into())}
+        _=>{
+            // 已确认撤权时也清除同一设备凭据的离线授权提示，随后断网不得恢复旧权限。
+            queue::remember_owner(&state.local_data_dir,&key,&token,"revoked")?;
+            *g=Inner::default();return Err("设备会话或发票夹权限已失效".into())
+        }
     };
     if g.active.is_none(){
         let ns=digest(format!("{key}|{}",scope.server_instance_id));
@@ -130,7 +134,14 @@ pub async fn desktop_invoice_bind(app:AppHandle,window:WebviewWindow,owner_id:St
                     .title("重新授权发票夹").buttons(MessageDialogButtons::OkCancelCustom("继续提交".into(),"暂停".into())).blocking_show();
                 if !accepted{return Ok(status(&g,true))}
             }
+            let prime=if q.state().root.as_ref()!=Some(&root)||q.state().recursive!=recursive || q.state().watch.directory_digest().is_empty() {
+                let mut idx=watcher::WatchIndex::default();
+                // 当场冻结目录中已存在的观察集合，失败不建立绑定；稍后新复制的文件永远不是首次基线。
+                watcher::scan(&root,recursive,!q.state().baseline_bound&&q.state().previous_binding_id.is_none(),&mut idx,|_|Err("watch_retry_inventory".into()))?;
+                Some(idx)
+            }else{None};
             q.bind(root,recursive)?;
+            if let Some(idx)=prime{q.commit_scan(idx,&[],now())?}
             q.bind_device_for_submission(&a.scope.device_id)?;
             g.last.clear();
         }
@@ -159,15 +170,6 @@ fn api(a:&Auth, endpoint:FolderEndpoint,body:Option<&[u8]>,bind:Option<&str>,bou
         Ok((401|403,_))=>Err("restricted"),Ok((409,_))=>Err("stale_binding"),_=>Err("retrying")
     }
 }
-fn root_digest(root:&Path)->String {
-    #[cfg(windows)] {
-        use std::os::windows::ffi::OsStrExt;
-        let mut h=Sha256::new();
-        for c in root.as_os_str().encode_wide(){h.update(c.to_le_bytes())}
-        hex::encode(h.finalize())
-    }
-    #[cfg(not(windows))]{digest(root.to_string_lossy().as_bytes())}
-}
 fn safe_extension(s:&str)->bool {matches!(s,"pdf"|"ofd"|"xml"|"jpg"|"jpeg"|"png"|"zip")}
 fn send_one(a:&Auth,q:&mut Queue,id:&str)->Result<(),&'static str>{
     let Some(p)=q.next_ready(now()) else {return Ok(())};
@@ -192,7 +194,7 @@ fn poll_notices(app:&AppHandle,a:&Auth,q:&mut Queue,id:&str)->Result<(),&'static
     let ids=rows.iter().map(|x|x["id"].as_str().filter(|s|uuid_text(s)).ok_or("retrying")).collect::<Result<Vec<_>,_>>()?;
     if ids.is_empty(){return Ok(())}
     let marker=digest(ids.join("|"));
-    if q.state().notify_cursor.as_deref()!=Some(&marker){
+    if q.state().notify_cursor.as_deref()!=Some(marker.as_str()){
         let route=if ids.len()==1{format!("/invoice/folder?risk={}",ids[0])}else{"/invoice/folder".into()};
         let cb_app=app.clone();let scope=a.scope.clone();
         notify::invoice_toast(move || {
@@ -213,13 +215,15 @@ fn poll_notices(app:&AppHandle,a:&Auth,q:&mut Queue,id:&str)->Result<(),&'static
 fn cycle(app:&AppHandle,a:&Auth,q:&mut Queue)->Result<&'static str,&'static str>{
     let s=q.state();let Some(root)=s.root.clone() else{return Ok("unbound")};
     if !s.enabled{return Ok("paused")}
+    if s.watch.directory_digest().is_empty(){return Ok("scan_error")}
     if s.binding_device_id.as_deref()!=Some(a.scope.device_id.as_str()){return Ok("stale_binding")}
     let mut next=s.watch.clone();let rec=s.recursive;
     let baseline=!s.baseline_ready&&s.previous_binding_id.is_none();
+    let mut retrying=false;
     if a.online {
         if let Some(id)=s.binding_id.clone(){
-            send_one(a,q,&id)?;
-            poll_notices(app,a,q,&id)?;
+            match send_one(a,q,&id){Err("retrying")=>retrying=true,Err(e)=>return Err(e),Ok(())=>{}}
+            match poll_notices(app,a,q,&id){Err("retrying")=>retrying=true,Err(e)=>return Err(e),Ok(())=>{}}
         }
     }
     let mut items=Vec::new();let mut used=0usize;let mut capacity_blocked=false;
@@ -235,13 +239,14 @@ fn cycle(app:&AppHandle,a:&Auth,q:&mut Queue)->Result<&'static str,&'static str>
     if a.online && q.state().baseline_ready && !q.state().baseline_bound {
         let entries:Vec<_>=q.state().pending.iter().filter(|p|p.baseline).map(|p|json!({"instance_id":p.instance_id,
             "file_sha256":p.file_sha256,"directory_digest":p.directory_digest,"path_digest":p.path_digest})).collect();
-        let body=serde_json::to_vec(&json!({"root_digest":root_digest(&root),"entries":entries,
+        let body=serde_json::to_vec(&json!({"root_digest":q.state().watch.directory_digest(),"entries":entries,
             "previous_binding_id":q.state().previous_binding_id})).map_err(|_|"retrying")?;
         let res=api(a,FolderEndpoint::Bind,Some(&body),None,None)?;
         let id=res["binding_id"].as_str().filter(|s|uuid_text(s)).ok_or("retrying")?;
         q.confirm_baseline(id.into()).map_err(|_|"scan_error")?;
     }
     if !a.online {return Ok("offline")}
+    if retrying {return Ok("retrying")}
     if outcome.skipped>0||outcome.oversized>0{return Ok("scan_error")}
     if capacity_blocked{return Ok("queue_full")}
     Ok(if q.state().baseline_bound{"watching"}else{"baseline"})
