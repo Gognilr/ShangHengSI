@@ -174,6 +174,9 @@ def extract(work,info):
         package._scan(stream,member,cap=package.MAX_EXPANDED,max_entries=2048)
     for parent,dirs,files in os.walk(tmp,topdown=False):
         os.chmod(parent,0o755);syncdir(parent)
+    # 核对记录来源于已经独立验签的密封包；不能用人工审阅目录中的清单自证。
+    write_new(work/"manifest.digest",hashlib.sha256(small(tmp/"SHA256SUMS",1<<20)).hexdigest().encode())
+    write_new(work/"evidence.json",json.dumps(vars(info),sort_keys=True).encode())
     os.rename(tmp,dest);syncdir(work)
     return dest
 
@@ -204,6 +207,18 @@ def caddy(job):
 
 def gate(job):
     enabled()
+    work=ROOT/job["job_id"]
+    digest,size=package.verify_signature(small(work/"signature",4096),public_key_pem=pin())
+    check(digest==job["sha256"] and (work/"archive").stat().st_size==size)
+    manifest=small(work/"release"/"SHA256SUMS",1<<20)
+    check(hashlib.sha256(manifest).hexdigest().encode()==small(work/"manifest.digest",64))
+    listed={line.split("  ./",1)[1] for line in manifest.decode().splitlines()}
+    actual=set()
+    for f in (work/"release").rglob("*"):
+        st=f.lstat()
+        check(st.st_uid==0 and not st.st_mode & 0o022 and (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) and st.st_nlink==1))
+        if stat.S_ISREG(st.st_mode): actual.add(f.relative_to(work/"release").as_posix())
+    check(actual==listed|{"SHA256SUMS"})
     fp,pending,current,expected=caddy(job)
     ack=ROOT/job["job_id"]/"review.json"
     # 已经暂停过的任务，即便两侧现在相同，也必须取得这次审阅的宿主回执。
@@ -230,11 +245,14 @@ def deployed_paths(job):
                     with secure_open(dst): pass
 
 def quiesce(job):
-    gate(job)
+    # 在途备份可能耗时；停机前重读宿主磁盘/版本/镜像证据及当前信任锚。
+    info=package.ReleaseInfo(**json.loads(small(ROOT/job["job_id"]/"evidence.json",16384)))
+    context_check(job,info);gate(job);deployed_paths(job)
     docker=ops.Docker()
     inv=docker.inventory()
     check(all(inv[n][0] and inv[n][1]["state"]=="running" for n in ("db","worker","app")))
     with docker.idle(inv["db"][0]):
+        gate(job)
         # 竞态边界：db/jobs 写锁跨越 app + worker 停止；只停本部署已验证的两个实例。
         ops._run(["stop","--timeout","12",inv["app"][0],inv["worker"][0]],timeout=40)
         for k in ("app","worker"):
