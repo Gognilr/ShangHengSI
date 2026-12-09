@@ -68,6 +68,13 @@ docker run --rm --network "$net" --label "shsi.v39-z=$project" \
 rc=$?
 set -e
 printf '%s\n' "$rc" > "$out/pytest.exit"
+printf 'Raw pytest process exit (independently read): %s\n' "$(cat "$out/pytest.exit")"
+# Some fixture code sets umask 077. The job's disposable test container exits before
+# the unprivileged runner reads its XML; transfer only that exact regular file, never a directory tree.
+if [[ -f "$out/tests.xml" && ! -L "$out/tests.xml" ]]; then
+  sudo -n chown --no-dereference "$(id -u):$(id -g)" "$out/tests.xml"
+  chmod 0600 "$out/tests.xml"
+fi
 # Re-read receipt and fail the job if runner timed out, pytest never collected, or pytest returned nonzero.
 python3 - "$out" <<'PY'
 import pathlib, re, sys, xml.etree.ElementTree as ET
@@ -83,7 +90,14 @@ for case in root.iter("testcase"):
     if not status: continue
     base=case.get("classname","")+"::"+case.get("name","").split("[",1)[0]
     if not re.fullmatch(r"[a-zA-Z0-9_.:]{1,240}",base): base="redacted_test_name"
-    statuses.append(status+" "+base)
+    # Only safe exception type and source line; no raw test arguments or environment values.
+    node=next(n for n in case if n.tag==status)
+    etype=re.search(r"(?m)^E\s+([A-Za-z_][A-Za-z0-9_.]{0,80}(?:Error|Exception))\b",node.text or "")
+    frames=re.findall(r"(?m)^((?:tests|app)/[a-zA-Z0-9_./-]+\.py):([0-9]{1,6}):",node.text or "")
+    frames=[file+":"+line for file,line in frames if ".." not in file.split("/")][-3:]
+    label=status+" "+base+(" "+etype[1] if etype else "")+(" "+" ".join(frames) if frames else "")
+    statuses.append(label)
+    if status!="skipped": print(label)
 (p/"case-statuses.txt").write_text("\n".join(sorted(set(statuses)))+"\n")
 (p/"summary.txt").write_text("candidate="+(p/"candidate.sha").read_text()+"pytest_rc="+str(rc)+"\n"+str(a)+"\n")
 sys.exit(rc or int(a["tests"]<=a["skipped"] or a["errors"]!=0 or a["failures"]!=0))
