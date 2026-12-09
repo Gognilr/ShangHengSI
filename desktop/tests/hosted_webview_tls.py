@@ -1,7 +1,7 @@
 """Only for an explicitly selected, disposable GitHub Windows VM. No external TLS endpoints.
 
 The application never receives a private key or adds a trust anchor. One synthetic OS-trust control
-is added to the runner account only; the private-company and foreign roots are never installed.
+is temporarily provisioned only on the explicitly authorized disposable runner; the private-company and foreign roots are never installed.
 """
 import contextlib
 import datetime as dt
@@ -43,12 +43,13 @@ def certificate(label, signing=None, *, hostname="localhost", expired=False):
     return key,builder.sign(key if ca else signing[0],hashes.SHA256())
 
 def windows_store(verb,arg):
-    # Explicit current-user store; never LocalMachine, never production, no private keys are imported.
-    return subprocess.run(["certutil.exe","-user",verb,"Root",str(arg)],capture_output=True,text=True,timeout=30)
+    # Standard administrator provisioning only on this disposable runner. Never import a private key.
+    return subprocess.run(["certutil.exe",verb,"Root",str(arg)],capture_output=True,text=True,timeout=30)
 
-def trust_count(thumb):
+def trust_count(thumb,store="LocalMachine"):
+    assert store in ("LocalMachine","CurrentUser")
     assert all(ch in "0123456789ABCDEF" for ch in thumb) and len(thumb)==40
-    cmd="@(Get-ChildItem Cert:\\CurrentUser\\Root | Where-Object Thumbprint -eq '"+thumb+"').Count"
+    cmd="@(Get-ChildItem Cert:\\"+store+"\\Root | Where-Object Thumbprint -eq '"+thumb+"').Count"
     return int(subprocess.check_output(["powershell.exe","-NoProfile","-NonInteractive","-Command",cmd],text=True,timeout=30).strip())
 
 def one(name,root,signer,dir,runner):
@@ -128,20 +129,24 @@ def main():
     system=certificate(label+"-os");company=certificate(label+"-company");other=certificate(label+"-other")
     # SHA-1 only selects a cert by Windows store thumbprint, not for verifying any signature.
     thumbs=[x[1].fingerprint(hashes.SHA1()).hex().upper() for x in (system,company,other)]
-    assert all(trust_count(t)==0 for t in thumbs)
+    assert all(trust_count(t,store)==0 for t in thumbs for store in ("CurrentUser","LocalMachine"))
     temp=Path(tempfile.mkdtemp(prefix="shsi-tls-",dir=os.environ["RUNNER_TEMP"]))
     try:
         os_pub=temp/"fixture-os.cer";os_pub.write_bytes(system[1].public_bytes(serialization.Encoding.DER))
         (temp/"company.pub.pem").write_bytes(company[1].public_bytes(serialization.Encoding.PEM))
         assert windows_store("-addstore",os_pub).returncode==0 and trust_count(thumbs[0])==1
+        failures=[]
         for name,signer in (("system",system),("company",company),("untrusted",other),("wrong-host",company),("expired",company)):
-            one(name,company,signer,temp,runner)
+            try: one(name,company,signer,temp,runner)
+            except (AssertionError,subprocess.SubprocessError,OSError) as exc:
+                failures.append(name+":"+str(exc)[:120]);print("FAIL case",name,type(exc).__name__,flush=True)
+        assert not failures,failures
     finally:
         if trust_count(thumbs[0]): assert windows_store("-delstore",thumbs[0]).returncode==0
-        assert all(trust_count(t)==0 for t in thumbs),"test root cleanup"
+        assert all(trust_count(t,store)==0 for t in thumbs for store in ("CurrentUser","LocalMachine")),"test root cleanup"
         # Child WebView2 may still briefly hold its disposable cache while shutting down.
         for key in temp.glob("key-*.pem"): key.unlink(missing_ok=True)
         shutil.rmtree(temp,ignore_errors=True)
-        print("PASS current-user test root removed; uninstalled private/foreign roots stayed absent",flush=True)
+        print("PASS disposable VM test root removed from LocalMachine; uninstalled private/foreign roots stayed absent",flush=True)
 
 if __name__=="__main__":main()
