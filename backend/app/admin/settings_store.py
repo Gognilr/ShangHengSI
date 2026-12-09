@@ -31,6 +31,7 @@ DEFAULTS: dict[str, Any] = {
     "review.send_ratios": False,
     "backup.time": "02:00",
     "backup.keep": 7,
+    "retention.temp_idle_hours": 24,
     "retention.original_days": 30,
     "retention.result_days": 365,
     "retention.outbound_days": 180,

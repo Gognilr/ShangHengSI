@@ -190,6 +190,7 @@ class RetentionSettings(BaseModel):
     outbound_days: int
     audit_days: int
     unfinished_days: int
+    temp_idle_hours: int = Field(default=24, ge=1, le=72, strict=True)
 
 
 @router.get("/settings/retention", response_model=RetentionSettings, dependencies=[Depends(_data)])
@@ -202,8 +203,9 @@ def get_retention(db: DbSession = Depends(get_db)) -> RetentionSettings:
 def put_retention(
     body: RetentionSettings, request: Request, admin: User = Depends(current_user), db: DbSession = Depends(get_db)
 ) -> RetentionSettings:
-    values = body.model_dump()
-    if any(value not in (0, 30, 90, 180, 365) for value in values.values()):
+    # 旧客户端不传临时区配置时保留已有值，不能隐式重置管理员设置。
+    values = body.model_dump(exclude_unset=True)
+    if any(value not in (0, 30, 90, 180, 365) for k, value in values.items() if k != "temp_idle_hours"):
         raise AppError(422, "VALIDATION_ERROR", "请为数据保留期选择 30、90、180、365 天或永久")
     if body.result_days != 0 and (body.original_days == 0 or body.original_days > body.result_days):
         raise AppError(422, "RETENTION_ORDER", "原件与原文的保留期不能长于审核结果")
@@ -220,7 +222,7 @@ def put_retention(
         audit.record(db, "setting_update", user_id=admin.id, target_type="setting", target_id="retention",
                      detail={"keys": changed or ["retention.review_pending"]}, ip=client_ip(request))
     db.commit()
-    return body
+    return get_retention(db)
 
 
 class RetentionForecast(BaseModel):

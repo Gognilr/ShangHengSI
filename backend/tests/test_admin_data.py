@@ -175,7 +175,8 @@ def test_records_latest_and_space(admin, dirs, db_sessionmaker):
 
 def test_retention_settings(admin, db_sessionmaker):
     c, csrf = admin
-    body = dict(original_days=30, result_days=365, outbound_days=180, audit_days=0, unfinished_days=30)
+    body = dict(original_days=30, result_days=365, outbound_days=180, audit_days=0, unfinished_days=30,
+                temp_idle_hours=24)
     assert c.get(A + "/settings/retention").json() == body
     body["original_days"] = 365
     assert c.put(A + "/settings/retention", json=body, headers=_hdr(csrf)).json() == body
@@ -186,6 +187,15 @@ def test_retention_settings(admin, db_sessionmaker):
     for bad in (-1, 3650, 3651, 45, "x", 1.5, None):
         assert c.put(A + "/settings/retention", json={**body, "original_days": bad}, headers=_hdr(csrf)).status_code == 422, bad
     assert c.put(A + "/settings/retention", json={}, headers=_hdr(csrf)).status_code == 422
+    for hours in (1, 72):
+        body["temp_idle_hours"] = hours
+        assert c.put(A + "/settings/retention", json=body, headers=_hdr(csrf)).json()["temp_idle_hours"] == hours
+    for bad in (0, 73, 1.5, True):
+        assert c.put(A + "/settings/retention", json={**body, "temp_idle_hours": bad},
+                     headers=_hdr(csrf)).status_code == 422
+    # 旧客户端只提交五项天数，不应改写已保存的 72 小时。
+    del body["temp_idle_hours"]
+    assert c.put(A + "/settings/retention", json=body, headers=_hdr(csrf)).json()["temp_idle_hours"] == 72
 
 
 @pytest.mark.parametrize("original,result", [(365, 90), (0, 365)])
@@ -204,7 +214,7 @@ def test_v2c_legacy_45_get_reject_and_confirm(admin, db_sessionmaker):
             settings_store.set_setting(db, "retention." + key, value, None)
         settings_store.set_setting(db, "retention.review_pending", True, None)
         db.commit()
-    assert c.get(A + "/settings/retention").json() == body
+    assert c.get(A + "/settings/retention").json() == {**body, "temp_idle_hours": 24}
     assert c.put(A + "/settings/retention", json=body, headers=_hdr(csrf)).status_code == 422
     assert any(a["code"] == "RETENTION_REVIEW" for a in c.get(f"{API_PREFIX}/auth/me").json()["alerts"])
     body["original_days"] = 30
