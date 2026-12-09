@@ -16,6 +16,7 @@ pub mod session;
 pub mod single_instance;
 pub mod tray;
 pub mod update;
+mod update_gate;
 
 use crate::cert::CertPreview;
 use crate::config::{

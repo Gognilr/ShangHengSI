@@ -178,6 +178,36 @@ impl Queue {
 
     pub fn state(&self) -> &QueueState { &self.state }
 
+
+    /// 所有正常写入都已 fsync + 同卷原子替换；停机点再校验加密清单、每个待投递快照，并写回读验。
+    /// 不清队列、不改观察时间，不把未提交的数据伪报为已提交；磁盘已损坏时不覆盖原证据。
+    pub(crate) fn checkpoint_for_update(&mut self)->Result<(),String>{
+        self.validate()?;
+        let path=self.dir.join("queue.dpapi");
+        let current=serde_json::to_value(&self.state).map_err(|_|BAD_STATE)?;
+        let check_disk=||->Result<(),String>{
+            let clear=open_sealed(&tag(&self.scope,"manifest"),&bounded(&path,MAX_INDEX+OVERHEAD)?)?;
+            let on_disk:serde_json::Value=serde_json::from_slice(&clear).map_err(|_|BAD_STATE)?;
+            if on_disk!=current{return Err(BAD_STATE.into())}
+            Ok(())
+        };
+        match fs::metadata(&path){
+            Ok(_) => check_disk()?,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound &&
+                serde_json::to_value(QueueState::default()).map_err(|_|BAD_STATE)?==current=>{
+                for entry in fs::read_dir(&self.dir).map_err(|_|BAD_STATE)? {
+                    if entry.map_err(|_|BAD_STATE)?.file_name().to_string_lossy().ends_with(".bin"){return Err(BAD_STATE.into())}
+                }
+            }
+            Err(_)=>return Err(BAD_STATE.into())
+        }
+        for item in &self.state.pending {self.bytes(item)?;}
+        let encoding=serde_json::to_vec(&self.state).map_err(|_|BAD_STATE)?;
+        let cipher=seal(&tag(&self.scope,"manifest"),&encoding)?;
+        atomic_cipher(&path,&cipher)?;
+        check_disk()
+    }
+
     pub fn remaining_capacity(&self) -> (usize, usize) {
         let used = self.state.pending.iter().map(|p| p.size).sum::<u64>();
         (MAX_PENDING.saturating_sub(self.state.pending.len()), MAX_BYTES.saturating_sub(used) as usize)
@@ -452,7 +482,11 @@ mod tests {
         q.finish_baseline_scan().unwrap();
         assert!(q.next_ready(10).is_none());
         let pending = q.state.pending[0].clone();
-        let cipher = fs::read(q.blob_path(&pending.blob).unwrap()).unwrap();
+        q.checkpoint_for_update().unwrap();
+        let blob=q.blob_path(&pending.blob).unwrap();let cipher=fs::read(&blob).unwrap();
+        fs::write(&blob,b"corrupt-synthetic-pending").unwrap();
+        assert!(q.checkpoint_for_update().is_err());assert_eq!(q.state.pending.len(),1);
+        fs::write(&blob,&cipher).unwrap();q.checkpoint_for_update().unwrap();
         assert!(!cipher.windows(item.data.len()).any(|w| w == item.data));
         assert_eq!(q.bytes(&pending).unwrap(), item.data);
         // 模拟上次进程退出后留下的未被清单引用的快照。

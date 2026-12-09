@@ -110,6 +110,13 @@ impl LifecycleController {
         self.inner.0.lock().map(|g| g.guards.len()).unwrap_or(0)
     }
 
+    /// 仅在运行中的主窗口已确认空闲且活动守卫集合确实为空时提交安装；中毒/争用均推迟。
+    pub(crate) fn while_update_idle<T>(&self,proceed:impl FnOnce()->Result<T,String>)->Result<T,String>{
+        let g=self.inner.0.try_lock().map_err(|_|crate::update_gate::DEFER)?;
+        if g.phase!=LifecyclePhase::Active || !g.guards.is_empty(){return Err(crate::update_gate::DEFER.into())}
+        let out=proceed();drop(g);out
+    }
+
     pub fn idle_destroy_after(&self) -> Duration {
         self.idle_destroy_after
     }
@@ -400,6 +407,18 @@ mod tests {
         assert_eq!(ctrl.mark_active(), LifecyclePhase::Suspended);
         assert!(!ctrl.try_commit_destroy(epoch));
         assert_eq!(ctrl.phase(), LifecyclePhase::Active);
+    }
+
+    #[test]
+    fn updater_refuses_every_activity_token_and_hidden_window(){
+        let ctrl=LifecycleController::new(Duration::from_secs(900));
+        for kind in ["recording","upload","download","editing"]{
+            ctrl.set_busy_guard("active-operation",kind,true);
+            assert!(ctrl.while_update_idle(||Ok(())).is_err());
+            ctrl.set_busy_guard("active-operation",kind,false);
+        }
+        assert!(ctrl.while_update_idle(||Ok(())).is_ok());
+        ctrl.enter_tray();assert!(ctrl.while_update_idle(||Ok(())).is_err());
     }
 
     #[test]
