@@ -29,6 +29,7 @@ function enqueue<T>(job: () => Promise<T>): Promise<T | undefined> {
 // V1 的无归属库不读也不迁移，新录音的分片和元信息同库按账号隔离。
 export function recordingStoreFor(ownerId: string) {
   return {
+    drain: () => chain, // Wait for the already enqueued last PCM write before releasing the desktop guard.
     supported: typeof indexedDB !== 'undefined',
     /** 开始新录音：清掉旧分片，写入元信息 */
     begin: (meta: RecordingMeta) => enqueue(async () => {

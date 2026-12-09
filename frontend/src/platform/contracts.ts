@@ -96,6 +96,8 @@ export interface PlatformUpdater {
 export type BusyGuardKind = 'recording' | 'upload' | 'download' | 'editing'
 
 export interface PlatformLifecycle {
+  /** Watch the native foreground update handshake; the Web adapter never installs listeners. */
+  watchUpdateGate(): () => void
   /** 注册前端活动忙态守卫（录音、上传、下载、确认页未保存编辑），返回幂等释放函数；活动期禁止挂起/销毁主窗口。 */
   acquireBusyGuard(kind: BusyGuardKind): () => void
   /** 向桌面端同步当前站内路由路径（仅驻留内存，用于长闲置销毁主窗口后点击托盘重建恢复）。 */

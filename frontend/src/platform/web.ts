@@ -73,6 +73,7 @@ export const webPlatform: PlatformAdapter = {
     },
   },
   lifecycle: {
+    watchUpdateGate: () => () => {},
     acquireBusyGuard() {
       return () => {}
     },

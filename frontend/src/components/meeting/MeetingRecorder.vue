@@ -3,7 +3,7 @@
 // 按下声纹带中间的大按钮即开始录音（用系统默认麦克风，首次会请求权限）；
 // 录音中显示实时声波与大号计时，可暂停、打点、填主题与参会人；
 // 分片实时写入浏览器本地存储（IndexedDB），刷新后可恢复；不做实时转写。
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { ElMessageBox } from 'element-plus'
 import { Flag, Mic, Pause, Play, RotateCcw, Square, Trash2, X } from '@lucide/vue'
@@ -35,14 +35,10 @@ const elapsed = computed(() => stamp(seconds.value * 1000))
 const live = computed(() => state.value === 'recording' || state.value === 'paused')
 // 桌面端录音忙态守卫（V39-A-04 / V39Q-18）：录音或暂停期间禁止挂起/销毁 WebView2
 let releaseRecordingGuard: (() => void) | null = null
-watch(live, (active) => {
-  if (active && !releaseRecordingGuard) {
-    releaseRecordingGuard = platform.lifecycle.acquireBusyGuard('recording')
-  } else if (!active && releaseRecordingGuard) {
-    releaseRecordingGuard()
-    releaseRecordingGuard = null
-  }
-})
+function dropRecordingGuard() {
+  const done = releaseRecordingGuard; releaseRecordingGuard = null
+  if (done) void recordingStore.drain().finally(done)
+}
 const savedText = computed(() => saved.value ? `${stamp(saved.value.samples / RATE * 1000)}（${new Date(saved.value.startedAt).toLocaleString('zh-CN', { hour12: false })} 开始）` : '')
 
 function describe(e: unknown): string {
@@ -111,9 +107,13 @@ async function begin() {
   if (!secure) { error.value = 'https'; return }
   if (!supported) { error.value = '当前浏览器不支持录音，请使用最新版 Edge 或 Chrome'; return }
   opening.value = true
-  try { await openMic(); start() }
+  try {
+    releaseRecordingGuard = platform.lifecycle.acquireBusyGuard('recording')
+    await openMic()
+    if (mounted && stream) start()
+  }
   catch (e) { error.value = describe(e); state.value = 'idle'; closeMic() }
-  finally { opening.value = false }
+  finally { opening.value = false; if (!live.value) dropRecordingGuard() }
 }
 
 // ---- 录音 ----
@@ -157,12 +157,14 @@ async function stop() {
   saved.value = info
   if (total) emit('recorded', { ownerId, startedAt: info.startedAt, file: new File([wav(parts, total)], fileName(info.startedAt), { type: 'audio/wav' }), marks: info.marks, topic: info.topic, participants: info.participants })
   else await settle(true, info.startedAt)
+  dropRecordingGuard()
 }
 async function discard() {
   try { await ElMessageBox.confirm('放弃后这段录音无法找回。', '放弃录音', { type: 'warning', confirmButtonText: '放弃', cancelButtonText: '继续录音' }) } catch { return }
   closeMic(); state.value = 'idle'; chunks = []; pending = []; samples = 0
   window.removeEventListener('beforeunload', guard)
   await settle(true, startedAt)
+  dropRecordingGuard()
 }
 
 // ---- 防丢：上传成功后清除；失败或刷新后可从本机存储恢复再传 ----
@@ -197,8 +199,8 @@ onBeforeUnmount(() => {
   mounted = false
   clearTimeout(metaTimer)
   if (live.value) { flush(); void recordingStore.saveMeta(meta()) }
-  releaseRecordingGuard?.()
-  releaseRecordingGuard = null
+  // An unanswered permission prompt still owns the guard; begin() releases on settlement.
+  if (!opening.value) dropRecordingGuard()
   closeMic()
   window.removeEventListener('beforeunload', guard)
 })

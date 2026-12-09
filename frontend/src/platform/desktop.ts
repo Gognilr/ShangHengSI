@@ -44,27 +44,89 @@ async function invokeDesktop<T>(
 }
 
 let busyGuardSeq = 0
+const busyTokens = new Set<string>()
+let freezeNonce: string | null = null
 
 function acquireDesktopBusyGuard(kind: BusyGuardKind): () => void {
+  if (freezeNonce) throw new Error('客户端正在准备更新，请稍后重试')
   const token = `${kind}-${++busyGuardSeq}-${Date.now().toString(36)}`
+  busyTokens.add(token) // JS is authoritative even while native guard IPC is still in flight.
   let released = false
   void invokeDesktop<number>('desktop_set_busy_guard', { token, kind, active: true }).catch(() => {})
   return () => {
     if (released) return
     released = true
+    busyTokens.delete(token)
     void invokeDesktop<number>('desktop_set_busy_guard', { token, kind, active: false }).catch(() => {})
   }
 }
 
-function listenEvent(name: string, handler: (payload: unknown) => void): () => void {
+function listenEvent(name: string, handler: (payload: unknown) => void, ready?: () => void): () => void {
   const ipc = getTauriInternals()
   if (!ipc?.transformCallback) return () => {}
   let disposed = false, eventId: number | null = null
   const cb = ipc.transformCallback((event: unknown) => { if (!disposed) handler((event as { payload?: unknown })?.payload) })
   const off = (id: number) => void ipc.invoke('plugin:event|unlisten', { event: name, eventId: id }).catch(() => {})
   void ipc.invoke<number>('plugin:event|listen', { event: name, target: { kind: 'Any' }, handler: cb })
-    .then(id => { if (disposed) off(id); else eventId = id }).catch(() => {})
+    .then(id => { if (disposed) off(id); else { eventId = id; ready?.() } }).catch(() => {})
   return () => { disposed = true; if (eventId !== null) off(eventId) }
+}
+
+/** A positive ACK is a lease: never start work or replay a stale request while native checks the queue. */
+function listenForUpdateGate(): () => void {
+  const body = document.body
+  const changed = new WeakSet<Element>(), emptyAtFocus = new WeakSet<Element>()
+  const finalNonces = new Set<string>() // bounded; nonce values are not data or credentials
+  let focus: HTMLElement | null = null, stopAsk: (() => void) | undefined
+  const valid = (n: unknown): n is string => typeof n === 'string' && /^[a-f0-9]{32}$/.test(n)
+  const selector = 'textarea,input:not([type]),input:is([type=text],[type=search],[type=password],[type=email],[type=number],[type=url],[type=tel],[type=file]),[contenteditable=true],[contenteditable=plaintext-only]'
+  const empty = (el: Element) => el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? !el.value : !el.textContent
+  const capture = (e: Event) => {
+    if (freezeNonce) { e.preventDefault(); e.stopImmediatePropagation(); return }
+    const el = e.target instanceof Element ? e.target.closest(selector) : null
+    if (!el) return
+    if (e.type === 'focusin' && !changed.has(el)) {
+      if (empty(el)) emptyAtFocus.add(el); else emptyAtFocus.delete(el)
+    } else if (e.type === 'input' || e.type === 'change') {
+      // No copy of field text is retained. An ambiguous, still-open edit defers until its view closes.
+      if (empty(el) && emptyAtFocus.has(el)) changed.delete(el); else changed.add(el)
+    }
+  }
+  const events = ['focusin','input','change','beforeinput','keydown','keyup','pointerdown','pointerup','click','paste','cut','drop','submit','compositionstart']
+  for (const name of events) window.addEventListener(name, capture, true)
+  const forget = (n: string) => {
+    finalNonces.add(n)
+    if (finalNonces.size > 32) finalNonces.delete(finalNonces.values().next().value!)
+  }
+  const release = (n: unknown) => {
+    if (!valid(n)) return
+    forget(n)
+    if (freezeNonce !== n) return
+    freezeNonce = null
+    body.inert = false
+    if (focus?.isConnected) focus.focus({preventScroll:true})
+    focus = null
+  }
+  // Resume must be registered before accepting a lease (including partially unavailable runtimes).
+  const stopResume = listenEvent('desktop:update-resume', release, () => {
+    stopAsk = listenEvent('desktop:update-quiesce', n => {
+      if (!valid(n) || n === freezeNonce || finalNonces.has(n)) return
+      const ready = !freezeNonce && busyTokens.size === 0 && document.visibilityState === 'visible'
+        && document.hasFocus() && !body.inert && !document.querySelector('dialog[open]')
+        && !Array.from(body.querySelectorAll(selector)).some(el => changed.has(el))
+      if (ready) {
+        focus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+        freezeNonce = n
+        body.inert = true // Includes overlays teleported outside #app.
+      } else forget(n)
+      void invokeDesktop<void>('desktop_update_ack', { nonce:n, ready }).catch(() => release(n))
+    })
+  })
+  return () => {
+    stopAsk?.(); stopResume()
+    if (freezeNonce) release(freezeNonce)
+    for (const name of events) window.removeEventListener(name, capture, true)
+  }
 }
 
 /** 商衡正式桌面客户端（Tauri 2 同源 WebView2）平台适配实现。 */
@@ -204,6 +266,7 @@ export const desktopPlatform: PlatformAdapter = {
   },
   lifecycle: {
     acquireBusyGuard: acquireDesktopBusyGuard,
+    watchUpdateGate: listenForUpdateGate,
     reportRoute(route: string) {
       if (!route || !route.startsWith('/') || route.startsWith('/login')) return
       void invokeDesktop<void>('desktop_report_route', { route }).catch(() => {})

@@ -12,6 +12,7 @@ const auth = useAuthStore()
 const router = useRouter()
 
 // 桌面通知点击跳转（V39-A-02）与最近站内路由同步（V39-A-04 长闲置销毁后重建恢复）
+let stopUpdateGate: (() => void) | undefined
 let stopNotifyNav: (() => void) | null = null
 let stopRouteSync: (() => void) | null = null
 let stopInvoiceWake: (() => void) | null = null, stopInvoiceAuth: (() => void) | null = null
@@ -31,6 +32,7 @@ async function takeInvoiceNotice() {
 }
 onMounted(() => {
   if (platform.isDesktop) {
+    stopUpdateGate = platform.lifecycle.watchUpdateGate()
     stopInvoiceWake = platform.invoiceFolder.onWake(() => void takeInvoiceNotice())
     stopInvoiceAuth = watch(() => [auth.user?.id, auth.mustChangePassword, auth.can('use.invoice_folder', 'content.invoice_audit')], () => void takeInvoiceNotice(), { immediate: true })
   }
@@ -50,6 +52,7 @@ onMounted(() => {
   }
 })
 onBeforeUnmount(() => {
+  stopUpdateGate?.()
   active = false; stopInvoiceWake?.(); stopInvoiceAuth?.()
   stopNotifyNav?.()
   stopNotifyNav = null

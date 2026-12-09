@@ -11,6 +11,7 @@ import { ElMessageBox } from 'element-plus'
 import { ArrowLeft, ChevronRight, Ellipsis, Mic, Sparkles, UploadCloud } from '@lucide/vue'
 import { assistantApi, confirmationTask, type Message, type Session, type SessionItem } from '@/api/assistant'
 import { modelsApi, type AvailableModel } from '@/api/models'
+import { platform } from '@/platform'
 import { ApiError } from '@/api/http'
 import NotFound from '@/views/NotFound.vue'
 import { saveBlob } from '@/utils/save'
@@ -103,6 +104,7 @@ async function upload(files: File[], recorded?: Recorded) {
   const ext = file.name.split('.').pop()?.toLowerCase() ?? ''
   if (!AUDIO.split(',').includes('.' + ext)) { error.value = '请选择会议录音（mp3、m4a、wav、amr、aac、mp4）'; return }
   if (file.size > 500 * 1024 * 1024) { error.value = '录音单个不能超过 500 MB'; return }
+  const finish = platform.lifecycle.acquireBusyGuard('upload')
   error.value = ''; uploading.value = 0
   try {
     const target = session.value?.id ?? (await assistantApi.create('meeting')).id
@@ -121,7 +123,7 @@ async function upload(files: File[], recorded?: Recorded) {
     if (!active()) return
     error.value = failure(e)
     if (recorded) await currentRecorder?.settle(false, recorded.startedAt)
-  } finally { if (active()) uploading.value = null }
+  } finally { finish(); if (active()) uploading.value = null }
 }
 function picked(event: Event) { const input = event.target as HTMLInputElement, files = Array.from(input.files ?? []); input.value = ''; void upload(files) }
 function drop(event: DragEvent) { dragging.value = false; void upload(Array.from(event.dataTransfer?.files ?? [])) }
