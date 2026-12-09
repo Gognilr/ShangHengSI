@@ -8,7 +8,7 @@ from uuid import UUID
 
 import pytest
 from docx import Document
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, text, update
 
 from app.backup import retention
 from app.config import get_settings
@@ -94,7 +94,8 @@ def _expire(sm, fid):
 
 
 def _cleanup(sm):
-    with sm.begin() as db:
+    with sm() as db:
+        db.execute(text("SET LOCAL lock_timeout = '3s'"))
         return retention.cleanup_expired_temp(db)
 
 
@@ -122,7 +123,9 @@ def test_expiry_lock_jobs_and_same_bytes_restore_only_temporary_lease(
                        severity="medium",locs=["F1-P1"],missing=False,cite_status="verified",
                        problem="合成问题",suggestion="合成建议",handling_status="pending"))
         t.latest_run_id = rid
-        t.status = "reviewed"
+        t.status = "active"  # 工作台会话出完审核结果后仍是 active。
+        db.get(TaskFile, fid).confirmed_at = utcnow()
+        run.file_ids = [str(fid)]
         assert db.scalar(select(func.count()).select_from(DocNode).where(DocNode.file_id == fid)) > 0
     # 对这个已解析的真实文件执行“非下载”轮询：不能以读取会话/节点延长暂存。
     _expire(sm, fid)
@@ -169,6 +172,15 @@ def test_expiry_lock_jobs_and_same_bytes_restore_only_temporary_lease(
     # 同一份字节从 Web 补传后，本次导出恢复；不会写进长保留卷。
     assert web.get(f"/api/v1/runs/{rid}/annotated?file_seq=1").is_success
     assert not any(p.is_file() for p in durable.rglob("*"))
+    # 显式选择新稿才建立下一稿；不同 SHA 不能替换原来的结果或身份。
+    updated = _doc("合成新稿：在十四日内验收。")
+    draft = web.post(src+"/new-local-draft", content=updated, headers={**heads,"X-File-Name":"new-draft.docx"})
+    assert draft.is_success, draft.text
+    with sm() as db:
+        new = db.get(TaskFile, UUID(draft.json()["file_id"]))
+        assert new.id != fid and new.prev_file_id == fid and new.storage_mode == "local"
+        assert new.sha256 == _sha(updated) and db.get(TaskFile,fid).sha256 == _sha(data)
+        assert db.get(ReviewRun,rid).file_ids == [str(fid)]
 
 
 def test_native_authority_and_actual_archive_splits_server_and_temporary_originals(
