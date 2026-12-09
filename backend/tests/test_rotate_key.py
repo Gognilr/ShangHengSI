@@ -180,6 +180,39 @@ def test_v2c07_metadata_includes_future_columns(rotation):
 
 
 
+def test_v39_live_temp_stream_rotation_and_disposable_missing_copy(db_engine, db_sessionmaker, make_user, tmp_path):
+    from app.db.models import TaskFile
+    from app.security import rotate
+
+    owner = make_user("cache_rotation")
+    long_dir, cache = tmp_path / "long", tmp_path / "cache"
+    long_dir.mkdir()
+    cache.mkdir()
+    primary, converted, gone = "1" * 32, "2" * 32, "3" * 32
+    old, new = crypto.get_master_key(), b"Z" * 32
+    for key in (primary, converted):
+        crypto.encrypt_stream(cache / key, [b"fictional-", b"stream"], key=old)
+    with db_sessionmaker() as db:
+        task = Task(owner_id=owner.id, title="临时卷轮换", stance="sales", source="outgoing",
+                    policy="local_only", status="completed_local")
+        db.add(task)
+        db.flush()
+        for seq, key, derivative in ((1, primary, converted), (2, gone, None)):
+            db.add(TaskFile(task_id=task.id, seq=seq, is_main=seq == 1, original_name="虚构.doc", ext="doc",
+                            size_bytes=16, sha256="0" * 64, storage_key=key, converted_storage_key=derivative,
+                            storage_mode="local"))
+        db.commit()
+    rotate.rotate_key(db_engine, long_dir, old, new, temp_files_dir=cache, batch_size=1)
+    rotate.verify_key(db_engine, long_dir, new)
+    for key in (primary, converted):
+        assert b"".join(crypto.decrypt_stream(cache / key, key=new)) == b"fictional-stream"
+    with db_sessionmaker() as db:
+        a, b = db.scalars(select(TaskFile).order_by(TaskFile.seq)).all()
+        assert a.temp_deleted_at is None and b.temp_deleted_at is not None
+        assert a.original_deleted_at is None and b.original_deleted_at is None
+    assert not list(long_dir.iterdir())
+
+
 def test_v39_invoice_lookup_after_rotation_and_index_verification(db_engine, tmp_path):
     from app.security import rotate
 

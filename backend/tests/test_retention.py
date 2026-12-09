@@ -32,6 +32,30 @@ def isolated_predictors(monkeypatch):
                         np.tile(np.eye(1, 1024, dtype=np.float32), (len(texts), 1)))
 
 
+def test_v39_orphan_cache_sweep_respects_uncommitted_publication(db_sessionmaker, tmp_path, monkeypatch):
+    import os
+    from app.config import get_settings
+    from sqlalchemy import text
+
+    cache = tmp_path / "disk-cache"
+    cache.mkdir()
+    monkeypatch.setenv("TEMP_FILES_DIR", str(cache))
+    get_settings.cache_clear()
+    now = utcnow()
+    old = (now - timedelta(hours=73)).timestamp()
+    candidate, writing, recent = cache / ("a" * 32), cache / ("b" * 32 + ".tmp"), cache / ("c" * 32)
+    for p in (candidate, writing, recent, cache / "unrelated"):
+        p.write_bytes(b"synthetic-ciphertext")
+    for p in (candidate, writing, cache / "unrelated"):
+        os.utime(p, (old, old))
+    with db_sessionmaker() as publisher, db_sessionmaker() as cleaner:
+        publisher.execute(text("SELECT pg_advisory_xact_lock_shared(1936289908, 3902)"))
+        assert retention.sweep_old_temp_orphans(cleaner, now) == 0 and candidate.exists()
+        publisher.rollback()
+        assert retention.sweep_old_temp_orphans(cleaner, now) == 2
+        assert set(cache.iterdir()) == {recent, cache / "unrelated"}
+
+
 def test_t44_11_original_layer_deletes_clause_vectors(alice, db_sessionmaker, ready_task, llm):
     from app.db.models import TaskClauseVector
     from sqlalchemy import func

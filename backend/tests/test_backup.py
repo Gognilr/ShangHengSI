@@ -111,6 +111,26 @@ def test_backup_success_layout_contents_and_record(env, db_sessionmaker, make_us
             (admin.id, "backup", str(rec.id), {"trigger": "manual", "status": "success"})]
 
 
+def test_v39_local_refs_never_become_backup_members(env, db_sessionmaker, make_user):
+    owner = make_user("temp_backup_owner")
+    # 模拟误放到长期卷中的同名副本；只按扫描目录、不看快照模式会误打进包。
+    local, converted = "c" * 32, "d" * 32
+    (env["files"] / local).write_bytes(b"fictional-cache-only")
+    with db_sessionmaker() as db:
+        task = Task(owner_id=owner.id, title="虚构临时保留", stance="sales", source="outgoing",
+                    policy="local_only", status="completed_local")
+        db.add(task)
+        db.flush()
+        db.add(TaskFile(task_id=task.id, seq=1, is_main=True, original_name="虚构.doc", ext="doc",
+                        size_bytes=7, sha256="0" * 64, storage_key=local, converted_storage_key=converted,
+                        storage_mode="local", temp_last_used_at=T0, temp_expires_at=T0 + timedelta(hours=24)))
+        db.commit()
+    result = _run(db_sessionmaker)
+    assert result.status == "success"  # 临时转换件不存在，不是持久化引用缺失。
+    with tarfile.open(fileobj=io.BytesIO(_decrypt(env["backup"] / result.file_name))) as archive:
+        assert set(archive.getnames()) == {"manifest.json", "db.dump", f"files/{KEY_A}", f"files/{KEY_B}"}
+
+
 # ---------------------------------------------------------------- 失败
 
 
