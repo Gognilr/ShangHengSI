@@ -25,6 +25,9 @@ DEVICE_TOKEN_PATHS = frozenset({
     "/api/v1/auth/device/resume",
     "/api/v1/auth/device/ping",
     "/api/v1/auth/device/logout",
+    "/api/v1/invoice-folder/device/bind",
+    "/api/v1/invoice-folder/device/ingest",
+    "/api/v1/invoice-folder/device/notifications/ack",
 })
 
 

@@ -1,23 +1,25 @@
 """发票夹独立入站与授权证据接口。原文件只在受限内存中解析。"""
 from threading import BoundedSemaphore
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import ValidationError
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from app.db.base import utcnow
-from app.db.models import DeviceSession, User
+from app.db.models import DeviceSession, InvoiceRiskEvent, User
 from app.db.session import get_db
-from app.invoice_folder import service
+from app.invoice_folder import device, service
 from app.invoice_folder.schemas import MAX_BYTES, MAX_FILES, Manifest, VerifyRequest
 from app.invoice_oa.state import folder_coverage
 from app.security.sessions import AuthContext, require_auth
-from app.security.errors import AppError
-from app.security.permissions import require
+from app.security.errors import AppError, NotFoundError
+from app.security.permissions import require, user_permissions
 
 router = APIRouter(prefix="/invoice-folder")
 _folder, _audit = require("use.invoice_folder"), require("content.invoice_audit")
@@ -90,24 +92,24 @@ async def ingest(request: Request, response: Response, user: User = Depends(_fol
 
 
 @router.get("/sources")
-def sources(response: Response, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
+def sources(response: Response, parse_failed: bool = False, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
             user: User = Depends(_folder), db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
-    return service.my_sources(db, user.id, offset=offset, limit=limit)
+    return service.my_sources(db, user.id, offset=offset, limit=limit, parse_failed=parse_failed)
 
 
 @router.get("/risks")
-def risks(response: Response, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
+def risks(response: Response, status: Literal["open", "verified"] | None = None, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
           user: User = Depends(_folder), db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
-    return service.list_events(db, user.id, offset=offset, limit=limit)
+    return service.list_events(db, user.id, offset=offset, limit=limit, status=status)
 
 
 @router.get("/audit/risks")
-def audit_risks(response: Response, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
+def audit_risks(response: Response, status: Literal["open", "verified"] | None = None, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
                 user: User = Depends(_audit), db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
-    return service.list_events(db, None, offset=offset, limit=limit)
+    return service.list_events(db, None, offset=offset, limit=limit, status=status)
 
 
 @router.post("/audit/risks/{event_id}/verify")
@@ -122,3 +124,30 @@ def coverage(response: Response, user: User = Depends(require("use.invoice_folde
              db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
     return folder_coverage(db)
+
+
+_either = require("use.invoice_folder", "content.invoice_audit")
+
+
+@router.get("/pending")
+def pending(response: Response, user: User = Depends(_either), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    audit = "content.invoice_audit" in user_permissions(db, user.id)
+    q = service.visible_events(None if audit else user.id).where(InvoiceRiskEvent.status == "open")
+    first = db.scalar(q.with_only_columns(InvoiceRiskEvent.id)
+                      .order_by(InvoiceRiskEvent.created_at.desc(), InvoiceRiskEvent.id).limit(1))
+    return {"count": db.scalar(select(func.count()).select_from(q.subquery())),
+            "first_event_id": str(first) if first else None}
+
+
+@router.get("/risks/{event_id}")
+def risk(event_id: UUID, response: Response, user: User = Depends(_either), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    audit = "content.invoice_audit" in user_permissions(db, user.id)
+    event = db.scalar(service.visible_events(None if audit else user.id).where(InvoiceRiskEvent.id == event_id))
+    if event is None:
+        raise NotFoundError("EVENT_NOT_FOUND", "风险事件不存在")
+    return service._event_view(db, event, audit=audit)
+
+
+device.register(router, _read, _slots)

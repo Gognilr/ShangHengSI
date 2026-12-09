@@ -18,9 +18,9 @@ from app.db.models import (
 )
 from app.invoice import intake, recognize
 from app.invoice.model import Invoice
-from app.invoice_folder import matcher
+from app.invoice_folder import archives, matcher
 from app.invoice_folder.identity import IdentityError, NormalizedIdentity, normalize_invoice
-from app.invoice_folder.schemas import FileObservation, Manifest
+from app.invoice_folder.schemas import MAX_BYTES, FileObservation, Manifest
 from app.security import crypto
 from app.security.errors import AppError, NotFoundError
 
@@ -92,6 +92,7 @@ class _Observation:
     meta: FileObservation | None = None
     attachment: InvoiceOAAttachment | None = None
     received_at: datetime | None = None
+    binding_key: str | None = None
 
 
 def _source(db, obs, identity, slot, parse_status):
@@ -99,11 +100,15 @@ def _source(db, obs, identity, slot, parse_status):
     # 监听器给新条目分配独立 UUID，同目录重命名与重投保留；不把同目录、同内容的两个副本混为一条。
     origin = (["oa", str(att.id)] if att else
               ["local", str(obs.owner_id), obs.device_id, meta.directory_digest, str(meta.instance_id)])
+    if obs.binding_key and meta:
+        # 受控监听器在重命名/移动时维持实例号；复制另分配，不因目录摘要变化再造收票。
+        origin = ["device", str(obs.owner_id), obs.binding_key, str(meta.instance_id)]
     key = _key("observation-v1", *origin, obs.file_sha256, str(identity.id) if identity else slot)
     obj = db.scalar(select(InvoiceSource).where(InvoiceSource.occurrence_key == key))
     if obj is not None:
         if meta:
-            obj.path_digest = meta.path_digest  # 同目录重命名的最新摘要
+            obj.path_digest = meta.path_digest  # 重命名后的最新位置摘要，不删除原事件
+            obj.directory_digest = meta.directory_digest
         return obj, False
     receipt = obs.received_at or datetime.now(UTC)
     obj = InvoiceSource(observed_at=(meta.observed_at if meta else None) or receipt, received_at=receipt,
@@ -287,7 +292,7 @@ def _record(db, obs, classified, scope):
 
 
 def ingest_local(db: Session, user, manifest: Manifest, files: list[tuple[str, bytes]], *,
-                 allow_baseline=False, observed_not_before: datetime | None = None) -> dict:
+                 allow_baseline=False, observed_not_before: datetime | None = None, binding_key: str | None = None) -> dict:
     """baseline 只供 I-04 服务端一次性授权绑定流程使用；普通请求绝不自行宣布历史基线。"""
     if any(m.is_baseline for m in manifest.files) and not allow_baseline:
         raise AppError(403, "BASELINE_NOT_AUTHORIZED", "未取得首次目录导入授权")
@@ -304,21 +309,31 @@ def ingest_local(db: Session, user, manifest: Manifest, files: list[tuple[str, b
         raise AppError(422, "MANIFEST_MISMATCH", "文件与观察清单不匹配")
     parsed = []
     budget = MAX_OCR_PAGES
+    remaining_bytes, remaining_entries = MAX_BYTES, archives.MAX_MEMBERS
     for (ext, data), meta in zip(files, manifest.files):
         if len(data) > intake.MAX_FILE_BYTES:
             raise AppError(413, "FILE_TOO_LARGE", "单个文件不能超过 20 MB")
         digest = hashlib.sha256(data).hexdigest()
         if digest != meta.file_sha256:
             raise AppError(409, "FILE_SHA256_MISMATCH", "文件已改变，请重新送检")
-        result = _parse(ext, data, budget)
-        budget = max(0, budget - result.ocr_pages)
-        parsed.append((_Observation(digest, user.id, manifest.device_id, meta, received_at=receipt), _classify(result)))
+        group = []
+        members = archives.expand(data, meta, remaining_bytes, remaining_entries) if ext == "zip" else [(ext, data, meta)]
+        for subext, body, observation in members:
+            remaining_entries -= 1
+            remaining_bytes -= len(body)
+            if remaining_bytes < 0 or remaining_entries < 0:
+                raise AppError(422, "UPLOAD_TOO_LARGE", "展开后的文件数量或大小超出收票限制")
+            result = _parse(subext, body, budget)
+            budget = max(0, budget - result.ocr_pages)
+            group.append((_Observation(observation.file_sha256, user.id, manifest.device_id, observation,
+                                       received_at=receipt, binding_key=binding_key), _classify(result)))
+        parsed.append(group)
     files.clear()
     _write_lock(db)
     scope = coverage(db)
     items, file_results = [], []
-    for i, (obs, res) in enumerate(parsed):
-        rows = _record(db, obs, res, scope)
+    for i, group in enumerate(parsed):
+        rows = [row for obs, res in group for row in _record(db, obs, res, scope)]
         states = {r["status"] for r in rows}
         # 一文件多票允许部分命中；其余页未识别时，整份文件决不能判通过。
         file_results.append({"file_index": i, "status": "risk" if "risk" in states else
@@ -391,7 +406,7 @@ def _event_view(db, event, *, audit):
     return view
 
 
-def list_events(db, owner_id, *, offset, limit):
+def visible_events(owner_id):
     # source_id 指向本次收票；跨报销单事件没有特定目标，只对自己曾收录该票的人可见。
     q = select(InvoiceRiskEvent)
     if owner_id is not None:
@@ -400,14 +415,23 @@ def list_events(db, owner_id, *, offset, limit):
                                                                InvoiceSource.identity_id.is_not(None))
         q = q.where(or_(InvoiceRiskEvent.source_id.in_(owned),
                         (InvoiceRiskEvent.risk_type == "cross_order") & InvoiceRiskEvent.identity_id.in_(my_identities)))
+    return q
+
+
+def list_events(db, owner_id, *, offset, limit, status=None):
+    q = visible_events(owner_id)
+    if status:
+        q = q.where(InvoiceRiskEvent.status == status)
     results = db.scalars(q.order_by(InvoiceRiskEvent.created_at.desc(), InvoiceRiskEvent.id)
                          .offset(offset).limit(limit))
     return {"items": [_event_view(db, e, audit=owner_id is None) for e in results]}
 
 
-def my_sources(db, owner_id, *, offset, limit):
-    query = (select(InvoiceSource).where(InvoiceSource.owner_id == owner_id)
-             .order_by(InvoiceSource.observed_at.desc(), InvoiceSource.id).offset(offset).limit(limit))
+def my_sources(db, owner_id, *, offset, limit, parse_failed=False):
+    query = select(InvoiceSource).where(InvoiceSource.owner_id == owner_id)
+    if parse_failed:
+        query = query.where(InvoiceSource.identity_id.is_(None))
+    query = query.order_by(InvoiceSource.observed_at.desc(), InvoiceSource.id).offset(offset).limit(limit)
     scope = coverage(db)
     items = []
     for s in db.scalars(query):
