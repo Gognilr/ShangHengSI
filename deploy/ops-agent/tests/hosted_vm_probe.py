@@ -3,6 +3,7 @@
 Uses the real shipped unit, Unix peer credentials, Docker CLI and PostgreSQL locks.
 All containers, jobs and log records are made here; no network ports are published.
 """
+import grp
 import json
 import os
 import subprocess as sp
@@ -99,7 +100,15 @@ def main():
         bound=[m for m in mounts if m["target"]=="/run/aireview-ops"]
         assert len(bound)==(1 if name=="app" else 0)
         if bound:assert bound[0]["read_only"] is True and Path(bound[0]["source"]).name==".ops-socket"
-    run(["sudo","bash",str(HERE/"install_ops_agent.sh"),"--install"])
+    try:
+        assert grp.getgrgid(10001).gr_name=="aireview"
+    except KeyError:
+        run(["sudo","groupadd","--gid","10001","aireview"])
+    pkg=PROJECT/"ops-agent"
+    run(["sudo","install","-d","-m","0755",str(pkg)])
+    for name in ("ops_agent.py","aireview-ops.service","install_ops_agent.sh"):
+        run(["sudo","install","-m","0644",str(HERE/name),str(pkg/name)])
+    run(["sudo","bash",str(pkg/"install_ops_agent.sh"),"--install"])
     assert (PROJECT/".ops-socket").is_symlink() and os.readlink(PROJECT/".ops-socket")=="/run/aireview-ops"
     run(["sudo","systemctl","enable","--now",UNIT])
     ready=lambda:run(["sudo","stat","-Lc","%a:%g",SOCK])=="660:10001"
