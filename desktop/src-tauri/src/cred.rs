@@ -15,7 +15,7 @@ pub fn target_name_for_origin(origin: &str) -> String {
 }
 
 #[cfg(windows)]
-fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
     use std::ptr;
     use windows::Win32::Foundation::LocalFree;
     use windows::Win32::Foundation::HLOCAL;
@@ -50,7 +50,7 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(windows)]
-fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
     use windows::Win32::Foundation::LocalFree;
     use windows::Win32::Foundation::HLOCAL;
     use windows::Win32::Security::Cryptography::{
