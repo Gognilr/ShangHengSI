@@ -2,7 +2,7 @@
 import hashlib
 import json
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import or_, select, text
@@ -22,11 +22,55 @@ _INTERVAL = {"incremental": timedelta(minutes=5), "unpaid": timedelta(minutes=30
 WINDOW_DAYS = 7
 FLOWS_PER_JOB = 8
 DOWNLOADS_PER_JOB = 4
+_BLOCKING = {"forbidden", "permission_2248", "unauthorized", "credentials", "binding", "OA_ORIGIN_NOT_ALLOWED",
+             "OA_INVALID_BASE_URL", "origin", "redirect", "tls"}
 _TERMINAL = {"recognized", "ignored", "partial", "unrecognized"}
 
 
 def _result(status, code, mode=None):
     return {"status": status, "code": code, "kind": mode}
+
+
+class _ReadSession:
+    """先普通认证读取表单，需要首次下载时才绑定人员。只对 GET 的 401 有界重认证一次。"""
+
+    def __init__(self, raw, config, password):
+        self.raw, self.config, self.password = raw, config, password
+        self.ready, self.renewed = set(), set()
+
+    def _login(self, bound):
+        self.raw.login(self.config.rest_username, self.password, login_name=self.config.login_name if bound else None)
+        self.ready.add(bound)
+
+    def _read(self, method, *args, bound=False, **kwargs):
+        if bound not in self.ready:
+            self._login(bound)  # 登录被拒绝不重试
+        try:
+            return method(*args, **kwargs)
+        except OAError as exc:
+            if exc.code != "unauthorized" or bound in self.renewed:
+                raise
+        self.renewed.add(bound)
+        self._login(bound)
+        return method(*args, **kwargs)
+
+    def finished(self, *args):
+        return self._read(self.raw.finished, *args)
+
+    def detail(self, *args):
+        return self._read(self.raw.detail, *args)
+
+    def attachments(self, *args):
+        return self._read(self.raw.attachments, *args)
+
+    def download(self, *args, **kwargs):
+        return self._read(self.raw.download, *args, bound=True, **kwargs)
+
+
+def _front(s):
+    # 人工核验缺口后仍可发现其他单据，此处的发现进度绝不作为对外的已验证覆盖。
+    value = _progress(s).get("discovered_to")
+    return date.fromisoformat(value) if value else s.covered_to
 
 
 def _due(s, mode, now):
@@ -39,7 +83,7 @@ def _due(s, mode, now):
                 return False  # 无法解释旧游标时不冒进；管理页可见异常。
     today = now.astimezone(_ZONE).date()
     if mode == "history":
-        return s.history_start <= today and (s.covered_to is None or s.covered_to < today)
+        return s.history_start <= today and (_front(s) is None or _front(s) < today)
     last = getattr(s, "last_" + mode + "_at")
     return (last is None or now - last >= _INTERVAL[mode]) and s.history_start <= today
 
@@ -48,7 +92,7 @@ def due_kind(s, now):
     if s.paused or not s.history_start:
         return None
     # 首轮先历史；其后把较短的支付/增量轮次插在历史窗口之间，避免多年回溯饿死今日任务。
-    choices = ("history", "incremental", "unpaid", "paid") if s.covered_to is None else (
+    choices = ("history", "incremental", "unpaid", "paid") if _front(s) is None else (
         "incremental", "unpaid", "paid", "history")
     for mode in choices:
         if _due(s, mode, now):
@@ -59,6 +103,10 @@ def due_kind(s, now):
 def _failure(s, mode, code, now):
     previous = next((f for f in (s.failures or []) if f.get("mode") == mode), {})
     attempts = min(10, int(previous.get("attempts", 0)) + 1)
+    if code in _BLOCKING:
+        s.paused = True
+        _set_failure(s, mode, {"mode": mode, "code": code, "attempts": attempts, "blocked": True})
+        return
     delay = 60 if code == "ocr_deferred" else min(3600, 60 * 2 ** (attempts - 1))
     retry = now + timedelta(seconds=delay)
     _set_failure(s, mode, {"mode": mode, "code": code, "attempts": attempts, "retry_at": retry.isoformat()})
@@ -126,8 +174,17 @@ def _apply_order(db, client, template, flow_id, budget, allow_ocr, *, recheck=Fa
 def _window(db, client, t, s, mode, now):
     today = now.astimezone(_ZONE).date()
     progress = _progress(s)
+    if "gap_from" in progress:
+        unresolved = select(InvoiceOAAttachment.id).join(InvoiceOAOrder, InvoiceOAOrder.id == InvoiceOAAttachment.order_id
+                     ).where(InvoiceOAOrder.template_id == t.id, InvoiceOAAttachment.parse_status.notin_(_TERMINAL - {"partial", "unrecognized"}))
+        if not db.scalar(select(unresolved.exists())):
+            # 缺口已人工解决：从最后一个可证明边界重扫，而不是把“已发现”直接提升为“已核验”。
+            progress.pop("discovered_to", None)
+            progress.pop("gap_from", None)
+            progress.pop("history", None)
+    scanned = progress.get("discovered_to")
     lo = max(s.history_start, today - timedelta(days=2)) if mode == "incremental" else (
-        s.covered_to or s.history_start)
+        date.fromisoformat(scanned) if scanned else s.covered_to or s.history_start)
     hi = today if mode == "incremental" else min(today, lo + timedelta(days=WINDOW_DAYS - 1))
     flows = sorted(set(client.finished(t.template_code, lo, hi)))
     fingerprint = hashlib.sha256(json.dumps(flows, separators=(",", ":")).encode()).hexdigest()
@@ -138,30 +195,46 @@ def _window(db, client, t, s, mode, now):
         raise OAError("cursor_invalid")
     # 哈希变化从窗首重扫；按 (template,flow)/(order,file) 和风险幂等键收敛。
     budget = [DOWNLOADS_PER_JOB]
+    review = bool(old.get("review")) if old.get("signature") == signature else False
     stop = min(len(flows), index + FLOWS_PER_JOB)
     for i in range(index, stop):
-        outcome = _apply_order(db, client, t, flows[i], budget, state.ocr_allowed(s, now))
-        if outcome == "review":
-            # 识别待核验与网络失败区分。持久保留附件级结果，不继续假装此区间覆盖成功。
-            _failure(s, mode, "attachment_review_required", now)
-            return _result("deferred", "attachment_review_required", mode)
+        outcome = _apply_order(db, client, t, flows[i], budget, mode != "history" or state.ocr_allowed(s, now))
+        review |= outcome == "review"
         if outcome == "more":
             stop = i
             break
     if stop < len(flows):
-        progress[mode] = {"signature": signature, "next": stop}
+        progress[mode] = {"signature": signature, "next": stop, "review": review}
         s.window_cursor = json.dumps(progress, separators=(",", ":"))
         return _result("partial", "bounded_slice", mode)
     progress.pop(mode, None)
+    if review:
+        progress["gap_from"] = min(progress.get("gap_from", lo.isoformat()), lo.isoformat())
+    gap = date.fromisoformat(progress["gap_from"]) if "gap_from" in progress else None
+    old_front = s.covered_to
+    if gap and s.covered_to and gap <= s.covered_to:
+        if gap <= s.covered_from:
+            s.covered_from = s.covered_to = None
+        else:
+            s.covered_to = gap - timedelta(days=1)
+    verified_hi = min(hi, gap - timedelta(days=1)) if gap else hi
+    # 新增量窗不能跨越历史或人工核验缺口。只给连续、完成的区间签发覆盖。
+    if lo <= verified_hi:
+        if lo == s.history_start and s.covered_from is None:
+            s.covered_from, s.covered_to = lo, verified_hi
+        elif s.covered_to and lo <= s.covered_to + timedelta(days=1):
+            s.covered_to = max(s.covered_to, verified_hi)
+    if gap:
+        fronts = [day for day in (date.fromisoformat(scanned) if scanned else None, old_front,
+                                   hi if mode == "history" else None) if day is not None]
+        if fronts:
+            progress["discovered_to"] = max(fronts).isoformat()
     s.window_cursor = json.dumps(progress, separators=(",", ":")) if progress else None
-    # 增量窗不能跨过未完成的历史窗口。要有可证明连续的覆盖才扩展起讫。
-    if lo == s.history_start and s.covered_from is None:
-        s.covered_from, s.covered_to = lo, hi
-    elif s.covered_to and lo <= s.covered_to + timedelta(days=1):
-        s.covered_to = max(s.covered_to, hi)
-    s.last_success_at = now
     if mode == "incremental" or hi == today:
         s.last_incremental_at = now
+    if verified_hi < hi:
+        return _result("partial", "attachment_review_required" if review else "prior_coverage_gap", mode)
+    s.last_success_at = now
     return _result("done", "window_finished", mode)
 
 
@@ -221,10 +294,9 @@ def run_template(db, template_id, *, now=None, client_factory=None, kind="auto")
             base = controlled_base(c.base_url, allow_http=c.base_url.startswith("http://"))
             password = crypto.decrypt_text(c.rest_password_enc)
             factory = client_factory or OAClient
-            with factory(base, allow_http=base.startswith("http://")) as client:
-                client.login(c.rest_username, password)
+            with factory(base, allow_http=base.startswith("http://")) as raw:
+                client = _ReadSession(raw, c, password)
                 if mode in ("history", "incremental"):
-                    client.login(c.rest_username, password, login_name=c.login_name)
                     result = _window(db, client, t, s, mode, now)
                 else:
                     result = _payments(db, client, t, s, mode, now)
