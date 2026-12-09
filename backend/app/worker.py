@@ -158,6 +158,13 @@ def _requeue_stale(db: Session) -> None:
         logger.warning("心跳超时的任务 %s 个，已按次数重新入队或置为失败", n)
 
 
+def _reclaim_temp_originals(db: Session) -> None:
+    from app.backup.retention import cleanup_expired_temp, sweep_old_temp_orphans
+    cleanup_expired_temp(db)
+    sweep_old_temp_orphans(db)
+
+
+register_periodic("temp_original_idle", _reclaim_temp_originals, 300)
 register_periodic("requeue_stale", _requeue_stale, 60)
 register_periodic("purge_expired_sessions", purge_expired_sessions, 60)
 

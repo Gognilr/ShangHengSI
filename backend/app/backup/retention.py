@@ -4,14 +4,18 @@
 单任务失败只记录标识和异常类名，不输出文件名、路径或内容。
 """
 import logging
+import os
+import re
+from pathlib import Path
 from datetime import datetime, time as dtime, timedelta
 
-from sqlalchemy import and_, delete, exists, or_, select, update
+from sqlalchemy import String, and_, cast, delete, exists, or_, select, text, update
 from sqlalchemy.orm import Session
 
 from app.admin.settings_store import get_setting
 from app.audit import service as audit
 from app.backup.service import local_tz
+from app.config import get_settings
 from app.db import jobs
 from app.db.base import utcnow
 from app.db.models import AssistantMessage, AuditLog, BidImage, BidProject, DocNode, Job, LlmCall, ReviewRun, Task, TaskFile, TaskClauseVector
@@ -49,7 +53,7 @@ def check_retention(db: Session, now: datetime | None = None) -> bool:
 
 
 def _pending(task_id) -> object:
-    return exists().where(TaskFile.task_id == task_id, TaskFile.original_deleted_at.is_(None))
+    return exists().where(TaskFile.task_id == task_id, TaskFile.storage_mode == "server", TaskFile.original_deleted_at.is_(None))
 
 
 def _expired_bid_files(task_id):
@@ -121,7 +125,7 @@ def run_retention(db: Session, now: datetime | None = None) -> dict:
                     ))):
                         db.rollback()
                         continue
-                    files = list(db.scalars(select(TaskFile).where(TaskFile.task_id == tid,
+                    files = list(db.scalars(select(TaskFile).where(TaskFile.task_id == tid, TaskFile.storage_mode == "server",
                                                                   TaskFile.original_deleted_at.is_(None))))
                     for file in files:
                         storage.delete_original(file.storage_key)
@@ -137,7 +141,8 @@ def run_retention(db: Session, now: datetime | None = None) -> dict:
                         db.execute(delete(BidImage).where(BidImage.file_id.in_(expired)))
                         db.execute(update(TaskFile).where(TaskFile.id.in_(expired))
                                    .values(password_enc=None, meta_enc=None))
-                    db.execute(update(DocNode).where(DocNode.task_id == tid).values(text_enc=None, formula_enc=None, text_before_enc=None, ocr_original_enc=None))
+                    db.execute(update(DocNode).where(DocNode.task_id == tid, DocNode.file_id.in_([f.id for f in files]))
+                               .values(text_enc=None, formula_enc=None, text_before_enc=None, ocr_original_enc=None))
                     db.execute(delete(TaskClauseVector).where(TaskClauseVector.task_id == tid))
                     task.user_note_enc = None
                     task.participants_enc = None
@@ -167,6 +172,85 @@ def run_retention(db: Session, now: datetime | None = None) -> dict:
     db.commit()
     logger.info("分层保留期清理完成 数量=%s", counts)
     return counts
+
+
+def _inflight_file():
+    """涵盖任务、文件列表和只给出 run_id 的审核作业；只比较文本，不转换不可信 JSON 为 UUID。"""
+    tid, fid = cast(TaskFile.task_id, String), cast(TaskFile.id, String)
+    runs = select(cast(ReviewRun.id, String)).where(ReviewRun.task_id == TaskFile.task_id).correlate(TaskFile)
+    return select(Job.id).where(Job.status.in_(("queued", "running")), or_(
+        Job.payload["task_id"].astext == tid, Job.payload["session_id"].astext == tid,
+        Job.payload["file_id"].astext == fid, Job.payload["file_ids"].bool_op("?")(fid),
+        Job.payload["run_id"].astext.in_(runs),
+    )).correlate(TaskFile).exists()
+
+
+def cleanup_expired_temp(db: Session, now: datetime | None = None, *, limit=500) -> int:
+    """只淘汰过期的本地保留缓存。文件锁串行业务使用/重传，任务锁串行提交新作业。"""
+    now = now or utcnow()
+    if not 1 <= limit <= 500:
+        raise ValueError("清理批次须为 1–500")
+    stale = (TaskFile.storage_mode == "local", TaskFile.temp_deleted_at.is_(None),
+             TaskFile.temp_expires_at <= now, Task.status.notin_(("parsing", "reviewing")), ~_inflight_file())
+    stmt = (select(TaskFile).join(Task, Task.id == TaskFile.task_id).where(*stale)
+            .order_by(TaskFile.temp_expires_at, TaskFile.id).limit(limit)
+            .with_for_update(of=(Task, TaskFile), skip_locked=True).execution_options(populate_existing=True))
+    files = db.scalars(stmt).all()
+    # 锁内以新 SQL 快照复查，绝不把节点、结果或长期删除标记当作临时文件处理。
+    ids = [f.id for f in files]
+    eligible = set(db.scalars(select(TaskFile.id).join(Task, Task.id == TaskFile.task_id)
+                              .where(TaskFile.id.in_(ids), *stale))) if ids else set()
+    old_keys = set()
+    for f in files:
+        if f.id in eligible:
+            f.temp_deleted_at = now
+            old_keys.update(k for k in (f.storage_key, f.converted_storage_key) if k)
+    # 先提交不可用状态，再仅删除捕获的 UUID；并发重新提供必须分配全新 UUID。
+    db.commit()
+    for key in old_keys:
+        storage.delete_original(key, storage_mode="local")
+    return len(eligible)
+
+
+def sweep_old_temp_orphans(db: Session, now: datetime | None = None, *, limit=500) -> int:
+    """处理崩溃残留。只扫独立临时卷中超过最长空闲期限的 UUID 文件/未发布写入。"""
+    root = Path(get_settings().temp_files_dir)
+    permanent = Path(get_settings().files_dir)
+    if not root.exists():
+        return 0
+    if (root.is_symlink() or not root.is_dir() or root.resolve().is_relative_to(permanent.resolve())
+            or permanent.resolve().is_relative_to(root.resolve()) or permanent.exists() and root.samefile(permanent)):
+        raise ValueError("临时卷必须独立于长期原件卷")
+    if not 1 <= limit <= 500:
+        raise ValueError("清理批次须为 1–500")
+    # 所有临时原件/转换件写入者在发布事务内持同键共享锁；GC 取不到独占锁就退出。
+    if not db.scalar(text("SELECT pg_try_advisory_xact_lock(1936289908, 3902)")):
+        db.rollback()
+        return 0
+    try:
+        refs = set()
+        for row in db.execute(select(TaskFile.storage_key, TaskFile.converted_storage_key)
+                              .where(TaskFile.storage_mode == "local", TaskFile.temp_deleted_at.is_(None))):
+            refs.update(k for k in row if k)
+        cutoff = ((now or utcnow()) - timedelta(hours=72)).timestamp()
+        removed = 0
+        with os.scandir(root) as entries:
+            for e in entries:
+                if (not re.fullmatch(r"[0-9a-f]{32}(?:\.tmp)?", e.name) or e.name in refs
+                        or not e.is_file(follow_symlinks=False)):
+                    continue
+                try:
+                    if e.stat(follow_symlinks=False).st_mtime >= cutoff:
+                        continue
+                    Path(e.path).unlink()
+                    removed += 1
+                except FileNotFoundError:
+                    continue
+                if removed >= limit:
+                    break
+        return removed
+    finally:
+        db.rollback()  # 本函数不写库；释放独占发布锁。
 
 
 @job_handler("retention")
