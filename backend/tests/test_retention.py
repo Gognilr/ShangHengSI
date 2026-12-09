@@ -22,7 +22,10 @@ SH = timezone(timedelta(hours=8))
 
 
 @pytest.fixture(autouse=True)
-def fake_embedding(monkeypatch):
+def isolated_predictors(monkeypatch):
+    # 本卡核实存储/保留期，不测试本地模型；与会话测试相同，避免依赖不入库的 NER 权重。
+    from app.redaction import ner
+    monkeypatch.setattr(ner, 'recognize', lambda text: [])
     import numpy as np
     from app.embedding import engine
     monkeypatch.setattr(engine, 'embed', lambda texts, kind:
