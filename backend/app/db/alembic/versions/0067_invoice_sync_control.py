@@ -8,7 +8,18 @@ branch_labels = None
 depends_on = None
 
 
+_OLD_JOBS = ("parse", "review", "backup", "retention", "law_import", "law_embed", "law_sync", "template_embed",
+             "assist", "kb_import", "transcribe", "translate", "bid", "invoice")
+
+
+def _job_types(allowed):
+    op.drop_constraint(op.f("ck_jobs_type_valid"), "jobs", type_="check")
+    op.create_check_constraint(op.f("ck_jobs_type_valid"), "jobs",
+                               "type IN (" + ", ".join(repr(kind) for kind in allowed) + ")")
+
+
 def upgrade():
+    _job_types((*_OLD_JOBS, "invoice_oa_sync"))
     for field in ("paid", "declared"):
         op.add_column("invoice_oa_orders", sa.Column(
             field + "_day_only", sa.Boolean(), nullable=False, server_default=sa.false(),
@@ -32,6 +43,9 @@ def upgrade():
 
 
 def downgrade():
+    # 降级后旧 worker 不认识新任务。仅删除该类型队列项，不删除任何发票或审计数据。
+    op.execute("DELETE FROM jobs WHERE type = 'invoice_oa_sync'")
+    _job_types(_OLD_JOBS)
     table = "invoice_sync_state"
     op.drop_constraint(op.f("ck_invoice_sync_state_ocr_window_valid"), table, type_="check")
     for name in ("ocr_end_hour", "ocr_start_hour", "paid_cursor", "last_paid_at", "last_unpaid_at",
