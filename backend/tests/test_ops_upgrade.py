@@ -2,6 +2,7 @@
 No real socket, container, deployment, snapshot, restore or rollback is requested.
 """
 import hashlib
+import os
 from datetime import timedelta
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from app.config import get_settings
 from app.db.base import utcnow
 from app.db.models import AuditLog, BackupRecord, Job, Role, UserRole
 from app.ops import agent_client, upgrade
+from app.security import crypto
 from app.security.errors import AppError
 from tests.test_ops import ops_user  # noqa: F401
 from tests.test_ops_update import URL, create, package, put, staging  # noqa: F401
@@ -48,7 +50,24 @@ def verified_backup(factory):
 
 
 @pytest.fixture
-def release(ops_user,staging,monkeypatch):
+def confirmation_key(tmp_path,monkeypatch):
+    # 短确认凭据的 AES 密钥与发布签名 Ed25519 密钥不同，测试只创建自己的随机密钥。
+    key=tmp_path/"test-confirmation-master-key"
+    key.write_bytes(os.urandom(32))
+    key.chmod(0o600)
+    monkeypatch.setenv("APP_MASTER_KEY_FILE",str(key))
+    get_settings.cache_clear()
+    crypto.get_master_key.cache_clear()
+    try:
+        yield
+    finally:
+        crypto.get_master_key.cache_clear()
+        get_settings.cache_clear()
+        key.unlink(missing_ok=True)
+
+
+@pytest.fixture
+def release(ops_user,staging,confirmation_key,monkeypatch):
     client,csrf=ops_user
     sign,ctx,_,disk,_=staging
     data=package(); receipt=body(create(client,csrf,sign(data)),201)
