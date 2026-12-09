@@ -58,13 +58,18 @@ tag=aireview-web:3.9.1
 if docker image inspect "$tag" >/dev/null 2>&1; then echo "refuse to replace existing fixture tag"; exit 78; fi
 tar -cf - -C "$tmp/image" notice | docker import - "$tag" >/dev/null
 docker save -o "$tmp/synthetic-image.tar" "$tag"
-set +e
+run_suite() {
 # Some legacy fixtures generate local files. The only writable source is this disposable git-archive copy.
 docker run --rm --network "$net" --label "shsi.v39-z=$project" \
     -e "TEST_DATABASE_URL=postgresql://postgres:synthetic-only@$db:5432/postgres" \
     -e "SHSI_FIXTURE_IMAGE_ID=$(docker image inspect -f '{{.Id}}' "$tag")" -e SHSI_FIXTURE_DOCKER_SAVE=/synthetic-image.tar \
     -v "$tmp/synthetic-image.tar:/synthetic-image.tar:ro" -v "$src:/srv" -v "$out:/receipts" -w /srv/backend \
-    "$suite" pytest -q -p no:cacheprovider --junitxml=/receipts/tests.xml >"$out/pytest.log" 2>&1
+    "$suite" pytest -q -p no:cacheprovider "$@"
+}
+# A focused check does not substitute for the unfiltered run below.
+run_suite tests/test_tasks_api.py::test_detail_contents tests/test_local_retention.py::test_native_authority_and_actual_archive_splits_server_and_temporary_originals tests/test_revised_docx.py
+set +e
+run_suite --junitxml=/receipts/tests.xml >"$out/pytest.log" 2>&1
 rc=$?
 set -e
 printf '%s\n' "$rc" > "$out/pytest.exit"
