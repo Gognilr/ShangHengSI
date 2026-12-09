@@ -185,31 +185,86 @@ def _replace_original(path, blob):
             temp.unlink(missing_ok=True)
 
 
-def rotate_key(engine, files_dir, old_key, new_key, *, batch_size=500):
+def _rewrap_stream_file(path, old_key, new_key):
+    try:
+        for _ in crypto.decrypt_stream(path, key=new_key):
+            pass
+        return  # 已完整验证的新密文；续做不更换 nonce。
+    except crypto.DecryptionError:
+        pass
+    replacement = path.with_name(".rotate-" + path.name)
+    try:
+        crypto.encrypt_stream(replacement, crypto.decrypt_stream(path, key=old_key), key=new_key)
+        info = path.stat()
+        if hasattr(os, "chown"):
+            os.chown(replacement, info.st_uid, info.st_gid)
+        os.replace(replacement, path)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        replacement.unlink(missing_ok=True)
+
+
+def _rotate_temp_cache(engine, root, old_key, new_key, batch_size):
+    """停服维护尽量保留尚可用的临时副本；已丢失的缓存不是长期原件校验失败。"""
+    from app.db.base import utcnow
+    files = models.TaskFile.__table__
+    last = None
+
+    def available(name):
+        if not _ORIGINAL_NAME.fullmatch(name):
+            raise RotationError("临时文件引用无效")
+        p = root / name
+        if p.is_symlink() or not p.is_file():
+            return False
+        try:
+            if not crypto.is_stream(p):
+                return False
+            _rewrap_stream_file(p, old_key, new_key)
+            return True
+        except (crypto.DecryptionError, FileNotFoundError):
+            return False
+
+    while True:
+        with engine.begin() as conn:
+            stmt = select(files.c.id, files.c.storage_key, files.c.converted_storage_key).where(
+                files.c.storage_mode == "local", files.c.temp_deleted_at.is_(None))
+            if last is not None:
+                stmt = stmt.where(files.c.id > last)
+            rows = conn.execute(stmt.order_by(files.c.id).limit(batch_size).with_for_update()).all()
+            if not rows:
+                return
+            for row in rows:
+                if not available(row.storage_key):
+                    conn.execute(update(files).where(files.c.id == row.id).values(temp_deleted_at=utcnow()))
+                elif row.converted_storage_key and not available(row.converted_storage_key):
+                    # 可从仍有效的旧格式原件重新转换；原始节点/建议不清除。
+                    conn.execute(update(files).where(files.c.id == row.id).values(converted_storage_key=None))
+            last = rows[-1].id
+
+
+def rotate_key(engine, files_dir, old_key, new_key, *, batch_size=500, temp_files_dir=None):
     if len(old_key) != crypto.KEY_SIZE or len(new_key) != crypto.KEY_SIZE or old_key == new_key:
         raise RotationError("新旧主密钥须为不同的 32 字节密钥")
     if not 1 <= batch_size <= 500:
         raise RotationError("数据库批次须为 1–500 行")
     # 原件清单先于数据库检查，目录或原件不合格时不留下部分轮换。
+    from app.config import get_settings
+    cache = Path(temp_files_dir if temp_files_dir is not None else get_settings().temp_files_dir)
+    long_dir = Path(files_dir)
+    if (cache.is_symlink() or cache.resolve().is_relative_to(long_dir.resolve())
+            or long_dir.resolve().is_relative_to(cache.resolve())
+            or cache.exists() and long_dir.exists() and cache.samefile(long_dir)):
+        raise RotationError("临时卷和长期原件卷必须分离")
     originals = _originals(files_dir)
     _rotate_database(engine, old_key, new_key, batch_size)
     for path, location in originals:
         try:
             if crypto.is_stream(path):
-                try:
-                    for _ in crypto.decrypt_stream(path, key=new_key):
-                        pass
-                    continue
-                except crypto.DecryptionError:
-                    pass
-                replacement = path.with_name('.rotate-' + path.name)
-                try:
-                    crypto.encrypt_stream(replacement, crypto.decrypt_stream(path, key=old_key), key=new_key)
-                    info = path.stat()
-                    os.chown(replacement, info.st_uid, info.st_gid)
-                    os.replace(replacement, path)
-                finally:
-                    replacement.unlink(missing_ok=True)
+                _rewrap_stream_file(path, old_key, new_key)
                 continue
             changed = _rotate_blob(path.read_bytes(), old_key, new_key, location)
             if changed is not None:
@@ -218,7 +273,11 @@ def rotate_key(engine, files_dir, old_key, new_key, *, batch_size=500):
             raise RotationError(f"原件读写失败：{location}") from None
 
 
+    _rotate_temp_cache(engine, cache, old_key, new_key, batch_size)
+
+
 def verify_key(engine, files_dir, key):
+    """只要求持久化密文可解；缺失或过期的本地保留临时卷不属于长期完整性证明。"""
     for table, columns in _tables():
         with engine.connect() as conn:
             if table.name == "invoice_identities":
