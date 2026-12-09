@@ -174,3 +174,105 @@ def test_preview_then_clean_synthetic_cache_preserves_business_and_live_jobs(
         audit=db.scalars(select(AuditLog).where(AuditLog.action=="ops_cache_cleanup")).all()
         assert audit
         _safe_text([a.detail for a in audit],str(temp),expired,active)
+
+
+def test_executor_endpoints_require_explicit_role_and_refuse_unsupported_action(
+        make_user, login, ops_user, monkeypatch):
+    from app.ops import agent_client
+    calls=[]
+    def unavailable(action, **kwargs):
+        from app.security.errors import AppError
+        calls.append(action)
+        raise AppError(503,"OPS_AGENT_UNAVAILABLE","测试执行器未接入")
+    monkeypatch.setattr(agent_client,"call",unavailable)
+    make_user("finance_only",role="biz_admin")
+    denied,csrf=login("finance_only")
+    good={"action":"restart","target_id":"web"}
+    for verb,url,body in (("get","/jobs",None),("get","/logs/web",None),
+                          ("get","/jobs/"+uuid4().hex,None),("post","/services/preview",good),
+                          ("post","/services/execute",{**good,"confirm":True,"preview_token":"not-a-token"})):
+        res=denied.request(verb,A+url,json=body,headers={"X-CSRF-Token":csrf})
+        assert res.status_code==403
+    assert not calls
+    client,csrf=ops_user
+    for body in ({**good,"target_id":"db"},{**good,"target_id":"unknown"},
+                 {"action":"stop","target_id":"web"},{**good,"action":"remove"},{**good,"extra":PRIVATE}):
+        rejected=client.post(A+"/services/preview",json=body,headers={"X-CSRF-Token":csrf})
+        assert rejected.status_code==422, rejected.text
+        _safe_text(rejected.json())
+    assert not {"start","stop","restart"} & set(calls)
+    absent=client.get(A+"/logs/web")
+    assert absent.status_code==503
+    _safe_text(absent.json())
+    assert client.post(A+"/services/preview",json=good).status_code==403
+
+
+def test_executor_preview_busy_lost_ack_and_read_only_recovery(
+        ops_user,db_sessionmaker,monkeypatch,env,make_user,login):  # noqa: F811
+    from app.ops import agent_client
+    from app.security.errors import AppError
+    mutations=[]
+    jobs={}
+    short={"target_id":"web","sampled_lines":4,"errors":1,"warnings":1,"other":2,"truncated":False}
+    host={"host":{"cpu_percent":25.0,"memory_total_bytes":100000,"memory_used_bytes":50000,
+                  "disk_total_bytes":200000,"disk_free_bytes":80000},"services":[
+          {"id":"web","state":"running","health":"unknown","actions":["restart"]}]}
+    def agent(action,*,target_id=None,job_id=None):
+        if action=="status": return host
+        if action=="logs": return short
+        if action=="job": return jobs[job_id]
+        assert action=="restart" and target_id=="web" and job_id
+        mutations.append(job_id)
+        jobs[job_id]={"job_id":job_id,"action":action,"target_id":target_id,"state":"succeeded","code":"OK"}
+        raise AppError(503,"OPS_AGENT_UNAVAILABLE","虚构已送达但客户端未收到回执")
+    monkeypatch.setattr(agent_client,"call",agent)
+    client, csrf=ops_user;headers={"X-CSRF-Token":csrf}
+    assert _items(client.get(A+"/logs/web"))==short
+    args={"action":"restart","target_id":"web"}
+    p=_items(client.post(A+"/services/preview",json=args,headers=headers))
+    jid=p["job_id"];assert p["disconnect_expected"] and len(jid)==32 and not mutations
+    execute={**args,"confirm":True,"preview_token":p["preview_token"]}
+    assert client.post(A+"/services/execute",json={**execute,"confirm":False},headers=headers).status_code==422
+    # 授权信息与当前账号/目标绑定；另一位独立授权运维员不可使用别人的同意凭据。
+    u=make_user("second_operator")
+    with db_sessionmaker.begin() as db:
+        role=db.scalar(select(Role).where(Role.name=="synthetic-ops"))
+        db.add(UserRole(user_id=u.id,role_id=role.id))
+    other,token=login("second_operator")
+    assert other.post(A+"/services/execute",json=execute,headers={"X-CSRF-Token":token}).status_code in (403,409)
+    with db_sessionmaker.begin() as db:
+        j=Job(type="parse",status="running",payload={"private":PRIVATE});db.add(j);db.flush();active=j.id
+    busy=client.post(A+"/services/execute",json=execute,headers=headers)
+    assert busy.status_code==409 and busy.json()["code"]=="OPS_BUSY" and not mutations,busy.text
+    with db_sessionmaker.begin() as db:db.get(Job,active).status="done"
+    p=_items(client.post(A+"/services/preview",json=args,headers=headers))
+    execute["preview_token"]=p["preview_token"];jid=p["job_id"]
+    sent=client.post(A+"/services/execute",json=execute,headers=headers)
+    assert sent.status_code==202 and sent.json()["state"]=="unconfirmed" and mutations==[jid],sent.text
+    # 一旦发出，即便没有同步回执也不再发操作。新登录通过应用持久任务标识查宿主结果。
+    new,csrf2=login("fixture_operator")
+    history=_items(new.get(A+"/jobs"))
+    assert any(item["job_id"]==jid for item in history["items"])
+    recovered=_items(new.get(A+"/jobs/"+jid))
+    assert recovered["state"]=="succeeded" and recovered["code"]=="OK"
+    again=new.post(A+"/services/execute",json=execute,headers={"X-CSRF-Token":csrf2})
+    assert again.status_code in (200,202,409)
+    assert mutations==[jid]
+    with db_sessionmaker() as db:
+        rows=[a for a in db.scalars(select(AuditLog)) if jid in (a.target_id or "") or jid in json.dumps(a.detail)]
+        assert rows                         # 验证有受控审计记录，而非仅浏览器内存的“已提交”。
+        _safe_text([a.detail for a in rows],execute["preview_token"])
+
+def test_log_transport_drops_nonaggregate_data_and_missing_socket_fails_closed(tmp_path, monkeypatch):
+    from app.ops import agent_client
+    from app.security.errors import AppError
+    monkeypatch.setattr(agent_client,"SOCKET_PATH",tmp_path/"no-privileged-agent.sock")
+    with pytest.raises(AppError) as absent:agent_client.call("status")
+    assert absent.value.status==503
+    subtotal={"target_id":"web","sampled_lines":2,"errors":1,"warnings":0,"other":1,"truncated":False}
+    def wire(payload,wait):
+        assert json.loads(payload)=={"action":"logs","target_id":"web"}
+        return (json.dumps({"ok":True,"data":{**subtotal,"lines":[PRIVATE]}})+"\n").encode()
+    monkeypatch.setattr(agent_client,"_exchange",wire)
+    with pytest.raises(AppError) as invalid:agent_client.call("logs",target_id="web")
+    assert invalid.value.status==503 and PRIVATE not in str(invalid.value)
