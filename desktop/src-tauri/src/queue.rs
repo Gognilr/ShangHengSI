@@ -309,6 +309,7 @@ impl Queue {
     /// 扫描索引与离线条目一起提交。同一批若超限/写盘失败，旧索引仍生效，下一次补扫可重试。
     pub fn commit_scan(&mut self, next: WatchIndex, items: &[WatchItem], observed_at: i64) -> Result<(), String> {
         if !self.state.enabled || self.state.root.is_none() { return Err("发票夹尚未启用".into()); }
+        if items.is_empty() && self.state.watch == next { return Ok(()); }
         let mut n = self.state.clone();
         let mut total: u64 = n.pending.iter().map(|p| p.size).sum();
         let mut known: BTreeSet<String> = n.pending.iter().map(|p| p.blob.clone()).collect();
