@@ -184,6 +184,10 @@ fi
 mkdir -p "$package/caddy"
 cp "$ROOT/caddy/"{development.global,development.tls,custom.global,custom.tls,start.sh,cert.html.template} "$package/caddy/"
 cp "$ROOT/scripts/"{lib.sh,install.sh,upgrade.sh,backup_now.sh,restore.sh,rotate_key.sh} "$package/scripts/"
+# 可选宿主执行器只打包源码和人工安装说明；常规安装/升级绝不注册或启用 systemd 单元。
+mkdir -p "$package/ops-agent"
+cp "$ROOT/ops-agent/"{ops_agent.py,aireview-ops.service,install_ops_agent.sh,README.md} "$package/ops-agent/"
+
 chmod +x "$package/scripts/"*.sh
 if [ -f "$repo/docs/ops/运维说明.md" ]; then cp "$repo/docs/ops/运维说明.md" "$package/docs/"; else info '警告：M8-04 运维说明尚未生成'; fi
 printf '%s\n' "$version" > "$package/VERSION"
