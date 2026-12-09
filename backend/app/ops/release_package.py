@@ -28,7 +28,8 @@ REQUIRED = {"VERSION", "SHA256SUMS", "docker-compose.yml", ".env.example", "mode
             "model-manifests/asr.sha256", "model-manifests/mt.sha256", *CADDY,
             *("scripts/"+n+".sh" for n in ("lib","upgrade","install","backup_now","restore","rotate_key"))}
 OPTIONAL = {"images/reuse.txt", "docs/运维说明.md", "licenses/models/README.md", "licenses/models/SOURCES.json",
-            *("ops-agent/"+n for n in ("ops_agent.py","aireview-ops.service","install_ops_agent.sh","README.md")),
+            *("ops-agent/"+n for n in ("ops_agent.py","aireview-ops.service","install_ops_agent.sh","README.md",
+                "upgrade_agent.py","aireview-upgrade.service","install_upgrade_agent.sh","release_package.py")),
             *("downloads/windows/"+n for n in ("version.json","ShanghengInvoice-x64-setup.exe",
               "ShanghengInvoice-x64-portable.zip","ShanghengInvoice-x64-ocr-setup.exe","ShanghengInvoice-x64-ocr-portable.zip")),
             "downloads/desktop/latest.json", "downloads/desktop/latest.json.sig"}
