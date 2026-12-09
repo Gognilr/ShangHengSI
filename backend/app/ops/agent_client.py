@@ -51,7 +51,28 @@ def _int(n, maxval=(1 << 63)-1):
 
 
 def _validated(action, target, jid, data):
-    if action == "status":
+    if action == "release_context":
+        import re
+        _exact(data,"installed_version","images","deploy_free_bytes","docker_free_bytes","same_filesystem",
+               "caddy_hashes","pending_caddy","caddy_complete")
+        v=data["installed_version"]
+        if v is not None and not re.fullmatch(r"[0-9]{1,8}\.[0-9]{1,8}\.[0-9]{1,8}(?:-rc[1-9][0-9]{0,7})?",v):
+            raise ValueError("version")
+        for k in ("deploy_free_bytes","docker_free_bytes"):
+            if data[k] is not None: _int(data[k])
+        for k in ("same_filesystem","pending_caddy"):
+            if data[k] is not None and type(data[k]) is not bool: raise ValueError("boolean")
+        if type(data["caddy_complete"]) is not bool: raise ValueError("scan")
+        images=_exact(data["images"],"backend","web","db","converter","transcriber","translator")
+        for ids in images.values():
+            if type(ids) is not list or len(ids)>32 or any(not re.fullmatch(r"sha256:[0-9a-f]{64}",x) for x in ids):
+                raise ValueError("images")
+        names={"Caddyfile",*("caddy/"+n for n in ("cert.html.template","custom.global","custom.tls",
+               "development.global","development.tls","start.sh"))}
+        h=data["caddy_hashes"]
+        if not isinstance(h,dict) or not set(h)<=names or any(not re.fullmatch(r"[0-9a-f]{64}",v) for v in h.values()):
+            raise ValueError("caddy")
+    elif action == "status":
         _exact(data, "host", "services")
         h = _exact(data["host"], "cpu_percent", "memory_used_bytes", "memory_total_bytes",
                    "disk_free_bytes", "disk_total_bytes")
@@ -135,7 +156,7 @@ def _exchange(payload, wait):
 
 
 def call(action, *, target_id=None, job_id=None):
-    if action == "status" and target_id is None and job_id is None:
+    if action in ("status","release_context") and target_id is None and job_id is None:
         req = {"action":action}
     elif action == "logs" and target_id in SERVICES and job_id is None:
         req = {"action":action, "target_id":target_id}

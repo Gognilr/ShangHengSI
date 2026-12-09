@@ -245,3 +245,101 @@ def discard(pid,user_id):
         _remove(d,pid)
         os.fsync(d)
 
+
+def _check_backup(db,now):
+    # 只校验备份密文字节及伴随摘要，不解包、不开库、不回显数据库字段/路径。
+    rec=db.scalar(select(BackupRecord).order_by(BackupRecord.started_at.desc(),BackupRecord.id.desc()).limit(1))
+    if not (rec and rec.status=="success" and rec.finished_at and now-timedelta(hours=24)<=rec.finished_at<=now
+            and rec.file_name and re.fullmatch(r"aireview_[0-9]{8}_[0-9]{4}\.bak",rec.file_name)
+            and rec.sha256 and _HEX.fullmatch(rec.sha256) and rec.size_bytes and 0<rec.size_bytes<=32*GIB):
+        return False
+    try:
+        with contextlib.ExitStack() as stack:
+            d=os.open(get_settings().backup_dir,os.O_RDONLY|os.O_DIRECTORY|_SAFE)
+            stack.callback(os.close,d)
+            side=os.open(rec.file_name+".sha256",os.O_RDONLY|_SAFE,dir_fd=d)
+            stack.callback(os.close,side)
+            if not stat.S_ISREG(os.fstat(side).st_mode) or os.read(side,256)!=(rec.sha256+"  "+rec.file_name+"\n").encode():
+                return False
+            fd=os.open(rec.file_name,os.O_RDONLY|_SAFE,dir_fd=d)
+            stack.callback(os.close,fd)
+            before=os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink!=1 or before.st_size!=rec.size_bytes:
+                return False
+            h=hashlib.sha256()
+            remaining=rec.size_bytes
+            while remaining:
+                chunk=os.read(fd,min(1024**2,remaining))
+                if not chunk: return False
+                h.update(chunk)
+                remaining-=len(chunk)
+            after=os.fstat(fd)
+            current=os.stat(rec.file_name,dir_fd=d,follow_symlinks=False)
+            return (after.st_mtime_ns==before.st_mtime_ns and after.st_size==rec.size_bytes
+                    and current.st_dev==before.st_dev and current.st_ino==before.st_ino and h.hexdigest()==rec.sha256)
+    except OSError:
+        return False
+
+
+def _version(s):
+    m=re.fullmatch(r"(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})\.(0|[1-9][0-9]{0,7})(?:-rc([1-9][0-9]{0,7}))?",s or "")
+    if m:
+        major,minor,patch,rc=m.groups()
+        return int(major),int(minor),int(patch),rc is None,int(rc or "0")
+    return None
+
+
+def _checks(db,info,ctx,now):
+    out=[]
+    def add(id,ok,good,bad):
+        out.append({"id":id,"state":"pass" if ok else "blocked","code":good if ok else bad})
+    add("signature",True,"SIGNATURE_VERIFIED","")
+    add("archive",True,"ARCHIVE_VERIFIED","")
+    cur=_version(ctx.get("installed_version"))
+    target=_version(info.version)
+    add("version",bool(cur and target and cur<target),"VERSION_NEWER",
+        "VERSION_NOT_NEWER" if cur and target else "HOST_EVIDENCE_MISSING")
+    basematch=not info.base_version or ctx.get("installed_version")==info.base_version
+    images=ctx.get("images",{})
+    imagepass=all(expected in images.get(name,[]) for name,(_,expected) in info.reused_images.items())
+    add("base_images",basematch and imagepass,"BASE_IMAGES_VERIFIED","BASE_VERSION_MISMATCH" if not basematch
+        and cur else "BASE_IMAGES_MISSING" if ctx else "HOST_EVIDENCE_MISSING")
+    deploy,docker,same=ctx.get("deploy_free_bytes"),ctx.get("docker_free_bytes"),ctx.get("same_filesystem")
+    known=type(deploy) is int and type(docker) is int and type(same) is bool
+    # 仅保守容量估算，不宣称可以实际升级。独立考虑发布目录展开、Docker 导入及各自余量。
+    need_deploy=info.unpacked_bytes+GIB
+    need_images=(2*info.unpacked_bytes if info.built_images else 0)+GIB
+    enough=known and (min(deploy,docker)>=need_deploy+need_images if same else
+                      deploy>=need_deploy and docker>=need_images)
+    add("disk",enough,"DISK_SUFFICIENT","DISK_INSUFFICIENT" if known else "HOST_EVIDENCE_MISSING")
+    add("backup",_check_backup(db,now),"BACKUP_VERIFIED","BACKUP_NOT_VERIFIED")
+    hashes=ctx.get("caddy_hashes",{})
+    caddy=(ctx.get("pending_caddy") is False and ctx.get("caddy_complete") is True
+           and set(info.caddy_hashes)==_CADDY and all(hashes.get(p)==v for p,v in info.caddy_hashes.items()))
+    add("caddy",caddy,"CADDY_UNCHANGED","CADDY_REVIEW_REQUIRED" if ctx else "HOST_EVIDENCE_MISSING")
+    for id,code in (("pve_snapshot","PVE_SNAPSHOT_REQUIRED"),("maintenance_window","WINDOW_CONFIRMATION_REQUIRED"),
+                    ("recovery","SSH_RECOVERY_GUIDE")):
+        out.append({"id":id,"state":"manual","code":code})
+    return out
+
+
+def preflight(db,pid,user_id):
+    from app.ops.release_package import verify_archive
+    with _store() as d:
+        m=_owned(_entries(d),pid,user_id)
+        if m["received_bytes"] != m["expected_bytes"]:
+            raise _error(409,"OPS_UPDATE_INCOMPLETE")
+        # 每次从同一文件描述符、重新用仓外固定公钥校验；从不信任浏览器摘要或上次的结果。
+        with _open(d,pid+".pkg",os.O_RDONLY) as fd, os.fdopen(os.dup(fd),"rb") as source:
+            info=_release(verify_archive,source,m["signature"].encode("utf-8"),public_key_pem=_public_key(),
+                          expected_digest=m["sha256"],expected_size=m["expected_bytes"])
+        try:
+            ctx=agent_client.call("release_context")
+        except AppError:
+            ctx={}
+        now=utcnow()
+        checks=_checks(db,info,ctx,now)
+        return {"package_id":pid,"version":info.version,"base_version":info.base_version,"sha256":m["sha256"],
+                "state":"blocked" if any(c["state"]=="blocked" for c in checks) else "manual_review",
+                "remote_execution":False,"checks":checks,"checked_at":now}
+

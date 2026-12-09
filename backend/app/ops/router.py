@@ -109,3 +109,102 @@ def logs(target_id: Target, response: Response):
     from app.ops import agent_client
     return agent_client.call("logs",target_id=target_id)
 
+
+# 发布预检不接受任意路径、命令或执行标志。分块收件绕开 multipart 明文临时文件。
+async def _small_json(request,limit):
+    import json
+    data=bytearray()
+    async for part in request.stream():
+        if len(data)+len(part)>limit:
+            raise AppError(413,"OPS_UPDATE_BODY_LIMIT","请求超过限制")
+        data.extend(part)
+    try:
+        body=json.loads(data)
+    except (ValueError,TypeError):
+        raise AppError(422,"OPS_UPDATE_BODY_INVALID","请求格式错误") from None
+    if not isinstance(body,dict):
+        raise AppError(422,"OPS_UPDATE_BODY_INVALID","请求格式错误")
+    return body
+
+
+@router.get("/updates/packages")
+def update_packages(response: Response,user: User=Depends(_ops)):
+    from app.ops import update
+    response.headers["Cache-Control"]="no-store"
+    return update.list_packages(user.id)
+
+
+@router.post("/updates/packages",status_code=201)
+async def register_update(request: Request,response: Response,user: User=Depends(_ops),db: Session=Depends(get_db)):
+    from app.ops import update
+    from app.audit import service as audit
+    from starlette.concurrency import run_in_threadpool
+    response.headers["Cache-Control"]="no-store"
+    body=await _small_json(request,8192)
+    if set(body)!={"signature"} or type(body["signature"]) is not str:
+        raise AppError(422,"SIGNATURE_INVALID","仅接受离线签名声明")
+    result=await run_in_threadpool(update.register,body["signature"],user.id)
+    audit.record(db,"ops_release_stage",user_id=user.id,target_type="release",target_id=result["id"],ip=client_ip(request))
+    db.commit()
+    return result
+
+
+@router.put("/updates/packages/{pid}/content")
+async def upload_update(pid:str,request:Request,response:Response,user:User=Depends(_ops)):
+    import re
+    import anyio
+    from app.ops import update
+    from starlette.concurrency import run_in_threadpool
+    response.headers["Cache-Control"]="no-store"
+    if request.headers.get("content-type","").partition(";")[0].strip().lower()!="application/octet-stream":
+        raise AppError(415,"OPS_UPDATE_CHUNK_TYPE","请使用原始分块字节")
+    offset=request.headers.get("x-upload-offset","")
+    if not re.fullmatch(r"0|[1-9][0-9]{0,10}",offset):
+        raise AppError(422,"OPS_UPDATE_OFFSET","缺少有效的续传位置")
+    length=request.headers.get("content-length")
+    if length is not None and (not re.fullmatch(r"[0-9]{1,12}",length) or int(length)>update.CHUNK_BYTES):
+        raise AppError(413,"OPS_UPDATE_CHUNK_LIMIT","分块超过限制")
+    source=request.stream()
+    def chunks():
+        while True:
+            try:
+                yield anyio.from_thread.run(anext,source)
+            except StopAsyncIteration:
+                return
+    return await run_in_threadpool(update.append,pid,user.id,int(offset),chunks())
+
+
+@router.delete("/updates/packages/{pid}",status_code=204)
+async def discard_update(pid:str,request:Request,user:User=Depends(_ops),db:Session=Depends(get_db)):
+    from app.ops import update
+    from app.audit import service as audit
+    from starlette.concurrency import run_in_threadpool
+    body=await _small_json(request,64)
+    if set(body)!={"confirm"} or body["confirm"] is not True:
+        raise AppError(422,"OPS_UPDATE_CONFIRM","请确认仅删除此暂存包")
+    await run_in_threadpool(update.discard,pid,user.id)
+    audit.record(db,"ops_release_discard",user_id=user.id,target_type="release",target_id=pid,ip=client_ip(request))
+    db.commit()
+    return Response(status_code=204,headers={"Cache-Control":"no-store"})
+
+
+@router.post("/updates/packages/{pid}/preflight")
+async def update_preflight(pid:str,request:Request,response:Response,user:User=Depends(_ops),db:Session=Depends(get_db)):
+    from app.ops import update
+    from app.audit import service as audit
+    from starlette.concurrency import run_in_threadpool
+    # 空对象兼容 fetch/axios；绝不接受远程执行或“已做快照”之类额外字段。
+    buf=bytearray()
+    async for part in request.stream():
+        if len(buf)+len(part)>32:
+            raise AppError(422,"OPS_UPDATE_BODY_INVALID","预检不接受执行参数")
+        buf.extend(part)
+    if bytes(buf).strip() not in (b"",b"{}"):
+        raise AppError(422,"OPS_UPDATE_BODY_INVALID","预检不接受执行参数")
+    response.headers["Cache-Control"]="no-store"
+    result=await run_in_threadpool(update.preflight,db,pid,user.id)
+    audit.record(db,"ops_release_preflight",user_id=user.id,target_type="release",target_id=pid,ip=client_ip(request),
+                 detail={"version":result["version"],"state":result["state"]})
+    db.commit()
+    return result
+
