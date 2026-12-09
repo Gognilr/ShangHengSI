@@ -144,8 +144,8 @@ def _entries(d):
             raise _error(503,"OPS_UPDATE_STAGE_UNSAFE") from None
     # 只回收本站事务中断产生的无主私有文件，不跟随链接，不接收任何客户端路径。
     for name in names:
-        stem=name.removesuffix(".pkg")
-        if not name.endswith(".pkg") or not agent_client.valid_job_id(stem) or stem+".json" in names:
+        stem, sep, suffix = name.rpartition(".")
+        if not sep or suffix not in ("pkg","pending") or not agent_client.valid_job_id(stem) or stem+".json" in names:
             continue
         with _open(d,name,os.O_RDONLY) as fd:
             if now-os.fstat(fd).st_mtime >= TTL:
@@ -208,14 +208,16 @@ def register(signature,user_id):
         with _open(d,pid+".pkg",os.O_RDWR|os.O_CREAT|os.O_EXCL):
             pass
         try:
-            with _open(d,pid+".json",os.O_WRONLY|os.O_CREAT|os.O_EXCL) as fd:
+            with _open(d,pid+".pending",os.O_WRONLY|os.O_CREAT|os.O_EXCL) as fd:
                 body=json.dumps(m,separators=(",",":")).encode()
                 if os.write(fd,body)!=len(body):
                     raise OSError
                 os.fsync(fd)
+            # 完整登记后才对查询可见，掉电不会留下半个可见 JSON。
+            os.rename(pid+".pending",pid+".json",src_dir_fd=d,dst_dir_fd=d)
             os.fsync(d)
         except BaseException:
-            for suffix in (".json",".pkg"):
+            for suffix in (".json",".pending",".pkg"):
                 try: os.unlink(pid+suffix,dir_fd=d)
                 except FileNotFoundError: pass
             raise

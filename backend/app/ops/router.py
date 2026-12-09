@@ -164,11 +164,23 @@ async def upload_update(pid:str,request:Request,response:Response,user:User=Depe
     length=request.headers.get("content-length")
     if length is not None and (not re.fullmatch(r"[0-9]{1,12}",length) or int(length)>update.CHUNK_BYTES):
         raise AppError(413,"OPS_UPDATE_CHUNK_LIMIT","分块超过限制")
+    import time
     source=request.stream()
+    deadline=time.monotonic()+300
+    async def next_block():
+        # 读慢的客户端不能无限占住全局暂存锁；失败回滚本块，保留此前已确认位置。
+        try:
+            left=deadline-time.monotonic()
+            if left<=0:
+                raise TimeoutError
+            with anyio.fail_after(min(45.,left)):
+                return await anext(source)
+        except TimeoutError:
+            raise AppError(408,"OPS_UPDATE_TIMEOUT","此分块接收超时，请查询进度后续传") from None
     def chunks():
         while True:
             try:
-                yield anyio.from_thread.run(anext,source)
+                yield anyio.from_thread.run(next_block)
             except StopAsyncIteration:
                 return
     return await run_in_threadpool(update.append,pid,user.id,int(offset),chunks())
