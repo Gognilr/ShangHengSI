@@ -80,11 +80,16 @@ def _tz() -> ZoneInfo:
     return ZoneInfo(get_settings().tz or "Asia/Shanghai")
 
 
-def _free(path: str) -> Optional[int]:
+def _disk_usage(path: str):
     try:
-        return shutil.disk_usage(Path(path)).free
+        return shutil.disk_usage(Path(path))
     except OSError:
         return None
+
+
+def _free(path: str) -> Optional[int]:
+    u = _disk_usage(path)
+    return u.free if u else None
 
 
 # ---------------------------------------------------------------- 备份设置与记录
