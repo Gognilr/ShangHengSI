@@ -205,3 +205,9 @@ def business_file(db, file, *, active_job=False):
     refresh_temp(db, file)
     return file
 
+
+
+def clone_temp_key(key):
+    """临时稿重解析：从认证密文流直接生成新密文，不经长期卷，不共享存储键。"""
+    path = _path(key, storage_mode="local")
+    return stage_chunks(crypto.decrypt_stream(path), path.stat().st_size)

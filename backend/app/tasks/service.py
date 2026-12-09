@@ -382,28 +382,40 @@ def reparse_docx_task(db: DbSession, task: Task, ip: str | None) -> TaskReparsed
         status="parsing", material_version=task.material_version + 1, reparse_origin=origin,
         last_file_seq=max(task.last_file_seq, files[-1].seq),
     )
-    saved: list[str] = []
+    saved = []
     try:
         db.add(successor)
         db.flush()
         for file in files:
             try:
-                new_key, sha = storage.save_original(storage.load_original(file.storage_key))
+                if file.storage_mode == "local":
+                    file = storage.business_file(db, file)
+                    storage.lock_temp_publication(db)
+                    new_key, sha, _ = storage.clone_temp_key(file.storage_key)
+                else:
+                    new_key, sha = storage.save_original(storage.load_original(file.storage_key))
             except FileNotFoundError:
                 raise AppError(409, "ORIGINAL_DELETED", _REPARSE_ORIGINAL_DELETED) from None
-            saved.append(new_key)
+            saved.append((new_key, file.storage_mode))
+            if sha != file.sha256:
+                raise AppError(409, "FILE_SHA256_MISMATCH", "原件指纹已变更，不能复用旧记录")
             copy = TaskFile(
                 task_id=successor.id, seq=file.seq, is_main=file.is_main, original_name=file.original_name,
-                ext=file.ext, size_bytes=file.size_bytes, sha256=sha, storage_key=new_key,
+                ext=file.ext, size_bytes=file.size_bytes, sha256=sha, storage_key=new_key, storage_mode=file.storage_mode,
             )
+            if file.storage_mode == "local":
+                storage.refresh_temp(db, copy)
             if file.converted_storage_key:
                 try:
-                    converted = storage.load_original(file.converted_storage_key)
+                    if file.storage_mode == "local":
+                        copy.converted_storage_key, _, _ = storage.clone_temp_key(file.converted_storage_key)
+                    else:
+                        converted = storage.load_original(file.converted_storage_key)
+                        copy.converted_storage_key, _ = storage.save_original(converted)
                 except FileNotFoundError:
                     pass  # 原件仍在，由解析流程重新转换。
                 else:
-                    copy.converted_storage_key, _ = storage.save_original(converted)
-                    saved.append(copy.converted_storage_key)
+                    saved.append((copy.converted_storage_key, file.storage_mode))
             db.add(copy)
         result = TaskReparsed(id=successor.id, material_version=successor.material_version, reparse_origin=origin)
         jobs.enqueue(db, "parse", {"task_id": str(successor.id)})
@@ -415,8 +427,8 @@ def reparse_docx_task(db: DbSession, task: Task, ip: str | None) -> TaskReparsed
         return result
     except BaseException:
         db.rollback()
-        for key in saved:
-            storage.delete_original(key)
+        for key, mode in saved:
+            storage.delete_original(key, storage_mode=mode)
         raise
 
 

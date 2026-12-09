@@ -13,7 +13,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.assistant import service
 from app.config import get_settings
-from app.db.models import TaskFile
+from app.db.models import Task, TaskFile
 from app.db.session import get_db
 from app.security.deps import _parse_id, load_owned_task
 from app.security.errors import AppError, NotFoundError
@@ -49,7 +49,11 @@ def context(response: Response, ctx=Depends(_device), db=Depends(get_db)):
 
 
 def _apply(db, task, old, key, digest, size, name, new):
-    task = service.lock(db, task)
+    task = db.scalar(select(Task).where(Task.id == task.id, Task.owner_id == task.owner_id,
+                                         Task.kind == "assistant", Task.purpose == "chat").with_for_update()
+                     .execution_options(populate_existing=True))
+    if task is None:
+        raise NotFoundError("TASK_NOT_FOUND", "任务不存在")
     if old is not None:
         old = storage.lock_file(db, old)
         if old.task_id != task.id:
@@ -88,7 +92,7 @@ def _apply(db, task, old, key, digest, size, name, new):
             if unused:
                 try:
                     storage.delete_original(unused, storage_mode="local")
-                except OSError:
+                except (OSError, ValueError):
                     pass
     return {"file_id": file_id, "sha256": digest, "size_bytes": size, "storage_mode": "local"}
 

@@ -116,7 +116,7 @@ def _old_ocr_pages(db: Session, old: TaskFile) -> int:
     return len({m[1] for loc in locs if (m := re.match(r"^F\d+-IM(\d+)-", loc))})
 
 
-def _parse_file(db: Session, task: Task, f: TaskFile, ocr_used: int, saved: list[str] | None = None) -> int:
+def _parse_file(db: Session, task: Task, f: TaskFile, ocr_used: int, saved: list[tuple[str, str]] | None = None) -> int:
     """解析一个文件并写入节点和解析信息，返回本文件 OCR 的页数。"""
     if f.storage_mode == "local":
         f = storage.business_file(db, f, active_job=True)
@@ -145,7 +145,7 @@ def _parse_file(db: Session, task: Task, f: TaskFile, ocr_used: int, saved: list
             else:
                 f.converted_storage_key, _ = storage.save_original(converted)
             if saved is not None:
-                saved.append(f.converted_storage_key)
+                saved.append((f.converted_storage_key, f.storage_mode))
     else:
         parsed, version = _parse_bytes(f.ext, data, f.seq, ocr_used, report)
     db.add_all(
@@ -208,7 +208,7 @@ def parse_task(db: Session, task_id: uuid.UUID, file_ids: list[str] | None = Non
         return
     current: str | None = None
     ocr_used = 0
-    saved: list[str] = []
+    saved: list[tuple[str, str]] = []
     task_id_ = task.id
     progress.start(db, task_id_, [f.id for f in files])
     try:
@@ -237,14 +237,14 @@ def parse_task(db: Session, task_id: uuid.UUID, file_ids: list[str] | None = Non
         db.commit()
     except ParseError as exc:
         db.rollback()
-        for key in saved:
-            storage.delete_original(key)
+        for key, mode in saved:
+            storage.delete_original(key, storage_mode=mode)
         _fail(db, task_id, current, str(exc))
         logger.info("task %s 解析失败", task_id)
     except Exception:
         db.rollback()
-        for key in saved:
-            storage.delete_original(key)
+        for key, mode in saved:
+            storage.delete_original(key, storage_mode=mode)
         _fail(db, task_id, current, MSG_INTERNAL)
         raise  # job 记为 failed，last_error 只有异常类名
     finally:
@@ -259,6 +259,7 @@ def handle_parse(db: Session, payload: dict) -> None:
 def _parse_assistant(db: Session, task: Task, files: list[TaskFile], old_files: list[TaskFile]) -> None:
     """与审核解析隔离：保留旧节点，不运行合同校验或合同向量。"""
     task_id, current = task.id, None
+    saved = []
     try:
         # 与发送、加文件共用任务行锁；脱敏完成处还会重新锁定并读取全部批次。
         task = db.scalar(select(Task).where(Task.id == task_id).with_for_update()
@@ -287,17 +288,21 @@ def _parse_assistant(db: Session, task: Task, files: list[TaskFile], old_files: 
                 if not queued and (file.media or {}).get('stage') != 'failed':
                     jobs.enqueue(db, 'transcribe', {'task_id': str(task.id), 'file_id': str(file.id)})
                 db.commit()
+                saved.clear()
             else:
-                ocr_used += _parse_file(db, task, file, ocr_used)
+                ocr_used += _parse_file(db, task, file, ocr_used, saved)
                 if task.purpose == 'chat':  # 认出是会话里某份文件的新一稿（V35-D-02）
                     from app.review.drafts import auto_link
                     auto_link(db, task, file)
         db.commit()
+        saved.clear()
         from app.parsing.transcribe import finish
         progress.phase(db, task_id, 'detect')
         finish(db, task_id)
     except ParseError as exc:
         db.rollback()
+        for key, mode in saved:
+            storage.delete_original(key, storage_mode=mode)
         for file in files:
             if file.ext in filecheck.AUDIO_EXTS and file.original_name == current:
                 file.media = {**(file.media or {}), 'stage': 'failed', 'error': 'decode_failed'}
@@ -306,6 +311,8 @@ def _parse_assistant(db: Session, task: Task, files: list[TaskFile], old_files: 
         logger.info("task %s 解析失败", task_id)
     except Exception:
         db.rollback()
+        for key, mode in saved:
+            storage.delete_original(key, storage_mode=mode)
         _fail(db, task_id, current, MSG_INTERNAL)
         raise
     finally:
@@ -376,16 +383,16 @@ def _parse_draft(db: Session, task: Task, file_ids: list[str]) -> None:
                     file.parse_error = None
                 ocr_used += used
             except ParseError as exc:
-                for key in saved[count:]:
-                    storage.delete_original(key)
+                for key, mode in saved[count:]:
+                    storage.delete_original(key, storage_mode=mode)
                 del saved[count:]
                 file.parse_error = str(exc)
         # 解析各自进行，写入统一脱敏结果前锁任务并重读；后提交者能看到先提交的节点。
         task = db.scalar(select(Task).where(Task.id == task_id).with_for_update().execution_options(populate_existing=True))
         if task is None or task.status not in ('draft', 'awaiting_confirm') or task.latest_run_id is not None:
             db.rollback()
-            for key in saved:
-                storage.delete_original(key)
+            for key, mode in saved:
+                storage.delete_original(key, storage_mode=mode)
             return
         result = recompute_task(db, task)
         from app.redaction import engine, keep_terms
@@ -395,8 +402,8 @@ def _parse_draft(db: Session, task: Task, file_ids: list[str]) -> None:
         db.commit()
     except Exception:
         db.rollback()
-        for key in saved:
-            storage.delete_original(key)
+        for key, mode in saved:
+            storage.delete_original(key, storage_mode=mode)
         if db.get(Task, task_id) is None:
             return
         for file in db.scalars(select(TaskFile).where(TaskFile.task_id == task_id, TaskFile.id.in_(selected),
