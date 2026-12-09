@@ -193,7 +193,7 @@ class ReleaseInfo:
 
 
 def _images(src, version):
-    hashes, sizes, metadata = {}, {}, {}
+    hashes, sizes, metadata, configs = {}, {}, {}, {}
     def member(name, directory, body):
         if directory:
             _require(name in ("blobs","blobs/sha256") or re.fullmatch(HEX,name), "IMAGE_MANIFEST")
@@ -202,10 +202,24 @@ def _images(src, version):
         _require(keep or re.fullmatch(fr"blobs/sha256/{HEX}|{HEX}\.json|{HEX}/(?:layer\.tar|json|VERSION)", name),
                  "IMAGE_MANIFEST")
         sizes[name] = body.left
-        val = _pump(body, keep=keep)
+        # docker save 的 config 可能是旧式根 JSON，也可能是 OCI blob。只暂读小对象，
+        # 仅保留 Linux 镜像的层数；不返回配置、环境变量或任何层内容。
+        possible_config = sizes[name] <= BLOCK and (name.startswith("blobs/sha256/") or
+                                                     re.fullmatch(fr"{HEX}\.json", name))
+        val = _pump(body, keep=keep or possible_config)
         hashes[name] = body.hash.hexdigest()
         if keep:
             metadata[name] = _json(val)
+        elif possible_config:
+            try:
+                obj = _json(val)
+            except (UnicodeError, ValueError, RecursionError):
+                obj = None
+            if isinstance(obj, dict) and obj.get("os") == "linux" and obj.get("architecture") in ("amd64", "arm64"):
+                rootfs = obj.get("rootfs")
+                ids = rootfs.get("diff_ids") if isinstance(rootfs, dict) and rootfs.get("type") == "layers" else None
+                if isinstance(ids, list) and all(isinstance(i,str) and re.fullmatch("sha256:"+HEX, i) for i in ids):
+                    configs[name] = len(ids)
         if name.startswith("blobs/sha256/"):
             _require(name.rsplit("/",1)[1] == hashes[name], "IMAGE_MANIFEST")
     _scan(src, member, cap=MAX_EXPANDED, max_entries=8192, image=True)
@@ -220,9 +234,11 @@ def _images(src, version):
         _require(type(names) is list and 0 < len(names) <= len(NAMES) and type(layers) is list and
                  all(type(p) is str and p in hashes and re.fullmatch(fr"blobs/sha256/{HEX}|{HEX}/layer\.tar", p)
                      for p in layers), "IMAGE_MANIFEST")
+        _require(configs.get(config) == len(layers), "IMAGE_MANIFEST")
         for tag in names:
-            _require(type(tag) is str and tag not in tags, "IMAGE_MANIFEST")
+            _require(type(tag) is str, "IMAGE_MANIFEST")
             tag = tag.removeprefix("docker.io/library/")
+            _require(tag not in tags, "IMAGE_MANIFEST")
             component = next((n for n in NAMES if tag == f"aireview-{n}:{version}"), None)
             _require(component, "IMAGE_MANIFEST")
             tags.add(tag)
