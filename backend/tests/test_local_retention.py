@@ -169,8 +169,18 @@ def test_expiry_lock_jobs_and_same_bytes_restore_only_temporary_lease(
         assert not f.temp_deleted_at and f.temp_expires_at > utcnow()
         assert (f.storage_mode, f.sha256) == ("local",_sha(data))
         assert db.scalar(select(func.count()).select_from(LlmCall)) == 0
-    # 同一份字节从 Web 补传后，本次导出恢复；不会写进长保留卷。
+    # 报告从结果生成不续期；重新生成批注需要原件，确实会刷新空闲期。
+    before = utcnow() - timedelta(hours=1)
+    with sm.begin() as db:
+        f = db.get(TaskFile, fid)
+        f.temp_last_used_at, f.temp_expires_at = before, before + timedelta(hours=24)
+    assert web.get(f"/api/v1/runs/{rid}/report").is_success
+    with sm() as db:
+        assert db.get(TaskFile,fid).temp_last_used_at == before
     assert web.get(f"/api/v1/runs/{rid}/annotated?file_seq=1").is_success
+    with sm() as db:
+        f = db.get(TaskFile,fid)
+        assert f.temp_last_used_at > before and f.temp_expires_at > before + timedelta(hours=24)
     assert not any(p.is_file() for p in durable.rglob("*"))
     # 显式选择新稿才建立下一稿；不同 SHA 不能替换原来的结果或身份。
     updated = _doc("合成新稿：在十四日内验收。")
