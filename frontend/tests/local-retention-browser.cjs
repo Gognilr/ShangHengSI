@@ -43,14 +43,14 @@ test('合成文件：双端保留方式、原件到期和改稿提示不会改�
         await page.addInitScript(({desktop,dark})=>{
           localStorage.setItem('si.appearance', JSON.stringify({shell:dark?'night':'light',fx:dark?'off':'full',fs:dark?'xl':'md'}))
           if(!desktop) return
-          window.__bindings=[]; window.__fixtureState='changed'
+          window.__bindings=[]; window.__fixtureState=dark?'unavailable':'missing'
           window.__TAURI_INTERNALS__={invoke:async(cmd,args)=>{
             window.__bindings.push({cmd,args})
             if(cmd==='desktop_binding_preference'){
               if(args.mode) sessionStorage.setItem('fixtureMode',args.mode)
               return {mode:sessionStorage.getItem('fixtureMode')||'server'}
             }
-            if(cmd==='desktop_binding_action') return {status:window.__fixtureState}
+            if(cmd==='desktop_binding_action'){if(args.action==='rebind')window.__fixtureState='changed';return {status:window.__fixtureState}}
             return null
           }}
         },{desktop,dark})
@@ -99,6 +99,10 @@ test('合成文件：双端保留方式、原件到期和改稿提示不会改�
           const notice=page.locator('.original-notice').first()
           await notice.waitFor()
           if(desktop){
+            await page.locator('.original-notice[data-state="'+(dark?'unavailable':'missing')+'"]').first().waitFor()
+            await capture(page,combo+(dark?'-unavailable':'-missing'))
+            if(dark)await page.evaluate(()=>{window.__fixtureState='changed'})
+            await notice.getByRole('button',{name:dark?'重试':'重新关联文件'}).click()
             await page.getByRole('button',{name:'作为新稿复审'}).first().waitFor()
             assert.ok(await page.evaluate(({fid,sha})=>window.__bindings.some(c=>c.cmd==='desktop_binding_action'&&c.args.action==='status'&&c.args.fileId===fid&&c.args.expectedSha256===sha),{fid,sha}))
           }else{
