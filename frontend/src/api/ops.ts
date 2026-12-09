@@ -49,9 +49,20 @@ export interface StagedRelease {
 export interface StagingList {items:StagedRelease[];chunk_bytes:number;max_bytes:number}
 export interface ReleaseCheck {id:string;state:'pass'|'manual'|'blocked';code:string}
 export interface ReleasePreflight {package_id:string;version:string;base_version:string|null;sha256:string;state:'manual_review'|'blocked';remote_execution:false;checks:ReleaseCheck[];checked_at:string}
+export interface UpdateAssertions {snapshot_confirmed:true;window_confirmed:true;backup_confirmed:true;recovery_confirmed:true}
+export interface UpdateIdentity {job_id:string;package_id:string;from_version:string;to_version:string;sha256:string}
+export interface UpdatePreparation extends UpdateIdentity {expires_at:string;preview_token:string;caddy_review:boolean}
+export interface UpdateJob extends UpdateIdentity { state:'unconfirmed'|'queued'|'running'|'manual_caddy'|'succeeded'|'failed'|'interrupted';code:string }
 const base = '/admin/ops'
 const releases=base+'/updates/packages'
 export const opsApi = {
+  updateCapability:()=>http.get<{available:boolean}>(base+'/updates/capability'),
+  updateJobs:()=>http.get<{items:UpdateJob[]}>(base+'/updates/jobs'),
+  updateJob:(id:string)=>http.get<UpdateJob>(base+'/updates/jobs/'+encodeURIComponent(id)),
+  prepareUpdate:(id:string,checks:UpdateAssertions)=>http.post<UpdatePreparation>(releases+'/'+encodeURIComponent(id)+'/prepare',checks),
+  executeUpdate:(p:UpdatePreparation,version:string)=>http.post<UpdateJob>(releases+'/'+encodeURIComponent(p.package_id)+'/execute',{preview_token:p.preview_token,confirm:true,version}),
+  prepareContinuation:(id:string,checks:UpdateAssertions)=>http.post<UpdatePreparation>(base+'/updates/jobs/'+encodeURIComponent(id)+'/resume/prepare',{...checks,caddy_reviewed:true}),
+  continueUpdate:(p:UpdatePreparation,version:string)=>http.post<UpdateJob>(base+'/updates/jobs/'+encodeURIComponent(p.job_id)+'/resume',{preview_token:p.preview_token,confirm:true,version}),
   packages:()=>http.get<StagingList>(releases),
   stage:(signature:string)=>http.post<StagedRelease>(releases,{signature}),
   append:(id:string,chunk:Blob,offset:number,signal:AbortSignal)=>http.putChunk<StagedRelease>(releases+'/'+encodeURIComponent(id)+'/content',chunk,offset,signal),

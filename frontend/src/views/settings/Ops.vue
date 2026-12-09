@@ -5,6 +5,7 @@ import { ApiError } from '@/api/http'
 import { CACHE_LABELS, knownCategory, opsApi, ACTION_LABELS, knownAction, knownTarget, localAllow, SERVICE_LABELS, type HostService, type LogSummary, type OpsAction, type ServiceJob, type ServicePreview, type StagedRelease, type ReleasePreflight, type CacheCategory, type CachePreview, type CacheSummary, type OpsStatus, type PreviewRow } from '@/api/ops'
 import { useAuthStore } from '@/stores/auth'
 import { formatDateTime } from '@/utils/time'
+import ReleaseExecution from '@/components/ops/ReleaseExecution.vue'
 import SettingSection from '@/components/SettingSection.vue'
 import SiBadge from '@/components/ui/SiBadge.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
@@ -222,6 +223,9 @@ const checkRows=computed(()=>Object.entries(checkNames).map(([id,label])=>{
 }))
 const manualOnly=computed(()=>report.value?.state==='manual_review' && report.value.remote_execution===false
   && checkRows.value.every(r=>r.state!=='blocked') && checkRows.value.filter(r=>['signature','archive','version'].includes(r.id)).every(r=>r.state==='pass'))
+const caddyOnly=computed(()=>report.value?.state==='blocked' && checkRows.value.some(r=>r.id==='caddy'&&r.state==='blocked')
+  && report.value.checks.some(c=>c.id==='caddy'&&c.code==='CADDY_REVIEW_REQUIRED')
+  && checkRows.value.every(r=>r.id==='caddy' || (['pve_snapshot','maintenance_window','recovery'].includes(r.id) ? r.state==='manual' : r.state==='pass')))
 const onsite=[
   ['snapshot','已在 PVE 创建可回退快照，并记录其标识。'],
   ['backup','已核对最近备份、校验结果、对应密钥和恢复验证记录。'],
@@ -383,7 +387,7 @@ onBeforeUnmount(()=>{ ++epoch; releaseReset(); discard() })
         <p v-else-if="!jobsError" class="muted">暂无已返回的维护记录。</p>
       </div>
     </SettingSection>
-    <SettingSection title="离线更新包" description="只暂存和预检服务器发布包。不会安装、重启或执行回退；桌面客户端更新使用独立通道。" stacked>
+    <SettingSection title="离线更新包" description="暂存和预检不会安装。受控升级需要另行确认；桌面客户端更新使用独立通道。" stacked>
       <template #actions><el-button :disabled="!!releaseBusy" @click="listReleases">{{ releaseOpen ? '刷新暂存列表' : '管理离线更新包' }}</el-button></template>
       <template v-if="releaseOpen">
         <p v-if="releaseBusy==='list'" role="status">正在读取本人暂存的更新包…</p>
@@ -415,13 +419,14 @@ onBeforeUnmount(()=>{ ++epoch; releaseReset(); discard() })
         </template>
         <p v-if="releaseBusy==='check'" role="status">正在核对签名、版本、归档内容与部署前置条件…</p>
         <div v-if="report" class="preflight">
-          <SiNotice :type="manualOnly?'info':'warning'" :closable="false" :title="manualOnly?'技术预检已返回，仍须现场核对':'预检有阻塞，不能进入部署'" description="没有安装、重启或更改现有部署。预检不是发布授权。" />
+          <SiNotice :type="manualOnly?'info':'warning'" :closable="false" :title="manualOnly?'技术预检已返回，仍须现场核对':caddyOnly?'Caddy 配置待核对，不能直接启动服务':'预检有阻塞，不能进入部署'" description="没有安装、重启或更改现有部署。预检不是发布授权。" />
           <p>目标版本 {{ report.version || '未知' }} · 基础版本 {{ report.base_version || '未指定' }} · 检查于 {{ formatDateTime(report.checked_at) }}</p>
           <ul class="rows"><li v-for="c in checkRows" :key="c.id"><b>{{ c.label }}</b><SiBadge :tone="c.state==='pass'?'ok':c.state==='manual'?'neutral':'warn'">{{ c.state==='pass'?'已核对':c.state==='manual'?'现场核对':'阻塞' }}</SiBadge><span>{{ c.reason }}</span></li></ul>
           <h3>人工部署前必核对</h3>
           <p class="muted">以下勾选仅供本次核对，不会创建快照、补做备份、批准停机或触发执行。</p>
           <fieldset><legend class="sr-only">现场核对清单</legend><label v-for="[key,label] in onsite" :key="key" class="check-row"><input v-model="reviewed" type="checkbox" :value="key">{{ label }}</label></fieldset>
-          <p v-if="!manualOnly">先处理上方阻塞并重新预检；不要据此包开始部署。</p>
+          <p v-if="caddyOnly">先核对配置。仅当宿主支持受控暂停并能复核完整配置时，才可准备此次升级。</p>
+          <p v-else-if="!manualOnly">先处理上方阻塞并重新预检；不要据此包开始部署。</p>
           <p v-else-if="reviewed.length<onsite.length">仍有 {{ onsite.length-reviewed.length }} 项现场条件待核对。</p>
           <p v-else>本页清单已勾选，尚未执行升级。由负责人另行决定是否进入已批准的停机窗口。</p>
         </div>
@@ -432,6 +437,8 @@ onBeforeUnmount(()=>{ ++epoch; releaseReset(); discard() })
             <li>若出现 <code>Caddyfile.new</code> 或 <code>caddy/*.new</code>，暂停后续操作，人工核对并验证配置。健康检查失败时保留现状与日志，按恢复手册处理，不自动覆写数据库。</li></ol>
         </details>
       </template>
+      <ReleaseExecution :key="scope" :owner="scope" :open="releaseOpen" :report="report"
+        :eligible="Boolean(manualOnly || caddyOnly)" :attested="reviewed.length===onsite.length" />
     </SettingSection>
     <el-dialog :model-value="!!removeId" title="移除这份暂存包？" width="min(440px, 94vw)" :close-on-click-modal="false" @update:model-value="closeRemove">
       <p>仅删除本人在专用暂存区的包（SHA-256 前缀 {{ objects.find(r=>r.id===removeId)?.sha256.slice(0,12) }}）。不删除已部署版本或备份；如需再用，请重新上传。</p>
