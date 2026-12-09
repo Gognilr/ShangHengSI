@@ -49,8 +49,16 @@ def windows_store(verb,arg):
 def trust_count(thumb,store="LocalMachine"):
     assert store in ("LocalMachine","CurrentUser")
     assert all(ch in "0123456789ABCDEF" for ch in thumb) and len(thumb)==40
-    cmd="@(Get-ChildItem Cert:\\"+store+"\\Root | Where-Object Thumbprint -eq '"+thumb+"').Count"
-    return int(subprocess.check_output(["powershell.exe","-NoProfile","-NonInteractive","-Command",cmd],text=True,timeout=30).strip())
+    query=(["certutil.exe"]+(["-user"] if store=="CurrentUser" else [])+["-store","Root",thumb])
+    r=subprocess.run(query,capture_output=True,text=True,timeout=20)
+    if r.returncode==0:
+        # Do not print or enumerate other trust anchors; query only the generated fingerprint.
+        assert thumb.lower() in r.stdout.lower().replace(" ",""),"fingerprinted object not identified"
+        return 1
+    if r.returncode&0xffffffff==0x80092004 or "0x80092004" in (r.stdout+r.stderr).lower():
+        return 0
+    raise AssertionError("Could not inspect test fingerprint: "+hex(r.returncode&0xffffffff))
+
 
 def one(name,root,signer,dir,runner):
     wrong,expired=name=="wrong-host",name=="expired"
@@ -134,7 +142,9 @@ def main():
     try:
         os_pub=temp/"fixture-os.cer";os_pub.write_bytes(system[1].public_bytes(serialization.Encoding.DER))
         (temp/"company.pub.pem").write_bytes(company[1].public_bytes(serialization.Encoding.PEM))
-        assert windows_store("-addstore",os_pub).returncode==0 and trust_count(thumbs[0])==1
+        added=windows_store("-addstore",os_pub)
+        print("test root provisioning exit",added.returncode,flush=True)
+        assert added.returncode==0 and trust_count(thumbs[0])==1
         failures=[]
         for name,signer in (("system",system),("company",company),("untrusted",other),("wrong-host",company),("expired",company)):
             try: one(name,company,signer,temp,runner)
@@ -142,7 +152,8 @@ def main():
                 failures.append(name+":"+str(exc)[:120]);print("FAIL case",name,type(exc).__name__,flush=True)
         assert not failures,failures
     finally:
-        if trust_count(thumbs[0]): assert windows_store("-delstore",thumbs[0]).returncode==0
+        # Always attempt removal by the generated thumbprint, even when a prior readback failed.
+        windows_store("-delstore",thumbs[0])
         assert all(trust_count(t,store)==0 for t in thumbs for store in ("CurrentUser","LocalMachine")),"test root cleanup"
         # Child WebView2 may still briefly hold its disposable cache while shutting down.
         for key in temp.glob("key-*.pem"): key.unlink(missing_ok=True)
