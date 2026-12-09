@@ -1,0 +1,134 @@
+# Inert template: not installed in .github/workflows. Replace __CANDIDATE__ with the approved
+# immutable 40-hex business commit on the isolated CI branch only after the Z freeze.
+name: V39-Z same-candidate joint acceptance
+on:
+  push:
+    branches: [work/v3.9-acceptance-ci]
+permissions:
+  contents: read
+env:
+  SHSI_Z_CANDIDATE: "__CANDIDATE__"
+jobs:
+  backend-full:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHSI_Z_CANDIDATE }}
+          persist-credentials: false
+      # This optional cache must contain ONLY the eight publicly licensed, pinned model files,
+      # never data, environment files, keys, credentials or backups. A miss is not a pass.
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/shsi-public-models
+          key: v39-z-public-only-${{ hashFiles('backend/models/*/MANIFEST.sha256') }}
+      - name: Full Docker Python 3.12 suite on isolated pgvector
+        env:
+          SHSI_Z_DISPOSABLE: "1"
+          SHSI_Z_MODEL_DIR: ${{ runner.temp }}/shsi-public-models
+        run: bash deploy/validation/v39_z_backend.sh
+      - name: Independently read pytest exit code
+        if: always()
+        run: |
+          test -f "$RUNNER_TEMP/v39-z-receipts/pytest.exit"
+          test "$(cat "$RUNNER_TEMP/v39-z-receipts/pytest.exit")" = 0
+          cat "$RUNNER_TEMP/v39-z-receipts/summary.txt"
+      - name: Keep scoped receipts (no model weights, test data, paths or raw logs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v39-z-pytest-receipts
+          path: |
+            ${{ runner.temp }}/v39-z-receipts/candidate.sha
+            ${{ runner.temp }}/v39-z-receipts/summary.txt
+            ${{ runner.temp }}/v39-z-receipts/pytest.exit
+            ${{ runner.temp }}/v39-z-receipts/pytest.not-run
+          if-no-files-found: error
+          retention-days: 30
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHSI_Z_CANDIDATE }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify source and build shared frontend
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SHSI_Z_CANDIDATE"
+          npm --prefix frontend ci --include=dev --no-audit --no-fund
+          npm --prefix frontend run build
+      - name: Chromium regression with synthetic data
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/ui-only" --no-audit --no-fund --ignore-scripts playwright-core@1.62.1
+          export CHROME_BIN="$(command -v google-chrome)" NODE_PATH="$RUNNER_TEMP/ui-only/node_modules"
+          export O01_SCREENSHOTS="$RUNNER_TEMP/screens" D02_SCREENSHOTS="$RUNNER_TEMP/screens"
+          mkdir "$RUNNER_TEMP/screens"
+          node --test frontend/tests/ops-release-job-browser.cjs frontend/tests/deferred-edit-guards.mjs frontend/tests/ops-browser.cjs frontend/tests/ops-executor-browser.cjs frontend/tests/ops-update-browser.cjs frontend/tests/local-retention-browser.cjs
+      - name: Preserve synthetic screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: v39-z-synthetic-browser-screens
+          path: ${{ runner.temp }}/screens/*.png
+          if-no-files-found: error
+          retention-days: 30
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [desktop, fapiao-print-master]
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHSI_Z_CANDIDATE }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify immutable revision, run unit tests and compile actual release binary
+        shell: pwsh
+        env:
+          COMPONENT: ${{ matrix.component }}
+        run: |
+          if ((git rev-parse HEAD) -ne $env:SHSI_Z_CANDIDATE) { throw "wrong checkout" }
+          if ($env:COMPONENT -eq 'desktop') {
+            cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib capture_is_a_bounded_prefix -- --nocapture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            npm --prefix fapiao-print-master ci --include=dev --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            npm --prefix fapiao-print-master test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          cargo build --locked --release --manifest-path "$env:COMPONENT/src-tauri/Cargo.toml" --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Hash only the native executable, not a signature or an installation/field acceptance.
+          Get-ChildItem "$env:COMPONENT/src-tauri/target/release/*.exe" | Get-FileHash -Algorithm SHA256
+  host-rehearsal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHSI_Z_CANDIDATE }}
+          persist-credentials: false
+      - name: Actual isolated Ubuntu/systemd signed-upgrade rehearsal
+        env:
+          SHSI_SYNTHETIC_VM: '1'
+        run: |
+          test "$(git rev-parse HEAD)" = "$SHSI_Z_CANDIDATE"
+          python3 -m unittest discover -s deploy/ops-agent -p test_ops_agent.py -v
+          python3 deploy/ops-agent/tests/hosted_upgrade_vm.py
