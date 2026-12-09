@@ -55,7 +55,7 @@ def trust_count(thumb,store="LocalMachine"):
         # Do not print or enumerate other trust anchors; query only the generated fingerprint.
         assert thumb.lower() in r.stdout.lower().replace(" ",""),"fingerprinted object not identified"
         return 1
-    if r.returncode&0xffffffff==0x80092004 or "0x80092004" in (r.stdout+r.stderr).lower():
+    if r.returncode&0xffffffff in (0x80092004,0x80090011):  # CRYPT_E_NOT_FOUND / NTE_NOT_FOUND
         return 0
     raise AssertionError("Could not inspect test fingerprint: "+hex(r.returncode&0xffffffff))
 
@@ -137,19 +137,23 @@ def main():
     system=certificate(label+"-os");company=certificate(label+"-company");other=certificate(label+"-other")
     # SHA-1 only selects a cert by Windows store thumbprint, not for verifying any signature.
     thumbs=[x[1].fingerprint(hashes.SHA1()).hex().upper() for x in (system,company,other)]
-    assert all(trust_count(t,store)==0 for t in thumbs for store in ("CurrentUser","LocalMachine"))
     temp=Path(tempfile.mkdtemp(prefix="shsi-tls-",dir=os.environ["RUNNER_TEMP"]))
     try:
         os_pub=temp/"fixture-os.cer";os_pub.write_bytes(system[1].public_bytes(serialization.Encoding.DER))
         (temp/"company.pub.pem").write_bytes(company[1].public_bytes(serialization.Encoding.PEM))
-        added=windows_store("-addstore",os_pub)
-        print("test root provisioning exit",added.returncode,flush=True)
-        assert added.returncode==0 and trust_count(thumbs[0])==1
         failures=[]
-        for name,signer in (("system",system),("company",company),("untrusted",other),("wrong-host",company),("expired",company)):
+        def try_case(name,signer):
             try: one(name,company,signer,temp,runner)
             except (AssertionError,subprocess.SubprocessError,OSError) as exc:
                 failures.append(name+":"+str(exc)[:120]);print("FAIL case",name,type(exc).__name__,flush=True)
+        # Do not let OS trust provisioning obscure the four independent private-CA cases.
+        for name,signer in (("company",company),("untrusted",other),("wrong-host",company),("expired",company)):
+            try_case(name,signer)
+        assert all(trust_count(t,store)==0 for t in thumbs for store in ("CurrentUser","LocalMachine"))
+        added=windows_store("-addstore",os_pub)
+        print("test root provisioning exit",added.returncode,flush=True)
+        assert added.returncode==0 and trust_count(thumbs[0])==1
+        try_case("system",system)
         assert not failures,failures
     finally:
         # Always attempt removal by the generated thumbprint, even when a prior readback failed.
