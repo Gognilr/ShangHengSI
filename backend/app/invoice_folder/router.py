@@ -14,6 +14,7 @@ from app.db.models import DeviceSession, User
 from app.db.session import get_db
 from app.invoice_folder import service
 from app.invoice_folder.schemas import MAX_BYTES, MAX_FILES, Manifest, VerifyRequest
+from app.invoice_oa.state import folder_coverage
 from app.security.sessions import AuthContext, require_auth
 from app.security.errors import AppError
 from app.security.permissions import require
@@ -114,3 +115,10 @@ def verify(event_id: UUID, body: VerifyRequest, response: Response,
            user: User = Depends(_audit), db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
     return service.verify(db, user, event_id, body.note)
+
+
+@router.get("/coverage")
+def coverage(response: Response, user: User = Depends(require("use.invoice_folder", "content.invoice_audit")),
+             db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return folder_coverage(db)

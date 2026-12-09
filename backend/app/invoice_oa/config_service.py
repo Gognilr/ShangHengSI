@@ -168,7 +168,9 @@ def save_config(db, user_id, cfg: ConnectionConfig):
             state = db.get(InvoiceSyncState, t.id)
             if state is not None:
                 state.covered_from = state.covered_to = None
-                state.window_cursor = state.unpaid_cursor = None
+                state.window_cursor = state.unpaid_cursor = state.paid_cursor = None
+                state.last_success_at = state.last_incremental_at = state.last_unpaid_at = state.last_paid_at = None
+                state.next_retry_at, state.failures, state.paused = None, [], True
         t.company, t.enabled = new.company, new.enabled
         t.field_map = {"labels": fields, "paid_values": new.paid_values, "unconfirmed_values": new.unconfirmed_values}
     audit.record(db, "invoice_oa_config", user_id=user_id, detail={"templates": len(requested), "enabled": cfg.enabled})
