@@ -206,3 +206,44 @@ def test_native_authority_and_actual_archive_splits_server_and_temporary_origina
         dump.write_bytes(tar.extractfile("db.dump").read())
     from app.backup.references import dump_file_keys
     assert dump_file_keys(dump) == {server_key}
+
+
+def test_reassociation_holds_the_same_file_lock_as_expiry(local_file, db_sessionmaker):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from sqlalchemy import event
+
+    _,web,csrf,tid,fid,data,_ = local_file
+    with db_sessionmaker.begin() as db:
+        db.execute(update(Job).where(Job.payload["task_id"].astext == tid).values(status="done"))
+        # 处理已结束；让这一行只因正在续传而受到保护。
+        db.get(Task, UUID(tid)).status = "reviewed"
+        engine = db.get_bind()
+    _expire(db_sessionmaker, fid)
+    locked, release = Event(), Event()
+
+    def pause_after_lock(conn,cursor,statement,parameters,context,many):
+        sql = statement.lower()
+        if "task_files" in sql and "for update" in sql and "skip locked" not in sql and not locked.is_set():
+            locked.set()
+            if not release.wait(8): raise AssertionError("重传持有行锁时清理必须跳过，不得阻塞")
+
+    event.listen(engine, "after_cursor_execute", pause_after_lock)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            upload = pool.submit(web.post, f"{SESSIONS}/{tid}/files/{fid}/reassociate", content=data,
+                                 headers={"X-CSRF-Token":csrf,"Content-Type":"application/octet-stream"})
+            try:
+                assert locked.wait(6), "原件恢复须先锁住匹配的文件行"
+                assert _cleanup(db_sessionmaker) == 0
+            finally:
+                release.set()
+            res = upload.result(timeout=8)
+            assert res.is_success, res.text
+    finally:
+        release.set()
+        event.remove(engine,"after_cursor_execute",pause_after_lock)
+    assert _cleanup(db_sessionmaker) == 0
+    with db_sessionmaker() as db:
+        f = db.get(TaskFile,fid)
+        assert f.temp_expires_at > utcnow() and f.temp_deleted_at is None and f.sha256 == _sha(data)
