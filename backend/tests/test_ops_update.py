@@ -1,7 +1,7 @@
 """Signed fictional packages only; never build/load an image or run an upgrade here."""
 import hashlib
 import io
-import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -26,14 +26,20 @@ DUMMY = b"synthetic release fixture\n"
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def package(version="3.9.1"):
+def package(version="3.9.1", docker_image=None):
     prefix = f"aireview-{version}-from-3.9.0"
     files = {p: DUMMY for p in (*CADDY, ".env.example", "docker-compose.yml", "models.yaml",
               "model-manifests/asr.sha256", "model-manifests/mt.sha256", *(f"scripts/{s}.sh" for s in
               ("lib", "install", "upgrade", "backup_now", "restore", "rotate_key")))}
     files["VERSION"] = (version + "\n").encode("ascii")
     files["images/images.txt"] = b""
-    files["images/reuse.txt"] = "".join(f"{name} 3.9.0 {IMAGE}\n" for name in NAMES).encode("ascii")
+    reuse=NAMES
+    if docker_image:
+        image_id, content=docker_image
+        files[f"images/aireview-images-{version}.tar"]=content
+        files["images/images.txt"]=f"aireview-web:{version} {image_id}\n".encode("ascii")
+        reuse=tuple(n for n in NAMES if n!="web")
+    files["images/reuse.txt"] = "".join(f"{name} 3.9.0 {IMAGE}\n" for name in reuse).encode("ascii")
     files["SHA256SUMS"] = "".join(f"{hashlib.sha256(data).hexdigest()}  ./{k}\n"
                                   for k, data in sorted(files.items())).encode("utf8")
     out = io.BytesIO()
@@ -189,3 +195,19 @@ def test_signed_staging_denies_untrusted_source_wrong_bytes_and_other_accounts(
     assert rejected.status_code==422 and not calls
     pin.unlink()
     assert create(op,csrf,sig).status_code==503
+
+def test_real_docker_save_if_supplied(ops_user,staging):
+    """Hosted gate supplies the real output of docker save for an inert one-file Linux image."""
+    saved=os.environ.get("SHSI_FIXTURE_DOCKER_SAVE")
+    if not saved:
+        pytest.skip("Disposable docker-save artifact not provided")
+    path=Path(saved)
+    assert path.stat().st_size<12*1024*1024
+    op,csrf=ops_user
+    signed,*_=staging
+    data=package(docker_image=(os.environ["SHSI_FIXTURE_IMAGE_ID"],path.read_bytes()))
+    created=create(op,csrf,signed(data));assert created.is_success,created.text
+    rid=created.json()
+    assert put(op,csrf,rid,0,data).is_success
+    report,checks=checked(op,csrf,rid)
+    assert checks["archive"]["state"]=="pass" and checks["base_images"]["state"]=="pass"
