@@ -357,6 +357,9 @@ class TaskFile(Base):
         enum_check("ext", ["docx", "pdf", "xlsx", "jpg", "png", "doc", "xls", "wps", "et", "rtf", "mp3", "m4a", "wav", "amr", "aac", "mp4"]),
         enum_check("doc_type", DOC_TYPES),
         enum_check("doc_type_source", ["auto", "user"]),
+        enum_check("storage_mode", ["server", "local"]),
+        Index("ix_task_files_local_expiry", "temp_expires_at",
+              postgresql_where=text("storage_mode = 'local' AND temp_deleted_at IS NULL")),
     )
 
     id: Mapped[uuid.UUID] = uuid_pk()
@@ -383,6 +386,11 @@ class TaskFile(Base):
     page_count: Mapped[Optional[int]] = mapped_column(Integer)
     has_revisions: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     warnings: Mapped[Any] = _jsonb_list()
+    # 本地保留的源文件归用户管理；临时副本清除不等于原件或历史节点已删除。
+    storage_mode: Mapped[str] = mapped_column(String(8), nullable=False, server_default="server")
+    temp_last_used_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
+    temp_expires_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
+    temp_deleted_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
     original_deleted_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
     confirmed_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
     created_at: Mapped[datetime] = _ts_now()
