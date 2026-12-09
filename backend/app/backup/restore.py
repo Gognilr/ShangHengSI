@@ -22,7 +22,7 @@ from pathlib import Path
 
 import psycopg
 from psycopg import sql
-from sqlalchemy import create_engine, delete, select, text, update
+from sqlalchemy import create_engine, delete, inspect, select, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
@@ -266,10 +266,14 @@ def prepare(tar_path: str | Path, work_dir: str | Path) -> dict:
                 raise RestoreError("备份来自更新的系统版本，请先升级到不低于备份时的版本再恢复")
 
             try:
-                required_keys = dump_file_keys(dump_dest)
+                local_keys = set()
+                required_keys = dump_file_keys(dump_dest, local_keys=local_keys)
             except ReferenceError as exc:
                 raise RestoreError(str(exc)) from None
-            missing = required_keys - {m.name.split("/", 1)[1] for m in file_ms}
+            present = {m.name.split("/", 1)[1] for m in file_ms}
+            if present & local_keys:
+                raise RestoreError("备份包包含不应归档的临时原件，未执行恢复")
+            missing = required_keys - present
             if missing:
                 raise RestoreError(f"备份缺少数据库快照引用的原件（{len(missing)} 件），当前数据库和原件未改动")
 
@@ -321,6 +325,11 @@ def _pg_restore(params: dict, dbname: str, dump_path: Path) -> int:
         raise RestoreError("未找到 pg_restore") from None
 
 
+def _has_storage_mode(db) -> bool:
+    # 兼容 0069 之前的备份，恢复时尚未执行后续升级迁移。
+    return "storage_mode" in {c["name"] for c in inspect(db.connection()).get_columns("task_files", schema="public")}
+
+
 def _after_restore(params: dict, dbname: str, files: int) -> str:
     """在恢复出的库中清理（Q-118）：删除全部会话，进行中的 job 与备份记录置为失败，写审计。返回迁移版本。"""
     url = make_url(normalize_url(get_settings().database_url)).set(database=dbname)
@@ -330,6 +339,10 @@ def _after_restore(params: dict, dbname: str, files: int) -> str:
             revision = db.scalar(text("SELECT version_num FROM alembic_version"))
             now = utcnow()
             db.execute(delete(UserSession))
+            if _has_storage_mode(db):
+                # 数据库快照不携带临时文件。即使旧环境碰巧留有同名文件，也不能盲用。
+                db.execute(update(TaskFile).where(TaskFile.storage_mode == "local", TaskFile.temp_deleted_at.is_(None))
+                           .values(temp_deleted_at=now))
             db.execute(update(Job).where(Job.status == "running")
                        .values(status="failed", last_error=RESTORED_JOB_ERROR, finished_at=now))
             db.execute(update(BackupRecord).where(BackupRecord.status == "running")
@@ -464,8 +477,11 @@ def verify(expect_files: int) -> dict:
     files_dir = _files_dir()
     present = set(_original_names(files_dir))
     with get_sessionmaker()() as db:
-        rows = db.execute(select(TaskFile.storage_key, TaskFile.media_storage_key, TaskFile.converted_storage_key)
-                          .where(TaskFile.original_deleted_at.is_(None))).all()
+        stmt = select(TaskFile.storage_key, TaskFile.media_storage_key, TaskFile.converted_storage_key
+                      ).where(TaskFile.original_deleted_at.is_(None))
+        if _has_storage_mode(db):
+            stmt = stmt.where(TaskFile.storage_mode == "server")
+        rows = db.execute(stmt).all()
     keys = {key for row in rows for key in file_keys(*row)}
     missing = len(keys - present)
     result = {"files": len(present), "expected": expect_files, "records": len(rows), "missing": missing,

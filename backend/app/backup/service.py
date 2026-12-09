@@ -234,14 +234,15 @@ def _locked_backup(db: Session, *, trigger: str, user_id: uuid.UUID | None, now:
         work.mkdir(mode=0o700)
         dump = work / "db.dump"
         _pg_dump(db, dump)
-        required_keys = dump_file_keys(dump)
+        local_keys = set()
+        required_keys = dump_file_keys(dump, local_keys=local_keys)
         db_bytes = _measure_stat(lambda: _database_bytes(db))
 
         manifest = {"format": FORMAT_VERSION, "app_version": settings.app_version,
                     "created_at": utcnow().isoformat(), "task_count": db.scalar(select(func.count()).select_from(Task)),
                     "db_dump": "db.dump"}
         db.commit()  # 结束只读事务，避免写备份期间长时间占着事务
-        files = _original_files(Path(settings.files_dir))
+        files = [p for p in _original_files(Path(settings.files_dir)) if p.name not in local_keys]
         created.append(tmp)
         size, digest, added = _write_archive(tmp, password, manifest, dump, files)
         missing = required_keys - added

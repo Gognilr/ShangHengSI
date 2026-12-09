@@ -21,7 +21,7 @@ def file_keys(storage_key, media_key, converted_key) -> set:
     return keys
 
 
-def _copy_keys(lines) -> set[str]:
+def _copy_keys(lines, local_keys=None) -> set[str]:
     for line in lines:
         matched = _COPY.fullmatch(line.rstrip(b"\r\n"))
         if matched:
@@ -46,6 +46,19 @@ def _copy_keys(lines) -> set[str]:
             index = positions.get(name)
             return values[index] if index is not None else _NULL
 
+        mode = value(b"storage_mode")
+        if mode not in (_NULL, b"server", b"local"):
+            raise ReferenceError("数据库导出文件中的原件保留方式无效")
+        if mode == b"local":
+            # 临时原件/转换副本永不属于长期备份，即使它在快照时尚未过期。
+            if local_keys is not None:
+                for name in (b"storage_key", b"converted_storage_key", b"media_storage_key"):
+                    raw = value(name)
+                    if raw != _NULL:
+                        if not re.fullmatch(rb"[0-9a-f]{32}", raw):
+                            raise ReferenceError("数据库导出文件中的临时原件引用无效")
+                        local_keys.add(raw.decode("ascii"))
+            continue
         if value(b"original_deleted_at") != _NULL:
             continue
         media = value(b"media_storage_key")
@@ -59,7 +72,7 @@ def _copy_keys(lines) -> set[str]:
     raise ReferenceError("数据库导出文件中的原件引用表不完整")
 
 
-def dump_file_keys(dump: Path) -> set[str]:
+def dump_file_keys(dump: Path, *, local_keys=None) -> set[str]:
     """只读取 pg_restore 输出的 COPY 行。制表符和换行在列值内由 PostgreSQL 转义。"""
     try:
         with subprocess.Popen(
@@ -67,7 +80,7 @@ def dump_file_keys(dump: Path) -> set[str]:
             env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")}, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         ) as process:
-            keys = _copy_keys(process.stdout)
+            keys = _copy_keys(process.stdout, local_keys)
             for _ in process.stdout:
                 pass
             if process.wait() != 0:
