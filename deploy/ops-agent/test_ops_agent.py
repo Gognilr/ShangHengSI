@@ -15,6 +15,44 @@ import ops_agent as ops
 
 
 class HostAgentTest(unittest.TestCase):
+
+    def test_release_context_binds_to_active_tag_and_never_accepts_a_path(self):
+        self.assertEqual(ops.request({"action": "release_context"}), ("release_context", None, None))
+        for extra in ({"path": "/tmp"}, {"image": "unknown"}, {"target_id": "app"}):
+            with self.assertRaises(ops.Refused):
+                ops.request({"action": "release_context", **extra})
+        cid, img = "c"*64, "sha256:" + "a"*64
+        daemon = ops.Docker()
+        with mock.patch.object(daemon, "inventory", return_value={"app": (cid, {"state":"running"})}), \
+             mock.patch.object(ops, "_release_space", return_value=(111, 222, False)), \
+             mock.patch.object(ops, "_caddy_context", return_value=({}, None, False)):
+            def answer(args, **unused):
+                if args[0] == "inspect":
+                    return f"true|aireview-backend:3.8.0|{img}\n".encode(), False
+                self.assertEqual(args[0:6], ["image","ls","--no-trunc","--filter","reference=aireview-*:3.8.0","--format"])
+                return f"aireview-backend|3.8.0|{img}\naireview-web|3.7.1|{img}\n".encode(), False
+            with mock.patch.object(ops, "_run", side_effect=answer):
+                result = daemon.release_context()
+            self.assertEqual(result["installed_version"], "3.8.0")
+            self.assertEqual(result["images"]["backend"], [img])
+            self.assertEqual(result["images"]["web"], [])
+            with mock.patch.object(ops, "_run", side_effect=[(f"true|aireview-backend:3.8.0|{img}".encode(), False),
+                              (b"aireview-backend|3.8.0|sha256:" + b"f"*64, False)]):
+                mismatch = daemon.release_context()
+            self.assertIsNone(mismatch["installed_version"])
+            self.assertFalse(any(mismatch["images"].values()))
+
+    def test_masked_docker_mount_cannot_report_sandbox_free_space(self):
+        with mock.patch.object(ops, "_run", return_value=(b'"/var/lib/docker"', False)), \
+             mock.patch.object(ops, "_host_mount", return_value=(Path("/"), 11, b"ext4", [b"rw"])), \
+             mock.patch.object(ops, "_free", side_effect=[(800,11), ValueError("masked"), (799,11)]) as free:
+            self.assertEqual(ops._release_space(), (800,799,True))
+            self.assertEqual(free.call_args_list[-1], mock.call(Path("/"),11))
+        with mock.patch.object(ops, "_run", return_value=(b'"/var/lib/docker"', False)), \
+             mock.patch.object(ops, "_host_mount", return_value=(Path("/var/lib/docker"), 12, b"btrfs", [])), \
+             mock.patch.object(ops, "_free", side_effect=[(800,11), ValueError("masked")]):
+            self.assertEqual(ops._release_space(), (800,None,None))
+
     def test_closed_protocol_and_bounded_log_counts(self):
         for body in ({"action": "status", "target_id": "app"}, {"action": "shell"},
                      {"action": "logs", "target_id": "../db"}, {"action": "restart", "target_id": "db",

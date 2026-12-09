@@ -2,6 +2,7 @@
 """商衡 SI 宿主执行器。只读固定部署和结构化服务动作，不接受命令、路径或环境变量。"""
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -55,7 +56,7 @@ def request(data):
     if type(data) is not dict or not all(type(v) is str for v in data.values()):
         raise Refused("INVALID")
     action = data.get("action")
-    keys = {"status": {"action"}, "logs": {"action", "target_id"}, "job": {"action", "job_id"}}
+    keys = {"status": {"action"}, "release_context": {"action"}, "logs": {"action", "target_id"}, "job": {"action", "job_id"}}
     needed = keys.get(action, {"action", "target_id", "job_id"} if action in ACTIONS else None)
     if set(data) != needed or ("job_id" in data and not ID.fullmatch(data["job_id"])):
         raise Refused("INVALID")
@@ -106,7 +107,159 @@ def _public_row(service, state="unknown", health="unknown", actions=()):
     return {"id": service, "state": state, "health": health, "actions": list(actions)}
 
 
+
+IMAGE_NAMES = ("backend", "web", "db", "converter", "transcriber", "translator")
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+RELEASE_TAG = re.compile(r"aireview-backend:([0-9]{1,8}\.[0-9]{1,8}\.[0-9]{1,8}(?:-rc[1-9][0-9]{0,7})?)")
+CADDY_FILES = ("Caddyfile", *("caddy/" + n for n in
+               ("development.global", "development.tls", "custom.global", "custom.tls", "start.sh", "cert.html.template")))
+
+
+def _trusted_directory(path):
+    # 安装时与读取时都只信 root 持有、不可由组/其他用户写入的目录；不跟随链接。
+    for directory in (*reversed(path.parents), path):
+        s = directory.lstat()
+        if not stat.S_ISDIR(s.st_mode) or s.st_uid != 0 or s.st_mode & 0o022:
+            raise ValueError("directory")
+
+
+def _caddy_context():
+    digests, pending, complete = {}, None, False
+    try:
+        _trusted_directory(DEPLOY / "caddy")
+        # 只看直接子项的文件名，不进入 public/、证书目录，不返回现场文件名或内容。
+        pending = (DEPLOY / "Caddyfile.new").is_symlink() or (DEPLOY / "Caddyfile.new").exists()
+        with os.scandir(DEPLOY / "caddy") as entries:
+            for i, item in enumerate(entries):
+                if i >= 256:
+                    raise ValueError("too many entries")
+                if item.name.endswith(".new"):
+                    pending = True
+        for name in CADDY_FILES:
+            try:
+                fd = os.open(DEPLOY / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                if name == "Caddyfile":
+                    raise
+                continue
+            with os.fdopen(fd, "rb") as f:
+                s = os.fstat(f.fileno())
+                if not stat.S_ISREG(s.st_mode) or s.st_uid != 0 or s.st_mode & 0o022 or s.st_size > 1024*1024:
+                    raise ValueError("file")
+                raw = f.read(1024*1024 + 1)
+                if len(raw) != s.st_size or s.st_ctime_ns != os.fstat(f.fileno()).st_ctime_ns:
+                    raise ValueError("unstable")
+                digests[name] = hashlib.sha256(raw).hexdigest()
+        complete = True
+    except (OSError, ValueError):
+        return {}, True if pending else None, False
+    return digests, pending, complete
+
+
+def _host_mount(root):
+    # systemd 的 InaccessiblePaths 将 DockerRootDir 遮成另一个文件系统。
+    # 用宿主 PID 1 挂载表定位真实设备，绝不把遮罩 tmpfs 或 app 容器的空间当成宿主空间。
+    with open("/proc/1/mountinfo", "rb") as f:
+        rows = f.read(4*1024*1024 + 1)
+    if len(rows) > 4*1024*1024:
+        raise ValueError("mountinfo")
+    best = None
+    for line in rows.splitlines():
+        left, sep, right = line.partition(b" - ")
+        fields, fs = left.split(), right.split()
+        if not sep or len(fields) < 6 or len(fs) < 3:
+            raise ValueError("mountinfo")
+        point = Path(os.fsdecode(re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), fields[4])))
+        if point != root and point not in root.parents:
+            continue
+        if best is None or len(point.parts) >= len(best[0].parts):
+            major, minor = map(int, fields[2].split(b":"))
+            best = point, os.makedev(major, minor), fs[0], (fields[5] + b"," + fs[2]).split(b",")
+    if best is None:
+        raise ValueError("mountpoint")
+    return best
+
+
+def _free(path, wanted=None):
+    # fstat 与 fstatvfs 使用同一目录句柄；O_PATH 无需浏览 Docker 数据目录。
+    fd = os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        dev = os.fstat(fd).st_dev
+        if wanted is not None and dev != wanted:
+            raise ValueError("masked filesystem")
+        s = os.fstatvfs(fd)
+        return s.f_bavail * s.f_frsize, dev
+    finally:
+        os.close(fd)
+
+
+def _release_space():
+    deploy_free = docker_free = same = deploy_dev = None
+    try:
+        deploy_free, deploy_dev = _free(DEPLOY)
+    except (ValueError, OSError):
+        pass
+    try:
+        raw, _ = _run(["info", "--format", "{{json .DockerRootDir}}"], limit=4096)
+        value = json.loads(raw)
+        if type(value) is not str or not value.startswith("/") or any(c in value for c in ("\0", "\n", "\r")):
+            raise ValueError("docker root")
+        root = Path(value)
+        if ".." in root.parts:
+            raise ValueError("docker root")
+        mount, dev, fstype, opts = _host_mount(root)
+        try:
+            docker_free, _ = _free(root, dev)
+        except (ValueError, OSError):
+            # 仅在确知是同一 ext 文件系统或 XFS、且没有每目录配额时用挂载点；
+            # 专用且完全被遮蔽的 Docker 分区、子卷或无法证实的布局一律未知。
+            if (fstype not in (b"ext2", b"ext3", b"ext4", b"xfs") or
+                    any(b"quota" in opt and opt != b"noquota" or opt in (b"uqnoenforce", b"pqnoenforce", b"gqnoenforce") for opt in opts)):
+                raise ValueError("filesystem")
+            docker_free, _ = _free(mount, dev)
+        same = dev == deploy_dev if deploy_dev is not None else None
+    except (ValueError, OSError, Refused):
+        pass
+    return deploy_free, docker_free, same
+
+
 class Docker:
+
+    def release_context(self):
+        # 只接受既有本机项目唯一运行的 app，版本由实际容器镜像名和不可变 ID 双重证明。
+        # 不读 .env，不从上传包或请求接受镜像、路径或任何 Docker 参数。
+        version, images = None, {n: [] for n in IMAGE_NAMES}
+        try:
+            app, info = self.inventory()["app"]
+            if app and info["state"] == "running":
+                raw, _ = _run(["inspect", "--type", "container", "--format",
+                               "{{.State.Running}}|{{.Config.Image}}|{{.Image}}", app], limit=512)
+                running, tag, image = raw.decode("ascii").strip().split("|")
+                m = RELEASE_TAG.fullmatch(tag)
+                if running == "true" and m and IMAGE_ID.fullmatch(image):
+                    ver = m[1]
+                    rows, _ = _run(["image", "ls", "--no-trunc", "--filter", "reference=aireview-*:" + ver,
+                                    "--format", "{{.Repository}}|{{.Tag}}|{{.ID}}"], limit=8192)
+                    for line in rows.decode("ascii").splitlines():
+                        repo, name_tag, img = line.split("|")
+                        logical = repo.removeprefix("aireview-")
+                        if repo != "aireview-" + logical or logical not in images or name_tag != ver:
+                            continue
+                        if images[logical] or not IMAGE_ID.fullmatch(img):
+                            raise ValueError("image")
+                        images[logical].append(img)
+                    if images["backend"] == [image]:
+                        version = ver
+        except (ValueError, OSError, Refused):
+            pass
+        if version is None:
+            images = {n: [] for n in IMAGE_NAMES}
+        deploy, docker, same = _release_space()
+        hashes, pending, complete = _caddy_context()
+        return {"installed_version": version, "images": images, "deploy_free_bytes": deploy,
+                "docker_free_bytes": docker, "same_filesystem": same, "caddy_hashes": hashes,
+                "pending_caddy": pending, "caddy_complete": complete}
+
     def inventory(self):
         out, _ = _run(["ps", "-a", "--no-trunc", "--filter", "label=com.docker.compose.project=aireview",
                         "--filter", f"label=com.docker.compose.project.working_dir={DEPLOY}", "--format", PS])
@@ -350,6 +503,8 @@ class Agent:
 
     def handle(self, data):
         action, target, job_id = request(data)
+        if action == "release_context":
+            return self.docker.release_context()
         if action == "job":
             row = self.receipt(job_id)
             if row is None:
