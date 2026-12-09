@@ -249,3 +249,77 @@ def test_historical_ocr_yields_without_blocking_structured_documents(world, db_s
         assert process_attachment(db, Downloads(), order, attachment("5")) == "unrecognized"
         assert _count(db, InvoiceIdentity) == 1 and _count(db, InvoiceOrderLink) == 1
     assert not any(p.is_file() for p in files_dir.rglob("*"))
+
+
+def test_expired_read_token_retries_once_then_permission_denial_pauses_template(world, actor, db_sessionmaker, monkeypatch):
+    (a, b), mock, now, _ = world
+    monkeypatch.setenv("INVOICE_OA_SYNC_APPROVED", "1")
+    calls = Counter()
+    raw = mock.respond
+
+    def denied(req):
+        path = req.url.path.removeprefix("/seeyon/rest/")
+        calls[path] += 1
+        if path.startswith("flow/FromFinish/MOCK_A/") and calls[path] == 1:
+            return httpx.Response(401)
+        if path == f"coll/attachments/{FLOW_A}/0":
+            return httpx.Response(200, json={"success": False, "code": 2248})
+        return raw(req)
+
+    mock.respond = denied
+    fault = _tick(db_sessionmaker, a, now, mock, kind="history")
+    assert fault["code"] == "permission_2248" and calls["token"] == 2
+    assert calls[f"coll/attachments/{FLOW_A}/0"] == 1
+    with db_sessionmaker() as db:
+        st = db.get(InvoiceSyncState, a)
+        assert st.paused and st.covered_to is None and st.next_retry_at is None
+        assert st.failures[0]["blocked"] is True
+        assert not db.get(InvoiceSyncState, b).paused
+    before = dict(calls)
+    _tick(db_sessionmaker, a, now + timedelta(days=1), mock, kind="history")
+    assert dict(calls) == before
+    mock.respond = raw
+    admin, csrf = actor("finance-admin", "sys.invoice_oa")
+    resume = admin.put(f"/api/v1/admin/invoice-oa/sync/{a}", json={"paused": False}, headers={"X-CSRF-Token": csrf})
+    assert resume.is_success, resume.text
+    _tick(db_sessionmaker, a, now + timedelta(days=1), mock, kind="history")
+    with db_sessionmaker() as db:
+        st = db.get(InvoiceSyncState, a)
+        assert not st.paused and not st.failures and st.covered_to is not None
+
+
+def test_review_gap_does_not_hide_later_discovery_or_become_verified_coverage(world, db_sessionmaker, monkeypatch):
+    (a, _), mock, now, _ = world
+    monkeypatch.setenv("INVOICE_OA_SYNC_APPROVED", "1")
+    raw = mock.respond
+    later = mock.old + timedelta(days=8)
+
+    def gap(req):
+        path = req.url.path.removeprefix("/seeyon/rest/")
+        if path == f"attachment/file/{ATT_COPY}":
+            return httpx.Response(200, content=b"<unknown/>".ljust(len(XML)))
+        result = raw(req)
+        if path.startswith("flow/FromFinish/"):
+            _, lo, hi = mock.windows[-1]
+            if lo <= later <= hi:
+                return httpx.Response(200, json=[FLOW_B])
+        if path == f"flow/data/{FLOW_B}":
+            body = result.json()
+            for row in body["formContent"]["values"]:
+                if row["displayName"] == "申报日期":
+                    row["value"] = later.isoformat()
+            return httpx.Response(200, json=body)
+        return result
+
+    mock.respond = gap
+    first = _tick(db_sessionmaker, a, now, mock, kind="history")
+    assert first["status"] == "partial" and first["code"] == "attachment_review_required"
+    later_scan = _tick(db_sessionmaker, a, now, mock, kind="history")
+    assert later_scan["status"] == "partial" and later_scan["code"] == "prior_coverage_gap"
+    assert mock.windows[1][1] == mock.windows[0][2]
+    with db_sessionmaker() as db:
+        state = db.get(InvoiceSyncState, a)
+        assert state.covered_from is None and state.covered_to is None
+        assert set(db.scalars(select(InvoiceOAOrder.flow_id))) == {FLOW_A, FLOW_B}
+        assert db.scalar(select(InvoiceOAAttachment.parse_status).where(
+            InvoiceOAAttachment.file_id == ATT_COPY)) == "unrecognized"
