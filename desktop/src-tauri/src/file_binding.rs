@@ -178,8 +178,14 @@ pub async fn desktop_binding_upload(app:AppHandle,window:WebviewWindow,owner_id:
         if !uuid_text(&conversation_id)||prev_file_id.as_deref().is_some_and(|s|!uuid_text(s)){return Err("会话标识无效".into())}
         let rt=app.state::<BindingRuntime>();let _guard=rt.0.lock().map_err(|_|"本机绑定不可用")?;
         let a=auth(&app,&window,&owner_id)?;
-        // 从历史本地稿明确选择“作为新稿复审”不改未来新建任务的保留偏好。
-        if prev_file_id.is_none()&&!load::<Preference>(&a,"preference")?.is_some_and(|p|p.local){return Err("请先选择本地保留方式".into())}
+        // 偏好只决定新任务默认项，不是当前任务的授权。历史本地任务既可改稿，也可补材料。
+        // 默认已改回服务器时先就本次本地保留取得同意；不改偏好，不退回永久上传。
+        if prev_file_id.is_none()&&!load::<Preference>(&a,"preference")?.is_some_and(|p|p.local){
+            let ok=app.dialog().message("本次补充的原件由当前电脑保管，公司服务器仅临时加密处理。以后新建任务仍默认由服务器保留。")
+                .title("本次按本地保留添加材料")
+                .buttons(MessageDialogButtons::OkCancelCustom("选择本机文件".into(),"取消".into())).blocking_show();
+            if !ok{return Ok(Outcome::state("cancelled"))}
+        }
         let Some(path)=pick(&app)? else{return Ok(Outcome::state("cancelled"))};
         let (mut f,sha,size)=match inspect(&path){Ok(data)=>data,Err(s)=>return Ok(Outcome::state(s))};
         let a=renew(&app,&window,&owner_id,&a)?;
