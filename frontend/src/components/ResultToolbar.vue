@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import OriginalBadge from '@/components/result/OriginalBadge.vue'
 import SiTrip from '@/components/ui/SiTrip.vue'
 import { computed } from 'vue'
 import { Ellipsis, Trash2 } from '@lucide/vue'
@@ -47,6 +48,7 @@ const details = computed(() => {
       <span class="separator" aria-hidden="true"></span>
       <span class="file-badge">{{ badge }}</span>
       <div class="file-name" :title="`${mainFile?.original_name ?? task.title}${task.files.length > 1 ? `（另有 ${task.files.length - 1} 个附件）` : ''}`">{{ mainFile?.original_name ?? task.title }}</div>
+      <OriginalBadge v-if="mainFile" :mode="mainFile.storage_mode" />
       <span v-if="task.files.length > 1" class="hint nowrap attachments">另有 {{ task.files.length - 1 }} 个附件</span>
       <SiTrip v-if="runStatus || task.status === 'completed_local'" class="trip" :trip="trip" :scale="['done', 'partial'].includes(trip.state) ? 'bar' : 'mini'" :seconds="seconds" />
       <span v-else-if="!selectedRun" class="hint nowrap">{{ statusLabel(task.status) }}</span>

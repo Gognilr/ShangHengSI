@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { ORIGINAL_UPDATE, withOriginal, type OriginalUpdate } from '@/utils/originals'
+import { useAuthStore } from '@/stores/auth'
 import SiNotice from '@/components/ui/SiNotice.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import type { PDFDocumentLoadingTask, PDFDocumentProxy } from 'pdfjs-dist'
@@ -67,12 +69,21 @@ function onWheel(e: WheelEvent) {
 let zoomTimer: ReturnType<typeof setTimeout> | undefined
 watch([zoom, fitWidth], () => { clearTimeout(zoomTimer); zoomTimer = setTimeout(() => void nextTick(observePages), 150) })
 
+const originalOwner = useAuthStore()
+function restored(event: Event) {
+  const e = (event as CustomEvent<OriginalUpdate>).detail
+  if (e.restored && e.ownerId === originalOwner.user?.id && e.sessionId === props.taskId && e.fileId === props.file.id && states[e.fileId]?.error) {
+    delete states[e.fileId]; void loadFile(props.file)
+  }
+}
+onMounted(() => window.addEventListener(ORIGINAL_UPDATE, restored))
+onBeforeUnmount(() => window.removeEventListener(ORIGINAL_UPDATE, restored))
 async function loadFile(file: TaskFile) {
   if (states[file.id]) return
   const st = reactive<FileState>({ loading: true, error: '', nodes: [], imageUrl: '', imgW: 0, imgH: 0, pdfPages: [] })
   states[file.id] = st
   try {
-    const [res, blob] = await Promise.all([(props.nodeLoader ?? previewApi.nodes)(props.taskId, file.id), (props.rawLoader ?? previewApi.raw)(props.taskId, file.id)])
+    const [res, blob] = await Promise.all([(props.nodeLoader ?? previewApi.nodes)(props.taskId, file.id), withOriginal(props.taskId, file, () => (props.rawLoader ?? previewApi.raw)(props.taskId, file.id))])
     st.nodes = res.items
     if (file.ext.toLowerCase().replace(/^\./, '') === 'pdf') await openPdf(file.id, st, await blob.arrayBuffer())
     else st.imageUrl = URL.createObjectURL(blob)

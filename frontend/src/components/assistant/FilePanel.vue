@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { platform } from '@/platform'
+import { useAuthStore } from '@/stores/auth'
+import OriginalBadge from '@/components/result/OriginalBadge.vue'
 import SiBadge from '@/components/ui/SiBadge.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
 import DialogBackHeader from '@/components/ui/DialogBackHeader.vue'
@@ -70,7 +73,10 @@ async function perform(action: () => Promise<unknown>) {
   catch (e) { fail(e instanceof ApiError ? e.message : '处理失败，请重试') }
   finally { busy.value = false }
 }
+const ownerAuth = useAuthStore()
+const localSession = computed(() => props.session.files.some(f => !f.media && f.storage_mode === 'local'))
 async function addList(files: File[]) {
+  if (localSession.value) { fail(platform.isDesktop ? '请点「加入文件」从系统窗口绑定原稿，不会将拖入的文件改为服务器保留。' : '此审核的原件由桌面端保留。请在桌面端加入附件，或从原件提示临时提供匹配原稿。'); return }
   if (files.length > 5 || files.length + props.session.files.length > 10) { fail('每次最多加入 5 个文件，会话合计最多 10 个文件'); return }
   for (const file of files) {
     const ext = file.name.split('.').pop()?.toLowerCase() ?? ''
@@ -125,6 +131,15 @@ watch(() => props.session.status, status => {
 })
 async function pick(kind: 'doc' | 'audio') {
   if (!canUpload.value) return
+  if (localSession.value) {
+    const owner = ownerAuth.user?.id
+    if (!platform.isDesktop || !owner) { fail('请在桌面端向这次本地保留审核加入附件。'); return }
+    await perform(async () => {
+      const result = await platform.originals.upload(owner, props.session.id)
+      if (result.status !== 'ready' && result.status !== 'cancelled') fail('文件未绑定，请检查原稿后重试。')
+    })
+    return
+  }
   pickAccept.value = kind === 'audio' ? audioAccept : ''
   await nextTick(); upload.value?.click()
 }
@@ -173,16 +188,16 @@ defineExpose({ pick, openConfirm, openTranscript, remove, addList, uploadProgres
   <div class="file-host">
   <el-drawer :model-value="open" title="本会话的文件" size="360px" append-to-body @update:model-value="emit('update:open', $event)">
   <div class="files" @dragover.prevent @drop.prevent="canUpload && addList(Array.from($event.dataTransfer?.files ?? []))">
-    <div class="file-heading"><h2>文件（{{ session.files.length }}）</h2><el-button size="small" :disabled="!canUpload" :loading="busy" @click="upload?.click()">加入文件</el-button><input ref="upload" class="file-input" type="file" multiple :accept="pickAccept || accept" @change="added"></div>
+    <div class="file-heading"><h2>文件（{{ session.files.length }}）</h2><el-button size="small" :disabled="!canUpload" :loading="busy" @click="pick('doc')">加入文件</el-button><input ref="upload" class="file-input" type="file" multiple :accept="pickAccept || accept" @change="added"></div>
     <div v-if="uploadProgress !== null" role="status"><el-progress :percentage="uploadProgress" /><p class="hint">正在上传 {{ uploadProgress }}%</p></div>
-    <WorkFolderBar :disabled="!canUpload" @add="addList" />
+    <WorkFolderBar v-if="!localSession" :disabled="!canUpload" @add="addList" />
     <p v-if="session.purpose !== 'meeting'" class="hint">录音请到“会议纪要”中处理</p>
     <p v-if="!canUpload" class="hint">{{ session.original_deleted ? '原件已按保留期限删除，本会话只能查看' : session.status !== 'active' ? '处理完成后可以继续加入文件' : session.generating ? '回复完成后可以继续加入文件' : session.review_running ? '审核进行中，完成后可以继续加入文件' : busy ? '正在处理，请稍候' : '每会话最多 10 个文件' }}</p>
     <SiNotice v-if="error" :title="error" type="error" :closable="false" />
     <template v-if="session.status === 'parsing' && session.files.some(f => !f.media)"><h3>正在本机解析文件</h3><div class="scan-wrap"><SiScanDoc :active="true" /></div><p class="hint num">已用 {{ elapsed }} 秒</p><p class="hint">在本机读取正文并识别敏感信息，可以离开页面稍后继续。</p></template>
     <SiNotice v-if="session.error_message" :title="session.error_message" type="error" :closable="false" />
     <div v-for="file in session.files" :key="file.id" class="file-row">
-      <span class="file-badge">{{ file.media ? '音频' : file.ext.toUpperCase() }}</span><div class="file-info"><div class="file-name">{{ file.original_name }}</div><MediaRow v-if="file.media" :file="file" :busy="busy" @transcript="transcriptFile = file" @retry="retryMedia(file)" @download="downloadTranscript(file)" /><SiBadge v-else :tone="statusTag(file.confirmed_at ? 'confirmed' : session.status).type" :plain="statusTag(file.confirmed_at ? 'confirmed' : session.status).effect === 'plain'">{{ file.confirmed_at ? '已确认' : assistantStatusLabel(session.status) }}</SiBadge><p v-for="warning in file.warnings" :key="warning" class="warning">{{ warning }}</p></div>
+      <span class="file-badge">{{ file.media ? '音频' : file.ext.toUpperCase() }}</span><div class="file-info"><div class="file-name">{{ file.original_name }} <OriginalBadge v-if="reviewMode && !file.media" :mode="file.storage_mode" /></div><MediaRow v-if="file.media" :file="file" :busy="busy" @transcript="transcriptFile = file" @retry="retryMedia(file)" @download="downloadTranscript(file)" /><SiBadge v-else :tone="statusTag(file.confirmed_at ? 'confirmed' : session.status).type" :plain="statusTag(file.confirmed_at ? 'confirmed' : session.status).effect === 'plain'">{{ file.confirmed_at ? '已确认' : assistantStatusLabel(session.status) }}</SiBadge><p v-for="warning in file.warnings" :key="warning" class="warning">{{ warning }}</p></div>
       <el-button v-if="!file.in_review && session.status !== 'parsing' && !session.generating && !session.review_running" link type="danger" :disabled="busy" @click="remove(file)">移除</el-button>
     </div>
     <EmptyState v-if="!session.files.length" compact :icon="FileText" title="还没有文件" description="加入文件后，在本机解析与脱敏。" />

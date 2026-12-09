@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { platform } from '@/platform'
+import { withOriginal, supplyOriginal } from '@/utils/originals'
 import SiNotice from '@/components/ui/SiNotice.vue'
 import { useAuthStore } from '@/stores/auth'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -167,7 +169,7 @@ async function exportAnnotated(seq: number, includeChanges = true) {
   if (!await confirmOnce('annotated', '批注版含内部审核意见，请勿直接发给对方。', '导出批注版', '导出批注版')) return
   exporting.value = '批注版'
   try {
-    const { saveResult, total, unanchored } = await reportApi.annotated(runId, seq, includeChanges)
+    const { saveResult, total, unanchored } = await withOriginal(props.session.id, task.value.files.find(f => f.seq === seq), () => reportApi.annotated(runId, seq, includeChanges))
     if (saveResult === 'cancelled' || run.value?.id !== runId) return
     annotationNotice.value = unanchored > 0 ? `共 ${total} 条批注，其中 ${unanchored} 条未能精确定位，已挂在所在段落开头。` : ''
     if (!unanchored) ElMessage.success(`已生成批注版，共 ${total} 条批注`)
@@ -247,6 +249,23 @@ function onPickChange(c: DiffChange) {
 const exportChanges = computed(() => diff.value && diffFile.value
   ? { seq: diffFile.value.seq, total: substantive(diff.value).length, untracked: diff.value.summary.untracked } : null)
 const draftPicker = ref<HTMLInputElement>()
+async function chooseDraft() {
+  const base = diffFile.value ?? docFiles.value.find(f => f.is_main)
+  if (!base || uploadingDraft.value) return
+  if (base.storage_mode !== 'local' || !platform.isDesktop) { draftPicker.value?.click(); return }
+  const owner=auth.user?.id
+  if (!owner) return
+  uploadingDraft.value=true
+  try {
+    const r=await platform.originals.upload(owner, props.session.id, base.id)
+    if (r.status === 'ready') emit('uploaded')
+    else if (r.status !== 'cancelled') ElMessage.error('新稿未绑定，请重新选择。')
+  } catch { ElMessage.error('无法加入新稿，请重试。') }
+  finally { uploadingDraft.value=false }
+}
+function newLocalDraft(e:Event) { if ((e as CustomEvent<string>).detail === props.session.id) emit('uploaded') }
+onMounted(() => window.addEventListener('si:original-new-draft',newLocalDraft))
+onBeforeUnmount(() => window.removeEventListener('si:original-new-draft',newLocalDraft))
 const uploadingDraft = ref(false)
 const DOC_ACCEPT = '.docx,.pdf,.xlsx,.doc,.wps,.rtf,.xls,.et,.jpg,.jpeg,.png'
 const draftReason = computed(() => props.session.original_deleted ? '原件已按保留期限删除' : props.session.review_running ? '审核进行中，完成后再传' : props.session.generating ? '回复完成后再传' : docFiles.value.length >= 10 ? '会话最多 10 个文件' : '')
@@ -258,7 +277,8 @@ async function onDraftPicked(event: Event) {
   if (!file || !base || uploadingDraft.value) return
   uploadingDraft.value = true
   try {
-    await assistantApi.addFiles(props.session.id, [file], undefined, [], base.id)
+    if (base.storage_mode === 'local') await supplyOriginal(props.session.id, base.id, file, true)
+    else await assistantApi.addFiles(props.session.id, [file], undefined, [], base.id)
     ElMessage.success('已传入新一稿，正在本机读取并与上一稿对比')
     emit('uploaded')
   } catch (e) { ElMessage.error(e instanceof ApiError ? e.message : '上传失败，请稍后重试') }
@@ -323,7 +343,7 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
           <span><el-button :disabled="!!newReason" @click="emit('newRound')"><RefreshCw :size="15" :stroke-width="1.75" />重新审核</el-button></span>
         </el-tooltip>
         <el-tooltip :content="draftReason || '对方改回的二稿、三稿：本机对比改了哪里，包括没开修订悄悄改的'" placement="bottom">
-          <span><el-button :disabled="!!draftReason || uploadingDraft" @click="draftPicker?.click()"><FilePlus2 :size="15" :stroke-width="1.75" />{{ uploadingDraft ? '正在上传…' : '传新一稿' }}</el-button></span>
+          <span><el-button :disabled="!!draftReason || uploadingDraft" @click="chooseDraft"><FilePlus2 :size="15" :stroke-width="1.75" />{{ uploadingDraft ? '正在上传…' : '传新一稿' }}</el-button></span>
         </el-tooltip>
         <input ref="draftPicker" type="file" hidden :accept="DOC_ACCEPT" @change="onDraftPicked">
         <ExportButton :task="task" :run="run" :export-reason="exportReason" :exporting="exporting" :deleting="false" :saved-tick="savedTick"
@@ -382,7 +402,7 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
       v-if="run"
       v-model="revisionOpen"
       :run-id="run.id"
-      :file-seq="revisionSeq"
+      :file-seq="revisionSeq" :session-id="session.id" :original-file="task.files.find(f => f.seq === revisionSeq)"
       :file-name="revisionFileName"
       :initial-finding-ids="revisionFindingIds"
       @saved="onRevisionSaved"

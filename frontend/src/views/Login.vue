@@ -155,7 +155,7 @@ const STOPS = [
   { x: 70, zone: 'l', icon: HardDrive, title: '原件不出内网', sub: '公司服务器读取' },
   { x: 210, zone: 'l', icon: EyeOff, title: '名称发出前遮住', sub: '换成代号再发送' },
   { x: 350, zone: 'm', icon: Sparkle, title: '模型只见代号', sub: '经网关复检后发出' },
-  { x: 490, zone: 'l', icon: Undo2, title: '回到本机还原', sub: '换回真实名称' },
+  { x: 490, zone: 'l', icon: Undo2, title: '回公司服务器还原', sub: '换回真实名称' },
 ] as const
 const tripAria = STOPS.map((s, i) => `第 ${i + 1} 站 ${s.title}`).join('，')
 </script>

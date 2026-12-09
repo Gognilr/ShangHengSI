@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { withOriginal } from '@/utils/originals'
+import type { TaskFile } from '@/api/tasks'
 import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { AlertTriangle, CheckCircle2, FileDiff, RefreshCw, Sparkle } from '@lucide/vue'
@@ -16,6 +18,8 @@ import { saveBlob } from '@/utils/save'
 const props = defineProps<{
   modelValue: boolean
   runId: string
+  sessionId: string
+  originalFile?: TaskFile
   fileSeq: number
   fileName?: string
   initialFindingIds?: string[]
@@ -121,11 +125,11 @@ async function fetchPreview(keepSelection = false) {
   loadError.value = ''
   phaseNotice.value = null
   try {
-    const res = await reportApi.previewRevisions(props.runId, {
+    const res = await withOriginal(props.sessionId, props.originalFile, () => reportApi.previewRevisions(props.runId, {
       file_seq: props.fileSeq,
       finding_ids: props.initialFindingIds?.length ? props.initialFindingIds : undefined,
       overrides: Object.keys(overrides.value).length ? overrides.value : undefined,
-    })
+    }))
     preview.value = res
     if (!keepSelection) {
       if (props.initialFindingIds?.length) {
@@ -144,6 +148,7 @@ async function fetchPreview(keepSelection = false) {
       selectedIds.value = selectedIds.value.filter(id => validIds.has(id))
     }
   } catch (e) {
+    if (e instanceof ApiError && e.code === 'ORIGINAL_ACTION_REQUIRED') visible.value = false
     loadError.value = e instanceof ApiError ? e.message : '加载修订预览失败，请稍后重试'
   } finally {
     loading.value = false
@@ -206,16 +211,18 @@ async function onGenerate() {
   phase.value = 'generating'
   let generated: Awaited<ReturnType<typeof reportApi.generateRevisions>>
   try {
-    generated = await reportApi.generateRevisions(props.runId, {
-      file_seq: preview.value.file_seq,
-      file_sha256: preview.value.file_sha256,
+    const snapshot = preview.value
+    generated = await withOriginal(props.sessionId, props.originalFile, () => reportApi.generateRevisions(props.runId, {
+      file_seq: snapshot.file_seq,
+      file_sha256: snapshot.file_sha256,
       items: selectedIds.value.map(id => ({
         finding_id: id,
         text: overrides.value[id] ?? null,
       })),
-    })
+    }))
   } catch (e) {
     phase.value = 'idle'
+    if (e instanceof ApiError && e.code === 'ORIGINAL_ACTION_REQUIRED') visible.value = false
     phaseNotice.value = {
       type: 'error',
       title: e instanceof ApiError ? e.message : '公司服务器生成修订版失败，请稍后重试',

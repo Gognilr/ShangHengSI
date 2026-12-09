@@ -1,4 +1,9 @@
 <script setup lang="ts">
+import OriginalNotice from '@/components/result/OriginalNotice.vue'
+import OriginalBadge from '@/components/result/OriginalBadge.vue'
+import { ORIGINAL_UPDATE, type OriginalUpdate } from '@/utils/originals'
+import { useAuthStore } from '@/stores/auth'
+import { onMounted } from 'vue'
 // 非正文区域的中文标签（界面不显示 header / footer 等内部名）
 const PART_LABELS: Record<string, string> = { header: '页眉', footer: '页脚', textbox: '文本框', comment: '批注', hidden_sheet: '隐藏工作表' }
 import SiNotice from '@/components/ui/SiNotice.vue'
@@ -83,6 +88,16 @@ const supersededIds = computed(() => new Set(props.files.map(f => f.prev_file_id
 const sortedFiles = computed(() => [...props.files].sort((a, b) => Number(supersededIds.value.has(a.id)) - Number(supersededIds.value.has(b.id))
   || Number(b.is_main) - Number(a.is_main) || a.seq - b.seq))
 const activeId = ref('')
+const originalOwner = useAuthStore()
+function showOriginalProblem(event: Event) {
+  const e = (event as CustomEvent<OriginalUpdate>).detail
+  if (e.ownerId === originalOwner.user?.id && e.sessionId === props.taskId && e.state !== 'ready' && props.files.some(f => f.id === e.fileId) && activeId.value !== e.fileId) {
+    activeId.value = e.fileId
+    void nextTick(() => window.dispatchEvent(new CustomEvent(ORIGINAL_UPDATE, {detail: e})))
+  }
+}
+onMounted(() => window.addEventListener(ORIGINAL_UPDATE, showOriginalProblem))
+onBeforeUnmount(() => window.removeEventListener(ORIGINAL_UPDATE, showOriginalProblem))
 const active = computed(() => states[activeId.value])
 const reparsing = ref(false)
 const reparseError = ref('')
@@ -942,10 +957,11 @@ defineExpose({ locate, switchFile, toggleView, cancel, showDiff, reloadActive })
 
 <template>
   <div ref="wrap" class="cv">
+    <OriginalNotice v-if="activeFile?.storage_mode === 'local'" :key="activeFile.id" :file="activeFile" :session-id="taskId" />
     <div class="cv-bar">
       <div v-if="sortedFiles.length > 1" class="tabs" role="tablist">
         <button v-for="f in sortedFiles" :key="f.id" type="button" role="tab" class="tab" :class="{ on: f.id === activeId }" :aria-selected="f.id === activeId" :disabled="!!ocrDraft" :title="f.original_name" @click="activeId = f.id">
-          <span class="tab-name">{{ f.original_name }}</span><span class="tab-n">{{ replaceCount(f) }}</span>
+          <span class="tab-name">{{ f.original_name }}</span><OriginalBadge :mode="f.storage_mode" /><span class="tab-n">{{ replaceCount(f) }}</span>
         </button>
       </div>
       <SiSegmented v-if="!ocrDraft && viewOptions.length > 1" v-model="view" :options="viewOptions" size="small" ariaLabel="原文、模型将看到的或对比上一稿" />

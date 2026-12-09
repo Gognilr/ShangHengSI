@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import OriginalBadge from '@/components/result/OriginalBadge.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -247,7 +248,8 @@ onBeforeUnmount(() => { document.removeEventListener('visibilitychange', visibil
         <header class="chat-head">
           <div class="title-col">
             <button type="button" class="title" title="修改会话标题" @click="rename">{{ session.title }}</button>
-            <span v-show="mode === 'review'" id="ws-head-sub" class="head-sub" />
+            <OriginalBadge v-if="mode === 'review' && session.files.some(f => !f.media)" :mode="(session.files.find(f => f.is_main) ?? session.files.find(f => !f.media))?.storage_mode" />
+            <span v-show="mode === 'review'" id="ws-head-sub"  class="head-sub" />
           </div>
           <span v-if="modelLabel && mode === 'ask'" class="ai-tag"><Sparkle :size="13" :stroke-width="2" />{{ modelLabel }}</span>
           <span class="head-gap" />

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { withOriginal } from '@/utils/originals'
 import SiNotice from '@/components/ui/SiNotice.vue'
 import SiCardSkeleton from '@/components/ui/SiCardSkeleton.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -236,7 +237,7 @@ async function exportAnnotated(seq: number) {
   if (!await confirmOnce('annotated', '批注版含内部审核意见，请勿直接发给对方。', '导出批注版', '导出批注版')) return
   exporting.value = '批注版'
   try {
-    const { saveResult, total, unanchored } = await reportApi.annotated(runId, seq)
+    const { saveResult, total, unanchored } = await withOriginal(taskId, task.value.files.find(f => f.seq === seq), () => reportApi.annotated(runId, seq))
     if (saveResult === 'cancelled' || task.value?.id !== taskId || run.value?.id !== runId) return
     annotationNotice.value = unanchored > 0 ? `共 ${total} 条批注，其中 ${unanchored} 条未能精确定位，已挂在所在段落开头。` : ''
     if (!unanchored) ElMessage.success(`已生成批注版，共 ${total} 条批注`)
@@ -350,7 +351,7 @@ onMounted(() => {
         v-if="run"
         v-model="revisionOpen"
         :run-id="run.id"
-        :file-seq="revisionSeq"
+        :file-seq="revisionSeq" :session-id="task.id" :original-file="task.files.find(f => f.seq === revisionSeq)"
         :file-name="revisionFileName"
         :initial-finding-ids="revisionFindingIds"
         @saved="onRevisionSaved"
