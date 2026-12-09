@@ -259,13 +259,30 @@ def test_decrypt_backup_cli(env, db_sessionmaker, capsys):
     assert cli.main(["decrypt-backup", "--in", str(env["tmp"] / "none.bak"), "--out", str(out3)]) == 1
 
 
-def test_backup_restores_into_fresh_database(env, db_sessionmaker, make_user, pg_url, tmp_path):
+def test_backup_restores_into_fresh_database(env, db_sessionmaker, make_user, pg_url, tmp_path, monkeypatch):
     """备份中的 db.dump 能用 pg_restore 恢复到一个新库，数据一致（M8 恢复演练的前提）。"""
     import psycopg
 
     from tests.conftest import TEST_DATABASE_URL  # noqa: I001
 
-    make_user("restore_check_user")
+    from app.backup import restore
+    from app.db.models import DocNode
+    from app.security import crypto
+    owner = make_user("restore_check_user")
+    blob = crypto.encrypt_text("虚构的历史节点", key=b"B" * 32)
+    with db_sessionmaker() as db:
+        task = Task(owner_id=owner.id, title="虚构恢复测试", stance="sales", source="outgoing",
+                    policy="local_only", status="completed_local")
+        db.add(task)
+        db.flush()
+        original = TaskFile(task_id=task.id, seq=1, is_main=True, original_name="虚构.docx", ext="docx",
+                            size_bytes=8, sha256="0" * 64, storage_key="f" * 32, storage_mode="local",
+                            temp_last_used_at=T0, temp_expires_at=T0 + timedelta(hours=24))
+        db.add(original)
+        db.flush()
+        db.add(DocNode(task_id=task.id, file_id=original.id, loc="F1-P1", ord=1,
+                       kind="paragraph", part="body", text_enc=blob))
+        db.commit()
     rec = _run(db_sessionmaker)
     with tarfile.open(fileobj=io.BytesIO(_decrypt(env["backup"] / rec.file_name)), mode="r:") as tar:
         dump = tmp_path / "db.dump"
@@ -280,8 +297,13 @@ def test_backup_restores_into_fresh_database(env, db_sessionmaker, make_user, pg
         r = subprocess.run(["pg_restore", "--no-owner", "--no-privileges", "-d", name, str(dump)], env=pg_env,
                            capture_output=True, text=True)
         assert r.returncode == 0, r.stderr[-500:]
+        monkeypatch.setenv("DATABASE_URL", pg_url)
+        get_settings.cache_clear()
+        restore._after_restore({}, name, files=2)
         with psycopg.connect(url.render_as_string(hide_password=False).replace("+psycopg", "")) as conn:
             assert conn.execute("SELECT username FROM users").fetchall() == [("restore_check_user",)]
+            assert conn.execute("SELECT temp_deleted_at IS NOT NULL, original_deleted_at IS NULL FROM task_files").fetchone() == (True, True)
+            assert bytes(conn.execute("SELECT text_enc FROM doc_nodes").fetchone()[0]) == blob
     finally:
         with psycopg.connect(TEST_DATABASE_URL, autocommit=True) as admin:
             admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')

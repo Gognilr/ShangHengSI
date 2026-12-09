@@ -236,7 +236,7 @@ def sweep_old_temp_orphans(db: Session, now: datetime | None = None, *, limit=50
         removed = 0
         with os.scandir(root) as entries:
             for e in entries:
-                if (not re.fullmatch(r"[0-9a-f]{32}(?:\.tmp)?", e.name) or e.name in refs
+                if (not re.fullmatch(r"(?:\.rotate-)?[0-9a-f]{32}(?:\.tmp)?", e.name) or e.name in refs
                         or not e.is_file(follow_symlinks=False)):
                     continue
                 try:
