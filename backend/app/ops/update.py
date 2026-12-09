@@ -304,7 +304,7 @@ def _version(s):
     return None
 
 
-def _checks(db,info,ctx,now):
+def _checks(db,info,ctx,now,*,backup_ok=None):
     out=[]
     def add(id,ok,good,bad):
         out.append({"id":id,"state":"pass" if ok else "blocked","code":good if ok else bad})
@@ -327,7 +327,7 @@ def _checks(db,info,ctx,now):
     enough=known and (min(deploy,docker)>=need_deploy+need_images if same else
                       deploy>=need_deploy and docker>=need_images)
     add("disk",enough,"DISK_SUFFICIENT","DISK_INSUFFICIENT" if known else "HOST_EVIDENCE_MISSING")
-    add("backup",_check_backup(db,now),"BACKUP_VERIFIED","BACKUP_NOT_VERIFIED")
+    add("backup",_check_backup(db,now) if backup_ok is None else backup_ok,"BACKUP_VERIFIED","BACKUP_NOT_VERIFIED")
     hashes=ctx.get("caddy_hashes",{})
     caddy=(ctx.get("pending_caddy") is False and ctx.get("caddy_complete") is True
            and set(info.caddy_hashes)==_CADDY and all(hashes.get(p)==v for p,v in info.caddy_hashes.items()))
@@ -338,7 +338,7 @@ def _checks(db,info,ctx,now):
     return out
 
 
-def preflight(db,pid,user_id):
+def inspect_release(pid,user_id):
     from app.ops.release_package import verify_archive
     with _store() as d:
         m=_owned(_entries(d),pid,user_id)
@@ -359,13 +359,29 @@ def preflight(db,pid,user_id):
             source.seek(0)
             info=_release(verify_archive,source,m["signature"].encode("utf-8"),public_key_pem=pin,
                           expected_digest=actual.hexdigest(),expected_size=size)
-        try:
-            ctx=agent_client.call("release_context")
-        except AppError:
-            ctx={}
-        now=utcnow()
-        checks=_checks(db,info,ctx,now)
-        return {"package_id":pid,"version":info.version,"base_version":info.base_version,"sha256":m["sha256"],
-                "state":"blocked" if any(c["state"]=="blocked" for c in checks) else "manual_review",
-                "remote_execution":False,"checks":checks,"checked_at":now}
+            stamp = _stamp(os.fstat(fd))
+        return info, m["sha256"], stamp, hashlib.sha256(pin).hexdigest()
 
+
+def _stamp(value):
+    return [value.st_dev,value.st_ino,value.st_size,value.st_mtime_ns,value.st_ctime_ns]
+
+
+def release_stamp(pid,user_id):
+    with _store() as d:
+        m=_owned(_entries(d),pid,user_id)
+        with _open(d,pid+".pkg",os.O_RDONLY) as fd:
+            return m["sha256"],_stamp(os.fstat(fd)),hashlib.sha256(_public_key()).hexdigest()
+
+
+def preflight(db,pid,user_id):
+    info,digest,_,_=inspect_release(pid,user_id)
+    try:
+        ctx=agent_client.call("release_context")
+    except AppError:
+        ctx={}
+    now=utcnow()
+    checks=_checks(db,info,ctx,now)
+    return {"package_id":pid,"version":info.version,"base_version":info.base_version,"sha256":digest,
+            "state":"blocked" if any(c["state"]=="blocked" for c in checks) else "manual_review",
+            "remote_execution":False,"checks":checks,"checked_at":now}

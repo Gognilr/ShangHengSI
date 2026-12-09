@@ -220,3 +220,82 @@ async def update_preflight(pid:str,request:Request,response:Response,user:User=D
     db.commit()
     return result
 
+
+# 二期另立端点；只读预检不会启动升级。凭据、现场地址、命令和路径均不能传入。
+class UpgradeAttest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    snapshot_confirmed: StrictBool
+    window_confirmed: StrictBool
+    backup_confirmed: StrictBool
+    recovery_confirmed: StrictBool
+
+    @model_validator(mode="after")
+    def attest(self):
+        if not all(self.model_dump().values()):
+            raise ValueError("必须逐项确认真实现场条件")
+        return self
+
+
+class CaddyAttest(UpgradeAttest):
+    caddy_reviewed: StrictBool
+
+
+class UpgradeConfirm(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    preview_token: str = Field(min_length=1,max_length=12288)
+    confirm: StrictBool
+    version: str = Field(min_length=5,max_length=44,pattern=r"^[0-9]+\.[0-9]+\.[0-9]+(?:-rc[0-9]+)?$")
+
+    @model_validator(mode="after")
+    def attest(self):
+        if not self.confirm: raise ValueError("请二次确认目标版本")
+        return self
+
+
+@router.get("/updates/capability")
+def upgrade_capability(response:Response):
+    from app.ops import upgrade
+    response.headers["Cache-Control"]="no-store"
+    return upgrade.capability()
+
+
+@router.post("/updates/packages/{pid}/prepare")
+def prepare_upgrade(pid:str,body:UpgradeAttest,response:Response,user:User=Depends(_ops),db:Session=Depends(get_db)):
+    from app.ops import upgrade
+    response.headers["Cache-Control"]="no-store"
+    return upgrade.prepare(db,user,pid)
+
+
+@router.post("/updates/packages/{pid}/execute",status_code=202)
+def execute_upgrade(pid:str,body:UpgradeConfirm,request:Request,response:Response,user:User=Depends(_ops),db:Session=Depends(get_db)):
+    from app.ops import upgrade
+    response.headers["Cache-Control"]="no-store"
+    return upgrade.execute(db,user,"submit",pid,body.preview_token,body.version,client_ip(request))
+
+
+@router.get("/updates/jobs")
+def release_jobs(response:Response,user:User=Depends(_ops),db:Session=Depends(get_db)):
+    from app.ops import upgrade
+    response.headers["Cache-Control"]="no-store"
+    return upgrade.recent(db,user)
+
+
+@router.get("/updates/jobs/{jid}")
+def release_job(jid:str,response:Response,user:User=Depends(_ops),db:Session=Depends(get_db)):
+    from app.ops import upgrade
+    response.headers["Cache-Control"]="no-store"
+    return upgrade.status(db,user,jid)
+
+
+@router.post("/updates/jobs/{jid}/resume/prepare")
+def prepare_caddy_resume(jid:str,body:CaddyAttest,response:Response,user:User=Depends(_ops),db:Session=Depends(get_db)):
+    from app.ops import upgrade
+    response.headers["Cache-Control"]="no-store"
+    return upgrade.resume_prepare(db,user,jid)
+
+
+@router.post("/updates/jobs/{jid}/resume",status_code=202)
+def resume_upgrade(jid:str,body:UpgradeConfirm,request:Request,response:Response,user:User=Depends(_ops),db:Session=Depends(get_db)):
+    from app.ops import upgrade
+    response.headers["Cache-Control"]="no-store"
+    return upgrade.execute(db,user,"resume",jid,body.preview_token,body.version,client_ip(request))
