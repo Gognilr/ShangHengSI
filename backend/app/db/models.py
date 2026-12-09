@@ -1202,6 +1202,9 @@ class InvoiceOAOrder(Base):
     payment_status: Mapped[str] = mapped_column(String(20), server_default="unconfirmed")
     paid_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
     declared_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
+    # OA 仅提供年月日时不能推断当天的先后顺序。
+    declared_day_only: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    paid_day_only: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
 
 
 class InvoiceOAAttachment(Base):
@@ -1278,6 +1281,13 @@ class InvoiceSyncState(Base):
             "(covered_from IS NOT NULL AND covered_to IS NOT NULL AND covered_from <= covered_to)",
             name="coverage_valid",
         ),
+        CheckConstraint(
+            "(ocr_start_hour IS NULL AND ocr_end_hour IS NULL) OR "
+            "(ocr_start_hour IS NOT NULL AND ocr_end_hour IS NOT NULL AND "
+            "ocr_start_hour BETWEEN 0 AND 23 AND ocr_end_hour BETWEEN 0 AND 23 "
+            "AND ocr_start_hour <> ocr_end_hour)",
+            name="ocr_window_valid",
+        ),
     )
 
     template_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("invoice_oa_templates.id"), primary_key=True)
@@ -1287,6 +1297,15 @@ class InvoiceSyncState(Base):
     failures: Mapped[list] = _jsonb_list()
     next_retry_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
     unpaid_cursor: Mapped[Optional[str]] = mapped_column(Text)
+    history_start: Mapped[Optional[date]] = mapped_column(Date)
+    paused: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    last_success_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
+    last_incremental_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
+    last_unpaid_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
+    last_paid_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
+    paid_cursor: Mapped[Optional[str]] = mapped_column(Text)
+    ocr_start_hour: Mapped[Optional[int]] = mapped_column(SmallInteger)
+    ocr_end_hour: Mapped[Optional[int]] = mapped_column(SmallInteger)
     updated_at: Mapped[datetime] = _ts_updated()
 
 
