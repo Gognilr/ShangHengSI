@@ -36,6 +36,13 @@ done
     die '需要使用 systemd 的 Ubuntu、系统 Python 及 Docker CLI。'
 [[ "$(getent group aireview | cut -d: -f3)" == 10001 ]] ||
     die '需先完成商衡部署准备：aireview 组 GID 必须为 10001。'
+# 宿主交互账号若恰为应用 UID，便能冒充 app 的 Unix 对端；不以放宽 peer 校验兼容此布局。
+if peer=$(getent passwd 10001); then
+    case "$(cut -d: -f7 <<< "$peer")" in
+        /usr/sbin/nologin|/sbin/nologin|/bin/false) ;;
+        *) die '宿主 UID 10001 已分配给非专用账号，拒绝启用运维通道。';;
+    esac
+fi
 [[ -S /var/run/docker.sock && "$(stat -Lc %u:%G:%a /var/run/docker.sock)" == 0:docker:660 ]] ||
     die '仅支持受限的本机 root:docker 0660 Unix socket；不支持远程或用户映射 Docker。'
 if getent passwd "$AGENT" >/dev/null; then
