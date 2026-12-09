@@ -4,10 +4,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT/scripts/lib.sh"
 repo="$(cd "$ROOT/.." && pwd)"
 version="${1:-}"
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[1-9][0-9]*)?$ ]] || die '用法：build_release.sh 版本（可带 -rc1） --models 目录 [--out 目录] [--base 上一版发布包目录] [--windows-release Windows 独立发票客户端发布根目录] [--desktop-release 正式桌面客户端发布目录]'
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[1-9][0-9]*)?$ ]] || die '用法：build_release.sh 版本（可带 -rc1） --models 目录 [--out 目录] [--base 上一版发布包目录] [--windows-release Windows 独立发票客户端发布根目录] [--desktop-release 正式桌面客户端发布目录] [--signing-key 离线服务器 Ed25519 PEM 私钥]'
 shift
 out="$repo/release"
-models="" base="" windows_release="" desktop_release=""
+models="" base="" windows_release="" desktop_release="" signing_key=""
 while [ "$#" -gt 0 ]; do
   [ "$#" -ge 2 ] || die '缺少参数值'
   case "$1" in
@@ -15,6 +15,7 @@ while [ "$#" -gt 0 ]; do
     --models) [ -z "$models" ] || die '模型目录参数重复'; models="$2" ;;
     --base) [ -z "$base" ] || die '基准包参数重复'; base="$2" ;;
     --windows-release) [ -z "$windows_release" ] || die 'Windows 客户端发布目录参数重复'; windows_release="$2" ;;
+    --signing-key) [ -z "$signing_key" ] || die '签名参数重复'; signing_key="$2" ;;
     --desktop-release) [ -z "$desktop_release" ] || die '正式桌面客户端发布目录参数重复'; desktop_release="$2" ;;
     *) die '未知参数' ;;
   esac
@@ -135,7 +136,7 @@ mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 package_name="aireview-$version${base_version:+-from-$base_version}"
 package="$out/$package_name"
-[ ! -e "$package" ] && [ ! -e "$package.tar.gz" ] || die '输出已存在，请使用新的输出目录'
+[ ! -e "$package" ] && [ ! -e "$package.tar.gz" ] && [ ! -e "$package.tar.gz.sig" ] || die '输出已存在，请使用新的输出目录'
 if built backend; then docker build --target runtime -t "aireview-backend:$version" "$(host_path "$repo/backend")"; fi
 if built web; then docker build -t "aireview-web:$version" "$(host_path "$repo/frontend")"; fi
 if built converter; then docker build -t "aireview-converter:$version" "$(host_path "$repo/converter")"; fi
@@ -161,7 +162,12 @@ for name in "${build[@]}"; do images+=("aireview-$name:$version"); done
 # 只有部署文件变化时没有镜像 tar，images.txt 为空。
 if [ "${#images[@]}" -gt 0 ]; then
   docker save -o "$(host_path "$package/images/aireview-images-$version.tar")" "${images[@]}"
-  docker image inspect --format '{{index .RepoTags 0}} {{.Id}}' "${images[@]}" > "$package/images/images.txt"
+  # RepoTags[0] 可能是同一镜像的旧标签；清单须记录本次 docker save 的确切标签。
+  for tag in "${images[@]}"; do
+    image_id="$(docker image inspect --format '{{.Id}}' "$tag")"
+    [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || die '镜像 ID 格式不正确'
+    printf '%s %s\n' "$tag" "$image_id"
+  done > "$package/images/images.txt"
 else
   : > "$package/images/images.txt"
 fi
@@ -195,5 +201,11 @@ if [ -n "$windows_release" ]; then stage_windows_packages "$windows_release" "$p
 if [ -n "$desktop_release" ]; then stage_desktop_release "$desktop_release" "$package/downloads/desktop"; fi
 (cd "$package" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS && sha256sum -c SHA256SUMS)
 # M8-05：归档内属主统一为 root，避免以 root 解包时保留开发机的 uid（脚本会以 root 执行）。
-tar -czf "$package.tar.gz" --owner=0 --group=0 --numeric-owner -C "$out" "$package_name"
+tar --format=gnu -czf "$package.tar.gz" --owner=0 --group=0 --numeric-owner --mode='a-s,a-t,go-w' -C "$out" "$package_name"
+if [ -n "$signing_key" ]; then
+  "${py[@]}" "$(host_path "$ROOT/scripts/sign_server_release.py")" "$(host_path "$package.tar.gz")" --key "$(host_path "$signing_key")" || die '离线签名失败，此包不能通过系统运维预检'
+  info '已生成独立服务器签名（.tar.gz.sig）；不要上传或分发私钥'
+else
+  info '此包未签名，不能通过系统运维更新包预检'
+fi
 info "发布包完成：$package.tar.gz"
