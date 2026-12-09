@@ -7,6 +7,7 @@
 全部在一个事务中完成，中途失败不会留下一半的数据。
 失败时 status=parse_failed，error_message 写明文件名和原因，不含原文；日志不写文件名和任何文本。
 """
+import json
 import logging
 import re
 import uuid
@@ -99,6 +100,12 @@ def _parse_bytes(ext: str, data: bytes, seq: int, ocr_used: int, report=None, *,
 
 def _old_ocr_pages(db: Session, old: TaskFile) -> int:
     """已解析文件占用的 OCR 页数：不重新解析、不运行 OCR、不改旧节点。"""
+    if old.storage_mode == "local":
+        # 统计已解析稿的历史用量，不因加新稿读取/复活旧原件。
+        if old.meta_enc:
+            meta = json.loads(crypto.decrypt_text(old.meta_enc))
+            return int(meta["ocr_pages"])
+        return old.page_count or 0  # 保守兼容没有计数的旧本地记录
     if old.ext in ("png", "jpg"):
         return 1
     if old.ext == "pdf":
@@ -111,16 +118,20 @@ def _old_ocr_pages(db: Session, old: TaskFile) -> int:
 
 def _parse_file(db: Session, task: Task, f: TaskFile, ocr_used: int, saved: list[str] | None = None) -> int:
     """解析一个文件并写入节点和解析信息，返回本文件 OCR 的页数。"""
-    data = storage.load_original(f.storage_key)
+    if f.storage_mode == "local":
+        f = storage.business_file(db, f, active_job=True)
+        data = storage.load_original(f.storage_key, storage_mode="local")
+    else:
+        data = storage.load_original(f.storage_key)
 
     def report(stage: str, done: int | None = None, total: int | None = None) -> None:
         progress.file(db, task.id, f.id, stage, done, total)
 
     report('reading')
-    if f.ext in ("doc", "wps", "rtf") and task.kind == "review":
+    if f.ext in ("doc", "wps", "rtf") and (task.kind == "review" or f.storage_mode == "local"):
         if not f.converted_storage_key:
             report('converting')
-        converted = (storage.load_original(f.converted_storage_key) if f.converted_storage_key
+        converted = (storage.load_original(f.converted_storage_key, storage_mode=f.storage_mode) if f.converted_storage_key
                      else legacy.convert(data, f.ext))
         report('reading')
         parsed, version = _parse_bytes("docx", converted, f.seq, ocr_used)
@@ -128,7 +139,11 @@ def _parse_file(db: Session, task: Task, f: TaskFile, ocr_used: int, saved: list
         version += f"+{legacy.CONVERTER_TAG}"
         # 成功解析后才保存；重试复用已有结果，事务失败时由调用处清理新文件。
         if not f.converted_storage_key:
-            f.converted_storage_key, _ = storage.save_original(converted)
+            if f.storage_mode == "local":
+                storage.lock_temp_publication(db)
+                f.converted_storage_key, _ = storage.save_original(converted, storage_mode="local")
+            else:
+                f.converted_storage_key, _ = storage.save_original(converted)
             if saved is not None:
                 saved.append(f.converted_storage_key)
     else:
@@ -144,6 +159,8 @@ def _parse_file(db: Session, task: Task, f: TaskFile, ocr_used: int, saved: list
         )
         for n in parsed.nodes
     )
+    if f.storage_mode == 'local':
+        f.meta_enc = crypto.encrypt_text(json.dumps({'ocr_pages': parsed.ocr_pages}))
     f.parser_version = version
     f.docx_grid = asdict(parsed.docx_grid) if parsed.docx_grid is not None else None
     f.page_count = parsed.page_count

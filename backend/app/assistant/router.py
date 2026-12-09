@@ -353,8 +353,8 @@ def correct_ocr(loc: str, body: OcrCorrection, request: Request, file: TaskFile 
 
 
 @router.get("/{id}/files/{fid}/raw")
-def raw(file: TaskFile = Depends(owned_file)):
-    data, media_type = tasks.load_raw(file)
+def raw(file: TaskFile = Depends(owned_file), db: Session = Depends(get_db)):
+    data, media_type = tasks.load_raw(file, db)
     return Response(content=data, media_type=media_type, headers={
         "Content-Disposition": f"inline; filename*=UTF-8''{quote(file.original_name, safe='')}",
         "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",

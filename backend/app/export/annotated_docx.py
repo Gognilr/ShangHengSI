@@ -97,8 +97,12 @@ def check_available(run, file):
 
 def load_source(db, file):
     try:
-        original = storage.load_original(file.storage_key if file.ext == "docx" else file.converted_storage_key)
+        key = file.storage_key if file.ext == "docx" else file.converted_storage_key
+        original = (storage.load_original(key, storage_mode="local") if file.storage_mode == "local"
+                    else storage.load_original(key))
     except FileNotFoundError:
+        if file.storage_mode == "local":
+            raise AppError(410, "TEMP_ORIGINAL_REQUIRED", "临时副本不可用，请提供匹配原件") from None
         raise AppError(409, "ORIGINAL_DELETED", "原件已按保留期删除，不能生成批注版") from None
     stored = {n.loc: crypto.decrypt_text(n.text_enc) if n.text_enc is not None else ""
               for n in db.scalars(select(DocNode).where(DocNode.file_id == file.id))}
@@ -130,6 +134,7 @@ def finding_text(f, run):
 
 def build_annotated(db, run, file: TaskFile, include_changes: bool = True):
     """include_changes：同时把与上一稿的变化挂成批注（V35-D-02，只对工作台会话里有上一稿的文件）。"""
+    file = storage.business_file(db, file)
     check_available(run, file)
     task = db.get(Task, run.task_id)
     detail = run_detail(db, run)

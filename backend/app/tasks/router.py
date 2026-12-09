@@ -165,9 +165,9 @@ def correct_ocr(loc: str, body: OcrCorrection, request: Request, file: TaskFile 
 
 
 @router.get("/{id}/files/{fid}/raw")
-def get_file_raw(file: TaskFile = Depends(owned_task_file)) -> Response:
+def get_file_raw(file: TaskFile = Depends(owned_task_file), db: DbSession = Depends(get_db)) -> Response:
     # Q-63：只读预览，不写审计；日志不写文件名
-    data, media_type = service.load_raw(file)
+    data, media_type = service.load_raw(file, db)
     return Response(
         content=data,
         media_type=media_type,

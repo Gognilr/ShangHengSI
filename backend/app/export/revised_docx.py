@@ -24,6 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import Finding, ReviewRun, Task, TaskFile
+from app.tasks import storage
 from app.export.annotated_docx import _belongs, _parts, load_source, safe_xml
 from app.export.docx_anchor import Anchor, Anchors, split_runs
 from app.export.report_docx import _clean
@@ -375,6 +376,7 @@ def preview_revisions(
     file: TaskFile,
     req: RevisionPreviewRequest,
 ) -> RevisionPreviewResponse:
+    file = storage.business_file(db, file)
     check_available(run, file)
     all_findings, rows = _load_file_findings(db, run, file)
     findings = _filter_requested_findings(all_findings, req.finding_ids)
@@ -639,6 +641,7 @@ def generate_revised(
     req: RevisionGenerateRequest,
 ) -> tuple[str, bytes, int, int, dict[str, int]]:
     """生成 DOCX 原生修订版，返回 (filename, content_bytes, applied_count, skipped_count, skip_reasons)。"""
+    file = storage.business_file(db, file)
     check_available(run, file)
     if req.file_sha256.lower() != file.sha256.lower():
         raise AppError(409, "FILE_SHA256_MISMATCH", "原文件指纹已变化，请刷新页面后重试")

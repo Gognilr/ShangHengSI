@@ -566,9 +566,12 @@ def task_detail(db: DbSession, task: Task) -> TaskDetail:
                 has_revisions=f.has_revisions,
                 warnings=[str(w) for w in (f.warnings or [])] + _docx_grid_notices(f, parsed=bool(f.parser_version)),
                 original_deleted_at=f.original_deleted_at,
+                storage_mode=f.storage_mode, sha256=f.sha256, temp_expires_at=f.temp_expires_at,
+                temp_last_used_at=f.temp_last_used_at, temp_deleted_at=f.temp_deleted_at,
+                temp_available=storage.available(f),
                 annotatable=(f.original_deleted_at is None and
                              (f.ext == "docx" or (f.ext in ("doc", "wps", "rtf") and
-                                                  bool(f.converted_storage_key)))),
+                                                  (bool(f.converted_storage_key) or (f.storage_mode == 'local' and bool(f.parser_version)))))),
             )
             for f in files
         ],
@@ -768,7 +771,7 @@ def correct_ocr(db: DbSession, task: Task, file_id, loc: str, body: OcrCorrectio
     return result
 
 
-def load_raw(file: TaskFile) -> tuple[bytes, str]:
+def load_raw(file: TaskFile, db=None) -> tuple[bytes, str]:
     """PDF / 图片原件的明文字节和媒体类型（Q-63）。"""
     media_type = RAW_MEDIA_TYPES.get(file.ext)
     if media_type is None:
@@ -776,6 +779,11 @@ def load_raw(file: TaskFile) -> tuple[bytes, str]:
     if file.original_deleted_at is not None:
         raise AppError(404, "ORIGINAL_DELETED", "原件已按保留期限删除")
     try:
+        if file.storage_mode == 'local':
+            file = storage.business_file(db, file)
+            data = storage.load_original(file.storage_key, storage_mode='local')
+            db.commit()
+            return data, media_type
         return storage.load_original(file.storage_key), media_type
     except FileNotFoundError:
         raise AppError(404, "ORIGINAL_DELETED", "原件已按保留期限删除") from None
@@ -786,14 +794,15 @@ def load_raw(file: TaskFile) -> tuple[bytes, str]:
 
 def delete_task(db: DbSession, task: Task, user: User | None, ip: str | None) -> None:
     """彻底删除（17.8）：先删原件文件，再删任务行（子表级联删除；llm_calls 无外键，记录保留）。"""
-    files = list(db.scalars(select(TaskFile).where(TaskFile.task_id == task.id)))
+    files = list(db.scalars(select(TaskFile).where(TaskFile.task_id == task.id).with_for_update()
+                            .execution_options(populate_existing=True)))
     for file in files:
-        storage.delete_original(file.storage_key)
+        storage.delete_original(file.storage_key, storage_mode=file.storage_mode)
         storage.delete_pending_audio(file.id)
         if file.media_storage_key:
             storage.delete_original(file.media_storage_key)
         if file.converted_storage_key:
-            storage.delete_original(file.converted_storage_key)
+            storage.delete_original(file.converted_storage_key, storage_mode=file.storage_mode)
     # 还在排队的 parse / review 任务没有意义了；正在运行的由处理函数发现任务已删除后自行结束
     db.execute(delete(Job).where(Job.status == "queued", Job.payload["task_id"].astext == str(task.id)))
     db.execute(update(LlmCall).where(LlmCall.task_id == task.id).values(task_title=None))

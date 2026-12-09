@@ -46,7 +46,10 @@ def revisions_preview(
     file = db.scalar(select(TaskFile).where(TaskFile.task_id == run.task_id, TaskFile.seq == body.file_seq))
     if file is None:
         raise AppError(404, "NOT_FOUND", "文件不存在")
-    return preview_revisions(db, run, file, body)
+    result = preview_revisions(db, run, file, body)
+    if file.storage_mode == 'local':
+        db.commit()  # 成功读取原件才持久化空闲时间
+    return result
 
 
 @router.post("/runs/{rid}/revisions/generate", dependencies=[Depends(_export)])

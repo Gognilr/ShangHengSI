@@ -66,6 +66,12 @@ class TaskFileOut(BaseModel):
     has_revisions: bool
     warnings: list[str]
     original_deleted_at: datetime | None = None
+    storage_mode: str = 'server'
+    sha256: str | None = None
+    temp_expires_at: datetime | None = None
+    temp_last_used_at: datetime | None = None
+    temp_deleted_at: datetime | None = None
+    temp_available: bool = False
     annotatable: bool = False
     parse_state: str = 'parsing'
     parse_error: str | None = None
