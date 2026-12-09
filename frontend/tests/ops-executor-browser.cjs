@@ -62,7 +62,7 @@ test('合成宿主：不提供数据库重启，繁忙须停下，收据不确�
     assert.equal(previews+execs+logs,0)
     await p.getByRole('button',{name:'查看后台任务日志摘要',exact:true}).click()
     await p.waitForFunction(()=>document.body.innerText.includes('11'));assert.equal(logs,1)
-    await choose.click();await p.waitForFunction(()=>document.body.innerText.includes('繁忙'))
+    await choose.click();await p.waitForFunction(()=>document.body.innerText.includes('本次操作未获准'))
     assert.equal(execs,0);assert.equal(await confirm.isVisible(),false)
     busy=false;await choose.click();await confirm.waitFor();assert.equal(execs,0)
     await shot(p,(desktop?'desktop-dark-xl':'web-light')+'-executor-confirm')
