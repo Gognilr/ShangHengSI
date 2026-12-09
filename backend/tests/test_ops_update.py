@@ -183,7 +183,9 @@ def test_signed_staging_denies_untrusted_source_wrong_bytes_and_other_accounts(
     assert c2.request("DELETE",URL+"/"+rid["id"],headers={"X-CSRF-Token":k2},json={"confirm":True}).status_code==404
     damaged=bytearray(data);damaged[-1]^=1
     rejected=put(op,csrf,rid,0,bytes(damaged))
+    # Receiving all bytes is not verification. A corrupt body may be staged, never pass preflight.
+    if rejected.is_success:
+        rejected=op.post(URL+"/"+rid["id"]+"/preflight",headers={"X-CSRF-Token":csrf})
     assert rejected.status_code==422 and not calls
-    assert all(x["state"]!="staged" for x in op.get(URL).json()["items"])
     pin.unlink()
     assert create(op,csrf,sig).status_code==503

@@ -56,6 +56,7 @@ test('合成文件：双端保留方式、原件到期和改稿提示不会改�
               if(args.mode) sessionStorage.setItem('fixtureMode',args.mode)
               return {mode:sessionStorage.getItem('fixtureMode')||'server'}
             }
+            if(cmd==='desktop_binding_upload')return {status:'cancelled'}
             if(cmd==='desktop_binding_action'){if(args.action==='rebind')window.__fixtureState='changed';return {status:window.__fixtureState}}
             return null
           }}
@@ -101,6 +102,10 @@ test('合成文件：双端保留方式、原件到期和改稿提示不会改�
             assert.ok(await page.evaluate(who=>window.__bindings.some(c=>c.cmd==='desktop_binding_preference'&&c.args.ownerId===who&&c.args.mode==='local'),owner))
           }else assert.equal(await mode.count(),0)
           await capture(page,combo+'-entry')
+          if(desktop){
+            await mode.getByRole('radio',{name:'服务器保留'}).click()
+            await page.waitForFunction(()=>sessionStorage.getItem('fixtureMode')==='server')
+          }
           await page.goto(BASE+'/assistant/'+tid+'?mode=review')
           const notice=page.locator('.original-notice').first()
           await notice.waitFor()
@@ -132,6 +137,17 @@ test('合成文件：双端保留方式、原件到期和改稿提示不会改�
                     combo+': clipped active-file header '+JSON.stringify(header))
           await capture(page,combo+'-conflict')
           assert.ok(!api.some(([p,m])=>p.endsWith('/revisions/generate') || p.endsWith('/new-local-draft') || m==='PATCH'))
+          if(desktop){
+            // Historical all-local context remains authoritative when NEW tasks now default to server.
+            await page.getByRole('button',{name:'文件 1',exact:true}).click()
+            await page.getByRole('button',{name:'加入文件',exact:true}).click()
+            await page.waitForFunction(()=>window.__bindings.some(v=>v.cmd==='desktop_binding_upload'))
+            const bound=await page.evaluate(()=>({mode:sessionStorage.getItem('fixtureMode'),calls:window.__bindings.filter(v=>v.cmd==='desktop_binding_upload')}))
+            assert.equal(bound.mode,'server');assert.equal(bound.calls.length,1)
+            assert.equal(bound.calls[0].args.conversationId,tid);assert.equal(bound.calls[0].args.ownerId,owner)
+            assert.ok(!bound.calls[0].args.prevFileId)
+            assert.ok(!api.some(([p,m])=>p.endsWith('/files') && m==='POST'))
+          }
           assert.deepEqual(errors,[]);assert.deepEqual(outside,[])
         } finally{await ctx.close()}
       }

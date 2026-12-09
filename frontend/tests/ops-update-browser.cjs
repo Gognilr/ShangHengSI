@@ -41,7 +41,7 @@ test('暂存、预检和 SSH 人工处理严格分开，不触发部署',async()
      item={...item,state:'staged',received_bytes:payload.length};body=item}
    else if(q===packages+'/'+id+'/preflight'&&method==='POST'){preflight++;const blocked=preflight===1
      const checks=['signature','archive','version','base_images','disk','backup','caddy','pve_snapshot','maintenance_window','recovery'].map((key,i)=>({
-       id:key,state:i>=7?'manual':(blocked&&key==='disk'?'blocked':'pass'),code:key==='disk'&&blocked?'INSUFFICIENT_SPACE':'OK'}))
+       id:key,state:i>=7?'manual':(blocked&&key==='disk'?'blocked':'pass'),code:key==='disk'&&blocked?'DISK_INSUFFICIENT':['SIGNATURE_VERIFIED','ARCHIVE_VERIFIED','VERSION_NEWER','BASE_IMAGES_VERIFIED','DISK_SUFFICIENT','BACKUP_VERIFIED','CADDY_UNCHANGED','PVE_SNAPSHOT_REQUIRED','WINDOW_CONFIRMATION_REQUIRED','SSH_RECOVERY_GUIDE'][i]}))
      body={package_id:id,version:'3.9.1',base_version:'3.9.0',sha256:digest,state:blocked?'blocked':'manual_review',remote_execution:false,checks,checked_at:when}}
    else if(q===packages+'/'+id&&method==='DELETE'){assert.deepEqual(req.postDataJSON(),{confirm:true});deleted++;item=null;http=204}
    else if(q.startsWith(api+'/')&&q!==api+'/jobs'){unknown.push([method,q]);return route.abort()}
@@ -59,11 +59,14 @@ test('暂存、预检和 SSH 人工处理严格分开，不触发部署',async()
    assert.equal(post+parts+preflight,0);await button('暂存更新包').click()
    await button('运行预检').waitFor();assert.equal(post,1);assert.equal(parts,1);assert.equal(preflight,0)
    await button('运行预检').click()
-   const report=p.getByText(/PVE.*快照/).last();await report.waitFor();await report.scrollIntoViewIfNeeded();await shot(p,mode,'blocked')
+   const report=p.getByText('预检有阻塞，不能进入部署',{exact:true});await report.waitFor();await report.scrollIntoViewIfNeeded();await shot(p,mode,'blocked')
    assert.equal(preflight,1)
    await button('运行预检').click()
    for(let i=0;i<60&&preflight<2;i++)await p.waitForTimeout(50)
-   await p.getByText(/SSH/).last().scrollIntoViewIfNeeded();await shot(p,mode,'manual-review')
+   const manual=p.getByText('技术预检已返回，仍须现场核对',{exact:true});await manual.waitFor();await manual.scrollIntoViewIfNeeded();await shot(p,mode,'manual-review')
+   const onsite=p.locator('.preflight input[type=checkbox]');assert.ok(await onsite.count()>=3)
+   for(const checkbox of await onsite.all()) {assert.equal(await checkbox.isChecked(),false);await checkbox.check()}
+   await p.getByText(/本页清单已勾选，尚未执行升级/).waitFor()
    assert.equal(preflight,2);assert.equal(await p.getByRole('button',{name:/执行升级|开始升级|立即部署/}).count(),0)
    await button('移除暂存包').click();await button('确认移除').waitFor();assert.equal(deleted,0);await button('确认移除').click()
    for(let i=0;i<60&&!deleted;i++)await p.waitForTimeout(50)
