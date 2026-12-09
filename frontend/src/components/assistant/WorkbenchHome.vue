@@ -6,6 +6,7 @@ import { computed, onBeforeUnmount, onMounted, ref, type Component } from 'vue'
 import { useRouter } from 'vue-router'
 import { AudioLines, CheckCircle2, Columns2, EyeOff, FileSearch, FileX, ListChecks, Lock, PenLine, ShieldAlert } from '@lucide/vue'
 import { assistantApi, sessionLocation, type HistoryItem, type MyStats, type Template } from '@/api/assistant'
+import { folderApi, type PendingCount } from '@/api/invoiceFolder'
 import { useAuthStore } from '@/stores/auth'
 import SiLogo from '@/components/brand/SiLogo.vue'
 import SiCount from '@/components/ui/SiCount.vue'
@@ -46,29 +47,38 @@ function pickQuick(item: Quick) {
 }
 
 // ---- 待你处理与出口信任条数据 ----
+const pendingInvoice = ref<PendingCount | null>(null), invoiceUnavailable = ref(false)
+let historyActive = true
+onBeforeUnmount(() => { historyActive = false })
 const history = ref<HistoryItem[]>([]), stats = ref<MyStats | null>(null), loaded = ref(false)
 onMounted(async () => {
   if (props.busy) return
-  const [h, st] = await Promise.allSettled([
+  const owner = auth.user?.id
+  const allowed = auth.can('use.invoice_folder', 'content.invoice_audit')
+  const [h, st, inv] = await Promise.allSettled([
     assistantApi.history({ page: 1 }),
     assistantApi.stats(),
+    allowed ? folderApi.pending() : Promise.resolve(null),
   ])
+  if (!historyActive || owner !== auth.user?.id) return
+  if (inv.status === 'fulfilled') pendingInvoice.value = inv.value
+  else invoiceUnavailable.value = allowed
   if (h.status === 'fulfilled') history.value = h.value.items
   if (st.status === 'fulfilled') stats.value = st.value
   loaded.value = true
 })
 
-type ModKey = 'review' | 'bid' | 'meet' | 'trans'
+type ModKey = 'review' | 'bid' | 'meet' | 'trans' | 'inv'
 
 // 待你处理：只列要你动手的事（待确认、被拦截、转写待校对、读取失败），最多 5 条。
 // 每行一条迷你往返线，卡住的那一站是琥珀（失败为红），行尾按钮就是解法。
-interface Todo { id: string; mod: ModKey; icon: Component; title: string; text: string; trip: Trip; action: string; primary: boolean; open: () => void }
+interface Todo { id: string; mod: ModKey; icon: Component; title: string; text: string; trip?: Trip; action: string; primary: boolean; open: () => void }
 function open(r: HistoryItem) {
   if (r.kind === 'bid') { void router.push(`/bid/${r.id}`); return }
   if (r.kind === 'session') { void router.push(sessionLocation(r, can('use.review'))); return }
   void router.push(r.status === 'draft' ? { name: 'review-new', query: { task: r.id } } : { name: 'review-result', params: { taskId: r.id } })
 }
-const todos = computed<Todo[]>(() => history.value.flatMap<Todo>(r => {
+const historyTodos = computed<Todo[]>(() => history.value.flatMap<Todo>(r => {
   const mod: ModKey = r.kind === 'bid' ? 'bid' : r.purpose === 'meeting' ? 'meet' : r.purpose === 'translate' ? 'trans' : 'review'
   const base = { id: r.id, mod, title: r.title, trip: rowTrip(r), open: () => open(r) }
   if (r.status === 'parse_failed') return [{ ...base, icon: FileX, text: r.kind === 'bid' ? '有投标文件读取失败，需要重新上传或移除' : '文件读取失败，需要重新上传', action: '重新上传', primary: false }]
@@ -79,6 +89,12 @@ const todos = computed<Todo[]>(() => history.value.flatMap<Todo>(r => {
   if (r.purpose === 'meeting') return [{ ...base, icon: AudioLines, text: '转写完成，等你校对后整理纪要', action: '去校对', primary: false }]
   return [{ ...base, icon: EyeOff, text: '已在本机遮住名称与金额，等你确认后发送', action: '去确认', primary: true }]
 }))
+const todos = computed<Todo[]>(() => {
+  const p = pendingInvoice.value
+  if (!p?.count || !p.first_event_id || !auth.can('use.invoice_folder','content.invoice_audit')) return historyTodos.value
+  return [{ id:'invoice-pending', mod:'inv', icon:ShieldAlert, title:'发票查重待核实', text:p.count + ' 个待核实事件，打开后按权限读取证据',
+    action:'去核实', primary:false, open:() => void router.push({path:'/invoice/folder',query:{risk:p.first_event_id}}) }, ...historyTodos.value]
+})
 </script>
 
 <template>
@@ -120,14 +136,14 @@ const todos = computed<Todo[]>(() => history.value.flatMap<Todo>(r => {
             <div v-for="t in todos.slice(0, 5)" :key="t.id" class="td">
               <span class="si-mod-icon td-ic" :class="`m-${t.mod}`"><component :is="t.icon" :size="18" :stroke-width="1.75" /></span>
               <div class="td-main"><b>{{ t.title }}</b><span>{{ t.text }}</span></div>
-              <SiTrip :trip="t.trip" class="td-trip" />
+              <SiTrip v-if="t.trip" :trip="t.trip" class="td-trip" />
               <el-button size="small" :type="t.primary ? 'primary' : undefined" @click="t.open()">{{ t.action }}</el-button>
             </div>
           </div>
         </section>
         <p v-else-if="loaded" class="todo-empty" role="status">
           <CheckCircle2 :size="15" :stroke-width="1.75" aria-hidden="true" />
-          <span>当前没有待你处理的事项，可直接拖入文件或向商衡提问。</span>
+          <span>{{ invoiceUnavailable ? '其他事项已读取；发票待办尚未取得，可到企业发票夹重试。' : '当前没有待你处理的事项，可直接拖入文件或向商衡提问。' }}</span>
         </p>
       </template>
     </div>

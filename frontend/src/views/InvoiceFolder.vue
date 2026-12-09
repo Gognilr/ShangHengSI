@@ -5,8 +5,12 @@ import SettingSection from '@/components/SettingSection.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
 import SiCardSkeleton from '@/components/ui/SiCardSkeleton.vue'
 import CoverageSummary from '@/components/invoice/CoverageSummary.vue'
+import { useAuthStore } from '@/stores/auth'
+import FolderWatch from '@/components/invoice/FolderWatch.vue'
+import FolderEvents from '@/components/invoice/FolderEvents.vue'
 import InvoiceModeTabs from '@/components/invoice/InvoiceModeTabs.vue'
 
+const auth = useAuthStore()
 const data = ref<FolderCoverage | null>(null), loading = ref(true), error = ref(false)
 let active = true
 async function refresh() {
@@ -21,8 +25,10 @@ onBeforeUnmount(() => { active = false })
 
 <template>
   <section class="page">
-    <header><h1 class="entry-title">企业发票夹</h1><p class="entry-lede">查看服务端已收录的 OA 历史范围，不上传批量打印文件。</p></header>
+    <header><h1 class="entry-title">企业发票夹</h1><p class="entry-lede">查看本人收录与重复报销风险，按授权范围核实命中证据。</p></header>
     <InvoiceModeTabs />
+    <FolderWatch v-if="auth.can('use.invoice_folder')" :key="auth.user?.id" />
+    <FolderEvents />
     <SettingSection title="两家公司共同覆盖的日期" description="只列两家模板均已处理的日期。区间内的未知或失败项仍须核验。">
       <template #actions><el-button :disabled="loading" @click="refresh">刷新范围</el-button></template>
       <SiCardSkeleton v-if="loading" :count="1" />

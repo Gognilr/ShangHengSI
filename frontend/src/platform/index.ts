@@ -4,6 +4,8 @@ import { webPlatform } from './web'
 
 export type {
   DesktopAppInfo,
+  InvoiceWatchState,
+  PlatformInvoiceFolder,
   DesktopNotifyPayload,
   DesktopSaveResult,
   DesktopServerInfo,

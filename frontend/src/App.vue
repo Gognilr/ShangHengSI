@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted } from 'vue'
+import { onBeforeUnmount, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ServerOff } from '@lucide/vue'
 import EmptyState from '@/components/EmptyState.vue'
@@ -14,9 +14,29 @@ const router = useRouter()
 // 桌面通知点击跳转（V39-A-02）与最近站内路由同步（V39-A-04 长闲置销毁后重建恢复）
 let stopNotifyNav: (() => void) | null = null
 let stopRouteSync: (() => void) | null = null
+let stopInvoiceWake: (() => void) | null = null, stopInvoiceAuth: (() => void) | null = null
+let active = true, draining = false, wakeAgain = false
+async function takeInvoiceNotice() {
+  if (!active || !platform.isDesktop || !auth.isLoggedIn || auth.mustChangePassword || !auth.can('use.invoice_folder', 'content.invoice_audit')) return
+  if (draining) { wakeAgain = true; return }
+  const owner = auth.user?.id
+  if (!owner) return
+  draining = true
+  try {
+    const target = await platform.invoiceFolder.takeNotification(owner)
+    if (!active || !target || owner !== auth.user?.id || auth.mustChangePassword || !auth.can('use.invoice_folder', 'content.invoice_audit')) return
+    if (/^\/invoice\/folder\?risk=[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(target)) await router.push(target)
+  } catch { /* 通知不可用不影响日常操作；页面取证时再校验会话与归属。 */ }
+  finally { draining = false; if (wakeAgain) { wakeAgain = false; void takeInvoiceNotice() } }
+}
 onMounted(() => {
+  if (platform.isDesktop) {
+    stopInvoiceWake = platform.invoiceFolder.onWake(() => void takeInvoiceNotice())
+    stopInvoiceAuth = watch(() => [auth.user?.id, auth.mustChangePassword, auth.can('use.invoice_folder', 'content.invoice_audit')], () => void takeInvoiceNotice(), { immediate: true })
+  }
   stopNotifyNav = platform.notify.onNavigate(route => {
     if (!auth.isLoggedIn || auth.mustChangePassword) return
+    if (route.startsWith('/invoice/folder') && !auth.can('use.invoice_folder', 'content.invoice_audit')) return
     void router.push(route)
   })
   stopRouteSync = router.afterEach(to => {
@@ -30,6 +50,7 @@ onMounted(() => {
   }
 })
 onBeforeUnmount(() => {
+  active = false; stopInvoiceWake?.(); stopInvoiceAuth?.()
   stopNotifyNav?.()
   stopNotifyNav = null
   stopRouteSync?.()

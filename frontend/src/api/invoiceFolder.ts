@@ -1,0 +1,36 @@
+import { http } from './http'
+
+export interface OrderEvidence {
+  company: string; order_number: string | null; payment_status: string; paid_date: string | null
+  source: string; flow_id?: string; declared_date?: string | null
+}
+export interface FolderRisk {
+  id: string; risk_type: string; severity: string; status: 'open' | 'verified'; is_late: boolean
+  created_at: string; cross_company: boolean; orders: OrderEvidence[]
+  verified_at?: string | null; note?: string | null
+  invoice?: { number?: string; code?: string; date?: string; total?: string | null } | null
+}
+export interface FolderSource {
+  source_id: string; observed_at: string; received_at: string; is_baseline: boolean
+  number_hint: string | null; parse_status: string; status: string; reason: string
+}
+export interface PendingCount { count: number; first_event_id: string | null }
+export const riskLabels: Record<string,string> = {
+  local_duplicate: '本地重复收票', oa_paid: '历史已报销', oa_closed: '历史报销申请', cross_order: '跨报销单重复',
+}
+export const sourceReasons: Record<string,string> = {
+  COVERAGE_INCOMPLETE: '历史覆盖不足', OBSERVATION_TIME_UNCERTAIN: '离线收票时间待核验',
+  OA_CHRONOLOGY_UNKNOWN: 'OA 日期精度不足，无法确定收票先后', OA_EVIDENCE_CONFLICT: 'OA 证据不一致',
+  PARSE_UNVERIFIED: '票面暂未识别', NO_REPEAT_IN_SYNCED_RANGE: '在已同步范围内暂未发现重复', RISK_FOUND: '有命中事件',
+}
+const base = '/invoice-folder'
+export const PAGE_SIZE = 20
+export const folderApi = {
+  risks: (audit: boolean, status: 'open' | 'verified', offset: number) =>
+    http.get<{items: FolderRisk[]}>(base + (audit ? '/audit/risks' : '/risks'), { status, offset, limit: PAGE_SIZE + 1 }),
+  sources: (exceptions: boolean, offset: number) =>
+    http.get<{items: FolderSource[]}>(base + '/sources', { parse_failed: exceptions ? 'true' : undefined, offset, limit: PAGE_SIZE + 1 }),
+  pending: () => http.get<PendingCount>(base + '/pending'),
+  detail: (id: string) => http.get<FolderRisk>(base + '/risks/' + encodeURIComponent(id)),
+  verify: (id: string, note: string) => http.post<FolderRisk>(base + '/audit/risks/' + encodeURIComponent(id) + '/verify', { note }),
+}

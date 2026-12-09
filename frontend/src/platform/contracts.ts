@@ -102,7 +102,20 @@ export interface PlatformLifecycle {
   reportRoute(route: string): void
 }
 
+/** The filesystem path, original bytes and device credentials never enter the WebView. */
+export interface InvoiceWatchState {
+  bound: boolean; paused: boolean; recursive: boolean; pending: number; state: string
+}
+export interface PlatformInvoiceFolder {
+  takeNotification(ownerId: string): Promise<string | null>
+  onWake(handler: () => void): () => void
+  status(ownerId: string): Promise<InvoiceWatchState | null>
+  bind(ownerId: string, recursive: boolean): Promise<InvoiceWatchState | null>
+  pause(ownerId: string, paused: boolean): Promise<InvoiceWatchState | null>
+}
+
 export interface PlatformAdapter {
+  readonly invoiceFolder: PlatformInvoiceFolder
   readonly isDesktop: boolean
   readonly deviceSession: PlatformDeviceSession
   readonly app: PlatformApp

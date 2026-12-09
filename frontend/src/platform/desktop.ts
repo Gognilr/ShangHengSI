@@ -1,5 +1,6 @@
 import type {
   BusyGuardKind,
+  InvoiceWatchState,
   DesktopAppInfo,
   DesktopNotifyPayload,
   DesktopSaveResult,
@@ -54,9 +55,27 @@ function acquireDesktopBusyGuard(kind: BusyGuardKind): () => void {
   }
 }
 
+function listenEvent(name: string, handler: (payload: unknown) => void): () => void {
+  const ipc = getTauriInternals()
+  if (!ipc?.transformCallback) return () => {}
+  let disposed = false, eventId: number | null = null
+  const cb = ipc.transformCallback((event: unknown) => { if (!disposed) handler((event as { payload?: unknown })?.payload) })
+  const off = (id: number) => void ipc.invoke('plugin:event|unlisten', { event: name, eventId: id }).catch(() => {})
+  void ipc.invoke<number>('plugin:event|listen', { event: name, target: { kind: 'Any' }, handler: cb })
+    .then(id => { if (disposed) off(id); else eventId = id }).catch(() => {})
+  return () => { disposed = true; if (eventId !== null) off(eventId) }
+}
+
 /** 商衡正式桌面客户端（Tauri 2 同源 WebView2）平台适配实现。 */
 export const desktopPlatform: PlatformAdapter = {
   isDesktop: true,
+  invoiceFolder: {
+    takeNotification: ownerId => invokeDesktop<string | null>('desktop_invoice_take_notification', { ownerId }),
+    onWake: handler => listenEvent('desktop:invoice-wake', handler),
+    status: ownerId => invokeDesktop<InvoiceWatchState>('desktop_invoice_status', { ownerId }),
+    bind: (ownerId, recursive) => invokeDesktop<InvoiceWatchState>('desktop_invoice_bind', { ownerId, recursive }),
+    pause: (ownerId, paused) => invokeDesktop<InvoiceWatchState>('desktop_invoice_pause', { ownerId, paused }),
+  },
   deviceSession: {
     async bindAfterLogin(bindCode: string) {
       try {
@@ -150,39 +169,9 @@ export const desktopPlatform: PlatformAdapter = {
       }
     },
     onNavigate(handler: (route: string) => void) {
-      const internals = getTauriInternals()
-      if (!internals || typeof internals.transformCallback !== 'function') {
-        return () => {}
-      }
-      let unlistenId: number | null = null
-      let disposed = false
-      const cbId = internals.transformCallback((event: unknown) => {
-        const payload = (event as { payload?: unknown })?.payload
-        if (typeof payload === 'string' && payload.startsWith('/')) {
-          handler(payload)
-        }
+      return listenEvent('desktop:navigate', (payload: unknown) => {
+        if (typeof payload === 'string' && payload.startsWith('/') && !payload.startsWith('//')) handler(payload)
       })
-      void internals
-        .invoke<number>('plugin:event|listen', {
-          event: 'desktop:navigate',
-          target: { kind: 'Any' },
-          handler: cbId,
-        })
-        .then(id => {
-          if (disposed) {
-            void internals.invoke('plugin:event|unlisten', { event: 'desktop:navigate', eventId: id })
-          } else {
-            unlistenId = id
-          }
-        })
-        .catch(() => {})
-
-      return () => {
-        disposed = true
-        if (unlistenId !== null) {
-          void internals.invoke('plugin:event|unlisten', { event: 'desktop:navigate', eventId: unlistenId }).catch(() => {})
-        }
-      }
     },
   },
   updater: {

@@ -3,6 +3,7 @@ import type { PlatformAdapter } from './contracts'
 /** 普通浏览器环境的默认降级实现：零副作用，保持既有 Web 行为不变。 */
 export const webPlatform: PlatformAdapter = {
   isDesktop: false,
+  invoiceFolder: { takeNotification: async () => null, onWake: () => () => {}, status: async () => null, bind: async () => null, pause: async () => null },
   deviceSession: {
     async bindAfterLogin() {
       return false
