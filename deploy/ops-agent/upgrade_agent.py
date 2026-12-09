@@ -65,7 +65,16 @@ def small(p, cap, **kw):
 
 def pin():
     trusted(PIN.parent)
-    return small(PIN,4096)
+    key=small(PIN,4096)
+    check(isinstance(package.load_pem_public_key(key),package.Ed25519PublicKey),"UNAVAILABLE")
+    return key
+
+def enabled():
+    # 宿主管理员撤回授权后，后续新动作立即拒绝。
+    flag=PIN.parent.parent/"upgrade-enabled"
+    trusted(flag.parent)
+    with secure_open(flag,private=True) as f:
+        check(os.fstat(f.fileno()).st_size==0,"UNAVAILABLE")
 
 def syncdir(p):
     fd=os.open(p,os.O_RDONLY|os.O_DIRECTORY|SAFE)
@@ -96,6 +105,7 @@ def mark(jid,state,code):
 def frozen(job):
     """按固定项目卷标签定位；不接受来自 socket 的目录或 Docker 参数。固定 FD，读取普通、单链接文件。"""
     work=ROOT/job["job_id"]
+    enabled()
     if work.exists():
         trusted(work)
         return work
@@ -168,6 +178,7 @@ def extract(work,info):
     return dest
 
 def context_check(job,info,*,before_extract=False):
+    enabled()
     ctx=ops.Docker().release_context()
     check(ctx["installed_version"]==job["from_version"] and info.version==job["to_version"]
           and package._version_key(info.version)>package._version_key(job["from_version"])
@@ -192,6 +203,7 @@ def caddy(job):
     return fp,pending,hashes,candidate
 
 def gate(job):
+    enabled()
     fp,pending,current,expected=caddy(job)
     ack=ROOT/job["job_id"]/"review.json"
     # 已经暂停过的任务，即便两侧现在相同，也必须取得这次审阅的宿主回执。
@@ -255,7 +267,8 @@ def run(job,lock):
               and all(v in target["images"].get(n,[]) for n,v in {
                 **info.built_images, **{n:x[1] for n,x in info.reused_images.items()}}.items()),"FAILED")
         mark(jid,"succeeded","OK")
-        shutil.rmtree(work)
+        # 成功回执不可因事后暂存清理失败而改判。
+        shutil.rmtree(work,ignore_errors=True)
     except Exception as exc:
         code=exc.code if isinstance(exc,(Stop,ops.Refused)) else "FAILED"
         if code=="MANUAL_CADDY":
@@ -298,15 +311,16 @@ def call(msg):
     check(type(msg) is dict and all(type(x) is str for x in msg.values()),"INVALID")
     action=msg.get("action")
     if action=="upgrade_ready" and set(msg)=={"action"}:
-        pin();return {"ready":True}
+        enabled();pin();return {"ready":True}
     jid=msg.get("job_id","")
     check(ID.fullmatch(jid),"INVALID")
     if action=="upgrade_submit":
         check(set(msg)=={"action",*FIELDS[:5]} and ID.fullmatch(msg["package_id"]) and HEX.fullmatch(msg["sha256"])
               and VER.fullmatch(msg["from_version"]) and VER.fullmatch(msg["to_version"]),"INVALID")
-        return submit({k:msg[k] for k in FIELDS[:5]},False)
+        enabled();return submit({k:msg[k] for k in FIELDS[:5]},False)
     check(set(msg)=={"action","job_id"} and action in ("upgrade_job","upgrade_resume"),"INVALID")
-    if action=="upgrade_resume": return submit({"job_id":jid},True)
+    if action=="upgrade_resume":
+        enabled();return submit({"job_id":jid},True)
     result=receipt(jid);check(result is not None,"NOT_FOUND");return result
 
 def serve():
