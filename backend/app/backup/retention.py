@@ -185,13 +185,18 @@ def _inflight_file():
     )).correlate(TaskFile).exists()
 
 
+def expired_temp_conditions(now: datetime) -> tuple:
+    """定时淘汰和运维预估共用同一可清理口径；调用方修改前须锁定任务和文件并复核。"""
+    return (TaskFile.storage_mode == "local", TaskFile.temp_deleted_at.is_(None),
+            TaskFile.temp_expires_at <= now, Task.status.notin_(("parsing", "reviewing")), ~_inflight_file())
+
+
 def cleanup_expired_temp(db: Session, now: datetime | None = None, *, limit=500) -> int:
     """只淘汰过期的本地保留缓存。文件锁串行业务使用/重传，任务锁串行提交新作业。"""
     now = now or utcnow()
     if not 1 <= limit <= 500:
         raise ValueError("清理批次须为 1–500")
-    stale = (TaskFile.storage_mode == "local", TaskFile.temp_deleted_at.is_(None),
-             TaskFile.temp_expires_at <= now, Task.status.notin_(("parsing", "reviewing")), ~_inflight_file())
+    stale = expired_temp_conditions(now)
     stmt = (select(TaskFile).join(Task, Task.id == TaskFile.task_id).where(*stale)
             .order_by(TaskFile.temp_expires_at, TaskFile.id).limit(limit)
             .with_for_update(of=(Task, TaskFile), skip_locked=True).execution_options(populate_existing=True))
