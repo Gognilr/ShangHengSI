@@ -12,6 +12,11 @@ fn main() {
     assert!(env::var("SHSI_TLS_FIXTURE").as_deref()==Ok("1") && env::var("RUNNER_ENVIRONMENT").as_deref()==Ok("github-hosted") &&
             env::var("GITHUB_ACTIONS").as_deref()==Ok("true"));
     let a: Vec<_> = env::args_os().skip(1).collect();
+    if a.len()==1 && a[0]=="--check-empty-default" {
+        assert!(!config::has_embedded_default());
+        println!("fixture-no-compiled-server");
+        return;
+    }
     assert_eq!(a.len(),3);
     let port: u16=a[0].to_str().unwrap().parse().unwrap();
     let temp=PathBuf::from(env::var_os("RUNNER_TEMP").unwrap()).canonicalize().unwrap();

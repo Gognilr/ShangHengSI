@@ -24,6 +24,13 @@ def main():
     proc=k.GetProcAddress;proc.argtypes=[wintypes.HMODULE,ctypes.c_void_p];proc.restype=ctypes.c_void_p
     free=k.FreeLibrary;free.argtypes=[wintypes.HMODULE];free.restype=wintypes.BOOL
     print("OS build",sys.getwindowsversion().build,flush=True)
+    if len(sys.argv)==4 and sys.argv[1]=="--offline-start":
+        fixture=Path(sys.argv[2]).resolve();product=Path(sys.argv[3]).resolve()
+        assert fixture.name=="hosted_webview_tls_probe.exe" and product.name=="shangheng-si-desktop.exe"
+        guard=subprocess.run([str(fixture),"--check-empty-default"],capture_output=True,text=True,timeout=15)
+        print("relinked QA host reached Rust main",guard.returncode==0,flush=True)
+        assert guard.returncode==0 and guard.stdout.strip()=="fixture-no-compiled-server"
+        return check_offline_window(product)
     assert len(sys.argv)==3
     product=Path(sys.argv[2]).resolve()
     product_manifest=None
@@ -64,8 +71,8 @@ def main():
     # shipped EXE's own activation manifest at the ordinary link step, never replace the product binary.
     assert product_manifest is not None,"candidate lacks the expected Common Controls v6 manifest"
     (Path(os.environ["RUNNER_TEMP"])/"shsi-candidate-activation.manifest").write_bytes(product_manifest)
-    configs=list((product.parent/"build").glob("shangheng-si-desktop-*/out/embedded_defaults.rs"))
-    assert configs and all('EMBEDDED_DEFAULT_SERVER_URL: &str = "";' in f.read_text() for f in configs)
+
+def check_offline_window(product):
     assert not (Path(os.environ["LOCALAPPDATA"])/"com.shangheng.si"/"server-config.json").exists()
     # Start the unmodified real binary with no server, real data or device token configured.
     with subprocess.Popen([str(product)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL) as app:
