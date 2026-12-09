@@ -1,8 +1,8 @@
-//! 零手动严格证书验签模块（V39Q-14 方案 1）：
+//! 双策略（V39Q-14，负责人确认）：WebView2 正常使用 Windows 信任；仅为明确配置的公司 CA 补充受限信任。
 //! - 使用 Windows CryptoAPI 内存独占根库（`hExclusiveRoot`）与 `CERT_CHAIN_POLICY_SSL`（`AUTHTYPE_SERVER`）
 //!   完整校验证书链、有效期、SAN/主机名与服务器认证用途；
 //! - 绝不修改员工电脑系统根证书库、绝不信任服务器首次返回的证书（禁 TOFU）、绝不全局忽略证书错误；
-//! - WebView2 回调与 Rust WinHTTP 后台客户端共用本模块同一验签函数。
+//! - Rust WinHTTP 配置企业 CA 时要求独占根。WebView2 对系统已信任的合法证书不会触发错误回调；不声称端到端固定唯一根。
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -105,6 +105,12 @@ pub fn verify_server_cert_chain(
     trusted_roots_der: &[Vec<u8>],
     expected_host: &str,
 ) -> Result<(), u32> {
+    verify_chain(leaf_der,intermediates_der,trusted_roots_der,expected_host,false)
+}
+
+#[cfg(windows)]
+fn verify_chain(leaf_der:&[u8],intermediates_der:&[Vec<u8>],trusted_roots_der:&[Vec<u8>],
+                expected_host:&str, supplemental:bool)->Result<(),u32>{
     use std::ffi::c_void;
     use std::ptr;
     use windows::core::PWSTR;
@@ -207,6 +213,19 @@ pub fn verify_server_cert_chain(
             cbSize: std::mem::size_of::<CERT_CHAIN_PARA>() as u32,
             ..Default::default()
         };
+        // 不为搭链联网下载证书。WebView 的 generic invalid 还可能有其他原因；
+        // 必须证明系统以所提供的证书链仅报“根不受信任”，才可尝试企业根例外。
+        const OFFLINE_CHAIN_FLAGS:u32=0x0000_0004 | 0x0000_0100; // CACHE_ONLY_URL_RETRIEVAL | DISABLE_AUTH_ROOT_AUTO_UPDATE
+        let unknown_only=if supplemental {
+            let added=trusted_roots_der.iter().all(|der| CertAddEncodedCertificateToStore(
+                Some(extra_store),encoding,der,CERT_STORE_ADD_ALWAYS,None).is_ok());
+            let mut system=ptr::null_mut();
+            let built=added && CertGetCertificateChain(None,leaf_ctx,None,Some(extra_store),&chain_para,
+                OFFLINE_CHAIN_FLAGS,None,&mut system).is_ok();
+            let only=built && !system.is_null() && (*system).TrustStatus.dwErrorStatus==CERT_TRUST_IS_UNTRUSTED_ROOT;
+            if !system.is_null(){CertFreeCertificateChain(system)}
+            only
+        }else{true};
         let mut chain_ctx = ptr::null_mut();
         let chain_ok = CertGetCertificateChain(
             Some(engine),
@@ -214,12 +233,12 @@ pub fn verify_server_cert_chain(
             None,
             Some(extra_store),
             &chain_para,
-            0,
+            OFFLINE_CHAIN_FLAGS,
             None,
             &mut chain_ctx,
         );
 
-        let result = if chain_ok.is_ok() && !chain_ctx.is_null() {
+        let result = if unknown_only && chain_ok.is_ok() && !chain_ctx.is_null() {
             // 5. 使用 CERT_CHAIN_POLICY_SSL + AUTHTYPE_SERVER 严格校验 SAN/主机名与服务器用途
             let mut host_wide: Vec<u16> = expected_host.encode_utf16().chain(std::iter::once(0)).collect();
             let mut ssl_para = SslExtraCertChainPolicyPara {
@@ -268,125 +287,106 @@ pub fn verify_server_cert_chain(
     }
 }
 
-/// 为 WebView2 安装 `ICoreWebView2_14::add_ServerCertificateErrorDetected` 严格验签回调。
-#[cfg(windows)]
-pub fn attach_webview2_cert_handler(
-    webview: &tauri::Webview,
-    locked_origin: String,
-    expected_host: String,
-    ca_pem: String,
-) -> Result<(), String> {
-    use std::sync::Arc;
-    use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2_14, COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW,
-        COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL,
-    };
-    use webview2_com::ServerCertificateErrorDetectedEventHandler;
-    use windows_core::{Interface, PWSTR};
-
-    let trusted_roots = if ca_pem.trim().is_empty() {
-        Vec::new()
-    } else {
-        parse_pem_certs(&ca_pem)?
-    };
-    let trusted_roots = Arc::new(trusted_roots);
-
-    webview
-        .with_webview(move |platform_webview| unsafe {
-            let core = match platform_webview.controller().CoreWebView2() {
-                Ok(c) => c,
-                Err(_) => return,
-            };
-            let Ok(core14) = core.cast::<ICoreWebView2_14>() else {
-                return;
-            };
-            let origin = locked_origin.clone();
-            let host = expected_host.clone();
-            let roots = trusted_roots.clone();
-
-            let handler = ServerCertificateErrorDetectedEventHandler::create(Box::new(
-                move |_sender, args| {
-                    let Some(args) = args else {
-                        return Ok(());
-                    };
-                    // 默认严格拒绝
-                    let mut action = COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL;
-
-                    let mut uri_ptr = PWSTR::null();
-                    if args.RequestUri(&mut uri_ptr).is_ok() && !uri_ptr.is_null() {
-                        let req_uri = uri_ptr.to_string().unwrap_or_default();
-                        // 1. 仅允许锁定的单一商衡 HTTPS 来源
-                        if crate::config::is_same_origin(&req_uri, &origin) && !roots.is_empty() {
-                            if let Ok(cert) = args.ServerCertificate() {
-                                let mut leaf_pem_ptr = PWSTR::null();
-                                if cert.ToPemEncoding(&mut leaf_pem_ptr).is_ok() && !leaf_pem_ptr.is_null() {
-                                    let leaf_pem = leaf_pem_ptr.to_string().unwrap_or_default();
-                                    if let Ok(leaf_certs) = parse_pem_certs(&leaf_pem) {
-                                        if let Some(leaf_der) = leaf_certs.first() {
-                                            let mut intermediates = Vec::new();
-                                            if let Ok(chain) = cert.PemEncodedIssuerCertificateChain() {
-                                                let mut count = 0u32;
-                                                if chain.Count(&mut count).is_ok() {
-                                                    for i in 0..count {
-                                                        let mut item_ptr = PWSTR::null();
-                                                        if chain.GetValueAtIndex(i, &mut item_ptr).is_ok()
-                                                            && !item_ptr.is_null()
-                                                        {
-                                                            if let Ok(pem_str) = item_ptr.to_string() {
-                                                                if let Ok(mut parsed) = parse_pem_certs(&pem_str) {
-                                                                    intermediates.append(&mut parsed);
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            if verify_server_cert_chain(leaf_der, &intermediates, &roots, &host).is_ok() {
-                                                action = COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    let _ = args.SetAction(action);
-                    Ok(())
-                },
-            ));
-
-            let mut token = 0i64;
-            let _ = core14.add_ServerCertificateErrorDetected(&handler, &mut token);
-        })
-        .map_err(|e| format!("挂载 WebView2 证书校验回调失败: {e}"))
+/// 只允许初始化时的无网络空页，或安装并清理回调成功后的本公司 HTTPS。
+pub fn allow_navigation(ready:bool, url:&str, origin:&str)->bool {
+    !ready && url=="about:blank" || ready && crate::config::is_same_origin(url,origin)
 }
 
-/// 切换服务器或信任根变更时，调用 `ICoreWebView2_14::ClearServerCertificateErrorActions`
-/// 清除旧的 `AlwaysAllow` 放行缓存（V39Q-14 约束 4）。
+/// 先在 about:blank 上挂回调，等清理旧例外的异步回执，再开始第一次 HTTPS 导航。
+/// 不阻塞 STA 消息泵；调度成功不等价于校验启用，所有异步失败都保持门闩关闭。
 #[cfg(windows)]
-pub fn clear_webview2_cert_cache(webview: &tauri::Webview) -> Result<(), String> {
-    use webview2_com::ClearServerCertificateErrorActionsCompletedHandler;
-    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_14;
-    use windows_core::Interface;
-
-    webview
-        .with_webview(|platform_webview| unsafe {
-            let Ok(core) = platform_webview.controller().CoreWebView2() else {
-                return;
-            };
-            let Ok(core14) = core.cast::<ICoreWebView2_14>() else {
-                return;
-            };
-            let handler = ClearServerCertificateErrorActionsCompletedHandler::create(Box::new(|_res| Ok(())));
-            let _ = core14.ClearServerCertificateErrorActions(&handler);
-        })
-        .map_err(|e| format!("清除 WebView2 证书缓存失败: {e}"))
+pub fn start_webview(win:&tauri::WebviewWindow,cfg:&crate::config::EffectiveConfig,
+                     target:&url::Url,ready:std::sync::Arc<std::sync::atomic::AtomicBool>)->Result<(),String>{
+    use std::sync::{Arc,atomic::Ordering};
+    use webview2_com::{ServerCertificateErrorDetectedEventHandler,ClearServerCertificateErrorActionsCompletedHandler,take_pwstr};
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_14, COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW as ALLOW,
+        COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL as CANCEL, COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID,
+        COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN,
+    };
+    use windows_core::{HSTRING,Interface,PWSTR};
+    if !crate::config::is_same_origin(target.as_str(),&cfg.origin){return Err("拒绝连接非公司服务器".into())}
+    let origin=cfg.origin.clone();let host=cfg.host.clone();
+    let roots=if cfg.ca_pem.trim().is_empty(){vec![]}else{parse_pem_certs(&cfg.ca_pem)?};
+    let target=target.as_str().to_owned();let failed_win=win.clone();let closed=ready.clone();
+    let failed=Arc::new(move ||{
+        closed.store(false,Ordering::Release);
+        let _=failed_win.set_title("安全连接未建立 · 请从托盘检查公司服务器配置或 WebView2 版本");
+    });
+    let dispatch_failed=failed.clone();let close_window=win.clone();
+    win.with_webview(move |platform| unsafe{
+        let initialized=(||->windows_core::Result<()>{
+            let core=platform.controller().CoreWebView2()?;
+            let core14=core.cast::<ICoreWebView2_14>()?;
+            let on_fatal=failed.clone();let enabled=ready.clone();
+            let handler=ServerCertificateErrorDetectedEventHandler::create(Box::new(move |sender,args|{
+                let fatal=||{
+                    on_fatal();
+                    if let Some(core)=sender.as_ref(){
+                        let _=core.Stop();
+                        if core.Navigate(&HSTRING::from("about:blank")).is_ok(){return}
+                    }
+                    let _=close_window.destroy();
+                };
+                let Some(args)=args else{fatal();return Ok(())};
+                // 先明确取消。读取状态/证书、解析中间链的任一步失败均保持取消，不提供人工绕过。
+                if let Err(e)=args.SetAction(CANCEL){fatal();return Err(e)}
+                if !enabled.load(Ordering::Acquire){return Ok(())}
+                let mut status=COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+                if args.ErrorStatus(&mut status).is_err() || status!=COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID ||
+                    roots.is_empty(){return Ok(())}
+                let mut uri=PWSTR::null();
+                if args.RequestUri(&mut uri).is_err()||uri.is_null(){return Ok(())}
+                if !crate::config::is_same_origin(&take_pwstr(uri),&origin){return Ok(())}
+                let Ok(cert)=args.ServerCertificate() else{return Ok(())};
+                let mut pem=PWSTR::null();
+                if cert.ToPemEncoding(&mut pem).is_err()||pem.is_null(){return Ok(())}
+                let Ok(leaf)=parse_pem_certs(&take_pwstr(pem))else{return Ok(())};
+                if leaf.len()!=1{return Ok(())}
+                let Ok(chain)=cert.PemEncodedIssuerCertificateChain()else{return Ok(())};
+                let mut count=0;
+                if chain.Count(&mut count).is_err()||count>16{return Ok(())}
+                let mut issuers=Vec::new();
+                for i in 0..count{
+                    let mut p=PWSTR::null();
+                    if chain.GetValueAtIndex(i,&mut p).is_err()||p.is_null(){return Ok(())}
+                    let Ok(mut certs)=parse_pem_certs(&take_pwstr(p))else{return Ok(())};
+                    if certs.len()!=1{return Ok(())} issuers.append(&mut certs);
+                }
+                if verify_chain(&leaf[0],&issuers,&roots,&host,true).is_ok(){
+                    if let Err(e)=args.SetAction(ALLOW){fatal();return Err(e)}
+                }
+                Ok(())
+            }));
+            let mut token=0;
+            core14.add_ServerCertificateErrorDetected(&handler,&mut token)?;
+            let after_clear=failed.clone();
+            let activate=ClearServerCertificateErrorActionsCompletedHandler::create(Box::new(move |result|{
+                if let Err(e)=result{after_clear();return Err(e)}
+                ready.store(true,Ordering::Release);
+                if let Err(e)=core.Navigate(&HSTRING::from(target.as_str())){after_clear();return Err(e)}
+                Ok(())
+            }));
+            core14.ClearServerCertificateErrorActions(&activate)
+        })();
+        if initialized.is_err(){failed();}
+    }).map_err(|_|{dispatch_failed();"无法初始化 WebView2 证书处理，未连接远端".to_string()})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn business_navigation_is_closed_until_handler_setup_completes(){
+        let origin="https://fixture.invalid:8443";
+        assert!(allow_navigation(false,"about:blank",origin));
+        assert!(!allow_navigation(false,"https://fixture.invalid:8443/login",origin));
+        assert!(allow_navigation(true,"https://fixture.invalid:8443/login",origin));
+        for u in ["http://fixture.invalid","https://fixture.invalid","https://other.invalid:8443","file:///local"] {
+            assert!(!allow_navigation(true,u,origin));
+        }
+    }
 
     #[test]
     fn parse_pem_rejects_private_key_and_invalid_input() {

@@ -34,7 +34,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use tauri::ipc::CapabilityBuilder;
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -136,13 +136,17 @@ fn open_internal_child_window(
     let profile_dir = local_data_dir.join("webview2").join(cfg.webview_profile_key());
     let nav_origin = cfg.origin.clone();
 
-    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(target_url))
+    let ready=Arc::new(AtomicBool::new(false));
+    let gate=ready.clone();
+    let blank=url::Url::parse("about:blank").map_err(|_|"空白页地址无效")?;
+    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(blank))
         .title("商衡SI")
         .inner_size(1200.0, 800.0)
         .min_inner_size(900.0, 620.0)
         .center()
         .data_directory(profile_dir)
-        .on_navigation(move |u| is_same_origin(u.as_str(), &nav_origin));
+        .on_navigation(move |u|cert::allow_navigation(gate.load(Ordering::Acquire),u.as_str(),&nav_origin))
+        .on_new_window(|_,_|NewWindowResponse::Deny);
 
     if let Some(icon) = app.default_window_icon() {
         builder = builder
@@ -155,15 +159,9 @@ fn open_internal_child_window(
         .map_err(|e| format!("创建站内子窗口失败: {e}"))?;
 
     #[cfg(windows)]
-    {
-        cert::attach_webview2_cert_handler(
-            win.as_ref(),
-            cfg.origin.clone(),
-            cfg.host.clone(),
-            cfg.ca_pem.clone(),
-        )?;
-    }
-    Ok(())
+    {cert::start_webview(&win,cfg,&target_url,ready)}
+    #[cfg(not(windows))]
+    {let _=(win,ready);Err("仅正式 Windows 客户端支持公司服务器窗口".into())}
 }
 
 /// 打开或重建主业务窗口 `main`：
@@ -178,15 +176,14 @@ fn create_or_recreate_main_window(
     start_hidden: bool,
     restore_route: Option<&str>,
 ) -> Result<(), String> {
-    if let Some(old_win) = app.get_webview_window("main") {
-        #[cfg(windows)]
-        {
-            let _ = cert::clear_webview2_cert_cache(old_win.as_ref());
+    // 切换服务器/证书或退出会话后，不给旧服务器的从窗口保留业务页面。
+    for (label,window) in app.webview_windows(){
+        if label=="main" || label.starts_with("sub-"){
+            window.destroy().map_err(|_|"旧业务窗口未关闭，未打开新连接")?;
         }
-        let _ = old_win.destroy();
     }
 
-    let (webview_url, profile_dir, locked_cfg) = match cfg_opt {
+    let (webview_url, profile_dir, locked_cfg, initial_target) = match cfg_opt {
         Some(cfg) => {
             register_remote_capability(app, &cfg.origin)?;
             let url = match restore_route.and_then(lifecycle::sanitize_internal_route) {
@@ -197,15 +194,17 @@ fn create_or_recreate_main_window(
                 None => cfg.login_url()?,
             };
             let dir = local_data_dir.join("webview2").join(cfg.webview_profile_key());
-            (WebviewUrl::External(url), dir, Some(cfg))
+            let blank=url::Url::parse("about:blank").map_err(|_|"空白页地址无效")?;
+            (WebviewUrl::External(blank), dir, Some(cfg),Some(url))
         }
         None => (
             WebviewUrl::App("index.html".into()),
             local_data_dir.join("webview2").join("local-fallback"),
-            None,
+            None,None,
         ),
     };
 
+    let ready=Arc::new(AtomicBool::new(false));let gate=ready.clone();
     let nav_app=app.clone();
     let nav_origin = locked_cfg.as_ref().map(|c| c.origin.clone());
     let new_win_app = app.clone();
@@ -221,14 +220,12 @@ fn create_or_recreate_main_window(
         .data_directory(profile_dir)
         .on_navigation(move |target_url| {
             if nav_app.state::<update_gate::Gate>().frozen(){return false}
-            let s = target_url.as_str();
-            if target_url.scheme() == "tauri" || s.starts_with("http://tauri.localhost") {
-                return true;
+            if let Some(ref origin)=nav_origin{
+                return cert::allow_navigation(gate.load(Ordering::Acquire),target_url.as_str(),origin);
             }
-            if let Some(ref origin) = nav_origin {
-                return is_same_origin(s, origin);
-            }
-            false
+            // 未配置服务器时仅加载打包的本地回退页，不用可伪造的主机名前缀。
+            matches!((target_url.scheme(),target_url.host_str()),("tauri",Some("localhost"))|
+                     ("http"|"https",Some("tauri.localhost"))) && target_url.port().is_none()
         })
         .on_new_window(move |target_url, _features| {
             let locked_origin = new_win_cfg.as_ref().map(|c| c.origin.as_str());
@@ -290,14 +287,9 @@ fn create_or_recreate_main_window(
         }
     });
 
-    #[cfg(windows)]
-    if let Some(cfg) = locked_cfg {
-        cert::attach_webview2_cert_handler(
-            win.as_ref(),
-            cfg.origin.clone(),
-            cfg.host.clone(),
-            cfg.ca_pem.clone(),
-        )?;
+    if let (Some(cfg),Some(url))=(locked_cfg,initial_target){
+        #[cfg(windows)] cert::start_webview(&win,&cfg,&url,ready)?;
+        #[cfg(not(windows))] {let _=(cfg,url,ready);return Err("仅正式 Windows 客户端支持公司服务器窗口".into())}
     }
 
     let state = app.state::<AppState>();

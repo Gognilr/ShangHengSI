@@ -42,6 +42,10 @@ impl EffectiveConfig {
         h.update(self.origin.as_bytes());
         h.update(b"|");
         h.update(self.cert_sha256.as_bytes());
+        // 企业 CA 允许一组根：首张相同但后续根更换时也必须隔离旧例外/会话缓存。
+        if let Ok(roots)=crate::cert::parse_pem_certs(&self.ca_pem){
+            for root in roots{h.update((root.len() as u64).to_be_bytes());h.update(root);}
+        }
         let digest = hex::encode(h.finalize());
         format!("profile-{}", &digest[..16])
     }
