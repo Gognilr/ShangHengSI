@@ -327,6 +327,10 @@ def run_worker(
               ("transcribe", transcribe_concurrency, ("transcribe",)),
               ("translate", 1, ("translate",)),
               ("maintenance", 1, ("backup", "retention", "law_embed", "law_sync", "template_embed")))
+    from app.invoice_oa.state import live_allowed as oa_sync_allowed
+    if oa_sync_allowed():
+        # 一个低优先级专线程，不占用备份、合同、标书或审批线程；未现场放行时不启动。
+        groups += (("invoice-oa", 1, ("invoice_oa_sync",)),)
     threads = []
     wakeup = _Wakeup()
     listener = None
@@ -384,6 +388,7 @@ def main() -> None:
     import app.review.job  # noqa: F401  导入即注册 review 处理函数
     import app.tasks.pipeline  # noqa: F401  导入即注册 parse 处理函数
     import app.laws.job  # noqa: F401  导入即注册 law_import 处理函数
+    import app.invoice_oa.job  # noqa: F401  仅注册，现场停点未放行时不排队/不联网
     import app.lawsync.job  # noqa: F401  导入即注册同步与到期检查
     import app.standards.job  # noqa: F401  注册范本向量化
     import app.assistant.job  # noqa: F401  注册助手流式生成
