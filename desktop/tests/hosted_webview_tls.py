@@ -67,6 +67,8 @@ def one(name,root,signer,dir,runner):
             if self.path=="/fixture":
                 served.set()
                 data=('<!doctype html><meta charset=utf-8><title>isolated synthetic page</title><img src="/rendered-'+token+'">').encode()
+            elif self.path in ("/native","/native-os"):
+                data=b"synthetic-native-response"
             elif self.path=="/rendered-"+token:
                 rendered.set();data=b""
             else:
@@ -106,6 +108,8 @@ def one(name,root,signer,dir,runner):
                 if code!=0:
                     print("probe failure summary:",[s[:190] for s in lines if "panick" in s or "WebView2 probe" in s][:3],flush=True)
                 assert code==0 and "fixture-ready true" in lines and handshake.is_set(),name
+                assert ("native-company-check "+str(name=="company").lower()) in lines,(name,"native configured CA")
+                if name=="system": assert "native-default-check true" in lines,"native default OS trust"
                 assert err.is_set()==(name!="system"),name
                 assert served.is_set()==positive and rendered.is_set()==positive,name
             finally:

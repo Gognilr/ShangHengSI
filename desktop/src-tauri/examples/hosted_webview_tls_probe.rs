@@ -22,6 +22,16 @@ fn main() {
     let target=url::Url::parse(&format!("{origin}/fixture")).unwrap();
     let name=a[2].to_str().unwrap().to_string();
     assert!(["system","company","untrusted","wrong-host","expired"].contains(&name.as_str()));
+    // A separate native HTTPS GET has no bearer/cookies, uses no WebView exceptions and accepts only its configured CA.
+    let native=shangheng_si_desktop_lib::session::https_get_bytes(&cfg,"/native",512);
+    let accepted=matches!(&native,Ok((200,b)) if b.as_slice()==b"synthetic-native-response");
+    println!("native-company-check {}",accepted); let _=std::io::stdout().flush();
+    if name=="system" {
+        let mut os_cfg=cfg.clone(); os_cfg.ca_pem.clear();os_cfg.cert_sha256.clear();
+        let result=shangheng_si_desktop_lib::session::https_get_bytes(&os_cfg,"/native-os",512);
+        println!("native-default-check {}",matches!(&result,Ok((200,b)) if b.as_slice()==b"synthetic-native-response"));
+        let _=std::io::stdout().flush();
+    }
     let dir2=dir.clone(); let ready=Arc::new(AtomicBool::new(false));
     tauri::Builder::default().setup(move |app|{
         let observe=Arc::new(AtomicBool::new(false));
