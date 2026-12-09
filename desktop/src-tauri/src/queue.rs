@@ -169,6 +169,22 @@ impl Queue {
 
     pub fn state(&self) -> &QueueState { &self.state }
 
+    pub fn remaining_capacity(&self) -> (usize, usize) {
+        let used = self.state.pending.iter().map(|p| p.size).sum::<u64>();
+        (MAX_PENDING.saturating_sub(self.state.pending.len()), MAX_BYTES.saturating_sub(used) as usize)
+    }
+
+    /// 只在原生对话框明确确认「放弃尚未提交的初始基线、重新选择目录」后调用。
+    /// 已确认绑定、混有日常收票或服务器可能持有的业务记录，均不允许以此操作删除。
+    pub fn discard_unbound_baseline(&mut self) -> Result<(), String> {
+        if self.state.baseline_bound || self.state.pending.iter().any(|item| !item.baseline) {
+            return Err("不能放弃已绑定目录或日常收票的待提交队列".into());
+        }
+        let n = QueueState { previous_binding_id: self.state.previous_binding_id.clone(), ..QueueState::default() };
+        self.persist(n)?;
+        self.gc()
+    }
+
     fn blob_path(&self, handle: &str) -> Result<PathBuf, String> {
         if !hash_ok(handle) { return Err(BAD_STATE.into()); }
         Ok(self.dir.join(format!("{handle}.bin")))
