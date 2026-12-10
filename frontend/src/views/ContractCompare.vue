@@ -61,6 +61,7 @@ async function start() {
     names.value = { baseline: old.name, revised: current.name }
     // 仅在本页内存中保留 File，以便导出时重新提交原件。
     selected.value = output.changes[0]?.id ?? ''
+    syncScroll.value = true
     result.value = output
   } catch (e) {
     if (!controller.signal.aborted) error.value = e instanceof ApiError ? e.message : '对比失败，请重新选择文件后重试。'
@@ -158,6 +159,14 @@ const segsOf = (c: ContractChange, side: Side) => {
 
 // ---- 缎带：随滚动重绘，requestAnimationFrame 节流，只画可见的部分（二版第五节） ----
 const colA = ref<HTMLElement>(), colB = ref<HTMLElement>(), gut = ref<HTMLElement>()
+const syncScroll = ref(true)
+const list = ref<HTMLElement>()
+type PaperSpan = { top: number; bottom: number }
+type ScrollPair = { baseline: PaperSpan; revised: PaperSpan }
+let scrollPairs: ScrollPair[] = []
+const changePositions: Record<Side, (PaperSpan & { id: string })[]> = { baseline: [], revised: [] }
+const column = (side: Side) => side === 'baseline' ? colA.value : colB.value
+const followedScroll = new WeakMap<HTMLElement, number>()
 const ribbons = ref<{ id: string; key: string; kind: Kind; d: string }[]>([])
 const ribbonHidden = ref(false)
 const reversePairs = computed(() => new Map(Object.entries(result.value?.pairs ?? {}).map(([a, b]) => [b, a])))
@@ -198,8 +207,102 @@ function draw() {
   }
   ribbons.value = out
 }
+function measureScrollPositions() {
+  const positions = (col: HTMLElement) => {
+    const offset = col.scrollTop - col.getBoundingClientRect().top
+    return new Map(Array.from(col.querySelectorAll<HTMLElement>('[data-loc]'), el => {
+      const { top, bottom } = el.getBoundingClientRect()
+      return [el.dataset.loc!, { top: top + offset, bottom: bottom + offset }] as const
+    }))
+  }
+  scrollPairs = []
+  const baselineCol = colA.value, revisedCol = colB.value
+  if (!baselineCol || !revisedCol || !result.value) return
+  const baselinePositions = positions(baselineCol), revisedPositions = positions(revisedCol)
+  const moved = new Set(paperChanges.value.filter(c => c.type === 'move').map(c => c.baseline_loc))
+  let previousBaseline = -1, previousRevised = -1
+  for (const [loc, baseline] of baselinePositions) {
+    const revised = revisedPositions.get(result.value.pairs[loc] ?? '')
+    // 同一表格行只取一对，跳过移位和交叉的配对。
+    if (!revised || moved.has(loc) || baseline.top <= previousBaseline || revised.top <= previousRevised) continue
+    scrollPairs.push({ baseline, revised })
+    previousBaseline = baseline.top
+    previousRevised = revised.top
+  }
+  for (const side of ['baseline', 'revised'] as const) {
+    const col = side === 'baseline' ? baselineCol : revisedCol
+    const own = side === 'baseline' ? baselinePositions : revisedPositions
+    const top = col.getBoundingClientRect().top
+    changePositions[side] = paperChanges.value.flatMap(c => {
+      const loc = side === 'baseline' ? c.baseline_loc : c.revised_loc
+      const position = loc ? own.get(loc) : undefined
+      if (position) return [{ ...position, id: c.id }]
+      const landing = span(c, side, top)
+      return landing ? [{ top: landing[0] + col.scrollTop, bottom: landing[1] + col.scrollTop, id: c.id }] : []
+    }).sort((a, b) => a.top - b.top)
+  }
+}
+
+function setScrollTop(col: HTMLElement, top: number) {
+  const before = col.scrollTop
+  col.scrollTo({ top, behavior: 'instant' })
+  if (col.scrollTop !== before) followedScroll.set(col, col.scrollTop)
+}
+
+function followPaper(side: Side, source: HTMLElement) {
+  const other = side === 'baseline' ? 'revised' : 'baseline'
+  const target = column(other)
+  const readingLine = source.scrollTop + source.clientHeight / 3
+  if (target && !scrollPairs.length) {
+    // 两稿完全改写时没有段落配对，按可滚动距离的比例跟随。
+    const sourceRange = source.scrollHeight - source.clientHeight
+    const targetRange = target.scrollHeight - target.clientHeight
+    if (sourceRange > 0) setScrollTop(target, source.scrollTop / sourceRange * targetRange)
+  } else if (target) {
+    let low = 0, high = scrollPairs.length
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2)
+      if (scrollPairs[middle]![side].top <= readingLine) low = middle + 1
+      else high = middle
+    }
+    const pair = scrollPairs[Math.max(0, low - 1)]!
+    const from = pair[side], to = pair[other]
+    // 两个配对之间有新增或删除内容时，另一稿停在上一处对应段落末尾。
+    const progress = Math.max(0, Math.min(1, (readingLine - from.top) / Math.max(1, from.bottom - from.top)))
+    const top = to.top + progress * (to.bottom - to.top) - target.clientHeight / 3
+    const atEnd = source.scrollHeight - source.clientHeight - source.scrollTop < 1
+    setScrollTop(target, source.scrollTop <= 0 ? 0 : atEnd ? target.scrollHeight - target.clientHeight : top)
+  }
+
+  const visible = changePositions[side].filter(p => p.bottom >= source.scrollTop && p.top <= source.scrollTop + source.clientHeight)
+  const distance = (p: PaperSpan) => Math.max(p.top - readingLine, readingLine - p.bottom, 0)
+  const change = visible.reduce<(typeof visible)[number] | undefined>((best, p) => !best || distance(p) < distance(best) ? p : best, undefined)
+  if (!change || change.id === selected.value) return
+  selected.value = change.id
+  const panel = list.value
+  const item = panel?.querySelector<HTMLElement>(`[data-c="${CSS.escape(change.id)}"]`)
+  if (!panel || !item) return
+  const bounds = panel.getBoundingClientRect(), row = item.getBoundingClientRect()
+  if (row.top < bounds.top) panel.scrollTop += row.top - bounds.top
+  else if (row.bottom > bounds.bottom) panel.scrollTop += Math.min(row.bottom - bounds.bottom, row.top - bounds.top)
+}
+
+let scrollFrame = 0
+function onPaperScroll(side: Side) {
+  redrawOnScroll()
+  const source = column(side)
+  if (!source) return
+  const followed = followedScroll.get(source)
+  followedScroll.delete(source)
+  if (!syncScroll.value || followed === source.scrollTop) return
+  cancelAnimationFrame(scrollFrame)
+  scrollFrame = requestAnimationFrame(() => {
+    if (syncScroll.value && source === column(side)) followPaper(side, source)
+  })
+}
+
 let raf = 0, idle: ReturnType<typeof setTimeout> | undefined
-function onScroll() {
+function redrawOnScroll() {
   if (fx.value === 'off') return
   if (fx.value === 'lite') {
     // 精简档：滚动时隐去，停止后再重绘
@@ -215,25 +318,35 @@ watch([result, colA, colB], async () => {
   resize?.disconnect()
   await nextTick()
   if (!colA.value || !colB.value) return
-  resize = new ResizeObserver(() => onScroll())
-  resize.observe(colA.value); resize.observe(colB.value)
+  resize = new ResizeObserver(() => {
+    measureScrollPositions()
+    redrawOnScroll()
+  })
+  for (const col of [colA.value, colB.value]) {
+    resize.observe(col)
+    if (col.firstElementChild) resize.observe(col.firstElementChild)
+  }
+  measureScrollPositions()
   draw()
 })
 watch(fx, () => draw())
-onBeforeUnmount(() => { resize?.disconnect(); cancelAnimationFrame(raf); clearTimeout(idle) })
+onBeforeUnmount(() => { resize?.disconnect(); cancelAnimationFrame(raf); cancelAnimationFrame(scrollFrame); clearTimeout(idle) })
 
 /** 点一条：两边纸面同时定位到这一处（没有对应文字的一侧定位到落点） */
 function locate(c: ContractChange) {
+  cancelAnimationFrame(scrollFrame)
   selected.value = c.id
   const behavior: ScrollBehavior = fx.value === 'off' ? 'auto' : 'smooth'
   for (const side of ['baseline', 'revised'] as const) {
     const col = side === 'baseline' ? colA.value : colB.value
     if (!col) continue
     const s = span(c, side, col.getBoundingClientRect().top)
-    if (s) col.scrollTo({ top: col.scrollTop + s[0] - col.clientHeight / 3, behavior })
+    if (!s) continue
+    const top = col.scrollTop + s[0] - col.clientHeight / 3
+    if (syncScroll.value) setScrollTop(col, top)
+    else col.scrollTo({ top, behavior })
   }
 }
-const list = ref<HTMLElement>()
 function step(delta: number) {
   const i = changes.value.findIndex(c => c.id === selected.value)
   const next = changes.value[Math.max(0, Math.min(changes.value.length - 1, i + delta))]
@@ -289,6 +402,7 @@ function step(delta: number) {
         <span class="lg-note">缎带颜色是差异类型，不是严重程度</span>
       </div>
       <div class="actions">
+        <el-switch v-if="changes.length" v-model="syncScroll" class="sync-scroll" active-text="同步滚动" aria-label="同步滚动" />
         <el-button v-if="auth.can('use.export')" :loading="exporting" @click="exportTable"><Download v-if="!exporting" :size="15" :stroke-width="1.75" />{{ exporting ? '正在生成' : '导出对比表' }}</el-button>
         <el-button @click="restart"><RotateCcw :size="15" :stroke-width="1.75" />重新对比</el-button>
       </div>
@@ -299,7 +413,7 @@ function step(delta: number) {
     </div>
 
     <div v-if="changes.length" class="seam">
-      <div ref="colA" class="col" @scroll.passive="onScroll">
+      <div ref="colA" class="col" tabindex="0" aria-label="基准稿" @scroll.passive="onPaperScroll('baseline')">
         <article class="si-paper paper">
           <p class="paper-h"><span>基准稿</span>{{ names.baseline }}</p>
           <template v-for="(b, i) in blocksA" :key="i">
@@ -320,7 +434,7 @@ function step(delta: number) {
       <div ref="gut" class="gut" aria-hidden="true">
         <svg class="rib" :class="{ hide: ribbonHidden }"><path v-for="r in ribbons" :key="r.key" :class="[r.kind, { on: r.id === selected }]" :d="r.d" /></svg>
       </div>
-      <div ref="colB" class="col" @scroll.passive="onScroll">
+      <div ref="colB" class="col" tabindex="0" aria-label="修改稿" @scroll.passive="onPaperScroll('revised')">
         <article class="si-paper paper">
           <p class="paper-h"><span>修改稿</span>{{ names.revised }}</p>
           <template v-for="(b, i) in blocksB" :key="i">
@@ -404,7 +518,8 @@ html[data-fx="full"] .sheet.full .sp { animation: sh-in var(--si-d3) var(--si-ea
 .ttl b { overflow: hidden; color: var(--si-ink-1); font: var(--si-font-h4); text-overflow: ellipsis; white-space: nowrap; }
 .ttl span { overflow: hidden; color: var(--si-ink-3); font: var(--si-font-caption); text-overflow: ellipsis; white-space: nowrap; }
 .wbar :deep(.el-button > span) { gap: 6px; }
-.actions { display: flex; flex: none; }
+.actions { display: flex; flex: none; align-items: center; }
+.sync-scroll { margin-inline-end: 12px; }
 .result-notice { flex: none; margin: 8px 16px; width: auto; }
 .omitted { display: flex; flex: none; flex-wrap: wrap; gap: 4px 20px; padding: 8px 18px; border-bottom: 1px solid var(--si-hair); background: var(--si-warn-soft); color: var(--si-warn-ink); font: var(--si-font-caption); }
 .legend { flex: none; display: flex; align-items: center; gap: 14px; color: var(--si-ink-3); font: var(--si-font-meta); }
