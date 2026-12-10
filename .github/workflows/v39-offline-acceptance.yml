@@ -1,136 +1,185 @@
-name: V39-Z verified public offline model preparation only
+# Inert template: not installed in .github/workflows. Replace 191f6e177e45a6dcd9fef060a8158754aff314de with the approved
+# immutable 40-hex business commit on the isolated CI branch only after the Z freeze.
+name: V3.9 merged main full acceptance
 on:
   push:
     branches: [work/v3.9-acceptance-ci]
 permissions:
   contents: read
 env:
-  SHSI_Z_PUBLIC_MODELS: approved-official-only
+  SHSI_Z_CANDIDATE: "191f6e177e45a6dcd9fef060a8158754aff314de"
 jobs:
-  reuse:
+  backend-full:
     runs-on: ubuntu-24.04
-    outputs:
-      models-ready: ${{ steps.seal.outputs.models-ready }}
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
-        with: {persist-credentials: false}
+        with:
+          ref: ${{ env.SHSI_Z_CANDIDATE }}
+          persist-credentials: false
+      # This optional cache must contain ONLY the eight publicly licensed, pinned model files,
+      # never data, environment files, keys, credentials or backups. A miss is not a pass.
       - uses: actions/cache/restore@v4
-        id: verified-model-cache
         with:
           path: ${{ runner.temp }}/shsi-public-models
           key: v39-z-public-only-${{ hashFiles('backend/models/*/MANIFEST.sha256') }}
-      - name: Recheck only the eight previously approved public model outputs
-        id: seal
+      - name: Full Docker Python 3.12 suite on isolated pgvector
         env:
-          CACHE_EXACT: ${{ steps.verified-model-cache.outputs.cache-hit }}
+          SHSI_Z_DISPOSABLE: "1"
+          SHSI_Z_MODEL_DIR: ${{ runner.temp }}/shsi-public-models
+        run: bash deploy/validation/v39_z_backend.sh
+      - name: Independently read pytest exit code
+        if: always()
+        run: |
+          test -f "$RUNNER_TEMP/v39-z-receipts/pytest.exit"
+          test "$(cat "$RUNNER_TEMP/v39-z-receipts/pytest.exit")" = 0
+          cat "$RUNNER_TEMP/v39-z-receipts/summary.txt"
+      - name: Keep scoped receipts (no model weights, test data, paths or raw logs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v39-z-pytest-receipts
+          path: |
+            ${{ runner.temp }}/v39-z-receipts/candidate.sha
+            ${{ runner.temp }}/v39-z-receipts/summary.txt
+            ${{ runner.temp }}/v39-z-receipts/case-statuses.txt
+            ${{ runner.temp }}/v39-z-receipts/pytest.exit
+            ${{ runner.temp }}/v39-z-receipts/pytest.not-run
+          if-no-files-found: error
+          retention-days: 30
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHSI_Z_CANDIDATE }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify source and build shared frontend
         run: |
           set -euo pipefail
-          if [[ "$CACHE_EXACT" != 'true' ]]; then echo 'models-ready=false' >> "$GITHUB_OUTPUT"; exit 0; fi
-          repo="$PWD"
-          cd "$RUNNER_TEMP/shsi-public-models"
-          test "$(find . -type f | wc -l)" -eq 8
-          test -z "$(find . -type l -print -quit)"
-          for group in ner embedding; do (cd "$group" && sha256sum -c "$repo/backend/models/$group/MANIFEST.sha256"); done
-          echo 'models-ready=true' >> "$GITHUB_OUTPUT"
-  convert:
-    needs: reuse
-    if: needs.reuse.outputs.models-ready != 'true'
-    name: fixed offline conversion (${{ matrix.group }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
+          test "$(git rev-parse HEAD)" = "$SHSI_Z_CANDIDATE"
+          npm --prefix frontend ci --include=dev --no-audit --no-fund
+          npm --prefix frontend run build
+      - name: Chromium regression with synthetic data
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/ui-only" --no-audit --no-fund --ignore-scripts playwright-core@1.62.1
+          export CHROME_BIN="$(command -v google-chrome)" NODE_PATH="$RUNNER_TEMP/ui-only/node_modules"
+          export O01_SCREENSHOTS="$RUNNER_TEMP/screens" D02_SCREENSHOTS="$RUNNER_TEMP/screens"
+          mkdir "$RUNNER_TEMP/screens"
+          node --test --test-concurrency=2 frontend/tests/*.cjs frontend/tests/*.mjs
+      - name: Preserve synthetic screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: v39-z-synthetic-browser-screens
+          path: ${{ runner.temp }}/screens/*.png
+          if-no-files-found: error
+          retention-days: 30
+  windows:
     strategy:
       fail-fast: false
       matrix:
-        group: [ner, embedding]
+        component: [desktop, fapiao-print-master]
+    runs-on: windows-2022
+    timeout-minutes: 90
     env:
-      GROUP: ${{ matrix.group }}
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
-        with: {persist-credentials: false}
-      - name: Restore only this group's public upstream bytes
-        id: inputs
-        uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/shsi-official-sources/${{ matrix.group }}
-          key: v39-public-pinned-sources-v1-${{ matrix.group }}-${{ hashFiles('docs/v2/reports/ner-selection/audit.json','docs/v2/reports/embedding-selection/results/sha256.txt') }}
-      - name: Bound and authenticate each official source file
-        run: python3 deploy/validation/prepare_v39_public_models.py fetch "$GROUP"
-      - name: Reuse verified public inputs if a conversion needs adjustment
-        if: steps.inputs.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+          ref: ${{ env.SHSI_Z_CANDIDATE }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
         with:
-          path: ${{ runner.temp }}/shsi-official-sources/${{ matrix.group }}
-          key: v39-public-pinned-sources-v1-${{ matrix.group }}-${{ hashFiles('docs/v2/reports/ner-selection/audit.json','docs/v2/reports/embedding-selection/results/sha256.txt') }}
-      - name: Create pinned evaluation environment (no application dependency changes)
+          node-version: '24'
+      - name: Verify immutable revision, run unit tests and compile actual release binary
+        shell: pwsh
+        env:
+          COMPONENT: ${{ matrix.component }}
         run: |
-          set -euo pipefail
-          build="$RUNNER_TEMP/isolated-eval"; mkdir "$build"
-          python3 -c 'import json; print("\n".join(json.load(open("docs/v2/reports/ner-selection/audit.json"))["requirements"]))' > "$build/pins.txt"
-          cat > "$build/Dockerfile" <<'DOCKER'
-          FROM python:3.12.15-slim-trixie
-          ARG GROUP
-          ENV PIP_NO_CACHE_DIR=1 HF_HUB_DISABLE_TELEMETRY=1 DO_NOT_TRACK=1 TOKENIZERS_PARALLELISM=false
-          RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm -rf /var/lib/apt/lists/*
-          COPY pins.txt /pinned.txt
-          RUN if [ "$GROUP" = ner ]; then \
-                pip install --no-deps --index-url https://download.pytorch.org/whl/cpu torch==2.5.1+cpu && \
-                pip install --index-url https://pypi.org/simple -c /pinned.txt gliner==0.2.24 transformers==4.57.3 onnx==1.19.1 ml_dtypes==0.5.3 onnxruntime==1.31.0 sentencepiece==0.2.1 protobuf==7.36.2; \
-              else pip install --index-url https://pypi.org/simple -c /pinned.txt onnx==1.19.1 ml_dtypes==0.5.3 onnxruntime==1.31.0; fi && pip check
-          DOCKER
-          docker build --build-arg "GROUP=$GROUP" -t shsi-offline-eval "$build"
-      - name: Reproduce the project conversion on CPU without any network
-        run: |
-          set -euo pipefail
-          inputs="$RUNNER_TEMP/shsi-official-sources/$GROUP"; output="$RUNNER_TEMP/shsi-build-output/$GROUP"
-          mkdir -p "$output"
-          args=(--rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp --cpus 2 --cap-drop ALL --security-opt no-new-privileges -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 -e OMP_NUM_THREADS=2 -e OPENBLAS_NUM_THREADS=2 -e HF_HUB_DISABLE_TELEMETRY=1 -v "$PWD/docs/v2/reports:/reports:ro")
-          if test "$GROUP" = ner; then
-            # The original exporter includes its input path in config JSON. This public container-only
-            # path exactly reproduces the repository's 453-byte, SHA-256-verified configuration.
-            docker run "${args[@]}" -v "$inputs/encoder:/evidence/models/microsoft--mdeberta-v3-base:ro" \
-              -v "$inputs/gliner:/evidence/models/urchade--gliner_multi-v2.1:ro" \
-              -v "$output:/evidence/exported/gliner" shsi-offline-eval python /reports/ner-selection/export_gliner.py \
-              /evidence/models/urchade--gliner_multi-v2.1 /evidence/models/microsoft--mdeberta-v3-base /evidence/exported/gliner
-          else
-            # ORT performs shape inference in a sibling file next to the input graph. Never alter the verified upstream cache.
-            cp -a --reflink=auto "$inputs" "$RUNNER_TEMP/onnx-shape-work"
-            docker run "${args[@]}" -v "$RUNNER_TEMP/onnx-shape-work:/models/bge-m3/onnx" -v "$output:/result" shsi-offline-eval \
-              python /reports/embedding-selection/export_onnx.py quantize /models/bge-m3/onnx/model.onnx /result/model.onnx
-            cp "$inputs/tokenizer.json" "$output/tokenizer.json"
-          fi
-      - name: Compare every output with original production manifest
-        if: always()
-        run: python3 deploy/validation/prepare_v39_public_models.py publish "$GROUP"
-      - name: Stage only verified public output for two-group assembly
-        uses: actions/upload-artifact@v4
-        with:
-          name: v39-pinned-public-${{ matrix.group }}
-          path: ${{ runner.temp }}/shsi-public-models/${{ matrix.group }}/
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
-  seal-input:
-    needs: convert
+          if ((git rev-parse HEAD) -ne $env:SHSI_Z_CANDIDATE) { throw "wrong checkout" }
+          if ($env:COMPONENT -eq 'desktop') {
+            cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib capture_is_a_bounded_prefix -- --nocapture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            npm --prefix fapiao-print-master ci --include=dev --no-audit --no-fund --registry=https://registry.npmjs.org --replace-registry-host=always
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            npm --prefix fapiao-print-master test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          cargo build --locked --release --manifest-path "$env:COMPONENT/src-tauri/Cargo.toml" --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Hash only the native executable, not a signature or an installation/field acceptance.
+          Get-ChildItem "$env:COMPONENT/src-tauri/target/release/*.exe" | Get-FileHash -Algorithm SHA256
+  host-rehearsal:
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-        with: {persist-credentials: false}
-      - uses: actions/download-artifact@v4
         with:
-          name: v39-pinned-public-ner
-          path: ${{ runner.temp }}/shsi-public-models/ner
-      - uses: actions/download-artifact@v4
-        with:
-          name: v39-pinned-public-embedding
-          path: ${{ runner.temp }}/shsi-public-models/embedding
-      - name: Independently verify all eight before publishing cache
+          ref: ${{ env.SHSI_Z_CANDIDATE }}
+          persist-credentials: false
+      - name: Actual isolated Ubuntu/systemd signed-upgrade rehearsal
+        env:
+          SHSI_SYNTHETIC_VM: '1'
         run: |
-          set -euo pipefail
-          repo="$PWD"; cd "$RUNNER_TEMP/shsi-public-models"
-          test "$(find . -type f | wc -l)" -eq 8
-          test -z "$(find . -type l -print -quit)"
-          for group in ner embedding; do (cd "$group" && sha256sum -c "$repo/backend/models/$group/MANIFEST.sha256"); done
-      - uses: actions/cache/save@v4
+          test "$(git rev-parse HEAD)" = "$SHSI_Z_CANDIDATE"
+          python3 -m unittest discover -s deploy/ops-agent -p test_ops_agent.py -v
+          python3 deploy/ops-agent/tests/hosted_upgrade_vm.py
+
+  webview2-tls:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      SHSI_TLS_FIXTURE: '1'
+    steps:
+      - name: Check out exact candidate tree
+        shell: bash
+        run: |
+          git init
+          git remote add origin https://github.com/Gognilr/ShangHengSI.git
+          git -c protocol.version=2 fetch --no-tags --depth=1 origin "$SHSI_Z_CANDIDATE"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SHSI_Z_CANDIDATE"
+      - uses: actions/setup-python@v5
         with:
-          path: ${{ runner.temp }}/shsi-public-models
-          key: v39-z-public-only-${{ hashFiles('backend/models/*/MANIFEST.sha256') }}
+          python-version: '3.12'
+      - name: Build isolated host against the production trust handlers
+        shell: pwsh
+        working-directory: desktop/src-tauri
+        run: |
+          cargo build --locked --example hosted_webview_tls_probe --bin shangheng-si-desktop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise real WebView2 TLS navigation on synthetic loopback only
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check --quiet "cryptography==50.0.2" "pefile==2024.8.26"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -u desktop/tests/hosted_windows_loader.py desktop/src-tauri/target/debug/examples/hosted_webview_tls_probe.exe desktop/src-tauri/target/debug/shangheng-si-desktop.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location desktop/src-tauri
+          try {
+            cargo rustc --locked --example hosted_webview_tls_probe -- -C "link-arg=/MANIFEST:EMBED" -C "link-arg=/MANIFESTINPUT:$env:RUNNER_TEMP\shsi-candidate-activation.manifest"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+          python -u desktop/tests/hosted_webview_tls.py desktop/src-tauri/target/debug/examples/hosted_webview_tls_probe.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify the original unconfigured desktop binary opens a local window
+        if: always() && !cancelled()
+        shell: pwsh
+        run: |
+          python -u desktop/tests/hosted_windows_loader.py --offline-start desktop/src-tauri/target/debug/examples/hosted_webview_tls_probe.exe desktop/src-tauri/target/debug/shangheng-si-desktop.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
