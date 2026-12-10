@@ -335,7 +335,9 @@ pub fn wake_main_window(app: &AppHandle) {
 }
 
 /// 打开独立本地可信「服务器设置 / 切换服务器」小窗。
-pub fn open_server_settings_window(app: &AppHandle) -> Result<(), String> {
+/// Windows 上不能在同步 WebView2 回调或托盘事件中创建新 WebView。
+#[tauri::command]
+async fn desktop_open_server_settings(app: AppHandle) -> Result<(), String> {
     if app.state::<update_gate::Gate>().frozen(){return Err(update_gate::DEFER.into())}
     if let Some(win) = app.get_webview_window("server-settings") {
         let _ = win.show();
@@ -343,7 +345,7 @@ pub fn open_server_settings_window(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
     WebviewWindowBuilder::new(
-        app,
+        &app,
         "server-settings",
         WebviewUrl::App("server-settings.html".into()),
     )
@@ -474,11 +476,6 @@ fn desktop_get_server_info(state: State<'_, AppState>) -> Option<DesktopServerIn
         cert_sha256: c.cert_sha256.clone(),
         is_default: c.is_default,
     })
-}
-
-#[tauri::command]
-fn desktop_open_server_settings(app: AppHandle) -> Result<(), String> {
-    open_server_settings_window(&app)
 }
 
 #[tauri::command]
