@@ -57,15 +57,9 @@ http://{$SITE_ADDRESS:localhost} {
 	}
 	handle /api/v1/client/desktop-download {
 		root * /srv/downloads/desktop
-		@desktop_download_signed file /latest.json.sig
-		handle @desktop_download_signed {
-			rewrite * /latest.json
-			header Cache-Control "no-store"
-			file_server
-		}
-		handle {
-			respond "客户端尚未发布" 404
-		}
+		rewrite * /install.json
+		header Cache-Control "no-store"
+		file_server
 	}
 	handle /api/* {
 		request_body {
