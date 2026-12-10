@@ -1,0 +1,114 @@
+name: ShangHengSI V3.9 integrated candidate regression
+on:
+  push:
+    branches: [work/v39-combined-verify]
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 684992c8df50e7488b7359723a5dfddc38da00c1
+          persist-credentials: false
+      - name: Verify exact source and build isolated Python and pgvector images
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 684992c8df50e7488b7359723a5dfddc38da00c1
+          sed '/^RUN cd models\//d' backend/Dockerfile > "$RUNNER_TEMP/smoke.Dockerfile"
+          docker build -f "$RUNNER_TEMP/smoke.Dockerfile" --target test -t shang-release-smoke backend
+          docker build --tag shang-release-pgvector deploy/db
+          docker run --rm --network none --entrypoint python shang-release-smoke --version
+      - name: Run synthetic upgrade from documented V3.8 migration and representative smoke
+        run: |
+          set -euo pipefail
+          ev="$RUNNER_TEMP/smoke"
+          mkdir -p "$ev"
+          git rev-parse HEAD >"$ev/tested.sha"
+          docker network create --internal si-smoke
+          db=$(docker run -d --network si-smoke --name si-smoke-db -e POSTGRES_PASSWORD=synthetic-only shang-release-pgvector)
+          trap 'docker rm -fv "$db" >/dev/null; docker network rm si-smoke >/dev/null' EXIT
+          for i in $(seq 1 50); do docker exec "$db" pg_isready -h 127.0.0.1 -U postgres && break; sleep 1; done
+          docker exec "$db" pg_isready -h 127.0.0.1 -U postgres
+          docker exec -e PGPASSWORD=synthetic-only "$db" psql -h 127.0.0.1 -U postgres -XAtqc "SELECT default_version FROM pg_available_extensions WHERE name='vector'" | tee "$ev/pgvector.version"
+          grep -Eq '^0\.8\.7$' "$ev/pgvector.version"
+          docker exec "$db" createdb -U postgres upgrade_smoke
+          args=(--rm --network si-smoke -e TEST_DATABASE_URL=postgresql://postgres:synthetic-only@si-smoke-db:5432/postgres)
+          cat > "$RUNNER_TEMP/prerelease_migrate.py" <<'PY'
+          import psycopg
+          from alembic import command
+          from alembic.config import Config
+
+          url = 'postgresql://postgres:synthetic-only@si-smoke-db:5432/upgrade_smoke'
+          cfg = Config('alembic.ini')
+          cfg.set_main_option('sqlalchemy.url', url)
+          command.upgrade(cfg, '0064')
+          with psycopg.connect(url) as c:
+              uid = c.execute("INSERT INTO users (username,display_name,password_hash,created_at,updated_at) VALUES ('smoke','Smoke','synthetic',now(),now()) RETURNING id").fetchone()[0]
+              tid = c.execute("INSERT INTO tasks(owner_id,title,stance,source,policy,status,created_at,updated_at,last_activity_at) VALUES (%s,'Smoke','sales','outgoing','local_only','parsing',now(),now(),now()) RETURNING id",(uid,)).fetchone()[0]
+          command.upgrade(cfg, 'head')
+          with psycopg.connect(url) as c:
+              assert c.execute("SELECT version_num FROM alembic_version").fetchone() == ('0070',)
+              assert c.execute("SELECT owner_id,policy FROM tasks WHERE id=%s", (tid,)).fetchone() == (uid,'local_only')
+              assert c.execute("SELECT extversion FROM pg_extension WHERE extname='vector'").fetchone() == ('0.8.7',)
+          print('Verified migration 0064 to 0070 and existing synthetic user/task data.')
+          PY
+          cat > "$RUNNER_TEMP/v39_ci_model_fixture.py" <<'PY'
+          import pytest
+          @pytest.fixture(autouse=True)
+          def offline_model_fixture(monkeypatch):
+              from app.redaction import ner
+              from app.embedding import engine
+              monkeypatch.setattr(ner, "check", lambda **_kw: None)
+              monkeypatch.setattr(ner, "raw_recognize", lambda _text: [])
+              monkeypatch.setattr(engine, "check", lambda **_kw: None)
+          PY
+          set +e
+          docker run "${args[@]}" -v "$RUNNER_TEMP/prerelease_migrate.py:/srv/backend/prerelease_migrate.py:ro" shang-release-smoke python prerelease_migrate.py 2>&1 | tee "$ev/migration.log"
+          echo "${PIPESTATUS[0]}" > "$ev/migration.exit"
+          docker run "${args[@]}" -v "$RUNNER_TEMP/v39_ci_model_fixture.py:/srv/backend/v39_ci_model_fixture.py:ro" shang-release-smoke pytest -q -p v39_ci_model_fixture tests/test_bid_projects.py tests/test_bid_certificates.py tests/test_bid_conclusion.py tests/test_bid_model.py 2>&1 | tee "$ev/bid.log"
+          echo "${PIPESTATUS[0]}" > "$ev/bid.exit"
+          docker run "${args[@]}" -v "$RUNNER_TEMP/v39_ci_model_fixture.py:/srv/backend/v39_ci_model_fixture.py:ro" shang-release-smoke pytest -q -p v39_ci_model_fixture tests/test_review_dispatch_gate.py tests/test_gateway.py tests/test_gateway_stream.py tests/test_model_pricing.py tests/test_v3_models.py tests/test_review_validate.py tests/test_review_job.py tests/test_review_dimensions.py tests/test_session_review.py tests/test_runs_api.py tests/test_release_notes.py tests/test_migrations.py 2>&1 | tee "$ev/dispatch.log"
+          echo "${PIPESTATUS[0]}" > "$ev/dispatch.exit"
+      - name: Independently record all exit codes
+        if: always()
+        run: |
+          set -euo pipefail
+          ev="$RUNNER_TEMP/smoke"
+          test "$(cat "$ev/tested.sha")" = 684992c8df50e7488b7359723a5dfddc38da00c1
+          bad=0
+          for step in migration bid dispatch; do
+            rc=$(cat "$ev/$step.exit")
+            echo "Recorded $step exit: $rc"
+            if [ "$rc" != 0 ]; then bad=1; fi
+          done
+          exit "$bad"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v39-combined-evidence
+          path: ${{ runner.temp }}/smoke/
+
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 684992c8df50e7488b7359723a5dfddc38da00c1
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build exact shared Vue and check release popup
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 684992c8df50e7488b7359723a5dfddc38da00c1
+          npm --prefix frontend ci --include=dev --no-audit --no-fund
+          npm --prefix frontend run build
+          npm install --prefix "$RUNNER_TEMP/ui-only" --no-audit --no-fund --ignore-scripts playwright-core@1.62.1
+          export CHROME_BIN="$(command -v google-chrome)" NODE_PATH="$RUNNER_TEMP/ui-only/node_modules"
+          node --test frontend/tests/release-notes-browser.cjs frontend/tests/contract-draft-save.mjs
+
