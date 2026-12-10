@@ -12,6 +12,7 @@ import { useAuthStore } from '@/stores/auth'
 import { formatDateTime } from '@/utils/time'
 import AppearancePanel from '@/components/AppearancePanel.vue'
 import ChangePasswordDialog from '@/components/ChangePasswordDialog.vue'
+import ReleaseHistory from '@/components/settings/ReleaseHistory.vue'
 import SettingSection from '@/components/SettingSection.vue'
 
 const auth = useAuthStore()
@@ -82,6 +83,7 @@ async function endOthers() {
           <div class="si-row"><span class="si-row-label">密码</span><span class="si-row-value dots" aria-hidden="true">••••••••</span><el-button link type="primary" @click="pwdOpen = true">修改密码</el-button></div>
         </div>
       </SettingSection>
+      <ReleaseHistory />
       <SettingSection title="登录设备" description="同一账号可以在多处登录。不认识的设备请退出，并修改密码。">
         <template v-if="devices.length > 1" #actions><el-button size="small" :disabled="busy" @click="endOthers">退出其他全部设备</el-button></template>
         <SiNotice v-if="devicesError" type="error" :closable="false" :title="devicesError" />

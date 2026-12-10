@@ -2,6 +2,7 @@
 import { onBeforeUnmount, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ServerOff } from '@lucide/vue'
+import ReleaseAnnouncement from '@/components/ReleaseAnnouncement.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import SiToast from '@/components/ui/SiToast.vue'
 import { platform } from '@/platform'
@@ -71,6 +72,8 @@ onBeforeUnmount(() => {
       </EmptyState>
     </div>
     <router-view />
+    <ReleaseAnnouncement v-if="auth.loaded && auth.user && auth.version && !auth.mustChangePassword && !auth.unavailable && router.currentRoute.value.fullPath === '/assistant'"
+                         :key="auth.user.id + ':' + auth.version" :owner="auth.user.id" :version="auth.version" />
     <SiToast />
   </el-config-provider>
 </template>

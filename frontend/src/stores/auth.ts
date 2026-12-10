@@ -27,6 +27,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   function clear(): void {
     user.value = null
+    version.value = ''
     alerts.value = []
     dismissedAlerts.value.clear()
     setCsrfToken('')
