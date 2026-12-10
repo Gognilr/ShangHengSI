@@ -391,3 +391,60 @@ def test_conflict_override_security_and_validation_guard(rev_case, make_user, lo
     )
     assert r_500.status_code == 500
     assert r_500.json()["code"] == "REVISED_VALIDATION_FAILED"
+
+
+def test_adopted_draft_only_applies_reviewed_set_to_new_file(rev_case, login, db_sessionmaker):
+    """采纳两处后撤销一处、忽略另一处；保存清稿与留痕稿，旧修订都不被接受。"""
+    user, _, rid, fid, digest, original, ids = rev_case
+    client, csrf = login(user.username)
+    headers = {"X-CSRF-Token": csrf}
+    prefix = f"/api/v1/runs/{rid}/revisions"
+    with db_sessionmaker() as db:
+        for f in db.scalars(select(Finding).where(Finding.run_id == rid)):
+            f.handling_status = "pending"
+        db.commit()
+
+    def handling(key, state):
+        r = client.patch(f"/api/v1/findings/{ids[key]}", headers=headers, json={"handling_status": state})
+        assert r.status_code == 200, r.text
+
+    def snapshots():
+        r = client.post(prefix + "/preview", headers=headers, json={"file_seq": 1})
+        assert r.status_code == 200
+        return {it["finding_id"]: it["preview_token"] for it in r.json()["items"]}
+
+    def generate(mode, keys, tokens):
+        return client.post(prefix + "/generate", headers=headers, json={
+            "draft_mode": mode, "file_seq": 1, "file_sha256": digest,
+            "items": [{"finding_id": str(ids[k]), "preview_token": tokens[str(ids[k])]} for k in keys],
+        })
+
+    tokens = snapshots()
+    handling("p1_first", "adopted")
+    handling("table_cell", "adopted")
+    handling("p1_second", "ignored")
+    handling("table_cell", "pending")
+    key = "p1_first"
+    for mode in ("clean", "tracked"):
+        out = generate(mode, [key], tokens)
+        assert out.status_code == 200, out.text[:200] if out.status_code != 200 else ""
+        assert out.headers["X-SI-Applied"] == "1" and out.headers["X-SI-Skipped"] == "0"
+        before, after = _parts(original), _parts(out.content)
+        assert {k:v for k,v in after.items() if k != "word/document.xml"} == {k:v for k,v in before.items() if k != "word/document.xml"}
+        root = safe_xml(after["word/document.xml"])
+        history = list(root.iter(_W + "ins"))
+        assert any(el.get(_W + "id") == "42" and el.get(_W + "author") == "法务甲" for el in history)
+        assert len(history) == (1 if mode == "clean" else 2)
+        if mode == "clean":
+            doc = Document(io.BytesIO(out.content))
+            assert doc.paragraphs[0].text == "甲方应于签约后十五个工作日内支付首期货款，逾期每日按千分之一支付违约金。"
+            assert doc.tables[0].cell(0, 1).text == "货到三日内验收完毕。"
+            assert not list(root.iter(_W + "del"))
+    with db_sessionmaker() as db:
+        assert storage.load_original(db.get(TaskFile, fid).storage_key) == original
+        db.get(Finding, ids[key]).suggested_text = "改为新的付款期限"
+        db.commit()
+    assert generate("clean", [key], tokens).json()["code"] == "DRAFT_CHANGED"
+    handling("duplicate", "adopted")
+    assert generate("clean", [key], snapshots()).json()["code"] == "DRAFT_CHANGED"
+    assert generate("clean", [key, "duplicate"], snapshots()).json()["code"] == "ANCHOR_NOT_PRECISE"

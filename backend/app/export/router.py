@@ -73,6 +73,7 @@ def revisions_generate(
             "run_no": run.run_no,
             "file_seq": file.seq,
             "applied": applied,
+            **({"mode": body.draft_mode} if body.draft_mode else {}),
             "skipped": skipped,
             "skip_reasons": skip_reasons,
         },

@@ -11,6 +11,8 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from io import BytesIO
+import hashlib
+import json
 import logging
 import re
 import uuid
@@ -104,10 +106,11 @@ def check_available(run: ReviewRun, file: TaskFile) -> None:
         raise AppError(409, "REVISED_UNAVAILABLE", "该文件缺少转换副本，请重新上传后审核")
 
 
-def _output_filename(file: TaskFile) -> str:
+def _output_filename(file: TaskFile, *, clean: bool = False) -> str:
     stem = file.original_name.rsplit(".", 1)[0]
     stem = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]', "_", stem) or "文件"
-    return f"{stem}_商衡SI修订_{datetime.now(ZoneInfo('Asia/Shanghai')):%Y%m%d}.docx"
+    label = "已修改" if clean else "商衡SI修订"
+    return f"{stem}_{label}_{datetime.now(ZoneInfo('Asia/Shanghai')):%Y%m%d}.docx"
 
 
 def _compute_span(anchor: Anchor) -> _Span | None:
@@ -298,6 +301,11 @@ def _evaluate_all(
             conflict_with=[],
             default_selected=False,
         )
+        # 令牌绑定审核者实际看到的内容，不含待处理/已采纳状态，采纳本身不改变正文。
+        item.preview_token = hashlib.sha256(json.dumps([
+            str(run.id), str(file.id), file.sha256, str(f.id), loc, item.quote,
+            item.replacement, text_source, reason_code,
+        ], ensure_ascii=False).encode()).hexdigest()
         evaluated.append(
             _Evaluated(
                 finding=f,
@@ -649,9 +657,15 @@ def generate_revised(
     all_findings, rows = _load_file_findings(db, run, file)
     requested_ids = [item.finding_id for item in req.items]
     findings = _filter_requested_findings(all_findings, requested_ids)
+    if req.draft_mode is not None:
+        adopted = {f.id for f in all_findings if f.handling_status == "adopted"}
+        if set(requested_ids) != adopted or len(requested_ids) != len(adopted):
+            raise AppError(409, "DRAFT_CHANGED", "已采纳条目发生变化，请刷新工作稿再保存")
     overrides = {item.finding_id: item.text for item in req.items if item.text is not None}
 
     original, anchors = load_source(db, file)
+    if req.draft_mode is not None and file.ext == "docx" and hashlib.sha256(original).hexdigest() != file.sha256.lower():
+        raise AppError(409, "FILE_SHA256_MISMATCH", "送审原件指纹不符，未输出文件")
     evaluated, conflicts = _evaluate_all(db, run, file, anchors, findings, rows, overrides)
 
     if conflicts:
@@ -663,6 +677,13 @@ def generate_revised(
         if not ev.item.applicable and ev.item.reason_code:
             skip_reasons[ev.item.reason_code] = skip_reasons.get(ev.item.reason_code, 0) + 1
 
+    if req.draft_mode is not None:
+        if skip_reasons:
+            reason = next(iter(skip_reasons))
+            raise AppError(409, reason, "工作稿未生成：" + REASON_TEXTS[reason])
+        tokens = {it.finding_id: it.preview_token for it in req.items}
+        if any(tokens[ev.finding.id] != ev.item.preview_token for ev in evaluated):
+            raise AppError(409, "DRAFT_CHANGED", "建议或讨论稿已变化，请刷新后核对，未输出文件")
     if not applicable_list:
         first_reason = next(iter(skip_reasons), "NO_APPLICABLE_REVISIONS")
         detail_msg = REASON_TEXTS.get(first_reason, "所选问题均不满足自动修订条件")
@@ -701,6 +722,19 @@ def generate_revised(
             new_del_ids=new_del_ids,
             new_ins_ids=new_ins_ids,
         )
+        if req.draft_mode == "clean":
+            # 只接受刚才生成的两组唯一 ID；绝不能按作者名或全篇接受。
+            root = anchors.document.element
+            for el in list(root.iter(_W + "del")):
+                if el.get(_W + "id") in new_del_ids:
+                    el.getparent().remove(el)
+            for el in list(root.iter(_W + "ins")):
+                if el.get(_W + "id") in new_ins_ids:
+                    for child in list(el):
+                        el.addprevious(child)
+                    el.getparent().remove(el)
+            result = _save_revised(anchors, original)
+            _validate_clean(original, result, expected_para_texts)
     except AppError:
         raise
     except Exception as exc:
@@ -708,4 +742,22 @@ def generate_revised(
         logger.error("修订版校验失败 task=%s run=%s reason=%s", run.task_id, run.id, reason)
         raise AppError(500, "REVISED_VALIDATION_FAILED", "生成修订版时校验未通过，未输出文件") from None
 
-    return _output_filename(file), result, len(applicable_list), len(evaluated) - len(applicable_list), skip_reasons
+    return _output_filename(file, clean=req.draft_mode == "clean"), result, len(applicable_list), len(evaluated) - len(applicable_list), skip_reasons
+
+def _validate_clean(original: bytes, result: bytes, expected: list[str]) -> None:
+    """重开实际交付的清稿，核验段落正文、原有修订、其他包部件。"""
+    from lxml import etree
+    Document(BytesIO(result))
+    before, after = _parts(original), _parts(result)
+    if before.keys() != after.keys() or any(after[k] != v for k, v in before.items() if k not in _MUTABLE_REVISED):
+        raise RevisionValidationError("CLEAN_PART_CHANGED")
+    old, new = (safe_xml(parts["word/document.xml"]) for parts in (before, after))
+    if [_para_text_all(p) for p in new.iter(_W + "p")] != expected:
+        raise RevisionValidationError("CLEAN_TEXT_CHANGED")
+
+    def history(root):
+        return [etree.tostring(el, method="c14n", exclusive=True) for el in root.iter()
+                if el.tag in (_W + "del", _W + "ins", _W + "moveFrom", _W + "moveTo")]
+
+    if history(old) != history(new):
+        raise RevisionValidationError("CLEAN_HISTORY_CHANGED")

@@ -42,6 +42,7 @@ class RevisionPreviewItem(BaseModel):
     editable_for_marks: bool = False
     conflict_with: list[uuid.UUID] = Field(default_factory=list)
     default_selected: bool = False
+    preview_token: str = ""
 
 
 class RevisionConflict(BaseModel):
@@ -67,10 +68,12 @@ class RevisionGenerateItem(BaseModel):
     model_config = {"extra": "forbid"}
     finding_id: uuid.UUID
     text: str | None = Field(None, max_length=8000)
+    preview_token: str | None = Field(None, min_length=64, max_length=64)
 
 
 class RevisionGenerateRequest(BaseModel):
     model_config = {"extra": "forbid"}
     file_seq: int = Field(..., ge=1)
     file_sha256: str = Field(..., min_length=64, max_length=64)
+    draft_mode: Literal["clean", "tracked"] | None = None
     items: list[RevisionGenerateItem] = Field(..., min_length=1, max_length=500)
