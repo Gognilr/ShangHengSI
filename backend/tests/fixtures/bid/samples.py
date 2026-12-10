@@ -29,6 +29,23 @@ def pdf(*, encrypted=True, pages=1, author=None):
     return out.getvalue()
 
 
+def tender_date_pdf():
+    """两页纯文字虚构招标原件，开标日期仅在第二页，供按真实抽取的引用取页。"""
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    font = "TenderEvidenceWQY"
+    pdfmetrics.registerFont(TTFont(font, "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", subfontIndex=0))
+    out = io.BytesIO()
+    canvas = Canvas(out, pagesize=(450, 600))
+    for line in ("虚构设备采购项目招标说明，本样本仅用于内部自动化验收。", "开标日期：2026-11-19。"):
+        canvas.setFont(font, 12)
+        canvas.drawString(40, 370, line)
+        canvas.drawString(40, 310, "本文件属于虚构项目材料，不包含真实单位、真实项目或真实交易。")
+        canvas.showPage()
+    canvas.save()
+    return out.getvalue()
+
+
 # B-02 虚构招标文件：原文 ★ 4 处（含一处表格行）、否决句 3 处；合同章节与格式章节的“应当 / 必须”不应进入清单。
 TENDER_STARS = 4
 TENDER_VETOES = 3

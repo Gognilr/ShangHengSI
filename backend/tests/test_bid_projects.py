@@ -82,6 +82,76 @@ def test_permissions_owner_and_cross_project_files(owner, make_user, login, db_s
     assert c.post(second + "/files", headers=h, data={"bidder_id": b1}, files={"files": ("虚构.docx", document())}).status_code == 404
 
 
+def test_tender_evidence_opens_its_cited_pdf_page(owner, db_sessionmaker):
+    import io
+    from PIL import Image
+    from tests.fixtures.bid.samples import tender_date_pdf
+    from tests.test_bid_checks import _jobs
+
+    c, h, _ = owner
+    base = create(c, h)
+    tender = c.post(base + "/files", headers=h, files={"files": ("虚构招标依据.pdf", tender_date_pdf())})
+    assert tender.status_code == 200
+    fid = tender.json()["files"][0]["id"]
+    bid = c.post(base + "/files", headers=h, data={"groups": json.dumps(["虚构甲"])},
+                 files={"files": ("虚构投标材料.pdf", sample_pdf(encrypted=False))})
+    assert bid.status_code == 200
+    bid_fid = next(f["id"] for f in bid.json()["files"] if f["bidder_id"])
+    drain(db_sessionmaker, base)
+    assert c.post(base + "/confirm", headers=h).json()["stage"] == "ready"
+    assert c.post(base + "/check", headers=h).json()["stage"] == "checking"
+    _jobs(db_sessionmaker, base, "check")
+    issue, = [i for i in c.get(base + "/check").json()["items"] if i["type"] == "opening_date_conflict"]
+    ref, = issue["rows"][1]["places"]["tender"]
+    assert (ref["file_id"], ref["page"]) == (fid, 2) and ref["loc"]
+    url = base + f"/files/{fid}/page/"
+    hit = c.get(url + "2", params={"loc": ref["loc"], "width": 450})
+    plain = c.get(url + "2", params={"width": 450})
+    assert hit.status_code == plain.status_code == 200
+    assert hit.headers["content-type"] == "image/jpeg" and hit.headers["cache-control"] == "no-store"
+    with Image.open(io.BytesIO(hit.content)) as image:
+        assert image.format == "JPEG" and image.size == (450, 600)
+    assert hit.content != plain.content  # 本页文字的真实命中框，而非无高亮的预览或通用缩略图。
+    with db_sessionmaker() as db:
+        loc = db.scalar(select(DocNode.loc).where(DocNode.file_id == uuid.UUID(bid_fid), DocNode.page == 1).limit(1))
+    assert loc and c.get(base + f"/files/{bid_fid}/page/1", params={"loc": loc}).status_code == 200
+    assert c.get(url + "1", params={"loc": loc}).status_code == 404
+    assert c.get(url + "1", params={"loc": ref["loc"]}).status_code == 404
+    assert c.get(url + "3").status_code == 404
+
+
+def test_tender_image_preview_keeps_project_scope_and_original_limits(owner, db_sessionmaker, make_user, login):
+    import io
+    from PIL import Image
+    from app.db.base import utcnow
+    from tests.fixtures.bid.samples import _png
+
+    c, h, _ = owner
+    base = create(c, h)
+    uploads = [("files", ("虚构附件.png", _png(42))), ("files", ("虚构说明.docx", document()))]
+    uploaded = c.post(base + "/files", headers=h, files=uploads)
+    assert uploaded.status_code == 200
+    image_id, doc_id = [f["id"] for f in uploaded.json()["files"]]
+    path = f"/files/{image_id}/page/"
+    response = c.get(base + path + "1")
+    assert response.status_code == 200
+    with Image.open(io.BytesIO(response.content)) as image:
+        assert image.format == "JPEG" and image.size == (96, 96)
+    assert c.get(base + path + "2").status_code == 404
+    assert c.get(base + f"/files/{doc_id}/page/1").json()["code"] == "NOT_RENDERABLE"
+    assert c.get(create(c, h) + path + "1").status_code == 404
+    other = make_user("other_bid_reader")
+    reader, _ = login(other.username)
+    assert reader.get(base + path + "1").status_code == 403
+    grant(db_sessionmaker, other)
+    assert reader.get(base + path + "1").status_code == 404
+    with db_sessionmaker() as db:
+        db.get(TaskFile, uuid.UUID(image_id)).original_deleted_at = utcnow()
+        db.commit()
+    expired = c.get(base + path + "1")
+    assert expired.status_code == 422 and expired.json()["code"] == "NOT_RENDERABLE"
+
+
 def test_actual_sent_content(owner, db_sessionmaker):
     from app.bid import extract, model
     from app.db.models import LlmCall

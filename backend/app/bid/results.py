@@ -6,7 +6,7 @@ import uuid
 
 from sqlalchemy import delete, func, select
 
-from app.bid.service import _ocr, ocr_result, require_originals
+from app.bid.service import _ocr, file as project_file, ocr_result, require_originals
 from app.db.models import BidBidder, BidCell, BidImage, BidItem, BidProject, BidRequirement, DocNode, LlmCall, TaskFile
 from app.security import crypto
 from app.security.errors import AppError, NotFoundError
@@ -125,7 +125,7 @@ def dismiss(db, task, key, dismissed):
 
 def _context(db, task, file_id, loc, around=2):
     """节点原文及同一文件前后各 around 个节点（片段上下文）。"""
-    node = db.scalar(select(DocNode).where(DocNode.task_id == task.id, DocNode.loc == loc))
+    node = db.scalar(select(DocNode).where(DocNode.task_id == task.id, DocNode.file_id == _uuid(file_id), DocNode.loc == loc))
     if node is None or node.text_enc is None:
         return None
     rows = db.execute(select(DocNode.loc, DocNode.text_enc).where(
@@ -176,15 +176,23 @@ def renderable(f):
 
 
 def page_image(db, task, file_id, page, width, loc=None):
-    """把投标文件 PDF 的一页（或图片文件）渲染成 JPEG，供签章页速览与“查看原件页”；只在内存中生成。
-    loc 为命中的节点：节点在这一页且有坐标时，用琥珀色浅底框出（证据栏的“高亮命中处”，V35-F-05）。"""
-    f = db.get(TaskFile, _uuid(file_id))
-    if f is None or f.task_id != task.id or f.bidder_id is None:
-        raise NotFoundError("NOT_FOUND", "文件不存在")
+    """按本人标书项目的具体文件渲染原件。投标人与招标文件（无 bidder_id）共用入口。"""
+    f = project_file(db, task, file_id)
     if not renderable(f):
         raise AppError(422, "NOT_RENDERABLE", "该文件不能显示页面图")
+    bbox = None
+    if loc:
+        # 原件预览可以没有定位；提供定位时，不用其他文件或其他页的节点代替。
+        match = db.execute(select(DocNode.bbox).where(DocNode.task_id == task.id, DocNode.file_id == f.id,
+                                                      DocNode.loc == loc, DocNode.page == page)).one_or_none()
+        if match is None:
+            raise NotFoundError("NOT_FOUND", "原件页没有该证据位置")
+        bbox = match.bbox
     from PIL import Image
-    data = storage.load_original(f.storage_key)
+    try:
+        data = storage.load_original(f.storage_key)
+    except FileNotFoundError:
+        raise AppError(422, "NOT_RENDERABLE", "找不到该文件的原件") from None
     if f.ext == "pdf":
         import pypdfium2
         password = crypto.decrypt_text(f.password_enc) if f.password_enc else None
@@ -216,20 +224,16 @@ def page_image(db, task, file_id, page, width, loc=None):
         if img.width > width:
             scale = width / img.width
             img = img.resize((width, max(1, round(img.height * width / img.width))))
-    if loc:
-        _highlight(db, task, f, page, loc, img, scale)
+    if bbox and len(bbox) == 4:
+        _highlight(bbox, img, scale)
     out = io.BytesIO()
     img.save(out, "JPEG", quality=82)
     return out.getvalue()
 
 
-def _highlight(db, task, f, page, loc, img, scale):
-    """节点框按页面坐标（PDF 点或原图像素）乘渲染比例画到页面图上；不在这一页或没有坐标时不画。"""
+def _highlight(bbox, img, scale):
+    """节点框按页面坐标（PDF 点或原图像素）乘渲染比例画到页面图上。"""
     from PIL import Image, ImageDraw
-    bbox = db.scalar(select(DocNode.bbox).where(DocNode.task_id == task.id, DocNode.file_id == f.id, DocNode.loc == loc,
-                                                DocNode.page == page))
-    if not bbox or len(bbox) != 4:
-        return
     box = tuple(round(v * scale) + d for v, d in zip(bbox, (-3, -3, 3, 3)))
     layer = img.copy()
     ImageDraw.Draw(layer).rectangle(box, fill=(255, 214, 102))

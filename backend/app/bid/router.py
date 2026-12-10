@@ -621,7 +621,7 @@ def mark_signing(body: SigningInput, task: Task = Depends(owned), db: Session = 
 @router.get("/{id}/files/{fid}/page/{page}")
 def page_image(fid: str, page: int, width: int = Query(320, ge=120, le=1600), loc: str | None = Query(None, max_length=64),
                task: Task = Depends(owned), db: Session = Depends(get_db)):
-    """投标文件某一页的图片（签章页缩略图、查看原件页、证据栏）；loc 为要框出的命中节点。服务器内存中生成，不缓存。"""
+    """本人项目的招标或投标原件页；loc 仅用于该文件该页的命中节点。在内存中生成，不缓存。"""
     from app.bid import results
     return Response(content=results.page_image(db, task, fid, page, width, loc), media_type="image/jpeg",
                     headers={"Cache-Control": "no-store"})
