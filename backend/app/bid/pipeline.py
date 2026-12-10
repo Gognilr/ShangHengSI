@@ -89,15 +89,18 @@ def _meta(file, data, parsed, password=None):
     return {"ocr_pages": parsed.ocr_pages, "ocr_pending": parsed.ocr_pending, "props": props, "images": images}
 
 
-def _auto_extract(db, task):
-    """招标文件首次解析完成后自动做规则抽取；之后招标文件有变化只提示“重新抽取”，不覆盖用户的修改。"""
+def _auto_extract(db, task, tender_parsed):
+    """首次生成清单；补传后单独更新名单，保留用户已核对的条款。"""
     from app.bid import requirements
     project = db.get(BidProject, task.id)
-    if project.parameters_enc is None and requirements.parsed_tender_ids(db, task.id):
+    if requirements.load_state(project).get("extracted_from") is None and requirements.parsed_tender_ids(db, task.id):
         requirements.extract(db, task)
+    else:
+        requirements.refresh_invitees(db, project, force=tender_parsed)
 
 
 def parse_project(db, task_id):
+    tender_parsed = False
     while True:
         db.execute(text(f"SELECT pg_advisory_xact_lock({_LOCK})"))
         file = db.scalar(_pending(task_id).limit(1).with_for_update())
@@ -112,7 +115,7 @@ def parse_project(db, task_id):
                 db.commit()
                 continue
             failed = db.scalar(select(TaskFile.id).where(TaskFile.task_id == task_id, TaskFile.parse_error.is_not(None)).limit(1))
-            _auto_extract(db, task)
+            _auto_extract(db, task, tender_parsed)
             queue_ocr(db, task_id)
             task.status = "parse_failed" if failed else "draft"
             task.error_message = "部分文件尚未解析，请处理文件行中的提示" if failed else None
@@ -149,6 +152,7 @@ def parse_project(db, task_id):
             images = meta.pop("images")
             file.meta_enc = crypto.encrypt_text(json.dumps(meta, ensure_ascii=False, default=str))
             db.add_all(BidImage(file_id=file.id, **image) for image in images)
+            tender_parsed |= file.bidder_id is None
         db.commit()
 
 

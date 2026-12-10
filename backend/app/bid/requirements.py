@@ -327,7 +327,7 @@ def key_params(db, task_id):
 # ---------------------------------------------------------------- 存取
 
 def load_state(project) -> dict:
-    """parameters_enc：{"quote_mode", "confirmed", "extracted_from", "invitees", "invitees_edited"}。
+    """parameters_enc：报价方式、条款抽取来源、名单及名单识别来源。
     V3.4 的关键参数（values、sources）已撤下（V35-E-01），旧项目读到时只取其中的报价方式。"""
     if project.parameters_enc is None:
         return {"quote_mode": "fixed", "confirmed": False, "extracted_from": None}
@@ -354,7 +354,23 @@ def snapshot_company_checks(db, task, project):
 
 def parsed_tender_ids(db, task_id):
     return sorted(str(i) for i in db.scalars(select(TaskFile.id).where(
-        TaskFile.task_id == task_id, TaskFile.bidder_id.is_(None), TaskFile.parser_version.is_not(None))))
+        TaskFile.task_id == task_id, TaskFile.bidder_id.is_(None), TaskFile.parser_version.is_not(None),
+        TaskFile.parse_error.is_(None))))
+
+
+def refresh_invitees(db, project, *, force=False):
+    """增减材料后只更新自动识别的名单，不重建已修改的条款。"""
+    from app.bid import invitees
+
+    state = load_state(project)
+    if state.get("invitees_edited"):
+        return
+    parsed = parsed_tender_ids(db, project.task_id)
+    if not force and parsed == state.get("invitees_from", state.get("extracted_from") or []):
+        return
+    invitees.refresh(db, project.task_id, state)
+    state["invitees_from"] = parsed
+    save_state(project, state)
 
 
 def _add(db, task_id, seq, group, text, locs, method, source, enabled=True, redacted=None):
@@ -396,7 +412,7 @@ def extract(db, task: Task) -> None:
         seq += 1
     from app.bid import invitees
     invitees.refresh(db, task.id, state)
-    state["extracted_from"] = parsed_tender_ids(db, task.id)
+    state["invitees_from"] = state["extracted_from"] = parsed_tender_ids(db, task.id)
     save_state(project, state)
     project.requirements_version += 1
     if project.extract_state not in ("redacting", "extracting"):

@@ -69,7 +69,7 @@ def _nodes(db, task_id) -> list[_Node]:
     rows = db.execute(select(DocNode.file_id, DocNode.loc, DocNode.kind, DocNode.page, DocNode.ocr_conf, DocNode.text_enc)
                       .join(TaskFile, TaskFile.id == DocNode.file_id)
                       .where(DocNode.task_id == task_id, DocNode.part == "body", TaskFile.bidder_id.is_(None),
-                             TaskFile.parser_version.is_not(None))
+                             TaskFile.parser_version.is_not(None), TaskFile.parse_error.is_(None))
                       .order_by(TaskFile.seq, DocNode.ord))
     return [_Node(str(f), loc, kind, page, kind == "ocr_block" or conf is not None, crypto.decrypt_text(enc) if enc else "")
             for f, loc, kind, page, conf, enc in rows]
@@ -87,7 +87,7 @@ def _excluded(nodes) -> set[str]:
 
 
 def _from_tables(nodes) -> tuple[list[dict], set[str]]:
-    """返回 (名称条目, 已成形的表格标识)。"""
+    """返回 (名称条目, 不应再作段落扫描的表格标识)。"""
     tables: dict[str, dict[int, dict[str, _Node]]] = {}
     for n in nodes:
         cell = table_cell(n.loc)
@@ -102,6 +102,7 @@ def _from_tables(nodes) -> tuple[list[dict], set[str]]:
             if not cols:
                 continue
             if any(_SKIP.search(n.text) for n in header.values()):
+                used.add(table)  # 报价、金额、评分列不能被标题兜底重新识别成名单
                 break
             col = cols[0]
             entries = []
@@ -143,8 +144,8 @@ def recognize(db, task_id) -> list[dict]:
     """识别名单：[{name, source(table / scan / text), file_id, loc}]；不足 2 家时返回空表。"""
     nodes = _nodes(db, task_id)
     # 表格识别成功时不再按标题取段落：一览表下方的“说明”常列出不参与的单位（用户样本，2026-11-19）
-    entries, _used = _from_tables(nodes)
-    entries = entries or _from_text(nodes, set())
+    entries, used = _from_tables(nodes)
+    entries = entries or _from_text(nodes, used)
     skip, out, seen = _excluded(nodes), [], set()
     for e in entries:
         k = key(e["name"])

@@ -6,7 +6,7 @@ import pytest
 from docx import Document
 from openpyxl import Workbook
 
-from tests.fixtures.bid.samples import BIDDERS, bid, tender_with_logo
+from tests.fixtures.bid.samples import BIDDERS, PASSWORD, bid, pdf, tender_with_logo
 from tests.review_support import env  # noqa: F401
 from tests.test_bid_checks import _jobs
 from tests.test_bid_projects import BODY, ROOT, drain, owner  # noqa: F401
@@ -92,3 +92,82 @@ def test_excel_list_edit_and_duplicates(owner, db_sessionmaker):
     groups = ["虚构柏木自动化有限公司", "虚构柏木自动化 有限公司"]
     files = [("files", (f"文件{i}.docx", bid(i))) for i in range(2)]
     assert c.post(base + "/files", headers=h, files=files, data={"groups": json.dumps(groups, ensure_ascii=False)}).status_code == 422
+
+def test_late_roster_populates_opening_desk_without_overwriting_terms(owner, db_sessionmaker):
+    c, h, _ = owner
+    base = _project(c, h, db_sessionmaker, "虚构招标文件.docx", tender_with_logo())
+    initial = c.get(base + "/requirements").json()
+    assert initial["invitees"] == [] and initial["extracted"]
+    req = initial["items"][0]
+    response = c.patch(f"{base}/requirements/{req['id']}", headers=h, json={"enabled": False})
+    assert response.status_code == 200
+    assert c.post(base + "/confirm", headers=h).status_code == 200
+
+    # 报价用的开标一览表不能伪装成受邀名单。
+    wb = Workbook()
+    wb.active.append(["投标单位一览表"])
+    wb.active.append(["投标人名称", "投标报价（元）"])
+    for name in BIDDERS:
+        wb.active.append([name, 1000])
+    stream = io.BytesIO()
+    wb.save(stream)
+    assert c.post(base + "/files", headers=h, files={"files": ("虚构开标一览表.xlsx", stream.getvalue())}).status_code == 200
+    drain(db_sessionmaker, base)
+    assert c.get(base).json()["invitees"] == []
+
+    wb = Workbook()
+    wb.active.append(["发标单位一览表"])
+    wb.active.append(["序号", "单位名称"])
+    names = [*BIDDERS, OTHER]
+    for i, name in enumerate([*names, BIDDERS[0]], 1):
+        wb.active.append([i, name])
+    stream = io.BytesIO()
+    wb.save(stream)
+    r = c.post(base + "/files", headers=h, files={"files": ("虚构发标单位一览表.xlsx", stream.getvalue())})
+    assert r.status_code == 200 and r.json()["invitees"] == []
+    assert c.post(base + "/confirm", headers=h).json()["code"] == "PARSING"
+    assert c.post(base + "/check", headers=h).json()["code"] == "PARSING"
+    drain(db_sessionmaker, base)
+    assert c.get(base).json()["invitees"] == names
+    current = c.get(base + "/requirements").json()
+    assert [e["name"] for e in current["invitees"]] == names
+    assert any(r["id"] == req["id"] and not r["enabled"] for r in current["items"])
+    assert current["tender_changed"]  # 新增名单不会顺便重建手工核过的条款
+
+    # 开标桌待交卡使用 groups 创建该名下的投标分组，后续同名提交复用原卡。
+    for i in range(2):
+        r = c.post(base + "/files", headers=h, data={"groups": json.dumps([names[0]])},
+                   files={"files": (f"虚构投标文件{i}.docx", bid(0))})
+        assert r.status_code == 200 and len(r.json()["bidders"]) == 1
+        drain(db_sessionmaker, base)
+    p = c.get(base).json()
+    assert p["invitees"] == names and p["bidders"][0]["name"] == names[0]
+    assert sum(f["bidder_id"] == p["bidders"][0]["id"] for f in p["files"]) == 2
+
+    manually_edited = [names[0], "虚构手工补充有限公司"]
+    assert c.put(base + "/invitees", headers=h, json={"names": manually_edited}).status_code == 200
+    assert c.post(base + "/files", headers=h, files={"files": ("再次补传发标单位.xlsx", stream.getvalue())}).status_code == 200
+    drain(db_sessionmaker, base)
+    assert c.get(base).json()["invitees"] == manually_edited
+    assert c.post(base + "/check", headers=h).json()["stage"] == "checking"
+
+
+def test_read_failure_preserves_next_step_block_until_successful_retry(owner, db_sessionmaker):
+    c, h, _ = owner
+    base = _project(c, h, db_sessionmaker, "虚构招标正文.docx", tender_with_logo())
+    assert c.post(base + "/confirm", headers=h).status_code == 200
+    assert c.post(base + "/files", headers=h, data={"groups": json.dumps([BIDDERS[0]])},
+                  files={"files": ("虚构投标文件.docx", bid(0))}).status_code == 200
+    drain(db_sessionmaker, base)
+    r = c.post(base + "/files", headers=h, files={"files": ("虚构附录.pdf", pdf())})
+    assert r.status_code == 200
+    fid = r.json()["files"][-1]["id"]
+    drain(db_sessionmaker, base)
+    for path in ("/confirm", "/check"):
+        response = c.post(base + path, headers=h)
+        assert response.status_code == 409 and response.json()["code"] == "MATERIALS_UNREADABLE"
+    assert c.put(f"{base}/files/{fid}/password", headers=h, json={"password": PASSWORD}).status_code == 200
+    assert c.post(base + "/check", headers=h).json()["code"] == "PARSING"
+    drain(db_sessionmaker, base)
+    assert c.post(base + "/confirm", headers=h).json()["stage"] == "ready"
+    assert c.post(base + "/check", headers=h).json()["stage"] == "checking"

@@ -74,6 +74,23 @@ def require_originals(db, task_id):
         raise AppError(409, "ORIGINAL_EXPIRED", ORIGINAL_EXPIRED_MSG)
 
 
+def require_materials_read(db, task, *, tender_only=False):
+    """按服务端状态阻止确认或检查未读完的材料；延后 OCR 仍按既有规则补算。"""
+    files = list(db.scalars(select(TaskFile).where(TaskFile.task_id == task.id)))
+    tender = [f for f in files if f.bidder_id is None]
+    if not tender:
+        raise AppError(422, "NO_TENDER", "请先加入并解析招标文件")
+    relevant = tender if tender_only else files
+    if task.status == "parsing" or busy(db, task) or any(not f.parser_version and not f.parse_error for f in relevant):
+        raise AppError(409, "PARSING", "文件还在解析，请稍候")
+    if any(f.parse_error for f in relevant):
+        raise AppError(409, "MATERIALS_UNREADABLE", "有文件读取失败，请先重试或移除该文件")
+    from app.bid.requirements import load_state
+    state = load_state(db.get(BidProject, task.id))
+    if state.get("extracted_from") is None:
+        raise AppError(409, "TENDER_NOT_EXTRACTED", "还没有生成条款清单，请先重新抽取")
+
+
 def bidder(db, task, raw):
     try:
         row = db.get(BidBidder, uuid.UUID(str(raw)))
