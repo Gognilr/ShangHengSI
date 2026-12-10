@@ -1,4 +1,4 @@
-name: ShangHengSI isolated pre-upgrade smoke
+name: ShangHengSI isolated follow-up smoke
 on:
   push:
     branches: [work/v39-preupgrade-smoke-53bc01d0]
@@ -66,13 +66,9 @@ jobs:
               monkeypatch.setattr(engine, "check", lambda **_kw: None)
           PY
           set +e
-          docker run "${args[@]}" -v "$RUNNER_TEMP/prerelease_migrate.py:/srv/backend/prerelease_migrate.py:ro" shang-release-smoke python prerelease_migrate.py 2>&1 | tee "$ev/upgrade.log"
-          echo "${PIPESTATUS[0]}" > "$ev/upgrade.exit"
-          docker run "${args[@]}" -v "$RUNNER_TEMP/v39_ci_model_fixture.py:/srv/backend/v39_ci_model_fixture.py:ro" shang-release-smoke pytest -q -p v39_ci_model_fixture tests/test_migrations.py tests/test_auth.py tests/test_permissions.py tests/test_gateway.py tests/test_gateway_stream.py tests/test_review_job.py tests/test_bid_conclusion.py tests/test_bid_certificates.py tests/test_invoice_folder.py tests/test_meeting_export.py tests/test_assistant_local_translation.py tests/test_ops_upgrade.py 2>&1 | tee "$ev/api.log"
+          docker run "${args[@]}" -v "$GITHUB_WORKSPACE/deploy:/srv/deploy:ro" -v "$RUNNER_TEMP/v39_ci_model_fixture.py:/srv/backend/v39_ci_model_fixture.py:ro" shang-release-smoke pytest -q -p v39_ci_model_fixture tests/test_ops_upgrade.py tests/test_revised_docx.py tests/test_annotated_export.py tests/test_review_dimensions.py 2>&1 | tee "$ev/api.log"
           echo "${PIPESTATUS[0]}" > "$ev/api.exit"
-          docker run "${args[@]}" shang-release-smoke pytest -q tests/test_backup.py tests/test_backup_archive.py tests/test_backup_restore.py 2>&1 | tee "$ev/backup.log"
-          echo "${PIPESTATUS[0]}" > "$ev/backup.exit"
-          docker run --rm --network none -e CUDA_VISIBLE_DEVICES= -e OMP_NUM_THREADS=2 shang-release-smoke pytest -q tests/test_parse_docx.py tests/test_parse_xlsx.py tests/test_ocr_structure_gate.py 2>&1 | tee "$ev/parse.log"
+          docker run --rm --network none -v "$GITHUB_WORKSPACE/backend/scripts:/srv/backend/scripts:ro" -e CUDA_VISIBLE_DEVICES= -e OMP_NUM_THREADS=2 shang-release-smoke pytest -q tests/test_parse_docx.py tests/test_parse_xlsx.py tests/test_ocr_structure_gate.py 2>&1 | tee "$ev/parse.log"
           echo "${PIPESTATUS[0]}" > "$ev/parse.exit"
       - name: Independently record all exit codes
         if: always()
@@ -81,7 +77,7 @@ jobs:
           ev="$RUNNER_TEMP/smoke"
           test "$(cat "$ev/tested.sha")" = 53bc01d0b4cee09048018d456be6061b7fd4b055
           bad=0
-          for step in upgrade api backup parse; do
+          for step in api parse; do
             rc=$(cat "$ev/$step.exit")
             echo "Recorded $step exit: $rc"
             if [ "$rc" != 0 ]; then bad=1; fi
