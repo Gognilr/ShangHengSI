@@ -5,6 +5,8 @@
 
 use serde::Serialize;
 use std::fs;
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::path::Path;
 use tauri::AppHandle;
 use tauri_plugin_dialog::DialogExt;
@@ -99,6 +101,7 @@ pub fn save_raw_bytes_via_dialog(
     app: &AppHandle,
     filename: &str,
     bytes: &[u8],
+    new_only: bool,
 ) -> Result<SaveFileResult, String> {
     validate_save_size(bytes.len())?;
 
@@ -125,7 +128,17 @@ pub fn save_raw_bytes_via_dialog(
         .into_path()
         .map_err(|_| "无法解析所选保存路径".to_string())?;
 
-    fs::write(&path_buf, bytes).map_err(|e| format!("写入文件失败: {e}"))?;
+    if new_only {
+        if !path_buf.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("docx"))
+            || path_buf.file_name().and_then(|n| n.to_str()).map_or(true, |n| n.contains(':')) {
+            return Err("请使用新的 DOCX 文件名".into());
+        }
+        write_new(&path_buf, bytes).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists {
+            "目标已存在；为保留原件，请另选新文件名".to_string()
+        } else { "写入新文件失败，请检查目录权限与可用空间".to_string() })?;
+    } else {
+        fs::write(&path_buf, bytes).map_err(|e| format!("写入文件失败: {e}"))?;
+    }
 
     let saved_name = path_buf
         .file_name()
@@ -137,6 +150,43 @@ pub fn save_raw_bytes_via_dialog(
         status: "saved".into(),
         file_name: Some(saved_name),
     })
+}
+
+/// 同目录的临时文件写完并刷新后再发布。最终一步由系统拒绝任何已存在的目标（含别名）。
+fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let (tmp, mut file) = loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".si-contract-{}-{n}.tmp", std::process::id()));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| install_new(&tmp, path));
+    let _ = fs::remove_file(&tmp);
+    result
+}
+
+#[cfg(windows)]
+fn install_new(tmp: &Path, path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{core::PCWSTR, Win32::Storage::FileSystem::MoveFileW};
+    let src: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // MoveFileW 不替换已存在的目标；同目录也支持不具备硬链接能力的移动介质。
+    unsafe { MoveFileW(PCWSTR(src.as_ptr()), PCWSTR(dst.as_ptr())) }.map_err(|e| {
+        io::Error::from_raw_os_error(e.code().0 & 0xffff)
+    })
+}
+
+#[cfg(not(windows))]
+fn install_new(tmp: &Path, path: &Path) -> io::Result<()> {
+    fs::hard_link(tmp, path)
 }
 
 #[cfg(test)]
@@ -163,6 +213,18 @@ mod tests {
         let decoded = decode_percent_filename(encoded);
         assert_eq!(decoded, "审核报告_2026.docx");
         assert_eq!(sanitize_filename(&decoded), "审核报告_2026.docx");
+    }
+
+    #[test]
+    fn contract_save_only_creates_new_files() {
+        let dir = std::env::temp_dir().join(format!("shang-contract-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("虚构合同.docx");
+        write_new(&path, b"original").unwrap();
+        assert_eq!(write_new(&path, b"replacement").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

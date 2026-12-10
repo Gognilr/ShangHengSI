@@ -15,6 +15,7 @@ const ALLOWED_COMMANDS: &[&str] = &[
     "desktop_get_autostart",
     "desktop_set_autostart",
     "desktop_save_file",
+    "desktop_save_new_file",
     "desktop_print_window",
     "desktop_open_url",
     "desktop_notify",

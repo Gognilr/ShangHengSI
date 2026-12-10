@@ -102,6 +102,7 @@ fn register_remote_capability(app: &AppHandle, origin: &str) -> Result<(), Strin
         .permission("allow-desktop-get-autostart")
         .permission("allow-desktop-set-autostart")
         .permission("allow-desktop-save-file")
+        .permission("allow-desktop-save-new-file")
         .permission("allow-desktop-print-window")
         .permission("allow-desktop-open-url")
         .permission("allow-desktop-notify")
@@ -558,6 +559,15 @@ fn desktop_save_file(
     app: AppHandle,
     request: tauri::ipc::Request<'_>,
 ) -> Result<SaveFileResult, String> {
+    save_export(app, request, false)
+}
+
+#[tauri::command]
+fn desktop_save_new_file(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<SaveFileResult, String> {
+    save_export(app, request, true)
+}
+
+fn save_export(app: AppHandle, request: tauri::ipc::Request<'_>, new_only: bool) -> Result<SaveFileResult, String> {
     let gate=app.state::<update_gate::Gate>();
     let _saving=gate.saving.try_lock().map_err(|_| "另有文件保存正在进行")?;
     if gate.frozen(){return Err(update_gate::DEFER.into())}
@@ -569,7 +579,7 @@ fn desktop_save_file(
         .unwrap_or_else(|| "导出文件".to_string());
     match request.body() {
         tauri::ipc::InvokeBody::Raw(bytes) => {
-            download::save_raw_bytes_via_dialog(&app, &raw_name, bytes)
+            download::save_raw_bytes_via_dialog(&app, &raw_name, bytes, new_only)
         }
         tauri::ipc::InvokeBody::Json(_) => {
             Err("桌面端保存仅接受原始二进制 IPC 数据（禁止 Base64 编码）".into())
@@ -817,6 +827,7 @@ pub fn run() {
             desktop_get_autostart,
             desktop_set_autostart,
             desktop_save_file,
+            desktop_save_new_file,
             desktop_print_window,
             desktop_open_url,
             desktop_notify,

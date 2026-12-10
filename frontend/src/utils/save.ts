@@ -43,9 +43,9 @@ async function saveAs(blob: Blob, filename: string): Promise<'saved' | 'cancelle
  * 否则弹出系统“另存为”；不支持、激活已过期或写入失败时按普通下载。
  * 区分保存、取消和普通下载，供调用方更新导出状态。
  */
-export async function saveBlob(blob: Blob, filename: string): Promise<SaveResult> {
+export async function saveBlob(blob: Blob, filename: string, newOnly = false): Promise<SaveResult> {
   if (platform.isDesktop) {
-    const res = await platform.file.saveBlob(blob, filename)
+    const res = await platform.file.saveBlob(blob, filename, newOnly)
     if (res.status === 'saved') {
       ElMessage.success(`已保存：${res.fileName ?? filename}`)
       return 'saved'
@@ -54,7 +54,10 @@ export async function saveBlob(blob: Blob, filename: string): Promise<SaveResult
       ElMessage.info('已取消保存')
       return 'cancelled'
     }
+    if (newOnly) throw new Error('当前桌面客户端不支持安全另存，请更新客户端。')
   }
+  // 浏览器无法保证系统选择器中的同名目标未被替换。安全另存只发起下载，不宣称落盘。
+  if (newOnly) return download(blob, filename)
   try {
     const saved = await saveInto(blob, filename)
     if (saved) { ElMessage.success(`已保存到工作文件夹：${saved}`); return 'saved' }

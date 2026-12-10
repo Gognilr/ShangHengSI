@@ -66,7 +66,7 @@ export interface PlatformApp {
 
 export interface PlatformFile {
   /** 桌面端弹出原生系统“另存为”对话框保存文件；Web 端返回 unsupported 交既有逻辑。 */
-  saveBlob(blob: Blob, filename: string): Promise<DesktopSaveResult>
+  saveBlob(blob: Blob, filename: string, newOnly?: boolean): Promise<DesktopSaveResult>
 }
 
 export interface PlatformPrint {

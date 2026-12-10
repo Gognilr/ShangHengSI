@@ -203,17 +203,25 @@ export const desktopPlatform: PlatformAdapter = {
     },
   },
   file: {
-    async saveBlob(blob: Blob, filename: string): Promise<DesktopSaveResult> {
+    async saveBlob(blob: Blob, filename: string, newOnly = false): Promise<DesktopSaveResult> {
       const release = acquireDesktopBusyGuard('download')
       try {
         const bytes = new Uint8Array(await blob.arrayBuffer())
         const res = await invokeDesktop<{ status: 'saved' | 'cancelled'; fileName?: string }>(
-          'desktop_save_file',
+          newOnly ? 'desktop_save_new_file' : 'desktop_save_file',
           bytes,
           { headers: { 'x-si-filename': encodeURIComponent(filename) } },
         )
         return { status: res.status, fileName: res.fileName }
-      } catch {
+      } catch (cause) {
+        if (newOnly) {
+          const message = String(cause)
+          if (/not found|not allowed|unknown command|not permitted/i.test(message)) {
+            throw new Error('当前桌面客户端不支持安全另存。请更新客户端，或在浏览器打开本次审核下载新稿。')
+          }
+          // 不把原生异常中的本机路径泄露给业务页面。
+          throw new Error(message.includes('目标已存在') ? '目标已存在，请另选新文件名；原文件未覆盖。' : '本机未确认保存成功，请检查权限和剩余空间后重试。')
+        }
         return { status: 'unsupported' }
       } finally {
         release()
