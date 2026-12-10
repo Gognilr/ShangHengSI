@@ -1,0 +1,136 @@
+name: V39-Z verified public offline model preparation only
+on:
+  push:
+    branches: [work/v3.9-acceptance-ci]
+permissions:
+  contents: read
+env:
+  SHSI_Z_PUBLIC_MODELS: approved-official-only
+jobs:
+  reuse:
+    runs-on: ubuntu-24.04
+    outputs:
+      models-ready: ${{ steps.seal.outputs.models-ready }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/cache/restore@v4
+        id: verified-model-cache
+        with:
+          path: ${{ runner.temp }}/shsi-public-models
+          key: v39-z-public-only-${{ hashFiles('backend/models/*/MANIFEST.sha256') }}
+      - name: Recheck only the eight previously approved public model outputs
+        id: seal
+        env:
+          CACHE_EXACT: ${{ steps.verified-model-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          if [[ "$CACHE_EXACT" != 'true' ]]; then echo 'models-ready=false' >> "$GITHUB_OUTPUT"; exit 0; fi
+          repo="$PWD"
+          cd "$RUNNER_TEMP/shsi-public-models"
+          test "$(find . -type f | wc -l)" -eq 8
+          test -z "$(find . -type l -print -quit)"
+          for group in ner embedding; do (cd "$group" && sha256sum -c "$repo/backend/models/$group/MANIFEST.sha256"); done
+          echo 'models-ready=true' >> "$GITHUB_OUTPUT"
+  convert:
+    needs: reuse
+    if: needs.reuse.outputs.models-ready != 'true'
+    name: fixed offline conversion (${{ matrix.group }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [ner, embedding]
+    env:
+      GROUP: ${{ matrix.group }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Restore only this group's public upstream bytes
+        id: inputs
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/shsi-official-sources/${{ matrix.group }}
+          key: v39-public-pinned-sources-v1-${{ matrix.group }}-${{ hashFiles('docs/v2/reports/ner-selection/audit.json','docs/v2/reports/embedding-selection/results/sha256.txt') }}
+      - name: Bound and authenticate each official source file
+        run: python3 deploy/validation/prepare_v39_public_models.py fetch "$GROUP"
+      - name: Reuse verified public inputs if a conversion needs adjustment
+        if: steps.inputs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/shsi-official-sources/${{ matrix.group }}
+          key: v39-public-pinned-sources-v1-${{ matrix.group }}-${{ hashFiles('docs/v2/reports/ner-selection/audit.json','docs/v2/reports/embedding-selection/results/sha256.txt') }}
+      - name: Create pinned evaluation environment (no application dependency changes)
+        run: |
+          set -euo pipefail
+          build="$RUNNER_TEMP/isolated-eval"; mkdir "$build"
+          python3 -c 'import json; print("\n".join(json.load(open("docs/v2/reports/ner-selection/audit.json"))["requirements"]))' > "$build/pins.txt"
+          cat > "$build/Dockerfile" <<'DOCKER'
+          FROM python:3.12.15-slim-trixie
+          ARG GROUP
+          ENV PIP_NO_CACHE_DIR=1 HF_HUB_DISABLE_TELEMETRY=1 DO_NOT_TRACK=1 TOKENIZERS_PARALLELISM=false
+          RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm -rf /var/lib/apt/lists/*
+          COPY pins.txt /pinned.txt
+          RUN if [ "$GROUP" = ner ]; then \
+                pip install --no-deps --index-url https://download.pytorch.org/whl/cpu torch==2.5.1+cpu && \
+                pip install --index-url https://pypi.org/simple -c /pinned.txt gliner==0.2.24 transformers==4.57.3 onnx==1.19.1 ml_dtypes==0.5.3 onnxruntime==1.31.0 sentencepiece==0.2.1 protobuf==7.36.2; \
+              else pip install --index-url https://pypi.org/simple -c /pinned.txt onnx==1.19.1 ml_dtypes==0.5.3 onnxruntime==1.31.0; fi && pip check
+          DOCKER
+          docker build --build-arg "GROUP=$GROUP" -t shsi-offline-eval "$build"
+      - name: Reproduce the project conversion on CPU without any network
+        run: |
+          set -euo pipefail
+          inputs="$RUNNER_TEMP/shsi-official-sources/$GROUP"; output="$RUNNER_TEMP/shsi-build-output/$GROUP"
+          mkdir -p "$output"
+          args=(--rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp --cpus 2 --cap-drop ALL --security-opt no-new-privileges -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 -e OMP_NUM_THREADS=2 -e OPENBLAS_NUM_THREADS=2 -e HF_HUB_DISABLE_TELEMETRY=1 -v "$PWD/docs/v2/reports:/reports:ro")
+          if test "$GROUP" = ner; then
+            # The original exporter includes its input path in config JSON. This public container-only
+            # path exactly reproduces the repository's 453-byte, SHA-256-verified configuration.
+            docker run "${args[@]}" -v "$inputs/encoder:/evidence/models/microsoft--mdeberta-v3-base:ro" \
+              -v "$inputs/gliner:/evidence/models/urchade--gliner_multi-v2.1:ro" \
+              -v "$output:/evidence/exported/gliner" shsi-offline-eval python /reports/ner-selection/export_gliner.py \
+              /evidence/models/urchade--gliner_multi-v2.1 /evidence/models/microsoft--mdeberta-v3-base /evidence/exported/gliner
+          else
+            # ORT performs shape inference in a sibling file next to the input graph. Never alter the verified upstream cache.
+            cp -a --reflink=auto "$inputs" "$RUNNER_TEMP/onnx-shape-work"
+            docker run "${args[@]}" -v "$RUNNER_TEMP/onnx-shape-work:/models/bge-m3/onnx" -v "$output:/result" shsi-offline-eval \
+              python /reports/embedding-selection/export_onnx.py quantize /models/bge-m3/onnx/model.onnx /result/model.onnx
+            cp "$inputs/tokenizer.json" "$output/tokenizer.json"
+          fi
+      - name: Compare every output with original production manifest
+        if: always()
+        run: python3 deploy/validation/prepare_v39_public_models.py publish "$GROUP"
+      - name: Stage only verified public output for two-group assembly
+        uses: actions/upload-artifact@v4
+        with:
+          name: v39-pinned-public-${{ matrix.group }}
+          path: ${{ runner.temp }}/shsi-public-models/${{ matrix.group }}/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+  seal-input:
+    needs: convert
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@v4
+        with:
+          name: v39-pinned-public-ner
+          path: ${{ runner.temp }}/shsi-public-models/ner
+      - uses: actions/download-artifact@v4
+        with:
+          name: v39-pinned-public-embedding
+          path: ${{ runner.temp }}/shsi-public-models/embedding
+      - name: Independently verify all eight before publishing cache
+        run: |
+          set -euo pipefail
+          repo="$PWD"; cd "$RUNNER_TEMP/shsi-public-models"
+          test "$(find . -type f | wc -l)" -eq 8
+          test -z "$(find . -type l -print -quit)"
+          for group in ner embedding; do (cd "$group" && sha256sum -c "$repo/backend/models/$group/MANIFEST.sha256"); done
+      - uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/shsi-public-models
+          key: v39-z-public-only-${{ hashFiles('backend/models/*/MANIFEST.sha256') }}
