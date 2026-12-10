@@ -38,6 +38,7 @@ test('审核结果保留三个可组合筛选、顺序、原文与法规库状�
         page.setDefaultTimeout(8000)
         page.on('pageerror', e => errors.push(e.message))
         await page.addInitScript(({ shell, fs, rail }) => {
+          Object.defineProperty(window, 'showSaveFilePicker', { configurable: true, value: undefined })
           localStorage.setItem('si.appearance', JSON.stringify({ shell, fx: 'off', fs }))
           if (rail) localStorage.setItem('si.review.railWidth', String(rail))
         }, variant)
@@ -57,7 +58,9 @@ test('审核结果保留三个可组合筛选、顺序、原文与法规库状�
           else if (p === '/auth/notice') body = { ip: null, at: null }
           else if (p === '/tasks/' + tid) body = task
           else if (p === '/tasks/' + tid + '/runs') body = { items: [run, { ...run, id: 'older', run_no: 1 }] }
-          else if (p === '/runs/' + rid) body = chosen
+          else if (p === '/runs/' + rid) body = variant.shell === 'light'
+            ? { ...chosen, flow: { state: 'unconfirmed', confirmed: 1, unconfirmed: 1, blocked: 0 } }
+            : { ...chosen, receipt: null, flow: { state: 'legacy_unknown', confirmed: 0, unconfirmed: 0, blocked: 0 } }
           else if (p.endsWith('/redaction')) body = { summary: {}, items: [], suspects: [], nodes: [] }
           else if (p.endsWith('/nodes')) body = { text_available: true, items: clauses.map((text, index) => ({
             loc: 'F1-P' + (index + 1), kind: 'paragraph', part: 'body', ord: index + 1, text, page: 1,
@@ -72,6 +75,26 @@ test('审核结果保留三个可组合筛选、顺序、原文与法规库状�
         const cards = page.locator('[data-finding]')
         const order = async () => cards.evaluateAll(els => els.map(el => el.dataset.finding))
         await cards.last().waitFor()
+        const flowButton = page.getByRole('button', { name: variant.shell === 'light' ? /有送达未确认的请求/ : /外发状态未记录/ })
+        await flowButton.click()
+        const evidence = page.locator('.receipt-pop:visible')
+        await evidence.waitFor()
+        assert.match(await evidence.innerText(), /仅本轮文件审核/)
+        if (variant.shell === 'light') {
+          assert.match(await evidence.innerText(), /已有 1 次请求收到模型回复/)
+          assert.match(await evidence.innerText(), /1 次发送尝试未确认送达/)
+        } else {
+          assert.match(await evidence.innerText(), /缺少足以判断外发情况的记录/)
+          assert.equal(await evidence.getByText('查看已回复请求的审核文字').count(), 0)
+        }
+        await flowButton.click()
+        // 普通下载没有落盘回调；不能把“已生成 / 下载已启动”记成“已保存”。
+        const report = page.getByRole('button', { name: '导出报告', exact: true })
+        const download = page.waitForEvent('download')
+        await report.click()
+        await download
+        await page.getByText('公司服务器已生成文件，浏览器已开始下载；请在下载记录中确认。').waitFor()
+        assert.equal(await page.getByRole('button', { name: '已保存', exact: true }).count(), 0)
         assert.deepEqual(await order(), ['a', 'b', 'c'])
         assert.equal(await page.getByText('按严重程度排列').count(), 0)
 

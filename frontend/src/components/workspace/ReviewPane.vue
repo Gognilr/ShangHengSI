@@ -427,7 +427,7 @@ watch(progress, p => emit('progress', p), { immediate: true, deep: true })
 
     <!-- 不外发的会话：只有本地校验 -->
     <section v-else-if="stage === 'local'" class="local">
-      <SiNotice type="info" :closable="false" title="该会话的外发策略为“不外发，仅本地校验”：文件不离开本系统，只做金额、日期等本地校验，不产生 AI 审核意见。" />
+      <SiNotice type="info" :closable="false" title="本次文件审核按“不外发”策略在公司服务器做金额、日期等校验，不调用外部模型。" />
       <div v-for="f in session.files.filter(f => !f.media && f.storage_mode === 'local')" :key="f.id">
         <span>{{ f.original_name }} <OriginalBadge :mode="f.storage_mode" /></span>
         <OriginalNotice :session-id="session.id" :file="f" />

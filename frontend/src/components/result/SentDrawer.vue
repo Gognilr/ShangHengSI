@@ -41,14 +41,14 @@ watch([open, () => props.runId], ([isOpen]) => { if (isOpen && loadedFor !== pro
   <el-drawer v-model="open" size="640px" direction="rtl" append-to-body class="sent-drawer">
     <template #header>
       <div class="header">
-        <h2 class="title">本轮实际发送的文字</h2>
-        <p class="subtitle">这是发出去的原样，含代号，在本机不还原</p>
+        <h2 class="title">本轮已回复请求的审核文字</h2>
+        <p class="subtitle">仅展示有成功回复记录的用户消息，不还原代号；不包括送达未确认的尝试。</p>
       </div>
     </template>
     <div v-loading="loading" class="body">
       <SiNotice v-if="error" type="error" :closable="false" :title="error" />
       <p v-else-if="cleared" class="empty">外发记录正文已按保留期清理</p>
-      <p v-else-if="items && !items.length" class="empty">本轮没有发送记录</p>
+      <p v-else-if="items && !items.length" class="empty">本轮没有可展示的已回复请求</p>
       <section v-for="item in items ?? []" :key="item.seq" class="block">
         <div class="meta">第 {{ item.seq }} 次 · {{ item.chars }} 字</div>
         <div class="si-paper sheet">{{ item.text }}</div>

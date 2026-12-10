@@ -1,17 +1,24 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { ShieldCheck } from '@lucide/vue'
-import type { RunDetail } from '@/api/runs'
+import { FileText } from '@lucide/vue'
+import type { ReviewFlow, RunDetail } from '@/api/runs'
 import SentDrawer from '@/components/result/SentDrawer.vue'
 import { NOT_SENT, redactionCategoryLabel } from '@/utils/labels'
 import { formatDateTime } from '@/utils/time'
 
-/** 结果页工具条上的外发回执（V31-U3 3.2）：只显示接口给的数字；receipt 为 null 时不渲染。 */
-const props = defineProps<{ run: Pick<RunDetail, 'id' | 'receipt' | 'restore_stats'>; fileNames: string[] }>()
+/** 结果页工具条上的外发回执：只展示所选审核轮次的服务器记录。 */
+const props = defineProps<{ run: Pick<RunDetail, 'id' | 'receipt' | 'restore_stats' | 'flow'>; fileNames: string[] }>()
 const sentOpen = ref(false)
 const popOpen = ref(false)
 
-const receipt = computed(() => props.run.receipt)
+// 早期被拦截轮次可能只留下 outbound_block，不能把缺失的数字展示成零。
+const receipt = computed(() => typeof props.run.receipt?.protected_total === 'number' ? props.run.receipt : null)
+const flow = computed(() => props.run.flow)
+const statusLabels: Record<ReviewFlow['state'], string> = {
+  confirmed: '模型已回复', unconfirmed: '有送达未确认的请求', blocked: '有请求被拦截',
+  no_record: '暂无发送尝试记录', legacy_unknown: '外发状态未记录',
+}
+const status = computed(() => statusLabels[flow.value?.state ?? 'legacy_unknown'])
 const restored = computed(() => props.run.restore_stats.restored ?? 0)
 const marked = computed(() => props.run.restore_stats.marked ?? 0)
 const invented = computed(() => props.run.restore_stats.invented ?? 0)
@@ -29,53 +36,65 @@ function openSent() {
 </script>
 
 <template>
-  <template v-if="receipt">
+  <div class="receipt-wrap">
     <el-popover v-model:visible="popOpen" trigger="click" placement="bottom-start" :width="360" popper-class="receipt-pop">
       <template #reference>
-        <button type="button" class="strip" aria-haspopup="dialog">
-          <ShieldCheck class="icon" :size="14" :stroke-width="1.75" aria-hidden="true" />
-          <span>已保护 {{ receipt.protected_total }}</span><span class="dot recheck">·</span>
-          <span class="recheck">复检 {{ receipt.rechecks }} 次 · 拦截 {{ receipt.blocked }}</span>
+        <button type="button" class="strip" aria-haspopup="dialog" :aria-expanded="popOpen">
+          <FileText class="icon" :size="14" :stroke-width="1.75" aria-hidden="true" />
+          <span>{{ status }}</span><span v-if="receipt" class="dot recheck">·</span>
+          <span v-if="receipt" class="recheck">已保护 {{ receipt.protected_total }} 处</span>
           <!-- V31Q-87：只写计数。比例会把“模型只提到一个文件中没有的代号”显示成“还原 0%”，像是还原失败 -->
           <template v-if="restored"><span class="dot">·</span><span>还原 {{ restored }}</span></template>
           <template v-if="marked"><span class="dot">·</span><span class="marked">标出 {{ marked }}</span></template>
         </button>
       </template>
       <dl class="rows">
-        <dt>发送</dt>
-        <dd>发送给 {{ receipt.model ?? '—' }} · {{ formatDateTime(receipt.sent_at) }} · {{ receipt.calls }} 次调用 · 共 {{ receipt.chars }} 字</dd>
-        <dt>已在本机保护</dt>
+        <dt>回执范围</dt><dd>仅本轮文件审核，不含追问和其他轮次。</dd>
+        <dt>模型网关</dt>
         <dd>
-          {{ receipt.protected_total }} 处
-          <span class="chips"><span v-for="[cat, n] in categories" :key="cat" class="chip">{{ redactionCategoryLabel(cat) }} {{ n }}</span></span>
+          <template v-if="flow?.confirmed">已有 {{ flow.confirmed }} 次请求收到模型回复。发送内容经出口复检。</template>
+          <template v-if="flow?.unconfirmed">有 {{ flow.unconfirmed }} 次发送尝试未确认送达，不能断定未外发。</template>
+          <template v-if="flow?.blocked">{{ flow.blocked }} 次请求在发送前被拦截。</template>
+          <template v-if="!flow || flow.state === 'legacy_unknown'">本轮缺少足以判断外发情况的记录。</template>
+          <template v-else-if="flow.state === 'no_record'">暂无发送尝试记录，不能据此断定未外发。</template>
         </dd>
-        <template v-if="receipt.kept > 0"><dt>不确定项</dt><dd>保留原文 {{ receipt.kept }} 组</dd></template>
-        <template v-if="receipt.date_shifted || receipt.ratios_sent">
-          <dt>处理</dt>
-          <dd>{{ [receipt.date_shifted && '日期已整体平移', receipt.ratios_sent && '附带本地财务比率'].filter(Boolean).join(' · ') }}</dd>
+        <template v-if="receipt">
+          <template v-if="receipt.calls > 0"><dt>已回复调用</dt>
+          <dd>{{ receipt.model ?? '—' }} · {{ formatDateTime(receipt.sent_at) }} · {{ receipt.calls }} 次 · 共 {{ receipt.chars }} 字</dd></template>
+          <dt>服务器已保护</dt>
+          <dd>
+            {{ receipt.protected_total }} 处
+            <span class="chips"><span v-for="[cat, n] in categories" :key="cat" class="chip">{{ redactionCategoryLabel(cat) }} {{ n }}</span></span>
+          </dd>
+          <template v-if="receipt.kept > 0"><dt>不确定项</dt><dd>保留原文 {{ receipt.kept }} 组</dd></template>
+          <template v-if="receipt.date_shifted || receipt.ratios_sent">
+            <dt>处理</dt>
+            <dd>{{ [receipt.date_shifted && '日期已整体平移', receipt.ratios_sent && '附带本地财务比率'].filter(Boolean).join(' · ') }}</dd>
+          </template>
+          <dt>排除的内容</dt>
+          <dd>{{ notSent }}</dd>
+          <dt>出口复检</dt>
+          <dd>{{ receipt.rechecks }} 次 · 拦截 {{ receipt.blocked }} 次</dd>
+          <dt>服务器还原</dt>
+          <dd v-if="restored || marked">已还原 {{ restored }} 处<template v-if="marked > 0">；标出 {{ marked }} 处模型写法无法对应到原文<template v-if="invented > 0">（其中 {{ invented }} 处是模型自造的代号，对照表里没有）</template>，见虚线标记</template></dd>
+          <dd v-else>没有已还原或待标记的条目</dd>
         </template>
-        <dt>不发送</dt>
-        <dd>{{ notSent }}</dd>
-        <dt>出口复检</dt>
-        <dd>{{ receipt.rechecks }} 次 · 拦截 {{ receipt.blocked }} 次</dd>
-        <dt>本机还原</dt>
-        <dd v-if="restored || marked">已还原 {{ restored }} 处<template v-if="marked > 0">；标出 {{ marked }} 处模型写法无法对应到原文<template v-if="invented > 0">（其中 {{ invented }} 处是模型自造的代号，对照表里没有）</template>，见虚线标记</template></dd>
-        <dd v-else>模型回复中没有代号，无需还原</dd>
       </dl>
-      <el-button link type="primary" class="sent-link" @click="openSent">查看本轮实际发送的文字</el-button>
+      <el-button v-if="flow?.confirmed" link type="primary" class="sent-link" @click="openSent">查看已回复请求的审核文字</el-button>
     </el-popover>
     <SentDrawer v-model="sentOpen" :run-id="run.id" />
-  </template>
+  </div>
 </template>
 
 <style scoped>
+.receipt-wrap { display: inline-flex; min-width: 0; max-width: 100%; }
 .strip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; min-width: 0; overflow: hidden; height: 28px; padding: 0 10px; border: 1px solid var(--si-hair); border-radius: var(--el-border-radius-round); background: transparent; font: var(--si-font-label-sm); color: var(--si-ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer; }
 .strip:hover { background: var(--si-surface-2); }
 .strip:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 2px; }
 .icon { color: var(--el-color-primary); }
 .dot { color: var(--si-ink-3); }
 .marked { color: var(--si-warn-ink); }
-/* 工具条较窄（1440 宽及以下、侧栏展开）时只留保护数与还原、标出计数，复检与拦截在弹层中 */
+/* 窄工具条保留流向状态，保护数移到弹层。 */
 @container result-toolbar (max-width: 1200px) { .recheck { display: none; } }
 .rows { display: grid; grid-template-columns: 84px 1fr; gap: 6px 10px; margin: 0; font: var(--si-font-meta); }
 .rows dt { color: var(--si-ink-3); }

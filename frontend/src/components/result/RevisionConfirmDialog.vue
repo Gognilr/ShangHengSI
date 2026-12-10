@@ -248,7 +248,7 @@ async function onGenerate() {
     if (saveResult === 'downloaded') {
       ElMessage.success(`修订版已开始下载（应用 ${generated.applied} 处）`)
     }
-    emit('saved', { applied: generated.applied, skipped: generated.skipped, filename: generated.filename })
+    if (saveResult === 'saved') emit('saved', { applied: generated.applied, skipped: generated.skipped, filename: generated.filename })
     visible.value = false
   } catch (e) {
     phaseNotice.value = {
@@ -276,7 +276,7 @@ async function onGenerate() {
       <div class="rev-banner">
         <FileDiff :size="16" :stroke-width="1.75" class="banner-icon" />
         <p class="banner-text">
-          由公司服务器在内存中生成带 Word 原生修订痕迹的新副本（作者：商衡SI），<strong>不修改原件</strong>，也不再次发送给外部 AI。保存至当前电脑后，可在 Word / WPS 中逐条接受或拒绝。
+          由公司服务器在内存中生成带 Word 原生修订痕迹的新副本（作者：商衡SI），<strong>不修改原件</strong>。副本含原件正文和还原后的修订，不再次发送给外部 AI。保存至当前电脑后，可在 Word / WPS 中逐条接受或拒绝。
         </p>
       </div>
 

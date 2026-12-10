@@ -112,7 +112,16 @@ export interface Coverage {
 export interface SentItem { seq: number; chars: number; text: string }
 export type SentText = SentItem[] | { available: false }
 
+/** 仅所选文件审核轮次的模型网关事实；不含其他会话、追问或文件分享。 */
+export interface ReviewFlow {
+  state: 'confirmed' | 'unconfirmed' | 'blocked' | 'no_record' | 'legacy_unknown'
+  confirmed: number
+  unconfirmed: number
+  blocked: number
+}
+
 export interface RunDetail {
+  flow?: ReviewFlow | null
   template: { name: string; status: string } | null
   id: string
   task_id: string

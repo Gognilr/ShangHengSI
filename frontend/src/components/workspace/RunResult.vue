@@ -158,8 +158,8 @@ async function exportReport(format?: 'issue-list') {
   try {
     const result = issueList ? await reportApi.issueList(runId) : await reportApi.run(runId)
     if (result === 'cancelled') return
-    if (result === 'downloaded') ElMessage.success(issueList ? '问题清单已下载' : '报告已下载')
-    savedTick.value++
+    if (result === 'downloaded') ElMessage.info('公司服务器已生成文件，浏览器已开始下载；请在下载记录中确认。')
+    if (result === 'saved') savedTick.value++
   } catch (e) { exportError(e) } finally { exporting.value = '' }
 }
 async function exportAnnotated(seq: number, includeChanges = true) {
@@ -172,8 +172,9 @@ async function exportAnnotated(seq: number, includeChanges = true) {
     const { saveResult, total, unanchored } = await withOriginal(props.session.id, task.value.files.find(f => f.seq === seq), () => reportApi.annotated(runId, seq, includeChanges))
     if (saveResult === 'cancelled' || run.value?.id !== runId) return
     annotationNotice.value = unanchored > 0 ? `共 ${total} 条批注，其中 ${unanchored} 条未能精确定位，已挂在所在段落开头。` : ''
-    if (!unanchored) ElMessage.success(`已生成批注版，共 ${total} 条批注`)
-    savedTick.value++
+    if (saveResult === 'downloaded') ElMessage.info('批注版已生成并开始下载，请在下载记录中确认。')
+    else if (!unanchored) ElMessage.success(`已生成批注版，共 ${total} 条批注`)
+    if (saveResult === 'saved') savedTick.value++
   } catch (e) { exportError(e) } finally { exporting.value = '' }
 }
 

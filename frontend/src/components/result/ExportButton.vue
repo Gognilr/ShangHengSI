@@ -38,7 +38,7 @@ function onCommand(command: string) {
 
 <template>
   <div class="export-split">
-    <el-button class="main" :disabled="!!exportReason || deleting" :title="exportReason || undefined" @click="!exporting && emit('report')">
+    <el-button class="main" :disabled="!!exportReason || deleting" :title="exportReason || '报告可能含还原后的名称与原文片段'" @click="!exporting && emit('report')">
       <span v-if="exporting && fx !== 'off'" class="progress" aria-hidden="true" />
       <Download :size="16" :stroke-width="1.75" class="icon" /><span class="label" aria-live="polite">{{ label }}</span>
     </el-button>
@@ -47,17 +47,17 @@ function onCommand(command: string) {
       <template #dropdown>
         <el-dropdown-menu class="export-menu">
           <el-dropdown-item command="report" :disabled="!!exportReason">
-            <div class="item"><span class="name">{{ localOnly ? '本地校验报告' : '审核报告' }}</span><span class="sub">{{ exportReason || 'Word · 完整审核记录' }}</span></div>
+            <div class="item"><span class="name">{{ localOnly ? '本地校验报告' : '审核报告' }}</span><span class="sub">{{ exportReason || 'Word · 可能含还原后的名称与原文片段' }}</span></div>
           </el-dropdown-item>
           <el-dropdown-item v-if="!localOnly" command="issue-list" :disabled="!!fileReason">
-            <div class="item"><span class="name">问题清单</span><span class="sub">{{ fileReason || 'Word · 原页码与条款、问题与依据、建议条文' }}</span></div>
+            <div class="item"><span class="name">问题清单</span><span class="sub">{{ fileReason || 'Word · 可能含原条款与还原后的建议' }}</span></div>
           </el-dropdown-item>
           <template v-for="file in files" :key="file.id">
             <el-dropdown-item :command="`revised:${file.seq}`" :disabled="!!fileReason">
-              <div class="item"><span class="name" :title="file.original_name">修订版：{{ file.original_name }}</span><span class="sub">{{ fileReason || '原件不改，生成 Word 原生修订痕迹' }}</span></div>
+              <div class="item"><span class="name" :title="file.original_name">修订版：{{ file.original_name }}</span><span class="sub">{{ fileReason || '含原件正文与修订痕迹，原件不改' }}</span></div>
             </el-dropdown-item>
             <el-dropdown-item :command="`annotated:${file.seq}`" :disabled="!!fileReason">
-              <div class="item"><span class="name" :title="file.original_name">批注版：{{ file.original_name }}</span><span class="sub">{{ fileReason || '原件不改，问题挂在批注' }}</span></div>
+              <div class="item"><span class="name" :title="file.original_name">批注版：{{ file.original_name }}</span><span class="sub">{{ fileReason || '含原件正文和内部批注，原件不改' }}</span></div>
             </el-dropdown-item>
             <li v-if="changes && changes.seq === file.seq && changes.total" class="changes-opt" @click.stop>
               <el-checkbox v-model="withChanges" size="small">同时标出与上一稿的变化（{{ changes.total }} 处<template v-if="changes.untracked">，未留痕 {{ changes.untracked }} 处</template>）</el-checkbox>

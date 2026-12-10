@@ -35,6 +35,7 @@ const details = computed(() => {
     docTypeLabel(r?.main_doc_type ?? mainFile.value?.doc_type),
     `${stanceLabel(r?.stance ?? props.task.stance)} / ${sourceLabel(r?.source ?? props.task.source)}`,
   ]
+  if (!r && props.task.policy === 'local_only' && props.task.status === 'completed_local') parts.push('本次校验在公司服务器完成，未调用外部模型')
   if (r) parts.push(`审核于 ${formatDateTime(r.finished_at)}`, `模型 ${modelText.value}`, `要求 ${props.reqVersion}`)
   if (r?.template) parts.push(`本轮对照公司范本：${r.template.name}${TEMPLATE_STATE[r.template.status] ?? ''}`)
   return parts.join(' · ')

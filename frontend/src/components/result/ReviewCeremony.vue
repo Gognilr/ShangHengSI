@@ -38,22 +38,30 @@ const receipt = computed(() => props.run?.receipt ?? null)
 const queued = computed(() => status.value === 'queued')
 const modelName = computed(() => props.run?.model_label ?? props.run?.model_name ?? receipt.value?.model ?? '模型')
 const reviewDone = computed(() => ['completed', 'partial', 'failed'].includes(status.value))
+const headline = computed(() => {
+  if (queued.value) return '排队等待审核'
+  if (status.value === 'failed') return '本轮审核失败'
+  if (status.value === 'blocked') return '有请求被出口复检拦截'
+  if (reviewDone.value) return '审核结束，正在整理结果'
+  return '正在处理本轮审核'
+})
 const sentCount = computed(() => props.run?.progress?.sent ?? 0)
 const reviewText = computed(() => {
   if (queued.value) {
     const pos = props.run?.queue_position ?? props.task.queue_position
     return pos != null ? `排队中，前面还有 ${Math.max(0, pos - 1)} 个` : '排队中'
   }
+  if (reviewDone.value || status.value === 'blocked') return '送达情况以本轮模型网关回执为准'
   const p = props.run?.progress
   // 流式接收的字数（V31-U5F-03）：让人看到模型在出字，而不是卡住
   const got = p?.received ? `已收到约 ${p.received.toLocaleString('zh-CN')} 字` : ''
   if (p && p.total > 1) {
     if (!p.sent) return `准备 ${p.total} 段`
-    const head = p.sent < p.total ? `已发出 ${p.sent}/${p.total} 段` : `已回复 ${p.done}/${p.total} 段`
+    const head = p.sent < p.total ? `已尝试发送 ${p.sent}/${p.total} 段` : `已处理 ${p.done}/${p.total} 段`
     return got ? `${head} · ${got}` : `${head} · 等待回复`
   }
   if (got) return got
-  return sentCount.value ? `已发送，等待 ${modelName.value} 回复` : `${modelName.value} 审核中`
+  return sentCount.value ? `已尝试发送，等待 ${modelName.value} 回复` : `正在准备审核`
 })
 // 已用时间：排队从 queued_at，运行从 started_at；不显示预计剩余时间
 const now = ref(Date.now())
@@ -94,7 +102,7 @@ const doneCount = computed(() => findings.value.length)
         <SiZone kind="ai" :count="doneCount || undefined">
         <div class="ai-wait" :class="{ queued }">
           <div class="ai-orb"><Sparkles :size="22" :stroke-width="1.75" /></div>
-          <b>{{ queued ? '排队等待模型' : reviewDone ? '模型已返回，正在本机还原' : '模型正在逐条审阅遮住后的文字' }}</b>
+          <b>{{ headline }}</b>
           <span class="hint">{{ doneCount ? `已收到 ${doneCount} 条意见，结果会一条条出现` : reviewText }}</span>
         </div>
         <TransitionGroup name="ic" tag="div" class="cards">
@@ -110,7 +118,7 @@ const doneCount = computed(() => findings.value.length)
       <div class="rail-foot">
         <span class="not-sent" :title="notSent">不发送：{{ notSent }}</span>
         <div class="foot-row">
-          <el-button v-if="run && (receipt?.calls ?? 0) >= 1" link type="primary" size="small" @click="sentOpen = true">本轮实际发送的文字</el-button>
+          <el-button v-if="run && (receipt?.calls ?? 0) >= 1" link type="primary" size="small" @click="sentOpen = true">已回复请求的审核文字</el-button>
           <span class="hint num">{{ elapsed }}</span>
         </div>
       </div>
