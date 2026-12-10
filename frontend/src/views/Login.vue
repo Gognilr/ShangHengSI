@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import type { FormInstance, FormRules, InputInstance } from 'element-plus'
-import { BookOpen, Check, EyeOff, HardDrive, Lock, Server, ShieldCheck, Sparkle, Undo2, User } from '@lucide/vue'
+import { BookOpen, Check, Download, EyeOff, HardDrive, Lock, Server, ShieldCheck, Sparkle, Undo2, User } from '@lucide/vue'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { getDesktopDownloadUrl } from '@/api/desktopDownload'
 import { ApiError } from '@/api/http'
 import SiLogo from '@/components/brand/SiLogo.vue'
 import { platform } from '@/platform'
@@ -22,6 +23,9 @@ const form = reactive({ username: '', password: '' })
 const remember = ref(false)
 const submitting = ref(false)
 const errorText = ref('')
+const desktopDownloadUrl = ref<string | null>(null)
+const companyLogoReady = ref(false)
+const companyLogoUrl = '/branding/company-logo.png'
 const USERNAME_KEY = 'si.login.username'
 
 try {
@@ -47,6 +51,11 @@ const certUrl = `http://${location.hostname}/cert/`
 const step = computed<1 | 2>(() => auth.isLoggedIn && auth.mustChangePassword ? 2 : 1)
 
 onMounted(async () => {
+  if (!platform.isDesktop) {
+    void getDesktopDownloadUrl().then(url => { desktopDownloadUrl.value = url }).catch(() => {
+      // 下载元数据不可用时不展示失效链接，登录可继续使用。
+    })
+  }
   if (step.value === 2) { void nextTick(() => newRef.value?.focus()); return }
   if (remember.value) passwordRef.value?.focus()
   else usernameRef.value?.focus()
@@ -166,7 +175,12 @@ const tripAria = STOPS.map((s, i) => `第 ${i + 1} 站 ${s.title}`).join('，')
       <section class="brand-area" aria-label="商衡SI">
         <div class="si-glow" aria-hidden="true"><i /><i /><i /></div>
         <div class="brand-copy">
-          <SiLogo size="hero" intro class="brand-mark" />
+          <div class="brand-lockup">
+            <SiLogo size="hero" intro class="brand-mark" />
+            <span v-show="companyLogoReady" class="company-logo">
+              <img :src="companyLogoUrl" alt="公司标志" @load="companyLogoReady = true" @error="companyLogoReady = false">
+            </span>
+          </div>
           <h2>商务文件的安全初审助手</h2>
           <p class="brand-description">原件不出公司内网。公司服务器遮住真实名称，外部 AI 只接收脱敏内容，结果回到公司服务器还原。</p>
           <!-- 衡线标志的横线伸出纸边，延长成这条往返线：标志开场后 0.6 秒开始走 -->
@@ -193,7 +207,12 @@ const tripAria = STOPS.map((s, i) => `第 ${i + 1} 站 ${s.title}`).join('，')
         <footer><span>商衡SI V3.9.0</span><span>仅限公司内网使用</span></footer>
       </section>
       <div class="login-pane">
-        <SiLogo class="pane-logo" size="greet" />
+        <div class="brand-lockup pane-brand">
+          <SiLogo size="greet" />
+          <span v-show="companyLogoReady" class="company-logo">
+            <img :src="companyLogoUrl" alt="公司标志" @load="companyLogoReady = true" @error="companyLogoReady = false">
+          </span>
+        </div>
         <section class="login-form si-card" :aria-labelledby="step === 1 ? 'login-title' : 'pwd-title'">
           <Transition :name="fx === 'full' ? 'card-slide' : fx === 'lite' ? 'card-fade' : ''" mode="out-in">
             <div v-if="step === 1" key="s1" class="step">
@@ -212,6 +231,7 @@ const tripAria = STOPS.map((s, i) => `第 ${i + 1} 站 ${s.title}`).join('，')
               <div class="cert-link">
                 <a v-if="!platform.isDesktop" :href="certUrl" target="_blank" rel="noopener"><ShieldCheck :size="16" :stroke-width="1.75" /><span>下载根证书</span></a>
                 <a href="/manual.pdf" download="系统使用说明书.pdf"><BookOpen :size="16" :stroke-width="1.75" /><span>下载使用说明</span></a>
+                <a v-if="desktopDownloadUrl" :href="desktopDownloadUrl" download><Download :size="16" :stroke-width="1.75" aria-hidden="true" /><span>下载 Windows 客户端</span></a>
               </div>
             </div>
             <div v-else key="s2" class="step">
@@ -253,6 +273,10 @@ const tripAria = STOPS.map((s, i) => `第 ${i + 1} 站 ${s.title}`).join('，')
 /* 品牌区：深色底，氛围光只在这里（澄明 8.1） */
 .brand-area { min-width: 0; box-sizing: border-box; position: relative; display: flex; flex-direction: column; justify-content: center; padding: 64px clamp(40px, 6vw, 120px) 96px; overflow: hidden; background: var(--si-island-bg); color: var(--si-island-ink); }
 .brand-copy, footer { position: relative; }
+.brand-lockup { display: flex; align-items: center; gap: 24px; max-width: 100%; }
+/* 以现场 PNG 的可见标志对齐，裁去透明画布的占位，不修改原图。 */
+.company-logo { position: relative; flex: none; height: 84px; aspect-ratio: 1727 / 658; overflow: hidden; }
+.company-logo img { position: absolute; left: -11.06%; top: -57.75%; width: 125.71%; height: auto; }
 /* 标志 96 加字标“商衡SI”：深色品牌区里字标用浅色，SI 用衡青 */
 .brand-copy .brand-mark { flex-direction: row; align-items: center; gap: 20px; margin-bottom: 4px; }
 .brand-mark :deep(.wordmark) { color: var(--si-island-ink); }
@@ -285,7 +309,8 @@ html[data-fx="full"] .lt-labels > div { animation: lt-rise 400ms var(--si-ease-o
 .login-pane { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 24px; padding: 40px 24px; box-sizing: border-box; min-width: 0; }
 .server-corner { position: absolute; right: 20px; bottom: 16px; display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border: 0; border-radius: var(--si-radius-control); background: transparent; color: var(--si-ink-3); font: var(--si-font-meta); cursor: pointer; transition: color var(--si-d1) var(--si-ease-out), background var(--si-d1) var(--si-ease-out); }
 .server-corner:hover { color: var(--si-ink-1); background: var(--si-hover); }
-.pane-logo { display: none; }
+.pane-brand { display: none; gap: 16px; }
+.pane-brand .company-logo { height: 38px; }
 .login-form { width: 400px; max-width: 100%; padding: 36px 36px 28px; overflow: hidden; border-radius: var(--si-radius-sheet); box-shadow: var(--si-shadow-2); box-sizing: border-box; }
 h1 { font: var(--si-font-title-lg); margin: 0 0 6px; }
 .subtitle { color: var(--si-ink-3); margin: 0 0 28px; }
@@ -323,6 +348,6 @@ h1 { font: var(--si-font-title-lg); margin: 0 0 6px; }
 @media (max-width: 1279px) {
   .login-shell { grid-template-columns: 1fr; }
   .brand-area { display: none; }
-  .pane-logo { display: inline-flex; }
+  .pane-brand { display: flex; }
 }
 </style>

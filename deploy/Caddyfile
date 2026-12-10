@@ -55,6 +55,18 @@ http://{$SITE_ADDRESS:localhost} {
 		header Cache-Control "no-store"
 		file_server
 	}
+	handle /api/v1/client/desktop-download {
+		root * /srv/downloads/desktop
+		@desktop_download_signed file /latest.json.sig
+		handle @desktop_download_signed {
+			rewrite * /latest.json
+			header Cache-Control "no-store"
+			file_server
+		}
+		handle {
+			respond "客户端尚未发布" 404
+		}
+	}
 	handle /api/* {
 		request_body {
 			max_size 320MB
@@ -114,6 +126,14 @@ http://{$SITE_ADDRESS:localhost} {
 	@desktop_path path /downloads/desktop /downloads/desktop/*
 	handle @desktop_path {
 		respond "安装包不存在" 404
+	}
+
+	# 企业标识只读取现场配置的图片，缺失时不回落到单页应用。
+	handle /branding/company-logo.png {
+		root * /etc/caddy/fragments/public
+		rewrite * /company-logo.png
+		header Cache-Control "no-cache"
+		file_server
 	}
 
 	# 前端静态文件（frontend/Dockerfile 构建进镜像的 /srv/frontend）；单页应用，找不到的路径回到 index.html
