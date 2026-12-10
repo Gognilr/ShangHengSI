@@ -75,6 +75,7 @@ V39-Z 补修：V39Q-22 标书核查台与跨家证据归因已完成（2026-12-1
 
 V39-Z 补修：V39Q-23 工作台与审核结果界面小修已完成（2026-12-10，两路 GPT-6.2 Sol Ultra，云端前端构建与合成浏览器验证通过，[报告](reports/V39-HF-review-ui-polish.md)）。独立分支待验收。
 V39-Z 补验：V39Q-24 证据质量与数据流向（2026-12-10，四路 GPT-6.2 Astra Ultra 云端实现，Docker 专项及前端构建与 Chromium 4 项通过，见[补验报告](reports/V39-Z-evidence-quality.md)）。OCR 同机纯 CPU 虚构冒烟 No-Go、线索试验未接入生产，独立分支待验收。
+V39-Z 补修：V39Q-25 合同采纳直接另存工作稿（2026-12-10，GPT-6.2 Astra Ultra；云端已实现并专项验证，[报告](reports/V39-Z-contract-adopt-save.md)）。独立分支待验收，不合并、发布或覆盖原件。
 
 ---
 
