@@ -1,0 +1,124 @@
+// 真实构建的 /bid/:id；仅虚构项目、模拟 API，不接真实投标平台、不读真实文件。
+const {test} = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs'), path = require('node:path')
+const {chromium} = require('playwright-core')
+const origin = 'https://review-fixture.invalid', routePath = '/bid/demo', dist = path.resolve(__dirname,'../dist')
+const names = {A:'白桦机电', B:'青松设备', C:'云谷工程'}
+const bidder = ([id,name],i) => ({id,name,short:name,code:id,seq:i+1})
+const files = [['T',null,'采购公告与补充说明.pdf'],['F1','A','白桦技术响应.pdf'],['F2','B','青松技术响应.pdf'],['F3','C','云谷资质附件.pdf']]
+  .map(([id,bidder_id,name])=>({id,bidder_id,name,state:'done',ext:'pdf',original_deleted:false,needs_password:false,page_count:12,size_bytes:42,warnings:[]}))
+const ocr = {state:'final',included:{done:2,total:2},version:'1',note:null}
+const p = {id:'demo',title:'循环水泵采购 · 虚构核查示例',stage:'checked',status:'completed_local',opening_date:'2027-06-18',policy:'local_only',
+  category_id:null,folder_id:null,busy:false,invitees:[],limits:{bid_files:20,tender_files:10,file_mb:100,pdf_pages:600,ocr_pages:1000},
+  requirements:{enabled:3,key:2,extract_state:'done'},last_activity_at:'2026-12-10T08:00:00Z',
+  bidders:Object.entries(names).map(bidder),files,check:{state:'done',error:null,ocr:{done:2,total:2},ocr_result:ocr},model:{state:null,error:null,done:0,total:0}}
+const place = (id,page,loc) => ({file_id:id,page,loc,file:files.find(f=>f.id===id).name})
+const dates = {id:'d',kind:'issue',type:'opening_date_conflict',source:'local',bidder_ids:[],level:'hint',article:null,title:'任务开标日与招标原文不一致',
+  rows:[{label:'任务填写的开标日',value:'2027-06-18'},{label:'招标原文的开标日',value:'2027-06-20',places:{tender:[{...place('T',3,'p3'),excerpt:'本项目开标时间为 2027 年 6 月 20 日 09:00。'}]}}]}
+const finding = {id:'item:d',item_id:'d',case_id:null,title:dates.title,kind:'other',level:'hint',category:'项目日期',source:'local',bidder_ids:[],dismissed:false,places:[{bidder_id:'tender',...place('T',3,'p3')}]}
+const pair = (id,ids,priority,title,sides) => ({id,case_id:id,bidder_ids:ids,kind:'clue',level:'hint',source:'local',category:'跨家线索',dismissed:false,
+  title,priority,next_action:'请查看两份材料的编制说明，核对引用来源与编制记录。',evidence:[{title,type:'similar',sides,normal:'可能使用同一厂家提供的技术说明。'}]})
+const facts = [
+  pair('case:AB',['A','B'],'priority','两份技术说明出现同一处非常见笔误',{
+    A:{text:'备用泵启用前应核验入口压差，逐项记录运转参树。',places:[place('F1',5,'a5')]},
+    B:{text:'系统投运时应核验入口压差，逐项记录运转参树。',places:[place('F2',7,'b7')]}}),
+  pair('case:BC',['B','C'],'review','图纸附件中出现相同图片',{B:{places:[place('F2',11,'b11')]},C:{places:[]}})]
+const scans = [{type:'clause',check:'requirements',bidder_id:'B',requirement_id:'r1',text:'核对第 2 条关键条款的响应原文'},
+  {type:'quote',check:'pricing',bidder_id:'C',text:'核对文件中的报价与计量单位'},
+  {type:'low_scan_confidence',bidder_id:null,text:'识读置信度低，核对原件',...place('T',3,'p3')},
+  {type:'low_scan_confidence',bidder_id:'C',text:'识读置信度低，核对原件',...place('F3',11,'c11')}]
+const summary = {state:'complete',counts:{files:4,bidders:3,tender_files:1,bid_files:3},checks:[],manual_actions:scans,scans:{done:2,total:2}}
+function payload() { return {state:'done',ocr_result:ocr,elapsed:{clues:1},items:[dates],steps:[],coverage:[],signing:[],cells:[],pricing:null,
+  requirements:[{id:'r1',seq:2,group:'veto',method:'manual',text:'须提供泵组材质证明。'}],
+  conclusion:{severe:[],hint:[],dismissed:[],bidders:p.bidders.map(b=>({...b,severe:0,hint:1})),findings:[finding,...facts],cases:[],
+    project_summary:summary,bidder_summaries:Object.fromEntries(p.bidders.map(b=>[b.id,{...summary,manual_actions:scans.filter(a=>a.bidder_id===b.id)}])),
+    collusion:{state:'found',coverage:'partial',compared_bidders:3,total_bidders:3,pending_pairs:2,text:'部分材料未完整识读'}}} }
+const images = '<svg xmlns="http://www.w3.org/2000/svg" width="880" height="260"><rect width="880" height="260" fill="white"/><text x="48" y="90" font-size="30">虚构采购材料　／　原件定位示意</text></svg>'
+const capture = async (page,name) => {
+  const dir = process.env.BID_REVIEW_SHOTS
+  if (dir) { fs.mkdirSync(dir,{recursive:true}); await page.evaluate(async()=>{
+    await document.fonts.ready
+    let el=document.getElementById('workspace-title')
+    while (el) { if(el.scrollTop>0) el.scrollTop=0; el=el.parentElement }
+    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))
+  }); await page.screenshot({path:path.join(dir,name+'.png')}) }
+}
+test('两条核查路径：关键原件、低置信折叠、独立证据对及覆盖边界', async () => {
+  const browser = await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true,args:['--no-sandbox','--disable-dev-shm-usage','--disable-background-networking']})
+  const ctx = await browser.newContext({viewport:{width:1440,height:900},serviceWorkers:'block'})
+  const page = await ctx.newPage(), errors=[],seen=[]
+  page.on('pageerror',e=>errors.push(e.message)); page.setDefaultTimeout(8000)
+  let data=payload(), fail=false
+  await ctx.addInitScript(()=>{ if (!localStorage.getItem('si.appearance')) localStorage.setItem('si.appearance',JSON.stringify({shell:'light',fx:'off',fs:'md'})) })
+  await ctx.route('**/*',async r=>{
+    const req=r.request(),u=new URL(req.url())
+    if (u.origin!==origin) return r.abort()
+    if (!u.pathname.startsWith('/api/v1/')) {
+      if (req.resourceType()==='document') return r.fulfill({path:path.join(dist,'index.html')})
+      const f=path.resolve(dist,'.'+decodeURIComponent(u.pathname))
+      return f.startsWith(dist+path.sep)&&fs.existsSync(f)?r.fulfill({path:f}):r.fulfill({status:404})
+    }
+    const sub=u.pathname.slice(7)
+    seen.push(req.method()+' '+sub+u.search)
+    let obj={items:[],total:0,count:0}
+    if (sub==='/auth/me') obj={user:{id:'fixture',username:'fixture',display_name:'李工',roles:[],permissions:['use.bid','use.export'],must_change_password:false},csrf_token:'fixture',alerts:[],version:'fixture'}
+    else if(sub==='/auth/notice') obj={ip:null,at:null}
+    else if(sub==='/bid/folders') obj={folders:[],all:0,unfiled:0}
+    else if(sub===routePath) obj=p
+    else if(sub===routePath+'/check' && fail) return r.fulfill({status:503,contentType:'application/json',body:'{"message":"虚构读取中断"}'})
+    else if(sub===routePath+'/check') obj=data
+    else if(sub===routePath+'/dismissed') { const {key,dismissed}=req.postDataJSON(); data.conclusion.findings=data.conclusion.findings.map(f=>f.id===key?{...f,dismissed}:f); obj=data }
+    else if(sub.includes('/page/')) return r.fulfill({contentType:'image/svg+xml',body:images})
+    return r.fulfill({contentType:'application/json',body:JSON.stringify(obj)})
+  })
+  try {
+    await page.goto(origin+routePath)
+    const desk=page.getByRole('region',{name:'材料桌'})
+    const manual=page.getByRole('region',{name:'人工核对清单'})
+    const cross=page.getByRole('region',{name:'跨家线索清单'})
+    const toCross=page.getByRole('button',{name:/^跨家线索 对照两家材料/})
+    await manual.getByRole('button',{name:/任务开标日与招标原文不一致/}).waitFor()
+    assert.equal(await manual.getByRole('button',{name:/低置信扫描页/}).getAttribute('aria-expanded'),'false')
+    assert.equal(await manual.getByRole('button',{name:/识读置信度低/}).count(),1) // 关键日期所在页不折叠
+    assert.equal(await manual.getByRole('button',{name:/核对第 2 条/}).count(),1)
+    const layout=await page.evaluate(()=>[document.getElementById('material-desk-title').getBoundingClientRect().y,document.getElementById('workspace-title').getBoundingClientRect().y])
+    assert.ok(layout[0]<layout[1]); assert.ok(!/唱标价|建议中标|围标：/.test(await desk.innerText()))
+    await capture(page,'01-manual-light')
+    await page.setViewportSize({width:1366,height:768}); await capture(page,'05-manual-light-1366'); await page.setViewportSize({width:1440,height:900})
+    const source=page.getByRole('region',{name:'证据'}); await source.getByRole('button',{name:'原件页',exact:true}).click()
+    await page.getByRole('dialog',{name:'采购公告与补充说明.pdf · 第 3 页'}).waitFor(); await page.keyboard.press('Escape')
+    assert.ok(seen.some(x=>x.includes('/T/page/3?width=1100&loc=p3')))
+    await manual.getByRole('button',{name:/低置信扫描页/}).click()
+    assert.equal(await manual.getByRole('button',{name:/识读置信度低/}).count(),2)
+    await toCross.click()
+    await cross.getByRole('heading',{name:/白桦机电 与 青松设备/}).waitFor()
+    assert.equal(await cross.getByRole('heading',{name:/白桦机电 与 云谷工程/}).count(),0)
+    assert.match(await cross.innerText(),/仅覆盖部分材料/)
+    assert.equal(await source.getByRole('button',{name:'原件页',exact:true}).count(),2)
+    await capture(page,'02-pairs-light')
+    await source.getByRole('button',{name:'原件页',exact:true}).nth(1).click()
+    await page.getByRole('dialog',{name:'青松技术响应.pdf · 第 7 页'}).waitFor()
+    assert.ok(seen.some(x=>x.includes('/F2/page/7?width=1100&loc=b7'))); await page.keyboard.press('Escape')
+    await cross.getByRole('button',{name:/图纸附件中出现相同图片/}).click()
+    await source.getByText('未记录本方原件位置，请人工核对。').waitFor()
+    await page.getByRole('button',{name:'不是问题',exact:true}).click()
+    await cross.getByRole('button',{name:/已排除 1 项/}).click()
+    await cross.getByRole('button',{name:/图纸附件中出现相同图片/}).click(); await page.getByRole('button',{name:'撤销排除'}).click()
+    await desk.getByRole('button',{name:/^C云谷工程$|^C 云谷工程$/}).click()
+    assert.equal(await cross.getByRole('heading',{name:/白桦机电 与 青松设备/}).count(),0)
+    await desk.getByRole('button',{name:'全项目',exact:true}).click()
+    for (const [state,coverage,text] of [['unknown','unknown','覆盖范围待核实'],['skipped','partial','尚未进行跨家比对'],['none','complete','本次已比对的材料中未列出跨家线索。']]) {
+      data=payload();data.conclusion.findings=[];Object.assign(data.conclusion.collusion,{state,coverage,compared_bidders:state==='skipped'?1:null})
+      await page.reload(); await toCross.click(); await cross.getByText(text,{exact:state!=='skipped'}).waitFor()
+    }
+    data=payload(); fail=true; await page.reload(); await page.getByRole('button',{name:'重新读取',exact:true}).waitFor()
+    fail=false; await page.getByRole('button',{name:'重新读取',exact:true}).click(); await toCross.waitFor()
+    await page.evaluate(()=>localStorage.setItem('si.appearance',JSON.stringify({shell:'night',fx:'lite',fs:'md'})))
+    await page.setViewportSize({width:1366,height:768}); await page.reload(); await toCross.waitFor(); await capture(page,'03-manual-dark')
+    await toCross.click(); await capture(page,'04-pairs-dark')
+    assert.equal(await page.evaluate(()=>document.documentElement.dataset.shell),'night')
+    await page.setViewportSize({width:1024,height:768}); assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+    assert.deepEqual(errors,[])
+  } finally {await ctx.close();await browser.close()}
+})
