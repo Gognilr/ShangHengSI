@@ -69,8 +69,12 @@ def _installed_version(root):
     try:
         current = json.loads((root / "current" / "latest.json").read_bytes())["version"]
     except FileNotFoundError:
-        # 首次使用应用内通道时，保留此前手工发布的正式版本作为基线。
-        current = get_settings().app_version
+        # 手工发布的 Windows 版本可与服务端版本不同。
+        legacy = Path(os.environ.get("DESKTOP_LEGACY_MANIFEST", "/etc/aireview/desktop-downloads/install.json"))
+        try:
+            current = json.loads(legacy.read_bytes())["version"]
+        except (FileNotFoundError, KeyError, TypeError, ValueError):
+            return None
     return current if isinstance(current, str) and re.fullmatch(_VERSION, current) else None
 
 

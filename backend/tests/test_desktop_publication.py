@@ -21,6 +21,10 @@ def test_windows_publication_checks_password_signature_and_replay(env, ops_user,
     public_key.write_bytes(key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
     monkeypatch.setenv("DESKTOP_RELEASE_PUBLIC_KEY", str(public_key))
     monkeypatch.setenv("DESKTOP_PUBLISHED_DIR", str(root))
+    legacy_manifest = tmp_path / "legacy-install.json"
+    legacy_manifest.write_text('{"version":"3.9.0"}', encoding="utf-8")
+    monkeypatch.setenv("DESKTOP_LEGACY_MANIFEST", str(legacy_manifest))
+    assert operator.get("/api/v1/admin/ops/windows-release").json() == {"available": True, "version": "3.9.0"}
     control = "/api/v1/admin/ops/windows-release/authorize"
     native = "/api/v1/client/windows-publication"
     installer = b"MZ synthetic Windows release fixture"
@@ -52,6 +56,7 @@ def test_windows_publication_checks_password_signature_and_replay(env, ops_user,
     assert result.status_code == 201, result.text
     assert (root / "installers" / name).read_bytes() == installer
     assert (root / "current" / "latest.json").read_bytes() == manifest
+    assert operator.get("/api/v1/admin/ops/windows-release").json()["version"] == "9.1.3"
     assert operator.post(native, headers=published, content=installer).status_code == 409
 
 
