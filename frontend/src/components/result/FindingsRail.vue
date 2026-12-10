@@ -19,7 +19,7 @@ import { motionMs, useFx } from '@/utils/motion'
 
 /**
  * 问题栏（V31-U3 3.4～3.6，澄明 8.4 ③；二版 6.8 两个地带）：顶部页签“意见 / 追问”与模型徽标；
- * 青色地带“本机计算 · 结果确定”在上、可折叠（zone = 'local' 为展开）；紫色地带“AI 建议 · 请核实”在下，第一行是等级与处理状态筛选，然后是问题卡片与可折叠的逐条结论。
+ * 青色地带“本机计算 · 结果确定”在上、可折叠（zone = 'local' 为展开）；紫色地带“AI 建议 · 请核实”在下，顶部是等级、处理状态和类别筛选，然后是问题卡片与可折叠的逐条结论。
  */
 export type Zone = 'ai' | 'local' | 'req'
 const props = defineProps<{
@@ -59,7 +59,9 @@ const emit = defineEmits<{
 }>()
 
 const fx = useFx()
-const categoryOptions = toOptions(CATEGORY_OPTIONS)
+const categoryOptions = [{ value: '', label: '全部类别' }, ...toOptions(CATEGORY_OPTIONS)]
+// 空字符串是可用选项“全部”，而不是未选中；键盘也能切回全部。
+const emptyFilterValues = [null, undefined]
 // 增量轮（V35-D-03，diff.md 4.3）：摘要“本轮新增 · 仍存在 · 已解决”可点击筛选；已解决不计入问题数，默认折叠在最后
 const delta = computed(() => props.run?.scope === 'delta')
 const carry = ref<'' | 'new' | 'persists' | 'resolved'>('')
@@ -83,7 +85,7 @@ watch(() => props.run?.id, () => { carry.value = ''; resolvedOpen.value = false 
 const handlingCounts = computed(() => {
   const list = allLive.value.filter(f => (!severity.value || f.severity === severity.value) && (!category.value || f.category === category.value))
   const n = (s: string) => list.filter(f => f.handling_status === s).length
-  return [{ value: '', label: `全部 ${list.length}` }, ...Object.entries(HANDLING_OPTIONS).map(([value, label]) => ({ value, label: `${label} ${n(value)}` }))]
+  return [{ value: '', label: `全部状态 ${list.length}` }, ...Object.entries(HANDLING_OPTIONS).map(([value, label]) => ({ value, label: `${label} ${n(value)}` }))]
 })
 const localCount = ref<number | null>(null)
 // 等级分段（全部 / 高 / 中 / 低，带计数）
@@ -111,7 +113,7 @@ const rail = ref<HTMLElement>()
 let keyBusy = false
 function inField(target: EventTarget | null) {
   const el = target as HTMLElement | null
-  return !!el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) || !!el.closest('.si-segmented, .el-dialog, .el-drawer, .el-message-box, .el-select-dropdown'))
+  return !!el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) || !!el.closest('.si-segmented, .el-select, .el-dialog, .el-drawer, .el-message-box, .el-select-dropdown'))
 }
 function step(delta: number) {
   const list = visible.value
@@ -204,16 +206,21 @@ watch(() => props.selectedId, async (id) => {
       <template v-if="!localOnly">
         <EmptyState v-if="run?.status === 'failed'" title="未取得有效 AI 结论" description="模型审核未完成，请重新审核。本机计算的结果在上方。" />
         <SiZone v-else-if="run" kind="ai" :count="live.length">
-          <template #actions><span class="z-note">按严重程度排列</span></template>
           <div class="z-rows">
-            <div class="sev-switch"><SiSegmented v-model="severity" :options="severityOptions" ariaLabel="按等级筛选" /></div>
+            <div class="filter-row">
+              <SiSegmented v-model="severity" :options="severityOptions" size="small" ariaLabel="按等级筛选" class="sev-switch" />
+              <div class="filter-selects">
+                <el-select v-model="handling" aria-label="按处理状态筛选" :empty-values="emptyFilterValues" size="small" class="filter handling-filter">
+                  <el-option v-for="o in handlingCounts" :key="o.value" :label="o.label" :value="o.value" />
+                </el-select>
+                <el-select v-model="category" aria-label="按类别筛选" :empty-values="emptyFilterValues" size="small" class="filter">
+                  <el-option v-for="o in categoryOptions" :key="o.value" :label="o.label" :value="o.value" />
+                </el-select>
+              </div>
+            </div>
             <div v-if="delta" class="carry-switch" role="group" aria-label="按本轮状态筛选">
               <template v-for="(c, i) in carryCounts" :key="c.value"><span v-if="i" class="dot" aria-hidden="true">·</span>
                 <button type="button" class="carry-btn" :class="[`cb-${c.value}`, { on: carry === c.value }]" :aria-pressed="carry === c.value" @click="pickCarry(c.value)">{{ c.label }} <b class="num">{{ c.n }}</b></button></template>
-            </div>
-            <div class="filter-row">
-              <SiSegmented v-model="handling" :options="handlingCounts" size="small" ariaLabel="按处理状态筛选" />
-              <el-select aria-label="类别" v-model="category" clearable placeholder="类别" size="small" class="filter"><el-option v-for="o in categoryOptions" :key="o.value" :label="o.label" :value="o.value" /></el-select>
             </div>
           </div>
           <TransitionGroup name="si-list" tag="div" class="cards" :appear="stagger">
@@ -263,8 +270,6 @@ watch(() => props.selectedId, async (id) => {
 .loading { padding: 16px; }
 .zone { position: relative; flex: 1; min-height: 0; overflow-y: auto; padding: 12px 16px 16px; display: flex; flex-direction: column; gap: 14px; }
 .zone > .si-zone + .si-zone { margin-top: 0; }
-.sev-switch :deep(.si-segmented) { display: flex; width: 100%; }
-.sev-switch :deep(.si-segmented button) { flex: 1; }
 .calc-h { display: flex; align-items: center; gap: 8px; width: 100%; padding: 10px 12px; border: 0; background: none; color: var(--si-ink-1); font: var(--si-font-label); text-align: left; cursor: pointer; }
 .calc-h:focus-visible { outline: 2px solid var(--si-focus); outline-offset: -2px; border-radius: var(--si-radius-md); }
 .calc-n { margin-left: auto; color: var(--si-ink-3); font: var(--si-font-caption); }
@@ -273,14 +278,17 @@ watch(() => props.selectedId, async (id) => {
 .z-btn { display: inline-flex; align-items: center; gap: 2px; height: 26px; padding: 0 8px; border: 0; border-radius: var(--si-radius-sm); background: transparent; color: var(--si-blue-ink); font: var(--si-font-label-sm); cursor: pointer; }
 .z-btn:hover { background: var(--si-surface-1); }
 .z-btn:focus-visible { outline: 2px solid var(--si-focus); outline-offset: 1px; }
-.z-note { color: var(--si-ink-3); font: var(--si-font-caption); }
 .z-rows { display: flex; flex-direction: column; gap: 10px; margin-bottom: 12px; }
-.filter-row { display: flex; align-items: center; gap: 8px; }
-.filter-row :deep(.si-segmented) { flex: 1; min-width: 0; display: flex; }
-.filter-row :deep(.si-segmented button) { flex: 1; }
+/* 依据问题栏实际可用宽度折行；拖窄栏宽时把两个下拉一起移到下一行。 */
+.filter-row, .filter-selects { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.sev-switch { flex: 1 0 auto; display: flex; }
+.sev-switch :deep(button) { flex: 1; padding-inline: 6px; }
+.filter-selects { flex: 1 0 auto; max-width: 100%; }
+.filter { flex: 1 1 calc(88px * var(--si-fs)); width: 0; min-width: calc(88px * var(--si-fs)); }
+.handling-filter { flex-basis: calc(106px * var(--si-fs)); min-width: calc(106px * var(--si-fs)); }
+.filter :deep(.el-select__wrapper) { padding-inline: 8px; font: var(--si-font-label-sm); }
 .req { border-top: 1px solid var(--si-hair-faint); padding-top: 4px; }
 .req .calc-h { padding: 8px 0; }
-.filter { flex: none; width: 96px; }
 .keys { margin: 4px 0 0; }
 .keys kbd { margin: 0 2px; padding: 0 5px; border: 1px solid var(--si-hair-strong); border-radius: 4px; background: var(--si-surface-2); font: var(--si-font-code-sm); }
 .carry-switch { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }

@@ -27,6 +27,13 @@ const emit = defineEmits<{
 }>()
 
 const f = computed(() => props.finding)
+// 原文定位校验和法规库核实是两件事，不把没有警告误说成法规已核实。
+const citationBadge = computed(() => {
+  const label = citeStatusLabel(f.value.cite_status)
+  if (!f.value.law_unverified) return { label, tone: CITE_TAG[f.value.cite_status] ?? 'info' }
+  const quote = f.value.cite_status === 'unverified' ? '原文引用待核实' : label
+  return { label: `${quote} · 法规库未核实`, tone: 'warning' as const }
+})
 const auth = useAuthStore()
 const sharing = ref(false)
 
@@ -176,8 +183,7 @@ async function copy(text: string) {
       <el-button v-if="f.shared && !f.suggested_text && !f.discussed_text && auth.can('use.review')" text size="small"
         :loading="sharing" @click.stop="changeSharing">撤回沉淀</el-button>
       <div class="badges">
-        <SiBadge :tone="CITE_TAG[f.cite_status] ?? 'info'" plain>{{ citeStatusLabel(f.cite_status) }}</SiBadge>
-        <SiBadge v-if="f.law_unverified" tone="warning" plain>引用未经法规库核实</SiBadge>
+        <SiBadge :tone="citationBadge.tone" plain>{{ citationBadge.label }}</SiBadge>
         <SiBadge v-if="f.source === 'template'" tone="info" plain>范本对照</SiBadge>
         <span class="cat">{{ categoryLabel(f.category) }}</span>
       </div>

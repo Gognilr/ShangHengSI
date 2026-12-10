@@ -44,18 +44,19 @@ const details = computed(() => {
 <template>
   <header class="toolbar">
     <div class="top">
-      <el-button link type="primary" @click="$router.push('/history')">← 历史记录</el-button>
-      <span class="separator" aria-hidden="true"></span>
-      <span class="file-badge">{{ badge }}</span>
-      <div class="file-name" :title="`${mainFile?.original_name ?? task.title}${task.files.length > 1 ? `（另有 ${task.files.length - 1} 个附件）` : ''}`">{{ mainFile?.original_name ?? task.title }}</div>
-      <OriginalBadge v-if="mainFile" :mode="mainFile.storage_mode" />
-      <span v-if="task.files.length > 1" class="hint nowrap attachments">另有 {{ task.files.length - 1 }} 个附件</span>
-      <SiTrip v-if="runStatus || task.status === 'completed_local'" class="trip" :trip="trip" :scale="['done', 'partial'].includes(trip.state) ? 'bar' : 'mini'" :seconds="seconds" />
-      <span v-else-if="!selectedRun" class="hint nowrap">{{ statusLabel(task.status) }}</span>
-      <el-select v-if="rounds.length > 1" :model-value="selectedRun" aria-label="审核轮次" class="round-select" size="small" @update:model-value="emit('selectRun', $event)">
-        <el-option v-for="item in rounds" :key="item.id" :value="item.id" :label="`第 ${item.run_no} 轮`">第 {{ item.run_no }} 轮 · {{ formatDateTime(item.finished_at ?? item.queued_at) }} · {{ runStatusLabel(item.status) }}</el-option>
-      </el-select>
-      <ReceiptStrip v-if="run && task.policy === 'ai'" :run="run" :file-names="task.files.map(f => f.original_name)" />
+      <div class="identity">
+        <el-button link type="primary" @click="$router.push('/history')">← 历史记录</el-button>
+        <span class="file-badge">{{ badge }}</span>
+        <div class="file-name" :title="`${mainFile?.original_name ?? task.title}${task.files.length > 1 ? `（另有 ${task.files.length - 1} 个附件）` : ''}`">{{ mainFile?.original_name ?? task.title }}</div>
+        <OriginalBadge v-if="mainFile" :mode="mainFile.storage_mode" />
+        <span v-if="task.files.length > 1" class="hint nowrap attachments">另有 {{ task.files.length - 1 }} 个附件</span>
+        <SiTrip v-if="runStatus || task.status === 'completed_local'" class="trip" :trip="trip" :scale="['done', 'partial'].includes(trip.state) ? 'bar' : 'mini'" :seconds="seconds" />
+        <span v-else-if="!selectedRun" class="hint nowrap">{{ statusLabel(task.status) }}</span>
+        <el-select v-if="rounds.length > 1" :model-value="selectedRun" aria-label="审核轮次" class="round-select" size="small" @update:model-value="emit('selectRun', $event)">
+          <el-option v-for="item in rounds" :key="item.id" :value="item.id" :label="`第 ${item.run_no} 轮`">第 {{ item.run_no }} 轮 · {{ formatDateTime(item.finished_at ?? item.queued_at) }} · {{ runStatusLabel(item.status) }}</el-option>
+        </el-select>
+        <ReceiptStrip v-if="run && task.policy === 'ai'" :run="run" :file-names="task.files.map(f => f.original_name)" />
+      </div>
       <div class="actions">
         <slot name="before-export" />
         <ExportButton :task="task" :run="run" :export-reason="exportReason" :exporting="exporting" :deleting="deleting" :saved-tick="savedTick"
@@ -77,8 +78,9 @@ const details = computed(() => {
 
 <style scoped>
 .toolbar { flex: none; padding: 6px 0 8px; border-bottom: 1px solid var(--si-hair); }
-.top { display: flex; align-items: center; gap: 10px; min-height: 48px; container: result-toolbar / inline-size; }
-.separator { flex: none; width: 1px; height: 24px; background: var(--si-hair); }
+.top { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; min-height: 48px; container: result-toolbar / inline-size; }
+/* 元数据和操作各自成组；空间不够时整组操作换行，不压扁文件名和回执。 */
+.identity { display: flex; align-items: center; gap: 10px; flex: 1 0 auto; width: min-content; max-width: 100%; }
 .file-badge { flex: none; width: 32px; height: 32px; display: grid; place-items: center; border-radius: var(--si-radius-sm); color: var(--el-color-primary); background: var(--el-color-primary-light-9); font: var(--si-font-label-sm); }
 .file-name { min-width: 120px; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--si-font-h2); }
 .nowrap { white-space: nowrap; }
@@ -86,7 +88,7 @@ const details = computed(() => {
 .round-select { flex: none; width: 112px; }
 /* 工具条较窄时附件数只放在文件名的悬停提示里，保证右侧操作不被挤出 */
 @container result-toolbar (max-width: 1200px) { .attachments { display: none; } }
-.actions { display: flex; align-items: center; gap: 8px; margin: 0 0 0 auto; }
+.actions { flex: none; display: flex; align-items: center; gap: 8px; margin-inline-start: auto; padding-inline-start: 12px; border-inline-start: 1px solid var(--si-hair); }
 .actions :deep(.el-button + .el-button) { margin-left: 0; }
 .details { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--si-ink-3); font: var(--si-font-caption); }
 .warning { color: var(--si-warn-ink); }
