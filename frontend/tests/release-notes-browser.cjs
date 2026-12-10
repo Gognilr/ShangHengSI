@@ -73,6 +73,16 @@ test('首次进入、双端回执、历史和不可打扰场景', async () => {
     await history.scrollIntoViewIfNeeded(); await capture(desktop.page, 'windows-history')
     assert.deepEqual(writes, ['fixture-a']); await desktop.ctx.close()
 
+    // 原界面以桌面布局为主；此浮层必须在窄视口内读完、关闭，不必横向寻找按钮。
+    const narrow = await client({id:'fixture-narrow'})
+    await narrow.page.setViewportSize({width:390,height:844})
+    await narrow.go('/assistant'); await narrow.modal.waitFor()
+    const panel = await narrow.page.locator(".el-dialog:visible").boundingBox(), button = await narrow.modal.getByRole('button',{name:'知道了'}).boundingBox()
+    assert.ok(panel && panel.x >= 15 && panel.x + panel.width <= 375, JSON.stringify(panel))
+    assert.ok(button && button.x >= 0 && button.x + button.width <= 390 && button.y + button.height <= 844)
+    await capture(narrow.page, 'web-narrow-first-open')
+    await narrow.ctx.close()
+
     const b = await client({id:'fixture-b', desktop:true})
     await b.go('/assistant'); await b.modal.waitFor(); await capture(b.page, 'windows-first-open')
     await b.page.keyboard.press('Escape'); await b.modal.waitFor({state:'hidden'})
