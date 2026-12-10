@@ -81,7 +81,7 @@ def test_scanned_result_remains_preliminary_until_recheck_commits(owner, db_sess
     from tests.test_bid_checks import _checked
 
     c, h, _ = owner
-    base, _, _ = _checked(c, h, db_sessionmaker, [("虚构扫描件.pdf", scan_bid("FICTIVE"))])
+    base, _, _ = _checked(c, h, db_sessionmaker, [("虚构扫描件.pdf", scan_bid("FICTIVE"))], legacy_started=True)
     before = c.get(base + "/check").json()
     assert before["ocr_result"]["state"] == "scanning"
     lines = [ocr.OcrLine(text, [100, y, 900, y + 60], .95) for y, text in (

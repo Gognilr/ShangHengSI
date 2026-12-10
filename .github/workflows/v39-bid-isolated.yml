@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 env:
-  CANDIDATE: 'e2370c69128712c93d263c795760dfc0d85c1661'
+  CANDIDATE: '800deafbdf9cd99266393acd60d4d367243c4003'
 jobs:
   postgres-bid-tests:
     runs-on: ubuntu-24.04
@@ -28,7 +28,7 @@ jobs:
           trap 'docker rm -fv "$cid"; docker network rm shsi-bid-net' EXIT
           for i in $(seq 1 45); do docker exec "$cid" pg_isready -h 127.0.0.1 -U postgres >/dev/null && break; sleep 1; done
           docker exec -e PGPASSWORD=synthetic-only "$cid" psql -h 127.0.0.1 -U postgres -XAtqc "SELECT default_version FROM pg_available_extensions WHERE name='vector'" | grep -E '^[0-9]+\.[0-9]+'
-          docker run --rm --network shsi-bid-net -e TEST_DATABASE_URL=postgresql://postgres:synthetic-only@shsi-bid-pg:5432/postgres shsi-bid-test pytest -q tests/test_bid_invitees.py tests/test_bid_projects.py
+          docker run --rm --network shsi-bid-net -e TEST_DATABASE_URL=postgresql://postgres:synthetic-only@shsi-bid-pg:5432/postgres shsi-bid-test pytest -q tests/test_bid_invitees.py tests/test_bid_projects.py tests/test_bid_checks.py::test_scanned_pages_deferred_and_added tests/test_bid_checks.py::test_last_ocr_page_committed_before_first_check_publication tests/test_bid_report.py::test_scanned_result_remains_preliminary_until_recheck_commits
   chromium-bid-workflow:
     runs-on: ubuntu-24.04
     timeout-minutes: 12

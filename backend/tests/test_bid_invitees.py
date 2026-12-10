@@ -3,10 +3,11 @@ import io
 import json
 
 import pytest
+from sqlalchemy import select
 from docx import Document
 from openpyxl import Workbook
 
-from tests.fixtures.bid.samples import BIDDERS, PASSWORD, bid, pdf, tender_with_logo
+from tests.fixtures.bid.samples import BIDDERS, PASSWORD, bid, pdf, scan_bid, tender_with_logo
 from tests.review_support import env  # noqa: F401
 from tests.test_bid_checks import _jobs
 from tests.test_bid_projects import BODY, ROOT, drain, owner  # noqa: F401
@@ -104,14 +105,16 @@ def test_late_roster_populates_opening_desk_without_overwriting_terms(owner, db_
     assert c.post(base + "/confirm", headers=h).status_code == 200
 
     # 报价用的开标一览表不能伪装成受邀名单。
-    wb = Workbook()
-    wb.active.append(["投标单位一览表"])
-    wb.active.append(["投标人名称", "投标报价（元）"])
+    doc = Document()
+    doc.add_paragraph("投标单位一览表")
+    table = doc.add_table(rows=1, cols=2)
+    table.rows[0].cells[0].text, table.rows[0].cells[1].text = "投标人名称", "投标报价（元）"
     for name in BIDDERS:
-        wb.active.append([name, 1000])
+        cells = table.add_row().cells
+        cells[0].text, cells[1].text = name, "1000"
     stream = io.BytesIO()
-    wb.save(stream)
-    assert c.post(base + "/files", headers=h, files={"files": ("虚构开标一览表.xlsx", stream.getvalue())}).status_code == 200
+    doc.save(stream)
+    assert c.post(base + "/files", headers=h, files={"files": ("虚构开标一览表.docx", stream.getvalue())}).status_code == 200
     drain(db_sessionmaker, base)
     assert c.get(base).json()["invitees"] == []
 
@@ -169,5 +172,41 @@ def test_read_failure_preserves_next_step_block_until_successful_retry(owner, db
     assert c.put(f"{base}/files/{fid}/password", headers=h, json={"password": PASSWORD}).status_code == 200
     assert c.post(base + "/check", headers=h).json()["code"] == "PARSING"
     drain(db_sessionmaker, base)
+    assert c.post(base + "/confirm", headers=h).json()["stage"] == "ready"
+    assert c.post(base + "/check", headers=h).json()["stage"] == "checking"
+
+def test_bid_scan_pending_and_failed_do_not_unlock_next_step(owner, db_sessionmaker, monkeypatch):
+    from app.db.models import Job
+    from app.parsing import ocr
+
+    c, h, _ = owner
+    base = _project(c, h, db_sessionmaker, "虚构招标正文.docx", tender_with_logo())
+    assert c.post(base + "/confirm", headers=h).status_code == 200
+    assert c.post(base + "/files", headers=h, data={"groups": json.dumps([BIDDERS[0]])},
+                  files={"files": ("虚构扫描投标文件.pdf", scan_bid("FICTIONAL"))}).status_code == 200
+    drain(db_sessionmaker, base)
+    project = c.get(base).json()
+    assert project["files"][-1]["state"] == "done"
+    assert project["check"]["ocr"] == {"done": 0, "total": 1} and project["check"]["ocr_active"]
+    for path in ("/confirm", "/check"):
+        response = c.post(base + path, headers=h)
+        assert response.status_code == 409 and response.json()["code"] == "OCR_PENDING"
+
+    # 模拟工作队列报告 OCR 已失败，而非捏造文件已读完。
+    with db_sessionmaker() as db:
+        job = db.scalar(select(Job).where(Job.type == "bid", Job.payload["stage"].astext == "ocr",
+                                        Job.payload["task_id"].astext == base.rsplit("/", 1)[-1]))
+        job.status = "failed"
+        db.commit()
+    assert c.get(base).json()["check"]["ocr_active"] is False
+    assert c.post(base + "/check", headers=h).json()["code"] == "OCR_INCOMPLETE"
+
+    assert c.post(base + "/parse", headers=h).status_code == 200
+    drain(db_sessionmaker, base)
+    assert c.post(base + "/check", headers=h).json()["code"] == "OCR_PENDING"
+    monkeypatch.setattr(ocr, "recognize", lambda _img: [ocr.OcrLine("虚构扫描页正文", [100, 100, 900, 160], 0.95)])
+    _jobs(db_sessionmaker, base, "ocr")
+    project = c.get(base).json()
+    assert project["check"]["ocr"] == {"done": 1, "total": 1}
     assert c.post(base + "/confirm", headers=h).json()["stage"] == "ready"
     assert c.post(base + "/check", headers=h).json()["stage"] == "checking"

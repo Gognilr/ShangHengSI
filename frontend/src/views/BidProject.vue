@@ -74,7 +74,7 @@ function accept(data: BidProject) {
   resetTimer()
   // 扫描页延后识别：识别完成前继续轮询，结果随识别补上
   const ocr = data.check?.ocr
-  if (data.busy || data.status === 'parsing' || data.stage === 'checking' || (ocr && ocr.total > ocr.done) || data.check.ocr_result?.state === 'updating')
+  if (data.busy || data.status === 'parsing' || data.stage === 'checking' || (ocr && ocr.total > ocr.done && (data.stage === 'checked' || data.check.ocr_active !== false)) || data.check.ocr_result?.state === 'updating')
     timer = setTimeout(() => void load(false), data.busy || data.status === 'parsing' || data.stage === 'checking' ? 1500 : 5000)
 }
 async function load(initial: boolean) {
@@ -172,6 +172,8 @@ function openPage(fileId: string, n: number, loc?: string | null) { page.value =
 const trip = computed(() => {
   const p = project.value
   if (!p) return null
+  if (!p.busy && p.status === 'draft' && percent.value == null && phase.value === 'materials' && ocrIncomplete.value)
+    return { mod: 'bid' as const, at: 1, state: 'fail' as const, note: '扫描页识别未完成' }
   const reading = p.busy && p.files.length ? { done: p.files.filter(f => f.state !== 'waiting').length, total: p.files.length } : undefined
   return bidTrip({ status: p.status, stage: p.stage, progress: p.check.progress, checkFailed: p.check.state === 'failed',
     upload: percent.value, reading, ocr: p.check.ocr, ocrState: p.check.ocr_result?.state, hasMaterials: !!tenderKey.value,
@@ -226,11 +228,19 @@ async function setPassword(fid: string, password: string) {
 // 服务器完成文件读取和名单更新前，条款清单和开始检查都不能推进。
 const materialsReading = computed(() => !!project.value && (
   project.value.busy || project.value.status === 'parsing' || project.value.files.some(f => f.state === 'waiting')))
+const ocrPending = computed(() => {
+  const ocr = project.value?.check.ocr
+  return !!ocr && ocr.done < ocr.total
+})
+const ocrIncomplete = computed(() => ocrPending.value && project.value?.check.ocr_active === false)
 const confirmBlock = computed(() => {
   if (statusUnknown.value) return '正在重新核对材料状态'
   if (!tenderFiles.value.length) return '先加入招标文件'
   if (materialsReading.value) return '文件还在读取，完成后才能确认清单'
   if (tenderFiles.value.some(f => f.state === 'failed')) return '有招标文件读取失败，请先重试或移除'
+  if (bidFiles.value.some(f => f.state === 'failed')) return '有投标文件读取失败，请先重试或移除'
+  if (ocrIncomplete.value) return '扫描页识别未完成，请重新读取或移除该文件'
+  if (ocrPending.value) return '扫描页还在识别，完成后才能继续'
   return ''
 })
 const checkBlock = computed(() => {
@@ -239,7 +249,6 @@ const checkBlock = computed(() => {
   if (confirmBlock.value) return confirmBlock.value
   if (p.stage !== 'ready') return '先核对并确认招标文件的条款'
   if (p.requirements.extract_state === 'redacting' || p.requirements.extract_state === 'extracting') return '条款还在处理中'
-  if (bidFiles.value.some(f => f.state === 'failed')) return '有投标文件读取失败，请先重试或移除'
   if (!bidFiles.value.some(f => f.state === 'done')) return '再加入投标文件'
   return ''
 })
@@ -488,7 +497,7 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
           <span v-if="conclusion" class="desk-help">点投标人卡片只看这一家，再点取消</span>
         </header>
         <div class="bidders si-stagger" :class="{ lone: !project.bidders.length && !waiting.length, dim: !!selected }">
-          <BidderTile v-for="b in project.bidders" :key="b.id" :bidder="b" :files="filesOf(b.id)" :busy="project.busy" :phase="phase" :disabled="blocked"
+          <BidderTile v-for="b in project.bidders" :key="b.id" :bidder="b" :files="filesOf(b.id)" :busy="project.busy" :ocr-incomplete="phase === 'materials' && ocrIncomplete" :phase="phase" :disabled="blocked"
             :severe="conclusion ? counts[b.id]?.severe : undefined" :hint="conclusion ? counts[b.id]?.hint : undefined" :covered="conclusion?.bidder_summaries[b.id]?.counts?.files"
             :preliminary="preliminary" :selected="selected === b.id" :price="check?.pricing?.bidders[b.id]"
             @open="bidderOpen = b.id" @select="selectBidder(b.id)" @drop="e => drop(e, b.id)" />
