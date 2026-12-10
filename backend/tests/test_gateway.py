@@ -19,9 +19,10 @@ from app.llm import gateway, usage
 from app.llm.gateway import GatewayError
 from app.security import crypto
 from tests.mock_llm import build_content, mock_transport
+from tests.review_dispatch_scope import scoped_call
 
 def call_model(db, **kwargs):
-    return gateway.call_model(db, model_id=db.scalar(select(LlmModel.id)), **kwargs)
+    return scoped_call(db, model_id=db.scalar(select(LlmModel.id)), **kwargs)
 
 
 def test_connection(db, user_id):

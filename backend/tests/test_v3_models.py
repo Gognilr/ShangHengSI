@@ -11,6 +11,7 @@ from app.db.models import LlmCall
 from app.llm import gateway, usage
 from app.security import crypto
 from app.admin.settings_store import set_setting
+from tests.review_dispatch_scope import scoped_call
 
 
 @pytest.fixture
@@ -47,14 +48,14 @@ def test_selected_model_and_recheck(models, db_sessionmaker, monkeypatch):
     requests = install(monkeypatch)
     with db_sessionmaker() as db:
         for model in models:
-            gateway.call_model(db, model_id=model.id, purpose="review", messages=[{"role": "user", "content": "普通问题"}])
+            scoped_call(db, model_id=model.id, purpose="review", messages=[{"role": "user", "content": "普通问题"}])
         rows = list(db.scalars(select(LlmCall).order_by(LlmCall.id)))
         assert [row.model_id for row in rows] == [m.id for m in models]
         models[1] = db.get(type(models[1]), models[1].id)
         models[1].monthly_call_cap = 0
         db.commit()
         with pytest.raises(gateway.GatewayError, match="出口复检"):
-            gateway.call_model(db, model_id=models[1].id, purpose="review", messages=[{"role": "user", "content": "电话 13800138000"}])
+            scoped_call(db, model_id=models[1].id, purpose="review", messages=[{"role": "user", "content": "电话 13800138000"}])
         blocked = db.scalars(select(LlmCall).order_by(LlmCall.id)).all()[-1]
         assert blocked.model_id == models[1].id and blocked.request_text is None
     assert len(requests) == 2
@@ -71,7 +72,7 @@ def test_model_monthly_cap_and_shared_daily_cap(models, db_sessionmaker, make_us
         set_setting(db, "model.user_daily_cap", 2, None)
         db.commit()
         def send(model):
-            return gateway.call_model(db, model_id=model.id, purpose="review", user_id=user.id,
+            return scoped_call(db, model_id=model.id, purpose="review", user_id=user.id,
                                       messages=[{"role": "user", "content": "问题"}])
         send(models[0])
         with pytest.raises(gateway.GatewayError) as caught:

@@ -3,7 +3,6 @@ import json
 import os
 import uuid
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -11,7 +10,7 @@ from sqlalchemy import func, select
 
 from app.admin import settings_store
 from app.config import get_settings
-from app.db.models import DocNode, LlmCall, Task, TaskFile
+from app.db.models import DocNode, LlmCall, ReviewRun, Task, TaskFile
 from app.llm import gateway
 from app.parsing.docx import parse_docx
 from app.redaction import outbound
@@ -30,6 +29,7 @@ from app.review.validate import (
     validate_output,
 )
 from app.security import crypto
+from tests.review_dispatch_scope import active_scope
 from tests.mock_llm import MODES, build_content, mock_transport
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "docx"
@@ -311,19 +311,21 @@ def configured(tmp_path, monkeypatch, db_sessionmaker, make_user):
                            clause_no=n.clause_no, text_enc=crypto.encrypt_text(n.text), redacted_text=n.redacted_text))
         db.commit()
         ctx.task = task
-    yield user, ctx
+        scope = active_scope(db, model_id=1, task_id=task.id, user_id=user.id)
+        run = db.get(ReviewRun, scope["run_id"])
+    yield user, ctx, run
     get_settings.cache_clear()
     crypto.get_master_key.cache_clear()
 
 
 def test_review_once_retries_once_on_bad_output(configured, db_sessionmaker, monkeypatch):
-    user, ctx = configured
+    user, ctx, run = configured
     requests = []
     monkeypatch.setattr(gateway, "TRANSPORT", mock_transport(["non_json", "normal"], requests))
-    run = SimpleNamespace(id=uuid.uuid4(), model_id=1)
     with db_sessionmaker() as db:
         v = review_once(db, ctx, run=run, user_id=user.id)
         rows = list(db.scalars(select(LlmCall).order_by(LlmCall.id)))
+        assert db.get(ReviewRun, run.id).receipt["dispatches"] == 2
     assert len(v.requirement_results) == len(ctx.requirements) and v.findings[0].cite_status == "verified"
     assert v.findings[0].quote_snapshot == "国际销售合同"
     assert [r.status for r in rows] == ["sent", "sent"] and v.llm_call_ids == [r.id for r in rows]
@@ -334,11 +336,11 @@ def test_review_once_retries_once_on_bad_output(configured, db_sessionmaker, mon
 
 
 def test_review_once_fails_after_second_bad_output(configured, db_sessionmaker, monkeypatch):
-    user, ctx = configured
+    user, ctx, run = configured
     monkeypatch.setattr(gateway, "TRANSPORT", mock_transport("non_json"))
     with db_sessionmaker() as db:
         with pytest.raises(OutputError) as exc:
-            review_once(db, ctx, run=SimpleNamespace(id=uuid.uuid4(), model_id=1), user_id=user.id)
+            review_once(db, ctx, run=run, user_id=user.id)
         assert db.scalar(select(func.count()).select_from(LlmCall)) == 2
     assert len(exc.value.llm_call_ids) == 2 and exc.value.tokens_in > 0
 

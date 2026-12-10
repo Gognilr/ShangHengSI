@@ -8,6 +8,7 @@ from sqlalchemy import select
 from app.db.models import LlmCall
 from app.llm import gateway
 from tests.test_v3_models import models
+from tests.review_dispatch_scope import scoped_call
 
 
 @pytest.fixture
@@ -166,7 +167,7 @@ def test_review_streams_through_call_model(env, db_sessionmaker, monkeypatch):
     requests = transport(monkeypatch, ("{\"a\":", "1}"))
     seen = []
     with db_sessionmaker() as db:
-        result = gateway.call_model(db, model_id=1, purpose="review", messages=[{"role": "user", "content": "普通问题"}],
+        result = scoped_call(db, model_id=1, purpose="review", messages=[{"role": "user", "content": "普通问题"}],
                                     on_delta=seen.append)
         row = db.scalar(select(LlmCall))
         assert (row.status, row.response_text, row.tokens_in, row.tokens_out) == ("sent", '{"a":1}', 12, 7)
@@ -176,6 +177,6 @@ def test_review_streams_through_call_model(env, db_sessionmaker, monkeypatch):
         "choices": [{"message": {"content": "整段"}}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})))
     seen.clear()
     with db_sessionmaker() as db:
-        assert gateway.call_model(db, model_id=2, purpose="review", messages=[{"role": "user", "content": "问题"}],
+        assert scoped_call(db, model_id=2, purpose="review", messages=[{"role": "user", "content": "问题"}],
                                   on_delta=seen.append).content == "整段"
     assert seen == [2]

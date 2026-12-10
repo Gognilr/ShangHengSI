@@ -579,7 +579,7 @@ class FindingStream:
 
 def review_once(db: Session, ctx: ReviewContext, *, run: ReviewRun, user_id: uuid.UUID,
                 chunk: Chunk | None = None, nodes: dict[str, DocNodeView] | None = None, on_send=None,
-                on_delta=None, on_finding=None, on_reset=None) -> ValidatedReview:
+                on_delta=None, on_finding=None, on_reset=None, on_admitted=None) -> ValidatedReview:
     """调用模型并校验；输出无法解析或不符合结构时重试 1 次，仍失败抛出 OutputError。网关错误（GatewayError）原样抛出。
 
     chunk 为分段审核的一段（只有 1 段时传 None，消息与 M2 相同）；nodes 可由调用方预先加载，分段时各段共用。
@@ -613,7 +613,8 @@ def review_once(db: Session, ctx: ReviewContext, *, run: ReviewRun, user_id: uui
     for attempt in range(2):
         stream_args = {"on_content": feed_stream, "on_attempt": reset_stream} if on_finding is not None else {}
         result = call_model(db, model_id=run.model_id, purpose="review", messages=messages, user_id=user_id, task_id=ctx.task.id,
-                            task_title=ctx.task.title, run_id=run.id, on_send=on_send, on_delta=on_delta, **stream_args)
+                            task_title=ctx.task.title, run_id=run.id, on_send=on_send, on_delta=on_delta,
+                            on_admitted=on_admitted, **stream_args)
         tokens_in += result.tokens_in
         tokens_out += result.tokens_out
         call_ids.append(result.llm_call_id)

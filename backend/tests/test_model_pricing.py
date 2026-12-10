@@ -10,6 +10,7 @@ from sqlalchemy import select
 from app.db.models import LlmCall, LlmModel
 from app.llm import balance, gateway, pricing
 from tests.test_gateway import API_KEY, BASE_URL, gw  # noqa: F401
+from tests.review_dispatch_scope import scoped_call
 
 PRICES = """
 version: "test-1"
@@ -86,12 +87,12 @@ def test_gateway_records_cached_tokens_and_cost(gw, prices, db_sessionmaker, mon
     monkeypatch.setattr(gateway, "utcnow", lambda: PEAK)
     with db_sessionmaker() as db:
         mid = db.scalar(select(LlmModel.id))
-        gateway.call_model(db, model_id=mid, purpose="review", messages=MESSAGES)
-        gateway.call_model(db, model_id=mid, purpose="review", messages=MESSAGES, on_delta=lambda _n: None)
+        scoped_call(db, model_id=mid, purpose="review", messages=MESSAGES)
+        scoped_call(db, model_id=mid, purpose="review", messages=MESSAGES, on_delta=lambda _n: None)
         gateway.stream_model(db, model_id=mid, purpose="assist", messages=MESSAGES, on_delta=lambda _t: True)
         db.get(LlmModel, mid).model_name = "other-model"
         db.commit()
-        gateway.call_model(db, model_id=mid, purpose="review", messages=MESSAGES)
+        scoped_call(db, model_id=mid, purpose="review", messages=MESSAGES)
         rows = [(r.tokens_in, r.tokens_cached, r.tokens_out, r.cost)
                 for r in db.scalars(select(LlmCall).order_by(LlmCall.id))]
     assert rows == [(1000, 600, 10, Decimal("0.000904")), (1000, 800, 10, Decimal("0.000512")),

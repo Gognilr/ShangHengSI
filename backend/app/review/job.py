@@ -519,10 +519,13 @@ def _send_chunks(db: Session, run_id: uuid.UUID, prepared: list[tuple[Chunk, Rev
                                              "received": sum(received.values())}}
             s.commit()
 
+    def check_stop() -> None:
+        if stop.is_set():
+            raise GatewayError("OUTBOUND_STOPPED", "同轮其他请求已拦截，本请求未发送")
+
     def mark_sent(index: int) -> None:
+        # 已准入的一次尝试不再撤回：此处仅更新进度，不作为送达证明。
         with lock:
-            if stop.is_set():
-                raise GatewayError("OUTBOUND_STOPPED", "同轮其他请求已拦截，本请求未发送")
             if index not in sent:
                 sent.add(index)
                 write_progress()
@@ -574,7 +577,7 @@ def _send_chunks(db: Session, run_id: uuid.UUID, prepared: list[tuple[Chunk, Rev
             try:
                 with usage.review_round(run_id):
                     review = review_once(s, snapshot, run=row, user_id=row.created_by, chunk=part, nodes=nodes,
-                                         on_send=lambda: mark_sent(chunk.index),
+                                         on_send=check_stop, on_admitted=lambda: mark_sent(chunk.index),
                                          on_delta=lambda n: mark_received(chunk.index, n),
                                          on_finding=save_finding, on_reset=reset_findings)
                 outcome = ChunkOutcome(chunk, review)
@@ -584,7 +587,7 @@ def _send_chunks(db: Session, run_id: uuid.UUID, prepared: list[tuple[Chunk, Rev
                         stop.set()
                         blocked.append((chunk.index, exc))
                 reset_findings()
-                if exc.code == "BLOCKED":
+                if exc.code in ("BLOCKED", "TASK_NOT_ACTIVE", "REVIEW_NOT_ACTIVE"):
                     return None
                 outcome = ChunkOutcome(chunk, None, str(exc))
             except OutputError as exc:
@@ -616,6 +619,7 @@ def _update_receipt(db: Session, run_id: uuid.UUID) -> None:
     run = db.scalar(select(ReviewRun).where(ReviewRun.id == run_id).with_for_update()
                     .execution_options(populate_existing=True))
     if run is None or run.receipt is None:
+        db.rollback()  # 未建回执的旧轮也须先释放行锁，再由独立会话更新进度。
         return
     rows = list(db.scalars(select(LlmCall).where(LlmCall.run_id == run_id, LlmCall.task_id == run.task_id,
                            LlmCall.user_id == run.created_by, LlmCall.purpose == 'review')

@@ -23,10 +23,10 @@ from decimal import Decimal
 from urllib.parse import urlsplit
 
 import httpx
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.db.models import LlmCall, LlmModel, Task
+from app.db.models import LlmCall, LlmModel, ReviewRun, Task
 from app.db.base import utcnow
 from app.llm import pricing, usage
 from app.redaction.recheck import BlockReason, recheck, recheck_context
@@ -174,16 +174,42 @@ class _Recorder:
             return row.id
 
 
-def _mark_review_dispatch(db: Session, run_id: uuid.UUID, task_id: uuid.UUID, user_id: uuid.UUID) -> None:
-    """网络调用前独立提交尝试次数；未取得确认不是未外发。只记当前审核轮，不接触消息内容。"""
-    with Session(bind=db.get_bind()) as audit_db:
-        # 原子递增以兼容并发分段、格式纠正及网络重试。旧轮不补写；零记录不作为未外发的证明。
-        audit_db.execute(text("""
-            UPDATE review_runs SET receipt = jsonb_set(receipt, '{dispatches}',
-                to_jsonb((receipt->>'dispatches')::integer + 1))
-            WHERE id = :rid AND task_id = :tid AND created_by = :uid AND receipt ? 'dispatches'
-        """), {"rid": run_id, "tid": task_id, "uid": user_id})
-        audit_db.commit()
+def _admit_review_dispatch(db: Session, *, run_id: uuid.UUID | None, task_id: uuid.UUID | None,
+                           user_id: uuid.UUID | None, model_id: int | None) -> None:
+    """每一次审核发送的准入点是此独立事务提交，不是打开网络连接或对方确认收到。
+
+    先锁任务、再锁轮次，使删除、策略/状态变更与准入有明确先后。提交后不持锁等待网络；
+    已获准的一次尝试不能事后撤回，后续尝试（含重试、分段）必须重新取得准入。
+    """
+    inactive = "审核任务或轮次已失效，未发起本次模型调用"
+    if run_id is None or task_id is None or user_id is None:
+        raise GatewayError("REVIEW_NOT_ACTIVE", inactive)
+    with Session(bind=db.get_bind()) as audit, audit.begin():
+        task = audit.execute(select(Task.kind, Task.purpose, Task.policy, Task.status, Task.latest_run_id,
+                                    Task.material_version).where(Task.id == task_id, Task.owner_id == user_id)
+                             .with_for_update(read=True)).one_or_none()
+        if task is None:
+            raise GatewayError("REVIEW_NOT_ACTIVE", inactive)
+        if task.policy != "ai":
+            raise GatewayError("BLOCKED", "当前任务禁止外发，未发起本次模型调用")
+        reviewing = ((task.kind == "review" and task.status == "reviewing")
+                     or (task.kind == "assistant" and task.purpose == "chat"
+                         and task.status in ("active", "awaiting_confirm")))
+        if not reviewing or task.latest_run_id != run_id:
+            raise GatewayError("REVIEW_NOT_ACTIVE", inactive)
+        run = audit.scalar(select(ReviewRun).where(ReviewRun.id == run_id, ReviewRun.task_id == task_id,
+                           ReviewRun.created_by == user_id, ReviewRun.status == "running").with_for_update())
+        if (run is None or (run.model_id is not None and run.model_id != model_id)
+                or (run.material_version is not None and run.material_version != task.material_version)):
+            raise GatewayError("REVIEW_NOT_ACTIVE", inactive)
+        # 没有计数器的旧轮同样需通过身份/状态校验；不得凭空补写旧回执。
+        if run.receipt is not None and not isinstance(run.receipt, dict):
+            raise GatewayError("REVIEW_NOT_ACTIVE", inactive)
+        if run.receipt is not None and "dispatches" in run.receipt:
+            count = run.receipt["dispatches"]
+            if type(count) is not int or count < 0:
+                raise GatewayError("REVIEW_NOT_ACTIVE", inactive)
+            run.receipt = {**run.receipt, "dispatches": count + 1}
 
 
 def _build_body(cfg: _Config, messages: list[dict], json_mode: bool) -> dict:
@@ -218,28 +244,38 @@ def call_model(db: Session, *, model_id: int, purpose: str, messages: list[dict]
                user_id: uuid.UUID | None = None, task_id: uuid.UUID | None = None,
                task_title: str | None = None, run_id: uuid.UUID | None = None,
                json_mode: bool | None = None, timeout_s: float | None = None,
-               retry: bool = True, on_send=None, on_delta=None, on_content=None, on_attempt=None) -> ModelResult:
-    """on_send：出口复检通过、即将发出时调用（审核中进度用，V31-U5F-01），不改变检查顺序。
+               retry: bool = True, on_send=None, on_delta=None, on_content=None, on_attempt=None,
+               on_admitted=None) -> ModelResult:
+    """on_send：审核每次尝试前检查分段停止信号；on_admitted：本次调用首次获准后才更新审核进度。
     on_delta：给出时流式接收回复，以本次尝试累计收到的字数回调（审核中“已收到约 n 字”，V31-U5F-03）；
     上限检查、出口复检、记录与重试和非流式完全相同。"""
     return _call_config(db, cfg=load_model(db, model_id), purpose=purpose, messages=messages,
                         user_id=user_id, task_id=task_id, task_title=task_title, run_id=run_id,
                         json_mode=json_mode, timeout_s=timeout_s, retry=retry,
-                        on_send=on_send, on_delta=on_delta, on_content=on_content, on_attempt=on_attempt)
+                        on_send=on_send, on_delta=on_delta, on_content=on_content, on_attempt=on_attempt,
+                        on_admitted=on_admitted)
 
 
-def _refuse_local_only(db: Session, task_id: uuid.UUID | None) -> None:
+def _refuse_local_only(db: Session, task_id: uuid.UUID | None, user_id: uuid.UUID | None) -> None:
     """外发策略为不外发的任务一律不调用模型，不论用途（V31Q-114：原先只在助手用途检查，审核与追问靠调用方）。"""
     # worker 会话可能保留旧 Task，直接查询策略列以获取当前已提交值。
-    if task_id is not None and db.scalar(select(Task.policy).where(Task.id == task_id)) == "local_only":
-        raise GatewayError("BLOCKED")
+    if task_id is None:
+        return  # 没有任务上下文的连接测试不要求任务。
+    query = select(Task.policy).where(Task.id == task_id)
+    if user_id is not None:
+        query = query.where(Task.owner_id == user_id)
+    policy = db.scalar(query)
+    if policy is None:
+        raise GatewayError("TASK_NOT_ACTIVE", "任务不存在或不可访问，未发起本次模型调用")
+    if policy != "ai":
+        raise GatewayError("BLOCKED", "当前任务禁止外发，未发起本次模型调用")
 
 
 def precheck(db: Session, *, model_id: int, purpose: str, messages: list[dict], user_id: uuid.UUID | None = None,
              task_id: uuid.UUID | None = None, task_title: str | None = None, run_id: uuid.UUID | None = None) -> None:
     """只做出口复检、不发送：分段审核在发出任何一段之前先查全部分段，任一段命中即整轮不发（V31-U5F-01）。
     拦截与网关发送前的复检相同：记一条 blocked 的 llm_calls 并抛出 GatewayError("BLOCKED")。真正发送时网关仍会再复检。"""
-    _refuse_local_only(db, task_id)
+    _refuse_local_only(db, task_id, user_id)
     cfg = load_model(db, model_id)
     ctx = recheck_context(db, task_id)
     reasons = recheck("\n".join(m["content"] for m in messages), real_values=ctx.real_values, terms=ctx.terms,
@@ -276,6 +312,7 @@ def _call_config(
     on_delta=None,
     on_content=None,
     on_attempt=None,
+    on_admitted=None,
 ) -> ModelResult:
     """调用模型。成功返回 ModelResult；失败抛出 GatewayError（code 见 MESSAGES）。
 
@@ -283,7 +320,7 @@ def _call_config(
     """
     if purpose not in ("review", "chat", "test", "assist", "bid"):
         raise ValueError("purpose")
-    _refuse_local_only(db, task_id)
+    _refuse_local_only(db, task_id, user_id)
     if purpose == "assist":
         retry = False  # 比价由用户手动重试，不能因 JSON 对齐失败或网络错误重复计费。
     if not all(isinstance(m.get("content"), str) and isinstance(m.get("role"), str) for m in messages):
@@ -327,11 +364,13 @@ def _call_config(
             time.sleep(RETRY_DELAYS[attempt - 1])
         if on_attempt is not None:
             on_attempt()
-        _refuse_local_only(db, task_id)
-        if attempt == 0 and on_send is not None:
+        _refuse_local_only(db, task_id, user_id)
+        if on_send is not None and (attempt == 0 or purpose == "review"):
             on_send()
-        if purpose == "review" and run_id is not None and task_id is not None and user_id is not None:
-            _mark_review_dispatch(db, run_id, task_id, user_id)
+        if purpose == "review":
+            _admit_review_dispatch(db, run_id=run_id, task_id=task_id, user_id=user_id, model_id=cfg.id)
+        if attempt == 0 and on_admitted is not None:
+            on_admitted()
         started = time.monotonic()
         outcome = _send_once(cfg, url, headers, request_text, on_delta, on_content) if on_content is not None else _send_once(cfg, url, headers, request_text, on_delta)
         duration = int((time.monotonic() - started) * 1000)
@@ -535,7 +574,7 @@ def stream_model(db: Session, *, model_id: int, purpose: str, messages: list[dic
         raise ValueError("purpose")
     if not messages or not all(isinstance(m.get("content"), str) and m.get("role") in ("system", "user", "assistant") for m in messages):
         raise ValueError("messages")
-    _refuse_local_only(db, task_id)
+    _refuse_local_only(db, task_id, user_id)
     cfg = load_model(db, model_id)
     if not (cfg.base_url and cfg.api_key and cfg.name):
         raise GatewayError("NOT_CONFIGURED")
@@ -590,7 +629,7 @@ def stream_model(db: Session, *, model_id: int, purpose: str, messages: list[dic
     error = None
     deadline_hit = threading.Event()
     deadline_timer = None
-    _refuse_local_only(db, task_id)
+    _refuse_local_only(db, task_id, user_id)
     try:
         with httpx.Client(timeout=min(cfg.timeout_s, STREAM_TOTAL_SECONDS), transport=TRANSPORT, trust_env=False,
                           follow_redirects=False) as client:
