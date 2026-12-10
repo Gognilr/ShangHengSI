@@ -23,7 +23,7 @@ from decimal import Decimal
 from urllib.parse import urlsplit
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.db.models import LlmCall, LlmModel, Task
@@ -174,6 +174,18 @@ class _Recorder:
             return row.id
 
 
+def _mark_review_dispatch(db: Session, run_id: uuid.UUID, task_id: uuid.UUID, user_id: uuid.UUID) -> None:
+    """网络调用前独立提交尝试次数；未取得确认不是未外发。只记当前审核轮，不接触消息内容。"""
+    with Session(bind=db.get_bind()) as audit_db:
+        # 原子递增以兼容并发分段、格式纠正及网络重试。旧轮不补写；零记录不作为未外发的证明。
+        audit_db.execute(text("""
+            UPDATE review_runs SET receipt = jsonb_set(receipt, '{dispatches}',
+                to_jsonb((receipt->>'dispatches')::integer + 1))
+            WHERE id = :rid AND task_id = :tid AND created_by = :uid AND receipt ? 'dispatches'
+        """), {"rid": run_id, "tid": task_id, "uid": user_id})
+        audit_db.commit()
+
+
 def _build_body(cfg: _Config, messages: list[dict], json_mode: bool) -> dict:
     body: dict = {"model": cfg.name, "messages": messages, "temperature": cfg.temperature,
                   "max_tokens": cfg.max_tokens}
@@ -318,6 +330,8 @@ def _call_config(
         _refuse_local_only(db, task_id)
         if attempt == 0 and on_send is not None:
             on_send()
+        if purpose == "review" and run_id is not None and task_id is not None and user_id is not None:
+            _mark_review_dispatch(db, run_id, task_id, user_id)
         started = time.monotonic()
         outcome = _send_once(cfg, url, headers, request_text, on_delta, on_content) if on_content is not None else _send_once(cfg, url, headers, request_text, on_delta)
         duration = int((time.monotonic() - started) * 1000)

@@ -149,7 +149,16 @@ class Progress(BaseModel):
     received: int = 0  # 已流式收到的回复字数，各段合计（V31-U5F-03）
 
 
+class ReviewFlow(BaseModel):
+    # 仅所选审核轮次，不含独立的会话、追问、导出或其他轮次。
+    state: Literal["confirmed", "unconfirmed", "blocked", "no_record", "legacy_unknown"]
+    confirmed: int
+    unconfirmed: int
+    blocked: int
+
+
 class RunDetail(BaseModel):
+    flow: ReviewFlow | None = None
     receipt: dict | None = None
     restore_stats: dict[str, int] = {}
     template: dict | None = None
@@ -576,11 +585,26 @@ def _receipt(db, task, model_label, file_ids=None):
                 kept=sum(v['kept_by'] is not None for v in suspect_views(db, task)),
                 date_shifted=load_date_pairs(db, task.id) is not None,
                 ratios_sent=False, files=len(files), not_sent=not_sent,
-                sent_at=None, calls=0, chars=0, rechecks=0, blocked=0)
+                sent_at=None, calls=0, chars=0, rechecks=0, blocked=0, dispatches=0)
+
+
+def review_flow(db: DbSession, run: ReviewRun) -> ReviewFlow:
+    """只投影网关计数，不取正文。送达以成功回复为证据，发送前登记、超时和错误均不证明送达。"""
+    rows = dict(db.execute(select(LlmCall.status, func.count()).where(
+        LlmCall.run_id == run.id, LlmCall.task_id == run.task_id, LlmCall.user_id == run.created_by,
+        LlmCall.purpose == "review").group_by(LlmCall.status)).all())
+    receipt = run.receipt or {}
+    confirmed = max(rows.get("sent", 0), receipt.get("calls", 0))
+    blocked = max(rows.get("blocked", 0), receipt.get("blocked", 0))
+    unconfirmed = max(rows.get("error", 0), receipt.get("dispatches", 0) - confirmed)
+    state = ("unconfirmed" if unconfirmed else "confirmed" if confirmed else "blocked" if blocked
+             else "no_record" if "dispatches" in receipt else "legacy_unknown")
+    return ReviewFlow(state=state, confirmed=confirmed, unconfirmed=unconfirmed, blocked=blocked)
 
 
 def sent_text(db, run, user, ip):
-    rows = list(db.scalars(select(LlmCall).where(LlmCall.run_id == run.id, LlmCall.status == 'sent')
+    rows = list(db.scalars(select(LlmCall).where(LlmCall.run_id == run.id, LlmCall.task_id == run.task_id,
+                           LlmCall.user_id == run.created_by, LlmCall.purpose == 'review', LlmCall.status == 'sent')
                            .order_by(LlmCall.created_at, LlmCall.id)))
     audit.record(db, 'view_sent', user_id=user.id, target_type='run', target_id=str(run.id), ip=ip)
     db.commit()

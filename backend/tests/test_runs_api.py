@@ -557,8 +557,13 @@ def test_receipt_and_actual_sent_text(db_sessionmaker, alice, ready_task, llm, m
                          '文件中有 3 个图片或嵌入对象未参与 AI 审核；如有扫描附件，请另存为 PDF 或图片一并上传']
         db.commit()
     rid = post_run(c, h, task.id).json()['id']
+    response = lambda: c.get(f'{API_PREFIX}/runs/{rid}').json()
+    assert response()['flow']['state'] == 'no_record'
     execute(db_sessionmaker, rid)
-    receipt = c.get(f'{API_PREFIX}/runs/{rid}').json()['receipt']
+    detail = response()
+    receipt = detail['receipt']
+    assert detail['flow'] == dict(state='confirmed', confirmed=len(requests), unconfirmed=0, blocked=0)
+    assert receipt['dispatches'] == len(requests)
     assert receipt['protected_total'] == sum(receipt['protected'].values()) > 0
     assert receipt['calls'] == receipt['rechecks'] == len(requests) >= 1
     assert receipt['blocked'] == 0 and receipt['sent_at']
@@ -580,6 +585,7 @@ def test_receipt_and_actual_sent_text(db_sessionmaker, alice, ready_task, llm, m
         assert recheck(item['text'], real_values=record.real_values, terms=record.terms) == []
     make_user('bob')
     other, _ = login('bob')
+    assert other.get(f'{API_PREFIX}/runs/{rid}').status_code == 404
     assert other.get(f'{API_PREFIX}/runs/{rid}/sent').status_code == 404
     with db_sessionmaker() as db:
         assert db.scalar(select(func.count()).select_from(AuditLog).where(AuditLog.action == 'view_sent')) == 1
@@ -588,6 +594,36 @@ def test_receipt_and_actual_sent_text(db_sessionmaker, alice, ready_task, llm, m
         db.commit()
     assert c.get(f'{API_PREFIX}/runs/{rid}/sent').json() == {'available': False}
     assert c.get(f'{API_PREFIX}/runs/{rid}').json()['receipt'] is None
+
+
+def test_flow_receipt_timeout_and_history(db_sessionmaker, alice, ready_task, llm, monkeypatch):
+    user, c, h = alice
+    task = ready_task(user)
+    monkeypatch.setattr(job, "group_requirements", lambda reqs: [reqs])
+    # 先在模拟传输入口读取已提交的发送前标记：即使进程在这里中断，也不会显示为确定未发送。
+    def timeout(request):
+        with db_sessionmaker() as db:
+            assert db.get(ReviewRun, uuid.UUID(rid)).receipt['dispatches'] > 0
+        raise httpx.ReadTimeout('mock timeout', request=request)
+
+    requests = llm(handler=timeout)
+    rid = post_run(c, h, task.id).json()['id']
+    def flow():
+        return c.get(f'{API_PREFIX}/runs/{rid}').json()['flow']
+    with db_sessionmaker() as db:
+        original = db.get(ReviewRun, uuid.UUID(rid)).receipt
+        db.get(ReviewRun, uuid.UUID(rid)).receipt = None
+        db.add(LlmCall(run_id=uuid.UUID(rid), task_id=task.id, user_id=user.id, purpose='chat',
+                       status='sent', model_name='mock', request_text='{}'))
+        db.commit()
+    assert flow()['state'] == 'legacy_unknown'
+    assert c.get(f'{API_PREFIX}/runs/{rid}/sent').json() == []
+    with db_sessionmaker() as db:
+        db.get(ReviewRun, uuid.UUID(rid)).receipt = original
+        db.commit()
+    execute(db_sessionmaker, rid)
+    assert len(requests) > 0
+    assert flow() == dict(state='unconfirmed', confirmed=0, unconfirmed=len(requests), blocked=0)
 
 
 # ---------------------------------------------------------------- 修改问题处理状态

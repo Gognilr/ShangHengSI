@@ -177,7 +177,9 @@ def list_runs(task: Task = Depends(owned_task), db: DbSession = Depends(get_db))
 
 @router.get("/runs/{rid}", response_model=RunDetail)
 def get_run(run: ReviewRun = Depends(owned_run), db: DbSession = Depends(get_db)) -> RunDetail:
-    return service.run_detail(db, run)
+    result = service.run_detail(db, run)
+    result.flow = service.review_flow(db, run)
+    return result
 
 
 @router.get("/runs/{rid}/sent")

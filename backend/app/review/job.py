@@ -617,7 +617,8 @@ def _update_receipt(db: Session, run_id: uuid.UUID) -> None:
                     .execution_options(populate_existing=True))
     if run is None or run.receipt is None:
         return
-    rows = list(db.scalars(select(LlmCall).where(LlmCall.run_id == run_id, LlmCall.purpose == 'review')
+    rows = list(db.scalars(select(LlmCall).where(LlmCall.run_id == run_id, LlmCall.task_id == run.task_id,
+                           LlmCall.user_id == run.created_by, LlmCall.purpose == 'review')
                            .order_by(LlmCall.created_at, LlmCall.id)))
     sent = [r for r in rows if r.status == 'sent']
     blocked = sum(r.status == 'blocked' for r in rows)
@@ -626,7 +627,7 @@ def _update_receipt(db: Session, run_id: uuid.UUID) -> None:
     run.receipt = {**run.receipt, 'calls': len(sent), 'chars': chars,
                    'ratios_sent': any('【本地财务比率】' in m['content'] for r in sent if r.request_text
                                       for m in json.loads(r.request_text)['messages'] if m['role'] == 'user'),
-                   'rechecks': len(sent) + blocked, 'blocked': blocked,
+                   'rechecks': len(rows), 'blocked': blocked,
                    'sent_at': sent[0].created_at.isoformat() if sent else None}
     db.commit()
 
