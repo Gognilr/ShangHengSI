@@ -102,8 +102,13 @@ def _excerpt(text, start, end, pad=24):
     return ("…" if start > pad else "") + text[max(0, start - pad):end + pad].strip() + ("…" if end + pad < len(text) else "")
 
 
-def _where(file_id, loc, page, text, start, end):
-    return {"file_id": str(file_id), "loc": loc, "page": page, "excerpt": _excerpt(text, start, end)}
+def _where(file_id, loc, page, text, start, end, *, conf=None, kind=None):
+    place = {"file_id": str(file_id), "loc": loc, "page": page, "excerpt": _excerpt(text, start, end)}
+    if kind is not None:
+        place["text_origin"] = "ocr" if conf is not None or "ocr" in kind else "native"
+        if conf is not None and conf < LOW_OCR_CONF:
+            place["low_ocr"] = True
+    return place
 
 
 # ---------------------------------------------------------------- 联系信息
@@ -169,7 +174,7 @@ def check_contacts(bidders, nodes):
     for b in bidders:
         own_nodes = nodes.get(b.id, [])
         issuer_starts = dict(_issuer_contact_starts(own_nodes))
-        for file_id, loc, page, text, *_ in own_nodes:
+        for file_id, loc, page, text, kind, *rest in own_nodes:
             for category, key, raw, start, end in contacts_in(text):
                 if category in ("PHONE", "EMAIL") and start >= issuer_starts.get((file_id, loc), len(text)):
                     continue
@@ -182,7 +187,7 @@ def check_contacts(bidders, nodes):
                     shown[slot] = (category, raw)
                 places = seen[slot][b.id]
                 if len(places) < 3:
-                    places.append(_where(file_id, loc, page, text, start, end))
+                    places.append(_where(file_id, loc, page, text, start, end, kind=kind, conf=rest[0] if rest else None))
     groups = defaultdict(list)
     for slot, per in seen.items():
         if len(per) >= 2:
@@ -277,11 +282,11 @@ def check_mixed(bidders, nodes):
                 continue
             hits = []
             cover = []
-            for file_id, loc, page, text, *_ in nodes.get(host.id, []):
+            for file_id, loc, page, text, kind, *rest in nodes.get(host.id, []):
                 for n in sorted(wanted, key=len, reverse=True):
                     i = text.find(n)
                     if i >= 0:
-                        place = _where(file_id, loc, page, text, i, i + len(n)) | {"name": n}
+                        place = _where(file_id, loc, page, text, i, i + len(n), kind=kind, conf=rest[0] if rest else None) | {"name": n}
                         hits.append(place)
                         if page == 1 and re.search(r"(?:投标人|投标单位)\s*[：:]\s*" + re.escape(names[other.id]), text):
                             cover.append(place)
@@ -418,7 +423,8 @@ def check_props(bidders, files, history=()):
 
         def hit(label, value, lv, fa, fb):
             nonlocal level
-            rows.append({"label": label, "value": value, "files": {str(a.id): fa.original_name, str(b.id): fb.original_name}})
+            rows.append({"label": label, "value": value, "files": {str(a.id): fa.original_name, str(b.id): fb.original_name},
+                         "file_ids": {str(a.id): str(fa.id), str(b.id): str(fb.id)}})
             if level is None or RANK[lv] > RANK[level]:
                 level = lv
 

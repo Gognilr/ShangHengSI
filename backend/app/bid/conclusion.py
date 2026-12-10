@@ -1,11 +1,10 @@
 """标书初审结论（V35-E-01）：严重、提示两档，页面与报告共用。
 
-严重只收两类：否决类（★ / 否决条款不响应，本机能确定的法定否决情形：多个报价、违反明示有效期否决条款、签章页标为缺章）与串标强证据；
+严重只用于否决类（★ / 否决条款不响应，本机能确定的法定否决情形：多个报价、违反明示有效期否决条款、签章页标为缺章）；跨家线索只分人工核对先后，不进入严重档。
 其余都算提示。“不是问题”记在项目结论的 dismissed 中，可撤销；条目键为 item: / cell: / case: / sign: 加标识。
 """
 import re
 from collections import defaultdict
-from itertools import combinations
 
 from app.bid.certificates import verified_item
 from app.bid.compliance import TERM_LABELS
@@ -13,32 +12,44 @@ from app.bid.compliance import TERM_LABELS
 KEY_CLAUSES = {"veto", "substantive"}  # ★ 与否决条款
 VETO_TYPES = {"multi_total", *TERM_LABELS, "performance"}
 PRICE_ISSUES = {"multi_total", "sum_total", "low_price", "uppercase", "row_calc", "sum_rows", "tax_calc", "manual_total_diff", "ceiling"}
-TIER = {"certain": 0, "verify": 1, "reference": 2}  # 单条串标证据的强弱
+PRIORITIES = ("priority", "review", "reference")  # 人工核对顺序，不是风险概率或法律认定
 DECLARATION = "系统只指出问题并定位原件，不作否决或串通投标的认定。"
-_ARTICLE = re.compile(r"（([一二三四五六])）")
-
-
 def short_names(bidders):
     from app.bid.checks import display_short_names
     return display_short_names(bidders)
 
 
-def clue_strength(item, row):
-    """用具体证据行判定，避免把作者或软件随同文档标识一起升为确凿。"""
+def pair_row(row, members):
+    """多人共用同一事实时，仅投影给这一对的原件；招标对照不属于第三家。"""
+    owners = {*members, "tender"}
+    return row | {key: {b: v for b, v in row[key].items() if b in owners}
+                  for key in ("places", "files", "file_ids") if key in row}
+
+
+def _priority(item, row):
     kind, label = item["type"], row["label"]
-    if kind == "props":
-        if label in {"PDF 原始文件标识", "XMP 文档标识", "XMP 原始文档标识"}:
-            return "certain", "（一）"
-        return ("reference" if label.startswith("生成软件") else "verify"), "（一）"
-    if kind == "contact":
-        article = row.get("article")
-        if label in {"银行账号", "证件号", "项目经理证号"}:
-            return "certain", article or ("（六）" if label == "银行账号" else "（二）")
-        return "verify", article or {"项目经理": "（三）", "地址": "（一）"}.get(label, "（二）")
-    if kind == "mixed":
-        return ("certain" if row.get("mixed_page") else "verify"), "（五）"
+    places = [p for ps in (row.get("places") or {}).values() for p in ps]
+    for side in ("left", "right"):
+        places.extend((row.get(side) or {}).get("places", []))
+    if len(item["bidder_ids"]) != 2 or row.get("common") or any(p.get("low_ocr") for p in places):
+        return "reference"
+    if kind == "mixed" and row.get("mixed_page"):
+        # 历史行没有来源性质或无法定位，不猜作原生文字。
+        return ("priority" if any(p.get("text_origin") == "native" and p.get("file_id") and p.get("page") == 1
+                                  and p.get("loc") for p in places) else "review" if places else "reference")
+    if kind == "similar" and label == "同句同错" and all(
+            any(p.get("file_id") and p.get("loc") for p in ps) for ps in
+            [*(row.get(side, {}).get("places", []) for side in ("left", "right")), row.get("places", {}).get("tender", [])]):
+        return "priority"
+    if (kind == "props" or (kind == "mixed" and label == "出现位置") or
+            (kind == "pricing" and "按行序" in row.get("value", ""))):
+        return "reference"
+    if kind == "contact" and label in ("银行账号", "证件号", "项目经理证号", "地址"):
+        return "reference"
+    if not any(p.get("file_id") for p in places):
+        return "reference"
     level = row.get("level", item["level"])
-    return ("verify" if level in {"strong", "medium"} else "reference"), item.get("article")
+    return "review" if level in ("strong", "medium") else "reference"
 
 
 def _fact(item, row):
@@ -48,73 +59,55 @@ def _fact(item, row):
     if kind in {"props", "contact"}:
         return f"{label}相同"
     if kind == "mixed" and row.get("mixed_page"):
-        return "投标文件封面标注了另一投标人名称"
+        return "一方文件封面的投标人栏载有另一家全称"
+    if kind == "mixed" and label.startswith("外部"):
+        return f"投标文件出现相同的{label}"
+    if kind == "image":
+        return "两份材料有字节完全相同的图片" if len(item["bidder_ids"]) == 2 else "材料中有字节完全相同的图片"
     if kind == "similar" and row.get("chars"):
         return f"相似段落约 {row['chars']} 字，共 {row['sentences']} 句"
     return item["title"]
 
 
+_ACTIONS = {
+    "mixed": "核对封面或表格中的主体角色，排除引用厂家、业绩材料和共用范本。",
+    "contact": "查看两份原件中该字段的用途及所属主体，不以联系方式相同推定代理关系。",
+    "props": "对照两份文件的来源及招标范本；相同标识或作者不能证明由同一人编制。",
+    "similar": "并排核对两侧原文与招标范本，确认差异是否来自投标人自行填写。",
+    "image": "核对图片所在页的用途，排除公共标识及厂家资料；不据图像相同鉴定印章真伪。",
+    "pricing": "核对品名、计价单位、币种、税率和固定价；仅按行序对齐不能证明分项可比。",
+}
+
+
 def _cases(items, order, shorts, dismissed, baseline):
-    """串通信号按投标人对归并，并查集连成案件：任一强证据即“疑似串通投标”（严重），两类以上独立中等证据为提示。"""
+    """只归并同一对投标人的直接事实。三家总价序列不是三条两两异常。"""
     pairs = defaultdict(list)
     for item in items:
         if item["kind"] != "clue" or f"item:{item['id']}" in dismissed:
             continue
         members = sorted(set(item["bidder_ids"]) & order.keys(), key=order.get)
-        for row_index, row in enumerate(item["rows"]):
-            strength, article = clue_strength(item, row)
-            for a, b in combinations(members, 2):
-                pairs[a, b].append({"item_id": str(item["id"]), "row": row_index, "type": item["type"],
-                                    "tier": strength, "article": article, "fact": _fact(item, row),
-                                    "bidder_ids": [a, b], "normal": item.get("normal")})
-
-    parent = {bid: bid for bid in order}
-
-    def root(bid):
-        while parent[bid] != bid:
-            parent[bid] = parent[parent[bid]]
-            bid = parent[bid]
-        return bid
-
-    qualified = {}
-    for pair, rows in pairs.items():
-        hard = any(r["tier"] == "certain" for r in rows)
-        medium = {r["type"] for r in rows if r["tier"] == "verify"}
-        if hard or len(medium) >= 2:
-            a, b = pair
-            parent[root(b)] = root(a)
-            qualified[pair] = hard
-
-    groups = defaultdict(set)
-    for a, b in qualified:
-        groups[root(a)].update((a, b))
+        for index, row in enumerate(item["rows"]):
+            if len(members) != 2:
+                # 多家共用的图片、模板、联系方式和多家总价序列是独立参考，不展开成 n(n-1)/2 条指控。
+                continue
+            pair = tuple(members)
+            priority = _priority(item, pair_row(row, pair))
+            pairs[pair].append({"item_id": str(item["id"]), "row": index, "type": item["type"],
+                                "priority": priority, "article": None, "fact": _fact(item, row),
+                                "bidder_ids": members, "normal": item.get("normal")})
     cases = []
-    for members in groups.values():
-        ids = sorted(members, key=order.get)
-        evidence = [r for pair, rows in pairs.items() if set(pair) <= members for r in rows]
-        evidence.sort(key=lambda r: (TIER[r["tier"]], order[r["bidder_ids"][0]], order[r["bidder_ids"][1]], r["type"], r["fact"]))
-        # 同一条多方证据只列一次，保留实际涉及的投标人。
-        chain = {}
-        for row in evidence:
-            key = (row["item_id"], row["row"])
-            if key in chain:
-                linked = chain[key]["bidder_ids"]
-                chain[key]["bidder_ids"] = sorted(set(linked + row["bidder_ids"]), key=order.get)
-            else:
-                chain[key] = dict(row)
-        own = {p for p in qualified if set(p) <= members}
-        strong = [list(p) for p in sorted(own, key=lambda p: (order[p[0]], order[p[1]])) if qualified[p]]
-        known = [r for r in evidence if r["tier"] == "certain"] if strong else [r for r in evidence if r["tier"] != "reference"]
-        article = "".join(f"（{a}）" for a in "一二三四五六" if any(a in _ARTICLE.findall(r["article"] or "") for r in known))
-        label = "围标：" if len(ids) >= 3 else ""
-        title = f"{label}{'、'.join(shorts[i] for i in ids)} 疑似串通投标"
-        if article:
-            title += f" · 第四十条{article}"
-        cases.append({"id": "case:" + ":".join(ids), "bidder_ids": ids, "title": title, "article": article,
-                      "level": "severe" if strong else "hint", "strong_pairs": strong,
-                      "evidence": list(chain.values()), "normal": list(dict.fromkeys(r["normal"] for r in evidence if r["normal"])),
+    for pair, evidence in pairs.items():
+        evidence.sort(key=lambda r: (PRIORITIES.index(r["priority"]), r["type"], r["fact"], r["item_id"], r["row"]))
+        lead = evidence[0]
+        cases.append({"id": "case:" + ":".join(pair), "bidder_ids": list(pair),
+                      "title": f"{shorts[pair[0]]}与{shorts[pair[1]]}：{lead['fact']}", "article": "",
+                      "level": "hint", "priority": lead["priority"], "strong_pairs": [],
+                      "next_action": ("核对账户用途及实际付款凭证；投标文件写有同一账号不等于保证金来自同一账户。"
+                                      if lead["type"] == "contact" and "银行账号" in lead["fact"] else
+                                      _ACTIONS.get(lead["type"], "请对照两侧原件核对。")),
+                      "evidence": evidence, "normal": list(dict.fromkeys(r["normal"] for r in evidence if r["normal"])),
                       "baseline": baseline})
-    return sorted(cases, key=lambda c: (c["level"] != "severe", [order[i] for i in c["bidder_ids"]]))
+    return sorted(cases, key=lambda c: (PRIORITIES.index(c["priority"]), *(order[b] for b in c["bidder_ids"])))
 
 
 def _short_requirement(req):
@@ -169,24 +162,33 @@ def _unique(places, limit=24):
 CLUE_SCOPE = "混装、联系方式、文件属性、图片、相似段落、报价形态"
 
 
-def _collusion(view, out):
-    """串标比对一句话（有没有结果都显示）：{state: skipped / running / found / none, text}。"""
+def _collusion(view, out, total, materials=None):
+    """只描述本次提交的材料范围；缺失快照或扫描覆盖不足不是“查无异常”。"""
     compared = view.get("compared")
-    if compared is None:
-        return {"state": "running" if view.get("state") == "running" else "unknown",
-                "text": "串标比对：正在检查。" if view.get("state") == "running" else "串标比对：历史结果未记录实际比对家数。"}
-    if compared < 2 and (view.get("state") == "done" or "clues" in view.get("steps", [])):
-        return {"state": "skipped", "text": "串标比对：已解析的投标人不足 2 家，未比对。"}
-    if not {"clues", "pricing", "similar"} <= set(view.get("steps", [])):
-        return {"state": "running", "text": "串标比对：正在比对，结果随后补上。"}
-    severe = sum(e["category"] == "串通" for e in out["severe"])
-    hint = sum(e["category"] in ("串通", "串标线索") for e in out["hint"])
-    off = sum(e["category"] in ("串通", "串标线索") for e in out["dismissed"])
-    tail = f"（另有 {off} 条已标为不是问题）" if off and not (severe or hint) else ""
-    if severe or hint:
-        found = "、".join(x for x in (f"{severe} 组疑似串通投标" if severe else "", f"{hint} 条提示线索" if hint else "") if x)
-        return {"state": "found", "text": f"串标比对：已比对 {compared} 家，发现 {found}。"}
-    return {"state": "none", "text": f"串标比对：已比对 {compared} 家（{CLUE_SCOPE}），未发现线索{tail}。"}
+    finished = {"clues", "pricing", "similar"} <= set(view.get("steps", []))
+    pending = [e for e in out["hint"] if e["category"] == "串标线索"]
+    pairs = sum(bool(e["case_id"]) for e in pending)
+    # 已剔除或未纳入本次结果的材料不能由项目当前文件列表反推。
+    status = (view.get("ocr_result") or {}).get("state")
+    coverage = "unknown" if materials is None or compared is None or not finished or status == "unknown" else (
+        "partial" if compared < 2 or compared < total or status != "final" or any(
+            f.get("error") or not f.get("text") or any(f.get(k) for k in
+                ("scan_limits", "ocr_pending", "ocr_empty", "ocr_low")) for f in materials)
+        else "complete")
+    if view.get("state") == "running" or (not finished and compared is not None and view.get("state") != "failed"):
+        state, msg = "running", "跨家比对尚未结束。"
+    elif finished and compared is not None and compared < 2:
+        state, msg = "skipped", f"仅 {compared} 家有可读材料，不足两家，未执行跨家比对。"
+    elif pending:
+        state, msg = "found", f"{pairs} 对有直接线索待核对" + ("；另有独立参考线索" if len(pending) > pairs else "") + "。"
+    elif coverage == "complete":
+        state, msg = "none", "本次已核查的材料未列出跨家线索。"
+    else:
+        state, msg = "unknown", "暂无可列出的线索，不能据此排除异常。"
+    if coverage != "complete":
+        msg += "部分材料未覆盖。" if coverage == "partial" else "实际覆盖未知。"
+    return {"state": state, "coverage": coverage, "compared_bidders": compared, "total_bidders": total,
+            "pending_pairs": pairs, "text": msg}
 
 
 def build(view, bidders, *, local_only=False, model_state=None, dismissed=(), baseline=None):
@@ -281,9 +283,9 @@ def build(view, bidders, *, local_only=False, model_state=None, dismissed=(), ba
                 places=[{"bidder_id": page["bidder_id"], "file_id": page["file_id"], "page": page.get("page"), "loc": page.get("loc")}])
 
     for case in cases:
-        add(case["id"], case["bidder_ids"], case["title"], "串通", case["level"], article=case["article"], case_id=case["id"],
+        add(case["id"], case["bidder_ids"], case["title"], "串标线索", case["level"], article=case["article"], case_id=case["id"],
             places=[p for e in case["evidence"] if e["item_id"] in by_id
-                    for p in _item_places(by_id[e["item_id"]], by_id[e["item_id"]]["rows"][e["row"]:e["row"] + 1])])
+                    for p in _item_places(by_id[e["item_id"]], [pair_row(by_id[e["item_id"]]["rows"][e["row"]], case["bidder_ids"])])])
 
     rank = {"否决": 0, "串通": 1, "条款": 2, "报价": 3, "串标线索": 4, "其他": 5}
     for level in out:
@@ -295,10 +297,7 @@ def build(view, bidders, *, local_only=False, model_state=None, dismissed=(), ba
                      "hint": sum(bid in e["bidder_ids"] for e in out["hint"]),
                      "total": pricing.get(bid, {}).get("total"), "manual_total": pricing.get(bid, {}).get("manual_total", False)})
     serious = [r for r in rows if r["severe"]]
-    lede = f"{len(rows)} 家投标人中，{len(serious)} 家有严重问题" if serious else f"{len(rows)} 家投标人均未发现严重问题"
-    strong_cases = [c for c in cases if c["level"] == "severe" and c["id"] not in dismissed]
-    if strong_cases:
-        lede += f"；发现 {len(strong_cases)} 组疑似串通投标"
+    lede = f"{len(rows)} 家投标人中，{len(serious)} 家有严重问题" if serious else "本次结果未列出严重问题"
     # 交模型补查的 ★ / 否决条款中，本机没有结论（尚无模型判断）的家数
     have = {(str(c["requirement_id"]), str(c["bidder_id"])) for c in view["cells"]}
     lookup = sum((rid, bid) not in have for rid, r in reqs.items() if r["group"] in KEY_CLAUSES and r["method"] == "model"
@@ -306,7 +305,7 @@ def build(view, bidders, *, local_only=False, model_state=None, dismissed=(), ba
     sub = ("本项目只做本地检查，★ 与否决条款中本机未找到的不交模型补查。" if local_only else
            "模型补查进行中，结果出来后自动更新。" if model_state in ("preparing", "awaiting", "running") else
            f"★ 与否决条款中本机未找到的 {lookup} 处，可交模型补查。" if lookup and model_state != "done" else None)
-    return {"lede": lede + "。", "sub": sub, "collusion": _collusion(view, out), "lookup": 0 if local_only else lookup, "bidders": rows, "cases": cases, **out}
+    return {"lede": lede + "。", "sub": sub, "collusion": _collusion(view, out, len(order)), "lookup": 0 if local_only else lookup, "bidders": rows, "cases": cases, **out}
 
 
 CHECKS = {
@@ -329,10 +328,11 @@ def _check_for(entry, item, key_requirements):
     return None
 
 
-def _clue_facts(item, names, positions, patterns, rows=None):
+def _clue_facts(item, names, positions, patterns, rows=None, members=None):
     facts = []
     for row in item["rows"] if rows is None else rows:
-        tier, article = clue_strength(item, row)
+        if members is not None:
+            row = pair_row(row, members)
         sides = {}
         for bidder, places in (row.get("places") or {}).items():
             sides[bidder] = {"places": places}
@@ -340,7 +340,7 @@ def _clue_facts(item, names, positions, patterns, rows=None):
             if side:
                 sides[side["bidder_id"]] = {key: side[key] for key in ("text", "places") if key in side}
         for bidder, name in (row.get("files") or {}).items():
-            sides[bidder] = {"file": name, "file_id": names.get((bidder, name)), "value": row.get("value")}
+            sides[bidder] = {"file": name, "file_id": (row.get("file_ids") or {}).get(bidder) or names.get((bidder, name)), "value": row.get("value")}
         if row.get("items") and len(item["bidder_ids"]) == 2:
             located = patterns.get((*item["bidder_ids"], item["title"]), {}) if row["label"] == "分项单价" else {}
             for bidder, column in zip(item["bidder_ids"], ("left", "right")):
@@ -355,8 +355,8 @@ def _clue_facts(item, names, positions, patterns, rows=None):
         for side in sides.values():
             side["places"] = [p | {"file": positions.get(str(p.get("file_id")))} for p in side.get("places", [])]
         fact = {"title": _fact(item, row), "type": item["type"], "source": item["source"],
-                "bidder_ids": item["bidder_ids"], "sides": sides, "normal": item.get("normal"),
-                "article": article if tier == "certain" else None}
+                "bidder_ids": list(members) if members is not None else item["bidder_ids"], "sides": sides, "normal": item.get("normal"),
+                "article": None, "priority": _priority(item, row)}
         for key in ("value", "items", "sha256", "width", "height"):
             if key in row:
                 fact[key] = row[key]
@@ -539,9 +539,11 @@ def add_scope(view, snapshot, files, *, stage, baseline):
                         rows = []
                         for link in case["evidence"]:
                             evidence = items[link["item_id"]]
-                            rows.extend(_clue_facts(evidence, names, positions, patterns, [evidence["rows"][link["row"]]]))
+                            rows.extend(_clue_facts(evidence, names, positions, patterns, [evidence["rows"][link["row"]]], case["bidder_ids"]))
+                        fact.update(priority=case["priority"], next_action=case["next_action"])
                     else:
                         rows = _clue_facts(item, names, positions, patterns)
+                        fact.update(priority="reference", next_action=_ACTIONS.get(item["type"], "请核对原件。"))
                     fact.update(evidence=rows, article=None, title=rows[0]["title"] if rows else entry["title"])
                 entries.append(fact)
     pricing = price_result.get("bidders", {})
@@ -557,6 +559,11 @@ def add_scope(view, snapshot, files, *, stage, baseline):
             if "file_count" in check:
                 check["file_count"] = None
     comparison = project["checks"][-1]
+    comparison_status = _collusion(view, conclusion, len(conclusion["bidders"]), snapshot)
+    conclusion["collusion"] = comparison_status
+    if comparison["state"] == "clear" and comparison_status["coverage"] != "complete":
+        comparison["state"] = "insufficient" if comparison_status["coverage"] == "partial" else "coverage_unknown"
+        comparison["basis"] = comparison_status["text"]
     if published and "pricing" in steps:
         comparison["total_quote_bidder_count"] = (price_result.get("compare") or {}).get("n", 0)
         comparison["aligned_quote_pairs"] = sum(bool(p["aligned"]) for p in price_result.get("pairs", []))

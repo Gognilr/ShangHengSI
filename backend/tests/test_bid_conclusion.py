@@ -10,6 +10,7 @@ def item(id_, kind, type_, level, bidders, rows):
 def test_severe_hint_cases_and_dismissed():
     view = {
         "items": [
+            item("cover", "clue", "mixed", "strong", "ab", ["封面"]),
             item("id", "clue", "props", "strong", "ab", ["PDF 原始文件标识", "生成软件相同"]),
             item("image", "clue", "image", "medium", "bc", ["图片"]),
             item("author", "clue", "props", "strong", "bc", ["作者 / 最后保存者"]),
@@ -26,13 +27,29 @@ def test_severe_hint_cases_and_dismissed():
         "signing": [{"bidder_id": "c", "file_id": "f", "page": 3, "loc": None, "title": "授权委托书", "file": "丙.pdf", "mark": "missing"}],
     }
     names = dict(zip("abcde", "甲乙丙丁戊"))
-    out = build(view, names, model_state=None)
-    case, = out["cases"]
-    assert case["bidder_ids"] == list("abc") and case["strong_pairs"] == [["a", "b"]] and case["level"] == "severe"
-    severe = {e["id"] for e in out["severe"]}
-    assert severe == {"cell:r2:e", "sign:f:3", case["id"]}  # ★ / 否决不响应、证书过期、缺章、串标强证据
-    assert {e["id"] for e in out["hint"]} == {"item:cert", "item:software", "item:price", "cell:r3:a"}
-    assert [b["severe"] for b in out["bidders"]] == [1, 1, 2, 0, 1]
+    view["items"][0]["rows"][0].update(mixed_page=True, places={"a": [
+        {"file_id": "fa", "loc": "F1-PG1-B1", "page": 1, "text_origin": "native"}]})
+    out = build(view, names, model_state=None, dismissed={"case:a:b:c"})
+    cases = {tuple(c["bidder_ids"]): c for c in out["cases"]}
+    assert cases.keys() == {("a", "b"), ("b", "c"), ("d", "e")}
+    assert cases["a", "b"]["priority"] == "priority" and cases["b", "c"]["priority"] == "reference"
+    assert all(c["level"] == "hint" and not c["article"] and not c["strong_pairs"] for c in cases.values())
+    assert {e["id"] for e in out["severe"]} == {"cell:r2:e", "sign:f:3"}
+    assert {e["id"] for e in out["hint"]} == {"item:cert", "item:price", "cell:r3:a", "case:a:b", "case:b:c", "case:d:e"}
+    assert [b["severe"] for b in out["bidders"]] == [0, 0, 1, 0, 1]
+    assert all(e["bidder_ids"] == ["b", "c"] for e in cases["b", "c"]["evidence"])
+    # 原组的排除不传给新对子；一对的排除也不影响另一对。
+    review = build(view, names, dismissed={"case:a:b"})
+    assert "case:b:c" in {e["id"] for e in review["hint"]}
+    assert {e["id"] for e in review["dismissed"]} == {"case:a:b"}
+    for why in ("low_ocr", "historical"):
+        pos = view["items"][0]["rows"][0]["places"]["a"][0]
+        pos.pop("text_origin", None)
+        if why == "low_ocr":
+            pos["low_ocr"] = True
+        else:
+            pos.pop("low_ocr")
+        assert all(c["priority"] != "priority" for c in build(view, names)["cases"])
     assert "可交模型补查" in out["sub"]  # r3 还有 4 家没有模型判断
 
     after = build(view, names, dismissed={"cell:r2:e", "item:software"})

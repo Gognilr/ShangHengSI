@@ -207,10 +207,12 @@ def test_report_content_tone_and_scope(owner, db_sessionmaker):
     assert "标书初审问题清单" in text and "不作否决或串通投标的认定" in text and "虚构模型-X" in text
     conclusion = c.get(base + "/check").json()["conclusion"]
     # V35-F-05：按投标人分节，每条“问题 / 依据 / 位置”；两家之间写相同的事实，不写“疑似串通投标”
-    assert "3 家投标人中，3 家列出严重问题" in text and conclusion["cases"] and "疑似串通投标" not in text
+    assert {bid for e in conclusion["severe"] for bid in e["bidder_ids"]} == {ids[2]}
+    assert "3 家投标人中，1 家列出严重问题" in text and conclusion["cases"] and "疑似串通投标" not in text
+    assert all(len(c["bidder_ids"]) == 2 and c["level"] == "hint" for c in conclusion["cases"])
     row = next(i for i in c.get(ROOT, params={"stage": "done"}).json()["items"] if base.endswith(i["id"]))  # 列表徽标（V35-F-05）
     assert row["bidder_count"] == 3 and row["severe"] == len(conclusion["severe"]) and not c.get(ROOT, params={"stage": "active"}).json()["items"]
-    assert "问题清单" in text and "严重" in text and "个不同的投标总价" in text and "提示" in text and "第四十条" in text
+    assert "问题清单" in text and "严重" in text and "个不同的投标总价" in text and "提示" in text and "第四十条" not in text
     assert any(t.rows[0].cells[0].text == "问题" and t.rows[0].cells[2].text == "位置" for t in Document(io.BytesIO(r.content)).tables)
     assert "证书有效期至 2025-06-30" not in text  # “不是问题”不进清单
     assert "相似段落" in text
@@ -223,7 +225,8 @@ def test_report_content_tone_and_scope(owner, db_sessionmaker):
 
     only = c.get(base + "/report", headers=h, params={"scope": "clues"})
     clue_text = _text(only.content)
-    assert "标书初审串标线索" in clue_text and "相似段落" in clue_text and "第四十条" in clue_text
+    assert "标书初审串标线索" in clue_text and "相似段落" in clue_text and "第四十条" not in clue_text
+    assert conclusion["collusion"]["text"] in clue_text and "下一步：" in clue_text
     assert "严重问题" not in clue_text and "条款清单" not in clue_text
     assert c.get(base + "/report", headers=h, params={"scope": "x"}).status_code == 422
 

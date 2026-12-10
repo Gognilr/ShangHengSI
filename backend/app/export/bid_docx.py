@@ -172,6 +172,8 @@ def _front(doc, d: _Data, scope: str):
         status += " · 部分材料未覆盖"
     _para(doc, status + "。" + (f"本次纳入 {counts['bidders']} 家、{counts['files']} 份文件。"
           if counts is not None else "实际纳入的家数与文件数未知。"), bold=True)
+    comparison = d.view["conclusion"]["collusion"]
+    _para(doc, comparison["text"], size=9.5)
     if full:
         next_action = summary["next_action"]
     else:
@@ -196,7 +198,8 @@ def _front(doc, d: _Data, scope: str):
         if locations := _first_locations(d, first):
             _para(doc, locations, size=9.5)
     else:
-        text = "已检查材料未发现待提示事项。" if counts is not None else "没有可列出的事项，实际覆盖未知。"
+        text = ("已检查材料未发现待提示事项。" if counts is not None and comparison["coverage"] == "complete"
+                else "没有可列出的事项；请结合实际覆盖及未读材料核对。")
         excluded = summary.get("excluded_count") if full else summary["checks"][-1].get("excluded_count")
         _para(doc, text + (f"已排除 {excluded} 条。" if excluded else ""), size=9.5)
     _sub(doc, "人工核对")
@@ -333,7 +336,9 @@ def _fact_locations(doc, d, fact):
 
 def _case(doc, d, case, items):
     names = "、".join(f"{d.codes.get(str(i), '')} {d.name(i)}" for i in case["bidder_ids"])
-    _sub(doc, names + (f" · 《招标投标法实施条例》第四十条{case['article']}" if case.get("article") else ""))
+    priority = {"priority": "优先核对", "review": "待核对", "reference": "供参考"}[case["priority"]]
+    _sub(doc, f"{names} · {priority}")
+    _para(doc, f"下一步：{case['next_action']}", size=9.5, indent=12)
     finding = next((f for f in d.findings.values() if f["case_id"] == case["id"]), None)
     facts = (finding or {}).get("evidence", [])
     for n, e in enumerate(case["evidence"], 1):
@@ -434,10 +439,12 @@ def _issues(doc, d: _Data, scope):
         _by_bidder(doc, d)
     if cases or standalone or not full:
         _heading(doc, "附：跨家线索的原件证据" if full else "串标线索")
+    if standalone and not full:
+        _para(doc, "多家共同出现的现象仅供参考，不拆作两两关联。", size=9.5)
     for case in cases:
         _case(doc, d, case, items)
     if not cases and not standalone and not full:
-        _para(doc, "已检查材料未列出跨家线索。")
+        _para(doc, c["collusion"]["text"])
     for e in standalone:
         first = (e.get("evidence") or [{}])[0]
         _entry(doc, d, e | {"article": first.get("article")}, items)

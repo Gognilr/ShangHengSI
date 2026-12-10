@@ -149,6 +149,9 @@ def test_project_summary_tracks_committed_check(owner, db_sessionmaker, scenario
     assert list(checks) == ["requirements", "pricing", "credentials", "comparison"]
     if scenario == "insufficient":
         assert summary["counts"] == {"files": 2, "bid_files": 1, "tender_files": 1, "bidders": 1}
+        assert conclusion["collusion"] == {"state": "skipped", "coverage": "partial",
+                                            "compared_bidders": 1, "total_bidders": 2, "pending_pairs": 0,
+                                            "text": conclusion["collusion"]["text"]}
         assert checks["comparison"]["state"] == "insufficient"
         assert "仅 1 家材料解析成功" in checks["comparison"]["basis"]
         assert any(a["file"] == "乙.pdf" for a in summary["manual_actions"])
@@ -177,6 +180,7 @@ def test_project_summary_tracks_committed_check(owner, db_sessionmaker, scenario
             project.check_enc = crypto.encrypt_text(json.dumps(old, ensure_ascii=False))
             db.commit()
         historic = c.get(base + "/check").json()["conclusion"]
+        assert historic["collusion"]["coverage"] == "unknown" and historic["collusion"]["compared_bidders"] is None
         assert historic["project_summary"]["state"] == "coverage_unknown"
         assert historic["project_summary"]["counts"] is None and historic["collusion"]["state"] == "unknown"
         assert "历史覆盖未知" in _front_text(c.get(base + "/report", headers=h).content)
@@ -324,8 +328,11 @@ def test_shared_external_names_typos_and_fractional_tails(owner, db_sessionmaker
     assert len(new["分项单价小数尾数共现"]["rows"][0]["items"]) == 5
     bidders = dict(zip(ids, BIDDERS))
     names_only = build(view | {"items": [new["外部项目名称"], new["外部业主名称"]]}, bidders)
-    assert not names_only["cases"] and len(names_only["hint"]) >= 2
-    case, = view["conclusion"]["cases"]
+    # 同一对的两个外部名称只形成一项核对，不据种类数量升级。
+    assert [c["bidder_ids"] for c in names_only["cases"]] == [ids[:2]]
+    assert names_only["cases"][0]["priority"] == "review" and not names_only["severe"]
+    case = next(c for c in view["conclusion"]["cases"] if c["bidder_ids"] == ids[:2])
+    assert case["priority"] == "priority"  # 两侧原文及招标对照均定位的同句同错
     assert case["bidder_ids"] == ids[:2] and case["level"] == "hint" and not case["strong_pairs"]  # 中等证据只是提示
     assert set(i["id"] for i in new.values()) <= {e["item_id"] for e in case["evidence"]}
     report = _text(c.get(base + "/report", headers=h).content)
