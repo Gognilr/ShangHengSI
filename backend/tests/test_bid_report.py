@@ -188,7 +188,7 @@ def test_report_content_tone_and_scope(owner, db_sessionmaker):
     c, h, user = owner
     base, ids = scenario(c, h, db_sessionmaker)
     result = c.get(base + "/check").json()
-    cert = next(e for e in result["conclusion"]["severe"] if e["bidder_ids"] == [ids[2]] and "证书有效期" in e["title"])
+    cert = next(e for e in result["conclusion"]["hint"] if e["bidder_ids"] == [ids[2]] and "证书有效期" in e["title"])
     assert c.put(base + "/dismissed", headers=h, json={"key": cert["id"], "dismissed": True}).status_code == 200
     with db_sessionmaker() as db:  # 模型补查已完成的项目：检查方式写明模型名称，且不外发名称
         task_id = base.rsplit("/", 1)[-1]
@@ -249,7 +249,7 @@ def test_opening_price_reruns_quote_checks_only(owner, db_sessionmaker):
         model_id = str(model.id)
         db.commit()
     before = c.get(base + "/check").json()
-    other = next(e for e in before["conclusion"]["severe"] if e["bidder_ids"] == [ids[2]] and "证书有效期" in e["title"])
+    other = next(e for e in before["conclusion"]["hint"] if e["bidder_ids"] == [ids[2]] and "证书有效期" in e["title"])
     assert c.put(base + "/dismissed", headers=h, json={"key": other["id"], "dismissed": True}).status_code == 200
     for gone in ("/conclusion/sign", "/conclusion/review"):  # 评委签认、Y/N 核实已撤下
         assert c.post(base + gone, headers=h, json={}).status_code in (404, 405)

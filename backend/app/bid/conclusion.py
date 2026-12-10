@@ -1,12 +1,13 @@
 """标书初审结论（V35-E-01）：严重、提示两档，页面与报告共用。
 
-严重只收两类：否决类（★ / 否决条款不响应，本机能确定的法定否决情形：多个报价、证书过期、签章页标为缺章）与串标强证据；
+严重只收两类：否决类（★ / 否决条款不响应，本机能确定的法定否决情形：多个报价、违反明示有效期否决条款、签章页标为缺章）与串标强证据；
 其余都算提示。“不是问题”记在项目结论的 dismissed 中，可撤销；条目键为 item: / cell: / case: / sign: 加标识。
 """
 import re
 from collections import defaultdict
 from itertools import combinations
 
+from app.bid.certificates import verified_item
 from app.bid.compliance import TERM_LABELS
 
 KEY_CLAUSES = {"veto", "substantive"}  # ★ 与否决条款
@@ -132,12 +133,12 @@ def _low_ocr(item):
 
 
 def _issue_level(item):
-    """否决类：★ / 否决条款不响应，以及本机能确定的法定否决情形（多个报价、证书过期）；扫描件识读低置信的降为提示。"""
+    """否决类：★ / 否决条款不响应，以及本机能确定的法定否决情形（多个报价、违反明示有效期否决条款）；扫描件识读低置信的降为提示。"""
     if _low_ocr(item):
         return "hint"
     if item["type"] in VETO_TYPES and item["level"] == "veto":
         return "severe"
-    if item["type"] == "cert_expired" and item["level"] != "hint":
+    if item["type"] == "cert_expired" and verified_item(item):
         return "severe"
     return "hint"
 
@@ -214,6 +215,9 @@ def build(view, bidders, *, local_only=False, model_state=None, dismissed=(), ba
     linked, covered = {}, set()
     for item in items:
         iid, ids, kind = str(item["id"]), item["bidder_ids"], item["type"]
+        if kind == "opening_date_conflict" and not ids:
+            add("item:" + iid, [], item["title"], "项目日期", "hint", item_id=iid)
+            continue
         if not ids or any(i not in order for i in ids) or item["kind"] == "normal_dup":
             continue
         req_id = str(item["requirement_id"]) if item["requirement_id"] else None
@@ -239,8 +243,9 @@ def build(view, bidders, *, local_only=False, model_state=None, dismissed=(), ba
             title = "报价表合计与投标总价不符"
         level = _issue_level(item)
         category = "否决" if level == "severe" else "报价" if kind in PRICE_ISSUES else "其他"
-        add("item:" + iid, ids, title, category, level, article=item["article"], item_id=iid, source=item["source"])
-        if req_id:
+        add("item:" + iid, ids, title, category, level, article=item["article"], item_id=iid, source=item["source"],
+            requirement_id=req_id if kind == "cert_expired" else None)
+        if req_id and (kind != "cert_expired" or level == "severe"):
             covered.add((req_id, ids[0]))
 
     for cell in view["cells"]:
@@ -282,7 +287,7 @@ def build(view, bidders, *, local_only=False, model_state=None, dismissed=(), ba
 
     rank = {"否决": 0, "串通": 1, "条款": 2, "报价": 3, "串标线索": 4, "其他": 5}
     for level in out:
-        out[level].sort(key=lambda e: (rank.get(e["category"], 9), order[e["bidder_ids"][0]], e["title"]))
+        out[level].sort(key=lambda e: (rank.get(e["category"], 9), order[e["bidder_ids"][0]] if e["bidder_ids"] else -1, e["title"]))
     rows = []
     for bid, name in bidders.items():
         rows.append({"id": bid, "name": name, "short": shorts[bid],

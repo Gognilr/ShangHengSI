@@ -30,9 +30,9 @@ def test_severe_hint_cases_and_dismissed():
     case, = out["cases"]
     assert case["bidder_ids"] == list("abc") and case["strong_pairs"] == [["a", "b"]] and case["level"] == "severe"
     severe = {e["id"] for e in out["severe"]}
-    assert severe == {"cell:r2:e", "item:cert", "sign:f:3", case["id"]}  # ★ / 否决不响应、证书过期、缺章、串标强证据
-    assert {e["id"] for e in out["hint"]} == {"item:software", "item:price", "cell:r3:a"}
-    assert [b["severe"] for b in out["bidders"]] == [1, 1, 2, 1, 1]
+    assert severe == {"cell:r2:e", "sign:f:3", case["id"]}  # ★ / 否决不响应、证书过期、缺章、串标强证据
+    assert {e["id"] for e in out["hint"]} == {"item:cert", "item:software", "item:price", "cell:r3:a"}
+    assert [b["severe"] for b in out["bidders"]] == [1, 1, 2, 0, 1]
     assert "可交模型补查" in out["sub"]  # r3 还有 4 家没有模型判断
 
     after = build(view, names, dismissed={"cell:r2:e", "item:software"})

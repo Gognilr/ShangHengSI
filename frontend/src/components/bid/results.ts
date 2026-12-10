@@ -26,7 +26,7 @@ export const bidResultsKey: InjectionKey<BidResultsContext> = Symbol('bidResults
 export const bidTypeLabel: Record<string, string> = {
   mixed: '混装', contact: '联系信息相同', props: '文件属性相同', image: '相同图片', similar: '相似段落', pricing: '报价规律',
   multi_total: '多个总价', sum_total: '合计与总价', low_price: '异常低价', uppercase: '大小写', row_calc: '分项计算', sum_rows: '合计计算', tax_calc: '税价换算',
-  cert_expired: '证书有效期', ai_instruction: '写给 AI 的指令', manual_total_diff: '唱标价',
+  cert_expired: '证书有效期', opening_date_conflict: '开标日核对', ai_instruction: '写给 AI 的指令', manual_total_diff: '唱标价',
   construction_max: '工期', delivery_max: '交货期', warranty_min: '质保期', defect_min: '缺陷责任期', performance: '类似业绩',
   model_response: '模型补查', deviation_conflict: '偏离表与正文',
 }
@@ -104,7 +104,9 @@ export function rowSteps(item: BidItem, index: number, only?: string[]): Evidenc
     return [{ label, value: row.value, pair: true, prices, similar: item.type === 'similar' ? item : undefined,
       sides: [row.left, row.right].map(s => side(s.bidder_id, s.places[0] ?? { file_id: '', page: null }, s.text)) }]
   }
-  const groups = Object.entries(row.places ?? {}).filter(([bid]) => bid !== 'tender' && (!only || only.includes(bid)))
+  const certificateEvidence = item.type === 'cert_expired' || item.type === 'opening_date_conflict'
+  const groups = Object.entries(row.places ?? {}).filter(([bid, places]) => places.length && (
+    bid === 'tender' ? certificateEvidence : !only || only.includes(bid)))
   if (groups.length >= 2) return [{ label, value: row.value, prices, sides: groups.slice(0, 3).map(([bid, list]) => side(bid, list[0]!)) }]
   if (groups.length === 1) {
     const [bid, list] = groups[0]!

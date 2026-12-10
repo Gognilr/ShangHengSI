@@ -370,6 +370,9 @@ def _basis(d: _Data, e) -> str:
 def _where(d: _Data, e, bidder) -> str:
     """位置：这一家的文件 · 页（最多 3 处）。"""
     own = [p for p in e.get("places", []) if str(p["bidder_id"]) == bidder] or [p for p in e.get("places", []) if p["bidder_id"] == "tender"]
+    if e.get("requirement_id") and e.get("item_id") and any(p["bidder_id"] == "tender" for p in e.get("places", [])):
+        tender = [p for p in e["places"] if p["bidder_id"] == "tender"]
+        own = [own[0], tender[0], *own[1:], *tender[1:]] if own else tender
     out = list(dict.fromkeys(d.place(p) for p in own))
     return "、".join(out[:3]) + (f" 等 {len(out)} 处" if len(out) > 3 else "") if out else "—"
 
@@ -401,6 +404,11 @@ def _by_bidder(doc, d: _Data):
     _para(doc, f"{len(c['bidders'])} 家投标人中，{serious} 家列出严重问题。每条写问题、依据与位置，请对照原件核实。")
     if c["sub"]:
         _para(doc, c["sub"])
+    project_notes = [e for e in c["hint"] if not e["bidder_ids"]]
+    if project_notes:
+        _sub(doc, "项目日期 · 人工核对")
+        _table(doc, ("问题", "来源", "位置"), [(e["title"], "任务填写 / 招标原文", _where(d, e, "tender"))
+                                          for e in project_notes], (11.2, 8.5, 7.0))
     for b in c["bidders"]:
         bid = str(b["id"])
         severe = [d.findings[e["id"]] for e in c["severe"] if bid in e["bidder_ids"]]
