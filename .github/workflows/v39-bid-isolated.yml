@@ -1,0 +1,53 @@
+name: V39-BID isolated bid hotfix verification
+on:
+  push:
+    branches: [work/shang-bid-materials-ci]
+permissions:
+  contents: read
+env:
+  CANDIDATE: 'e2370c69128712c93d263c795760dfc0d85c1661'
+jobs:
+  postgres-bid-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+      - name: Run real bid API and parsing tests in isolated PostgreSQL with pgvector
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          # These deterministic bid tests use neither NER nor embedding weights.
+          sed '/^RUN cd models\//d' backend/Dockerfile > "$RUNNER_TEMP/Test-only.Dockerfile"
+          docker build -f "$RUNNER_TEMP/Test-only.Dockerfile" --target test -t shsi-bid-test backend
+          docker build -t shsi-bid-db deploy/db
+          docker network create --internal shsi-bid-net
+          cid=$(docker run -d --network shsi-bid-net --name shsi-bid-pg -e POSTGRES_PASSWORD=synthetic-only shsi-bid-db)
+          trap 'docker rm -fv "$cid"; docker network rm shsi-bid-net' EXIT
+          for i in $(seq 1 45); do docker exec "$cid" pg_isready -h 127.0.0.1 -U postgres >/dev/null && break; sleep 1; done
+          docker exec -e PGPASSWORD=synthetic-only "$cid" psql -h 127.0.0.1 -U postgres -XAtqc "SELECT default_version FROM pg_available_extensions WHERE name='vector'" | grep -E '^[0-9]+\.[0-9]+'
+          docker run --rm --network shsi-bid-net -e TEST_DATABASE_URL=postgresql://postgres:synthetic-only@shsi-bid-pg:5432/postgres shsi-bid-test pytest -q tests/test_bid_invitees.py tests/test_bid_projects.py
+  chromium-bid-workflow:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build the shared Web and Desktop frontend
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          npm --prefix frontend ci --include=dev --no-audit --no-fund
+          npm --prefix frontend run build
+      - name: Chromium drag, append and next step with synthetic replies
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/ui-only" --no-audit --no-fund --ignore-scripts playwright-core@1.62.1
+          CHROME_BIN="$(command -v google-chrome)" NODE_PATH="$RUNNER_TEMP/ui-only/node_modules" node --test frontend/tests/bid-materials-browser.cjs
