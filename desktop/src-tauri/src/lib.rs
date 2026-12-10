@@ -346,7 +346,9 @@ pub fn wake_main_window(app: &AppHandle) {
 }
 
 /// 打开独立本地可信「服务器设置 / 切换服务器」小窗。
-pub fn open_server_settings_window(app: &AppHandle) -> Result<(), String> {
+/// Windows 上不能在同步 WebView2 回调或托盘事件中创建新 WebView。
+#[tauri::command]
+async fn desktop_open_server_settings(app: AppHandle) -> Result<(), String> {
     if app.state::<update_gate::Gate>().frozen(){return Err(update_gate::DEFER.into())}
     if let Some(win) = app.get_webview_window("server-settings") {
         let _ = win.show();
@@ -354,7 +356,7 @@ pub fn open_server_settings_window(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
     WebviewWindowBuilder::new(
-        app,
+        &app,
         "server-settings",
         WebviewUrl::App("server-settings.html".into()),
     )
@@ -485,11 +487,6 @@ fn desktop_get_server_info(state: State<'_, AppState>) -> Option<DesktopServerIn
         cert_sha256: c.cert_sha256.clone(),
         is_default: c.is_default,
     })
-}
-
-#[tauri::command]
-fn desktop_open_server_settings(app: AppHandle) -> Result<(), String> {
-    open_server_settings_window(&app)
 }
 
 #[tauri::command]
@@ -717,12 +714,19 @@ fn settings_preview_cert(pem: String) -> Result<CertPreview, String> {
 }
 
 #[tauri::command]
-fn settings_save_server(
+async fn settings_save_server(
     app: AppHandle,
-    state: State<'_, AppState>,
     server_url: String,
     ca_pem: Option<String>,
 ) -> Result<(), String> {
+    // 旧会话注销会使用 WinHTTP，重建主窗口需要 WebView2 消息循环继续运行。
+    tauri::async_runtime::spawn_blocking(move || save_server_and_reconnect(&app, server_url, ca_pem))
+        .await
+        .map_err(|_| "切换服务器任务未正常结束")?
+}
+
+fn save_server_and_reconnect(app: &AppHandle, server_url: String, ca_pem: Option<String>) -> Result<(), String> {
+    let state = app.state::<AppState>();
     let (normalized_origin, _, _) = normalize_server_url(&server_url)?;
     let existing = load_stored_config(&state.local_data_dir);
     let validated_pem = match ca_pem.as_deref().map(str::trim) {
@@ -754,7 +758,7 @@ fn settings_save_server(
     }
 
     // 清除 WebView2 AlwaysAllow 缓存并重建隔离缓存目录的主窗口
-    create_or_recreate_main_window(&app, &state.local_data_dir, new_effective, false, None)?;
+    create_or_recreate_main_window(app, &state.local_data_dir, new_effective, false, None)?;
     if let Some(win) = app.get_webview_window("server-settings") {
         let _ = win.close();
     }
@@ -762,7 +766,14 @@ fn settings_save_server(
 }
 
 #[tauri::command]
-fn settings_reset_default(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+async fn settings_reset_default(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || reset_server_and_reconnect(&app))
+        .await
+        .map_err(|_| "恢复默认服务器任务未正常结束")?
+}
+
+fn reset_server_and_reconnect(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
     app.state::<invoice_folder::Runtime>().clear();
     state.lifecycle.reset_for_logout();
     let old_cfg = state.effective.read().ok().and_then(|g| g.clone());
@@ -774,7 +785,7 @@ fn settings_reset_default(app: AppHandle, state: State<'_, AppState>) -> Result<
     if let Ok(mut guard) = state.effective.write() {
         *guard = new_effective.clone();
     }
-    create_or_recreate_main_window(&app, &state.local_data_dir, new_effective, false, None)?;
+    create_or_recreate_main_window(app, &state.local_data_dir, new_effective, false, None)?;
     Ok(())
 }
 

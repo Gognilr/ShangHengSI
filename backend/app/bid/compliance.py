@@ -32,6 +32,7 @@ class BidNode(CheckNode):
 ARTICLE = "第五十一条"
 _CERT = re.compile(r"有效(?:期|日期)限?[^。；;\n]{0,25}?(?:至|截止(?:日期)?|到期日?)\s*[:：]?\s*")
 _NOT_CERT = re.compile(r"投标|报价|响应|合同")
+_HONOR = re.compile(r"荣誉证书|名牌产品|(?:^|\s)[一-鿿]{2,8}名牌(?:$|[\s。])")
 _UPPER = re.compile(r"[零壹贰叁肆伍陆柒捌玖拾佰仟]")
 TERM_LABELS = {
     "construction_max": r"(?:总|施工)?工期",
@@ -175,6 +176,7 @@ def _cert_type(nodes, i, m):
 def expired_certificates(nodes, opening: date):
     """[(日期, node, start, end, 低置信, 严重)]：“有效期至”后的日期早于开标日；投标、报价有效期不算。
     文件里常附历史证书：同一类证书只要有一份在有效期内就不报；该类全部过期才算严重，认不出类别的只作提示。"""
+    honor_pages = {(n.file_id, n.page) for n in nodes if n.page is not None and _HONOR.search(n.text)}
     found_all = []
     for i, n in enumerate(nodes):
         for m in _CERT.finditer(n.text):
@@ -182,7 +184,10 @@ def expired_certificates(nodes, opening: date):
                 continue
             found = [(a, b, v) for a, b, v in find_dates(n.text) if m.end() <= a <= m.end() + 15]
             if found:
-                found_all.append((found[0][2], n, m.start(), found[0][1], _cert_type(nodes, i, m)))
+                kind = _cert_type(nodes, i, m)
+                if kind is None and (_HONOR.search(n.text) or (n.file_id, n.page) in honor_pages):
+                    continue
+                found_all.append((found[0][2], n, m.start(), found[0][1], kind))
     valid = {kind for value, *_rest, kind in found_all if kind is not None and value >= opening}
     out = []
     for value, n, s, e, kind in found_all:

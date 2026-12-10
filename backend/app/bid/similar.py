@@ -29,7 +29,14 @@ _PRICE = re.compile(r"报价|开标一览表|价格|分项|投标函")
 _COMMON = re.compile(r"注册会计师|审计准则|审计证据|审计意见|财务报表|重大错报|治理层|职业道德守则|持续经营|内部控制"
                      r"|专利权|专利登记|专利法|实用新型|知识产权局|专利证书"
                      r"|依法须经批准的项目|国家企业信用信息公示系统|gsxt\.gov\.cn"
+                     r"|^\s*产品标准和技术要求\s*[:：]?\s*(?:GB|HG|SH|JB|NB|ISO|IEC)\s*/?\s*T?\s*\d"
+                     r"|符合\s*《?\s*强制性产品认证实施规则[^。；;]{0,65}特发此证"
+                     r"|^\s*(?:附\s*[:：]|[（(]?\d+[)）、.．]\s*)?\s*法定代表人(?:[（(]单位负责人[）)])?"
+                     r"(?:身份证明(?:或授权委托书)?|身份证复印件\s*(?:和|及|与|、)\s*(?:委托)?代理人身份证复印件)[。；;]?\s*$"
                      r"|^\s*(?:GB|HG|SH|JB|NB|API|ISO|IEC)\s*/?\s*T?\s*\d")
+_CERAMIC_BOILERPLATE = re.compile(
+    r"(?:采用\s*)?(?:吸水率低|低吸水率)[^。；;\d]{0,16}陶瓷材料[^。；;\d]{0,28}(?:潮气|潮湿)[^。；;\d]{0,16}绝缘性[。；;]?\s*$"
+)
 # 扫描 App 的水印文字与生成程序标记（扫描全能王页脚“亿人都在用的扫描App”等）：各家用同一 App 扫描就相同
 SCANNER_APP = re.compile(r"扫描全能王|全能扫描王|CamScanner|intsig|亿人都在用的扫描", re.I)
 # 招标人、代理机构与项目名称（问题 2、10）：各家文件里都会照填，比对前从句子中去掉，免得只因同填项目名而相似
@@ -99,7 +106,8 @@ def sentences(owner, nodes, start=0, strip=()):
             piece = m.group().strip()
             if not piece or _LAW.search(piece):
                 continue
-            norm = _norm(piece)
+            # 只去掉通用材料描述，保留同一句前面的企业自填技术内容。
+            norm = _norm(_CERAMIC_BOILERPLATE.sub("", piece))
             for name in strip:
                 norm = norm.replace(name, "")
             if len(norm) < MIN_CHARS:

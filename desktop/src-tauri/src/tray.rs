@@ -128,7 +128,10 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
                 }
             }
             MENU_SERVER_SETTINGS => {
-                let _ = crate::open_server_settings_window(app);
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = crate::desktop_open_server_settings(app).await;
+                });
             }
             MENU_LOGOUT => {
                 crate::logout_and_reload(app);
