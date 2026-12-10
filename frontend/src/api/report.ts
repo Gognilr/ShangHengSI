@@ -30,6 +30,7 @@ export interface RevisionPreviewItem {
   marks: RevisionMark[]
   editable_for_marks: boolean
   conflict_with: string[]
+  preview_token: string
   default_selected: boolean
 }
 
@@ -54,6 +55,7 @@ export interface RevisionPreviewResponse {
 
 export interface RevisionGenerateItem {
   finding_id: string
+  preview_token?: string
   text?: string | null
 }
 
@@ -87,7 +89,7 @@ export const reportApi = {
     return http.post<RevisionPreviewResponse>(`/runs/${runId}/revisions/preview`, payload)
   },
   /** V39-D-01：服务端内存生成标准 DOCX 原生修订版，仅返回二进制与计数，由调用方区分“已生成”与“已保存”。 */
-  async generateRevisions(runId: string, payload: { file_seq: number; file_sha256: string; items: RevisionGenerateItem[] }) {
+  async generateRevisions(runId: string, payload: { file_seq: number; file_sha256: string; draft_mode?: 'clean' | 'tracked'; items: RevisionGenerateItem[] }) {
     const { blob, filename, headers } = await http.postDownload(`/runs/${runId}/revisions/generate`, payload)
     return {
       blob,

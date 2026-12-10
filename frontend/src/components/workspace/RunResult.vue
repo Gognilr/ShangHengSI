@@ -196,11 +196,21 @@ function openRevisionDialog(seq: number, findingIds: string[] = []) {
   revisionOpen.value = true
 }
 
-function onReviseFinding(f: Finding) {
+function revisionTarget(f: Finding) {
   const match = f.locs[0]?.match(/^F(\d+)-/)
-  const seq = match ? Number(match[1]) : (revisableFiles.value[0]?.seq ?? 0)
-  if (!seq) return
-  openRevisionDialog(seq, [f.id])
+  const mainId = run.value?.file_ids?.[0]
+  const mainFile = revisableFiles.value.find(file => mainId ? file.id === mainId : file.is_main)
+  const seq = match ? Number(match[1]) : mainFile?.seq
+  return revisableFiles.value.some(file => file.seq === seq) ? seq : undefined
+}
+
+function canReviseFinding(f: Finding) {
+  return !!reviseEnabled.value && !!revisionTarget(f)
+}
+
+function onReviseFinding(f: Finding) {
+  const seq = revisionTarget(f)
+  if (seq) openRevisionDialog(seq, [f.id])
 }
 
 function onRevisionSaved() {
@@ -383,7 +393,7 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
           :ask-tab="canAsk && !session.review_running" :selected-id="pickedChange" @pick="onPickChange" @findings-tab="railTab = 'findings'" @ask-tab="emit('ask')" />
         <FindingsRail v-show="!discussing && railTab === 'findings'" v-model:severity="fSeverity" v-model:category="fCategory" v-model:handling="fHandling" v-model:zone="zone"
           :task-id="session.id" :run="run" :run-loading="runLoading" :run-error="runError" :local-only="false" :findings="findings"
-          :selected-id="selectedId" :ask-enabled="false" :discuss-enabled="discussEnabled" :revise-enabled="reviseEnabled" :local-loader="localLoader" :fresh="fresh"
+          :selected-id="selectedId" :ask-enabled="false" :discuss-enabled="discussEnabled" :can-revise-finding="canReviseFinding" :local-loader="localLoader" :fresh="fresh"
           :model-name="modelShort" :ask-tab="canAsk && !session.review_running" @ask-tab="emit('ask')"
           :diff-count="diffFile?.prev_file_id ? (diff ? substantive(diff).length : null) : undefined" @diff-tab="railTab = 'diff'"
           @select="onSelect" @discuss="onDiscuss" @revise="onReviseFinding" @local-select="onLocalSelect" @updated="onUpdated" @ai-notice="onAiNotice" />
@@ -393,7 +403,7 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
             <span class="discuss-title">讨论问题 {{ noOf(discussed.id) }}</span>
           </header>
           <div class="discuss-card">
-            <FindingCard :finding="discussed" :no="noOf(discussed.id)" :selected="cardOpen" :revise-enabled="reviseEnabled" @select="cardOpen = !cardOpen" @updated="onUpdated" @revise="onReviseFinding" />
+            <FindingCard :finding="discussed" :no="noOf(discussed.id)" :selected="cardOpen" :revise-enabled="canReviseFinding(discussed)" @select="cardOpen = !cardOpen" @updated="onUpdated" @revise="onReviseFinding" />
           </div>
           <div class="discuss-body"><slot name="discussion" :finding="discussed" :no="noOf(discussed.id)" :update="onUpdated" :locate="locateLoc" /></div>
         </section>
@@ -406,7 +416,7 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
       :file-seq="revisionSeq" :session-id="session.id" :original-file="task.files.find(f => f.seq === revisionSeq)"
       :file-name="revisionFileName"
       :initial-finding-ids="revisionFindingIds"
-      @saved="onRevisionSaved"
+      @updated="onUpdated" @saved="onRevisionSaved"
     />
   </div>
 </template>

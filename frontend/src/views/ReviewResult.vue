@@ -264,11 +264,21 @@ function openRevisionDialog(seq: number, findingIds: string[] = []) {
   revisionOpen.value = true
 }
 
-function onReviseFinding(f: Finding) {
+function revisionTarget(f: Finding) {
   const match = f.locs[0]?.match(/^F(\d+)-/)
-  const seq = match ? Number(match[1]) : (revisableFiles.value[0]?.seq ?? 0)
-  if (!seq) return
-  openRevisionDialog(seq, [f.id])
+  const mainId = run.value?.file_ids?.[0]
+  const mainFile = revisableFiles.value.find(file => mainId ? file.id === mainId : file.is_main)
+  const seq = match ? Number(match[1]) : mainFile?.seq
+  return revisableFiles.value.some(file => file.seq === seq) ? seq : undefined
+}
+
+function canReviseFinding(f: Finding) {
+  return !!reviseEnabled.value && !!revisionTarget(f)
+}
+
+function onReviseFinding(f: Finding) {
+  const seq = revisionTarget(f)
+  if (seq) openRevisionDialog(seq, [f.id])
 }
 
 function onRevisionSaved() {
@@ -343,7 +353,7 @@ onMounted(() => {
         <div class="rail-col" :style="{ flexBasis: `${railWidth}px` }">
           <FindingsRail v-model:severity="fSeverity" v-model:category="fCategory" v-model:handling="fHandling" v-model:zone="zone"
             :task-id="task.id" :run="run" :run-loading="runLoading" :run-error="runError" :local-only="localOnly" :findings="findings"
-            :selected-id="selectedId" :ask-enabled="askEnabled" :revise-enabled="reviseEnabled" :local-loader="localLoader" :fresh="fresh"
+            :selected-id="selectedId" :ask-enabled="askEnabled" :can-revise-finding="canReviseFinding" :local-loader="localLoader" :fresh="fresh"
             @select="onSelect" @revise="onReviseFinding" @local-select="onLocalSelect" @updated="onUpdated" @ask="ask" @ai-notice="onAiNotice" />
         </div>
       </div>
@@ -355,7 +365,7 @@ onMounted(() => {
         :file-seq="revisionSeq" :session-id="task.id" :original-file="task.files.find(f => f.seq === revisionSeq)"
         :file-name="revisionFileName"
         :initial-finding-ids="revisionFindingIds"
-        @saved="onRevisionSaved"
+        @updated="onUpdated" @saved="onRevisionSaved"
       />
     </template>
     <div v-else-if="loading" class="split">

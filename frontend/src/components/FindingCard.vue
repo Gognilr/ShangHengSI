@@ -36,6 +36,9 @@ const citationBadge = computed(() => {
 })
 const auth = useAuthStore()
 const sharing = ref(false)
+const canDraft = computed(() => !!props.reviseEnabled && auth.can('use.export') && !f.value.missing
+  && f.value.cite_status === 'verified' && !!(f.value.suggested_text || f.value.discussed_text))
+
 
 async function changeSharing() {
   if (sharing.value || saving.value) return
@@ -189,13 +192,13 @@ async function copy(text: string) {
       </div>
       <div class="act">
         <template v-if="status === 'pending'">
-          <el-button size="small" :disabled="saving" @click="setStatus('adopted')"><Check :size="14" :stroke-width="2" />采纳</el-button>
+          <el-button size="small" :disabled="saving" @click="canDraft ? emit('revise', f) : setStatus('adopted')"><Check :size="14" :stroke-width="2" />{{ canDraft ? '采纳并应用' : '采纳' }}</el-button>
           <el-button size="small" text :disabled="saving" @click="setStatus('ignored')">忽略</el-button>
         </template>
         <el-button v-else size="small" text :disabled="saving" @click="setStatus('pending')"><Undo2 :size="14" :stroke-width="1.75" />{{ status === 'adopted' ? '取消采纳' : '取消忽略' }}</el-button>
         <el-button v-if="askEnabled" size="small" text @click="emit('ask', `关于问题 ${no}「${f.title}」：`)"><MessageSquare :size="14" :stroke-width="1.75" />追问</el-button>
         <el-button v-else-if="discussEnabled" size="small" text @click="emit('discuss', f)"><MessageSquare :size="14" :stroke-width="1.75" />追问</el-button>
-        <el-button v-if="reviseEnabled && auth.can('use.export') && !f.missing && f.cite_status === 'verified' && (f.suggested_text || f.discussed_text) && status !== 'ignored'" size="small" text @click="emit('revise', f)"><FileDiff :size="14" :stroke-width="1.75" />生成修订</el-button>
+        <el-button v-if="canDraft && status === 'adopted'" size="small" text @click="emit('revise', f)"><FileDiff :size="14" :stroke-width="1.75" />查看并保存工作稿</el-button>
         <span v-if="saving || savedMark" class="saved-mark" role="status">{{ saving ? '保存中…' : '已保存' }}</span>
         <el-button v-if="!editingNote" class="note-btn" link size="small" :disabled="saving" @click="editNote">{{ f.handling_note ? '改备注' : '加备注' }}</el-button>
       </div>

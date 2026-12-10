@@ -54,7 +54,7 @@ function onCommand(command: string) {
           </el-dropdown-item>
           <template v-for="file in files" :key="file.id">
             <el-dropdown-item :command="`revised:${file.seq}`" :disabled="!!fileReason">
-              <div class="item"><span class="name" :title="file.original_name">修订版：{{ file.original_name }}</span><span class="sub">{{ fileReason || '含原件正文与修订痕迹，原件不改' }}</span></div>
+              <div class="item"><span class="name" :title="file.original_name">保存已采纳的工作稿：{{ file.original_name }}</span><span class="sub">{{ fileReason || '默认 Word 清稿，也可保留本次修订痕迹' }}</span></div>
             </el-dropdown-item>
             <el-dropdown-item :command="`annotated:${file.seq}`" :disabled="!!fileReason">
               <div class="item"><span class="name" :title="file.original_name">批注版：{{ file.original_name }}</span><span class="sub">{{ fileReason || '含原件正文和内部批注，原件不改' }}</span></div>
