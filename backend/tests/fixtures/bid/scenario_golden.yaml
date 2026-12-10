@@ -14,7 +14,7 @@ scenario:
   # 预埋的确定性问题（V35-E-01 起不再比对最高限价、保证金与投标有效期）
   - {kind: issue, type: multi_total, level: veto, bidders: [2]}    # 两个不同总价
   - {kind: issue, type: uppercase, level: general, bidders: [1]}   # 大小写金额不一致
-  - {kind: issue, type: cert_expired, level: general, bidders: [2]}  # 证书已过期
+  - {kind: issue, type: cert_expired, level: hint, bidders: [2]}  # 证书已过期
   # 样本自带的弱项：甲丙的 PDF 都由同一软件在同一时刻生成，按“生成软件相同且创建时间 10 分钟内”报弱线索
   - {kind: clue, type: props, level: weak, bidders: [0, 2]}
 

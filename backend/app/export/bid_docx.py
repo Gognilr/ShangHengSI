@@ -370,6 +370,9 @@ def _basis(d: _Data, e) -> str:
 def _where(d: _Data, e, bidder) -> str:
     """位置：这一家的文件 · 页（最多 3 处）。"""
     own = [p for p in e.get("places", []) if str(p["bidder_id"]) == bidder] or [p for p in e.get("places", []) if p["bidder_id"] == "tender"]
+    if e.get("requirement_id") and e.get("item_id") and any(p["bidder_id"] == "tender" for p in e.get("places", [])):
+        tender = [p for p in e["places"] if p["bidder_id"] == "tender"]
+        own = [own[0], tender[0], *own[1:], *tender[1:]] if own else tender
     out = list(dict.fromkeys(d.place(p) for p in own))
     return "、".join(out[:3]) + (f" 等 {len(out)} 处" if len(out) > 3 else "") if out else "—"
 

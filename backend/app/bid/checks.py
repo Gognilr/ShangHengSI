@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 # 三步依次提交，前端轮询时先看到先完成的（bid.md 3.1“先出结果的先做”）
 STEPS = {"clues": ("mixed", "contact", "props", "image"),
          "pricing": ("pricing", "multi_total", "sum_total", "ceiling", "low_price", "uppercase", "row_calc", "sum_rows", "tax_calc", "validity",
-                     "deposit", "cert_expired", "ai_instruction", "manual_total_diff", *TERM_LABELS, "performance"),
+                     "deposit", "cert_expired", "opening_date_conflict", "ai_instruction", "manual_total_diff", *TERM_LABELS, "performance"),
          "similar": ("similar",)}
 RANK = {"strong": 3, "medium": 2, "weak": 1, "normal": 0}
 
@@ -576,9 +576,9 @@ def _save_pricing(project, analysis):
     project.pricing_enc = crypto.encrypt_text(json.dumps(analysis, ensure_ascii=False))
 
 
-def _pricing_step(db, task, bidders, nodes, files, *, quote_only=False):
+def _pricing_step(db, task, bidders, nodes, files, *, quote_only=False, materials=()):
     """报价分析、报价规律线索、确定性符合项问题与“本地规则”单元格。"""
-    from app.bid import compliance, pricing, requirements as R
+    from app.bid import certificates, compliance, pricing, requirements as R
     project = db.get(BidProject, task.id)
     from app.bid.service import opening_price
     manual = {str(b.id): opening_price(b) for b in bidders if b.opening_price_enc}
@@ -626,6 +626,16 @@ def _pricing_step(db, task, bidders, nodes, files, *, quote_only=False):
     db.execute(delete(BidCell).where(BidCell.task_id == task.id, BidCell.verdict == "manual", BidCell.requirement_id.in_(
         select(BidRequirement.id).where(BidRequirement.task_id == task.id, BidRequirement.method != "manual"))))
     db.execute(delete(BidCell).where(BidCell.task_id == task.id, BidCell.source == "local", BidCell.verdict != "manual"))
+    tender = bid_nodes(None)
+    dates = certificates.opening_dates(tender)
+    clauses = certificates.tender_clauses(tender, (
+        (r.id, crypto.decrypt_text(r.text_enc), r.locs) for r in db.scalars(select(BidRequirement).where(
+            BidRequirement.task_id == task.id, BidRequirement.enabled.is_(True), BidRequirement.group == "veto"))))
+    incomplete = {m["bidder_id"] for m in materials if not m.get("text") or m.get("error")
+                  or any(m.get(k) for k in ("ocr_pending", "ocr_empty", "ocr_low", "scan_limits"))}
+    if conflict := certificates.date_conflict(project.opening_date, dates, place):
+        title, rows = conflict
+        items.append(_item("issue", [b.id for b in bidders], "opening_date_conflict", "hint", None, title, rows))
     no_table, lump = [], []
     for b in bidders:
         if mode == "fixed" and facts[b.id]["main"] is None:
@@ -635,11 +645,12 @@ def _pricing_step(db, task, bidders, nodes, files, *, quote_only=False):
         done, total = ocr_progress(bidder_files)
         partial = done < total or any(f.parser_version is None for f in bidder_files.values())
         issues, verdicts = compliance.evaluate(b.id, per[b.id], facts[b.id], params, project.opening_date, place,
-                                               mode=mode, partial=partial, grids=per_grids[b.id])
+                                               mode=mode, partial=partial, grids=per_grids[b.id],
+                                               cert_context=(dates, clauses, None in incomplete or str(b.id) in incomplete))
         for it in issues:
             linked = kinds.get(it["kind"], [None])[0]
             items.append(_item("issue", (b.id,), it["type"], it["level"], it["article"], it["title"], it["rows"],
-                               linked.id if linked else None))
+                               it.get("requirement_id") or (linked.id if linked else None)))
         for kind, rows in kinds.items():
             if kind not in verdicts:
                 continue
@@ -716,7 +727,8 @@ def _run_once(db, task, *, progressive=True):
                  + check_images(db, active, files, stats=summary["baseline"], nodes=nodes))
     save("clues", started, clues)
     started = time.monotonic()
-    items, notes = _pricing_step(db, task, [b for b in bidders if nodes.get(b.id) or b.opening_price_enc], nodes, files)
+    items, notes = _pricing_step(db, task, [b for b in bidders if nodes.get(b.id) or b.opening_price_enc], nodes, files,
+                                 materials=summary["materials"])
     save("pricing", started, items if two else [i for i in items if i["kind"] == "issue"], notes)
     started = time.monotonic()
     items, stats = _similar_step(active, nodes, title=task.title) if two else ([], {})

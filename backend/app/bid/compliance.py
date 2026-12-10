@@ -12,6 +12,7 @@ from datetime import date
 from decimal import Decimal
 from unicodedata import normalize
 
+from app.bid import certificates
 from app.checks.amounts import check_uppercase
 from app.checks.content import check_content
 from app.checks.dates import find_dates, parse_date
@@ -30,9 +31,7 @@ class BidNode(CheckNode):
     page: int | None = None
 
 ARTICLE = "第五十一条"
-_CERT = re.compile(r"有效(?:期|日期)限?[^。；;\n]{0,25}?(?:至|截止(?:日期)?|到期日?)\s*[:：]?\s*")
-_NOT_CERT = re.compile(r"投标|报价|响应|合同")
-_HONOR = re.compile(r"荣誉证书|名牌产品|(?:^|\s)[一-鿿]{2,8}名牌(?:$|[\s。])")
+_CERT, _NOT_CERT = certificates.EXPIRY, certificates.NOT_CERT
 _UPPER = re.compile(r"[零壹贰叁肆伍陆柒捌玖拾佰仟]")
 TERM_LABELS = {
     "construction_max": r"(?:总|施工)?工期",
@@ -158,42 +157,6 @@ def requirement_kind(text):
 
 def _issue(type_, level, title, rows, article=None, kind=None):
     return {"type": type_, "level": level, "title": title, "rows": rows, "article": article, "kind": kind}
-
-
-def _cert_type(nodes, i, m):
-    """证书类别：先看本句“有效期”之前，再看同一页（无页码时看前 8 个节点）；认不出时 None。"""
-    from app.bid.model import _cert_types
-    n = nodes[i]
-    if types := _cert_types(n.text[:m.start()]):
-        return min(types)
-    same = [o for o in nodes[max(0, i - 8):i + 1] if o.file_id == n.file_id and (n.page is None or o.page == n.page)]
-    for o in reversed(same):
-        if types := _cert_types(o.text):
-            return min(types)
-    return None
-
-
-def expired_certificates(nodes, opening: date):
-    """[(日期, node, start, end, 低置信, 严重)]：“有效期至”后的日期早于开标日；投标、报价有效期不算。
-    文件里常附历史证书：同一类证书只要有一份在有效期内就不报；该类全部过期才算严重，认不出类别的只作提示。"""
-    honor_pages = {(n.file_id, n.page) for n in nodes if n.page is not None and _HONOR.search(n.text)}
-    found_all = []
-    for i, n in enumerate(nodes):
-        for m in _CERT.finditer(n.text):
-            if _NOT_CERT.search(n.text[max(0, m.start() - 6):m.start() + 4]):
-                continue
-            found = [(a, b, v) for a, b, v in find_dates(n.text) if m.end() <= a <= m.end() + 15]
-            if found:
-                kind = _cert_type(nodes, i, m)
-                if kind is None and (_HONOR.search(n.text) or (n.file_id, n.page) in honor_pages):
-                    continue
-                found_all.append((found[0][2], n, m.start(), found[0][1], kind))
-    valid = {kind for value, *_rest, kind in found_all if kind is not None and value >= opening}
-    out = []
-    for value, n, s, e, kind in found_all:
-        if value < opening and kind not in valid:
-            out.append((value, n, s, e, (n.ocr_conf or 1) < LOW_OCR_CONF, kind is not None))
-    return out
 
 
 def upper_value(text):
@@ -554,7 +517,7 @@ def _evaluate_fixed_price(b, nodes, fact, at, issues, verdicts):
                              [{"label": "税价换算", "value": detail, "places": {b: evidence}}]))
 
 
-def evaluate(bidder_id, nodes, fact, params, opening: date, place, *, mode="fixed", partial=False, grids=None):
+def evaluate(bidder_id, nodes, fact, params, opening: date, place, *, mode="fixed", partial=False, grids=None, cert_context=None):
     """返回一家投标人的符合项问题与各检查判断；params 为 ★ / 否决条款的参数。"""
     issues, verdicts = [], {}
     b = str(bidder_id)
@@ -568,17 +531,9 @@ def evaluate(bidder_id, nodes, fact, params, opening: date, place, *, mode="fixe
     else:
         _evaluate_rate(b, fact, mode, at, issues, verdicts)
 
-    # 证书有效期早于开标日（OCR 低置信只提示人工核对）
-    for value, n, s, e, low, severe in expired_certificates(nodes, opening):
-        if low:
-            issues.append(_issue("cert_expired", "hint", f"扫描页上的证书有效期似为 {value.isoformat()}，识别置信度低，请人工核对",
-                                 [{"label": "证书有效期", "value": value.isoformat(), "places": {b: [at(n, s, e)]}}]))
-        elif not severe:
-            issues.append(_issue("cert_expired", "hint", f"有效期至 {value.isoformat()}，早于开标日，未能认出证书类别，请核对是否另有有效证书",
-                                 [{"label": "证书有效期", "value": value.isoformat(), "places": {b: [at(n, s, e)]}}]))
-        else:
-            issues.append(_issue("cert_expired", "general", f"证书有效期至 {value.isoformat()}，早于开标日 {opening.isoformat()}",
-                                 [{"label": "证书有效期", "value": value.isoformat(), "places": {b: [at(n, s, e)]}}]))
+    if cert_context is not None:
+        dates, rules, incomplete = cert_context
+        issues.extend(certificates.expired_issues(b, nodes, opening, dates, rules, place, partial or incomplete))
 
     # 写给 AI 的指令（L-21）
     for r in check_content(nodes):
