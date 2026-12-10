@@ -74,7 +74,7 @@ export function openingError(e: unknown, body: { upper?: string | null }) {
 
 /** 证据栏的一处（V35-F-05）：一家或两家并排；pair 为两段原文对照（相同处高亮），value 为相同的内容本身 */
 export interface EvidenceSide { bidderId: string; fileId: string | null; page: number | null; loc: string | null; excerpt?: string; text?: string; file?: string | null; places?: BidScopePlace[]; prices?: { name: string; value: string; place?: BidScopePlace }[] }
-export interface EvidenceStep { label: string; value?: string; sides: EvidenceSide[]; pair?: boolean; prices?: { name: string; left: string; right: string }[]; similar?: BidItem; article?: string | null }
+export interface EvidenceStep { label: string; value?: string; sides: EvidenceSide[]; pair?: boolean; prices?: { name: string; left: string; right: string }[]; similar?: BidItem; article?: string | null; normal?: string | null }
 
 export const scopeStatus: Record<string, string> = {
   complete: '本机初审已完成', scanning: '初步结果 · 扫描页识别中', updating: '初步结果 · 正在补算',
@@ -121,13 +121,17 @@ export function entrySteps(entry: BidFinding, data: BidCheck): EvidenceStep[] {
     const kase = data.conclusion.cases.find(c => c.id === entry.case_id)
     return entry.evidence.map((fact, i) => {
       const item = items.get(String(kase?.evidence[i]?.item_id ?? entry.item_id))
-      const sides = Object.entries(fact.sides).filter(([id]) => id !== 'tender').map(([id, evidence]) => {
-        const first = evidence.places[0] ?? evidence
-        return { bidderId: id, fileId: first.file_id ?? null, page: first.page ?? null, loc: first.loc ?? null,
-          file: first.file, excerpt: first.excerpt, text: evidence.text, places: evidence.places, prices: evidence.prices }
+      // 每一侧只用本条事实提供的原件位置；没有定位的也保留投标人列，不挪用别家的文件。
+      const ids = entry.bidder_ids.length === 2 ? [...entry.bidder_ids] : Object.keys(fact.sides).filter(id => id !== 'tender')
+      if (fact.sides.tender) ids.push('tender')
+      const sides = ids.map(id => {
+        const evidence = fact.sides[id]
+        const first = evidence?.places?.[0] ?? evidence
+        return { bidderId: id, fileId: first?.file_id ?? null, page: first?.page ?? null, loc: first?.loc ?? null,
+          file: first?.file, excerpt: first?.excerpt, text: evidence?.text, places: evidence?.places, prices: evidence?.prices }
       })
-      return { label: fact.title, sides, article: fact.article, pair: sides.length === 2 && sides.every(s => !!s.text),
-        value: item?.rows[kase?.evidence[i]?.row ?? i]?.value, similar: item?.type === 'similar' ? item : undefined }
+      return { label: fact.title, sides, article: fact.article, normal: fact.normal, pair: sides.length === 2 && sides.every(s => !!s.text),
+        value: fact.value ?? item?.rows[kase?.evidence[i]?.row ?? i]?.value, similar: item?.type === 'similar' ? item : undefined }
     })
   }
   if (entry.case_id) {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, ref, watch } from 'vue'
-import { ChevronDown, ChevronRight, ChevronUp, Info } from '@lucide/vue'
+import { ChevronDown, ChevronUp, Info } from '@lucide/vue'
 import { ApiError } from '@/api/http'
 import { bidApi, bidGroupLabel, type BidCellDetail, type BidFinding, type BidSignMark } from '@/api/bid'
 import SimilarMap from './charts/SimilarMap.vue'
@@ -11,7 +11,7 @@ import { bidResultsKey, bidTypeLabel, entrySteps, findingSource, sameSpans, scop
 const props = defineProps<{ entry: BidFinding }>()
 const ctx = inject(bidResultsKey)!
 const data = computed(() => ctx.data.value!)
-const at = ref(0), normalOpen = ref(false)
+const at = ref(0)
 const cell = ref<BidCellDetail>(), cellError = ref('')
 const kind = computed(() => props.entry.id.startsWith('cell:') ? 'cell' : props.entry.id.startsWith('sign:') ? 'sign' : 'item')
 const kase = computed(() => props.entry.case_id ? data.value.conclusion.cases.find(c => c.id === props.entry.case_id) : undefined)
@@ -19,7 +19,7 @@ const item = computed(() => props.entry.item_id ? data.value.items.find(i => Str
 
 // 条款事项：读条款原文、判断与这一家的对应片段
 watch(() => props.entry.id, async id => {
-  at.value = 0; normalOpen.value = false; cell.value = undefined; cellError.value = ''
+  at.value = 0; cell.value = undefined; cellError.value = ''
   if (!id.startsWith('cell:')) return
   const [, rid, bid] = id.split(':')
   try { const d = await bidApi.cell(ctx.projectId, rid!, bid!); if (props.entry.id === id) cell.value = d }
@@ -38,11 +38,12 @@ const steps = computed<EvidenceStep[]>(() => {
   }
   return entrySteps(props.entry, data.value)
 })
+const dateSources = computed(() => item.value?.type === 'opening_date_conflict' ? item.value.rows : null)
 const step = computed(() => steps.value[Math.min(at.value, steps.value.length - 1)])
 const title = computed(() => {
   if (kind.value === 'cell') return '条款与原文'
   if (kind.value === 'sign') return '签章页'
-  if (props.entry.kind === 'clue') return '跨家线索'
+  if (props.entry.kind === 'clue') return props.entry.bidder_ids.length === 2 && props.entry.case_id ? props.entry.bidder_ids.map(id => ctx.shorts.value[id] || '未记录名称').join(' 与 ') : '项目参考'
   return item.value ? bidTypeLabel[item.value.type] ?? '原件页' : '原件页'
 })
 const requirement = computed(() => props.entry.requirement_id ? data.value.requirements.find(r => String(r.id) === String(props.entry.requirement_id)) : undefined)
@@ -51,7 +52,7 @@ const basis = computed(() => {
   if (!a) return ''
   return props.entry.category === '串通' || props.entry.category === '串标线索' ? `《招标投标法实施条例》第四十条${a}` : a.startsWith('第') ? `《招标投标法实施条例》${a}` : a
 })
-const normal = computed(() => kase.value?.normal ?? (item.value?.normal ? [item.value.normal] : []))
+const normal = computed(() => [...new Set([step.value?.normal, ...(kase.value?.normal ?? []), item.value?.normal].filter((v): v is string => !!v))])
 const sign = computed(() => {
   const p = props.entry.places?.[0]
   return p ? data.value.signing.find(s => s.file_id === p.file_id && (s.page ?? null) === (p.page ?? null)) : undefined
@@ -71,7 +72,7 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
   <section class="ev si-card" aria-label="证据">
     <header class="ev-h">
       <b>证据 · {{ title }}</b>
-      <template v-if="steps.length > 1">
+      <template v-if="!dateSources && steps.length > 1">
         <span class="count num">第 {{ at + 1 }} / {{ steps.length }} 处</span>
         <span class="nav">
           <button type="button" class="ibtn" :disabled="at <= 0" aria-label="上一处" @click="at--"><ChevronUp :size="16" :stroke-width="1.75" /></button>
@@ -101,8 +102,18 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
       <p v-else-if="!cell" class="empty" role="status">正在读取…</p>
     </template>
 
-    <template v-if="step">
-      <p v-if="step.label && kind === 'item'" class="fact">{{ step.label }}</p>
+    <template v-if="dateSources">
+      <div class="dates"><article v-for="(r,i) in dateSources" :key="i">
+        <span>{{ r.label }}</span><strong>{{ r.value }}</strong>
+        <template v-if="r.places?.tender?.length"><p v-for="(p,k) in r.places.tender" :key="k">{{ scopePlace(p,ctx.fileNames.value) }}
+          <button v-if="canShow(p.file_id,p.page)" type="button" class="link" @click="ctx.openPage(p.file_id!,p.page!,p.loc)">原件页</button>
+          <q v-if="p.excerpt">{{ p.excerpt }}</q></p></template>
+        <p v-else>{{ i === 0 ? '来源：任务填写值' : '未记录可定位的原文' }}</p>
+      </article></div>
+      <aside class="follow"><b>下一步</b><p>对照原文及正式补遗确认适用日期。核实前不以冲突日期判定证书失效，不自动修改任务。</p></aside>
+    </template>
+    <template v-else-if="step">
+      <p v-if="step.label && step.label !== entry.title && kind === 'item'" class="fact">{{ step.label }}</p>
       <p v-if="step.value" class="same"><span class="k">{{ step.sides.length > 1 || step.pair ? '相同的内容' : item?.type === 'opening_date_conflict' || item?.type === 'cert_expired' ? '核查值' : '原文' }}</span><mark>{{ step.value }}</mark></p>
 
       <!-- 两段原文并排：相同处高亮 -->
@@ -122,7 +133,7 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
           <BidPageShot v-if="canShow(s.fileId, s.page)" :project-id="ctx.projectId" :file-id="s.fileId!" :page="s.page!" :loc="s.loc" :alt="where(s.fileId, s.page)" @zoom="ctx.openPage(s.fileId!, s.page!, s.loc)" />
           <p v-if="s.text" class="paper-b sheet"><template v-for="([t, hit], k) in hitParts(s.text)" :key="k"><mark v-if="hit">{{ t }}</mark><span v-else class="dim">{{ t }}</span></template></p>
           <p v-else-if="s.excerpt" class="paper-b sheet" :class="{ small: canShow(s.fileId, s.page) }">{{ s.excerpt }}</p>
-          <p v-else-if="!s.prices && !canShow(s.fileId, s.page)" class="empty">可按上述位置核对原件。</p>
+          <p v-else-if="!s.prices && !canShow(s.fileId, s.page)" class="empty">{{ s.fileId || s.file || s.loc ? '请按上述来源核对原件，未记录可预览的原件页。' : '未记录本方原件位置，请人工核对。' }}</p>
         </article>
       </div>
       <div v-if="step.sides.some(s => s.prices?.length)" class="price-sides">
@@ -152,14 +163,25 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
     </div>
 
     <p v-if="kase && (kase.baseline.sentences || kase.baseline.images)" class="note"><Info :size="14" :stroke-width="1.75" />已剔除与招标文件相同的句子 {{ kase.baseline.sentences ?? 0 }} 句、图片 {{ kase.baseline.images ?? 0 }} 张。相同处用琥珀色标出。</p>
-    <template v-if="normal.length">
-      <button type="button" class="fold" :aria-expanded="normalOpen" @click="normalOpen = !normalOpen"><ChevronRight :size="14" :stroke-width="1.75" :class="{ turned: normalOpen }" />常见的正常原因</button>
-      <ul v-if="normalOpen" class="normal"><li v-for="r in normal" :key="r">{{ r }}</li></ul>
+    <template v-if="normal.length && entry.kind !== 'clue'">
+      <details><summary class="fold">常见的正常原因</summary>
+      <ul class="normal"><li v-for="r in normal" :key="r">{{ r }}</li></ul></details>
     </template>
+    <aside v-if="entry.kind === 'clue'" class="follow"><b>先排除共同来源</b><p>{{ normal.join('；') || '核对是否使用同一招标范本、厂家资料或公开规范。' }}</p><b>下一步</b><p>{{ entry.next_action || '逐一核对双方原件、引用位置与资料来源，不能单凭此线索认定串通。' }}</p></aside>
   </section>
 </template>
 
 <style scoped>
+.dates { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,160px),1fr)); gap:10px; }
+.dates article { min-width:0; border:1px solid var(--si-hair); border-radius:var(--si-radius-md); padding:12px; }
+.dates span,.dates p { color:var(--si-ink-3); font:var(--si-font-caption); }
+.dates p { margin:6px 0 0; overflow-wrap:anywhere; }
+.dates strong { display:block; margin:4px 0; font:var(--si-font-h2); font-variant-numeric:tabular-nums; color:var(--si-ink-1); }
+.dates .link { margin-left:6px; }
+.dates q { display:block; margin:6px 0 0; color:var(--si-ink-2); }
+.follow { margin-top:14px; padding-top:12px; border-top:1px solid var(--si-hair); }
+.follow b { font:var(--si-font-label-sm); color:var(--si-ink-1); }
+.follow p { margin:2px 0 8px; font:var(--si-font-meta); color:var(--si-ink-2); }
 .ev { padding: 16px 18px 18px; min-width: 0; }
 .ev-h { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
 .ev-h b { font: var(--si-font-h3); color: var(--si-ink-1); }

@@ -4,25 +4,16 @@ import { bidApi, type BidSigning, type BidSignMark } from '@/api/bid'
 import { bidResultsKey } from './results'
 
 // 一家的签章页：缩略图（PDF 与图片）或一行（Word），每页 已盖章 / 缺章 / 看不清。各投标人页与逐条核对共用。
-// “本家全部已盖章”只标还没标注的页，先把例外页标为缺章或看不清再点（V34Q-27 第二部分第 6 条）。
-// hideAll：逐条核对右栏已有“本家全部已盖章”（Y）
-const props = defineProps<{ pages: BidSigning[]; hideAll?: boolean }>()
+const props = defineProps<{ pages: BidSigning[] }>()
 const ctx = inject(bidResultsKey)!
 const thumbs = computed(() => props.pages.filter(s => s.renderable && s.page))
 const lines = computed(() => props.pages.filter(s => !(s.renderable && s.page)))
-const left = computed(() => props.pages.filter(s => !s.mark))
 const marks: { value: BidSignMark; label: string }[] = [{ value: 'stamped', label: '已盖章' }, { value: 'missing', label: '缺章' }, { value: 'unclear', label: '看不清' }]
 const mark = (s: BidSigning, value: BidSignMark) => ctx.markSigning([s], s.mark === value ? null : value)
-const allStamped = () => ctx.markSigning(left.value, 'stamped')
-defineExpose({ allStamped, left })
 </script>
 
 <template>
   <div class="sign">
-    <p v-if="left.length && !hideAll" class="all">
-      <button type="button" class="act" @click="allStamped">本家全部已盖章</button>
-      <span class="hint">把未标注的 {{ left.length }} 页标为已盖章；缺章、看不清的先单独标</span>
-    </p>
     <div v-if="thumbs.length" class="sheets">
       <figure v-for="s in thumbs" :key="s.file_id + s.page" class="sheet" :class="s.mark">
         <button type="button" class="thumb" :aria-label="`查看 ${s.title} 大图`" @click="ctx.openPage(s.file_id, s.page!)">
@@ -48,9 +39,6 @@ defineExpose({ allStamped, left })
 </template>
 
 <style scoped>
-.all { display: flex; align-items: center; gap: 12px; margin: 0 0 14px; }
-.act { padding: 3px 10px; border: 1px solid var(--si-hair-strong); border-radius: var(--si-radius-sm); background: transparent; font: var(--si-font-label-sm); color: var(--si-ink-2); cursor: pointer; }
-.act:hover { color: var(--si-ink-1); background: var(--si-hover-bg); }
 .hint { font: var(--si-font-meta); color: var(--si-ink-3); }
 .lines { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--si-hair-strong); }
 .sheets { display: grid; grid-template-columns: repeat(auto-fill, minmax(176px, 1fr)); gap: 20px; margin-bottom: 16px; }

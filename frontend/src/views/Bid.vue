@@ -24,8 +24,8 @@ const ruler = ref<BidOpeningRuler>()
 const creating = ref(false), dialog = ref(false), dialogError = ref('')
 const STEPS = [
   { icon: UploadCloud, title: '招标文件与条款', desc: '开标前上传招标文件，核对 ★、否决与“必须 / 不得”条款。' },
-  { icon: FolderOpen, title: '投标文件', desc: '把各家的文件夹一起拖进来，每个文件夹建一家；带密码的 PDF 就地输入。' },
-  { icon: ScanSearch, title: '检查与问题清单', desc: '开标时本机找出否决类问题与串标线索，定位到原件页，导出问题清单。' },
+  { icon: FolderOpen, title: '投标文件', desc: '按投标人归集已获准查阅的文件副本；不接收未启封的正式投标文件。' },
+  { icon: ScanSearch, title: '检查与问题清单', desc: '本机核对条款、日期和报价，并按投标人对列出跨家线索。' },
 ]
 type Phase = '' | 'active' | 'done'
 const PHASES: { value: Phase; label: string }[] = [{ value: '', label: '全部' }, { value: 'active', label: '进行中' }, { value: 'done', label: '已完成' }]
@@ -187,7 +187,7 @@ watch(() => route.query.new, value => { if (value) { openDialog(); void router.r
     <header class="head">
       <div class="head-text">
         <h1 class="entry-title">标书初审</h1>
-        <p class="entry-lede">招标文件与各家投标文件在本机比对，开标时找出否决类问题与串标线索。不打分，不推荐中标人。</p>
+        <p class="entry-lede">核对已获授权的材料，查看原件与跨家线索。不打分，不推荐中标人。</p>
       </div>
       <el-button type="primary" size="large" class="create" @click="openDialog"><Plus :size="18" :stroke-width="1.75" />新建初审项目</el-button>
     </header>

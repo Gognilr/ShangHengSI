@@ -152,12 +152,14 @@ export interface BidConclusionEntry {
 }
 export interface BidScopePlace { file_id?: string | null; file?: string | null; page?: number | null; loc?: string | null; image?: number; excerpt?: string }
 export interface BidManualAction extends BidScopePlace {
+  requirement_id?: string; check?: string
   bidder_id?: string | null; type: string; text: string; reason?: string
 }
 export interface BidFinding extends BidConclusionEntry {
+  priority?: 'priority' | 'review' | 'reference'; next_action?: string
   kind: 'clue' | 'compliance' | 'other'; dismissed: boolean
   evidence?: {
-    title: string; type: string; normal?: string | null; article?: string | null
+    title: string; type: string; value?: string; normal?: string | null; article?: string | null
     sides: Record<string, BidScopePlace & { text?: string; places: BidScopePlace[]; prices?: { name: string; value: string; place?: BidScopePlace }[] }>
   }[]
 }
@@ -184,7 +186,7 @@ export interface BidConclusionData {
   project_summary: BidScopeSummary
   bidder_summaries: Record<string, BidScopeSummary>
   findings: BidFinding[]
-  lede: string; sub: string | null; collusion?: { state: 'skipped' | 'running' | 'found' | 'none'; text: string }; lookup?: number; severe: BidConclusionEntry[]; hint: BidConclusionEntry[]; dismissed: BidConclusionEntry[]
+  lede: string; sub: string | null; collusion?: { state: 'skipped' | 'running' | 'found' | 'none' | 'unknown'; text: string; coverage?: 'complete' | 'partial' | 'unknown'; compared_bidders?: number | null; total_bidders?: number; pending_pairs?: number }; lookup?: number; severe: BidConclusionEntry[]; hint: BidConclusionEntry[]; dismissed: BidConclusionEntry[]
   cases: BidCase[]
   bidders: { id: string; name: string; short: string; severe: number; hint: number; total: string | null; manual_total: boolean }[]
 }

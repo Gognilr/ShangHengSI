@@ -9,18 +9,19 @@ import { ApiError } from '@/api/http'
 import { reportApi } from '@/api/report'
 import { useAuthStore } from '@/stores/auth'
 import { bidTrip } from '@/utils/trip'
-import { bidApi, type BidCategory, type BidCheck, type BidFolder, type BidOpeningPriceInput, type BidProject, type BidSettings, type BidSigning, type BidSignMark } from '@/api/bid'
+import { bidApi, type BidCategory, type BidCheck, type BidFolder, type BidProject, type BidSettings, type BidSigning, type BidSignMark } from '@/api/bid'
 import RowMore from '@/components/RowMore.vue'
 import SiTrip from '@/components/ui/SiTrip.vue'
 import BidFiles from '@/components/bid/BidFiles.vue'
 import BidderCard from '@/components/bid/BidderCard.vue'
 import BidderTile from '@/components/bid/BidderTile.vue'
 import BidSignSheets from '@/components/bid/BidSignSheets.vue'
-import { bidResultsKey, openingError, shortNames, type BidResultsContext } from '@/components/bid/results'
+import { bidResultsKey, shortNames, type BidResultsContext } from '@/components/bid/results'
 import { matchInvitee, nameKey } from '@/components/bid/invitees'
 import { folderPath } from '@/components/bid/folders'
 import BidSettingsDialog from '@/components/bid/BidSettingsDialog.vue'
 import BidRequirements from '@/components/bid/BidRequirements.vue'
+import BidMaterialDesk from '@/components/bid/BidMaterialDesk.vue'
 import BidResults from '@/components/bid/BidResults.vue'
 import BidSentDrawer from '@/components/bid/BidSentDrawer.vue'
 
@@ -292,44 +293,12 @@ async function reopen() {
 async function exportReport(scope: 'full' | 'clues') {
   if (exporting.value) return
   exporting.value = true
-  try { if (await reportApi.bid(id.value, scope) === 'downloaded') ElMessage.success(scope === 'full' ? '问题清单已下载' : '串标线索已下载') }
+  try { if (await reportApi.bid(id.value, scope) === 'downloaded') ElMessage.success(scope === 'full' ? '问题清单已下载' : '跨家线索已下载') }
   catch (e) { ElMessage.error(e instanceof ApiError ? e.message : '导出失败，请稍后重试') }
   finally { exporting.value = false }
 }
 async function reparse() { await mutate(() => bidApi.parse(id.value)) }
 async function renameBidder(bidder: string, name: string) { await mutate(() => bidApi.renameBidder(id.value, bidder, name)); if (phase.value === 'results') void loadCheck() }
-// 唱标价（V34-B-06e）：失败时在卡片内提示，不弹全局错误
-const openingFailed = ref<Record<string, string>>({})
-const openingLocked = computed(() => pending.value || phase.value === 'checking'
-  || (phase.value === 'materials' && project.value?.busy)
-  || (phase.value === 'results' && (reopenBlock.value || project.value?.files.some(f => f.original_deleted))))
-async function saveOpening(bidder: string, body: BidOpeningPriceInput, done: () => void) {
-  if (openingLocked.value || saving) return
-  const current = generation
-  const projectId = id.value
-  const checked = phase.value === 'results'
-  delete openingFailed.value[bidder]
-  pending.value = true
-  ++edits; ++checkRequest; saving++; resetTimer()
-  try {
-    if (checked) {
-      const updated = await bidApi.openingPrice(projectId, bidder, body)
-      if (current !== generation) return
-      check.value = updated
-      await load(false) // 抽屉的唱标价沿用项目详情里的服务端格式
-    } else {
-      const updated = await bidApi.openingPriceBefore(projectId, bidder, body)
-      if (current !== generation) return
-      accept(updated)
-    }
-    if (current === generation) done()
-  } catch (e) {
-    if (current === generation) {
-      openingFailed.value[bidder] = openingError(e, body)
-      void load(false)
-    }
-  } finally { saving--; pending.value = false }
-}
 async function removeBidder(bidder: string) { await mutate(() => bidApi.removeBidder(id.value, bidder)); if (!error.value) bidderOpen.value = '' }
 async function addBidder() {
   if (blocked.value) return
@@ -429,7 +398,6 @@ async function removeProject() {
 // 投标人卡：材料阶段点开抽屉；结果出来后点卡片只看这一家，再点取消
 function selectBidder(bid: string) {
   selected.value = selected.value === bid ? '' : bid
-  document.getElementById('bid-summary')?.scrollIntoView({ block: 'start' })
 }
 const drawerBidder = computed(() => project.value?.bidders.find(b => b.id === bidderOpen.value))
 const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.bidder_id === bidderOpen.value))
@@ -457,7 +425,7 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
           <RowMore :disabled="pending">
             <el-dropdown-item @click="openSettings">项目设置</el-dropdown-item>
             <el-dropdown-item v-if="phase === 'results'" :disabled="reopenBlock" @click="reopen">返回修改材料</el-dropdown-item>
-            <el-dropdown-item v-if="phase === 'results'" :disabled="exporting || !auth.can('use.export')" @click="exportReport('clues')">只导出串标线索</el-dropdown-item>
+            <el-dropdown-item v-if="phase === 'results'" :disabled="exporting || !auth.can('use.export')" @click="exportReport('clues')">只导出跨家线索</el-dropdown-item>
             <el-dropdown-item v-else :disabled="blocked || !project.files.length" @click="reparse">重新读取全部文件</el-dropdown-item>
             <el-dropdown-item v-if="(project.sent_count ?? 0) > 0" @click="sentOpen = true">查看实际发送内容</el-dropdown-item>
             <el-dropdown-item divided class="danger-item" @click="removeProject">删除项目</el-dropdown-item>
@@ -465,7 +433,7 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
         </div>
       </header>
       <div class="badges">
-        <span class="si-badge is-line"><Calendar :size="13" :stroke-width="1.75" />开标 {{ project.opening_date }}</span>
+        <span class="si-badge is-line"><Calendar :size="13" :stroke-width="1.75" />任务开标日 {{ project.opening_date }}</span>
         <span class="si-badge is-line"><Users :size="13" :stroke-width="1.75" />{{ project.bidders.length }} 家投标人</span>
         <span v-if="categoryName" class="si-badge is-line"><Tags :size="13" :stroke-width="1.75" />{{ categoryName }}</span>
         <span v-if="project.policy === 'local_only'" class="si-badge is-brand"><Lock :size="13" :stroke-width="1.75" />只在本机处理</span>
@@ -475,8 +443,11 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
       <SiNotice v-if="notice" class="alert" :title="notice" type="warning" @close="notice = ''" />
       <SiNotice v-if="project.check.state === 'failed'" class="alert" type="error" :closable="false" :title="`检查没有完成：${project.check.error ?? '请重新开始'}`" />
 
-      <BidResults v-if="phase === 'results'" class="results" :project="project" :bidder="selected" :model-key="modelKey" @changed="load(false)" @refresh="refreshCheck" @clear="selected = ''" @bidder="selectBidder" @files="bidderOpen = $event" />
+      <BidMaterialDesk v-if="phase === 'results'" :project="project" :conclusion="conclusion" :selected="selected" @tender="tenderOpen = true" @files="bidderOpen = $event" @bidder="selectBidder" @clear="selected = ''" />
+      <BidResults v-if="phase === 'results'" class="results" :project="project" :bidder="selected" :model-key="modelKey" @changed="load(false)" @refresh="refreshCheck" @clear="selected = ''" @tender="tenderOpen = true" @retry="loadCheck" @files="bidderOpen = $event" />
 
+      <template v-if="phase !== 'results'">
+      <p class="upload-scope">仅加入已获授权、可查阅的材料副本；未启封的正式投标文件不得上传。</p>
       <!-- 招标文件卡：满宽；没有文件时就是拖放区 -->
       <section v-if="!tender" class="tender drop-card si-card" :class="{ over: overTender }" role="button" tabindex="0" :aria-disabled="blocked"
         @click="choose()" @keydown.enter="choose()" @dragover.prevent="overTender = !blocked" @dragleave.self="overTender = false" @drop.prevent="drop($event)">
@@ -499,7 +470,7 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
         <div class="bidders si-stagger" :class="{ lone: !project.bidders.length && !waiting.length, dim: !!selected }">
           <BidderTile v-for="b in project.bidders" :key="b.id" :bidder="b" :files="filesOf(b.id)" :busy="project.busy" :ocr-incomplete="phase === 'materials' && ocrIncomplete" :phase="phase" :disabled="blocked"
             :severe="conclusion ? counts[b.id]?.severe : undefined" :hint="conclusion ? counts[b.id]?.hint : undefined" :covered="conclusion?.bidder_summaries[b.id]?.counts?.files"
-            :preliminary="preliminary" :selected="selected === b.id" :price="check?.pricing?.bidders[b.id]"
+            :preliminary="preliminary" :selected="selected === b.id"
             @open="bidderOpen = b.id" @select="selectBidder(b.id)" @drop="e => drop(e, b.id)" />
           <div v-for="name in waiting" :key="name" class="bc-wait" :class="{ over: overWaiting === name }" role="button" tabindex="0" :aria-disabled="blocked" :aria-label="`为 ${name} 加入投标文件`"
             @click="choose(undefined, name)" @keydown.enter="choose(undefined, name)" @dragover.prevent="overWaiting = name" @dragleave.self="overWaiting = null" @drop.prevent.stop="drop($event, undefined, false, name)">
@@ -514,6 +485,7 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
           </div>
         </div>
       </section>
+      </template>
       <p v-if="phase === 'materials'" class="limits num">单个文件 {{ project.limits.file_mb }} MB 以内 · PDF 不超过 {{ project.limits.pdf_pages }} 页 · 全项目扫描页与图片合计 {{ project.limits.ocr_pages }} 页 · 至少 2 家才比对串标线索</p>
 
       <!-- 检查中：不出任何结论 -->
@@ -546,9 +518,8 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
     <el-drawer v-if="project" :model-value="!!drawerBidder" size="480px" append-to-body :title="drawerBidder ? `${drawerBidder.code.replace(/[（）()]/g, '')}　${drawerBidder.short || drawerBidder.name}` : ''" class="bid-drawer" @update:model-value="(v: boolean) => { if (!v) bidderOpen = '' }">
       <template v-if="drawerBidder">
         <BidderCard :key="drawerBidder.id" flat :project-id="id" :bidder="drawerBidder" :files="filesOf(drawerBidder.id)" :disabled="blocked" :busy="project.busy" :row-errors="rowErrors" :suggest="suggestions[drawerBidder.id]"
-          :rate-quote="project.quote_mode === 'rate' || project.quote_mode === 'discount'" :opening-failed="openingFailed[drawerBidder.id]" :opening-disabled="openingLocked"
           @rename="name => renameBidder(drawerBidder!.id, name)" @remove="removeBidder(drawerBidder!.id)" @pick="choose(drawerBidder!.id)" @drop="e => drop(e, drawerBidder!.id)"
-          @password="setPassword" @remove-file="removeFile" @opening="(body, done) => saveOpening(drawerBidder!.id, body, done)" @adopt="name => renameBidder(drawerBidder!.id, name)" />
+          @password="setPassword" @remove-file="removeFile" @adopt="name => renameBidder(drawerBidder!.id, name)" />
         <p v-if="locked" class="hint d-lock">开始检查后材料锁定；要增减文件，在页头“更多”里选“返回修改材料”。</p>
         <section v-if="phase === 'results' && check" class="d-sec sign">
           <div class="d-head"><h3>签章页</h3><span class="hint num">已标 {{ drawerSigning.filter(s => s.mark).length }} / {{ drawerSigning.length }}</span></div>
@@ -618,6 +589,7 @@ h1 { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis
 .head-trip { margin-left: auto; }
 .alert { margin-top: 16px; }
 
+.upload-scope { margin:16px 0 -14px; color:var(--si-ink-3); font:var(--si-font-meta); }
 .tender { display: flex; align-items: center; gap: 14px; margin-top: 24px; padding: 14px 20px; }
 .tender.over { border-color: var(--si-brand-2); background: var(--si-blue-tint); }
 .mod { --mc: var(--si-m-bid); --mc-soft: var(--si-m-bid-soft); width: 40px; height: 40px; }
