@@ -184,3 +184,13 @@ def test_incomplete_stored_proof_is_always_a_hint():
     assert C.verified_item(item)
     item["rows"][2]["places"] = {}
     assert not C.verified_item(item)
+
+
+@pytest.mark.parametrize("notice", ["本项目开标日期变更为2026-12-16。",
+                                    "现将本项目开标时间由2026-11-16调整为2026-12-16。"])
+def test_correction_notice_cannot_be_silently_ignored(notice):
+    dates = C.opening_dates([node("开标日期：2026-11-16。"), node(notice, loc="ERRATUM")])
+    assert {v.isoformat() for v, _ in dates} == {"2026-11-16", "2026-12-16"}
+    assert any(p["loc"] == "ERRATUM" for r in C.date_conflict(DAY, dates, locate)[1] for p in r.get("places", {}).get("tender", []))
+    [issue] = findings(opening="开标日期：2026-11-16。" + notice)
+    assert issue["level"] == "hint"
