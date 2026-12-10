@@ -5,10 +5,12 @@ import uuid
 
 from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session as DbSession
 
 from app.admin.alerts import admin_alerts
 from app.audit import service as audit
+from app.auth import release_notes
 from app.auth.schemas import (
     ClientVersionOut,
     DeviceBindCodeOut,
@@ -28,7 +30,7 @@ from app.auth.schemas import (
 from app.auth.service import authenticate, change_password
 from app.config import get_settings
 from app.db.base import utcnow
-from app.db.models import DeviceSession, User
+from app.db.models import DeviceSession, ReleaseNoteReceipt, User
 from app.db.models import Session as UserSession
 from app.db.session import get_db
 from app.security.errors import AppError, NotFoundError
@@ -49,6 +51,7 @@ from app.security.sessions import (
     load_session,
     new_device_session,
     new_session,
+    require_auth,
     set_session_cookie,
 )
 
@@ -115,6 +118,27 @@ def me(ctx: AuthContext = Depends(auth_context), db: DbSession = Depends(get_db)
     perms = user_permissions(db, ctx.user.id)
     alerts = admin_alerts(db, perms) if not ctx.user.must_change_password else []
     return MeOut(user=UserOut.of(db, ctx.user), csrf_token=ctx.session.csrf_token, alerts=alerts, version=get_settings().app_version)
+
+
+@router.get("/release-notes", response_model=release_notes.ReleaseNotesOut)
+def list_release_notes(response: Response, ctx: AuthContext = Depends(require_auth),
+                       db: DbSession = Depends(get_db)) -> release_notes.ReleaseNotesOut:
+    response.headers["Cache-Control"] = "private, no-store"
+    version = get_settings().app_version
+    pending = (version if release_notes.announced(version)
+               and db.get(ReleaseNoteReceipt, (ctx.user.id, version)) is None else None)
+    return release_notes.ReleaseNotesOut(user_id=ctx.user.id, server_version=version,
+                                        items=release_notes.history(version), pending_version=pending)
+
+
+@router.post("/release-notes/{version}/ack", status_code=status.HTTP_204_NO_CONTENT)
+def acknowledge_release(version: str, ctx: AuthContext = Depends(require_auth),
+                        db: DbSession = Depends(get_db)) -> Response:
+    if version != get_settings().app_version or not release_notes.announced(version):
+        raise NotFoundError()
+    db.execute(insert(ReleaseNoteReceipt).values(user_id=ctx.user.id, version=version).on_conflict_do_nothing())
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/password", status_code=status.HTTP_204_NO_CONTENT)
