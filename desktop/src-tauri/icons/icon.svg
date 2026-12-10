@@ -1,13 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="商衡SI">
-  <title>商衡SI · 衡线</title>
-  <defs>
-    <linearGradient id="tile" x2="1" y2="1" x1="0" y1="1">
-      <stop stop-color="#066B5D"/>
-      <stop offset="1" stop-color="#0E927E"/>
-    </linearGradient>
-  </defs>
-  <rect x="1" y="1" width="46" height="46" rx="10" fill="url(#tile)"/>
-  <path d="M25 10H16a3 3 0 0 0-3 3v22a3 3 0 0 0 3 3h15a3 3 0 0 0 3-3V20" fill="none" stroke="#fff" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="7" y="21" width="34" height="6" rx="3" fill="#fff"/>
-  <path d="M34 6c.7 3.6 2.4 5.3 6 6-3.6.7-5.3 2.4-6 6-.7-3.6-2.4-5.3-6-6 3.6-.7 5.3-2.4 6-6Z" fill="#DDD1FF"/>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="512" height="512" viewBox="0 0 24 24">
+<title>商衡 SI · A 透明底</title>
+<defs>
+<path id="paper" d="M12.5 2.5H8.5a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h7a2 2 0 0 0 2-2V10"/>
+<rect id="bar" x="3" y="10" width="18" height="4" rx="2"/>
+<path id="star" d="M17.5 1.5c.3 1.9.9 2.6 3 3-2.1.4-2.7 1.1-3 3-.3-1.9-.9-2.6-3-3 2.1-.4 2.7-1.1 3-3z"/>
+</defs>
+<g stroke="#FFFFFF" stroke-linecap="round" stroke-linejoin="round">
+ <use xlink:href="#paper" fill="none" stroke-width="3.3"/>
+ <use xlink:href="#bar" fill="#FFFFFF" stroke-width="1.3"/>
+ <use xlink:href="#star" fill="#FFFFFF" stroke-width="2.1"/>
+</g>
+<use xlink:href="#paper" fill="none" stroke="#078A76" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<use xlink:href="#bar" fill="#078A76"/>
+<use xlink:href="#star" fill="#6D5BF6" stroke="#6D5BF6" stroke-width=".8" stroke-linejoin="round"/>
 </svg>

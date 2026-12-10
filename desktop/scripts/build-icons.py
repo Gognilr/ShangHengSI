@@ -12,7 +12,7 @@ sizes = (256, 16, 20, 24, 32, 40, 48, 64, 96, 128)
 with TemporaryDirectory() as temporary:
     frames = {}
     for size in (*sizes, 512):
-        source = icons / ("icon-small.svg" if size <= 24 else "icon.svg")
+        source = icons / "icon.svg"
         output = Path(temporary) / f"{size}.png"
         run(["inkscape", str(source), f"--export-width={size}", f"--export-filename={output}"], check=True)
         frames[size] = output.read_bytes()
