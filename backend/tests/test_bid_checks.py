@@ -205,7 +205,7 @@ def test_local_check_two_similar_pricing_compliance(owner, db_sessionmaker):
     assert not any(i["type"] == "pricing" and x in i["bidder_ids"] for i in result["items"])
     issues = {(i["type"], i["bidder_ids"][0]): i for i in result["items"] if i["kind"] == "issue"}
     assert issues[("uppercase", b)]["level"] == "general"
-    assert issues[("multi_total", x)]["level"] == "veto" and issues[("cert_expired", x)]["level"] == "general"
+    assert issues[("multi_total", x)]["level"] == "veto" and issues[("cert_expired", x)]["level"] == "hint"
     # 关键参数已撤下：不再比对最高限价、投标有效期与保证金（V35-E-01）
     assert not any(t in ("ceiling", "validity", "deposit") for t, _b in issues)
     assert not any(bidder == a for _t, bidder in issues)  # 甲无问题
@@ -514,14 +514,16 @@ def test_last_ocr_page_committed_before_first_check_publication(owner, db_sessio
 def test_unclassified_valid_certificate_does_not_hide_an_unrelated_expiry():
     from datetime import date
 
-    from app.bid.compliance import BidNode, expired_certificates
+    from app.bid.compliance import BidNode
+    from app.bid.certificates import expired_issues
 
     expired = BidNode("F1-PG1-P1", "虚构凭证甲 有效期至：2025-01-01", 1, None, file_id=1, page=1)
     valid = BidNode("F2-PG1-P1", "虚构凭证乙 有效期至：2027-01-01", 2, None, file_id=2, page=1)
     honor = BidNode("F3-PG1-B1", "示范名牌", 3, None, file_id=3, page=1)
     award_date = BidNode("F3-PG1-B2", "有效期至：2024-01-01", 3, None, file_id=3, page=1)
-    [result] = expired_certificates([expired, valid, honor, award_date], date(2026, 11, 24))
-    assert result[1] == expired and not result[-1]
+    [result] = expired_issues("b", [expired, valid, honor, award_date], date(2026, 11, 24), [], [],
+                              lambda n, a, b: {"loc": n.loc})
+    assert result["rows"][0]["places"]["b"] == [{"loc": expired.loc}] and result["level"] == "hint"
 
 
 def test_bid_clues_keep_bidder_evidence_and_skip_issuer_and_trade_aliases():

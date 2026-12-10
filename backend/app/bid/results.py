@@ -345,7 +345,10 @@ def check_view(db, task):
             "signing": [{**s, "file": files[s["file_id"]].original_name, "renderable": renderable(files[s["file_id"]]),
                          "mark": marks.get(signing_key(s["file_id"], s["page"], s["loc"]))}
                         for s in summary.get("signing", []) if s["file_id"] in files]}
-    from app.bid import conclusion
+    from app.bid import certificates, conclusion
+    for item in view["items"]:
+        if item["type"] == "cert_expired" and not certificates.verified_item(item):
+            item["level"] = "hint"  # 只改读取投影，保留原记录、条目 ID 与来源定位。
     bidders = {str(b.id): crypto.decrypt_text(b.name_enc) for b in db.scalars(
         select(BidBidder).where(BidBidder.task_id == task.id).order_by(BidBidder.seq))}
     view["conclusion"] = conclusion.build(
