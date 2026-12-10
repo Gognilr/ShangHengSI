@@ -469,18 +469,21 @@ def test_skips_deleted_finished_and_resumes_running(db_sessionmaker, owner, read
     assert len(requests) == 1
     import uuid
     run_job(db_sessionmaker, uuid.uuid4())  # 不存在：不报错
-    # worker 异常退出后重新入队：running 的轮次会重新审核，旧结果不会重复
+    # 新建一轮，模拟 worker 已提交 running、尚未产生结果即中断。
+    # 重排只改队列项，不会把已完成的审核/任务重新打开。
+    interrupted_task = ready_task(owner)
+    interrupted = new_run(db_sessionmaker, interrupted_task, owner)
     with db_sessionmaker() as db:
-        db.get(ReviewRun, run.id).status = "running"
+        t = db.get(Task, interrupted_task.id)
+        assert (t.status, t.latest_run_id) == ("reviewing", interrupted.id)
+        r = db.get(ReviewRun, interrupted.id)
+        r.status, r.started_at = "running", r.queued_at
         db.commit()
+    run_job(db_sessionmaker, interrupted.id)
+    assert len(requests) == 2 and get_run(db_sessionmaker, interrupted.id).status == "completed"
     with db_sessionmaker() as db:
-        db.execute(Finding.__table__.delete())
-        db.execute(RequirementResult.__table__.delete())
-        db.commit()
-    run_job(db_sessionmaker, run.id)
-    assert len(requests) == 2 and get_run(db_sessionmaker, run.id).status == "completed"
-    with db_sessionmaker() as db:
-        assert db.scalar(select(func.count()).select_from(Finding)) == 1
+        for rid in (run.id, interrupted.id):
+            assert db.scalar(select(func.count()).select_from(Finding).where(Finding.run_id == rid)) == 1
 
 
 def test_task_deleted_during_model_call(db_sessionmaker, owner, ready_task, llm):
