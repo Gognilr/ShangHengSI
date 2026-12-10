@@ -74,7 +74,7 @@ V39-Z 补修：V39Q-21 证书否决证据门与项目日期核对已完成（202
 V39-Z 补修：V39Q-22 标书核查台与跨家证据归因已完成（2026-12-10，Codex 云端，Docker 152 项通过，前端构建与 5 项专项通过，[报告](reports/V39-Z-bid-evidence-review.md)）。在独立分支待负责人验收，不自动合并。
 
 V39-Z 补修：V39Q-23 工作台与审核结果界面小修已完成（2026-12-10，两路 GPT-6.2 Sol Ultra，云端前端构建与合成浏览器验证通过，[报告](reports/V39-HF-review-ui-polish.md)）。独立分支待验收。
-V39-Z 补验：V39Q-24 证据质量与数据流向（2026-12-10，四路 GPT-6.2 Astra Ultra 云端实现，见[补验报告](reports/V39-Z-evidence-quality.md)）。OCR 与标书相似试验未接入生产；上线另验。
+V39-Z 补验：V39Q-24 证据质量与数据流向（2026-12-10，四路 GPT-6.2 Astra Ultra 云端实现，Docker 专项及前端构建与 Chromium 4 项通过，见[补验报告](reports/V39-Z-evidence-quality.md)）。OCR 同机纯 CPU 虚构冒烟 No-Go、线索试验未接入生产，独立分支待验收。
 
 ---
 
