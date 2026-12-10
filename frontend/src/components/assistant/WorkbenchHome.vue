@@ -165,7 +165,7 @@ const todos = computed<Todo[]>(() => {
 .greet { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; }
 .greet-row { display: inline-flex; align-items: center; justify-content: center; gap: 12px; }
 .greet-mark { flex: none; }
-.greet-title { margin: 0; font: var(--si-font-h1); letter-spacing: -.015em; color: var(--si-ink-1); overflow-wrap: anywhere; }
+.greet-title { margin: 0; font: var(--si-font-greeting); letter-spacing: -.015em; color: var(--si-ink-1); overflow-wrap: anywhere; }
 
 /* 轻量化出口信任条 */
 .trust { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px 16px; margin: 0; font: var(--si-font-caption); color: var(--si-ink-3); }

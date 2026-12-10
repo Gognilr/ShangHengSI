@@ -430,7 +430,7 @@ async function onGenerate() {
 .rev-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 4px; border-bottom: 1px solid var(--si-hair-faint); }
 .rev-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .sum-chip { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 10px; border-radius: var(--si-radius-badge); font: var(--si-font-badge); }
-.sum-chip--ok { background: var(--si-brand-soft); color: var(--si-brand-ink); }
+.sum-chip--ok { background: var(--si-blue-tint); color: var(--si-blue-ink); }
 .sum-chip--skip { background: var(--si-warn-soft); color: var(--si-warn-ink); }
 .sum-chip--picked { background: var(--si-surface-2); color: var(--si-ink-1); }
 .rev-actions { display: flex; align-items: center; gap: 4px; }
@@ -457,7 +457,7 @@ async function onGenerate() {
 .diff-box { padding: 10px 12px; border: 1px solid var(--si-hair-faint); border-radius: var(--si-radius-md); background: var(--si-card-2); font: var(--si-font-reading); line-height: 1.75; overflow-wrap: anywhere; }
 .ctx { color: var(--si-ink-3); }
 .diff-del { padding: 1px 4px; border-radius: 4px; background: var(--si-danger-soft); color: var(--si-danger-ink); text-decoration: line-through; }
-.diff-ins { margin-left: 3px; padding: 1px 4px; border-radius: 4px; background: var(--si-brand-soft); color: var(--si-brand-ink); text-decoration: none; font-weight: 500; }
+.diff-ins { margin-left: 3px; padding: 1px 4px; border-radius: 4px; background: var(--si-blue-tint); color: var(--si-blue-ink); text-decoration: none; font-weight: 500; }
 .card-warns { display: flex; flex-wrap: wrap; gap: 6px; }
 .warn-chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: var(--si-radius-sm); background: var(--si-warn-soft); color: var(--si-warn-ink); font: var(--si-font-caption); }
 .skip-reason { margin: 0; color: var(--si-ink-3); font: var(--si-font-meta); }
