@@ -73,10 +73,13 @@
   --si-logo-a: #078A76;
   --si-logo-faint: #A6EAD9;
   --si-logo-star: #6D5BF6;
-  /* 氛围光（4.3）：只在首页顶部和登录页品牌区 */
+  /* 氛围光：登录品牌区沿用三色；共用工作区只铺顶部静态浅光。 */
   --si-glow-1: rgba(16, 165, 140, .12);
   --si-glow-2: rgba(109, 91, 246, .10);
   --si-glow-3: rgba(30, 149, 224, .08);
+  --si-workspace-glow:
+    radial-gradient(ellipse min(54vw, 660px) 290px at 24% 0%, color-mix(in srgb, var(--si-glow-1) 78%, transparent), transparent),
+    radial-gradient(ellipse min(52vw, 610px) 260px at 77% 0%, color-mix(in srgb, var(--si-glow-2) 72%, transparent), transparent);
   --si-glass: rgba(255, 255, 255, .78);
   --si-avatar: linear-gradient(135deg, #17B597, #6D5BF6);
   --si-progress-flow: linear-gradient(90deg, #10A58C, #6D5BF6, #10A58C);

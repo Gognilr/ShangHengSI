@@ -99,7 +99,6 @@ const todos = computed<Todo[]>(() => {
 
 <template>
   <div class="hub">
-    <div class="aura si-glow" aria-hidden="true"><i /><i /><i /></div>
     <div class="hub-top">
       <div class="greet">
         <div class="greet-row">
@@ -162,13 +161,6 @@ const todos = computed<Todo[]>(() => {
 
 <style scoped>
 .hub { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-/* 氛围光：顶部收紧至 280px，底部渐隐到画布 */
-.aura { bottom: auto; height: 280px; }
-.aura > i:nth-child(1) { left: 8%; top: -220px; width: 640px; height: 420px; aspect-ratio: auto; }
-.aura > i:nth-child(2) { left: auto; right: 6%; top: -200px; width: 580px; height: 400px; aspect-ratio: auto; }
-.aura > i:nth-child(3) { left: 40%; top: -110px; width: 460px; height: 300px; aspect-ratio: auto; }
-.aura::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 120px; background: linear-gradient(transparent, var(--si-bg-canvas)); }
-
 .hub-top { position: relative; z-index: 1; flex: none; width: min(760px, calc(100% - 48px)); margin: 0 auto; padding: 36px 0 12px; }
 .greet { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; }
 .greet-row { display: inline-flex; align-items: center; justify-content: center; gap: 12px; }

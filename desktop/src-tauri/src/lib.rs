@@ -1,5 +1,7 @@
 pub mod autostart;
 pub mod cert;
+#[cfg(windows)]
+mod chrome;
 pub mod config;
 pub mod cred;
 pub mod download;
@@ -218,6 +220,13 @@ fn create_or_recreate_main_window(
         .center()
         .visible(!start_hidden)
         .data_directory(profile_dir)
+        .on_page_load(|_window, _payload| {
+            // WebView2/系统首次绘制完成后再收起重复标识；连接故障标题仍保持可见。
+            #[cfg(windows)]
+            if _payload.event() == tauri::webview::PageLoadEvent::Finished {
+                chrome::hide_normal_main_caption(&_window);
+            }
+        })
         .on_navigation(move |target_url| {
             if nav_app.state::<update_gate::Gate>().frozen(){return false}
             if let Some(ref origin)=nav_origin{
@@ -252,6 +261,8 @@ fn create_or_recreate_main_window(
     let win = builder
         .build()
         .map_err(|e| format!("创建主窗口失败: {e}"))?;
+    #[cfg(windows)]
+    chrome::hide_normal_main_caption(&win);
 
     // 关闭主窗口时最小化到托盘（仅「完全退出」真正结束进程）
     let close_app = app.clone();

@@ -7,7 +7,7 @@ import type { BidFile, Bidder, BidPricing } from '@/api/bid'
 // 有严重问题时顶部一条 3px 红线、边框偏红；选中时青色光圈。整张卡可拖入文件。
 const props = defineProps<{
   bidder: Bidder; files: BidFile[]; busy: boolean; phase: 'materials' | 'checking' | 'results'
-  severe?: number; hint?: number; covered?: number | null; preliminary?: boolean; selected?: boolean; disabled?: boolean
+  severe?: number; hint?: number; covered?: number | null; preliminary?: boolean; selected?: boolean; disabled?: boolean; ocrIncomplete?: boolean
   price?: BidPricing['bidders'][string]
 }>()
 const emit = defineEmits<{ open: []; select: []; drop: [event: DragEvent] }>()
@@ -25,6 +25,7 @@ const state = computed(() => {
   if (failed.length) return { tone: 'warn', text: `${failed.length} 份文件读取失败`, icon: KeyRound }
   const waiting = f.filter(x => x.state === 'waiting').length
   if (waiting) return { tone: 'busy', text: props.busy ? `读取中 ${f.length - waiting} / ${f.length}` : '等待读取', icon: Hourglass, bar: (f.length - waiting) / f.length }
+  if (ocrPending.value && props.ocrIncomplete) return { tone: 'warn', text: '扫描页识别未完成', icon: ScanText }
   if (ocrPending.value) return { tone: 'busy', text: `扫描页识别 ${ocr.value!.done} / ${ocr.value!.total}`, icon: ScanText, bar: ocr.value!.done / Math.max(1, ocr.value!.total) }
   return { tone: 'ok', text: '已就绪', icon: CircleCheck }
 })

@@ -16,10 +16,10 @@ import BidTenderText from './BidTenderText.vue'
 import BidInvitees from './BidInvitees.vue'
 
 /** 招标文件与条款抽屉（V35-F-05）：受邀单位、条款清单与完整性计数（V35-E-01：关键参数撤下，★ / 否决条款上带比对参数）。快捷键：J / K 上下、X 停用、E 改文字。 */
-const props = defineProps<{ projectId: string; policy: 'ai' | 'local_only'; disabled: boolean; tenderKey: string }>()
+const props = defineProps<{ projectId: string; policy: 'ai' | 'local_only'; disabled: boolean; confirmBlock: string; tenderKey: string }>()
 const emit = defineEmits<{ changed: []; confirmed: [] }>()
 
-const data = ref<BidRequirements>(), error = ref(''), saving = ref(false)
+const data = ref<BidRequirements>(), error = ref(''), saving = ref(false), reading = ref(true)
 const sharing = ref<string | null>(null)
 const paramEdit = ref<string | null>(null), paramDraft = ref<BidParam>({})
 const view = ref<'original' | 'ai'>('original'), focus = ref<BidLoc | null>(null)
@@ -35,9 +35,11 @@ const flat = computed(() => grouped.value.flatMap(g => g.items))
 const covered = computed(() => (data.value?.items ?? []).filter(i => i.enabled).flatMap(i => i.locs))
 const extracting = computed(() => data.value?.extract_state === 'redacting' || data.value?.extract_state === 'extracting')
 const locked = computed(() => props.disabled || saving.value || extracting.value)
+const canConfirm = computed(() => !locked.value && !reading.value && !props.confirmBlock && !!data.value?.extracted)
 const viewOptions: { label: string; value: 'original' | 'ai' }[] = [{ label: '原文', value: 'original' }, { label: 'AI 视野', value: 'ai' }]
 function accept(d: BidRequirements) {
   data.value = d
+  reading.value = false
   if (timer) clearTimeout(timer)
   timer = extracting.value ? setTimeout(() => void load(), 2000) : undefined
   if (d.extract_state !== 'awaiting' && view.value === 'ai') view.value = 'original'
@@ -45,16 +47,32 @@ function accept(d: BidRequirements) {
 async function load() {
   const g = generation
   try { const d = await bidApi.requirements(props.projectId); if (g === generation) accept(d) }
-  catch (e) { if (g === generation) error.value = e instanceof ApiError ? e.message : '条款清单读取失败' }
+  catch (e) {
+    if (g !== generation) return
+    reading.value = true
+    error.value = e instanceof ApiError ? e.message : '条款清单读取失败'
+    if (timer) clearTimeout(timer)
+    timer = setTimeout(() => void load(), 3000)
+  }
 }
-watch(() => [props.projectId, props.tenderKey], () => { generation++; void load() }, { immediate: true })
+watch(() => [props.projectId, props.tenderKey], () => {
+  generation++
+  reading.value = true
+  if (timer) clearTimeout(timer)
+  void load()
+}, { immediate: true })
 onBeforeUnmount(() => { generation++; if (timer) clearTimeout(timer) })
 
 async function act(action: () => Promise<BidRequirements>) {
   if (locked.value) return false
-  saving.value = true; error.value = ''; generation++
-  try { accept(await action()); emit('changed'); return true }
-  catch (e) { error.value = e instanceof ApiError ? e.message : '操作失败，请重试'; return false }
+  saving.value = true; error.value = ''
+  const g = ++generation
+  try {
+    const next = await action()
+    if (g !== generation) return false
+    accept(next); emit('changed'); return true
+  }
+  catch (e) { if (g === generation) error.value = e instanceof ApiError ? e.message : '操作失败，请重试'; return false }
   finally { saving.value = false }
 }
 
@@ -118,7 +136,10 @@ async function assist(action: 'start' | 'confirm' | 'cancel') {
   if (await act(() => bidApi.assist(props.projectId, action)) && action === 'confirm') view.value = 'original'
 }
 async function saveInvitees(names: string[]) { await act(() => bidApi.invitees(props.projectId, names)) }
-async function confirmList() { if (await act(() => bidApi.confirm(props.projectId))) emit('confirmed') }
+async function confirmList() {
+  if (!canConfirm.value) return
+  if (await act(() => bidApi.confirm(props.projectId))) emit('confirmed')
+}
 
 function locate(item: BidRequirement) { current.value = item.id; focus.value = item.locs[0] ?? null }
 function onKey(event: KeyboardEvent) {
@@ -272,9 +293,10 @@ const notEnough = computed(() => {
       </div>
 
       <footer class="foot">
-        <BidStatus v-if="data.stage !== 'preparing'" tone="ok" label="清单已确认，项目待开标；之后仍可修改" />
+        <span v-if="confirmBlock || reading || !data.extracted" class="hint">{{ confirmBlock || (reading ? '正在读取条款清单…' : '请先生成条款清单。') }}</span>
+        <BidStatus v-else-if="data.stage !== 'preparing'" tone="ok" label="清单已确认，项目待开标；之后仍可修改" />
         <span v-else class="hint">确认后项目进入“待开标”。</span>
-        <el-button type="primary" :disabled="locked" @click="confirmList">{{ data.stage === 'preparing' ? '确认清单' : '重新确认' }}</el-button>
+        <el-button type="primary" :disabled="!canConfirm" @click="confirmList">{{ data.stage === 'preparing' ? '确认清单' : '重新确认' }}</el-button>
       </footer>
     </template>
     <p v-else-if="!error" class="hint" role="status">正在读取条款清单…</p>

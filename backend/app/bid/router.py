@@ -296,10 +296,13 @@ def upload(files: list[UploadFile] = File(...), bidder_id: str | None = Form(Non
 def remove_file(fid: str, task: Task = Depends(owned), db: Session = Depends(get_db)):
     task = service.editable(db, task)
     row = service.file(db, task, fid)
-    key = row.storage_key
+    key, tender = row.storage_key, row.bidder_id is None
     db.delete(row)
     db.flush()
     if task.status != "parsing":  # 解析中由解析循环收尾时给出状态
+        if tender:
+            from app.bid.requirements import refresh_invitees
+            refresh_invitees(db, db.get(BidProject, task.id))
         failed = db.scalar(select(TaskFile.id).where(TaskFile.task_id == task.id, TaskFile.parse_error.is_not(None)).limit(1))
         task.status = "parse_failed" if failed else "draft"
         task.error_message = "部分文件尚未解析，请处理文件行中的提示" if failed else None
@@ -514,8 +517,7 @@ def confirm_requirements(task: Task = Depends(owned), db: Session = Depends(get_
     from app.bid import extract, requirements as R
     task = service.editable(db, task)
     project = db.get(BidProject, task.id)
-    if not R.parsed_tender_ids(db, task.id):
-        raise AppError(422, "NO_TENDER", "请先加入并解析招标文件")
+    service.require_materials_read(db, task)
     extract.require_idle(project)
     # 招标文件可以没有 ★ / 否决条款（V35-E-01）：串标与确定性检查照常进行
     state = R.load_state(project)
@@ -538,9 +540,7 @@ def start_check(task: Task = Depends(owned), db: Session = Depends(get_db)):
     if project.stage != "ready":
         raise AppError(409, "NOT_READY", "请先确认条款清单")
     service.require_originals(db, task.id)
-    if service.busy(db, task) or db.scalar(select(TaskFile.id).where(TaskFile.task_id == task.id, TaskFile.parser_version.is_(None),
-                                                                      TaskFile.parse_error.is_(None)).limit(1)):
-        raise AppError(409, "PARSING", "文件还在解析，请稍候")
+    service.require_materials_read(db, task)
     if not db.scalar(select(TaskFile.id).where(TaskFile.task_id == task.id, TaskFile.bidder_id.is_not(None),
                                                TaskFile.parser_version.is_not(None)).limit(1)):
         raise AppError(422, "NO_BIDS", "请先加入并解析投标文件")

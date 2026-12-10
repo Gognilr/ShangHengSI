@@ -64,25 +64,32 @@ const overWaiting = ref<string | null>(null), overAdd = ref(false), overTender =
 const groupDialog = ref(false), settingsDialog = ref(false), settingsError = ref('')
 const grouped = ref<{ original: string; name: string; files: File[] }[]>([])
 let timer: ReturnType<typeof setTimeout> | undefined
-let generation = 0, edits = 0  // edits：轮询结果晚于修改返回时丢弃，避免旧状态覆盖新状态
+let generation = 0, edits = 0, readRequest = 0  // 轮询和修改只采纳当前项目的最新快照
+const statusUnknown = ref(false)
 
 function resetTimer() { if (timer) clearTimeout(timer); timer = undefined }
 function accept(data: BidProject) {
   project.value = data
+  statusUnknown.value = false
   resetTimer()
   // 扫描页延后识别：识别完成前继续轮询，结果随识别补上
   const ocr = data.check?.ocr
-  if (data.busy || data.stage === 'checking' || (ocr && ocr.total > ocr.done) || data.check.ocr_result?.state === 'updating') timer = setTimeout(() => void load(false), data.busy || data.stage === 'checking' ? 1500 : 5000)
+  if (data.busy || data.status === 'parsing' || data.stage === 'checking' || (ocr && ocr.total > ocr.done && (data.stage === 'checked' || data.check.ocr_active !== false)) || data.check.ocr_result?.state === 'updating')
+    timer = setTimeout(() => void load(false), data.busy || data.status === 'parsing' || data.stage === 'checking' ? 1500 : 5000)
 }
 async function load(initial: boolean) {
-  const current = generation, edit = edits
+  const current = generation, edit = edits, request = ++readRequest
+  const latest = () => current === generation && edit === edits && request === readRequest
   if (initial) loading.value = true
   try {
     const data = await bidApi.get(id.value)
-    if (current !== generation || edit !== edits) return
-    accept(data)
-  } catch (e) { if (current === generation) error.value = e instanceof ApiError ? e.message : '项目读取失败' }
-  finally { if (current === generation) loading.value = false }
+    if (latest()) accept(data)
+  } catch (e) {
+    if (!latest()) return
+    statusUnknown.value = true
+    error.value = e instanceof ApiError ? e.message : '项目读取失败'
+    if (project.value) { resetTimer(); timer = setTimeout(() => void load(false), 3000) }
+  } finally { if (current === generation && request === readRequest) loading.value = false }
 }
 watch(id, () => {
   generation++; resetTimer(); project.value = undefined; check.value = undefined; error.value = ''
@@ -94,12 +101,18 @@ async function mutate(action: () => Promise<BidProject>, whenLocked = false, inl
   if (pending.value || (locked.value && !whenLocked)) return
   pending.value = true; error.value = ''; resetTimer(); edits++
   const current = generation
-  try { const data = await action(); if (current === generation) accept(data) }
+  try {
+    const data = await action()
+    if (current === generation) { edits++; accept(data) }
+  }
   catch (e) {
     if (current !== generation) return
     error.value = e instanceof ApiError ? e.message : '操作失败，请重试'
     // 投标人抽屉盖住了页面顶部的错误条，抽屉里的操作失败时另弹提示（行内显示错误的除外）
     if (drawerBidder.value && !inline) ElMessage.error(error.value)
+    // 请求可能已在服务器受理而响应未到；重新读取前不使用旧的就绪状态。
+    statusUnknown.value = true
+    void load(false)
   }
   finally { pending.value = false }
 }
@@ -159,6 +172,8 @@ function openPage(fileId: string, n: number, loc?: string | null) { page.value =
 const trip = computed(() => {
   const p = project.value
   if (!p) return null
+  if (!p.busy && p.status === 'draft' && percent.value == null && phase.value === 'materials' && ocrIncomplete.value)
+    return { mod: 'bid' as const, at: 1, state: 'fail' as const, note: '扫描页识别未完成' }
   const reading = p.busy && p.files.length ? { done: p.files.filter(f => f.state !== 'waiting').length, total: p.files.length } : undefined
   return bidTrip({ status: p.status, stage: p.stage, progress: p.check.progress, checkFailed: p.check.state === 'failed',
     upload: percent.value, reading, ocr: p.check.ocr, ocrState: p.check.ocr_result?.state, hasMaterials: !!tenderKey.value,
@@ -210,18 +225,41 @@ async function setPassword(fid: string, password: string) {
   await mutate(() => bidApi.password(id.value, fid, password), false, true)
   if (error.value) { rowErrors[fid] = error.value; error.value = '' }
 }
-// 开始检查：条款清单确认、文件读取完、至少一家有投标文件
-const startBlock = computed(() => {
+// 服务器完成文件读取和名单更新前，条款清单和开始检查都不能推进。
+const materialsReading = computed(() => !!project.value && (
+  project.value.busy || project.value.status === 'parsing' || project.value.files.some(f => f.state === 'waiting')))
+const ocrPending = computed(() => {
+  const ocr = project.value?.check.ocr
+  return !!ocr && ocr.done < ocr.total
+})
+const ocrIncomplete = computed(() => ocrPending.value && project.value?.check.ocr_active === false)
+const confirmBlock = computed(() => {
+  if (statusUnknown.value) return '正在重新核对材料状态'
+  if (!tenderFiles.value.length) return '先加入招标文件'
+  if (materialsReading.value) return '文件还在读取，完成后才能确认清单'
+  if (tenderFiles.value.some(f => f.state === 'failed')) return '有招标文件读取失败，请先重试或移除'
+  if (bidFiles.value.some(f => f.state === 'failed')) return '有投标文件读取失败，请先重试或移除'
+  if (ocrIncomplete.value) return '扫描页识别未完成，请重新读取或移除该文件'
+  if (ocrPending.value) return '扫描页还在识别，完成后才能继续'
+  return ''
+})
+const checkBlock = computed(() => {
   const p = project.value
   if (!p || locked.value) return ''
-  if (!tenderFiles.value.length) return '先加入招标文件'
+  if (confirmBlock.value) return confirmBlock.value
   if (p.stage !== 'ready') return '先核对并确认招标文件的条款'
-  if (p.busy || p.files.some(f => f.state === 'waiting')) return '文件还在读取'
+  if (p.requirements.extract_state === 'redacting' || p.requirements.extract_state === 'extracting') return '条款还在处理中'
   if (!bidFiles.value.some(f => f.state === 'done')) return '再加入投标文件'
-  return p.bidders.length < 2 ? '只有 1 家时只做符合性检查' : ''
+  return ''
 })
-const canStart = computed(() => !!project.value && project.value.stage === 'ready' && !pending.value && (!startBlock.value || startBlock.value.startsWith('只有')))
-async function startCheck() { startGlow.value = false; await mutate(() => bidApi.startCheck(id.value)); selected.value = '' }
+const startHint = computed(() => checkBlock.value || (project.value?.bidders.length === 1 ? '只有 1 家时只做符合性检查' : ''))
+const canStart = computed(() => project.value?.stage === 'ready' && !pending.value && !checkBlock.value)
+async function startCheck() {
+  if (!canStart.value) return
+  startGlow.value = false
+  await mutate(() => bidApi.startCheck(id.value))
+  selected.value = ''
+}
 // 条款清单确认后关掉抽屉，“开始检查”按钮亮几下光晕，提示下一步（还不能开始时由按钮旁的说明提示缺什么）
 const startGlow = ref(false)
 let glowTimer = 0
@@ -243,7 +281,7 @@ async function recheck() {
   try { await ElMessageBox.confirm('在本机重新检查一遍。标过“不是问题”的事项会保留；模型补查的结果会清掉，需要时再交模型补查。', '重新检查', { confirmButtonText: '重新检查', cancelButtonText: '取消' }) }
   catch { return }
   await mutate(() => bidApi.reopen(id.value), true)
-  if (!error.value) await mutate(() => bidApi.startCheck(id.value))
+  if (!error.value) await startCheck()
 }
 async function reopen() {
   if (!project.value || pending.value || reopenBlock.value) return
@@ -409,7 +447,7 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
       <header class="head">
         <h1 :title="project.title">{{ project.title }}</h1>
         <div class="acts">
-          <span v-if="startBlock && phase === 'materials'" class="why">{{ startBlock }}</span>
+          <span v-if="startHint && phase === 'materials'" class="why">{{ startHint }}</span>
           <el-button v-if="phase === 'materials'" type="primary" :class="{ 'start-glow': startGlow }" :disabled="!canStart" @click="startCheck"><Play :size="16" :stroke-width="1.75" />开始检查</el-button>
           <template v-else-if="phase === 'results'">
             <el-button v-if="project.policy === 'local_only'" class="ai-on" :disabled="pending" @click="enableModel"><Sparkle :size="16" :stroke-width="1.75" />开启模型补查</el-button>
@@ -443,7 +481,7 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
       <section v-if="!tender" class="tender drop-card si-card" :class="{ over: overTender }" role="button" tabindex="0" :aria-disabled="blocked"
         @click="choose()" @keydown.enter="choose()" @dragover.prevent="overTender = !blocked" @dragleave.self="overTender = false" @drop.prevent="drop($event)">
         <span class="si-mod-icon mod"><UploadCloud :size="20" :stroke-width="1.75" /></span>
-        <div class="grow"><b>先加入招标文件</b><span>拖入或点击选择 · Word、PDF、Excel 或图片 · 正文、答疑、补遗与澄清可分别加入，最多 {{ project.limits.tender_files }} 份</span></div>
+        <div class="grow"><b>先加入招标文件</b><span>拖入或点击选择 · Word、PDF、Excel 或图片 · 正文、发标单位一览表、答疑或补遗可分别加入，最多 {{ project.limits.tender_files }} 份</span></div>
         <el-button :disabled="blocked" @click.stop="choose()">选择文件</el-button>
       </section>
       <section v-else class="tender si-card" :class="{ over: overTender }" @dragover.prevent="overTender = !blocked" @dragleave.self="overTender = false" @drop.prevent="drop($event)">
@@ -459,7 +497,7 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
           <span v-if="conclusion" class="desk-help">点投标人卡片只看这一家，再点取消</span>
         </header>
         <div class="bidders si-stagger" :class="{ lone: !project.bidders.length && !waiting.length, dim: !!selected }">
-          <BidderTile v-for="b in project.bidders" :key="b.id" :bidder="b" :files="filesOf(b.id)" :busy="project.busy" :phase="phase" :disabled="blocked"
+          <BidderTile v-for="b in project.bidders" :key="b.id" :bidder="b" :files="filesOf(b.id)" :busy="project.busy" :ocr-incomplete="phase === 'materials' && ocrIncomplete" :phase="phase" :disabled="blocked"
             :severe="conclusion ? counts[b.id]?.severe : undefined" :hint="conclusion ? counts[b.id]?.hint : undefined" :covered="conclusion?.bidder_summaries[b.id]?.counts?.files"
             :preliminary="preliminary" :selected="selected === b.id" :price="check?.pricing?.bidders[b.id]"
             @open="bidderOpen = b.id" @select="selectBidder(b.id)" @drop="e => drop(e, b.id)" />
@@ -497,10 +535,10 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
         <BidFiles v-if="tenderFiles.length" :project-id="id" :files="tenderFiles" :disabled="blocked" :busy="project.busy" :row-errors="rowErrors" @remove="removeFile" @password="setPassword" />
         <div v-if="!locked && tenderFiles.length < project.limits.tender_files" class="si-drop slim" :aria-disabled="blocked" role="button" tabindex="0"
           @click="choose()" @keydown.enter="choose()" @dragover.prevent @drop.prevent="drop($event)">
-          <UploadCloud :size="18" :stroke-width="1.75" /><p class="si-drop-title">{{ tenderFiles.length ? '加入答疑、补遗或澄清文件' : '拖入招标文件，或点击选择' }}</p>
+          <UploadCloud :size="18" :stroke-width="1.75" /><p class="si-drop-title">{{ tenderFiles.length ? '加入发标单位一览表、答疑或补遗文件' : '拖入招标文件，或点击选择' }}</p>
         </div>
       </section>
-      <BidRequirements v-if="tenderKey" :project-id="id" :policy="project.policy" :disabled="blocked" :tender-key="tenderKey" @changed="load(false)" @confirmed="termsConfirmed" />
+      <BidRequirements v-if="tenderKey" :project-id="id" :policy="project.policy" :disabled="blocked" :confirm-block="confirmBlock" :tender-key="`${tenderKey}:${materialsReading}`" @changed="load(false)" @confirmed="termsConfirmed" />
       <p v-else class="hint d-wait">{{ project.busy ? '正在读取招标文件…读取完后自动列出 ★、否决与“必须 / 不得”条款。' : '加入招标文件后，系统自动列出 ★、否决与“必须 / 不得”条款，由你核对确认。' }}</p>
     </el-drawer>
 
