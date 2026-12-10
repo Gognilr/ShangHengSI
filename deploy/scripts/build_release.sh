@@ -201,7 +201,9 @@ if [ -f "$repo/docs/ops/运维说明.md" ]; then cp "$repo/docs/ops/运维说明
 printf '%s\n' "$version" > "$package/VERSION"
 if [ -n "$windows_release" ]; then stage_windows_packages "$windows_release" "$package/downloads/windows"; fi
 if [ -n "$desktop_release" ]; then stage_desktop_release "$desktop_release" "$package/downloads/desktop"; fi
-(cd "$package" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS && sha256sum -c SHA256SUMS)
+# 按原始字节计算摘要，并统一为服务端验包器要求的双空格格式。
+(cd "$package" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum --binary \
+  | sed 's/^\([0-9a-f]\{64\}\) \*/\1  /' > SHA256SUMS && sha256sum -c SHA256SUMS)
 # M8-05：归档内属主统一为 root，避免以 root 解包时保留开发机的 uid（脚本会以 root 执行）。
 tar --format=gnu -czf "$package.tar.gz" --owner=0 --group=0 --numeric-owner --mode='a-s,a-t,go-w' -C "$out" "$package_name"
 if [ -n "$signing_key" ]; then
