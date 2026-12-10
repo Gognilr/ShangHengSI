@@ -132,7 +132,9 @@ def test_project_summary_tracks_committed_check(owner, db_sessionmaker, scenario
     b_doc = _summary_doc("投标总价：人民币 124,321.00 元", "投标交货期：23日历天。",
                          "营业执照有效期至：2099-09-13", contact)
     second = ("乙.pdf", pdf()) if scenario == "insufficient" else ("乙.docx", b_doc)
-    base, _project, (a, b) = _checked(c, h, db_sessionmaker, [("甲.docx", a_doc), second], tender_bytes=tender)
+    # 未完成 OCR 的新项目在启动门被挡下；该支验证历史已进入首检的摘要。
+    base, _project, (a, b) = _checked(c, h, db_sessionmaker, [("甲.docx", a_doc), second],
+                                     tender_bytes=tender, legacy_started=scenario == "insufficient")
     result = c.get(base + "/check").json()
     conclusion = result["conclusion"]
     summary = conclusion["project_summary"]

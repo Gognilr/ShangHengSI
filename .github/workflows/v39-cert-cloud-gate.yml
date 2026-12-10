@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 24
     env:
-      CANDIDATE: abad8f74ddad11849a9803e6f55fca5c67e6fca4
+      CANDIDATE: d557ec2b034ca4cc9d79c7c01f692f2ff71f99f9
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,3 +55,23 @@ jobs:
         with:
           name: v39-cert-python312-pgvector
           path: ${{ runner.temp }}/v39-evidence/
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CANDIDATE: d557ec2b034ca4cc9d79c7c01f692f2ff71f99f9
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build shared frontend and verify tender evidence navigation
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          npm --prefix frontend ci --include=dev --no-audit --no-fund
+          npm --prefix frontend run build
+          node --test frontend/tests/bid-certificate-evidence.mjs

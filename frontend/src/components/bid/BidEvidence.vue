@@ -103,12 +103,12 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
 
     <template v-if="step">
       <p v-if="step.label && kind === 'item'" class="fact">{{ step.label }}</p>
-      <p v-if="step.value" class="same"><span class="k">{{ step.sides.length > 1 || step.pair ? '相同的内容' : '原文' }}</span><mark>{{ step.value }}</mark></p>
+      <p v-if="step.value" class="same"><span class="k">{{ step.sides.length > 1 || step.pair ? '相同的内容' : item?.type === 'opening_date_conflict' || item?.type === 'cert_expired' ? '核查值' : '原文' }}</span><mark>{{ step.value }}</mark></p>
 
       <!-- 两段原文并排：相同处高亮 -->
       <div v-if="step.pair" class="pair">
         <article v-for="(s, i) in step.sides" :key="i" class="paper">
-          <div class="paper-h"><span class="code">{{ ctx.codes.value[s.bidderId] }}</span><span class="nm" :title="ctx.names.value[s.bidderId]">{{ ctx.shorts.value[s.bidderId] }}</span><span class="wh">{{ sidePlace(s) }}</span>
+          <div class="paper-h"><span v-if="s.bidderId !== 'tender'" class="code">{{ ctx.codes.value[s.bidderId] }}</span><span class="nm" :title="ctx.names.value[s.bidderId]">{{ s.bidderId === 'tender' ? '招标原文' : ctx.shorts.value[s.bidderId] }}</span><span class="wh">{{ sidePlace(s) }}</span>
             <button v-if="canShow(s.fileId, s.page)" type="button" class="link" @click="ctx.openPage(s.fileId!, s.page!, s.loc)">原件页</button></div>
           <p class="paper-b"><template v-for="([t, same], k) in sameSpans(s.text ?? '', step.sides[1 - i]?.text ?? '')" :key="k"><mark v-if="same">{{ t }}</mark><template v-else>{{ t }}</template></template></p>
         </article>
@@ -117,7 +117,7 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
       <!-- 原件页：一家一列，两家并排 -->
       <div v-else-if="step.sides.length" class="cols" :class="{ two: step.sides.length > 1 }">
         <article v-for="(s, i) in step.sides" :key="i" class="col">
-          <div class="paper-h"><span class="code">{{ ctx.codes.value[s.bidderId] }}</span><span class="nm" :title="ctx.names.value[s.bidderId]">{{ ctx.shorts.value[s.bidderId] }}</span><span class="wh">{{ sidePlace(s) }}</span>
+          <div class="paper-h"><span v-if="s.bidderId !== 'tender'" class="code">{{ ctx.codes.value[s.bidderId] }}</span><span class="nm" :title="ctx.names.value[s.bidderId]">{{ s.bidderId === 'tender' ? '招标原文' : ctx.shorts.value[s.bidderId] }}</span><span class="wh">{{ sidePlace(s) }}</span>
             <button v-if="canShow(s.fileId, s.page)" type="button" class="link" @click="ctx.openPage(s.fileId!, s.page!, s.loc)">原件页</button></div>
           <BidPageShot v-if="canShow(s.fileId, s.page)" :project-id="ctx.projectId" :file-id="s.fileId!" :page="s.page!" :loc="s.loc" :alt="where(s.fileId, s.page)" @zoom="ctx.openPage(s.fileId!, s.page!, s.loc)" />
           <p v-if="s.text" class="paper-b sheet"><template v-for="([t, hit], k) in hitParts(s.text)" :key="k"><mark v-if="hit">{{ t }}</mark><span v-else class="dim">{{ t }}</span></template></p>

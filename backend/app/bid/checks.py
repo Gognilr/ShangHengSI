@@ -635,7 +635,7 @@ def _pricing_step(db, task, bidders, nodes, files, *, quote_only=False, material
                   or any(m.get(k) for k in ("ocr_pending", "ocr_empty", "ocr_low", "scan_limits"))}
     if conflict := certificates.date_conflict(project.opening_date, dates, place):
         title, rows = conflict
-        items.append(_item("issue", [b.id for b in bidders], "opening_date_conflict", "hint", None, title, rows))
+        items.append(_item("issue", (), "opening_date_conflict", "hint", None, title, rows))
     no_table, lump = [], []
     for b in bidders:
         if mode == "fixed" and facts[b.id]["main"] is None:
