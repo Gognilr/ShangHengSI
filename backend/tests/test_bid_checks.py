@@ -518,8 +518,35 @@ def test_unclassified_valid_certificate_does_not_hide_an_unrelated_expiry():
 
     expired = BidNode("F1-PG1-P1", "虚构凭证甲 有效期至：2025-01-01", 1, None, file_id=1, page=1)
     valid = BidNode("F2-PG1-P1", "虚构凭证乙 有效期至：2027-01-01", 2, None, file_id=2, page=1)
-    [result] = expired_certificates([expired, valid], date(2026, 11, 24))
+    honor = BidNode("F3-PG1-B1", "示范名牌", 3, None, file_id=3, page=1)
+    award_date = BidNode("F3-PG1-B2", "有效期至：2024-01-01", 3, None, file_id=3, page=1)
+    [result] = expired_certificates([expired, valid, honor, award_date], date(2026, 11, 24))
     assert result[1] == expired and not result[-1]
+
+
+def test_bid_clues_keep_bidder_evidence_and_skip_issuer_and_trade_aliases():
+    from types import SimpleNamespace
+
+    from app.bid.checks import check_contacts, check_mixed
+    from app.security.crypto import encrypt_text
+
+    names = ("云岫市自动化仪表有限公司", "青苔测试器材有限公司")
+    bidders = [SimpleNamespace(id=bid, name_enc=encrypt_text(name)) for bid, name in zip("ab", names)]
+
+    def rows(bid, lines):
+        return [(bid, f"F1-PG1-B{i}", 1, line, "paragraph") for i, line in enumerate(lines, 1)]
+
+    a = rows("a", ["强制性产品认证证书", "虚构星潭检验测试所有限公司", "电话：010-55550123"])
+    b = rows("b", ["CCC认证证书", "虚构星潭检验测试所有限公司 电话：010-55550123", "自动化仪表协会理事单位"])
+    assert not check_contacts(bidders, {"a": a, "b": b})
+    assert not check_mixed(bidders, {"a": a, "b": b})
+
+    for rows_, bid in ((a, "a"), (b, "b")):
+        rows_.append((bid, "F1-PG1-B4", 1, "供应商联系电话：010-55550123", "paragraph"))
+    [contact] = check_contacts(bidders, {"a": a, "b": b})
+    assert contact["evidence"]["rows"][0]["places"]["a"][0]["loc"] == "F1-PG1-B4"
+    b.append(("b", "F1-PG1-B5", 1, f"投标人：{names[0]}", "paragraph"))
+    assert len(check_mixed(bidders, {"a": a, "b": b})) == 1
 
 
 def test_dismiss_reopen_and_signing(owner, db_sessionmaker):
@@ -587,6 +614,16 @@ def test_similar_skips_boilerplate_fixed_names_and_own_repeats():
              "在编制财务报表时，管理层负责评估被审计单位的持续经营能力，披露与持续经营相关的事项。"]
     a, b = uuid.uuid4(), uuid.uuid4()
     nodes = {x: [("f", f"F{k}-PG9-B{i}", 9, t, "ocr_block") for i, t in enumerate(audit)] for k, x in ((1, a), (2, b))}
+    assert similar.find([a, b], nodes, [])[0] == []
+    bid_templates = [
+        "产品标准和技术要求 GB/T 9000-2099、GB/T 9001-2099",
+        "本产品符合《强制性产品认证实施规则示范设备》的有关要求，特发此证。",
+        "附：法定代表人身份证复印件及代理人身份证复印件。",
+        "（2）法定代表人（单位负责人）身份证明或授权委托书；",
+        "支架采用吸水率低的陶瓷材料，在潮湿环境下保持良好的绝缘性。",
+    ]
+    nodes = {x: [("f", f"F{k}-PG1-B{i}", 1, t, "paragraph") for i, t in enumerate(bid_templates)]
+             for k, x in ((1, a), (2, b))}
     assert similar.find([a, b], nodes, [])[0] == []
     # 两家都照填项目名称与招标人名称的承诺句：去掉名称后不足 20 字，不比
     tender = [("t", "F9-P1", None, "项目名称：虚构松青示范仪器更新改造采购项目", "paragraph"),

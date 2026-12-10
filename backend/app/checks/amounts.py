@@ -1,6 +1,6 @@
 """报价表识别与确定性金额校验（M6 3.1、3.2）。纯函数，不记录原文或金额日志。"""
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, localcontext
 
 from app.checks.model import CheckFile, CheckNode, CheckResult, SEVERITY, soften_ocr
@@ -17,6 +17,16 @@ _CURRENCY_TOKEN = re.compile(
 _TOTAL = re.compile(r"合计|总计|\btotal\b", re.IGNORECASE)
 _SUBTOTAL = re.compile(r"小计|\bsubtotal\b", re.IGNORECASE)
 _AMOUNTS = ("amount", "amount_excl", "amount_incl")
+_UPPER_DIGITS = "零壹贰叁肆伍陆柒捌玖拾佰仟万亿"
+_UPPER_HEAD = (
+    rf"大写[）)]?[^\S\r\n]*[:：]?[^\S\r\n]*(?:人民币[^\S\r\n]*)?"
+    rf"(?P<prefix>(?=[{_UPPER_DIGITS}]*[佰仟万亿])[{_UPPER_DIGITS}]+)"
+)
+_UPPER_TAIL = rf"(?=[{_UPPER_DIGITS}]+\s*元)"
+_UPPER_WRAP = re.compile(rf"({_UPPER_HEAD})[^\S\r\n]*\r?\n[^\S\r\n]*{_UPPER_TAIL}")
+_UPPER_LINE_END = re.compile(rf"{_UPPER_HEAD}\s*$")
+_UPPER_LINE_START = re.compile(rf"^\s*{_UPPER_TAIL}")
+_PDF_BLOCK = re.compile(r"^(F\d+-PG\d+)-B\d+$")
 
 
 @dataclass
@@ -391,7 +401,7 @@ def check_tables(nodes: list[CheckNode], files: list[CheckFile], *, grids: list[
 
 
 def check_uppercase(nodes: list[CheckNode]) -> list[CheckResult]:
-    """L-04：大写金额与同节点最近的小写金额比较，否则只看同表格行紧邻单元格。"""
+    """L-04：先接回 PDF 同页的大写金额续行，再比较同节点或同表格行紧邻小写金额。"""
     from app.redaction.detect import find_amounts
 
     by_cell = {table_cell(n.loc): n for n in nodes if table_cell(n.loc)}
@@ -404,7 +414,19 @@ def check_uppercase(nodes: list[CheckNode]) -> list[CheckResult]:
         return bool(re.search(r"[零壹贰叁肆伍陆柒捌玖拾佰仟]", node.text[hit.start:hit.end]))
 
     results = []
-    for node in nodes:
+    for i, node in enumerate(nodes):
+        locations = [node.loc]
+        if block := _PDF_BLOCK.fullmatch(node.loc):
+            text = _UPPER_WRAP.sub(r"\1", node.text)
+            if i and (tail := _UPPER_LINE_START.match(text)):
+                previous = nodes[i - 1]
+                prior_block = _PDF_BLOCK.fullmatch(previous.loc)
+                if previous.file_seq == node.file_seq and prior_block and prior_block[1] == block[1]:
+                    if head := _UPPER_LINE_END.search(previous.text):
+                        text = head["prefix"] + text[tail.end():]
+                        locations.append(previous.loc)
+            if text != node.text:
+                node = replace(node, text=text)
         hits = amounts(node)
         arabic = [h for h in hits if not upper(node, h)]
         for hit in (h for h in hits if upper(node, h)):
@@ -423,6 +445,6 @@ def check_uppercase(nodes: list[CheckNode]) -> list[CheckResult]:
             if other is not None and rounded(hit.value) != rounded(other.value):
                 surface = node.text[hit.start:hit.end]
                 detail = f"{node.loc}：大写金额“{surface}”= {money(hit.value)}，相邻的小写金额 {money(other.value)}"
-                results.append(CheckResult("L-04", SEVERITY["L-04"], [node.loc], node.file_seq, detail,
+                results.append(CheckResult("L-04", SEVERITY["L-04"], locations, node.file_seq, detail,
                                            f"{node.loc}：大写金额与相邻的小写金额不一致，差异约 {pct_diff(hit.value, other.value)}"))
     return soften_ocr(results, nodes)

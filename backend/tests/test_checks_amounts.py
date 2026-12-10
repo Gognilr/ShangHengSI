@@ -254,6 +254,23 @@ def test_uppercase_only_uses_immediate_same_row_cells():
     assert not check_uppercase(nodes([["850000"], ["捌拾万元整"]]))
 
 
+def test_uppercase_pdf_amount_continues_on_next_line():
+    from app.checks.amounts import check_uppercase
+
+    head = "响应报价（大写）贰万伍仟叁佰贰"
+    tail = "拾元整（￥25320）"
+    first = CheckNode("F1-PG1-B1", head, 1, None, ocr_conf=0.96)
+    second = CheckNode("F1-PG1-B2", tail, 1, None)
+    assert not check_uppercase([CheckNode(first.loc, head + "\n" + tail, 1, None)])
+    assert not check_uppercase([first, second])
+
+    wrong = CheckNode(second.loc, "拾元整（￥25330）", 1, None)
+    [result] = check_uppercase([first, wrong])
+    assert result.unsure == "L-04" and "25,320.00" in result.detail
+    assert result.locs == [second.loc, first.loc]
+    assert check_uppercase([first, CheckNode("F1-PG2-B1", tail, 1, None)])[0].code == "L-04"
+
+
 def test_formula_warning_for_all_xlsx_parsed_formats():
     """公式警告按“解析为 xlsx”判断：xlsx、xls、et 报，docx、doc、wps、rtf、pdf 不报。"""
     from app.parsing.xlsx import WARN_FORMULA

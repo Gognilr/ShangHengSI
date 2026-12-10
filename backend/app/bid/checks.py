@@ -12,7 +12,7 @@ import re
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from itertools import combinations
+from itertools import combinations, groupby
 
 from sqlalchemy import delete, select
 
@@ -59,6 +59,9 @@ _REGION = re.compile(r"^[一-鿿]{2,3}(?:省|市|自治区)")
 _PROJECT_FIELD = re.compile(r"^\s*(?:本(?:次)?(?:招标|投标))?\s*(?:项目名称|工程名称|项目全称|project (?:name|title))\s*[:：]", re.I)
 _OWNER_FIELD = re.compile(r"^\s*(?:招标人|招标单位|采购人|采购单位|建设单位|业主单位|业主|发包人|发包单位|owner|employer)\s*(?:名称|全称)?\s*[:：]", re.I)
 _NAME_KEY = re.compile(r"[\W_]+")
+_CCC_TITLE = re.compile(r"强制性产品认证证书|CCC\s*认证证书", re.I)
+_CERT_ISSUER = re.compile(r"认证机构\s*[:：]|认证中心|(?:检验|检测|测试){1,3}(?:所|中心)(?:有限公司)?")
+_BIDDER_CONTACT = re.compile(r"(?:投标人|供应商|委托人|生产者|生产企业|制造商)(?:的)?(?:联系|电话|邮箱|地址)|认证委托人")
 
 
 # ---------------------------------------------------------------- 材料
@@ -142,13 +145,34 @@ def contacts_in(text):
     return result
 
 
+def _issuer_contact_starts(nodes):
+    """CCC 页只排除发证机构落款附近的电话、邮箱，保留申请人和生产企业的联系方式。"""
+    for (file_id, page), rows in groupby(nodes, key=lambda n: (n[0], n[2] if n[2] is not None else n[1])):
+        certificate = False
+        issuer_line = -5
+        for i, (_, loc, _, text, *_) in enumerate(rows):
+            certificate |= bool(_CCC_TITLE.search(text))
+            if not certificate or _BIDDER_CONTACT.search(text):
+                issuer_line = -5
+                continue
+            if issuer := _CERT_ISSUER.search(text):
+                issuer_line = i
+                yield (file_id, loc), issuer.end()
+            elif i - issuer_line <= 3:
+                yield (file_id, loc), 0
+
+
 def check_contacts(bidders, nodes):
     baseline = {(c if c != "PM" else "PERSON", k) for _f, _l, _p, t, *_ in nodes.get(None, []) for c, k, *_ in contacts_in(t)}
     seen = defaultdict(lambda: defaultdict(list))  # (类别, 值) → bidder → [位置]
     shown = {}
     for b in bidders:
-        for file_id, loc, page, text, *_ in nodes.get(b.id, []):
+        own_nodes = nodes.get(b.id, [])
+        issuer_starts = dict(_issuer_contact_starts(own_nodes))
+        for file_id, loc, page, text, *_ in own_nodes:
             for category, key, raw, start, end in contacts_in(text):
+                if category in ("PHONE", "EMAIL") and start >= issuer_starts.get((file_id, loc), len(text)):
+                    continue
                 # 同一人名既按“项目经理”又按普通标签识别时合并为一项，取更强的类别
                 base = "PERSON" if category == "PM" else category
                 if (base, key) in baseline:
@@ -183,6 +207,8 @@ _ORG_TAIL = re.compile(r"(?:(?:集团)?(?:股份有限公司|有限责任公司|
 # 字号之后常见的行业词：industry_words.txt 与脱敏字号判断的补充词之外，再补标书里常见的几个
 _BID_TRADE = ("机械制造", "制造", "设备", "仪器", "器械", "医疗", "智能", "自动化", "流体", "环境", "检测", "评价", "安全生产", "安全",
               "生产", "物资", "电力", "水务", "给排水", "暖通", "空调", "制冷", "动力", "电控", "控制")
+# 通用行业组合没有辨认主体的能力，只用于排除去地名、去组织后缀后的候选简称。
+_TRADE_ONLY = re.compile(r"(?:自动化|仪器|仪表|设备|机械|电子|电气|科技|技术|制造|工业|检测|检验|系统|工程)+")
 
 
 def _strip_trade(s):
@@ -245,7 +271,8 @@ def check_mixed(bidders, nodes):
             if other.id == host.id:
                 continue
             # 简称在招标文件中出现、或是本家名称的一部分时不认（避免“仪器有限公司”之类误配）
-            wanted = [n for n in short_names(names[other.id]) if normalize_value(n) not in tender and normalize_value(n) not in own]
+            wanted = [n for n in short_names(names[other.id]) if not _TRADE_ONLY.fullmatch(n)
+                      and normalize_value(n) not in tender and normalize_value(n) not in own]
             if not wanted:
                 continue
             hits = []
