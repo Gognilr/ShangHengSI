@@ -34,10 +34,24 @@ jobs:
           grep -Eq '^0\.8\.7$' "$ev/pgvector.version"
           docker run --rm --network none --entrypoint python shsi-eq-test --version | tee "$ev/python.version"
           grep -Eq '^Python 3\.12\.' "$ev/python.version"
+          # 回执/网关不是实体识别专项。仅在该容器对本地模型加载与识别用明确的空结果夹具；
+          # 保留真实脱敏规则、出口复检、独立事务，以及现有 httpx 模拟传输。
+          cat > "$RUNNER_TEMP/v39_ci_model_fixture.py" <<'PYTEST'
+          import pytest
+
+          @pytest.fixture(autouse=True)
+          def offline_model_fixture(monkeypatch):
+              from app.redaction import ner
+              from app.embedding import engine
+              monkeypatch.setattr(ner, "check", lambda **_kw: None)
+              monkeypatch.setattr(ner, "raw_recognize", lambda _text: [])
+              monkeypatch.setattr(engine, "check", lambda **_kw: None)
+          PYTEST
+          mock=(-v "$RUNNER_TEMP/v39_ci_model_fixture.py:/srv/backend/v39_ci_model_fixture.py:ro")
           set +e
-          docker run --rm --network shsi-eq-isolated -e TEST_DATABASE_URL=postgresql://postgres:synthetic-only@shsi-eq-db:5432/postgres shsi-eq-test pytest -q tests/test_runs_api.py -k 'flow or receipt or 404' 2>&1 | tee "$ev/receipt.log"
+          docker run --rm "${mock[@]}" --network shsi-eq-isolated -e TEST_DATABASE_URL=postgresql://postgres:synthetic-only@shsi-eq-db:5432/postgres shsi-eq-test pytest -q -p v39_ci_model_fixture tests/test_runs_api.py -k 'flow or receipt or 404' 2>&1 | tee "$ev/receipt.log"
           printf '%s\n' "${PIPESTATUS[0]}" > "$ev/receipt.exit"
-          docker run --rm --network shsi-eq-isolated -e TEST_DATABASE_URL=postgresql://postgres:synthetic-only@shsi-eq-db:5432/postgres shsi-eq-test pytest -q tests/test_gateway.py tests/test_review_job.py tests/test_bid_conclusion.py 2>&1 | tee "$ev/regression.log"
+          docker run --rm "${mock[@]}" --network shsi-eq-isolated -e TEST_DATABASE_URL=postgresql://postgres:synthetic-only@shsi-eq-db:5432/postgres shsi-eq-test pytest -q -p v39_ci_model_fixture tests/test_gateway.py tests/test_review_job.py tests/test_bid_conclusion.py 2>&1 | tee "$ev/regression.log"
           printf '%s\n' "${PIPESTATUS[0]}" > "$ev/regression.exit"
           docker run --rm --network none -e CUDA_VISIBLE_DEVICES= -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 shsi-eq-test python -m tools.eval_bid_signals 2>&1 | tee "$ev/signals.log"
           printf '%s\n' "${PIPESTATUS[0]}" > "$ev/signals.exit"
