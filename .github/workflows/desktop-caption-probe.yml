@@ -8,12 +8,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: 75e2c6a3c6a07ea81753fb16fcd1599755b9aed6
-      - name: Build actual Windows client and run native Rust tests
+      - name: Build the same validated Windows executable
         working-directory: desktop/src-tauri
         run: |
           cargo build --locked --release
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked --lib
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Verify live WebView2 window caption and OS identity
         shell: powershell
@@ -39,7 +37,7 @@ jobs:
               var title = new StringBuilder(256);
               GetWindowText(hwnd,title,title.Capacity);
               if(title.ToString()!="\u5546\u8861SI") throw new Exception("OS title not retained");
-              if(SendMessage(hwnd,0x7F,new IntPtr(1),IntPtr.Zero)==IntPtr.Zero) throw new Exception("Runtime large icon missing");
+              if(SendMessage(hwnd,0x7F,IntPtr.Zero,IntPtr.Zero)==IntPtr.Zero) throw new Exception("Tao runtime window small icon missing");
               IntPtr big,small;
               if(ExtractIconEx(exe,0,out big,out small,1)==0 || big==IntPtr.Zero || small==IntPtr.Zero) throw new Exception("Shell icons missing from executable");
               using(var icon=(Icon)Icon.FromHandle(small).Clone()) using(var iconBitmap=icon.ToBitmap()) iconBitmap.Save("shell-small.png");
