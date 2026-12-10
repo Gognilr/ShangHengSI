@@ -36,10 +36,18 @@ const totalBidders = computed(() => cross.value?.total_bidders ?? props.project.
 const compared = computed(() => cross.value?.compared_bidders)
 const crossScope = computed(() => {
   const v = cross.value
-  if (!v || !v.coverage || v.coverage === 'unknown') return '覆盖范围待核实'
+  if (!v || !['partial', 'complete'].includes(v.coverage ?? '')) return '覆盖范围待核实'
   if (v.state === 'running') return '跨家比对进行中'
   if (v.state === 'skipped') return compared.value == null ? '尚未进行跨家比对' : `可读 ${compared.value} 家 · 尚未进行跨家比对`
   return (v.coverage === 'partial' ? '仅覆盖部分材料' : '已比对本次纳入材料') + (compared.value == null ? '' : ` · ${compared.value} / ${totalBidders.value} 家`)
+})
+const crossBadge = computed(() => {
+  const v = cross.value, n = crossRows.value.pairs.length
+  const measured = v?.coverage === 'complete' && (v.state === 'found' || v.state === 'none')
+  if (measured || n) return `${measured ? '' : '已列 '}${n} 对`
+  if (v?.state === 'skipped') return '尚未比对'
+  if (v?.state === 'running') return '比对中'
+  return v?.coverage === 'partial' ? '仅部分覆盖' : '范围待核实'
 })
 const noCross = computed(() => cross.value?.coverage === 'complete' && cross.value.state === 'none' ? '本次已比对的材料中未列出跨家线索。' :
   props.bidder && cross.value?.state === 'found' ? '当前投标人的清单未列出直接线索，可切回全项目查看。' : '当前没有可展示的直接线索，不能据此排除未覆盖材料。')
@@ -71,7 +79,7 @@ async function toggle(f:BidFinding) { busy.value = f.id; try { await ctx.dismiss
     <template v-else>
       <div class="lanes" role="group" aria-label="核查视图">
         <button type="button" :aria-pressed="lane === 'manual'" @click="lane = 'manual'"><ClipboardList :size="20" /><span><b>人工核对</b><small>条款、日期、报价与原件</small></span><strong>{{ manualCount }} 项</strong></button>
-        <button type="button" :aria-pressed="lane === 'cross'" @click="lane = 'cross'"><GitCompareArrows :size="20" /><span><b>跨家线索</b><small>对照两家材料中的相同或异常之处</small></span><strong>{{ crossRows.pairs.length }} 对</strong></button>
+        <button type="button" :aria-pressed="lane === 'cross'" @click="lane = 'cross'"><GitCompareArrows :size="20" /><span><b>跨家线索</b><small>对照两家材料中的相同或异常之处</small></span><strong>{{ crossBadge }}</strong></button>
       </div>
       <p v-if="result?.note" class="notice"><Info :size="15" />{{ result.note }} <button v-if="result.state === 'failed'" type="button" class="link" @click="emit('refresh')">重试更新</button></p>
       <div class="columns">

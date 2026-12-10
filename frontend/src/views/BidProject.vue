@@ -166,6 +166,8 @@ async function markSigning(pages: BidSigning[], mark: BidSignMark | null) {
 }
 // 查看原件页：大图对话框，可翻页；loc 只框在打开的那一页
 const page = ref<{ fileId: string; page: number; loc: string | null; first: number } | null>(null)
+const previewFailed = ref(false)
+watch(() => [page.value?.fileId, page.value?.page], () => { previewFailed.value = false }, {flush:'sync'})
 const pageCount = computed(() => project.value?.files.find(f => f.id === page.value?.fileId)?.page_count ?? 1)
 function openPage(fileId: string, n: number, loc?: string | null) { page.value = { fileId, page: n, loc: loc ?? null, first: n } }
 
@@ -531,7 +533,8 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
 
     <el-dialog :model-value="!!page" width="min(920px, 92vw)" append-to-body :title="page ? `${fileNames[page.fileId] ?? '原件'} · 第 ${page.page} 页` : ''" @update:model-value="(v: boolean) => { if (!v) page = null }">
       <div v-if="page" class="page-view">
-        <img :src="bidApi.pageUrl(id, page.fileId, page.page, 1100, page.page === page.first ? page.loc : null)" :alt="`第 ${page.page} 页`">
+        <p v-if="previewFailed" class="hint" role="status">本页暂时无法预览，请核对原始文件。</p>
+        <img v-else :key="`${page.fileId}:${page.page}`" :src="bidApi.pageUrl(id, page.fileId, page.page, 1100, page.page === page.first ? page.loc : null)" :alt="`第 ${page.page} 页`" @error="previewFailed = true">
       </div>
       <template #footer>
         <div v-if="page" class="pager">

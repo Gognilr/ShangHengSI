@@ -4,6 +4,7 @@ import { Lock, X } from '@lucide/vue'
 import { bidApi, formatSize, type BidFile } from '@/api/bid'
 import { ApiError } from '@/api/http'
 import BidStatus from './BidStatus.vue'
+import { fileReadState } from './materialState'
 
 // 文件行：类型徽标 · 名称与大小页数 · 状态 · 移除；需要密码时就地输入，密码默认遮盖、本人可显示
 const props = defineProps<{ projectId: string; files: BidFile[]; disabled: boolean; busy?: boolean; rowErrors?: Record<string, string> }>()
@@ -19,12 +20,7 @@ function submit(fid: string) {
   if (!passwords[fid]) return
   emit('password', fid, passwords[fid]!); delete passwords[fid]; editing[fid] = false
 }
-function state(file: BidFile) {
-  if (file.original_deleted) return { tone: 'idle' as const, label: '原件已清理' }
-  if (file.state === 'done') return { tone: 'ok' as const, label: '已解析' }
-  if (file.state === 'failed') return { tone: 'warn' as const, label: file.needs_password ? '需要密码' : '待处理' }
-  return props.busy ? { tone: 'run' as const, label: '解析中' } : { tone: 'idle' as const, label: '待解析' }
-}
+
 </script>
 
 <template>
@@ -36,6 +32,7 @@ function state(file: BidFile) {
           <span class="filename" :title="file.name">{{ file.name }}</span>
           <span class="sub num">
             {{ formatSize(file.size_bytes) }}<template v-if="file.page_count"> · {{ file.page_count }} 页</template>
+            <template v-if="file.original_deleted"> · 原件已清理</template>
             <template v-if="file.has_password && !editing[file.id]">
               · <Lock :size="12" :stroke-width="1.75" class="lock" aria-hidden="true" />密码 <code>{{ file.id in shown ? shown[file.id] : '••••••' }}</code>
               <button type="button" class="link" @click="reveal(file.id)">{{ file.id in shown ? '隐藏' : '显示' }}</button>
@@ -43,7 +40,7 @@ function state(file: BidFile) {
             </template>
           </span>
         </div>
-        <BidStatus class="state" v-bind="state(file)" />
+        <BidStatus class="state" :tone="fileReadState(file).tone" :label="fileReadState(file).label" />
         <el-button class="remove" text :disabled="disabled" :aria-label="`移除 ${file.name}`" title="移除" @click="emit('remove', file.id)"><X :size="16" :stroke-width="1.75" /></el-button>
       </div>
       <div v-if="file.ext === 'pdf' && !file.original_deleted && (file.needs_password || editing[file.id])" class="detail password">

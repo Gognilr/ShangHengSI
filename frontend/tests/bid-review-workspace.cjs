@@ -49,7 +49,7 @@ test('两条核查路径：关键原件、低置信折叠、独立证据对及�
   const ctx = await browser.newContext({viewport:{width:1440,height:900},serviceWorkers:'block'})
   const page = await ctx.newPage(), errors=[],seen=[]
   page.on('pageerror',e=>errors.push(e.message)); page.setDefaultTimeout(8000)
-  let data=payload(), fail=false
+  let data=payload(), project=p, fail=false, failPage=false
   await ctx.addInitScript(()=>{ if (!localStorage.getItem('si.appearance')) localStorage.setItem('si.appearance',JSON.stringify({shell:'light',fx:'off',fs:'md'})) })
   await ctx.route('**/*',async r=>{
     const req=r.request(),u=new URL(req.url())
@@ -65,11 +65,11 @@ test('两条核查路径：关键原件、低置信折叠、独立证据对及�
     if (sub==='/auth/me') obj={user:{id:'fixture',username:'fixture',display_name:'李工',roles:[],permissions:['use.bid','use.export'],must_change_password:false},csrf_token:'fixture',alerts:[],version:'fixture'}
     else if(sub==='/auth/notice') obj={ip:null,at:null}
     else if(sub==='/bid/folders') obj={folders:[],all:0,unfiled:0}
-    else if(sub===routePath) obj=p
+    else if(sub===routePath) obj=project
     else if(sub===routePath+'/check' && fail) return r.fulfill({status:503,contentType:'application/json',body:'{"message":"虚构读取中断"}'})
     else if(sub===routePath+'/check') obj=data
     else if(sub===routePath+'/dismissed') { const {key,dismissed}=req.postDataJSON(); data.conclusion.findings=data.conclusion.findings.map(f=>f.id===key?{...f,dismissed}:f); obj=data }
-    else if(sub.includes('/page/')) return r.fulfill({contentType:'image/svg+xml',body:images})
+    else if(sub.includes('/page/')) return failPage ? r.fulfill({status:422,body:''}) : r.fulfill({contentType:'image/svg+xml',body:images})
     return r.fulfill({contentType:'application/json',body:JSON.stringify(obj)})
   })
   try {
@@ -111,7 +111,36 @@ test('两条核查路径：关键原件、低置信折叠、独立证据对及�
     for (const [state,coverage,text] of [['unknown','unknown','覆盖范围待核实'],['skipped','partial','尚未进行跨家比对'],['none','complete','本次已比对的材料中未列出跨家线索。']]) {
       data=payload();data.conclusion.findings=[];Object.assign(data.conclusion.collusion,{state,coverage,compared_bidders:state==='skipped'?1:null})
       await page.reload(); await toCross.click(); await cross.getByText(text,{exact:state!=='skipped'}).waitFor()
+      const badge=await toCross.locator('strong').innerText()
+      assert.equal(badge, state==='unknown'?'范围待核实':state==='skipped'?'尚未比对':'0 对')
     }
+    // 缺口列表按文件事实而非项目忙闲分类。预览只到原件首页，不虚构证据位置。
+    project={...p, files:[...files,
+      {...files[1],id:'W',name:'虚构待解析.pdf',state:'waiting'},
+      {...files[1],id:'P',name:'虚构加密件.pdf',state:'failed',needs_password:true},
+      {...files[2],id:'F',name:'虚构失败件.docx',ext:'docx',state:'failed',error:'虚构格式不完整'},
+      {...files[3],id:'U',name:'虚构旧件.pdf',state:undefined,original_deleted:true}]}
+    data=payload(); data.conclusion.findings=[];data.conclusion.collusion.state='none'
+    data.conclusion.project_summary={...summary,manual_actions:[...scans,{type:'pending_scan',bidder_id:'B',...place('F2',6,'b6'),text:'扫描内容尚未进入本次检查，查看原件'}]}
+    await page.reload(); await toCross.waitFor(); assert.equal(await toCross.locator('strong').innerText(),'仅部分覆盖')
+    const gapToggle=desk.getByRole('button',{name:/^投标材料/})
+    await gapToggle.focus(); await page.keyboard.press('Enter')
+    const gaps=desk.getByRole('list',{name:'需核对读取状态的投标文件'})
+    assert.equal(await gaps.getByRole('listitem').count(),5)
+    for (const token of ['待解析 1 份','需要密码 1 份','解析失败 1 份','状态待核实 1 份']) assert.ok((await gapToggle.innerText()).includes(token))
+    await gaps.getByText('虚构格式不完整',{exact:true}).waitFor(); await gaps.getByText('原件已按保留期清理。').waitFor()
+    assert.equal(await gaps.getByRole('button').count(),2)
+    await capture(page,'06-material-gaps-light')
+    await gaps.getByRole('button',{name:'青松技术响应.pdf：查看原件第 6 页'}).click()
+    const located=page.getByRole('dialog',{name:'青松技术响应.pdf · 第 6 页'})
+    await located.waitFor();assert.ok(seen.some(x=>x.includes('/F2/page/6?width=1100&loc=b6')))
+    await page.keyboard.press('Escape');await located.waitFor({state:'hidden'});assert.match(await gapToggle.innerText(),/其中 1 份有识读缺口/)
+    const viewFile=gaps.getByRole('button',{name:'虚构待解析.pdf：查看原件首页'})
+    await viewFile.click(); const pageDialog=page.getByRole('dialog',{name:'虚构待解析.pdf · 第 1 页'})
+    await pageDialog.waitFor(); assert.ok(seen.some(x=>x.includes('/W/page/1?width=1100')&&!x.includes('loc=')))
+    failPage=true; await pageDialog.getByRole('button',{name:'下一页'}).click()
+    await page.getByRole('dialog',{name:'虚构待解析.pdf · 第 2 页'}).getByText('本页暂时无法预览，请核对原始文件。',{exact:true}).waitFor()
+    await page.keyboard.press('Escape'); failPage=false; project=p
     data=payload(); fail=true; await page.reload(); await page.getByRole('button',{name:'重新读取',exact:true}).waitFor()
     fail=false; await page.getByRole('button',{name:'重新读取',exact:true}).click(); await toCross.waitFor()
     await page.evaluate(()=>localStorage.setItem('si.appearance',JSON.stringify({shell:'night',fx:'lite',fs:'md'})))
