@@ -157,6 +157,7 @@ def test_project_summary_tracks_committed_check(owner, db_sessionmaker, scenario
         assert any(a["file"] == "乙.pdf" for a in summary["manual_actions"])
         assert "仅 1 家材料解析成功" in front and "乙.pdf" in front
         assert conclusion["bidder_summaries"][b]["counts"]["files"] == 0
+        assert all(own["checks"][-1] == checks["comparison"] for own in conclusion["bidder_summaries"].values())
     else:
         assert summary["counts"] == {"files": 3, "bid_files": 2, "tender_files": 1, "bidders": 2}
         assert checks["pricing"]["bidder_count"] == 2

@@ -600,7 +600,7 @@ def _pricing_step(db, task, bidders, nodes, files, *, quote_only=False, material
     per = {b.id: bid_nodes(b.id) for b in bidders}
     per_grids = {b.id: bid_grids(b.id) for b in bidders}
     analysis, clues, facts = pricing.analyze([b.id for b in bidders], per, None, None,
-                                             lambda n: _where(n.file_id, n.loc, n.page, n.text, 0, len(n.text)), manual,
+                                             lambda n: _where(n.file_id, n.loc, n.page, n.text, 0, len(n.text), kind=n.kind, conf=n.ocr_conf), manual,
                                              mode=mode, tender_nodes=bid_nodes(None), per_bidder_grids=per_grids)
     # 条款 → 检查：多个报价、大小写按文字；★ / 否决条款中的工期类与类似业绩按条款参数（V35-E-01）
     kinds, params = {}, {}

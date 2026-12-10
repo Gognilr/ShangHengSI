@@ -423,3 +423,59 @@ def test_bid_original_retention_preserves_results_and_blocks_restart(owner, db_s
     report = c.get(base + "/report")
     assert report.status_code == 200 and "家列出严重问题" in _text(report.content)
     assert after["ocr_result"]["note"] in _text(report.content)
+
+
+def test_pair_sources_and_partial_scope_survive_historical_read(owner, db_sessionmaker):
+    """只读历史重投影：共同账号不等于同付保证金，多家规律不制造两两边，未知覆盖不作排除。"""
+    from sqlalchemy import delete, select
+
+    from app.db.models import BidItem, BidProject
+    from app.security import crypto
+
+    c, h, _ = owner
+    base, ids = scenario(c, h, db_sessionmaker)
+    task_id = uuid.UUID(base.rsplit("/", 1)[-1])
+    project = c.get(base).json()
+    files = {bid: next(f for f in project["files"] if f["bidder_id"] == bid) for bid in ids}
+    a, b, x = ids
+
+    def places(*bids):
+        return {bid: [{"file_id": files[bid]["id"], "loc": "虚构节点", "page": None}] for bid in bids}
+
+    with db_sessionmaker() as db:
+        db.execute(delete(BidItem).where(BidItem.task_id == task_id, BidItem.kind == "clue"))
+        def persist(bids, kind, label, row):
+            body = crypto.encrypt_text(json.dumps({"title": label, "rows": [row | {"label": label}]}, ensure_ascii=False))
+            db.add(BidItem(task_id=task_id, kind="clue", type=kind, level="strong", article="（六）", source="local",
+                           bidder_ids=bids, evidence_enc=body))
+        persist([a,b], "contact", "银行账号", {"places": places(a,b)})
+        persist([b,x], "props", "PDF 原始文件标识", {"files": {q: files[q]["name"] for q in (b,x)}})
+        persist(ids, "pricing", "三家文件报价呈等差", {"places": places(*ids)})
+        bp = db.get(BidProject, task_id)
+        snapshot = json.loads(crypto.decrypt_text(bp.check_enc))
+        snapshot["materials"][0]["scan_limits"] = ["虚构扫描页未纳入"]
+        bp.check_enc = crypto.encrypt_text(json.dumps(snapshot, ensure_ascii=False))
+        bp.conclusion_enc = crypto.encrypt_text(json.dumps({"dismissed": ["case:" + ":".join(ids)]}))
+        db.commit()
+        query = select(BidItem.id, BidItem.evidence_enc).where(BidItem.task_id == task_id, BidItem.kind == "clue")
+        original = dict(db.execute(query).all())
+    con = c.get(base + "/check").json()["conclusion"]
+    pairs = [f for f in con["findings"] if f["case_id"]]
+    assert {tuple(f["bidder_ids"]) for f in pairs} == {(a,b), (b,x)}
+    assert all(f["priority"] == "reference" and f["level"] == "hint" and not f["dismissed"] for f in pairs)
+    assert all(set(f["evidence"][0]["sides"]) == set(f["bidder_ids"]) and not f["evidence"][0]["article"] for f in pairs)
+    shared, = [f for f in con["findings"] if f["kind"] == "clue" and not f["case_id"]]
+    assert shared["bidder_ids"] == ids and shared["priority"] == "reference"
+    assert con["collusion"]["pending_pairs"] == 2 and con["collusion"]["coverage"] == "partial"
+    report = _text(c.get(base + "/report", headers=h, params={"scope":"clues"}).content)
+    assert con["collusion"]["text"] in report and "银行账号相同" in report and "PDF 原始文件标识相同" in report
+    assert "第四十条" not in report and "疑似串通投标" not in report and "三家文件报价呈等差" in report
+    for f in [*pairs, shared]:
+        assert c.put(base + "/dismissed", headers=h, json={"key":f["id"], "dismissed":True}).status_code == 200
+    final = c.get(base + "/check").json()["conclusion"]
+    assert final["collusion"]["state"] == "unknown" and final["collusion"]["coverage"] == "partial"
+    assert final["collusion"]["pending_pairs"] == 0
+    assert final["project_summary"]["checks"][-1]["state"] != "clear"
+    assert all(s["checks"][-1]["state"] != "clear" for s in final["bidder_summaries"].values())
+    with db_sessionmaker() as db:
+        assert dict(db.execute(query).all()) == original  # 不改历史条目/定位密文

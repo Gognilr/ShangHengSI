@@ -217,7 +217,7 @@ def _cover(doc, d: _Data, scope: str):
     from app.bid.folders import category_name
     category = category_name(d.db, d.project.category_id)
     rows = [("项目名称", d.task.title), *([("项目分类", category)] if category else []),
-            ("开标日期", d.project.opening_date.isoformat()), ("经办人", d.user.display_name),
+            ("任务填写的开标日期", d.project.opening_date.isoformat()), ("经办人", d.user.display_name),
             ("生成时间", d.now.strftime("%Y-%m-%d %H:%M")), ("投标人", f"{len(d.bidders)} 家（按录入顺序）：{bidders}"),
             ("招标文件", tenders), ("范围", "全部问题" if scope == "full" else "只含串标线索")]
     _table(doc, ("项目", "内容"), rows, (3.5, 23.2))

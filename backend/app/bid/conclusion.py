@@ -14,6 +14,8 @@ VETO_TYPES = {"multi_total", *TERM_LABELS, "performance"}
 PRICE_ISSUES = {"multi_total", "sum_total", "low_price", "uppercase", "row_calc", "sum_rows", "tax_calc", "manual_total_diff", "ceiling"}
 PRIORITIES = ("priority", "review", "reference")  # 人工核对顺序，不是风险概率或法律认定
 DECLARATION = "系统只指出问题并定位原件，不作否决或串通投标的认定。"
+
+
 def short_names(bidders):
     from app.bid.checks import display_short_names
     return display_short_names(bidders)
@@ -86,11 +88,11 @@ def _cases(items, order, shorts, dismissed, baseline):
         if item["kind"] != "clue" or f"item:{item['id']}" in dismissed:
             continue
         members = sorted(set(item["bidder_ids"]) & order.keys(), key=order.get)
+        if len(members) != 2 or len(set(item["bidder_ids"])) != 2:
+            # 多家共用现象不展开成 n(n-1)/2 条指控；也不将缺少成员的历史观察强行缩成两家。
+            continue
+        pair = tuple(members)
         for index, row in enumerate(item["rows"]):
-            if len(members) != 2:
-                # 多家共用的图片、模板、联系方式和多家总价序列是独立参考，不展开成 n(n-1)/2 条指控。
-                continue
-            pair = tuple(members)
             priority = _priority(item, pair_row(row, pair))
             pairs[pair].append({"item_id": str(item["id"]), "row": index, "type": item["type"],
                                 "priority": priority, "article": None, "fact": _fact(item, row),
@@ -175,7 +177,9 @@ def _collusion(view, out, total, materials=None):
             f.get("error") or not f.get("text") or any(f.get(k) for k in
                 ("scan_limits", "ocr_pending", "ocr_empty", "ocr_low")) for f in materials)
         else "complete")
-    if view.get("state") == "running" or (not finished and compared is not None and view.get("state") != "failed"):
+    if view.get("state") == "failed":
+        state, msg = "unknown", "检查未成功，当前没有可确认的完整比对结果。"
+    elif view.get("state") == "running" or (not finished and compared is not None):
         state, msg = "running", "跨家比对尚未结束。"
     elif finished and compared is not None and compared < 2:
         state, msg = "skipped", f"仅 {compared} 家有可读材料，不足两家，未执行跨家比对。"
@@ -429,7 +433,8 @@ def _scope_summary(materials, entries, actions, cells, signing, pricing, key_req
                   "bidders": len(text_bidders | quote_bidders)}
     scope = {
         "requirements": ({"pricing"}, cell_bidders, "已形成可核对判断的关键条款响应；其余逐条人工核对"),
-        "pricing": ({"pricing"}, quote_bidders, "已识别的总价、费率、分项表或人工录入的唱标价"),
+        "pricing": ({"pricing"}, quote_bidders, "文件载明的总价、费率和分项报价" +
+                    ("；另列历史人工补录报价，不作为文件报价" if any(r.get("manual_total") for r in pricing.values()) else "")),
         "credentials": ({"pricing"}, {f["bidder_id"] for f in bid_files if f["file_id"] in cert_files | sign_files},
                         "已识读的有效期和已定位的签章格式页；印章与签字由人工核对"),
         "comparison": ({"clues", "pricing", "similar"}, compared, CLUE_SCOPE),
@@ -457,7 +462,7 @@ def _scope_summary(materials, entries, actions, cells, signing, pricing, key_req
             elif key == "requirements":
                 basis = "本次没有可核对的关键条款响应" if key_requirements else "本次没有启用的关键条款"
             elif key == "pricing":
-                basis = "本次未识别到可核对的报价，也没有录入唱标价"
+                basis = "本次材料未提供可核对的报价"
             else:
                 basis = "本次未识读到证书有效期或定位到签章格式页"
         elif manual:

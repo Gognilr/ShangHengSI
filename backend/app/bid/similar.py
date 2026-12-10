@@ -9,6 +9,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from itertools import combinations
 
+from app.parsing.model import LOW_OCR_CONF
 from app.redaction.normalize import normalize_value
 
 MIN_CHARS = 20  # 20 字以下的句子不比
@@ -63,6 +64,7 @@ class Sent:
     owner_rank: int = 0
     common: bool = False  # 公共来源文字（审计、专利、执照套话、标准编号）
     ocr: bool = False
+    low_ocr: bool = False
 
 
 def _sections(nodes):
@@ -114,7 +116,8 @@ def sentences(owner, nodes, start=0, strip=()):
                 continue
             grams = frozenset(norm[i:i + 2] for i in range(len(norm) - 1))
             out.append(Sent(owner, index, file_id, loc, page, piece, norm, grams, section,
-                            common=bool(_COMMON.search(piece) or SCANNER_APP.search(piece)), ocr=bool(extra and extra[0] is not None)))
+                            common=bool(_COMMON.search(piece) or SCANNER_APP.search(piece)), ocr=bool((extra and extra[0] is not None) or "ocr" in _kind),
+                            low_ocr=bool(extra and extra[0] is not None and extra[0] < LOW_OCR_CONF)))
             index += 1
     return out
 
@@ -209,7 +212,8 @@ def _segments(matches):
 
 
 def _place(s):
-    return {"file_id": str(s.file_id), "loc": s.loc, "page": s.page}
+    place = {"file_id": str(s.file_id), "loc": s.loc, "page": s.page}
+    return place | {"low_ocr": True} if s.low_ocr else place
 
 
 def _map(a, b, graded, totals, starts):
