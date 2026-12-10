@@ -69,7 +69,7 @@ V39-Z 补验：Windows 服务器设置白屏修复已完成（2026-12-10，Codex
 
 V39-Z 补修：标书初审五类误报已完成（2026-12-10，Codex，五份专项测试共 110 项通过（合并前），[报告](reports/V39-Z-bid-false-positives.md)）。证书告警分级口径见 V39Q-21。
 
-V39-Z 补修：V39Q-21 证书否决证据门与项目日期核对已实现；见[专项交付与验证](reports/V39-Z-bid-certificate-basis.md)。
+V39-Z 补修：V39Q-21 证书否决证据门与项目日期核对已完成（2026-12-10，云端 Docker 151 项通过，前端构建及证据定位 3/3 通过）；见[专项交付与验证](reports/V39-Z-bid-certificate-basis.md)。
 
 ---
 
