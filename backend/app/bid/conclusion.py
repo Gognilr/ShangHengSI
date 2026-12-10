@@ -39,6 +39,11 @@ def _priority(item, row):
         # 历史行没有来源性质或无法定位，不猜作原生文字。
         return ("priority" if any(p.get("text_origin") == "native" and p.get("file_id") and p.get("page") == 1
                                   and p.get("loc") for p in places) else "review" if places else "reference")
+    located = {bid for bid, ps in row.get("places", {}).items() if any(p.get("file_id") for p in ps)}
+    located.update(s["bidder_id"] for key in ("left", "right") if (s := row.get(key)) and
+                   any(p.get("file_id") for p in s.get("places", [])))
+    if not set(item["bidder_ids"]) <= located:
+        return "reference"
     if kind == "similar" and label == "同句同错" and all(
             any(p.get("file_id") and p.get("loc") for p in ps) for ps in
             [*(row.get(side, {}).get("places", []) for side in ("left", "right")), row.get("places", {}).get("tender", [])]):
@@ -47,8 +52,6 @@ def _priority(item, row):
             (kind == "pricing" and "按行序" in row.get("value", ""))):
         return "reference"
     if kind == "contact" and label in ("银行账号", "证件号", "项目经理证号", "地址"):
-        return "reference"
-    if not any(p.get("file_id") for p in places):
         return "reference"
     level = row.get("level", item["level"])
     return "review" if level in ("strong", "medium") else "reference"

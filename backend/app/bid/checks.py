@@ -288,7 +288,10 @@ def check_mixed(bidders, nodes):
                     if i >= 0:
                         place = _where(file_id, loc, page, text, i, i + len(n), kind=kind, conf=rest[0] if rest else None) | {"name": n}
                         hits.append(place)
-                        if page == 1 and re.search(r"(?:投标人|投标单位)\s*[：:]\s*" + re.escape(names[other.id]), text):
+                        if page == 1 and re.fullmatch(
+                            r"\s*(?:本(?:次)?)?(?:投标人|投标单位)(?:名称|全称)?\s*[：:]\s*"
+                            + re.escape(names[other.id]) + r"\s*(?:[（(](?:盖章|公章)[）)])?\s*", text
+                        ):
                             cover.append(place)
                         break
             if hits:

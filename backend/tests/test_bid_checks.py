@@ -573,8 +573,12 @@ def test_bid_clues_keep_bidder_evidence_and_skip_issuer_and_trade_aliases():
         rows_.append((bid, "F1-PG1-B4", 1, "供应商联系电话：010-55550123", "paragraph"))
     [contact] = check_contacts(bidders, {"a": a, "b": b})
     assert contact["evidence"]["rows"][0]["places"]["a"][0]["loc"] == "F1-PG1-B4"
-    b.append(("b", "F1-PG1-B5", 1, f"投标人：{names[0]}", "paragraph"))
-    assert len(check_mixed(bidders, {"a": a, "b": b})) == 1
+    b.append(("b", "F1-PG1-B5", 1, f"原投标人：{names[0]}（历史项目）", "paragraph"))
+    mixed, = check_mixed(bidders, {"a": a, "b": b})
+    assert not any(r.get("mixed_page") for r in mixed["evidence"]["rows"])
+    b.append(("b", "F1-PG1-B6", 1, f"投标人：{names[0]}", "paragraph"))
+    mixed, = check_mixed(bidders, {"a": a, "b": b})
+    assert mixed["evidence"]["rows"][0]["places"]["b"][0]["loc"] == "F1-PG1-B6"
 
 
 def test_dismiss_reopen_and_signing(owner, db_sessionmaker):
