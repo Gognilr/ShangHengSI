@@ -1,66 +1,109 @@
-name: Desktop native caption probe
+name: Desktop candidate Windows smoke
 on: push
 jobs:
-  native:
+  desktop:
     runs-on: windows-2025
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
-      - name: Compare native captions before and after non-client theme policy
+        with:
+          ref: 75e2c6a3c6a07ea81753fb16fcd1599755b9aed6
+      - name: Build actual Windows client and run native Rust tests
+        working-directory: desktop/src-tauri
+        run: |
+          cargo build --locked --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify live WebView2 window caption and OS identity
         shell: powershell
         run: |
           Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing -TypeDefinition @'
           using System;
           using System.Drawing;
-          using System.Windows.Forms;
           using System.Runtime.InteropServices;
-          public static class CaptionProbe {
-              [StructLayout(LayoutKind.Sequential)] struct Wta { public uint flags, mask; }
-              [DllImport("uxtheme.dll")] static extern int SetWindowThemeAttribute(IntPtr hwnd, uint type, ref Wta value, uint size);
-              [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr next, int x, int y, int w, int h, uint flags);
-              public static void Run() {
-                  using(var form = new Form()) {
-                      form.Text = "ShangHeng Caption Visual Probe";
-                      form.Icon = new Icon("desktop/src-tauri/icons/icon.ico", 16, 16);
-                      form.StartPosition = FormStartPosition.Manual;
-                      form.Location = new Point(20, 20);
-                      form.ClientSize = new Size(700, 300);
-                      form.TopMost = true;
-                      form.Show();
-                      Capture(form,"before.png");
-                      var value = new Wta { flags = 3, mask = 3 };
-                      int hr = SetWindowThemeAttribute(form.Handle, 1, ref value, 8);
-                      Console.WriteLine("HRESULT: 0x" + hr.ToString("x"));
-                      SetWindowPos(form.Handle, IntPtr.Zero, 0,0,0,0,0x37);
-                      Capture(form, "after.png");
-                      if(hr < 0) Marshal.ThrowExceptionForHR(hr);
-                      using(var before = new Bitmap("before.png"))
-                      using(var after = new Bitmap("after.png")) {
-                          int left = 0, right = 0;
-                          for(int y=9; y<=29; y++) for(int x=10; x<before.Width-10; x++) {
-                              if(before.GetPixel(x,y).ToArgb()==after.GetPixel(x,y).ToArgb()) continue;
-                              if(x<300) left++;
-                              else if(x>before.Width-150) right++;
-                          }
-                          Console.WriteLine("changed title pixels=" + left + ", changed controls pixels=" + right);
-                          if(left < 50 || right > 20) throw new Exception("Caption visually unchanged, or controls changed.");
-                      }
-                  }
+          using System.Text;
+          public static class Probe {
+            [StructLayout(LayoutKind.Sequential)] struct Rect { public int l,t,r,b; }
+            [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h,uint a,out Rect rect,uint size);
+            [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h,StringBuilder buf,int len);
+            [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h,IntPtr z,int x,int y,int w,int b,uint flags);
+            [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
+            [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
+            [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+            [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr h);
+            [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("shell32.dll",CharSet=CharSet.Unicode)] static extern uint ExtractIconEx(string path,int i,out IntPtr big,out IntPtr small,uint n);
+            [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
+            public static void Check(IntPtr hwnd,string exe) {
+              var title = new StringBuilder(256);
+              GetWindowText(hwnd,title,title.Capacity);
+              if(title.ToString()!="\u5546\u8861SI") throw new Exception("OS title not retained");
+              if(SendMessage(hwnd,0x7F,new IntPtr(1),IntPtr.Zero)==IntPtr.Zero) throw new Exception("Runtime large icon missing");
+              IntPtr big,small;
+              if(ExtractIconEx(exe,0,out big,out small,1)==0 || big==IntPtr.Zero || small==IntPtr.Zero) throw new Exception("Shell icons missing from executable");
+              using(var icon=(Icon)Icon.FromHandle(small).Clone()) using(var iconBitmap=icon.ToBitmap()) iconBitmap.Save("shell-small.png");
+              DestroyIcon(big); DestroyIcon(small);
+              var screen=System.Windows.Forms.Screen.PrimaryScreen.Bounds;
+              SetWindowPos(hwnd,new IntPtr(-1),8,8,Math.Min(1024,screen.Width-16),Math.Min(690,screen.Height-16),0x10);
+              System.Threading.Thread.Sleep(1500);
+              Rect r;
+              if(DwmGetWindowAttribute(hwnd,9,out r,16)!=0) throw new Exception("Window bounds unavailable");
+              int w=Math.Min(r.r,screen.Right)-r.l;
+              using(var bmp=new Bitmap(w,50))
+              using(var graph=Graphics.FromImage(bmp)) {
+                graph.CopyFromScreen(r.l,r.t,0,0,bmp.Size);
+                bmp.Save("caption.png");
+                int brand=0,buttons=0;
+                for(int y=8;y<26;y++) for(int x=12;x<w-8;x++) {
+                  var a=bmp.GetPixel(x,y); var c=bmp.GetPixel(w/2,y);
+                  if(Math.Abs(a.R-c.R)+Math.Abs(a.G-c.G)+Math.Abs(a.B-c.B)<25) continue;
+                  if(x<250) brand++;
+                  if(x>w-140) buttons++;
+                }
+                Console.WriteLine("Brand pixels: {0}; Control pixels: {1}",brand,buttons);
+                if(brand>10 || buttons<25) throw new Exception("Caption still draws branding or lost controls");
               }
-              static void Capture(Form form, string path) {
-                  for(int i=0;i<8;i++) { Application.DoEvents(); System.Threading.Thread.Sleep(125); }
-                  using(var bmp=new Bitmap(form.Width,form.Height))
-                  using(var graph=Graphics.FromImage(bmp)) {
-                      graph.CopyFromScreen(form.Left,form.Top,0,0,form.Size);
-                      bmp.Save(path);
-                  }
-              }
+              int loc=(r.l+300)|((r.t+15)<<16);
+              if(SendMessage(hwnd,0x84,IntPtr.Zero,new IntPtr(loc)).ToInt32()!=2) throw new Exception("Standard title drag hit target lost");
+              Sys(hwnd,0xF030);
+              if(!IsZoomed(hwnd)) throw new Exception("Maximize lost");
+              Sys(hwnd,0xF120);
+              if(IsZoomed(hwnd)) throw new Exception("Restore lost");
+              Sys(hwnd,0xF020);
+              if(!IsIconic(hwnd)) throw new Exception("Minimize lost");
+              Sys(hwnd,0xF120);
+              if(IsIconic(hwnd)) throw new Exception("Unminimize lost");
+              Sys(hwnd,0xF060);
+              if(IsWindowVisible(hwnd)) throw new Exception("Close did not hide to tray");
+              Console.WriteLine("Actual Windows app title identity, taskbar/Explorer icon resource, caption controls and drag hit target retained.");
+            }
+            static void Sys(IntPtr h,int cmd) {
+              if(!PostMessage(h,0x112,new IntPtr(cmd),IntPtr.Zero)) throw new Exception("Post command failed");
+              System.Threading.Thread.Sleep(700);
+            }
           }
           '@
-          [CaptionProbe]::Run()
+          $exe = (Resolve-Path "desktop/src-tauri/target/release/shangheng-si-desktop.exe").Path
+          $p = Start-Process -PassThru $exe
+          try {
+            for($i=0; $i -lt 45; $i++) {
+              Start-Sleep -Milliseconds 400
+              $p.Refresh()
+              if($p.HasExited) { throw "Client stopped before creating main window" }
+              if($p.MainWindowHandle -ne [IntPtr]::Zero) { break }
+            }
+            if($p.MainWindowHandle -eq [IntPtr]::Zero) { throw "Main window not created" }
+            [Probe]::Check($p.MainWindowHandle,$exe)
+            $p.Refresh()
+            if($p.HasExited) { throw "Client exited instead of closing to tray" }
+          } finally {
+            if(!$p.HasExited) { Stop-Process -Id $p.Id }
+          }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-caption-probe
+          name: actual-desktop-caption
           path: |
-            before.png
-            after.png
+            caption.png
+            shell-small.png
