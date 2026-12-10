@@ -312,6 +312,8 @@ pub fn start_webview(win:&tauri::WebviewWindow,cfg:&crate::config::EffectiveConf
     let failed=Arc::new(move ||{
         closed.store(false,Ordering::Release);
         let _=failed_win.set_title("安全连接未建立 · 请从托盘检查公司服务器配置或 WebView2 版本");
+        // 连接失败可能只剩空白页面，保留原生标题的故障提示。
+        crate::chrome::set_main_caption_hidden(&failed_win, false);
     });
     let dispatch_failed=failed.clone();let close_window=win.clone();
     win.with_webview(move |platform| unsafe{

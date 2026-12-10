@@ -97,7 +97,7 @@ html[data-fx="lite"] .si-breath { animation: none; }
 html:is([data-fx="lite"], [data-fx="off"]) .si-progress-flow::before { width: 100%; background: var(--si-brand-2); animation: none; }
 
 /*
- * 氛围光（4.3）：只在首页顶部和登录页品牌区。容器加 .si-glow，内放三个 <i>。
+ * 漂移氛围光（4.3）：只用于登录品牌区。工作区的静态光由外壳提供。
  * 大块径向渐变，24 秒缓慢漂移，只动 transform；精简档静止，关闭档不显示。
  */
 .si-glow { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }

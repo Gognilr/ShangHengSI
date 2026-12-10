@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" role="img" aria-label="商衡SI">
+  <title>商衡SI · 小尺寸衡线</title>
+  <defs>
+    <linearGradient id="tile" x2="1" y2="1" x1="0" y1="1">
+      <stop stop-color="#066B5D"/>
+      <stop offset="1" stop-color="#0E927E"/>
+    </linearGradient>
+  </defs>
+  <rect x=".25" y=".25" width="15.5" height="15.5" rx="3.5" fill="url(#tile)"/>
+  <path d="M8 3.5H5.6a1.1 1.1 0 0 0-1.1 1.1v6.8a1.1 1.1 0 0 0 1.1 1.1h4.8a1.1 1.1 0 0 0 1.1-1.1V6.5" fill="none" stroke="#fff" stroke-width="1.45" stroke-linecap="round"/>
+  <rect x="2" y="7" width="12" height="2" rx="1" fill="#fff"/>
+  <circle cx="11.7" cy="3.7" r="1.5" fill="#DDD1FF"/>
+</svg>

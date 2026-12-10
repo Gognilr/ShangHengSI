@@ -337,7 +337,17 @@ html[data-fx="full"] .item:hover .icon { transform: scale(1.08); }
 .collapsed .user { flex: none; justify-content: center; padding: 4px; }
 
 .content { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.main { flex: 1; min-height: 0; overflow-y: auto; background: var(--si-bg-canvas); }
+.main {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  background-color: var(--si-bg-canvas);
+}
+/* 所有登录后的页面共用一层浅光，不随路由重绘动画，也不盖过内容卡片。 */
+html:not([data-fx="off"]) .main { background-image: var(--si-workspace-glow); }
+@media (forced-colors: active) {
+  html:not([data-fx="off"]) .main { background-image: none; }
+}
 .main :deep(.confirm-actions) { bottom: 0; }
 </style>
 
