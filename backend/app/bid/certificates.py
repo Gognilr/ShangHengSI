@@ -22,7 +22,10 @@ OPEN = r"开标(?:日期|时间|日)"
 DEADLINE = r"(?:投标截止(?:日期|时间|日)?|截标(?:日期|时间|日)?)"
 EQUIV = re.compile(rf"(?:{OPEN}(?:与|同){DEADLINE}(?:一致|相同|同一时间)|{OPEN}(?:即为?|为|等于){DEADLINE}|"
                    rf"{DEADLINE}(?:与|同){OPEN}(?:一致|相同)|{DEADLINE}(?:即为?|等于){OPEN})")
-DIRECT = re.compile(rf"(?:^|[\s：:，,；;。（(])(?P<label>{OPEN}|{DEADLINE})\s*(?:[（(]即[^（）()，,。]{{2,9}}[）)])?\s*(?:为|定于)?\s*[:：]?\s*$")
+PREFIX = r"(?:^|[\s：:，,；;。（(])(?:本项目(?:的)?|本次(?:招标(?:项目)?)?(?:的)?|现将(?:本项目(?:的)?)?)?"
+CHANGE = r"(?:变更为|调整为|更正为|修改为|延期至|推迟至|提前至|改为)"
+DIRECT = re.compile(rf"{PREFIX}(?P<label>{OPEN}|{DEADLINE})\s*(?:[（(]即[^（）()，,。]{{2,9}}[）)])?\s*[:：]?\s*"
+                    rf"(?:(?:现已?|已|现)?{CHANGE}|原定于|原为|由|自|为|定于)?\s*[:：]?\s*$")
 BAD = re.compile(r"或者|或可|或提供|任选|之一|除外|豁免|可替代|例如|假设|示例|样例|参考|暂定|拟定|预计|另行|以.*为准")
 VETO = re.compile(r"(?:否则|不符合(?:上述|本项|该项|上述有效性)?要求(?:的|者)?|不满足(?:上述|本项|该项)?要求(?:的|者)?|过期(?:的|者)?)"
                   r"[,，:：]?(?:将|应|须|即|则|予以|视为|按|作|其)*(?:否决(?:其)?投标|投标(?:将被|被)?否决|投标无效|无效投标|废标)(?:处理)?[。；;.]?$")
@@ -137,6 +140,13 @@ def opening_dates(nodes):
             paired_label = prefix_node and not before.strip()
             prefix = prefix_node.text if paired_label else before
             match = DIRECT.search(prefix)
+            if not match:
+                # “开标时间由 A 调整为 B”不是保持原日期的证据：两个出处都纳入人工判读。
+                previous = find_dates(prefix)
+                if previous:
+                    old_a, old_b, _ = previous[-1]
+                    if re.fullmatch(rf"\s*[,，]?\s*{CHANGE}\s*[:：]?\s*", prefix[old_b:]):
+                        match = DIRECT.search(prefix[:old_a])
             if not match:
                 continue
             label = match["label"]
