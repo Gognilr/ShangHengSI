@@ -5,11 +5,11 @@ on:
 permissions:
   contents: read
 jobs:
-  certificate:
+  backend:
     runs-on: ubuntu-24.04
     timeout-minutes: 24
     env:
-      CANDIDATE: b44293c84d23bb38b655b8cec6c75daf78e0243a
+      CANDIDATE: c21e6f180777ccab1bb94c947015d0ec422358a0
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,3 +55,41 @@ jobs:
         with:
           name: v39-bid-evidence-python312-pgvector
           path: ${{ runner.temp }}/v39-evidence/
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CANDIDATE: c21e6f180777ccab1bb94c947015d0ec422358a0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build shared frontend and verify existing tender evidence navigation
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          npm --prefix frontend ci --include=dev --no-audit --no-fund
+          npm --prefix frontend run build
+          node --test frontend/tests/bid-certificate-evidence.mjs
+      - name: Verify both evidence lanes in Chromium with synthetic replies
+        env:
+          NODE_PATH: ${{ runner.temp }}/v39-bid-pw/node_modules
+          BID_REVIEW_SHOTS: ${{ runner.temp }}/v39-bid-review-shots
+        run: |
+          set -euo pipefail
+          mkdir -p "$BID_REVIEW_SHOTS"
+          npm --registry https://registry.npmjs.org install --prefix "$RUNNER_TEMP/v39-bid-pw" --no-audit --no-fund playwright-core@1.59.1
+          export CHROME_BIN
+          CHROME_BIN="$(command -v google-chrome || command -v chromium)"
+          test -x "$CHROME_BIN"
+          node --test --test-concurrency=1 frontend/tests/bid-review-workspace.cjs frontend/tests/bid-materials-browser.cjs
+      - name: Retain synthetic UI screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v39-bid-evidence-ui
+          path: ${{ runner.temp }}/v39-bid-review-shots/
