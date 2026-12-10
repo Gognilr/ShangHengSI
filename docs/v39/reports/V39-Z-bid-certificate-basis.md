@@ -9,8 +9,8 @@
 | 开标与截标 | 招标原文的开标日与任务填写不一致，单列一项项目级提示，列两方日期及来源，不计入任何投标人的问题数。截标日可作自身基准，但仅在原文明示两者相同时用作开标日证据；开标日期冲突不影响另有明文的固定日期。 |
 | 历史与导出 | 服务端对缺证的历史证书事项只做读取降级，保留原 ID、密文与定位；Web / Desktop 共享证据栏，Word 清单共用同一结果，项目级日期核对单列。 |
 
-**证据**：`backend/tests/test_bid_certificates.py` 覆盖正反例及真实 API → DOCX → 历史密文复读；`frontend/tests/bid-certificate-evidence.mjs` 覆盖招标出处传递（3/3）。云端前端构建通过，退出码独立回读为 0。证书核心与接线提交 `1820ca0a`、`8d2fad83`。
+**证据**：`backend/tests/test_bid_certificates.py` 覆盖正反例及真实 API → DOCX → 历史密文复读；`frontend/tests/bid-certificate-evidence.mjs` 覆盖招标出处传递（3/3）。云端前端构建通过，退出码独立回读为 0。证书核心、接线与勘误补充对应云端开发提交 `1820ca0a`、`8d2fad83`、`c7965f5c`。
 
-**Docker 专项**：最终候选的 Python 3.12 / aireview-db pgvector 回执待补，不将构建、规则样例或早先候选计为本次 Docker 验收通过。
+**云端验收**：[GitHub Actions #48526495699](https://github.com/Gognilr/ShangHengSI/actions/runs/48526495699) 锁定合并候选 `d557ec2b`：Docker Python 3.12.15 / aireview-db pgvector 0.8.7，151 项通过，保存并独立回读退出码 0；另有 1 项依赖真实 NER 权重的通用金样本未纳入本卡。共享前端构建及原件定位检查 3/3 通过。归档后续仅补本文档回执，不改变已验代码。
 
 **边界**：当前确定性类别为营业执照、安全生产许可证、ISO 9001/14001/45001 与 CCC；其他类别、复杂修饰/跨句条件、模糊日期等不自动升级。DOCX 无页码时保留文件与节点，不能伪造打印页码。无真实标书、生产服务器或现场使用验证。
