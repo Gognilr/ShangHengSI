@@ -79,6 +79,8 @@ services:
       - temp_files_data:/data/temp-files
       # 离线包只暂存在 app 专用磁盘卷，不能作宿主部署目录、下载站或执行器输入。
       - update_staging:/data/update-staging
+      - desktop_published:/data/desktop-published
+      - ./desktop-release-trust:/etc/aireview/desktop-release-trust:ro
       # 独立的宿主公钥目录，仅 app 读；未配置时为空，不影响业务，预检必须拒绝。
       - type: bind
         source: /etc/aireview/release-trust
@@ -216,6 +218,7 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./downloads/windows:/srv/downloads/windows:ro
       - ./downloads/desktop:/srv/downloads/desktop:ro
+      - desktop_published:/srv/desktop-published:ro
       - ./caddy:/etc/caddy/fragments:ro
       - ./secrets/ca:/run/site-ca:ro
       - ./certs:/etc/caddy/certs:ro
@@ -264,6 +267,7 @@ volumes:
   temp_files_data:
   # 与 files_data、备份、离线模型和运维 socket 严格分开。
   update_staging:
+  desktop_published:
   caddy_data:
   caddy_config:
   # 内存盘（tmpfs），只在 worker 与 converter 之间交换待转换的旧格式文件，不落盘

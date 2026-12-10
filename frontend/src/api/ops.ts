@@ -56,6 +56,9 @@ export interface UpdateJob extends UpdateIdentity { state:'unconfirmed'|'queued'
 const base = '/admin/ops'
 const releases=base+'/updates/packages'
 export const opsApi = {
+  desktopRelease: () => http.get<{ available: boolean; version: string | null }>(base + '/windows-release'),
+  authorizeDesktopRelease: (body: { version: string; size: number; sha256: string; notes: string; password: string }) =>
+    http.post<{ ticket: string }>(base + '/windows-release/authorize', body, { silent401: true }),
   updateCapability:()=>http.get<{available:boolean}>(base+'/updates/capability'),
   updateJobs:()=>http.get<{items:UpdateJob[]}>(base+'/updates/jobs'),
   updateJob:(id:string)=>http.get<UpdateJob>(base+'/updates/jobs/'+encodeURIComponent(id)),

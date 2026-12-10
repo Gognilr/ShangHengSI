@@ -10,6 +10,7 @@
     "allow-settings-get-state",
     "allow-settings-preview-cert",
     "allow-settings-save-server",
-    "allow-settings-reset-default"
+    "allow-settings-reset-default",
+    "allow-settings-import-release-key"
   ]
 }

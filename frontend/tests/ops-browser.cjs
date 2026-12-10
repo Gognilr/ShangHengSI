@@ -43,6 +43,7 @@ test('默认拒绝运维入口；共享界面明确区分不可得、只读预�
     else if(p.startsWith('/admin/ops/')){
       ops.push({p,m,body:r.request().postDataJSON()})
       if(p.endsWith('/status'))body=status
+      else if(p.endsWith('/windows-release'))body={available:false,version:'3.9.0'}
       else if(p.endsWith('/preview'))body={categories:rows,total_bytes:2048}
       else if(p.endsWith('/cleanup') && stale){code=409;body={code:'OPS_CACHE_PREVIEW_STALE',message:'预估已失效，请重新预估。'}}
       else if(p.endsWith('/cleanup'))body={categories:[{category:'invoice_mem',count:1,bytes:2048,impact:'虚构结果'}],total_bytes:2048}
@@ -58,7 +59,7 @@ test('默认拒绝运维入口；共享界面明确区分不可得、只读预�
     const estimate=page.getByRole('button',{name:'预估可清理空间',exact:true})
     await estimate.waitFor()
     await page.getByText(/日志摘要未接入/).first().waitFor()
-    assert.deepEqual(ops.map(o=>o.p),['/admin/ops/status'])
+    assert.deepEqual(ops.map(o=>o.p).sort(),['/admin/ops/status','/admin/ops/windows-release'])
     const run=page.getByRole('button',{name:'清理所选缓存',exact:true})
     await snap(page,mode+'-status')
     const choose=async()=>{

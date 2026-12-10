@@ -146,6 +146,23 @@ pub fn https_get_bytes(
     Ok((status, out))
 }
 
+pub(crate) fn publication_request(
+    cfg: &EffectiveConfig, ticket: &str, upload: Option<(&[u8], &str, &str)>,
+) -> Result<(u16, Vec<u8>), String> {
+    if ticket.is_empty() || ticket.len() > 8192 || !ticket.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_=".contains(&b)) {
+        return Err("发布授权格式无效".into());
+    }
+    let mut out = Vec::new();
+    let (method, path, body, headers) = match upload {
+        None => ("GET", "/api/v1/client/windows-publication", None, None),
+        Some((body, manifest, signature)) => ("POST", "/api/v1/client/windows-publication", Some(body),
+            Some(format!("Content-Type: application/octet-stream\r\nX-Release-Manifest: {manifest}\r\nX-Release-Signature: {signature}\r\n"))),
+    };
+    let status = https_request_sink(cfg, method, path, body, headers.as_deref(), Some(ticket),
+        32 * 1024, &mut |chunk| { out.extend_from_slice(chunk); Ok(()) })?;
+    Ok((status, out))
+}
+
 /// 发票夹专用的固定设备端点；不暴露为 IPC，不接受业务页面提供的主机、路径或凭据。
 pub(crate) enum FolderEndpoint { Context, Bind, Ingest, Notifications, Ack }
 

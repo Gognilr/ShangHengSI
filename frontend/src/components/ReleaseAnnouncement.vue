@@ -47,7 +47,7 @@ async function acknowledge() {
 
 <template>
   <el-dialog v-if="note" :model-value="true" :title="`版本更新 · V${note.version}`" width="min(560px, calc(100vw - 32px))"
-             :close-on-click-modal="false" @update:model-value="!$event && acknowledge()">
+             align-center append-to-body :close-on-click-modal="false" @update:model-value="!$event && acknowledge()">
     <ReleaseHighlights :note="note" />
     <template #footer>
       <div class="announcement-footer"><span>可在「设置 → 个人 → 版本更新」回看</span><el-button type="primary" @click="acknowledge">知道了</el-button></div>

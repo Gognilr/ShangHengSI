@@ -56,6 +56,10 @@ def build_api_router() -> APIRouter:
     router.include_router(invoice_oa_router)
     from app.ops.router import router as ops_router
     router.include_router(ops_router)
+    from app.ops.desktop_publish import router as desktop_publish_router
+    router.include_router(desktop_publish_router)
+    from app.ops.announcements import router as announcements_router
+    router.include_router(announcements_router)
     router.include_router(search_router)
     router.include_router(review_router)
     router.include_router(redaction_router)

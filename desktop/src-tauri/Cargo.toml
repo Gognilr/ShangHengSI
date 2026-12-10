@@ -1,6 +1,6 @@
 [package]
 name = "shangheng-si-desktop"
-version = "3.9.0"
+version = "3.9.1"
 description = "商衡SI 正式桌面客户端"
 edition = "2021"
 rust-version = "1.77"

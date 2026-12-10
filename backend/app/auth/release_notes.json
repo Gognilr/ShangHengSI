@@ -1,5 +1,15 @@
 [
   {
+    "version": "3.9.1",
+    "announce": true,
+    "title": "企业发票夹可直接打开，Windows 客户端自动检查更新",
+    "changes": [
+      {"title": "从发票管家打开企业发票夹", "detail": "有企业发票夹权限的账号可以直接切换到该页签，无需先选择发票。"},
+      {"title": "接收管理员通知", "detail": "在线并打开页面时会收到居中通知；离线期间的未读通知可在下次登录后查看。"},
+      {"title": "自动检查 Windows 更新", "detail": "客户端在启动后和运行期间检查新版，空闲时提示安装。", "surface": "windows"}
+    ]
+  },
+  {
     "version": "3.9.0",
     "announce": true,
     "title": "合同建议可另存为 Word，标书核查可直达证据",

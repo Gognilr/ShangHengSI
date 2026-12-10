@@ -60,9 +60,9 @@ async function endOthers() {
 
 <style scoped>
 .login-notice {
-  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  display: flex; align-items: center; justify-content: center; gap: 12px; flex-wrap: wrap;
   padding: 10px 24px; border-bottom: 1px solid var(--si-hair);
   background: var(--el-color-warning-light-9); color: var(--si-ink-1); font: var(--si-font-body);
 }
-.login-notice .text { flex: 1; min-width: 240px; }
+.login-notice .text { min-width: 0; text-align: center; }
 </style>

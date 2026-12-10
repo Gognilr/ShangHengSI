@@ -56,10 +56,20 @@ http://{$SITE_ADDRESS:localhost} {
 		file_server
 	}
 	handle /api/v1/client/desktop-download {
-		root * /srv/downloads/desktop
 		rewrite * /install.json
 		header Cache-Control "no-store"
-		file_server
+		@managed_install file {
+			root /srv/desktop-published/current
+			try_files /install.json
+		}
+		handle @managed_install {
+			root * /srv/desktop-published/current
+			file_server
+		}
+		handle {
+			root * /srv/downloads/desktop
+			file_server
+		}
 	}
 	handle /api/* {
 		request_body {
@@ -93,6 +103,15 @@ http://{$SITE_ADDRESS:localhost} {
 	@desktop_manifest path /downloads/desktop/latest.json /downloads/desktop/latest.json.sig
 	handle @desktop_manifest {
 		uri strip_prefix /downloads/desktop
+		@managed_manifest file {
+			root /srv/desktop-published/current
+			try_files {path}
+		}
+		handle @managed_manifest {
+			root * /srv/desktop-published/current
+			header Cache-Control "no-store"
+			file_server
+		}
 		root * /srv/downloads/desktop
 		@desktop_manifest_file file {path}
 		handle @desktop_manifest_file {
@@ -106,6 +125,16 @@ http://{$SITE_ADDRESS:localhost} {
 	@desktop_installer path_regexp desktop_installer ^/downloads/desktop/ShanghengSI-[0-9]+\.[0-9]+\.[0-9]+(-rc[1-9][0-9]*)?-x64-setup\.exe$
 	handle @desktop_installer {
 		uri strip_prefix /downloads/desktop
+		@managed_installer file {
+			root /srv/desktop-published/installers
+			try_files {path}
+		}
+		handle @managed_installer {
+			root * /srv/desktop-published/installers
+			header Content-Disposition attachment
+			header Cache-Control "no-store"
+			file_server
+		}
 		root * /srv/downloads/desktop
 		@desktop_installer_file file {path}
 		handle @desktop_installer_file {

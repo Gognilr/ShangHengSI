@@ -9,6 +9,7 @@ import AppearanceDialog from '@/components/AppearanceDialog.vue'
 import ChangePasswordDialog from '@/components/ChangePasswordDialog.vue'
 import GlobalSearch from '@/components/GlobalSearch.vue'
 import LoginNotice from '@/components/LoginNotice.vue'
+import AdminAnnouncement from '@/components/AdminAnnouncement.vue'
 import type { Perm } from '@/utils/permissions'
 import SidebarSessions from '@/components/SidebarSessions.vue'
 import SplitHandle, { readStoredWidth } from '@/components/SplitHandle.vue'
@@ -228,6 +229,7 @@ async function onCommand(cmd: string) {
 
     <div class="content">
       <LoginNotice />
+      <AdminAnnouncement :key="auth.user?.id" />
       <main class="main">
         <router-view v-slot="{ Component }">
           <Transition name="si-page"><component :is="Component" /></Transition>

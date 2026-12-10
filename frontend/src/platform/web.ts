@@ -71,6 +71,8 @@ export const webPlatform: PlatformAdapter = {
     async installAndRestart() {
       throw new Error('仅正式桌面客户端支持安装更新')
     },
+    async pickRelease() { return null },
+    async publishRelease() { throw new Error('请在管理员 Windows 客户端发布') },
   },
   lifecycle: {
     watchUpdateGate: () => () => {},

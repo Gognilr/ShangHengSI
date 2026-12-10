@@ -230,6 +230,22 @@ class ReleaseNoteReceipt(Base):
     version: Mapped[str] = mapped_column(String(32), primary_key=True)
 
 
+class AdminAnnouncement(Base):
+    __tablename__ = "admin_announcements"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    title: Mapped[str] = mapped_column(String(80), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    published_at: Mapped[datetime] = _ts_now()
+
+
+class AdminAnnouncementReceipt(Base):
+    __tablename__ = "admin_announcement_receipts"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    announcement_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("admin_announcements.id", ondelete="CASCADE"), primary_key=True)
+
+
 # ---- 角色与权限点（V31-U5F-07）：权限点固定在 app/security/permissions.py ----
 class Role(Base):
     __tablename__ = "roles"

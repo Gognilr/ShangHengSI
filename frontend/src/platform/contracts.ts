@@ -91,6 +91,8 @@ export interface PlatformUpdater {
   check(): Promise<DesktopUpdateCheckResult>
   /** 下载并严格验签安装包，安全停止后台任务后拉起安装程序并退出当前进程。 */
   installAndRestart(): Promise<string>
+  pickRelease(): Promise<{ filename: string; version: string; sha256: string; size: number } | null>
+  publishRelease(ticket: string): Promise<void>
 }
 
 export type BusyGuardKind = 'recording' | 'upload' | 'download' | 'editing'

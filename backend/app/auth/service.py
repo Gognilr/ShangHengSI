@@ -30,7 +30,7 @@ def _invalid_credentials() -> AppError:
     return AppError(401, "INVALID_CREDENTIALS", "用户名或密码错误")
 
 
-def authenticate(db: DbSession, username: str, password: str, ip: str | None) -> User:
+def authenticate(db: DbSession, username: str, password: str, ip: str | None, *, record_login: bool = True) -> User:
     """校验用户名和密码，成功返回用户（未提交）；失败时记录审计、提交后抛出 401。"""
     user = db.execute(select(User).where(User.username == username).with_for_update()).scalar_one_or_none()
     now = utcnow()
@@ -64,7 +64,8 @@ def authenticate(db: DbSession, username: str, password: str, ip: str | None) ->
 
     user.failed_login_count = 0
     user.locked_until = None
-    user.last_login_at = now
+    if record_login:
+        user.last_login_at = now
     if needs_rehash(user.password_hash):
         user.password_hash = hash_password(password)
     return user

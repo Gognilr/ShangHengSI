@@ -427,11 +427,11 @@ const folder = ref<HTMLElement>()
 
 <template>
   <input ref="picker" type="file" multiple accept=".pdf,.ofd,.xml,.jpg,.jpeg,.png,.zip" hidden @change="pick">
+  <div class="invoice-modes" v-if="showEntry"><InvoiceModeTabs /></div>
   <!-- 入口：票夹 -->
   <section v-if="showEntry" class="inv-entry si-stagger" @dragenter.prevent="onDragEnter" @dragover.prevent @dragleave="onDragLeave" @drop.prevent="onDrop">
     <header>
       <h1 class="entry-title">发票管家</h1>
-      <InvoiceModeTabs />
       <p class="entry-lede">选一次发票，即可在浏览器排版打印，也可生成 Excel 清单。</p>
     </header>
     <SiNotice v-if="notice" class="note" type="info" :title="notice" closable @close="notice = ''" />
@@ -468,7 +468,7 @@ const folder = ref<HTMLElement>()
 
   <!-- 识别中与结果：票夹收成上方一条窄带，下方是清单预览 -->
   <section v-else class="inv-work" aria-label="发票管家">
-    <InvoiceModeTabs />
+    <div class="invoice-modes"><InvoiceModeTabs /></div>
     <header class="band">
       <div class="band-t">
         <h1>发票管家</h1>
@@ -583,6 +583,8 @@ const folder = ref<HTMLElement>()
 
 /* ---- 入口：票夹（内容宽 1040） ---- */
 .inv-entry { max-width: 1040px; margin: 0 auto; padding: 48px 24px 64px; box-sizing: border-box; }
+.invoice-modes:has(nav) { max-width: 1040px; margin: 0 auto; padding: 16px 24px 0; box-sizing: border-box; }
+.invoice-modes:has(nav) + .inv-entry { padding-top: 12px; }
 .note { margin-bottom: 16px; }
 .folder { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; height: 340px; padding: 0 24px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-sheet); background: var(--si-surface-1); box-shadow: var(--si-shadow-1); cursor: pointer; transition: transform var(--si-d3) var(--si-ease-out), box-shadow var(--si-d3) var(--si-ease-out), border-color var(--si-d3) var(--si-ease-out); }
 .folder:hover { box-shadow: var(--si-shadow-2); }

@@ -6,6 +6,8 @@ import { CACHE_LABELS, knownCategory, opsApi, ACTION_LABELS, knownAction, knownT
 import { useAuthStore } from '@/stores/auth'
 import { formatDateTime } from '@/utils/time'
 import ReleaseExecution from '@/components/ops/ReleaseExecution.vue'
+import DesktopPublication from '@/components/ops/DesktopPublication.vue'
+import SendAnnouncement from '@/components/ops/SendAnnouncement.vue'
 import SettingSection from '@/components/SettingSection.vue'
 import SiBadge from '@/components/ui/SiBadge.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
@@ -91,6 +93,8 @@ async function cleanup() {
 // 宿主动作和登录会话共用权限；只保存当前账号最近一次已提交的任务编号，不保存预检令牌或日志。
 const hostOn=computed(()=>status.value?.host?.state==='available')
 const hostRows=computed(()=>(status.value?.host_services ?? []).filter(r=>knownTarget(r.id)))
+const modelServices = ['transcriber', 'translator'] as const
+const modelHostRows = computed(() => modelServices.map(id => ({ id, row: hostRows.value.find(row => row.id === id) })))
 const hostStates:Record<string,string>={running:'运行中',stopped:'已停止',missing:'未部署',disabled:'部署配置未启用',unknown:'状态未知'}
 const healthLabels:Record<string,string>={healthy:'健康检查通过',unhealthy:'健康检查未通过',starting:'健康检查启动中',none:'无健康检查',unknown:'健康状态未知'}
 const jobLabels:Record<string,string>={queued:'已排队',running:'执行中',succeeded:'执行成功',failed:'执行失败',interrupted:'执行中断',unconfirmed:'结果尚未确认'}
@@ -328,6 +332,8 @@ onBeforeUnmount(()=>{ ++epoch; releaseReset(); discard() })
 
 <template>
   <div v-if="scope" class="ops" role="region" aria-label="系统运维">
+    <DesktopPublication :key="scope" />
+    <SendAnnouncement :key="'notices-' + scope" />
     <SettingSection title="公司服务器运行状态" description="来自当前应用进程、任务队列和容器。没有证据的项目不推断为正常。" stacked>
       <template #actions><el-button :loading="loading" @click="refresh">刷新状态</el-button></template>
       <SiNotice v-if="statusError" type="warning" :closable="false" :title="statusError" />
@@ -351,6 +357,18 @@ onBeforeUnmount(()=>{ ++epoch; releaseReset(); discard() })
         <SiBadge :tone="m.status==='unavailable' ? 'warn' : 'neutral'">{{ modelStates[m.status] ?? '状态未知' }}</SiBadge><span>{{ checks[m.verification] ?? '校验状态未知' }}</span>
       </li></ul>
       <p v-else class="muted">{{ status.models_available ? '清单未列出本地模型。' : '未取得本地模型清单。' }}</p>
+      <h3>离线模型服务维护</h3>
+      <ul class="rows host-services">
+        <li v-for="{ id, row } in modelHostRows" :key="id">
+          <div class="host-name"><b>{{ displayTarget(id) }}</b><span>{{ row ? hostStates[row.state] ?? '状态未知' : '未接通宿主执行器' }}</span></div>
+          <div class="ctrls">
+            <el-button v-for="a in row ? allowed(row) : []" :key="a" size="small"
+              :disabled="guarded() || confirmOpen || serviceConfirm" :aria-label="displayAction(a) + displayTarget(id)"
+              @click="row && preflight(row, a)">{{ displayAction(a) }}</el-button>
+          </div>
+        </li>
+      </ul>
+      <p v-if="!hostOn" class="muted">接通宿主执行器后，可在这里重启语音转写和本地翻译服务。</p>
       <p v-if="!hostOn || status.diagnostics?.state!=='available'" class="muted">日志摘要未接入：当前只显示上述有限状态和证据，不读取或展示原始系统日志。</p>
     </SettingSection>
     <SettingSection v-if="hostOn || pendingId" title="宿主服务与维护" description="这里只提供执行器当前允许的动作。数据库只读；配置未启用或未部署的服务没有操作按钮。" stacked>
@@ -365,7 +383,7 @@ onBeforeUnmount(()=>{ ++epoch; releaseReset(); discard() })
           <div class="host-name"><b>{{ displayTarget(svc.id) }}</b><span>{{ hostStates[svc.state] ?? '状态未知' }}<template v-if="svc.state==='running'"> · {{ healthLabels[svc.health ?? 'unknown'] ?? '健康状态未知' }}</template></span></div>
           <div class="ctrls">
             <el-button v-if="status.diagnostics?.state==='available' && ['running','stopped'].includes(svc.state)" size="small" :disabled="logPending" :aria-label="'查看'+displayTarget(svc.id)+'日志摘要'" @click="readLogs(svc.id)">日志摘要</el-button>
-            <el-button v-for="a in allowed(svc)" :key="a" size="small" :disabled="guarded() || confirmOpen || serviceConfirm" :aria-label="displayAction(a)+displayTarget(svc.id)" @click="preflight(svc,a)">{{ displayAction(a) }}</el-button>
+            <el-button v-for="a in modelHostRows.some(model => model.id === svc.id) ? [] : allowed(svc)" :key="a" size="small" :disabled="guarded() || confirmOpen || serviceConfirm" :aria-label="displayAction(a)+displayTarget(svc.id)" @click="preflight(svc,a)">{{ displayAction(a) }}</el-button>
           </div>
         </li></ul>
         <p v-if="!hostRows.length" class="muted">未取得已识别的服务，不能执行维护。</p>

@@ -19,6 +19,7 @@ pub mod single_instance;
 pub mod tray;
 pub mod update;
 mod update_gate;
+mod publication;
 
 use crate::cert::CertPreview;
 use crate::config::{
@@ -53,6 +54,8 @@ pub struct AppState {
     pub lifecycle: LifecycleController,
     pub explicit_quit: AtomicBool,
     pub _single_instance: Mutex<Option<SingleInstanceGuard>>,
+    update_check: Mutex<()>,
+    last_update_prompt: Mutex<Option<(String, String)>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -107,6 +110,8 @@ fn register_remote_capability(app: &AppHandle, origin: &str) -> Result<(), Strin
         .permission("allow-desktop-open-url")
         .permission("allow-desktop-notify")
         .permission("allow-desktop-check-update")
+        .permission("allow-desktop-release-pick")
+        .permission("allow-desktop-release-publish")
         .permission("allow-desktop-install-update")
         .permission("allow-desktop-update-ack")
         .permission("allow-desktop-set-busy-guard")
@@ -395,25 +400,41 @@ pub fn request_explicit_quit(app: &AppHandle) {
 /// - 用户确认后下载、严格验签、安全停止后台任务并落盘状态、拉起安装包并退出当前进程；
 /// - 验签失败或服务端不兼容时明确提示并保持原安装不变，绝不循环重启。
 pub fn trigger_tray_update_check(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || { check_and_prompt_update(&app, false); });
+}
+
+// true 表示已发现新版，待主窗口重新可见且空闲后再提示。
+fn check_and_prompt_update(app_handle: &AppHandle, automatic: bool) -> bool {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
-    let app_handle = app.clone();
-    std::thread::spawn(move || {
         let state = app_handle.state::<AppState>();
+        let Ok(_checking) = state.update_check.try_lock() else { return false };
         let Some(cfg) = state.effective.read().ok().and_then(|g| g.clone()) else {
+            if automatic { return false; }
             app_handle
                 .dialog()
                 .message("尚未配置公司服务器地址，请先在「服务器设置」中完成配置。")
                 .title("检查更新 · 商衡SI")
                 .kind(MessageDialogKind::Info)
                 .blocking_show();
-            return;
+            return false;
         };
         let res = update::check_for_update(&cfg);
 
         match res.status {
             UpdateCheckStatus::Available => {
                 let latest = res.latest_version.as_deref().unwrap_or("新版本");
+                if let Ok(mut shown) = state.last_update_prompt.lock() {
+                    let current = (cfg.origin.clone(), latest.to_string());
+                    if automatic {
+                        if shown.as_ref() == Some(&current) { return false; }
+                        if state.lifecycle.busy_count() != 0 || current_update_window(app_handle, &cfg).is_err() {
+                            return true;
+                        }
+                    }
+                    *shown = Some(current);
+                }
                 let notes = res
                     .notes
                     .as_deref()
@@ -434,13 +455,14 @@ pub fn trigger_tray_update_check(app: &AppHandle) {
                     ))
                     .blocking_show();
                 if !accepted {
-                    return;
+                    return false;
                 }
-                if let Err(err)=install_if_quiet(&app_handle,&cfg){
+                if let Err(err)=install_if_quiet(app_handle,&cfg){
                     app_handle.dialog().message(err).title("更新未执行 · 商衡SI")
                         .kind(MessageDialogKind::Warning).blocking_show();
                 }
             }
+            _ if automatic => {}
             UpdateCheckStatus::Incompatible => {
                 app_handle
                     .dialog()
@@ -465,6 +487,29 @@ pub fn trigger_tray_update_check(app: &AppHandle) {
                     .kind(MessageDialogKind::Warning)
                     .blocking_show();
             }
+        }
+        false
+}
+
+fn start_automatic_update_checks(app: AppHandle) {
+    use std::time::{Duration, Instant};
+    std::thread::spawn(move || {
+        let mut next = Instant::now() + Duration::from_secs(30);
+        let mut was_visible = true;
+        let mut deferred = false;
+        loop {
+            std::thread::sleep(Duration::from_secs(10));
+            let state = app.state::<AppState>();
+            if state.explicit_quit.load(Ordering::Acquire) { return; }
+            let visible = app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false));
+            let opened = visible && !was_visible;
+            was_visible = visible;
+            let ready = deferred && visible && state.lifecycle.busy_count() == 0 &&
+                state.effective.read().ok().and_then(|cfg| cfg.clone())
+                    .is_some_and(|cfg| current_update_window(&app, &cfg).is_ok());
+            if Instant::now() < next && !opened && !ready { continue; }
+            deferred = check_and_prompt_update(&app, true);
+            next = Instant::now() + Duration::from_secs(30 * 60);
         }
     });
 }
@@ -832,6 +877,9 @@ pub fn run() {
             desktop_open_url,
             desktop_notify,
             desktop_check_update,
+            publication::desktop_release_pick,
+            publication::desktop_release_publish,
+            publication::settings_import_release_key,
             desktop_install_update,
             desktop_update_ack,
             desktop_set_busy_guard,
@@ -868,13 +916,17 @@ pub fn run() {
                 lifecycle: lifecycle_ctrl,
                 explicit_quit: AtomicBool::new(false),
                 _single_instance: Mutex::new(taken_guard),
+                update_check: Mutex::new(()),
+                last_update_prompt: Mutex::new(None),
             });
 
             app.manage(update_gate::Gate::default());
+            app.manage(publication::Selection::default());
             app.manage(file_binding::BindingRuntime::default());
             app.manage(invoice_folder::Runtime::default());
             invoice_folder::start(app.handle().clone());
             tray::setup_tray(app.handle())?;
+            start_automatic_update_checks(app.handle().clone());
             // 开机静默自启时不预创建 WebView2 主窗口（零渲染进程内存），待用户点击托盘时按需创建
             if !start_hidden {
                 create_or_recreate_main_window(

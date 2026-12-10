@@ -124,6 +124,18 @@
       </div>
     </div>
   </div>
+  <div class="panel">
+    <details>
+      <summary>导入 Windows 更新签名密钥</summary>
+      <p class="sub">在管理员电脑上导入一次。密钥由当前 Windows 用户的密钥存储保护。</p>
+      <label for="releaseKey">加密私钥 PEM 文件</label>
+      <input id="releaseKey" type="file" accept=".pem,.key" />
+      <label for="releasePassword">私钥口令</label>
+      <input id="releasePassword" type="password" autocomplete="off" />
+      <div class="actions"><button id="btnReleaseKey" type="button">导入签名密钥</button></div>
+      <div id="releaseResult" class="msg" role="status"></div>
+    </details>
+  </div>
 
   <script>
     const invoke = window.__TAURI_INTERNALS__.invoke;
@@ -133,6 +145,30 @@
     const msgEl = document.getElementById('msg');
     const btnReset = document.getElementById('btnReset');
     const btnSave = document.getElementById('btnSave');
+    const releaseKey = document.getElementById('releaseKey');
+    const releasePassword = document.getElementById('releasePassword');
+    const releaseResult = document.getElementById('releaseResult');
+
+    document.getElementById('btnReleaseKey').addEventListener('click', async (event) => {
+      const file = releaseKey.files[0];
+      if (!file || file.size > 16384 || !releasePassword.value) {
+        releaseResult.textContent = '请选择加密私钥文件并输入口令。';
+        return;
+      }
+      event.currentTarget.disabled = true;
+      const button = event.currentTarget;
+      const password = releasePassword.value;
+      releasePassword.value = '';
+      try {
+        await invoke('settings_import_release_key', { pem: await file.text(), password });
+        releaseResult.textContent = '已导入并验证。请将原加密私钥继续离线备份。';
+        releaseKey.value = '';
+      } catch (e) {
+        releaseResult.textContent = String(e);
+      } finally {
+        button.disabled = false;
+      }
+    });
 
     function setMsg(text, kind) {
       msgEl.textContent = text || '';

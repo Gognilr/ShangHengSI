@@ -271,6 +271,8 @@ export const desktopPlatform: PlatformAdapter = {
     async installAndRestart(): Promise<string> {
       return await invokeDesktop<string>('desktop_install_update')
     },
+    pickRelease: () => invokeDesktop('desktop_release_pick'),
+    publishRelease: ticket => invokeDesktop('desktop_release_publish', { ticket }),
   },
   lifecycle: {
     acquireBusyGuard: acquireDesktopBusyGuard,
