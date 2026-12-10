@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "kind": "synthetic",
+  "pages": [
+    {
+      "id": "dev-01",
+      "file": "stamp_page.jpg",
+      "group": "g1",
+      "split": "dev",
+      "size": [
+        1654,
+        2339
+      ],
+      "sha256": "5a8945af84d52e2c8cbef40480eef7267c1b72cb575b207d5d9293741220cbe8"
+    },
+    {
+      "id": "q-01",
+      "file": "quotation_stamp.jpg",
+      "group": "g2",
+      "split": "holdout",
+      "size": [
+        1654,
+        2339
+      ],
+      "sha256": "cf061130ea6dcccfcc15ebaa587af767181804991c41abeae81219ba1f252dd8"
+    },
+    {
+      "id": "q-02",
+      "file": "quotation_noline.jpg",
+      "group": "g2",
+      "split": "holdout",
+      "size": [
+        1654,
+        2339
+      ],
+      "sha256": "e4c14b65a899dde3d8134f60d7527b7e74e252bb9699a595bfd5eab900affbe3"
+    },
+    {
+      "id": "b-01",
+      "file": "contract_body.jpg",
+      "group": "g3",
+      "split": "holdout",
+      "size": [
+        1654,
+        2339
+      ],
+      "sha256": "a9de12c6d42730f1b2fc412e33749c06355db8134c4e0165dcb20718d0efc43b"
+    },
+    {
+      "id": "b-02",
+      "file": "small_font.jpg",
+      "group": "g4",
+      "split": "holdout",
+      "size": [
+        1654,
+        2339
+      ],
+      "sha256": "9fb0264c64d52b7ee7f255f32dec0e46c22bf20b1a497addee8877d89ad75bce"
+    }
+  ],
+  "frozen_labels_sha256": "093e4dad7762985e27f5ca1fcbe14c9da92356eae0b9f3a7a8869ee0fd4b2dba"
+}
