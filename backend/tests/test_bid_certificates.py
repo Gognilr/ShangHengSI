@@ -48,6 +48,8 @@ def test_precise_clause_requires_both_original_locations_and_calendar_basis():
     {"tender":RULE.replace("开标日有效", "开标日提供")},
     {"tender":RULE.replace("，否则", "，保证金未缴纳的，")},
     {"cert_conf":0.0}, {"tender_conf":0.2}, {"missing":True}, {"edited":RULE+"补充"},
+    {"cert":"资质汇总清单：" + OLD}, {"cert":"本次招标要求提供" + OLD},
+    {"tender":RULE.replace("投标人","分包商")},
     {"partial":True}, {"opening":"开标日期暂定，另行通知"}, {"opening":"开标日期：2026-11-18"},
     {"others":["安全生产许可证，有效期至：日期不可辨认"]},
     {"cert": OLD.replace("2025-06-30", "日期不清")}, {"cert":OLD.replace("安全生产许可证", "虚构凭证")},
@@ -86,7 +88,6 @@ def test_api_and_word_share_determination_and_preserve_legacy(owner, db_sessionm
     import json
 
     from docx import Document
-    from sqlalchemy import select
     from app.db.models import BidItem, BidProject
     from app.security import crypto
 
@@ -147,3 +148,39 @@ def test_date_conflict_publishes_sources_without_changing_task(owner, db_session
     assert clash["level"] == "hint" and {r["value"] for r in clash["rows"]} == {"2026-11-16","2026-11-19"}
     assert clash["rows"][1]["places"]["tender"][0]["loc"] and project["opening_date"] == DAY.isoformat()
     assert not [i for i in view["conclusion"]["severe"] if "证书" in i["title"]]
+    assert not clash["bidder_ids"] and any(e["item_id"] == clash["id"] for e in view["conclusion"]["hint"])
+    assert view["conclusion"]["bidders"][0]["hint"] == sum(bid in e["bidder_ids"] for e in view["conclusion"]["hint"])
+    from tests.test_bid_report import _text
+    text = _text(c.get(base + "/report", headers=h).content)
+    assert "项目日期 · 人工核对" in text and clash["title"] in text and "任务填写 / 招标原文" in text
+
+
+def test_separate_deadline_date_is_a_certificate_basis_but_not_an_opening_conflict():
+    fixed = node("投标截止日期：2026-11-18")
+    assert C.date_conflict(DAY, C.opening_dates([fixed]), locate) is None
+    [issue] = findings(tender=RULE.replace("开标日","投标截止日"), opening=fixed.text)
+    assert C.verified_item(issue | {"bidder_ids":["b"]})
+    assert issue["rows"][2]["value"] == "截标日 2026-11-18"
+    assert all(i["level"] == "hint" for i in findings(opening="开标日期：2026-11-16或2026-11-17"))
+
+
+def test_source_dates_in_adjacent_table_cells_and_low_ocr_wording():
+    values = [node("开标时间", loc="F1-T1-R2-C1"), node("2026-11-18", loc="F1-T1-R2-C2", conf=0.)]
+    title, rows = C.date_conflict(DAY, C.opening_dates(values), locate)
+    assert "低置信" in title and len(rows[1]["places"]["tender"]) == 2
+    values[1] = node("2026-11-18", loc="F1-T1-R3-C2")
+    assert not C.opening_dates(values)
+
+
+def test_missing_date_is_not_a_proof_or_a_comparison_exception():
+    n = node(OLD, file="b")
+    [issue] = C.expired_issues("b", [n], None, [], [], locate)
+    assert issue["level"] == "hint"
+
+
+def test_incomplete_stored_proof_is_always_a_hint():
+    [issue] = findings()
+    item = issue | {"bidder_ids":["b"]}
+    assert C.verified_item(item)
+    item["rows"][2]["places"] = {}
+    assert not C.verified_item(item)

@@ -26,7 +26,9 @@ DIRECT = re.compile(rf"(?:^|[\s：:，,；;。（(])(?P<label>{OPEN}|{DEADLINE})
 BAD = re.compile(r"或者|或可|或提供|任选|之一|除外|豁免|可替代|例如|假设|示例|样例|参考|暂定|拟定|预计|另行|以.*为准")
 VETO = re.compile(r"(?:否则|不符合(?:上述|本项|该项|上述有效性)?要求(?:的|者)?|不满足(?:上述|本项|该项)?要求(?:的|者)?|过期(?:的|者)?)"
                   r"[,，:：]?(?:将|应|须|即|则|予以|视为|按|作|其)*(?:否决(?:其)?投标|投标(?:将被|被)?否决|投标无效|无效投标|废标)(?:处理)?[。；;.]?$")
-BASIS = re.compile(r"开标(?:当日|当天|之日|日|时点|时)(?!间以外)")
+BASIS = re.compile(r"开标(?:当日|当天|之日|日期|日|时点|时间|时)")
+CUTOFF = re.compile(r"投标截止(?:当日|之日|日期|日|时间|时)|截标(?:当日|之日|日期|日|时间|时)")
+NON_ORIGINAL = re.compile(r"清单|目录|汇总|一览|摘录|承诺|招标要求|要求提供|须提供|应提供|样例|模板|示例|历年业绩|合作方|分包商")
 REQUIRE = re.compile(r"(?:必须|须|应当|应|需|必须要)")
 def located(n):
     return bool(n.file_id and n.loc and not (n.ocr_conf is not None and n.ocr_conf < LOW_OCR_CONF))
@@ -50,7 +52,7 @@ class Span:
 class Clause:
     rid: object
     kind: str
-    basis: object  # "opening" 或日历日期
+    basis: object  # "opening"、"deadline" 或日历日期
     span: Span
 
 
@@ -67,13 +69,25 @@ def clause(rid, text, span):
         return None
     found = kinds(head)
     dates = find_dates(head)
-    basis = "opening" if BASIS.search(head) and not dates else dates[0][2] if len(dates) == 1 and not BASIS.search(head) else None
-    if len(found) != 1 or basis is None:
+    anchors = ([("opening", BASIS.pattern)] if BASIS.search(head) else []) + (
+        [("deadline", CUTOFF.pattern)] if CUTOFF.search(head) else []) + [
+        (d, re.escape(head[a:b])) for a, b, d in dates]
+    if len(found) != 1 or len(anchors) != 1:
         return None
-    # 日期必须修饰证书有效性，而不是其他义务（例如某日前提交一份有效证书）。
-    token = r"(?:开标(?:当日|当天|之日|日|时点|时))" if basis == "opening" else re.escape(head[dates[0][0]:dates[0][1]])
-    if not re.search(rf"(?:在|于|截至|到)?{token}(?:仍|保持|持续|时|当日|当天|应|须|必须|应当|为|处于|在)*有效|"
-                     rf"有效期(?:须|应|必须|应当)?(?:覆盖|包含|涵盖|不早于|至少至){token}", head):
+    basis, pattern = anchors[0]
+    token = "(?:" + pattern + ")"
+    # 只允许明确的单一证书义务；不把其他主体、其他义务、否定或引用解释成否决依据。
+    match = re.fullmatch(r"(?:[（(]?[0-9一二三四五六七八九十]+[）).、．])?(?:投标人|供应商|投标单位)?(?:所提供的?|提供的?)?"
+                         r"(?:必须|须|应当|应|需)?(?:具备|具有|持有|提供|提交|持|出具)?"
+                         rf"(?:(?:在|于|截至)?{token}(?:仍|持续|保持|时|当日|当天|处于|在)*有效(?:期内)?的)?"
+                         r"(?P<type>[A-Za-z0-9一-鿿]+?)"
+                         rf"(?:(?:必须|须|应当|应|需)?(?:在|于|截至)?{token}(?:仍|持续|保持|时|当日|当天|应|须|必须|应当|为|处于|在)*有效(?:期内)?"
+                         rf"|有效期(?:须|应|必须|应当)?(?:覆盖|包含|涵盖|不早于|至少至){token})?", head, re.I)
+    if not match:
+        return None
+    key = next(iter(found))
+    # 类别槽不能吞下其他约束、额外主体或无关动作；允许 ISO 编码附同义中文全称。
+    if not re.fullmatch(rf"(?:(?:{TYPES[key]})(?:认证)?(?:证书)?)+", match["type"], re.I):
         return None
     return Clause(rid, found.pop(), basis, span)
 
@@ -95,40 +109,65 @@ def tender_clauses(nodes, requirements):
     return out
 
 
+class Schedule(list):
+    """明确开标日期；另保留独立的截标证据，二者不互相推定。"""
+    def __init__(self):
+        super().__init__()
+        self.deadlines = []
+        self.ambiguous = set()
+
+
 def opening_dates(nodes):
-    """返回原文明示开标日期的证据；独立截标日期不构成证据。"""
+    """读取明确标签及同一行相邻表格单元格；“或 / 至 / 另行通知”不提供确定日期。"""
     links = defaultdict(list)
     for n in nodes:
         compact = re.sub(r"\s+", "", n.text)
-        if EQUIV.search(compact) and not BAD.search(compact) and not re.search(r"不同|并非|不是|不相同|是否", compact):
+        if EQUIV.fullmatch(compact.strip("。；;")):
             links[n.file_id].append(Span(n, 0, len(n.text)))
-    out = []
-    for n in nodes:
-        for a, b, date in find_dates(n.text):
-            prefix = n.text[:a]
+    out = Schedule()
+    for i, n in enumerate(nodes):
+        if re.search(rf"(?:^|[。；;\n])\s*{OPEN}\s*[:：]?\s*(?:待定|未定|另行|以.+为准|暂定)", n.text):
+            out.ambiguous.add("opening")
+        prefix_node = None
+        paired = re.fullmatch(r"(.+-R\d+)-C(\d+)", n.loc or "")
+        if paired and i and nodes[i - 1].file_id == n.file_id and nodes[i - 1].loc == f"{paired[1]}-C{int(paired[2])-1}":
+            prefix_node = nodes[i - 1]
+        for a, b, value in find_dates(n.text):
+            before = n.text[:a]
+            paired_label = prefix_node and not before.strip()
+            prefix = prefix_node.text if paired_label else before
             match = DIRECT.search(prefix)
-            if not match or BAD.search(re.split(r"[。；;\n]", prefix)[-1]):
+            if not match:
                 continue
             label = match["label"]
-            places = [Span(n, match.start("label"), b)]
-            if not label.startswith("开标"):
-                inline = re.search(rf"{DEADLINE}\s*[（(]即(?:为)?{OPEN}[）)]", prefix)
-                if not inline and not links[n.file_id]:
-                    continue
-                if not inline:
-                    places.append(links[n.file_id][0])
-            out.append((date, places))
+            is_open = label.startswith("开标")
+            linked = not is_open and (re.search(rf"{DEADLINE}\s*[（(]即(?:为)?{OPEN}[）)]", prefix) or links[n.file_id])
+            segment = re.split(r"[。；;\n]", prefix)[-1] + n.text[a:b] + re.split(r"[。；;\n]", n.text[b:])[0]
+            if BAD.search(segment) or re.match(r"\s*(?:或|至|到|[~～、])", n.text[b:]):
+                out.ambiguous.add("opening" if is_open or linked else "deadline")
+                continue
+            sources = ([Span(prefix_node, match.start("label"), len(prefix_node.text)), Span(n,a,b)] if paired_label
+                       else [Span(n,match.start("label"),b)])
+            if not is_open:
+                out.deadlines.append((value, sources))
+            if is_open or linked:
+                out.append((value, sources + ([links[n.file_id][0]] if linked and isinstance(linked,list) else [])))
     return out
 
 
 def date_conflict(task_date, dates, locate):
     if not task_date or not any(value != task_date for value, _ in dates):
         return None
+    dates = [(value, ss) for value, ss in dates if all(s.node.file_id and s.node.loc for s in ss)]
+    if not any(value != task_date for value, _ in dates):
+        return None
     rows = [{"label": "任务填写的开标日", "value": task_date.isoformat()}]
     for value, sources in dates:
-        rows.append({"label": "招标原文的开标日", "value": value.isoformat(), "places": {"tender": [s.place(locate) for s in sources]}})
+        uncertain = not all(located(s.node) for s in sources)
+        rows.append({"label": "招标原文的开标日（低置信识读，待核对）" if uncertain else "招标原文的开标日", "value": value.isoformat(), "places": {"tender": [s.place(locate) for s in sources]}})
     original = "、".join(sorted({v.isoformat() for v, _ in dates}))
-    return f"开标日待人工核对：任务填写 {task_date}；招标原文 {original}（不自动修改）", rows
+    source = "招标原文（含低置信识读）" if any("低置信" in r["label"] for r in rows) else "招标原文"
+    return f"开标日待人工核对：任务填写 {task_date}；{source} {original}（不自动修改）", rows
 
 
 @dataclass(frozen=True)
@@ -142,6 +181,7 @@ class Certificate:
 
 def inventory(nodes):
     honor = {(n.file_id, n.page) for n in nodes if n.page is not None and HONOR.search(n.text)}
+    summaries = {(n.file_id, n.page) for n in nodes if n.page and NON_ORIGINAL.search(n.text)}
     entries, claimed = [], set()
     for i, n in enumerate(nodes):
         for m in EXPIRY.finditer(n.text):
@@ -162,7 +202,10 @@ def inventory(nodes):
                                                Span(n, m.start(), len(n.text)), header, False))
                 continue
             a, b, v = dates[0]
-            exact = (len(dates) == 1 and not n.text[m.end():a].strip() and located(n) and located(header)
+            preceding_summary = i > 0 and nodes[i-1].file_id == n.file_id and nodes[i-1].page == n.page and NON_ORIGINAL.search(nodes[i-1].text)
+            exact = (not preceding_summary and len(dates) == 1 and not n.text[m.end():a].strip() and located(n) and located(header)
+                     and not NON_ORIGINAL.search(n.text) and not NON_ORIGINAL.search(header.text)
+                     and (n.file_id, n.page) not in summaries
                      and not re.search(r"拟|示例|模板|待核|不详|可能|或|延期|注销|作废|暂停", n.text))
             key = next(iter(found)) if len(found) == 1 else None
             entries.append(Certificate(key, v, Span(n, m.start(), b), header, exact))
@@ -178,15 +221,19 @@ def expired_issues(bidder, nodes, opening, dates, rules, locate, partial=False):
         matched = [r for r in rules if r.kind == c.kind]
         bases = {r.basis for r in matched}
         rule = matched[0] if len(bases) == 1 else None
-        day = rule.basis if rule and rule.basis != "opening" else opening
-        original_days = [d for d,_ in dates] if not rule or rule.basis == "opening" else []
-        # 有冲突时不要使用其中一个日期排除人工核查。
-        if c.expiry and (not day or c.expiry >= max([day, *original_days])):
+        basis = rule.basis if rule else "opening"
+        sources = dates if basis == "opening" else getattr(dates, "deadlines", []) if basis == "deadline" else []
+        days = {d for d, _ in sources}
+        day = opening if basis == "opening" else (next(iter(days)) if len(days) == 1 else None) if basis == "deadline" else basis
+        possible_days = days | ({day} if day else set())
+        ambiguous = basis in getattr(dates, "ambiguous", set())
+        if c.expiry and possible_days and c.expiry >= max(possible_days) and not ambiguous:
             continue
         peers = [p for p in entries if p.kind == c.kind and c.kind]
-        if any(p.exact and p.expiry >= max([day, *original_days]) for p in peers):
+        if possible_days and not ambiguous and any(p.exact and p.expiry >= max(possible_days) for p in peers):
             continue
-        certain_day = bool(dates) and all(v == day and all(located(s.node) for s in ss) for v,ss in dates) if rule and rule.basis == "opening" else True
+        certain_day = day and (basis not in ("opening", "deadline") or (
+            not ambiguous and days == {day} and all(located(s.node) for _, ss in sources for s in ss)))
         proven = bool(rule and certain_day and c.exact and not partial and c.kind not in unknown
                       and all(p.exact and p.expiry < day for p in peers)
                       and all(p.kind is not None for p in entries))
@@ -197,8 +244,9 @@ def expired_issues(bidder, nodes, opening, dates, rules, locate, partial=False):
         if rule:
             rows.append({"label": "招标原文 · 有效性与否决条款", "value": rule.span.node.text[rule.span.start:rule.span.end],
                          "places": {"tender": [rule.span.place(locate)]}})
-            rows.append({"label": "核查日期基准", "value": f"{'开标日' if rule.basis == 'opening' else '条款指定日期'} {day}",
-                         "places": {"tender": [s.place(locate) for _,ss in dates for s in ss]} if rule.basis == "opening" else {}})
+            basis_label = {"opening": "开标日", "deadline": "截标日"}.get(rule.basis, "条款指定日期")
+            rows.append({"label": "核查日期基准", "value": f"{basis_label} {day or '待核实'}",
+                         "places": {"tender": [s.place(locate) for _, ss in sources for s in ss]} if sources else {}})
         title = (f"证书有效期至 {c.expiry}" if c.expiry else "证书有效期待核实") + f"（{c.kind or '类别待核对'}）"
         if proven:
             title += f"，未满足招标条款的 {day} 有效性要求"
@@ -217,6 +265,14 @@ def verified_item(item):
     def backed(label, owner):
         return any(p.get("file_id") and p.get("loc") and not p.get("low_ocr")
                    for p in rows.get(label, {}).get("places", {}).get(owner, []))
-    return bool(backed("证书类别与有效期", str(item["bidder_ids"][0])) and backed("招标原文 · 有效性与否决条款", "tender")
-                and rows.get("核查日期基准", {}).get("value") and rows.get("同类证书核查", {}).get("value")
+    basis = rows.get("核查日期基准", {}).get("value", "")
+    rule_text = rows.get("招标原文 · 有效性与否决条款", {}).get("value", "")
+    expiry = rows.get("证书类别与有效期", {}).get("value", "")
+    expiry_days, basis_days = find_dates(expiry), find_dates(basis)
+    if not (len(expiry_days) == len(basis_days) == 1 and expiry_days[0][2] < basis_days[0][2]):
+        return False
+    anchored_day = (backed("核查日期基准", "tender") if basis.startswith(("开标日 ", "截标日 ")) else
+                    basis.startswith("条款指定日期 ") and [d for _, _, d in find_dates(rule_text)] == [basis_days[0][2]])
+    return bool(anchored_day and backed("证书类别与有效期", str(item["bidder_ids"][0]))
+                and backed("招标原文 · 有效性与否决条款", "tender") and rows.get("同类证书核查", {}).get("value")
                 and not any(p.get("low_ocr") for r in rows.values() for ps in r.get("places", {}).values() for p in ps))

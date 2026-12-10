@@ -215,6 +215,9 @@ def build(view, bidders, *, local_only=False, model_state=None, dismissed=(), ba
     linked, covered = {}, set()
     for item in items:
         iid, ids, kind = str(item["id"]), item["bidder_ids"], item["type"]
+        if kind == "opening_date_conflict" and not ids:
+            add("item:" + iid, [], item["title"], "项目日期", "hint", item_id=iid)
+            continue
         if not ids or any(i not in order for i in ids) or item["kind"] == "normal_dup":
             continue
         req_id = str(item["requirement_id"]) if item["requirement_id"] else None
@@ -284,7 +287,7 @@ def build(view, bidders, *, local_only=False, model_state=None, dismissed=(), ba
 
     rank = {"否决": 0, "串通": 1, "条款": 2, "报价": 3, "串标线索": 4, "其他": 5}
     for level in out:
-        out[level].sort(key=lambda e: (rank.get(e["category"], 9), order[e["bidder_ids"][0]], e["title"]))
+        out[level].sort(key=lambda e: (rank.get(e["category"], 9), order[e["bidder_ids"][0]] if e["bidder_ids"] else -1, e["title"]))
     rows = []
     for bid, name in bidders.items():
         rows.append({"id": bid, "name": name, "short": shorts[bid],
