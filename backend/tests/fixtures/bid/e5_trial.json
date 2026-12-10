@@ -1,0 +1,21 @@
+{
+  "texts": {
+    "leaflet": "交接资料应装入对应编号的纸袋并在封面填写附件页数及版本标记，收件人员应使用本册提供的清单依次复核装订顺序与纸袋封签的完好情况并签名留存，复核完成后将备用副本另行归档并保持目录索引与资料封面顺序一致。",
+    "custom": "架空检修台西侧第三根扶手柱使用独立翻转夹持座固定弧形挡板，试装记录附有左支座偏转后的铅线描迹图并用紫菱形标识反向卡扣，二次就位时先将标识朝向检修窗再移动量规至后轴肩基准处读取偏移。",
+    "varied": "交接资料应装入对应编号的纸袋并在封面填写附件页数及版本标记，收件人员应使用本册提供的清单依次复核装订顺序与纸袋封签的完好情况并签名留存，复核完成后将备用副本另行归档并保持目录索引与资料封面顺序一致，附袋由值班室签收。"
+  },
+  "projects": [
+    {"id":"单纯公版","public":["leaflet"],"nodes":{"A":["leaflet"],"B":["leaflet"],"C":["leaflet"]},"baseline":["AB","AC","BC"],"useful":{},"keep":[]},
+    {"id":"模板与自填并存","public":["leaflet"],"nodes":{"A":["leaflet","custom"],"B":["leaflet","custom"],"C":["leaflet"]},"baseline":["AB","AC","BC"],"useful":{"AB":"custom"},"keep":["AB"]},
+    {"id":"多家共享未证实来源","public":[],"nodes":{"A":["custom"],"B":["custom"],"C":["custom"]},"baseline":["AB","AC","BC"],"useful":{"AB":"custom","AC":"custom","BC":"custom"},"keep":["AB","AC","BC"]},
+    {"id":"公版另有增写","public":["leaflet"],"nodes":{"A":["varied"],"B":["varied"]},"baseline":["AB"],"useful":{},"keep":["AB"]},
+    {"id":"一侧未定位","public":["leaflet"],"nodes":{"A":["leaflet"],"B":["leaflet"]},"missing":["B:1"],"baseline":["AB"],"useful":{},"keep":["AB"]}
+  ],
+  "images": [
+    ["原字节对照", "示意甲", "示意甲", false, null, true],
+    ["重编码示意图", "示意甲", "示意甲", true, null, true],
+    ["同一公版图例", "图例", "图例", true, "图例", false],
+    ["无附件来源的圆印", "圆印", "圆印", true, null, false],
+    ["不同示意图", "示意乙", "示意甲", true, null, false]
+  ]
+}
