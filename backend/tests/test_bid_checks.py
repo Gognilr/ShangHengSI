@@ -63,7 +63,7 @@ def test_pdf_properties():
     assert not _authors({'creator': 'Fictive PDF Writer'}, 'pdf')
 
 
-def _checked(c, h, sm, uploads, *, tender_bytes=None, invitees=()):
+def _checked(c, h, sm, uploads, *, tender_bytes=None, invitees=(), legacy_started=False):
     import json
     base = ROOT + "/" + c.post(ROOT, headers=h, json=BODY).json()["id"]
     c.post(base + "/files", headers=h, files={"files": ("虚构招标文件.docx", tender_bytes or tender_with_logo())})
@@ -74,8 +74,23 @@ def _checked(c, h, sm, uploads, *, tender_bytes=None, invitees=()):
                data={"groups": json.dumps(list(BIDDERS[:len(uploads)]), ensure_ascii=False)})
     assert r.status_code == 200, r.text
     drain(sm, base)
-    assert c.post(base + "/confirm", headers=h).json()["stage"] == "ready"
-    assert c.post(base + "/check", headers=h).json()["stage"] == "checking"
+    if legacy_started:
+        # 旧版允许先出初步结果：保留已进入首检时的补算与报告回归，不通过新接口绕开扫描门。
+        from app.bid import requirements
+        from app.db import jobs
+        from app.db.models import BidProject
+        with sm() as db:
+            task_id = uuid.UUID(base.rsplit("/", 1)[-1])
+            project = db.get(BidProject, task_id)
+            state = requirements.load_state(project)
+            state["confirmed"] = True
+            requirements.save_state(project, state)
+            project.stage, project.check_state = "checking", "running"
+            jobs.enqueue(db, "bid", {"task_id": str(task_id), "stage": "check"})
+            db.commit()
+    else:
+        assert c.post(base + "/confirm", headers=h).json()["stage"] == "ready"
+        assert c.post(base + "/check", headers=h).json()["stage"] == "checking"
     active = c.get(base + "/check").json()["conclusion"]["project_summary"]
     assert active["state"] == "checking" and active["counts"] is None
     _jobs(sm, base, "check")
@@ -460,7 +475,8 @@ def test_scanned_pages_deferred_and_added(owner, db_sessionmaker, monkeypatch):
     calls = []
     monkeypatch.setattr(ocr_mod, "recognize", lambda img: calls.append(1) or [ocr_mod.OcrLine("扫描页上的虚构文字内容", [100, 100, 900, 160], 0.95)])
     c, h, _ = owner
-    base, project, (a, b) = _checked(c, h, db_sessionmaker, [(f"投标文件{i}.pdf", scan_bid(f"FICTIONAL BID {i}")) for i in range(2)])
+    base, project, (a, b) = _checked(c, h, db_sessionmaker, [(f"投标文件{i}.pdf", scan_bid(f"FICTIONAL BID {i}")) for i in range(2)],
+                                     legacy_started=True)
     assert not calls and project["check"]["ocr"] == {"done": 0, "total": 2}
     assert any("扫描页识别中 0 / 2" in n for n in c.get(base + "/check").json()["coverage"])
     initial = c.get(base + "/check").json()["conclusion"]["project_summary"]
@@ -505,7 +521,7 @@ def test_last_ocr_page_committed_before_first_check_publication(owner, db_sessio
         return result
 
     monkeypatch.setattr(checks, "_run_once", overlap)
-    _base, project, _ids = _checked(c, h, db_sessionmaker, [("虚构扫描件.pdf", scan_bid("FICTIVE"))])
+    _base, project, _ids = _checked(c, h, db_sessionmaker, [("虚构扫描件.pdf", scan_bid("FICTIVE"))], legacy_started=True)
     assert project["check"]["ocr"] == {"done": 1, "total": 1}
     assert project["check"]["ocr_result"]["state"] == "final"
     assert project["check"]["ocr_result"]["included"] == {"done": 1, "total": 1}

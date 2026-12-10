@@ -74,18 +74,30 @@ def require_originals(db, task_id):
         raise AppError(409, "ORIGINAL_EXPIRED", ORIGINAL_EXPIRED_MSG)
 
 
-def require_materials_read(db, task, *, tender_only=False):
-    """按服务端状态阻止确认或检查未读完的材料；延后 OCR 仍按既有规则补算。"""
-    files = list(db.scalars(select(TaskFile).where(TaskFile.task_id == task.id)))
-    tender = [f for f in files if f.bidder_id is None]
-    if not tender:
-        raise AppError(422, "NO_TENDER", "请先加入并解析招标文件")
-    relevant = tender if tender_only else files
-    if task.status == "parsing" or busy(db, task) or any(not f.parser_version and not f.parse_error for f in relevant):
-        raise AppError(409, "PARSING", "文件还在解析，请稍候")
-    if any(f.parse_error for f in relevant):
-        raise AppError(409, "MATERIALS_UNREADABLE", "有文件读取失败，请先重试或移除该文件")
+def ocr_active(db, task_id):
+    return bool(db.scalar(select(Job.id).where(
+        Job.type == "bid", Job.payload["task_id"].astext == str(task_id),
+        Job.payload["stage"].astext == "ocr", Job.status.in_(("queued", "running")),
+    ).limit(1)))
+
+
+def require_materials_read(db, task):
+    """确认和新开标前，使用服务端状态检查材料解析、条款和扫描页识别。"""
     from app.bid.requirements import load_state
+
+    files = {f.id: f for f in db.execute(select(TaskFile.id, TaskFile.bidder_id, TaskFile.parser_version,
+                                               TaskFile.parse_error, TaskFile.meta_enc).where(TaskFile.task_id == task.id))}
+    if not any(f.bidder_id is None for f in files.values()):
+        raise AppError(422, "NO_TENDER", "请先加入并解析招标文件")
+    if task.status == "parsing" or busy(db, task) or any(not f.parser_version and not f.parse_error for f in files.values()):
+        raise AppError(409, "PARSING", "文件还在解析，请稍候")
+    if any(f.parse_error for f in files.values()):
+        raise AppError(409, "MATERIALS_UNREADABLE", "有文件读取失败，请先重试或移除该文件")
+    ocr = _ocr(files.values())
+    if ocr["done"] < ocr["total"]:
+        if ocr_active(db, task.id):
+            raise AppError(409, "OCR_PENDING", "扫描页还在识别，请稍候")
+        raise AppError(409, "OCR_INCOMPLETE", "扫描页识别未完成，请重新读取或移除该文件")
     state = load_state(db.get(BidProject, task.id))
     if state.get("extracted_from") is None:
         raise AppError(409, "TENDER_NOT_EXTRACTED", "还没有生成条款清单，请先重新抽取")
@@ -166,6 +178,7 @@ def detail(db, task):
                                  BidRequirement.group.in_(("veto", "substantive")))) or 0,
                              "extract_state": project.extract_state},
             "check": {"state": project.check_state, "error": project.check_error, "ocr": ocr,
+                      "ocr_active": ocr["done"] < ocr["total"] and ocr_active(db, task.id),
                       "ocr_result": ocr_result(project, ocr, any(f.original_deleted_at is not None for f in files)),
                       "progress": check_progress(project)},
             "model": {"state": project.model_state, "error": project.model_error, **_model_progress(db, task)},

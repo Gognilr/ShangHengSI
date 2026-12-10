@@ -35,7 +35,7 @@ export interface BidProject extends BidSummary {
   limits: { bid_files: number; tender_files: number; file_mb: number; pdf_pages: number; ocr_pages: number }
   /** key：启用的 ★ 与否决条款条数 */
   requirements: { enabled: number; key?: number; extract_state: BidExtractState }
-  check: { state: null | 'running' | 'done' | 'failed'; error: string | null; ocr: { done: number; total: number }; ocr_result: BidOcrResult; progress?: { done: number; total: number } }
+  check: { state: null | 'running' | 'done' | 'failed'; error: string | null; ocr: { done: number; total: number }; ocr_active?: boolean; ocr_result: BidOcrResult; progress?: { done: number; total: number } }
   model: { state: BidModelState; error: string | null; done: number; total: number }
   sent_count?: number
   /** 受邀投标单位名单（V34-B-01b），全称 */

@@ -122,7 +122,19 @@ test('补传发标名单会更新开标桌；同一项目的解析中和失败�
     await desk.getByRole('button', {name:new RegExp('投标人 A ' + bidder)}).waitFor()
     assert.equal(await waiting.count(), 0)
     assert.equal(await start.isDisabled(), true)
+    // 投标文件首读完成，但真实页面仍显示扫描页识别，不能在这个时点推进。
+    p.check.ocr = {done:0,total:1}; p.check.ocr_active = true
+    p.bidders[0].ocr = {done:0,total:1}
     await finish()
+    await desk.getByText('扫描页识别 0 / 1', {exact:true}).waitFor()
+    await page.locator('.acts').getByText('扫描页还在识别，完成后才能继续').waitFor()
+    assert.equal(await start.isDisabled(), true)
+    await start.dispatchEvent('click')
+    assert.ok(!visits.includes('POST ' + projectPath + '/check'))
+    const ocrDone = poll()
+    p.check.ocr = {done:1,total:1}; p.check.ocr_active = false
+    p.bidders[0].ocr = {done:1,total:1}
+    await ocrDone
     await page.waitForFunction(() => !document.querySelector('.acts button.el-button--primary')?.disabled)
 
     // 项目此前已就绪：新增文件正在解析或失败时，不能使用旧就绪状态。

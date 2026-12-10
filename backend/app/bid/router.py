@@ -517,7 +517,7 @@ def confirm_requirements(task: Task = Depends(owned), db: Session = Depends(get_
     from app.bid import extract, requirements as R
     task = service.editable(db, task)
     project = db.get(BidProject, task.id)
-    service.require_materials_read(db, task, tender_only=True)
+    service.require_materials_read(db, task)
     extract.require_idle(project)
     # 招标文件可以没有 ★ / 否决条款（V35-E-01）：串标与确定性检查照常进行
     state = R.load_state(project)
