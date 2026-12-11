@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import ContextManager
+from _thread import LockType
 
 from sqlalchemy import delete, func
 from sqlalchemy.orm import Session, sessionmaker
@@ -121,7 +121,7 @@ def low_priority_ocr_slot(db):
         _ocr_lock.release()
 
 
-def ocr_slot() -> ContextManager:
+def ocr_slot() -> LockType:
     """全局 OCR 锁：同一时间最多 1 个 OCR 任务（SPEC 21，M3 使用）。"""
     return _ocr_lock
 
@@ -328,7 +328,9 @@ def run_worker(
 ) -> None:
     """启动并发线程，主线程负责定时工作；stop 置位后等待正在处理的任务结束再返回。"""
     groups = (("review", review_concurrency, ("review",)),
-              ("parse", parse_concurrency, ("parse", "law_import", "bid", "invoice")),
+              ("parse", parse_concurrency, ("parse", "law_import", "bid")),
+              # 发票等待现有 OCR 槽时不能占住解析组；不增加 OCR 并发。
+              ("invoice", 1, ("invoice",)),
               ("bid-ocr", 1, ("bid",)),
               ("assist", assist_concurrency, ("assist",)),
               ("transcribe", transcribe_concurrency, ("transcribe",)),

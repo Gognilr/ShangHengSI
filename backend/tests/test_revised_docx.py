@@ -413,9 +413,9 @@ def test_adopted_draft_only_applies_reviewed_set_to_new_file(rev_case, login, db
         assert r.status_code == 200
         return {it["finding_id"]: it["preview_token"] for it in r.json()["items"]}
 
-    def generate(mode, keys, tokens):
+    def generate(mode, keys, tokens, skip=False):
         return client.post(prefix + "/generate", headers=headers, json={
-            "draft_mode": mode, "file_seq": 1, "file_sha256": digest,
+            "draft_mode": mode, "file_seq": 1, "file_sha256": digest, "skip_blocked_adoptions": skip,
             "items": [{"finding_id": str(ids[k]), "preview_token": tokens[str(ids[k])]} for k in keys],
         })
 
@@ -448,8 +448,31 @@ def test_adopted_draft_only_applies_reviewed_set_to_new_file(rev_case, login, db
     handling("duplicate", "adopted")
     assert generate("clean", [key], snapshots()).json()["code"] == "DRAFT_CHANGED"
     assert generate("clean", [key, "duplicate"], snapshots()).json()["code"] == "ANCHOR_NOT_PRECISE"
+    # 混合采纳：一条精确、一条定位不唯一、两条同段重叠；仅精确且不重叠的一条写入。
+    handling("table_cell", "adopted")
+    handling("p1_conflict", "adopted")
+    keys = [key, "duplicate", "table_cell", "p1_conflict"]
+    snap = snapshots()
+    out = generate("clean", keys, snap, skip=True)
+    assert out.status_code == 200
+    assert (out.headers["X-SI-Applied"], out.headers["X-SI-Skipped"]) == ("1", "3")
+    result = Document(io.BytesIO(out.content))
+    assert result.paragraphs[0].text == Document(io.BytesIO(original)).paragraphs[0].text
+    assert result.tables[0].cell(0, 1).text != Document(io.BytesIO(original)).tables[0].cell(0, 1).text
+    handling("p1_conflict", "ignored")
+    assert generate("clean", keys, snap, skip=True).json()["code"] == "DRAFT_CHANGED"
+    fresh = snapshots()
+    with db_sessionmaker() as db:
+        db.get(Finding, ids["table_cell"]).suggested_text = "另一虚构验收时间"
+        db.commit()
+    assert generate("clean", keys[:-1], fresh, skip=True).json()["code"] == "DRAFT_CHANGED"
 
-def test_one_clean_copy_contains_ten_adoptions(make_user, db_sessionmaker, ready_task, login, tmp_path):
+
+def test_one_clean_copy_contains_ten_adoptions(make_user, db_sessionmaker, ready_task, login, tmp_path, monkeypatch):
+    from app.redaction import ner
+
+    # This synthetic fixture exercises permissions/export, not the NER model.
+    monkeypatch.setattr(ner, "recognize", lambda _text: [])
     user = make_user("ten-adoptions")
     doc = Document()
     originals = [f"第{number}项交付期限为七个工作日。" for number in range(1, 11)]

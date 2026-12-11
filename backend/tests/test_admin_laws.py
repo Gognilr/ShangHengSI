@@ -206,6 +206,8 @@ def test_fulltext_is_ordered_and_respects_law_permissions(admin, db_sessionmaker
         db.add_all([LawArticle(law_id=full, seq=2, text='第二条 交付验收'),
                     LawArticle(law_id=full, seq=1, text='第一条 交付范围')])
         db.commit()
+    listed = {row['id']: row['has_fulltext'] for row in admin[0].get(ROOT+'/laws').json()['items']}
+    assert listed[full] and not listed[empty]  # 旧库有条文、没有 fulltext_at 时仍须可读。
     path = f'{ROOT}/laws/{full}/fulltext'
     make_user('law_reader_without_permission', role='user')
     assert login('law_reader_without_permission')[0].get(path).status_code == 403

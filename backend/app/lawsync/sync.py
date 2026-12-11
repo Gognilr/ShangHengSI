@@ -7,13 +7,14 @@ from sqlalchemy import select
 from app.admin.settings_store import set_setting
 from app.audit import service as audit
 from app.db.base import utcnow
-from app.db.models import Law, LawImport, LawImportArticle
+from app.db.models import Law, LawArticle, LawImport, LawImportArticle
 from app.laws import imports
 from app.laws.articles import split
 from app.parsing import docx, legacy
 from app.tasks import filecheck
 from app.lawsync import client
 
+_FULLTEXT_LIMIT = 200
 _STATUS={1:'repealed',2:'amended',3:'valid',4:'not_yet'}
 
 
@@ -39,6 +40,8 @@ def run(db):
             page+=1
         diff=dict(added=[],changed=[],skipped=[],duplicates=0,fulltext=[],fulltext_failed=[])
         existing={(r.title,r.published_on):r for r in db.scalars(select(Law))}
+        with_text = set(db.scalars(select(LawArticle.law_id).distinct()))
+        eligible = []
         seen=set(); unchanged=0; skipped=0
         for r in rows:
             if r['sxx'] is None or r.get('published_on') is None:
@@ -52,6 +55,10 @@ def run(db):
                 continue
             seen.add(key)
             old=existing.get(key)
+            if (value['status'] == 'valid' and r['flfgCodeId'] in client.CATEGORY_CODES and
+                    r['flfgCodeId'] != 210 and (old is None or old.id not in with_text) and
+                    not (old and old.source == 'builtin' and old.flk_id and old.flk_id != value['flk_id'])):
+                eligible.append(value)
             if old is None:
                 diff['added'].append(value)
                 continue
@@ -70,10 +77,19 @@ def run(db):
         record=LawImport(kind='sync',status='parsing',file_names=[],added=len(diff['added']),
                          changed=len(diff['changed']),unchanged=unchanged,skipped=skipped)
         db.add(record); db.flush()
-        # flxz 是“民法商法”等原始子类名；全文资格按已校验的官方码判断。
-        fulltext_ids={r['bbbs'] for r in rows if r['flfgCodeId'] in client.CATEGORY_CODES and r['flfgCodeId']!=210}
-        candidates=sorted((r for r in diff['added'] if r['status']=='valid' and
-                           r['flk_id'] in fulltext_ids),key=lambda r:r['published_on'],reverse=True)[:200]
+        # 已有目录（手工导入、上次超额或失败）同样可以补正文。游标仅记录公开版本，
+        # 每次固定上限并轮转，避免持续失败的同一批文件占满后续同步名额。
+        previous=db.scalar(select(LawImport.diff).where(LawImport.kind=='sync', LawImport.id!=record.id)
+                           .order_by(LawImport.created_at.desc(), LawImport.id.desc()).limit(1)) or {}
+        cursor = previous.get('fulltext_cursor')
+        ordered = sorted(eligible, key=lambda row: (row['published_on'], row['flk_id']), reverse=True)
+        start = (next((i for i, row in enumerate(ordered)
+                       if [row['published_on'], row['flk_id']] < cursor), 0)
+                 if isinstance(cursor, list) and len(cursor) == 2 and all(isinstance(v, str) for v in cursor) else 0)
+        candidates = (ordered[start:] + ordered[:start])[:_FULLTEXT_LIMIT]
+        if candidates:
+            last = candidates[-1]
+            diff['fulltext_cursor'] = [last['published_on'], last['flk_id']]
         for row in candidates:
             try:
                 # 一次只取一部的地址，避免官方漏返时将其他法规全文错误绑定。
@@ -86,7 +102,7 @@ def run(db):
                     filecheck.check_ole(io.BytesIO(value),'doc','法规全文')
                     value=legacy.convert(value,'doc')
                 filecheck.check_ooxml(io.BytesIO(value),'docx','法规全文')
-                articles=split(docx.parse_docx(value,1).nodes)
+                articles=split(docx.parse_docx(value,1).nodes, title=row['title'])
                 if not articles: raise client.SyncError('BAD_RESPONSE')
                 db.add_all(LawImportArticle(import_id=record.id,title=row['title'],
                            published_on=date.fromisoformat(row['published_on']),article_no=a.article_no,

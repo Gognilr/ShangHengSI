@@ -45,10 +45,10 @@ def put_law_settings(body: LawSettings, request: Request, admin: User = Depends(
     return body
 
 
-def law_dict(row):
+def law_dict(row, has_fulltext):
     return {**{k: getattr(row, k) for k in ('id', 'title', 'category', 'status', 'published_on',
                                           'effective_on', 'replaced_by', 'source')},
-            'has_fulltext': row.fulltext_at is not None}
+            'has_fulltext': has_fulltext}
 
 
 def import_dict(row, *, detail=False):
@@ -150,8 +150,10 @@ def list_laws(q: str = Query('', max_length=300), category: str = Query('', max_
     counts = dict.fromkeys(LAW_STATUSES, 0)
     counts.update(dict(db.execute(select(Law.status, func.count()).group_by(Law.status)).all()))
     counts['total'] = sum(counts.values())
-    return {'items': [law_dict(r) for r in db.scalars(stmt.order_by(Law.title, Law.published_on.desc(), Law.id)
-                     .offset((page-1)*page_size).limit(page_size))],
+    available = select(LawArticle.id).where(LawArticle.law_id == Law.id).exists()
+    page_rows = db.execute(stmt.add_columns(available).order_by(Law.title, Law.published_on.desc(), Law.id)
+                           .offset((page-1)*page_size).limit(page_size))
+    return {'items': [law_dict(row, has_text) for row, has_text in page_rows],
             'page': page, 'page_size': page_size, 'total': total, 'counts': counts}
 
 
@@ -180,4 +182,4 @@ def patch_law(law_id: int, body: LawPatch, request: Request, admin: User = Depen
     row.replaced_by = (body.replaced_by or '').strip() or None
     record_audit(db, request, admin, 'law_update', row.id, {})
     db.commit()
-    return law_dict(row)
+    return law_dict(row, db.scalar(select(select(LawArticle.id).where(LawArticle.law_id == row.id).exists())))

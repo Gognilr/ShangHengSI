@@ -128,7 +128,7 @@ export interface PlatformInvoiceFolder {
 }
 
 export type StorageMode = 'server' | 'local'
-export type OriginalAction = 'status' | 'restore' | 'rebind' | 'open' | 'folder'
+export type OriginalAction = 'status' | 'restore' | 'rebind' | 'open' | 'folder' | 'save-location'
 export type OriginalStatus = 'ready' | 'cancelled' | 'changed' | 'missing' | 'unavailable' | 'unbound'
 export interface BoundOriginal { status: OriginalStatus; fileId?: string; sha256?: string; name?: string; sizeBytes?: number }
 export interface PlatformOriginals {

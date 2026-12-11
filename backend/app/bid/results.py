@@ -323,6 +323,31 @@ def sent_view(db, task):
                     'created_at': row.created_at, 'status': row.status, 'chars': len(text) if text is not None else None, 'text': text})
     return out
 
+def _project_legacy_uppercase(view):
+    """旧结果只存了孤立位值及换算式，不能当作不一致；不写回历史或替换原件定位。"""
+    from app.checks.amounts import FRAGMENT_NOTE
+    uncertain, definite = set(), set()
+    for item in view["items"]:
+        if item["type"] != "uppercase" or item["source"] != "local":
+            continue
+        fragment = False
+        for row in item["rows"]:
+            if (not row.get("comparison_basis") and row.get("label") == "位置" and
+                    re.match(r'^大写金额“拾”= 10\.00，相邻的小写金额 ', row.get("value", ""))):
+                row["value"] = FRAGMENT_NOTE
+                fragment = True
+        if fragment:
+            item["level"], item["title"] = "hint", "大写金额不完整，请核对原件"
+            uncertain.update(map(str, item["bidder_ids"]))
+        elif item["level"] != "hint":
+            definite.update(map(str, item["bidder_ids"]))
+    for cell in view["cells"]:
+        if (cell["source"] == "local" and cell["verdict"] == "no" and
+                str(cell["bidder_id"]) in uncertain - definite and
+                re.fullmatch(r"\d+ 处大写与小写金额不一致", cell.get("reason") or "")):
+            cell["verdict"], cell["reason"] = "unclear", FRAGMENT_NOTE
+
+
 def check_view(db, task):
     """条目、单元格、条款、各家总价、签章页速览、覆盖说明与初审结论（严重 / 提示）。"""
     project = db.get(BidProject, task.id, populate_existing=True, with_for_update={"read": True})
@@ -350,6 +375,7 @@ def check_view(db, task):
                          "mark": marks.get(signing_key(s["file_id"], s["page"], s["loc"]))}
                         for s in summary.get("signing", []) if s["file_id"] in files]}
     from app.bid import certificates, conclusion
+    _project_legacy_uppercase(view)
     for item in view["items"]:
         if item["type"] == "cert_expired" and not certificates.verified_item(item):
             item["level"] = "hint"  # 只改读取投影，保留原记录、条目 ID 与来源定位。

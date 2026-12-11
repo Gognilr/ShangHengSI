@@ -182,6 +182,7 @@ def _load_file_findings(db: Session, run: ReviewRun, file: TaskFile) -> tuple[li
     rows = {
         row.id: row
         for row in db.scalars(select(Finding).where(Finding.run_id == run.id))
+        if _belongs(row.locs, file.seq, is_main)
     }
     return findings, rows
 
@@ -656,11 +657,16 @@ def generate_revised(
 
     all_findings, rows = _load_file_findings(db, run, file)
     requested_ids = [item.finding_id for item in req.items]
-    findings = _filter_requested_findings(all_findings, requested_ids)
+    if req.skip_blocked_adoptions and req.draft_mode != "clean":
+        raise AppError(400, "INVALID_DRAFT_MODE", "只能在工作稿清稿中略过待人工核对项")
     if req.draft_mode is not None:
+        # 本轮本文件内撤销或忽略的采纳属于真实竞态；其他文件/轮次或不存在的 ID 仍是 404。
+        if any(fid not in rows for fid in requested_ids):
+            raise AppError(404, "FINDING_NOT_FOUND", "所选问题不存在或不属于该轮次与文件")
         adopted = {f.id for f in all_findings if f.handling_status == "adopted"}
         if set(requested_ids) != adopted or len(requested_ids) != len(adopted):
             raise AppError(409, "DRAFT_CHANGED", "已采纳条目发生变化，请刷新工作稿再保存")
+    findings = _filter_requested_findings(all_findings, requested_ids)
     overrides = {item.finding_id: item.text for item in req.items if item.text is not None}
 
     original, anchors = load_source(db, file)
@@ -668,22 +674,25 @@ def generate_revised(
         raise AppError(409, "FILE_SHA256_MISMATCH", "送审原件指纹不符，未输出文件")
     evaluated, conflicts = _evaluate_all(db, run, file, anchors, findings, rows, overrides)
 
-    if conflicts:
-        raise AppError(409, "REVISION_CONFLICT", "所选修订中存在同段落重叠冲突，请择一应用或先讨论合并")
-
-    applicable_list = [ev for ev in evaluated if ev.item.applicable]
-    skip_reasons: dict[str, int] = {}
-    for ev in evaluated:
-        if not ev.item.applicable and ev.item.reason_code:
-            skip_reasons[ev.item.reason_code] = skip_reasons.get(ev.item.reason_code, 0) + 1
-
     if req.draft_mode is not None:
-        if skip_reasons:
-            reason = next(iter(skip_reasons))
-            raise AppError(409, reason, "工作稿未生成：" + REASON_TEXTS[reason])
         tokens = {it.finding_id: it.preview_token for it in req.items}
         if any(tokens[ev.finding.id] != ev.item.preview_token for ev in evaluated):
             raise AppError(409, "DRAFT_CHANGED", "建议或讨论稿已变化，请刷新后核对，未输出文件")
+    if conflicts and not req.skip_blocked_adoptions:
+        raise AppError(409, "REVISION_CONFLICT", "所选修订中存在同段落重叠冲突，请择一应用或先讨论合并")
+
+    # 只从完整、重新核验过的采纳集合中写入；重叠双方全部保留给人工决定。
+    applicable_list = [ev for ev in evaluated if ev.item.applicable and not ev.item.conflict_with]
+    skip_reasons: dict[str, int] = {}
+    for ev in evaluated:
+        reason = "CONFLICT" if ev.item.conflict_with else ev.item.reason_code
+        if reason:
+            skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
+
+    if req.draft_mode is not None:
+        if skip_reasons and not req.skip_blocked_adoptions:
+            reason = next(iter(skip_reasons))
+            raise AppError(409, reason, "工作稿未生成：" + REASON_TEXTS[reason])
     if not applicable_list:
         first_reason = next(iter(skip_reasons), "NO_APPLICABLE_REVISIONS")
         detail_msg = REASON_TEXTS.get(first_reason, "所选问题均不满足自动修订条件")

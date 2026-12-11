@@ -36,7 +36,6 @@ function duration(s: number | null) {
   return s < 60 ? measure(Math.floor(s), ' 秒') : s < 3600 ? measure(Math.floor(s / 60), ' 分钟') : s < 86400 ? measure(Math.floor(s / 3600), ' 小时') : measure(Math.floor(s / 86400), ' 天') + ' ' + measure(Math.floor(s % 86400 / 3600), ' 小时')
 }
 const disks: Record<string,string> = {files:'业务文件卷',temp_files:'临时工作卷',backup:'备份卷'}
-const services: Record<string,string> = {app:'应用服务',web:'网页服务',worker:'后台任务',db:'数据库',converter:'文档转换',transcriber:'语音转写',translator:'本地翻译'}
 const evidence: Record<string,string> = {
   API_REQUEST:'本次请求已被应用响应', DB_QUERY:'数据库实际查询成功', RECENT_JOB_HEARTBEAT:'近期任务心跳，不代表持续在线',
   SERVICE_HEARTBEAT:'近期服务心跳', MODEL_HEARTBEAT:'近期模型服务心跳', PROFILE_DISABLED:'部署配置未启用', NO_EXECUTOR:'未接入宿主执行器', NO_RECENT_EVIDENCE:'无近期可用证据',
@@ -95,7 +94,27 @@ async function cleanup() {
 const hostOn=computed(()=>status.value?.host?.state==='available')
 const hostRows=computed(()=>(status.value?.host_services ?? []).filter(r=>knownTarget(r.id)))
 const modelServices = ['transcriber', 'translator'] as const
-const modelHostRows = computed(() => modelServices.map(id => ({ id, row: hostRows.value.find(row => row.id === id) })))
+// 一个服务只渲染一次。容器证据决定动作；模型清单/心跳不能授权启停。
+const serviceInventory = computed(() => Object.keys(SERVICE_LABELS).map(id => ({
+  id, host: hostRows.value.find(r => r.id === id),
+  app: status.value?.services.find(r => r.id === id),
+})))
+const modelGroup = (id: string) => id === 'transcriber' || id === 'translator'
+function modelMembers(id: string) {
+  return (status.value?.models ?? []).filter(m => id === 'transcriber'
+    ? m.id === 'asr' || m.id.startsWith('asr-')
+    : id === 'translator' ? m.id === 'mt' || m.id.startsWith('mt-') : false)
+}
+const embedded = computed(() => (status.value?.models ?? []).filter(m =>
+  !modelServices.some(id => modelMembers(id).some(x => x.id === m.id))))
+function unavailableReason(id: string, row?: HostService) {
+  if (!hostOn.value) return '未接通宿主执行器，请运维人员核对连接后刷新。'
+  if (!row || row.state === 'unknown') return '未取得可信的运行状态；暂不能执行操作。'
+  if (row.state === 'disabled') return '部署配置未启用。网页不能修改部署配置。'
+  if (row.state === 'missing') return '未部署此服务，网页不能创建容器。'
+  if (id === 'db') return '数据库仅供查看。'
+  return '宿主未允许当前操作。'
+}
 const hostStates:Record<string,string>={running:'运行中',stopped:'已停止',missing:'未部署',disabled:'部署配置未启用',unknown:'状态未知'}
 const healthLabels:Record<string,string>={healthy:'健康检查通过',unhealthy:'健康检查未通过',starting:'健康检查启动中',none:'无健康检查',unknown:'健康状态未知'}
 const jobLabels:Record<string,string>={queued:'已排队',running:'执行中',succeeded:'执行成功',failed:'执行失败',interrupted:'执行中断',unconfirmed:'结果尚未确认'}
@@ -160,7 +179,7 @@ async function readJob(id:string) {
     if(n!==epoch || seq!==lookupSeq || pendingId.value!==id) return
     if(r.job_id!==id || !knownTarget(r.target_id) || !knownAction(r.action) || !Object.hasOwn(jobLabels,r.state)) throw new Error('invalid receipt')
     latest.value=r; absentReceipt.value=false; jobsError.value=''
-    if(jobFinal(r.state)) { void historyList() } else pollLater(id)
+    if(jobFinal(r.state)) { void refresh() } else pollLater(id)
   } catch(e) { if(n===epoch && seq===lookupSeq && pendingId.value===id) { absentReceipt.value=e instanceof ApiError && e.status===404 && e.code==='OPS_JOB_NOT_FOUND'; jobsError.value='尚未取得执行结果；恢复连接后只查询原任务，不会再次执行。'; pollLater(id) } }
 }
 function stopTracking() {
@@ -194,8 +213,8 @@ async function performService() {
     if(n!==epoch || executionSeq!==op || pendingId.value!==p.job_id) return
     if(r.job_id!==p.job_id || r.action!==p.action || r.target_id!==p.target_id || !Object.hasOwn(jobLabels,r.state)) throw new Error('invalid ack')
     latest.value=r
-    if(!jobFinal(r.state))pollLater(p.job_id)
-    void historyList()
+    if(!jobFinal(r.state)) { pollLater(p.job_id); void historyList() }
+    else void refresh()
   } catch(e){
     if(n!==epoch || executionSeq!==op) return
     if(e instanceof ApiError && [400,403,409,422].includes(e.status)) {
@@ -333,10 +352,8 @@ onBeforeUnmount(()=>{ ++epoch; releaseReset(); discard() })
 
 <template>
   <div class="ops" role="region" aria-label="系统运维">
-    <SystemStatus v-if="auth.can('sys.data')" :key="auth.user?.id" />
+    <SystemStatus v-if="auth.can('sys.data') && !scope" :key="auth.user?.id" />
     <template v-if="scope">
-    <DesktopPublication :key="scope" />
-    <SendAnnouncement :key="'notices-' + scope" />
     <SettingSection title="公司服务器运行状态" description="来自当前应用进程、任务队列和容器。没有证据的项目不推断为正常。" stacked>
       <template #actions><el-button :loading="loading" @click="refresh">刷新状态</el-button></template>
       <SiNotice v-if="statusError" type="warning" :closable="false" :title="statusError" />
@@ -347,49 +364,37 @@ onBeforeUnmount(()=>{ ++epoch; releaseReset(); discard() })
         <ul v-if="status.disks?.length" class="rows"><li v-for="d in status.disks" :key="d.key"><b>{{ disks[d.key] ?? '存储卷' }}</b><span>可用 {{ bytes(d.free_bytes) }} / 总计 {{ bytes(d.total_bytes) }}</span></li></ul>
         <p class="muted"><template v-if="!hostOn">未取得宿主机指标；</template>以上是应用和容器数据，不代表整台服务器。挂载同一磁盘的容量不能相加。</p>
       </template>
+      <dl v-if="hostOn && status" class="metrics">
+        <div><dt>宿主 CPU</dt><dd>{{ measure(status.host.cpu_percent,'%') }}</dd></div>
+        <div><dt>宿主内存（已用 / 总量）</dt><dd>{{ bytes(status.host.memory_used_bytes) }} / {{ bytes(status.host.memory_total_bytes) }}</dd></div>
+        <div><dt>宿主磁盘（可用 / 总量）</dt><dd>{{ bytes(status.host.disk_free_bytes) }} / {{ bytes(status.host.disk_total_bytes) }}</dd></div>
+      </dl>
     </SettingSection>
-    <SettingSection v-if="status" title="服务与本地模型" description="模型配置、文件校验和进程在线是不同的状态。这里不提供单模型加载或卸载。" stacked>
-      <ul class="rows"><li v-for="(svc,i) in status.services" :key="i">
-        <b>{{ services[svc.id] ?? '未识别服务' }}</b><SiBadge :tone="svc.state==='unavailable' ? 'warn' : 'neutral'">{{ serviceLabel(svc) }}</SiBadge>
-        <span class="muted">{{ evidence[svc.evidence] ?? '无可验证证据' }}</span>
-      </li></ul>
-      <p v-if="!status.services?.length" class="muted">未取得服务状态。</p>
-      <h3>本地模型清单</h3>
-      <ul v-if="status.models_available && status.models?.length" class="rows"><li v-for="m in status.models" :key="m.id">
-        <div class="model"><b>{{ m.purpose || m.id }}</b><span class="muted">{{ m.version || '版本未知' }}</span></div>
-        <SiBadge :tone="m.status==='unavailable' ? 'warn' : 'neutral'">{{ modelStates[m.status] ?? '状态未知' }}</SiBadge><span>{{ checks[m.verification] ?? '校验状态未知' }}</span>
-      </li></ul>
-      <p v-else class="muted">{{ status.models_available ? '清单未列出本地模型。' : '未取得本地模型清单。' }}</p>
-      <h3>离线模型服务维护</h3>
-      <ul class="rows host-services">
-        <li v-for="{ id, row } in modelHostRows" :key="id">
-          <div class="host-name"><b>{{ displayTarget(id) }}</b><span>{{ row ? hostStates[row.state] ?? '状态未知' : '未接通宿主执行器' }}</span></div>
-          <div class="ctrls">
-            <el-button v-for="a in row ? allowed(row) : []" :key="a" size="small"
-              :disabled="guarded() || confirmOpen || serviceConfirm" :aria-label="displayAction(a) + displayTarget(id)"
-              @click="row && preflight(row, a)">{{ displayAction(a) }}</el-button>
-          </div>
-        </li>
-      </ul>
-      <p v-if="!hostOn" class="muted">接通宿主执行器后，可在这里重启语音转写和本地翻译服务。</p>
-      <p v-if="!hostOn || status.diagnostics?.state!=='available'" class="muted">日志摘要未接入：当前只显示上述有限状态和证据，不读取或展示原始系统日志。</p>
-    </SettingSection>
-    <SettingSection v-if="hostOn || pendingId" title="宿主服务与维护" description="这里只提供执行器当前允许的动作。数据库只读；配置未启用或未部署的服务没有操作按钮。" stacked>
-      <template v-if="hostOn && status">
-        <dl class="metrics">
-          <div><dt>宿主 CPU</dt><dd>{{ measure(status.host.cpu_percent,'%') }}</dd></div>
-          <div><dt>宿主内存（已用 / 总量）</dt><dd>{{ bytes(status.host.memory_used_bytes) }} / {{ bytes(status.host.memory_total_bytes) }}</dd></div>
-          <div><dt>宿主磁盘（可用 / 总量）</dt><dd>{{ bytes(status.host.disk_free_bytes) }} / {{ bytes(status.host.disk_total_bytes) }}</dd></div>
-        </dl>
-        <p class="muted">实体识别、向量检索、OCR 在应用或后台任务的进程中运行；需要重新加载时，应先等在途任务收尾，再受控重启所属服务。</p>
-        <ul class="rows host-services"><li v-for="svc in hostRows" :key="svc.id">
-          <div class="host-name"><b>{{ displayTarget(svc.id) }}</b><span>{{ hostStates[svc.state] ?? '状态未知' }}<template v-if="svc.state==='running'"> · {{ healthLabels[svc.health ?? 'unknown'] ?? '健康状态未知' }}</template></span></div>
-          <div class="ctrls">
-            <el-button v-if="status.diagnostics?.state==='available' && ['running','stopped'].includes(svc.state)" size="small" :disabled="logPending" :aria-label="'查看'+displayTarget(svc.id)+'日志摘要'" @click="readLogs(svc.id)">日志摘要</el-button>
-            <el-button v-for="a in modelHostRows.some(model => model.id === svc.id) ? [] : allowed(svc)" :key="a" size="small" :disabled="guarded() || confirmOpen || serviceConfirm" :aria-label="displayAction(a)+displayTarget(svc.id)" @click="preflight(svc,a)">{{ displayAction(a) }}</el-button>
-          </div>
-        </li></ul>
-        <p v-if="!hostRows.length" class="muted">未取得已识别的服务，不能执行维护。</p>
+    <SettingSection v-if="status || pendingId" title="服务与本地模型" description="每项服务只列一次。仅按宿主实际状态提供维护操作，执行前须再次确认。" stacked>
+      <template v-if="status">
+        <ul class="rows host-services">
+          <li v-for="{id,host,app} in serviceInventory" :key="id">
+            <div class="host-name">
+              <b>{{ displayTarget(id) }}</b>
+              <span v-if="host">{{ hostStates[host.state] ?? '状态未知' }}<template v-if="host.state==='running'"> · {{ healthLabels[host.health ?? 'unknown'] ?? '健康状态未知' }}</template>（宿主）</span>
+              <span v-if="app">{{ serviceLabel(app) }} · {{ evidence[app.evidence] ?? '无可验证证据' }}（应用观测）</span>
+              <span v-if="(!host || !allowed(host).length) && modelGroup(id)">{{ unavailableReason(id,host) }}</span>
+              <details v-if="modelMembers(id).length"><summary>模型配置与校验（{{ modelMembers(id).length }}）</summary>
+                <p v-for="m in modelMembers(id)" :key="m.id">{{ m.purpose }} · {{ m.version }} · {{ modelStates[m.status] ?? '状态未知' }} · {{ checks[m.verification] ?? '未取得校验' }}</p>
+              </details>
+            </div>
+            <div v-if="host" class="ctrls">
+              <el-button v-if="status.diagnostics?.state==='available' && ['running','stopped'].includes(host.state)" size="small" :disabled="logPending" :aria-label="'查看'+displayTarget(id)+'日志摘要'" @click="readLogs(id)">日志摘要</el-button>
+              <el-button v-for="a in allowed(host)" :key="a" size="small" :disabled="guarded() || confirmOpen || serviceConfirm" :aria-label="displayAction(a)+displayTarget(id)" @click="preflight(host,a)">{{ displayAction(a) }}</el-button>
+            </div>
+          </li>
+        </ul>
+        <details v-if="embedded.length"><summary>进程内模型（{{ embedded.length }}）</summary>
+          <p>实体识别、向量检索和 OCR 使用共享进程，没有单模型启停开关。不要为停止一个模型而停止整个后台服务。</p>
+          <ul class="rows"><li v-for="m in embedded" :key="m.id"><b>{{ m.purpose || m.id }}</b><span>{{ m.version }} · {{ modelStates[m.status] ?? '状态未知' }} · {{ checks[m.verification] ?? '未取得校验' }}</span></li></ul>
+        </details>
+        <p v-if="!status.models_available" class="muted">未取得本地模型配置与校验证据。</p>
+        <p v-if="!hostOn" class="muted">只有独立部署的语音转写、本地翻译服务可启停。日志摘要未接入；服务端接通受控执行器后刷新本页。</p>
         <SiNotice v-if="log" type="info" :closable="false" :title="displayTarget(log.target_id)+' · 脱敏日志摘要'" :description="'采样 '+log.sampled_lines+' 行：错误 '+log.errors+'，警告 '+log.warnings+'，其他 '+log.other+'。'+(log.truncated?'已按采样上限截断。':'')+'不返回日志原文。'" />
         <SiNotice v-if="logError" type="warning" :closable="false" :title="logError" />
       </template>
@@ -408,6 +413,9 @@ onBeforeUnmount(()=>{ ++epoch; releaseReset(); discard() })
         <p v-else-if="!jobsError" class="muted">暂无已返回的维护记录。</p>
       </div>
     </SettingSection>
+    <SystemStatus v-if="auth.can('sys.data')" :key="auth.user?.id" storage-only />
+    <DesktopPublication :key="scope" />
+    <SendAnnouncement :key="'notices-' + scope" />
     <SettingSection title="离线更新包" description="暂存和预检不会安装。受控升级需要另行确认；桌面客户端更新使用独立通道。" stacked>
       <template #actions><el-button :disabled="!!releaseBusy" @click="listReleases">{{ releaseOpen ? '刷新暂存列表' : '管理离线更新包' }}</el-button></template>
       <template v-if="releaseOpen">

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ApiError } from '@/api/http'
 import { invoiceOa, type FieldKey, type OaCandidate, type OaConnectionDraft, type OaDiagnosis, type OaState, type OaTemplate, type StepKey } from '@/api/invoiceOa'
 import InvoiceSyncPanel from '@/components/invoice/InvoiceSyncPanel.vue'
@@ -26,7 +26,15 @@ const stages: { key: StepKey; title: string; tip: string }[] = [
 const stepLabel = { passed: '已验证', failed: '失败', unverified: '未验证' } as const
 const state = ref<OaState | null>(null), password = ref(''), loading = ref(true)
 const tested = ref(false)
-const busy = ref<'' | 'test' | 'save' | 'diagnose'>(''), loadError = ref(''), error = ref(''), saved = ref(false)
+type Action = 'test' | 'save' | 'diagnose'
+const busy = ref<Action | ''>(''), loadError = ref(''), saved = ref(false)
+const errors = reactive<Record<Action, string>>({ test: '', save: '', diagnose: '' })
+const needsReadback = ref(false), root = ref<HTMLElement>()
+function showError(action: Action, reason: string) {
+  errors[action] = reason
+  void nextTick(() => root.value?.querySelector(`[data-oa-feedback="${action}"]`)?.scrollIntoView({ block: 'nearest' }))
+  return null
+}
 const diagnosis = ref<OaDiagnosis | null>(null)
 const form = reactive({ base_url: '', rest_username: '', login_name: '', enabled: false, allow_http: false })
 interface TemplateDraft extends OaTemplate { row: number; existing: boolean; paidText: string; unconfirmedText: string }
@@ -46,6 +54,7 @@ function add(t?: OaTemplate) {
 const syncRevision = ref(0)
 function apply(s: OaState) {
   syncRevision.value++
+  errors.save = ''; needsReadback.value = false
   state.value = s
   const c = s.connection
   Object.assign(form, { base_url: c?.base_url ?? '', rest_username: c?.rest_username ?? '', login_name: c?.login_name ?? '',
@@ -71,7 +80,11 @@ const reasons: Record<string, string> = {
   NO_FLOWS: '指定日期范围没有已结束流程。', SAMPLE_NOT_IN_RANGE: '该样本不在本次模板和日期范围内。',
   SAMPLE_NOT_SELECTED: '未选择获授权的样本。', PAYMENT_STATUS_UNKNOWN: '支付状态未匹配，请核对模板的支付标记。',
   NO_MATCHING_ATTACHMENT: '找不到与电子发票控件匹配的附件。', NO_SAMPLE_PDF: '此样本没有可验证的 PDF 附件。',
-  OA_ORIGIN_NOT_ALLOWED: '此 OA 地址不在商衡服务器的允许列表中。',
+  OA_ORIGIN_NOT_ALLOWED: '服务器未放行此 OA 地址，尚未连接 OA。请核对协议、主机和端口；若填写无误，请部署管理员按运维说明 6.1 配置允许的地址并使配置生效，再重试。不需要更换密码或开启同步。',
+  OA_FIELD_MAP_INVALID: '请核对字段显示名，仅使用表单中对应的业务字段。',
+  OA_FIELD_MAP_AMBIGUOUS: '不同业务字段不能对应同一显示名，请调整模板字段。',
+  OA_PAYMENT_VALUES_INVALID: '请核对已支付与未确认支付标记，两组不能重叠。',
+  OA_CONFIG_AMBIGUOUS: '服务器上存在多个 OA 连接，请部署管理员核对配置。',
   OA_SAMPLE_RANGE_INVALID: '请选择配置内的模板；区间含首尾最多 93 天。', OA_TEMPLATE_IN_USE: '已同步模板不能删除、更换来源或改属公司；可先停用。',
 }
 function message(e: unknown) {
@@ -92,21 +105,26 @@ async function load() {
 }
 onMounted(load)
 onBeforeUnmount(() => { alive = false; password.value = ''; sample.flow = '' })
-watch([() => form.base_url, () => form.rest_username, () => form.login_name, () => form.allow_http, password], () => { tested.value = false }, { flush: 'sync' })
-watch([form, templates, password, sample], () => { diagnosis.value = null; error.value = ''; saved.value = false }, { deep: true, flush: 'sync' })
+watch([() => form.base_url, () => form.rest_username, () => form.login_name, () => form.allow_http, password], () => {
+  tested.value = false; errors.test = ''
+}, { flush: 'sync' })
+watch([form, templates, password], () => {
+  errors.save = ''; saved.value = false; needsReadback.value = false
+}, { deep: true, flush: 'sync' })
+watch([form, templates, password, sample], () => { diagnosis.value = null; errors.diagnose = '' }, { deep: true, flush: 'sync' })
 function markers(value: string) { return [...new Set(value.split(/[,，、;；\n]/).map(v => v.trim()).filter(Boolean))] }
-function connectionDraft(): OaConnectionDraft | null {
-  const fail = (why: string) => { error.value = why; return null }
+function connectionDraft(action: Action): OaConnectionDraft | null {
+  const fail = (why: string) => showError(action, why)
   if (!form.base_url.trim() || !form.rest_username.trim() || !form.login_name.trim()) return fail('请填写 OA 基础地址、REST 账号和专用绑定人员。')
   if (isHttp.value && !form.allow_http) return fail('HTTP 会以明文传输凭据。未确认受控内网风险时请使用 HTTPS。')
   if (!reuse.value && !password.value) return fail('首次配置或更换地址、REST 账号、绑定人员时，请输入 REST 密码。')
   return { ...form, base_url: form.base_url.trim(), rest_username: form.rest_username.trim(), login_name: form.login_name.trim(),
     allow_http: isHttp.value && form.allow_http, ...(password.value ? { password: password.value } : {}) }
 }
-function candidate(): OaCandidate | null {
-  const connection = connectionDraft()
+function candidate(action: Action): OaCandidate | null {
+  const connection = connectionDraft(action)
   if (!connection) return null
-  const fail = (why: string) => { error.value = why; return null }
+  const fail = (why: string) => showError(action, why)
   if (!templates.value.length) return fail('请至少添加一个已确认的公司模板。')
   const list: OaTemplate[] = []
   for (const t of templates.value) {
@@ -122,18 +140,23 @@ function candidate(): OaCandidate | null {
 }
 async function testConnection() {
   if (busy.value) return
-  error.value = ''; tested.value = false
-  const body = connectionDraft()
+  errors.test = ''; tested.value = false
+  const body = connectionDraft('test')
   if (!body) return
   busy.value = 'test'
-  try { const result = await invoiceOa.testConnection(body); if (alive) tested.value = result.ok }
-  catch (e) { if (alive) error.value = message(e) }
+  try {
+    const result = await invoiceOa.testConnection(body)
+    if (alive) {
+      tested.value = result.ok
+      if (!result.ok) showError('test', '服务器未确认只读连接，请核对后重试。')
+    }
+  } catch (e) { if (alive) showError('test', message(e)) }
   finally { if (alive) busy.value = '' }
 }
 async function save() {
   if (busy.value || !state.value || !tested.value) return
-  error.value = ''; saved.value = false
-  const body = candidate()
+  errors.save = ''; saved.value = false; needsReadback.value = false
+  const body = candidate('save')
   if (!body) return
   busy.value = 'save'
   try {
@@ -144,33 +167,33 @@ async function save() {
       const readback = await invoiceOa.get()
       if (alive) { apply(readback); saved.value = true }
     } catch {
-      if (alive) error.value = '配置已保存，但重新读取失败。请刷新此页核对。'
+      if (alive) { needsReadback.value = true; showError('save', '服务器已确认保存，但此次重新读取失败。请重新读取核对，不必重复提交。') }
     }
   }
-  catch (e) { if (alive) error.value = message(e) }
+  catch (e) { if (alive) showError('save', message(e)) }
   finally { if (alive) busy.value = '' }
 }
 async function diagnose() {
   if (busy.value || !state.value) return
-  error.value = ''; diagnosis.value = null
-  const body = candidate()
+  errors.diagnose = ''; diagnosis.value = null
+  const body = candidate('diagnose')
   if (!body) return
   if (!body.templates.some(t => t.template_code === sample.template_code) || !sample.start || !sample.end || sample.end < sample.start || Date.parse(sample.end) - Date.parse(sample.start) > 92 * 86400000) {
-    error.value = '请选择已填写的模板；日期范围含首尾最多 93 天。'; return
+    showError('diagnose', '请选择已填写的模板；日期范围含首尾最多 93 天。'); return
   }
   const id = sample.flow.trim()
-  if (id && !/^-?\d{1,32}$/.test(id)) { error.value = '样本流程 ID 为 1 至 32 位十进制数字，可带负号。'; return }
+  if (id && !/^-?\d{1,32}$/.test(id)) { showError('diagnose', '样本流程 ID 为 1 至 32 位十进制数字，可带负号。'); return }
   busy.value = 'diagnose'
   try { const d = await invoiceOa.diagnose(body, { template_code: sample.template_code, start: sample.start, end: sample.end,
     ...(id ? { sample_flow_id: id } : {}) }); if (alive) diagnosis.value = d }
-  catch (e) { if (alive) error.value = message(e) }
+  catch (e) { if (alive) showError('diagnose', message(e)) }
   finally { if (alive) busy.value = '' }
 }
 const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.steps.find(r => r.key === s.key) })))
 </script>
 
 <template>
-  <div class="oa">
+  <div ref="root" class="oa">
     <h1 class="entry-title">发票与 OA</h1>
     <p class="entry-lede">配置只读连接，检查两家公司报销单的电子发票能否读取。</p>
     <SiCardSkeleton v-if="loading" :count="2" />
@@ -186,8 +209,14 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
           <el-form-item label="REST 密码"><el-input v-model="password" type="password" autocomplete="new-password" :placeholder="reuse ? '已设置；留空沿用现有密码' : '输入专用 REST 账号密码'" /></el-form-item>
           <el-form-item label="绑定人员"><el-input v-model="form.login_name" maxlength="128" autocomplete="off" /><p class="hint">填写专用只读 OA 人员登录名，不是人员密码。</p></el-form-item>
           <el-form-item label="启用连接"><el-switch v-model="form.enabled" aria-label="启用连接" /></el-form-item>
-          <el-button :loading="busy === 'test'" @click="testConnection">测试只读连接</el-button>
-          <p v-if="tested" class="hint" role="status">REST 登录和绑定人员登录均已通过。</p>
+          <div class="oa-action">
+            <div class="oa-action-controls">
+              <el-button :loading="busy === 'test'" @click="testConnection">测试只读连接</el-button>
+            </div>
+            <SiNotice v-if="errors.test" data-oa-feedback="test" type="error" title="只读连接测试未通过" :description="errors.test" />
+            <SiNotice v-else-if="tested" type="success" title="只读连接已验证"
+              description="REST 登录和绑定人员登录均已通过。测试不保存配置。" />
+          </div>
         </SettingSection>
         <SettingSection title="报销模板" description="按公司各填一个模板；设置公司归属不会拆分发票查重范围。">
           <p v-if="!templates.length" class="empty-line">还未配置报销模板。请使用现场确认的模板编号。</p>
@@ -204,13 +233,28 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
             </details>
           </div>
           <el-button v-if="templates.length < 2" @click="add()">添加公司模板</el-button>
+          <div class="oa-action">
+            <div class="oa-action-controls">
+              <el-button class="pilot-primary" type="primary" :loading="busy === 'save'" :disabled="!tested || !!busy || needsReadback" @click="save">保存连接与模板</el-button>
+              <span v-if="!tested && !saved && !needsReadback" class="hint">请先在上方测试只读连接。</span>
+            </div>
+            <SiNotice v-if="saved" type="success" title="连接与模板配置已保存并重新读取" />
+            <SiNotice v-if="errors.save" data-oa-feedback="save" :type="needsReadback ? 'warning' : 'error'" :title="needsReadback ? '已保存，待核对' : '保存未完成'" :description="errors.save">
+              <template v-if="needsReadback" #actions><el-button @click="load">重新读取配置</el-button></template>
+            </SiNotice>
+          </div>
         </SettingSection>
         <SettingSection title="分步诊断" description="从商衡服务器测试当前填写的配置。诊断不保存密码，也不触发历史同步。">
           <el-form-item label="待验模板"><el-select v-model="sample.template_code" placeholder="选择待验模板"><el-option v-for="t in templates.filter(t => t.template_code.trim())" :key="t.row" :label="t.company || t.template_code" :value="t.template_code.trim()" /></el-select></el-form-item>
           <el-form-item label="样本起始日"><el-date-picker v-model="sample.start" type="date" value-format="YYYY-MM-DD" placeholder="选择起始日" /></el-form-item>
           <el-form-item label="样本结束日"><el-date-picker v-model="sample.end" type="date" value-format="YYYY-MM-DD" placeholder="选择结束日" /></el-form-item>
           <el-form-item label="样本流程 ID"><el-input v-model="sample.flow" type="text" maxlength="33" autocomplete="off" placeholder="选填，仅限获授权样本" /><p class="hint">留空只检查列表；没有样本时，后续步骤标为未验证。</p></el-form-item>
-          <el-button :disabled="!!busy" @click="diagnose">{{ busy === 'diagnose' ? '正在从服务器诊断…' : '测试所选报销模板' }}</el-button>
+          <div class="oa-action">
+            <div class="oa-action-controls">
+              <el-button :disabled="!!busy" @click="diagnose">{{ busy === 'diagnose' ? '正在从服务器诊断…' : '测试所选报销模板' }}</el-button>
+            </div>
+            <SiNotice v-if="errors.diagnose" data-oa-feedback="diagnose" type="error" title="模板诊断未完成" :description="errors.diagnose" />
+          </div>
           <ol class="steps" aria-label="八步诊断结果" aria-live="polite">
             <li v-for="(r,i) in rows" :key="r.key">
               <span class="number">{{ i + 1 }}</span><span class="step-name">{{ r.title }}<small v-if="r.result && reasons[r.result.code]">{{ reasons[r.result.code] }}</small><small v-else-if="r.result?.status === 'failed'">{{ r.tip }}</small></span>
@@ -220,12 +264,6 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
           </ol>
           <p class="hint">诊断只验证本次所选样本，不代表历史同步已覆盖，也不替代服务器实际出口的现场验收。</p>
         </SettingSection>
-        <div class="savebar">
-          <el-button type="primary" :loading="busy === 'save'" :disabled="!tested || !!busy" @click="save">保存连接与模板</el-button>
-          <span v-if="!tested && !saved" class="hint">请先测试只读连接。</span>
-        </div>
-        <SiNotice v-if="saved" type="success" title="连接与模板配置已保存并重新读取" />
-        <SiNotice v-if="error" type="error" title="操作未完成" :description="error" />
       </el-form>
       <InvoiceSyncPanel :key="syncRevision" class="sync-panel" />
     </template>
@@ -235,24 +273,43 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
 <style scoped>
 .sync-panel { margin-top: 16px; }
 .oa { color: var(--si-ink-1); }
-.oa :deep(.el-form-item) { margin-bottom: 14px; }
-.oa :deep(.el-input), .oa :deep(.el-select) { max-width: 360px; }
-.hint, .empty-line { font: var(--si-font-meta); color: var(--si-ink-3); }
+.oa :deep(.el-form-item) { margin-bottom: 12px; }
+.oa :deep(.el-form-item__content) { min-width: 0; }
+.oa :deep(.el-input), .oa :deep(.el-select) { max-width: min(360px, 100%); }
+.hint, .empty-line { font: var(--si-font-body); color: var(--si-ink-3); overflow-wrap: anywhere; }
 p.hint { flex-basis: 100%; margin: 4px 0; }
-.tpl { padding: 0 0 12px; }
-.tpl + .tpl { border-top: 1px solid var(--si-hair); padding-top: 16px; }
-.tpl header, .savebar, .steps li { display: flex; align-items: center; gap: 10px; }
+.tpl { padding: 16px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-card-2); }
+.tpl + .tpl { margin-top: 12px; }
+.tpl + .el-button { margin-top: 12px; }
+.tpl header, .oa-action-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .tpl header { justify-content: space-between; margin-bottom: 12px; }
 .tpl h3 { margin: 0; font: var(--si-font-body); font-weight: 600; }
-details { margin: 8px 0; }
-summary { cursor: pointer; color: var(--si-ink-2); font: var(--si-font-label); }
+details { margin: 8px 0 0; }
+summary { cursor: pointer; color: var(--si-ink-2); font: var(--si-font-body); }
 details > p.hint { margin: 12px 0; }
-.savebar { flex-wrap: wrap; margin: 16px 0; }
-.oa :deep(.si-notice) { margin: 14px 0; }
-.steps { padding: 0; margin: 16px 0 8px; }
-.steps li { padding: 8px 0; border-top: 1px solid var(--si-hair-faint); }
-.number, .count { font: var(--si-font-meta); color: var(--si-ink-3); }
-.number { min-width: 1.2em; }
-.step-name { flex: 1; font: var(--si-font-body); }
-.step-name small { display: block; font: var(--si-font-meta); color: var(--si-warn-ink); }
+.oa-action { display: grid; gap: 8px; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--si-hair); }
+.oa-action-controls :deep(.el-button) { margin: 0; }
+.oa-action :deep(.si-notice) { margin: 0; max-width: 680px; }
+.oa-action :deep(.pilot-primary:not(.is-disabled):not(.is-loading)) {
+  box-shadow: inset 0 1px color-mix(in srgb, currentColor 32%, transparent), var(--si-btn-shadow);
+}
+.oa :deep(.el-button:focus-visible), summary:focus-visible { outline: 2px solid var(--si-focus); outline-offset: 2px; }
+.steps { list-style: none; padding: 0; margin: 16px 0 8px; }
+.steps li { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto auto; align-items: start; gap: 8px; padding: 8px 0; border-top: 1px solid var(--si-hair-faint); }
+.number, .count { font: var(--si-font-meta); font-variant-numeric: tabular-nums; color: var(--si-ink-3); }
+.steps :deep(.si-badge) { grid-column: 4; justify-self: end; }
+.step-name { min-width: 0; font: var(--si-font-body); overflow-wrap: anywhere; }
+.step-name small { display: block; font: var(--si-font-body); color: var(--si-warn-ink); }
+@container (max-width: 440px) {
+  .oa :deep(.el-form-item) { display: block; }
+  .oa :deep(.el-form-item__label) { justify-content: start; height: auto; margin-bottom: 4px; line-height: 1.5; }
+  .oa :deep(.el-form-item__content) { margin-left: 0; }
+  .tpl { padding: 12px; }
+  .steps li { grid-template-columns: 20px minmax(0, 1fr) auto; }
+  .steps :deep(.si-badge) { grid-column: 3; grid-row: 1; }
+  .count { grid-column: 2; grid-row: 2; }
+}
+@media (forced-colors: active) {
+  .oa-action :deep(.pilot-primary) { box-shadow: none; }
+}
 </style>

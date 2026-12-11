@@ -249,3 +249,34 @@ def test_v2q109_subcategory_fulltext_candidate(db_sessionmaker,monkeypatch):
         assert seen==[item()['bbbs']]
         assert len(r.diff['fulltext'])==1 and r.diff['added'][0]['category']=='民法商法'
         assert db.scalar(select(func.count()).select_from(Law))==0
+
+def test_sync_backfills_existing_catalog_fairly_and_only_on_approval(db_sessionmaker, monkeypatch):
+    from app.lawsync import client, sync
+    from app.laws import imports
+    monkeypatch.setattr(sync, '_FULLTEXT_LIMIT', 1)
+    rows = [item(10), item(20)]
+    monkeypatch.setattr(client, 'list_page', lambda *args: dict(rows=rows, total=2))
+    attempted = []
+    def urls(ids):
+        attempted.extend(ids)
+        if ids[0] == item(20)['bbbs']:
+            raise client.SyncError('NETWORK')
+        return ['https://flkoss.obs-bj2.cucloud.cn/prod/example']
+    monkeypatch.setattr(client, 'download_urls', urls)
+    monkeypatch.setattr(client, 'download_file', lambda url: document())
+    with db_sessionmaker() as db:
+        for i in rows:
+            db.add(Law(title=i['title'], published_on=date(2026,1,1), category='法律',
+                       status='valid', source='import', flk_id=i['bbbs'], office=i['office']))
+        db.commit()
+        for n in (20, 10):
+            sync.run(db)
+            rec=db.scalar(select(LawImport).where(LawImport.status=='pending'))
+            assert rec.added == 0 and attempted[-1] == item(n)['bbbs']
+            assert db.scalar(select(func.count()).select_from(LawArticle)) == 0
+            imports.apply(db, rec.id, None); db.commit()
+        stored = db.scalar(select(LawArticle))
+        assert db.get(Law, stored.law_id).flk_id == item(10)['bbbs']
+        assert '双方应按期供货。' in stored.text
+        sync.run(db)
+        assert attempted == [item(n)['bbbs'] for n in (20, 10, 20)]

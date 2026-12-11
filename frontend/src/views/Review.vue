@@ -36,6 +36,7 @@ const modeOptions = [
 const retentionOpen = ref(false), pendingMode = ref<StorageMode>('server')
 const retentionError = ref('')
 function openRetention(mode: StorageMode) {
+  if (storageReady.value && storageMode.value === mode) return
   pendingMode.value = mode
   retentionError.value = ''
   retentionOpen.value = true
@@ -49,6 +50,17 @@ async function preference(next?: StorageMode) {
   const owner = auth.user.id, seq = ++prefSeq
   storageBusy.value = true
   try {
+    if (next === 'local') {
+      // 3.9.0 的写偏好 IPC 自带首次原生确认。仅服务端升级时不调用这个旧写入口。
+      const info = await platform.app.getAppInfo()
+      if (seq !== prefSeq || auth.user?.id !== owner) return false
+      const version = info?.version.match(/^(\d+)\.(\d+)\.(\d+)$/)
+      const [major, minor, patch] = version?.slice(1).map(Number) ?? [0, 0, 0]
+      if (!(major > 3 || (major === 3 && (minor > 9 || (minor === 9 && patch >= 1))))) {
+        retentionError.value = '当前 Windows 客户端版本较早或无法核实。请更新至 3.9.1 或更高版本后再切换本地保留；原设置未改动。'
+        return false
+      }
+    }
     const {mode} = await platform.originals.preference(owner, next)
     if (seq !== prefSeq || auth.user?.id !== owner) return false
     storageMode.value = mode

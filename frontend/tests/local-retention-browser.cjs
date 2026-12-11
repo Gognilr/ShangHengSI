@@ -52,6 +52,7 @@ test('合成文件：双端保留方式、原件到期和改稿提示不会改�
           window.__bindings=[]; window.__fixtureState=dark?'unavailable':'missing'
           window.__TAURI_INTERNALS__={invoke:async(cmd,args)=>{
             window.__bindings.push({cmd,args})
+            if(cmd==='desktop_get_app_info')return {version:'3.9.1'}
             if(cmd==='desktop_binding_preference'){
               if(args.mode) sessionStorage.setItem('fixtureMode',args.mode)
               return {mode:sessionStorage.getItem('fixtureMode')||'server'}
@@ -75,6 +76,8 @@ test('合成文件：双端保留方式、原件到期和改稿提示不会改�
           let body={items:[],total:0,page:1,page_size:20}, status=200
           if(p==='/auth/me')body={user:{id:owner,username:'fixture',display_name:'验收样例',roles:[],permissions:['use.review','use.assistant','use.export'],must_change_password:false},alerts:[],csrf_token:'fixture',version:'3.9'}
           else if(p==='/auth/notice')body={ip:null,at:null}
+          else if(p==='/auth/announcements/next')body=null
+          else if(p==='/auth/release-notes')body={user_id:owner,server_version:'3.9.1',items:[],pending_version:null}
           else if(p==='/assistant/sessions/'+tid)body={...session,files:[current]}
           else if(p==='/runs/'+rid)body=round
           else if(p.endsWith('/runs/outbound-block'))body=null
@@ -89,21 +92,23 @@ test('合成文件：双端保留方式、原件到期和改稿提示不会改�
         })
         try {
           await page.goto(BASE+'/review')
-          const mode=page.getByRole('radiogroup',{name:'原件保留方式'})
+          const mode=page.getByRole('group',{name:'原件保留方式'})
           const drop=page.getByRole('button',{name:'选择要审核的文件'})
           await drop.waitFor()
           if(desktop){
-            const server=mode.getByRole('radio',{name:'服务器保留'})
+            const server=mode.getByRole('button',{name:'服务器保留'})
             await server.waitFor()
-            assert.equal(await server.getAttribute('aria-checked'),'true')
-            const local=mode.getByRole('radio',{name:'本地保留'})
+            assert.equal(await server.getAttribute('aria-pressed'),'true')
+            const local=mode.getByRole('button',{name:'本地保留'})
             await local.click()
-            await page.waitForFunction(()=>document.querySelector('[role="radio"][aria-checked="true"]')?.textContent.includes('本地保留'))
+            await page.getByRole('dialog',{name:'选择原件保留方式'}).getByRole('button',{name:'确认保留方式'}).click()
+            await page.waitForFunction(()=>document.querySelector('.mode-button[aria-pressed="true"]')?.textContent.includes('本地保留'))
             assert.ok(await page.evaluate(who=>window.__bindings.some(c=>c.cmd==='desktop_binding_preference'&&c.args.ownerId===who&&c.args.mode==='local'),owner))
           }else assert.equal(await mode.count(),0)
           await capture(page,combo+'-entry')
           if(desktop){
-            await mode.getByRole('radio',{name:'服务器保留'}).click()
+            await mode.getByRole('button',{name:'服务器保留'}).click()
+            await page.getByRole('dialog',{name:'选择原件保留方式'}).getByRole('button',{name:'确认保留方式'}).click()
             await page.waitForFunction(()=>sessionStorage.getItem('fixtureMode')==='server')
           }
           await page.goto(BASE+'/assistant/'+tid+'?mode=review')

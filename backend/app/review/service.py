@@ -488,7 +488,7 @@ def _launch(db: DbSession, task: Task, user: User, ip: str | None, *, stance: st
         if ctx.delta is not None and ctx.delta.empty:
             return []
         return recheck("\n".join(m["content"] for m in messages), real_values=rc.real_values, terms=rc.terms,
-                       placeholders=rc.placeholders, kept=rc.kept)
+                       placeholders=rc.placeholders, kept=rc.kept, term_refs=rc.term_refs)
 
     ctx, rc, messages, fingerprint, template = prepare(user_note)
     ready_fingerprint = fingerprint

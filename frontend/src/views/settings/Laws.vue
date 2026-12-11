@@ -40,11 +40,13 @@ async function openLaw(row: LawRow) {
   articles.value = []
   keyword.value = ''
   textError.value = ''
-  textLoading.value = row.has_fulltext
-  if (!row.has_fulltext) return
+  textLoading.value = true
   try {
     const result = await lawsApi.fulltext(row.id)
-    if (request === readRequest) articles.value = result.articles
+    if (request === readRequest) {
+      articles.value = result.articles
+      row.has_fulltext = result.articles.length > 0
+    }
   } catch {
     if (request === readRequest) textError.value = '未能读取全文，请重试。'
   } finally {
@@ -332,7 +334,7 @@ onBeforeUnmount(() => { active = false; if (timer) clearInterval(timer); if (syn
         <el-table-column label="时效性" width="80"><template #default="{ row }"><SiBadge :tone="row.status === 'valid' ? 'ok' : row.status === 'repealed' ? 'danger' : row.status === 'amended' ? 'warn' : 'neutral'">{{ LAW_STATUS[row.status] }}</SiBadge></template></el-table-column>
         <el-table-column label="公布日期" width="100" class-name="num"><template #default="{ row }">{{ formatDate(row.published_on) }}</template></el-table-column>
         <el-table-column label="施行日期" width="100" class-name="num"><template #default="{ row }">{{ formatDate(row.effective_on) }}</template></el-table-column>
-        <el-table-column label="全文" width="60"><template #default="{ row }">{{ row.has_fulltext ? '有' : '无' }}</template></el-table-column>
+        <el-table-column label="全文" width="85"><template #default="{ row }">{{ row.has_fulltext ? '可阅读' : '仅目录' }}</template></el-table-column>
         <el-table-column label="替代法规" min-width="120"><template #default="{ row }">{{ row.replaced_by || '—' }}</template></el-table-column>
         <el-table-column label="来源" width="80"><template #default="{ row }">{{ LAW_SOURCE[row.source] }}</template></el-table-column>
         <el-table-column label="操作" width="90" fixed="right"><template #default="{ row }"><el-button link type="primary" @click="editReplacement(row)">编辑替代</el-button></template></el-table-column>
@@ -346,7 +348,12 @@ onBeforeUnmount(() => { active = false; if (timer) clearInterval(timer); if (syn
         <SiNotice type="error" :title="textError" />
         <el-button v-if="reading" @click="openLaw(reading)">重试</el-button>
       </div>
-      <p v-else-if="!articles.length">此条法规尚未收录全文。</p>
+      <div v-else-if="!articles.length">
+        <p>本机仅有此版本的目录，尚无已确认生效的正文。</p>
+        <p class="hint">可导入同标题、同公布日期的官方全文 ZIP，再在同步时间线确认生效。已开启自动更新时，适用的现行法规也会分批补入。</p>
+        <el-button v-if="canLaws && !pending" @click="readerOpen = false; openUpload('fulltext')">导入法规全文</el-button>
+        <p v-if="pending" class="hint">有一项更新尚未处理，请先在同步时间线查看。</p>
+      </div>
       <template v-else>
         <div class="reader-tools">
           <el-input v-model="keyword" aria-label="搜索法规全文" placeholder="搜索全文" maxlength="100" clearable @keyup.enter="jumpMatch(activeMatch + 1)" />

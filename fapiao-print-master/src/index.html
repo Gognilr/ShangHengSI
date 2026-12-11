@@ -21,7 +21,7 @@
   <div class="work-actions">
     <button class="btn" id="addBtn" onclick="triggerUpload()" title="Ctrl+O"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-plus"></use></svg> 添加票据</button>
     <button class="btn" id="savePdfBtn" onclick="savePdf()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-file-down"></use></svg> 保存 PDF</button>
-    <button class="btn" id="groupPrintBtn" onclick="openGroupPrint()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-layers-2"></use></svg> 分组打印</button>
+    <button class="btn" id="groupPrintBtn" onclick="toggleInvoiceLayout()" hidden>手动排版</button>
     <button class="btn btn-primary" id="printBtn" onclick="doPrint()" disabled title="Ctrl+P"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-printer"></use></svg> 打印</button>
     <button class="btn params-toggle" id="paramsToggle" aria-controls="parameters" aria-expanded="false" onclick="toggleParameters()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-settings"></use></svg> 打印参数</button>
   </div>
@@ -32,7 +32,7 @@
     <p>请核对打印机的纸型和方向，再重试或保存 PDF。</p>
   </div>
   <div class="print-feedback-actions">
-    <button class="btn btn-primary" onclick="doPrint()">核对后重试</button>
+    <button class="btn btn-primary" onclick="doPrint(true)">核对后重试</button>
     <button class="btn" onclick="savePdf()">保存 PDF</button>
     <button class="btn" onclick="clearPrintFailure()">关闭提示</button>
   </div>
@@ -110,10 +110,15 @@
         <div id="fileList"></div>
       </div>
     </div>
+    <div class="auto-group-sidebar" id="autoGroupSidebar" hidden>
+      <p class="auto-group-sidebar-name" id="autoSidebarGroup"></p>
+      <ul id="autoInvoiceRows" class="auto-invoice-list" aria-label="当前组票面"></ul>
+    </div>
 
   </aside>
 
-  <main class="main-area" aria-labelledby="previewHeading">
+  <main class="main-area" aria-label="票据预览与排版">
+    <section id="autoGroupWorkspace" aria-labelledby="autoGroupHeading" hidden></section>
     <div class="preview-head"><h2 id="previewHeading">纸张预览</h2><span class="preview-paper"><span id="previewPaperType"></span> <span id="previewPaper"></span> <span id="previewPaperDirection"></span></span></div>
     <div class="toolbar" aria-label="预览工具">
       <div class="toolbar-group view-tools" role="group" aria-label="预览缩放">
@@ -127,7 +132,6 @@
         </select>
         <button class="btn btn-sm btn-icon" onclick="changeZoom(5)" title="放大 (Ctrl++)" aria-label="放大 (Ctrl++)"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-plus"></use></svg></button>
       </div>
-      <div class="toolbar-group" id="quickLayoutBar"></div>
     </div>
 
     <div class="preview-wrap" id="previewWrap">
@@ -159,20 +163,27 @@
 
   </main>
 
-  <footer class="workspace-footer">
+  <footer class="workspace-footer" id="workspaceFooter">
     <div class="file-summary" id="amountSummary">
       <span id="amountSummaryText"></span>
     </div>
-    <div class="page-nav" id="pageNav" style="display:none">
-      <button class="btn btn-sm btn-icon" onclick="prevPage()" id="prevBtn" aria-label="上一页" disabled><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-chevron-left"></use></svg></button>
-      <div class="page-dots" id="pageDots"></div>
-      <span class="page-info" id="pageInfo">— / —</span>
-      <button class="btn btn-sm btn-icon" onclick="nextPage()" id="nextBtn" aria-label="下一页" disabled><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-chevron-right"></use></svg></button>
+    <div class="preview-footer-controls">
+      <div class="footer-layout-tools" role="group" aria-label="每页排版快捷布局">
+        <span class="footer-layout-label">每页排版</span>
+        <div class="toolbar-group" id="quickLayoutBar"></div>
+      </div>
+      <div class="page-nav" id="pageNav" style="display:none">
+        <button class="btn btn-sm btn-icon" onclick="prevPage()" id="prevBtn" aria-label="上一页" disabled><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-chevron-left"></use></svg></button>
+        <div class="page-dots" id="pageDots"></div>
+        <span class="page-info" id="pageInfo">— / —</span>
+        <button class="btn btn-sm btn-icon" onclick="nextPage()" id="nextBtn" aria-label="下一页" disabled><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-chevron-right"></use></svg></button>
+      </div>
     </div>
 
     <div class="statusbar">
       <div><span class="status-dot"></span> 就绪</div>
       <div id="stFiles">0 张</div>
+      <div id="stAutoGroups" hidden>自动分组</div>
       <div id="stPages">0 页</div>
       <div id="stLayout">1×1</div>
       <div id="stPaper">A4</div>
@@ -552,7 +563,7 @@
 <!-- Scripts — loaded in order: OCR → Layout → Print → App -->
 <dialog id="groupPrintDialog" class="modal group-print-dialog" aria-labelledby="groupPrintHeading"
         oncancel="event.preventDefault();closeGroupPrint()">
-  <h2 class="modal-title" id="groupPrintHeading">分组打印</h2>
+  <h2 class="modal-title" id="groupPrintHeading">打印本组</h2>
   <div class="modal-body" id="groupBody"></div>
   <p id="groupStatus" role="status"></p>
   <div class="modal-actions" id="groupActions"></div>

@@ -176,6 +176,8 @@ def test_search_chinese_english_case_and_fullwidth(admin, db_sessionmaker):
     def search(q):
         return sorted(i["term"] for i in c.get(TERMS, params={"kind": "learned", "q": q}).json()["items"])
 
+    first = c.get(TERMS, params={"kind": "learned", "q": "星河"}).json()["items"][0]
+    assert search('#' + first['id']) == [first['term']]
     assert search("星河") == ["星河虚构进出口有限公司"]
     assert search("metals") == ["Fictional Metals Trading FZE"]
     assert search("ＭＥＴＡＬＳ") == ["Fictional Metals Trading FZE"]  # 全角

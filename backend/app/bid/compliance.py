@@ -484,14 +484,17 @@ def _evaluate_fixed_price(b, nodes, fact, at, issues, verdicts):
     wrong_case = [r for r in found_case if not r.unsure]
     unsure_case = [r for r in found_case if r.unsure]
     for r in found_case:
-        n = by_loc[r.locs[0]]
+        evidence = [at(by_loc[loc]) for loc in r.locs]
         title = "大写金额与小写金额可能不一致（扫描件识读，请核对原件）" if r.unsure else "大写金额与小写金额不一致"
+        if r.incomplete:
+            title = "大写金额不完整，请核对原件"
         issues.append(_issue("uppercase", "hint" if r.unsure else "general", title,
-                             [{"label": "位置", "value": r.detail.split("：", 1)[-1], "places": {b: [at(n)]}}], kind="uppercase"))
+                             [{"label": "位置", "value": r.detail.split("：", 1)[-1], "places": {b: evidence},
+                               "comparison_basis": "incomplete" if r.incomplete else "complete"}], kind="uppercase"))
     if wrong_case:
         verdicts["uppercase"] = ("no", f"{len(wrong_case)} 处大写与小写金额不一致", [at(by_loc[r.locs[0]]) for r in wrong_case[:4]])
     elif unsure_case:
-        verdicts["uppercase"] = ("unclear", f"{len(unsure_case)} 处大写与小写金额可能不一致，数字来自扫描件识读，请核对原件",
+        verdicts["uppercase"] = ("unclear", f"{len(unsure_case)} 处大写与小写金额无法确定是否一致，请核对原件",
                                  [at(by_loc[r.locs[0]]) for r in unsure_case[:4]])
     else:
         verdicts["uppercase"] = ("yes", "未发现大写与小写金额不一致", [])

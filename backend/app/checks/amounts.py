@@ -19,14 +19,20 @@ _SUBTOTAL = re.compile(r"小计|\bsubtotal\b", re.IGNORECASE)
 _AMOUNTS = ("amount", "amount_excl", "amount_incl")
 _UPPER_DIGITS = "零壹贰叁肆伍陆柒捌玖拾佰仟万亿"
 _UPPER_HEAD = (
-    rf"大写[）)]?[^\S\r\n]*[:：]?[^\S\r\n]*(?:人民币[^\S\r\n]*)?"
+    rf"大写[）)]?[^\S\r\n]*[:：]?[^\S\r\n]*(?:人民币[^\S\r\n]*)?[_＿\t ]*"
     rf"(?P<prefix>(?=[{_UPPER_DIGITS}]*[佰仟万亿])[{_UPPER_DIGITS}]+)"
 )
-_UPPER_TAIL = rf"(?=[{_UPPER_DIGITS}]+\s*元)"
-_UPPER_WRAP = re.compile(rf"({_UPPER_HEAD})[^\S\r\n]*\r?\n[^\S\r\n]*{_UPPER_TAIL}")
-_UPPER_LINE_END = re.compile(rf"{_UPPER_HEAD}\s*$")
-_UPPER_LINE_START = re.compile(rf"^\s*{_UPPER_TAIL}")
+_UPPER_TAIL = rf"(?=[{_UPPER_DIGITS}]+[^\S\r\n]*[元圆])"
+_UPPER_WRAP = re.compile(rf"({_UPPER_HEAD})[ \t_＿]*\r?\n[ \t_＿]*{_UPPER_TAIL}")
+_UPPER_LINE_END = re.compile(rf"{_UPPER_HEAD}[ \t_＿]*$")
+_UPPER_LINE_START = re.compile(rf"^[ \t_＿]*{_UPPER_TAIL}")
 _PDF_BLOCK = re.compile(r"^(F\d+-PG\d+)-B\d+$")
+
+# 脱敏需要高召回；金额比较不能把孤立的位值当成已取得完整的大写数值。
+_UPPER_LABEL = re.compile(r"(?:大写[）)]?[ \t]*[:：]?[ \t]*(?:人民币)?|人民币)[ \t：:_＿【（(]*$")
+_TEN_END = re.compile(r"[ \t】）)_＿]*[元圆]")
+_UNREAD_TEN = re.compile(r"(?<![零壹贰叁肆伍陆柒捌玖拾佰仟万亿])拾[ \t]*整(?=[ \t（(]*[￥¥])")
+FRAGMENT_NOTE = "大写金额疑似断行或缺字，无法比较，请核对原件"
 
 
 @dataclass
@@ -427,9 +433,17 @@ def check_uppercase(nodes: list[CheckNode]) -> list[CheckResult]:
                         locations.append(previous.loc)
             if text != node.text:
                 node = replace(node, text=text)
+        clean = re.sub(r"(?<=[￥¥])[_＿ \t]+(?=\d)", "", node.text)
+        if clean != node.text:
+            node = replace(node, text=clean)
         hits = amounts(node)
         arabic = [h for h in hits if not upper(node, h)]
+        if _UNREAD_TEN.search(node.text) and not any(upper(node, h) for h in hits):
+            # 异常“拾整”通常没有脱敏金额命中；不能因此把资料显示为已核对。
+            results.append(CheckResult("L-INFO", "low", locations, node.file_seq, FRAGMENT_NOTE,
+                                       FRAGMENT_NOTE, unsure="L-04", incomplete=True))
         for hit in (h for h in hits if upper(node, h)):
+            other_node = node
             other = min(arabic, key=lambda h: min(abs(h.start - hit.end), abs(hit.start - h.end))) if arabic else None
             if other is None and (cell := table_cell(node.loc)):
                 table, col, row = cell
@@ -441,10 +455,19 @@ def check_uppercase(nodes: list[CheckNode]) -> list[CheckResult]:
                     if neighbor:
                         other = next((h for h in amounts(neighbor) if not upper(neighbor, h)), None)
                         if other is not None:
+                            other_node = neighbor
                             break
-            if other is not None and rounded(hit.value) != rounded(other.value):
+            if other is None:
+                continue
+            places = locations if other_node is node else [*locations, other_node.loc]
+            if (node.text[hit.start:hit.end] == "拾" and not (
+                    _UPPER_LABEL.search(node.text[:hit.start]) and _TEN_END.match(node.text[hit.end:]))):
+                results.append(CheckResult("L-INFO", "low", places, node.file_seq, FRAGMENT_NOTE,
+                                           FRAGMENT_NOTE, unsure="L-04", incomplete=True))
+                continue
+            if rounded(hit.value) != rounded(other.value):
                 surface = node.text[hit.start:hit.end]
                 detail = f"{node.loc}：大写金额“{surface}”= {money(hit.value)}，相邻的小写金额 {money(other.value)}"
-                results.append(CheckResult("L-04", SEVERITY["L-04"], locations, node.file_seq, detail,
+                results.append(CheckResult("L-04", SEVERITY["L-04"], places, node.file_seq, detail,
                                            f"{node.loc}：大写金额与相邻的小写金额不一致，差异约 {pct_diff(hit.value, other.value)}"))
     return soften_ocr(results, nodes)

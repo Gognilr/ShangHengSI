@@ -24,15 +24,22 @@ def alice(make_user, login):
     return user, client, {"X-CSRF-Token": csrf}
 
 
+@pytest.fixture
+def word_manager(make_user, login):
+    user = make_user("words", role="biz_admin")
+    client, csrf = login("words")
+    return user, client, {"X-CSRF-Token": csrf}
+
+
 def url(task, suffix):
     return f"{API_PREFIX}/tasks/{task.id}/{suffix}"
 
 
 @pytest.mark.parametrize("mode", ["manual", "suspect"])
-def test_v2c06_remember_custom_immediate_and_deduplicated(alice,db_sessionmaker,ready_task,mode):
+def test_v2c06_remember_custom_immediate_and_deduplicated(word_manager,db_sessionmaker,ready_task,mode):
     from app.db.models import RedactionSuspect
     from app.security.crypto import encrypt_text
-    user,c,h = alice
+    user,c,h = word_manager
     task = ready_task(user)
     duplicate_task = ready_task(user, user_note="示例简称用于另一任务")
     with db_sessionmaker() as db:
@@ -64,10 +71,10 @@ def test_v2c06_remember_custom_immediate_and_deduplicated(alice,db_sessionmaker,
 
 
 @pytest.mark.parametrize("mode", ["manual", "suspect"])
-def test_v2c06_remember_prompt_conflict_is_atomic(alice,db_sessionmaker,ready_task,mode):
+def test_v2c06_remember_prompt_conflict_is_atomic(word_manager,db_sessionmaker,ready_task,mode):
     from app.db.models import RedactionSuspect
     from app.security.crypto import encrypt_text
-    user,c,h = alice
+    user,c,h = word_manager
     task = ready_task(user)
     with db_sessionmaker() as db:
         node = db.scalar(select(DocNode).where(DocNode.task_id==task.id,DocNode.part=="body"))
@@ -92,9 +99,9 @@ def test_v2c06_remember_prompt_conflict_is_atomic(alice,db_sessionmaker,ready_ta
             assert db.get(RedactionSuspect, sid).decision == "pending"
 
 
-def test_v2c06_remember_does_not_enable_disabled_term(alice,db_sessionmaker,ready_task):
+def test_v2c06_remember_does_not_enable_disabled_term(word_manager,db_sessionmaker,ready_task):
     from app.security.crypto import encrypt_text
-    user,c,h = alice
+    user,c,h = word_manager
     task = ready_task(user, user_note="示例简称用于本次补充")
     with db_sessionmaker() as db:
         term = RedactionTerm(kind="custom",category="CUSTOM",term_hash=engine.term_hash("示例简称"),
@@ -614,8 +621,8 @@ def test_q54_manual_party_then_our_party_and_send(db_sessionmaker, alice, ready_
     assert c.post(url(task, "runs"), headers=h).status_code == 201
 
 
-def test_t08_learned_name_replaced_in_second_task(db_sessionmaker, alice, ready_task, llm):
-    """T-08 的接口部分：手动补充的公司名在确认发送后记住，第二个任务自动替换。"""
+def test_t08_manually_added_company_stays_in_first_task(db_sessionmaker, alice, ready_task, llm):
+    """手动指定公司会生成 Party，但不会因此晋升为公司共用名称。"""
     user, c, h = alice
     first = suspect_task(ready_task, user, f"卖方：{REAL_OUR_NAME}", f"买方：{REAL_BUYER_NAME}", "请转交青松示例贸易处理。")
     loc, start, end = node_loc(c, first, "青松示例贸易")
@@ -628,15 +635,25 @@ def test_t08_learned_name_replaced_in_second_task(db_sessionmaker, alice, ready_
     with db_sessionmaker() as db:
         learned = {decrypt_text(t.term_enc): str(user.id) in t.our_party_user_ids
                    for t in db.scalars(select(RedactionTerm).where(RedactionTerm.kind == "learned"))}
-    assert learned == {REAL_OUR_NAME: True, REAL_BUYER_NAME: False, "青松示例贸易": False}
+    assert learned == {REAL_OUR_NAME: True, REAL_BUYER_NAME: False}
     second = suspect_task(ready_task, user, "通知", "青松示例贸易将于下月到访。")
-    out = c.get(url(second, "redaction/outbound")).json()["text"]
-    assert "青松示例贸易" not in out and "[F1-P2] [公司_A]将于下月到访。" in out
     with db_sessionmaker() as db:
-        items = db.scalars(select(RedactionItem).where(RedactionItem.task_id == second.id)).all()
-        assert {i.detected_by for i in items} == {"term"}
-        hit = db.scalar(select(RedactionTerm).where(RedactionTerm.term_hash == engine.term_hash("青松示例贸易")))
-        assert hit.hit_count == 1 and hit.last_hit_at is not None
+        from app.redaction.recheck import recheck_context
+        assert "青松示例贸易" not in recheck_context(db, second.id).terms
+
+
+def test_task_user_cannot_create_company_word(alice, ready_task, db_sessionmaker, monkeypatch):
+    from app.redaction import ner
+
+    # This synthetic fixture exercises permissions/export, not the NER model.
+    monkeypatch.setattr(ner, "recognize", lambda _text: [])
+    user, c, headers = alice
+    task = ready_task(user, user_note="虚构标记用于本次提交")
+    response = c.post(url(task, 'redaction/manual'), headers=headers,
+                      json={'loc':'NOTE','char_start':0,'char_end':4,'category':'CUSTOM','remember':True})
+    assert response.status_code == 403
+    with db_sessionmaker() as db:
+        assert db.scalar(select(RedactionTerm).where(RedactionTerm.term_hash == engine.term_hash('虚构标记'))) is None
 
 
 @pytest.mark.parametrize("state", ["parsing", "parse_failed", "reviewing", "reviewed", "completed_local"])

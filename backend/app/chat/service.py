@@ -554,6 +554,8 @@ def send(db: Session, task: Task, user: User, message: str, decisions: list[dict
     except gateway.GatewayError as exc:
         logger.info("task %s 追问失败 llm_call=%s 错误=%s", task.id, exc.llm_call_id, exc.code)
         status, code, text = _ERRORS.get(exc.code, _FAILED)
+        if exc.code == 'BLOCKED' and exc.reasons:
+            text = '本次请求被发送前复检拦截：' + gateway.describe_reasons(exc.reasons)
         raise AppError(status, code, text) from None
     asked = ChatMessage(task_id=task.id, role="user", content_redacted=question)
     db.add(asked)

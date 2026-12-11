@@ -24,6 +24,8 @@ test('合成宿主：不提供数据库重启，繁忙须停下，收据不确�
   const ctx=await b.newContext({viewport:{width:1440,height:960},colorScheme:desktop?'dark':'light',
     reducedMotion:desktop?'reduce':'no-preference',serviceWorkers:'block'})
   const p=await ctx.newPage();p.setDefaultTimeout(12000)
+  let speech=false, speechOps=0
+  const speechId = "8000000000004000b000000000000002"
   let busy=true,submitted=false,polled=0,execs=0,previews=0,logs=0
   const outside=[],errors=[]
   p.on('pageerror',e=>errors.push(e.message))
@@ -38,8 +40,18 @@ test('合成宿主：不提供数据库重启，繁忙须停下，收据不确�
     }
     const ep=u.pathname.slice(7),payload=r.request().postDataJSON(),method=r.request().method()
     let body={items:[]},code=200
-    if(ep==='/auth/me')body={user:{id:owner,username:'operator',display_name:'虚构运维员',roles:[],permissions:['sys.ops'],must_change_password:false},alerts:[],csrf_token:'fixture',version:'3.9'}
-    else if(ep==='/admin/ops/status')body=available
+    if(ep==='/auth/announcements/next')body=null
+    else if(ep==='/auth/me')body={user:{id:owner,username:'operator',display_name:'虚构运维员',roles:[],permissions:['sys.ops'],must_change_password:false},alerts:[],csrf_token:'fixture',version:'3.9'}
+    else if(ep==='/admin/ops/windows-release')body={available:false,version:null}
+    else if(ep==='/admin/ops/status')body={...available,host_services:[...available.host_services,{
+      id:'transcriber',state:speech?'running':'stopped',health:'unknown',actions:speech?['stop']:['start']}]}
+    else if(ep==='/admin/ops/services/preview' && payload?.target_id==='transcriber'){
+      assert.equal(payload.action,speech?'stop':'start')
+      body={...payload,job_id:speechId,preview_token:'speech-'+payload.action,expires_at:new Date(Date.now()+120000).toISOString(),disconnect_expected:false}
+    }else if(ep==='/admin/ops/services/execute' && payload?.target_id==='transcriber'){
+      const a=speech?'stop':'start';assert.deepEqual(payload,{action:a,target_id:'transcriber',confirm:true,preview_token:'speech-'+a})
+      speech=!speech;speechOps++;body={job_id:speechId,target_id:'transcriber',action:a,state:'succeeded',code:'OK'}
+    }
     else if(ep==='/admin/ops/jobs')body={items:submitted?[terminal]:[]}
     else if(ep==='/admin/ops/logs/worker'){logs++;body=summary}
     else if(ep==='/admin/ops/services/preview'){
@@ -74,6 +86,13 @@ test('合成宿主：不提供数据库重启，繁忙须停下，收据不确�
     assert.ok(polled>=1);assert.equal(execs,1);assert.equal(previews,2)
     await p.getByText(/已完成|执行成功|已成功/).first().waitFor()
     await shot(p,(desktop?'desktop-dark-xl':'web-light')+'-executor-recovered')
+    for(const [action,next,n] of [['启动','停止',0],['停止','启动',1]]){
+      const toggle=p.getByRole('button',{name:action+'语音转写',exact:true})
+      await toggle.click();await confirm.waitFor();assert.equal(speechOps,n)
+      await confirm.click()
+      await p.getByRole('button',{name:next+'语音转写',exact:true}).waitFor()
+      assert.equal(speechOps,n+1)
+    }
     assert.deepEqual(outside,[]);assert.deepEqual(errors,[])
   }finally{await ctx.close()}
  }}finally{await b.close()}

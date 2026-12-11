@@ -37,7 +37,7 @@ export interface InvoiceRow {
 export interface InvoiceBatch {
   id: string
   status: InvoiceBatchStatus
-  progress: { done: number; total: number }
+  progress: { done: number; total: number; phase?: 'waiting_ocr' | 'recognizing' }
   expires_at: string
   error?: string
   rows?: InvoiceRow[]

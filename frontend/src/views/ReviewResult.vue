@@ -357,12 +357,15 @@ onMounted(() => {
           <FindingsRail v-model:severity="fSeverity" v-model:category="fCategory" v-model:handling="fHandling" v-model:zone="zone"
             :task-id="task.id" :run="run" :run-loading="runLoading" :run-error="runError" :local-only="localOnly" :findings="findings"
             :selected-id="selectedId" :ask-enabled="askEnabled" :can-revise-finding="canReviseFinding" :local-loader="localLoader" :fresh="fresh"
-            @select="onSelect" @revise="onReviseFinding" @local-select="onLocalSelect" @updated="onUpdated" @ask="ask" @ai-notice="onAiNotice" />
+            @select="onSelect" @revise="onReviseFinding" @local-select="onLocalSelect" @updated="onUpdated" @ask="ask" @ai-notice="onAiNotice">
+            <template #footer>
+              <RevisionSaveBar v-if="reviseEnabled && run && auth.can('use.export')" :key="run.id" :run-id="run.id" :session-id="task.id"
+                :files="revisableFiles" :findings="run.findings" :target="revisionTarget" @refresh="selectRun(selectedRun)" @details="openRevisionDialog" @saved="onRevisionSaved" />
+            </template>
+          </FindingsRail>
         </div>
       </div>
       <ReRunDialog v-model="rerunOpen" :task="task" />
-      <RevisionSaveBar v-if="reviseEnabled && run && auth.can('use.export')" :key="run.id" :run-id="run.id" :session-id="task.id"
-        :files="revisableFiles" :findings="run.findings" :target="revisionTarget" @details="openRevisionDialog" @saved="onRevisionSaved" />
       <RevisionConfirmDialog
         v-if="run"
         v-model="revisionOpen"

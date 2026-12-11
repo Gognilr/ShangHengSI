@@ -397,7 +397,12 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
           :selected-id="selectedId" :ask-enabled="false" :discuss-enabled="discussEnabled" :can-revise-finding="canReviseFinding" :local-loader="localLoader" :fresh="fresh"
           :model-name="modelShort" :ask-tab="canAsk && !session.review_running" @ask-tab="emit('ask')"
           :diff-count="diffFile?.prev_file_id ? (diff ? substantive(diff).length : null) : undefined" @diff-tab="railTab = 'diff'"
-          @select="onSelect" @discuss="onDiscuss" @revise="onReviseFinding" @local-select="onLocalSelect" @updated="onUpdated" @ai-notice="onAiNotice" />
+          @select="onSelect" @discuss="onDiscuss" @revise="onReviseFinding" @local-select="onLocalSelect" @updated="onUpdated" @ai-notice="onAiNotice">
+            <template #footer>
+              <RevisionSaveBar v-if="reviseEnabled && run && auth.can('use.export')" :key="run.id" :run-id="run.id" :session-id="session.id"
+                :files="revisableFiles" :findings="run.findings" :target="revisionTarget" @refresh="loadRun(selectedRun)" @details="openRevisionDialog" @saved="onRevisionSaved" />
+            </template>
+          </FindingsRail>
         <section v-if="discussed" class="discuss" aria-label="讨论问题">
           <header class="discuss-head">
             <el-button link type="primary" size="small" @click="emit('closeDiscuss')">← 返回问题列表</el-button>
@@ -410,8 +415,6 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
         </section>
       </div>
     </div>
-    <RevisionSaveBar v-if="reviseEnabled && run && auth.can('use.export')" :key="run.id" :run-id="run.id" :session-id="session.id"
-      :files="revisableFiles" :findings="run.findings" :target="revisionTarget" @details="openRevisionDialog" @saved="onRevisionSaved" />
     <RevisionConfirmDialog
       v-if="run"
       v-model="revisionOpen"

@@ -6,7 +6,7 @@
 import uuid
 from typing import Literal
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field, StrictBool, StrictInt
 from sqlalchemy import select
 from sqlalchemy.orm import Session as DbSession
@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session as DbSession
 from app.db.models import Party, RedactionItem, RedactionSuspect, Task, User
 from app.db.session import get_db
 from app.redaction import engine, stats
+from app.security import permissions
 from app.security.deps import current_user, owned_party_task, owned_readable_task, owned_redaction_task as owned_task
 from app.security.errors import AppError, NotFoundError
 from app.audit import service as audit
@@ -277,10 +278,12 @@ def decide_suspects_batch(
 
 @router.post("/redaction/suspects/{sid}", response_model=RedactionOut)
 def decide_suspect(
-    sid: str, body: SuspectDecision, task: Task = Depends(owned_task), user: User = Depends(current_user),
+    sid: str, body: SuspectDecision, request: Request, task: Task = Depends(owned_task), user: User = Depends(current_user),
     db: DbSession = Depends(get_db),
 ) -> RedactionOut:
     locked = _lock_awaiting(db, task)
+    if body.remember:
+        permissions.check(request, db, user, "redaction.words")
     suspect_id = int(sid) if sid.isascii() and sid.isdigit() and int(sid) <= _MAX_ID else None
     if suspect_id is None:
         raise NotFoundError("SUSPECT_NOT_FOUND", "疑似遗漏不存在")
@@ -298,12 +301,14 @@ def decide_suspect(
 
 @router.post("/redaction/manual", response_model=RedactionOut)
 def manual_redaction(
-    body: ManualRedaction, task: Task = Depends(owned_readable_task), db: DbSession = Depends(get_db),
+    body: ManualRedaction, request: Request, task: Task = Depends(owned_readable_task), db: DbSession = Depends(get_db),
     user: User = Depends(current_user),
 ) -> RedactionOut:
     from app.redaction import leaks
     if body.block_recorded_at is None:
         owned_task(str(task.id), user, db)
+    if body.remember:
+        permissions.check(request, db, user, "redaction.words")
     locked = _lock_awaiting(db, task, review_block=body.block_recorded_at is not None)
     try:
         if body.block_recorded_at is not None:

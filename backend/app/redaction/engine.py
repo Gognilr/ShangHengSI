@@ -2438,7 +2438,7 @@ def term_hash(text: str) -> str:
 
 
 def learn_confirmed_names(db: Session, task: Task, user_id: uuid.UUID | None) -> None:
-    """V31-S-03a：确认后记住主体及用户明确替换（除金额），默认不确定项不学习。不提交。"""
+    """V31-S-03a：只记住独立识别的签约主体；本任务的手工补遮不会提升为公司规则。不提交。"""
     from app.redaction import dictionaries as D
     mapping = load_redaction_map(db, task.id)
     full = _load_full_map(db, task.id)
@@ -2449,9 +2449,13 @@ def learn_confirmed_names(db: Session, task: Task, user_id: uuid.UUID | None) ->
         encoding='utf-8').splitlines() if t and not t.startswith('#'))
     names: dict[str, list] = {}
 
+    items = list(db.scalars(select(RedactionItem).where(RedactionItem.task_id == task.id).order_by(RedactionItem.id)))
+    manual = {P.normalize(texts.get(item.loc, '')[item.char_start:item.char_end])
+              for item in items if item.detected_by == 'user'}
+
     def add(text: str, category: str, our: bool, alias_of: str | None = None) -> None:
         text = text.strip()
-        if (not 2 <= len(text) <= 100 or P.normalize(text) in common
+        if (not 2 <= len(text) <= 100 or P.normalize(text) in common or P.normalize(text) in manual
                 or re.fullmatch(r'[\d\W_]+', text) and sum(c.isdigit() for c in text) < 8):
             return
         entry = names.setdefault(term_hash(text), [text, category, False, alias_of])
@@ -2463,10 +2467,11 @@ def learn_confirmed_names(db: Session, task: Task, user_id: uuid.UUID | None) ->
         for name in speaker_values(db, task):
             add(name, 'PERSON', False)
 
-    items = list(db.scalars(select(RedactionItem).where(RedactionItem.task_id == task.id).order_by(RedactionItem.id)))
     explicit = {P.normalize(text[s:e]) for text in texts.values() for _, s, e in P.find_aliases(text)}
     for p in db.scalars(select(Party).where(Party.task_id == task.id).order_by(Party.code)):
         name = mapping.get(p.code)
+        if name and P.normalize(name) in manual:  # 手动公司名也会生成 Party；连同它派生的别名仅随本任务使用
+            continue
         if name is not None:
             add(name, "ORG", p.is_our_party)
             for key, surface in full.items():
@@ -2476,14 +2481,6 @@ def learn_confirmed_names(db: Session, task: Task, user_id: uuid.UUID | None) ->
                         or any(it.placeholder == p.code and it.detected_by in ('party', 'alias')
                                and texts.get(it.loc, '')[it.char_start:it.char_end] == surface for it in items)):
                     add(surface, 'ORG', p.is_our_party, term_hash(name))
-    checksum_words = {P.normalize(texts.get(r.loc, '')[r.char_start:r.char_end]) for r in db.scalars(
-        select(RedactionSuspect).where(RedactionSuspect.task_id == task.id,
-                                      RedactionSuspect.reason == 'checksum_fail'))}
-    for it in items:
-        if (it.detected_by == 'user' and it.category != 'AMOUNT'
-                and P.normalize(texts.get(it.loc, '')[it.char_start:it.char_end]) not in checksum_words):
-            add(texts.get(it.loc, '')[it.char_start:it.char_end],
-                'ORG' if it.category in ('ORG', 'OUR') else it.category, it.category == 'OUR')
     existing_hashes = set(db.scalars(select(RedactionTerm.term_hash)))
     for h, (text, category, our, alias_of) in names.items():
         if h in existing_hashes:
