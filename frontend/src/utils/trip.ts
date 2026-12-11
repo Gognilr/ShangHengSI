@@ -194,10 +194,11 @@ export function translateTrip(p: { status: string; engine?: 'local' | 'cloud' | 
 }
 
 /** 发票管家（澄明二版 6.29）：本机三站“读取 · 本机识别 · 生成清单”，整条青色；完成后收成“已完成 · 全程本机” */
-export function invoiceTrip(p: { upload?: number | null; status?: 'queued' | 'running' | 'done' | 'failed' | null; done?: number; total?: number }): Trip {
+export function invoiceTrip(p: { upload?: number | null; status?: 'queued' | 'running' | 'done' | 'failed' | null; done?: number; total?: number; phase?: 'waiting_ocr' | 'recognizing' }): Trip {
   if (p.upload != null) return { mod: 'inv', at: 0, state: 'run', note: p.upload < 100 ? `正在上传 ${p.upload}%` : '正在读取' }
   if (p.status === 'failed') return { mod: 'inv', at: 1, state: 'fail', note: '识别未完成' }
   if (p.status === 'done') return { mod: 'inv', at: 2, state: 'done' }
+  if (p.status === 'running' && p.phase === 'waiting_ocr') return { mod: 'inv', at: 1, state: 'run', note: '识别资源占用中，正在排队' }
   if (p.status === 'queued' && !p.done) return { mod: 'inv', at: 1, state: 'run', note: '排队中' }
   if (p.status === 'queued' || p.status === 'running') {
     const n = Math.min((p.done ?? 0) + 1, p.total ?? 0)

@@ -109,7 +109,7 @@ def format_reasons(reasons: list[BlockReason]) -> str:
 
 # 拦截原因的中文说明（V31-U5F-02）：给用户看，只有类别和次数
 REASON_LABELS = {
-    "MAP": "已替换的内容在别处仍是原文", "TERM": "敏感词未替换", "AMOUNT": "金额未替换", "PHONE": "电话未替换",
+    "MAP": "本任务已替换的内容在别处仍是原文", "TERM": "公司词库：敏感词未替换", "AMOUNT": "金额未替换", "PHONE": "电话未替换",
     "EMAIL": "邮箱未替换", "ACCOUNT": "账号未替换", "IDNO": "证件号未替换", "SWIFT": "银行代码未替换",
     "URL": "网址未替换", "IM": "联系方式未替换", "POSTCODE": "邮编未替换", "REFNO": "编号未替换",
     "PERSON": "人名未替换", "ADDR": "地址未替换", "INVISIBLE": "含不可见字符",
@@ -130,6 +130,11 @@ def describe_reasons(reasons: list[BlockReason], text: str = "") -> str:
         if marker:
             loc = marker[1] or marker[2]
             locations[loc] = None
+    rule_refs = sorted({ref for reason in reasons for ref in reason.rule_refs})
+    if rule_refs:
+        summary += '。请有权限的管理员在「设置 → 脱敏」按规则编号核对：' + '；'.join(rule_refs[:3])
+        if len(rule_refs) > 3:
+            summary += f'（另有 {len(rule_refs)-3} 条）'
     if locations:
         summary += "，原文位置 " + "、".join(list(locations)[:5])
     return summary
@@ -279,7 +284,7 @@ def precheck(db: Session, *, model_id: int, purpose: str, messages: list[dict], 
     cfg = load_model(db, model_id)
     ctx = recheck_context(db, task_id)
     reasons = recheck("\n".join(m["content"] for m in messages), real_values=ctx.real_values, terms=ctx.terms,
-                      placeholders=ctx.placeholders, kept=ctx.kept)
+                      placeholders=ctx.placeholders, kept=ctx.kept, term_refs=ctx.term_refs)
     if reasons:
         recorder = _Recorder(db, cfg.api_key, {"user_id": user_id, "task_id": task_id, "task_title": task_title,
                                                "run_id": run_id, "purpose": purpose, "model_id": cfg.id,
@@ -340,7 +345,7 @@ def _call_config(
     # 2. 出口复检
     ctx = recheck_context(db, task_id)
     reasons = recheck("\n".join(m["content"] for m in messages), real_values=ctx.real_values, terms=ctx.terms,
-                      placeholders=ctx.placeholders, kept=ctx.kept)
+                      placeholders=ctx.placeholders, kept=ctx.kept, term_refs=ctx.term_refs)
     if reasons:
         call_id = recorder.write(status="blocked", request_text=None, block_reason=format_reasons(reasons))
         logger.warning("llm_call %s 出口复检拦截 purpose=%s 命中=%s", call_id, purpose, len(reasons))
@@ -585,7 +590,7 @@ def stream_model(db: Session, *, model_id: int, purpose: str, messages: list[dic
                                           "purpose": purpose, "model_id": cfg.id, "model_name": cfg.name[:100]})
     ctx = recheck_context(db, task_id)
     reasons = recheck("\n".join(m["content"] for m in messages), real_values=ctx.real_values,
-                      terms=ctx.terms, placeholders=ctx.placeholders, kept=ctx.kept)
+                      terms=ctx.terms, placeholders=ctx.placeholders, kept=ctx.kept, term_refs=ctx.term_refs)
     if reasons:
         cid = recorder.write(status="blocked", request_text=None, block_reason=format_reasons(reasons))
         logger.warning("llm_call %s 出口复检拦截 purpose=assist 命中=%s", cid, len(reasons))

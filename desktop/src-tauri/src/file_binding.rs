@@ -199,6 +199,29 @@ pub async fn desktop_binding_upload(app:AppHandle,window:WebviewWindow,owner_id:
 pub async fn desktop_binding_action(app:AppHandle,window:WebviewWindow,owner_id:String,conversation_id:String,file_id:String,expected_sha256:String,action:String)->Result<Outcome,String>{
     tauri::async_runtime::spawn_blocking(move||{
         if !uuid_text(&conversation_id)||!uuid_text(&file_id)||!valid_sha(&expected_sha256){return Err("原件参数无效".into())}
+        // 仅点击“保存到原件同目录”时调用。独立于保留策略：只在本机验证文件，
+        // 不向服务器重传，不把仅用于选目录的绑定升级为可打开/恢复的原件绑定。
+        if action=="save-location" {
+            let rt=app.state::<BindingRuntime>();let _guard=rt.0.lock().map_err(|_|"本机绑定不可用")?;
+            let a=auth(&app,&window,&owner_id)?;
+            let slot=format!("save-{file_id}");
+            if let Some(record)=load::<Record>(&a,&slot)? {
+                if verified_path(&record,&conversation_id,&file_id,&expected_sha256).is_ok() {
+                    return Ok(Outcome::state("ready"));
+                }
+            }
+            let picked=app.dialog().file().set_title("选择送审原件以核对保存目录（仅在本机核对，不上传文件）")
+                .add_filter("审核原件",EXTS).blocking_pick_file();
+            let Some(chosen)=picked else{return Ok(Outcome::state("cancelled"))};
+            let path=chosen.into_path().map_err(|_|"无法读取所选文件")?;
+            let (f,sha,size)=match inspect(&path){Ok(v)=>v,Err(st)=>return Ok(Outcome::state(st))};
+            if sha!=expected_sha256{return Ok(Outcome::state("changed"))}
+            let path=held_path(&f,&path)?;
+            let a=renew(&app,&window,&owner_id,&a)?;
+            let r=Record{file_id,session_id:conversation_id,path,sha256:sha,size_bytes:size,last_verified_at:clock()};
+            store(&a,&slot,&r)?;
+            return Ok(Outcome::state("ready"));
+        }
         if !["status","restore","rebind","open","folder"].contains(&action.as_str()){return Err("不支持的原件操作".into())}
         let rt=app.state::<BindingRuntime>();let _guard=rt.0.lock().map_err(|_|"本机绑定不可用")?;
         let a=auth(&app,&window,&owner_id)?;
@@ -221,6 +244,15 @@ pub async fn desktop_binding_action(app:AppHandle,window:WebviewWindow,owner_id:
     }).await.map_err(|_|"本机原件操作失败")?
 }
 
+fn verified_path(record:&Record, conversation:&str, file_id:&str, expected_sha256:&str)->Result<(File,PathBuf),String>{
+    let missing="无法确认原件目录";
+    if record.file_id!=file_id || record.session_id!=conversation || record.sha256!=expected_sha256 {return Err(missing.into())}
+    let (file,sha,_)=inspect(&record.path).map_err(|_|missing)?;
+    if sha!=expected_sha256{return Err(missing.into())}
+    let path=held_path(&file,&record.path).map_err(|_|missing)?;
+    Ok((file,path))
+}
+
 /// 用受保护的原件绑定确定目录；读取时重新核对原件指纹。
 pub(crate) fn with_verified_original_directory<T>(
     app: &AppHandle, window: &WebviewWindow, owner: &str, conversation: &str,
@@ -233,15 +265,12 @@ pub(crate) fn with_verified_original_directory<T>(
     let runtime = app.state::<BindingRuntime>();
     let _guard = runtime.0.lock().map_err(|_| missing)?;
     let a = auth(app, window, owner).map_err(|_| missing)?;
-    let record = load::<Record>(&a, file_id).map_err(|_| missing)?.ok_or(missing)?;
-    if record.file_id != file_id || record.session_id != conversation || record.sha256 != expected_sha256 {
-        return Err(missing.into());
-    }
-    let (file, sha, _) = inspect(&record.path).map_err(|_| missing)?;
-    if sha != expected_sha256 {
-        return Err(missing.into());
-    }
-    let path = held_path(&file, &record.path).map_err(|_| missing)?;
+    // save-only 记录只用于输出新稿；原件恢复、打开、保留模式都不读取它。
+    let record = match load::<Record>(&a,file_id).map_err(|_|missing)? {
+        Some(record) => record,
+        None => load::<Record>(&a,&format!("save-{file_id}")).map_err(|_|missing)?.ok_or(missing)?,
+    };
+    let (_source,path)=verified_path(&record,conversation,file_id,expected_sha256)?;
     operation(path.parent().ok_or(missing)?)
 }
 
@@ -274,11 +303,24 @@ mod tests{
         let mut a=Auth{scope:scope_id(&dummy,"mock-instance","user-A"),cfg:dummy,token:"synthetic".into(),dir:dir.join("vault")};
         let r=Record{file_id:"synthetic".into(),session_id:"unit".into(),path:moved.clone(),sha256:expected.clone(),size_bytes:length,last_verified_at:clock()};
         store(&a,"fixture",&r).unwrap();
+        // 保存目录关联单独加密；同一账号下其他任务或文件不能借用，重复保存不覆盖目标。
+        store(&a,"save-synthetic",&r).unwrap();
+        assert!(load::<Record>(&a,"synthetic").unwrap().is_none());
+        assert!(verified_path(&r,"other","synthetic",&expected).is_err());
+        assert!(verified_path(&r,"unit","other",&expected).is_err());
+        let (source,physical)=verified_path(&r,"unit","synthetic",&expected).unwrap();
+        let parent=physical.parent().unwrap();
+        let first=crate::download::save_new_beside(parent,"draft.docx",b"draft-a").unwrap();
+        let second=crate::download::save_new_beside(parent,"draft.docx",b"draft-b").unwrap();
+        assert_ne!(first.file_name,second.file_name);
+        assert_eq!(fs::read(parent.join(first.file_name.unwrap())).unwrap(),b"draft-a");
+        assert_eq!(fs::read(parent.join(second.file_name.unwrap())).unwrap(),b"draft-b");
+        drop(source);
         let disk=fs::read(a.dir.join("fixture.bin")).unwrap();
         assert!(!disk.windows(b"moved.pdf".len()).any(|w|w==b"moved.pdf"));
         assert_eq!(load::<Record>(&a,"fixture").unwrap().unwrap().sha256,expected);
         a.scope=scope_id(&a.cfg,"mock-instance","user-B");assert!(load::<Record>(&a,"fixture").is_err());
-        fs::write(&moved,b"%PDF-different-revision").unwrap();assert_ne!(inspect(&moved).unwrap().1,expected);
+        fs::write(&moved,b"%PDF-different-revision").unwrap();assert!(verified_path(&r,"unit","synthetic",&expected).is_err());assert_ne!(inspect(&moved).unwrap().1,expected);
         assert_eq!(unavailable_or_missing(&moved,&std::io::Error::from_raw_os_error(21)),UNAVAILABLE);
     }
 }

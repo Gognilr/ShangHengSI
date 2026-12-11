@@ -268,7 +268,7 @@ def message_out(db: Session, task: Task, message: AssistantMessage) -> dict:
             "template": message.template, "params": message.params, "extras": message.extras,
             "model_id": message.model_id, "model_label": message.model_label,
             "tokens_in": message.tokens_in, "tokens_out": message.tokens_out,
-            "error_code": message.error_code, "error": message.extras.get('discussion_error') or error_text(message.error_code), "created_at": message.created_at,
+            "error_code": message.error_code, "error": message.extras.get('discussion_error') or message.extras.get('outbound_error') or error_text(message.error_code), "created_at": message.created_at,
             "finding_id": str(message.finding_id) if message.finding_id else None, "marks": [], "calcs": []}
     if message.role == "user":
         result["sent"] = message.content_redacted  # 实际发给模型的提问文字（只含代号），供“查看实际发送内容”
@@ -415,7 +415,7 @@ def confirm_files(db: Session, task: Task, user: User, ip: str | None, *, for_re
         ctx = recheck_context(db, task.id)
         outbound = engine.build_outbound_text(db, task)
         return outbound, recheck(outbound, real_values=ctx.real_values, terms=ctx.terms,
-                                 placeholders=ctx.placeholders, kept=ctx.kept)
+                                 placeholders=ctx.placeholders, kept=ctx.kept, term_refs=ctx.term_refs)
 
     if not for_review:  # 审核入口由审核预检检查本轮实际选中的内容
         outbound, reasons = precheck()
@@ -498,7 +498,7 @@ def _discussion_check(db, task, finding_id, params, question, model_id):
     ctx = recheck_context(db, task.id)
     def reasons(text):
         return recheck(text, real_values=ctx.real_values, terms=ctx.terms,
-                       placeholders=ctx.placeholders, kept=ctx.kept)
+                       placeholders=ctx.placeholders, kept=ctx.kept, term_refs=ctx.term_refs)
     hits = reasons(question)
     if hits:
         raise AppError(409, 'DISCUSSION_INPUT_BLOCKED', '你的输入含未脱敏信息：' + gateway.describe_reasons(hits) + '。请返回输入框修改。')
@@ -640,7 +640,7 @@ def get_delta(db: Session, task: Task, mid: int, offset: int) -> dict:
     if offset > new_offset:
         raise AppError(422, "VALIDATION_ERROR", "消息偏移量不正确")
     result = {"status": row.status, "text_from_offset": text, "offset": new_offset,
-              "error": row.extras.get('discussion_error') or error_text(row.error_code)}
+              "error": row.extras.get('discussion_error') or row.extras.get('outbound_error') or error_text(row.error_code)}
     if row.template == "compare" and row.role == "assistant" and row.extras.get("compare"):
         result["compare"] = message_out(db, task, row)["compare"]
     if row.template == "crosscheck" and row.role == "assistant" and row.local_result_enc:

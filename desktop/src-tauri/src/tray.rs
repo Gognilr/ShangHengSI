@@ -5,9 +5,10 @@
 
 use crate::autostart;
 use tauri::image::Image;
-use tauri::menu::{CheckMenuItem, IconMenuItem, Menu, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, IconMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Wry};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 pub const TRAY_ID: &str = "main-tray";
 pub const MENU_SHOW: &str = "tray_show";
@@ -42,41 +43,78 @@ pub fn update_tray_status(app: &AppHandle, status: &TrayStatus) {
 }
 
 struct MenuState {
-    logout: IconMenuItem<Wry>,
-    update: IconMenuItem<Wry>,
+    logout: MenuItem<Wry>,
+    update: MenuItem<Wry>,
 }
 
 pub(crate) fn set_logged_in(app: &AppHandle, logged_in: bool) {
     let _ = app.state::<MenuState>().logout.set_enabled(logged_in);
 }
 
+fn tooltip_for_configuration(configured: bool) -> &'static str {
+    if configured {
+        "商衡SI · 已配置公司服务器"
+    } else {
+        "商衡SI · 尚未配置服务器"
+    }
+}
+
 pub(crate) fn set_server_configured(app: &AppHandle, configured: bool) {
     let _ = app.state::<MenuState>().update.set_enabled(configured);
     set_logged_in(app, false);
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_tooltip(Some(tooltip_for_configuration(configured)));
+    }
 }
 
-fn menu_icon(rows: [u16; 12]) -> Image<'static> {
-    let mut rgba = Vec::with_capacity(12 * 12 * 4);
-    for row in rows {
-        for bit in (0..12).rev() {
-            let alpha = if row & (1 << bit) == 0 { 0 } else { 255 };
-            rgba.extend_from_slice(&[7, 138, 118, alpha]);
-        }
+fn primary_menu_icon() -> Image<'static> {
+    // 直接使用现有 icon.ico 的 16 px 帧；保留原标志与紫色星形，不让系统从 256 px 缩菜单图。
+    const RGBA: &[u8; 16 * 16 * 4] = include_bytes!("../icons/tray-menu-16.rgba");
+    Image::new_owned(RGBA.to_vec(), 16, 16)
+}
+
+fn disruptive_action_reason(updating: bool, busy_count: usize) -> Option<&'static str> {
+    if updating {
+        Some("客户端正在准备安装更新，请等当前操作结束后再试。")
+    } else if busy_count != 0 {
+        Some("请先在主窗口保存修改，或结束录音、上传、下载，再重试。")
+    } else {
+        None
     }
-    Image::new_owned(rgba, 12, 12)
+}
+
+fn allow_disruptive_action(app: &AppHandle) -> bool {
+    let Some(reason) = disruptive_action_reason(
+        app.state::<crate::update_gate::Gate>().frozen(),
+        app.state::<crate::AppState>().lifecycle.busy_count(),
+    ) else {
+        return true;
+    };
+    // 托盘回调不阻塞 Windows 消息循环。
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .message(reason)
+            .title("操作暂缓 · 商衡SI")
+            .kind(MessageDialogKind::Warning)
+            .blocking_show();
+    });
+    false
 }
 
 pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
-    let show = IconMenuItem::with_id(app, MENU_SHOW, "打开商衡SI", true, app.default_window_icon().cloned(), None::<&str>)
-        .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
-    let configured = app.state::<crate::AppState>().effective.read().is_ok_and(|cfg| cfg.is_some());
-    let check_update = IconMenuItem::with_id(
+    let show = IconMenuItem::with_id(
         app,
-        MENU_CHECK_UPDATE,
-        "检查客户端更新",
-        configured,
-        Some(menu_icon([0, 0x1f0, 0x208, 0x404, 0x40e, 0x01e, 0x780, 0x704, 0x208, 0x1f0, 0, 0])),
+        MENU_SHOW,
+        "打开商衡SI",
+        true,
+        Some(primary_menu_icon()),
         None::<&str>,
+    )
+    .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
+    let configured = app.state::<crate::AppState>().effective.read().is_ok_and(|cfg| cfg.is_some());
+    let check_update = MenuItem::with_id(
+        app, MENU_CHECK_UPDATE, "检查更新", configured, None::<&str>,
     )
     .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
 
@@ -85,35 +123,23 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     let autostart_item = CheckMenuItem::with_id(
         app,
         MENU_AUTOSTART,
-        "开机自动启动",
+        "开机自启",
         true,
         autostart::is_enabled(),
         None::<&str>,
     )
     .map_err(|e| format!("创建开机自启菜单失败: {e}"))?;
 
-    let settings = IconMenuItem::with_id(
-        app,
-        MENU_SERVER_SETTINGS,
-        "服务器设置",
-        true,
-        Some(menu_icon([0, 0x7fe, 0x402, 0x502, 0x402, 0x7fe, 0x402, 0x502, 0x402, 0x7fe, 0, 0])),
-        None::<&str>,
+    let settings = MenuItem::with_id(
+        app, MENU_SERVER_SETTINGS, "服务器设置", true, None::<&str>,
     )
     .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
 
     let sep2 = PredefinedMenuItem::separator(app).map_err(|e| format!("创建分隔线失败: {e}"))?;
-
-    let logout = IconMenuItem::with_id(
-        app, MENU_LOGOUT, "退出登录", false,
-        Some(menu_icon([0, 0x780, 0x400, 0x408, 0x404, 0x7fe, 0x404, 0x408, 0x400, 0x780, 0, 0])),
-        None::<&str>,
-    ).map_err(|e| format!("创建托盘菜单失败: {e}"))?;
-    let quit = IconMenuItem::with_id(
-        app, MENU_QUIT, "完全退出", true,
-        Some(menu_icon([0, 0x060, 0x1f8, 0x264, 0x462, 0x462, 0x402, 0x402, 0x204, 0x1f8, 0, 0])),
-        None::<&str>,
-    ).map_err(|e| format!("创建托盘菜单失败: {e}"))?;
+    let logout = MenuItem::with_id(app, MENU_LOGOUT, "退出登录", false, None::<&str>)
+        .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
+    let quit = MenuItem::with_id(app, MENU_QUIT, "完全退出商衡SI", true, None::<&str>)
+        .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
 
     let menu = Menu::with_items(
         app,
@@ -135,7 +161,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
-        .tooltip(tooltip_for_status(&TrayStatus::Normal))
+        .tooltip(tooltip_for_configuration(configured))
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, event| match event.id().as_ref() {
             MENU_SHOW => show_main_window(app),
@@ -153,16 +179,16 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
                     }
                 }
             }
-            MENU_SERVER_SETTINGS => {
+            MENU_SERVER_SETTINGS if allow_disruptive_action(app) => {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = crate::desktop_open_server_settings(app).await;
                 });
             }
-            MENU_LOGOUT => {
+            MENU_LOGOUT if allow_disruptive_action(app) => {
                 crate::logout_and_reload(app);
             }
-            MENU_QUIT => {
+            MENU_QUIT if allow_disruptive_action(app) => {
                 crate::request_explicit_quit(app);
             }
             _ => {}
@@ -195,6 +221,13 @@ pub fn show_main_window(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_disruptive_actions_defer_when_work_or_installation_is_active() {
+        assert!(disruptive_action_reason(false, 0).is_none());
+        assert!(disruptive_action_reason(false, 1).unwrap().contains("保存修改"));
+        assert!(disruptive_action_reason(true, 0).unwrap().contains("更新"));
+    }
 
     #[test]
     fn tray_tooltip_reflects_multidimensional_status() {

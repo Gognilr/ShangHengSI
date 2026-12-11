@@ -276,3 +276,50 @@ def test_sweep_and_new_batch_replaces_old(mem, alice, db_sessionmaker):  # noqa:
     r = client.post(URL, headers=h, files=[("files", ("加密.zip", bytes(data), "application/zip"))])
     assert r.status_code == 422 and r.json()["code"] == "FILE_ENCRYPTED"
     assert store.list_dirs() == []
+
+
+@pytest.mark.parametrize("outcome", ["released", "expired", "cleared"])
+def test_busy_ocr_slot_is_visible_and_resolves(mem, alice, db_sessionmaker, monkeypatch, outcome):
+    """模拟标书持同一个 OCR 槽：查到真实排队，再释放、超时或清除；不执行模型。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from app import worker
+    from app.db import jobs
+    from app.invoice import job
+
+    client, csrf = alice
+    url = f"{URL}/" + client.post(URL, headers={"X-CSRF-Token": csrf}, files=[
+        ("files", ("虚构票.pdf", (F / "vat_special.pdf").read_bytes(), "application/pdf")),
+    ]).json()["id"]
+    with db_sessionmaker() as db:
+        claimed = jobs.claim(db, "test-fixture", ("invoice",))
+        args = claimed.id, claimed.type, claimed.payload
+    waited = Event()
+    original_progress = job._progress
+
+    def progress(db, bid, done, total, phase=None):
+        original_progress(db, bid, done, total, phase)
+        if phase == "waiting_ocr":
+            waited.set()
+    monkeypatch.setattr(job, "_progress", progress)
+    monkeypatch.setattr(job, "SLOT_WAIT_SECONDS", 2 if outcome == "expired" else 10)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with worker.ocr_slot():
+            future = pool.submit(worker.process_job, db_sessionmaker, *args)
+            assert waited.wait(5)
+            state = client.get(url).json()
+            assert state["status"] == "running"
+            assert state["progress"] == {"done": 0, "total": 1, "phase": "waiting_ocr"}
+            if outcome == "cleared":
+                assert client.delete(url, headers={"X-CSRF-Token": csrf}).status_code == 204
+            if outcome != "released":
+                future.result(timeout=6)
+        future.result(timeout=8)
+    if outcome == "cleared":
+        assert client.get(url).status_code == 404
+    else:
+        body = client.get(url).json()
+        if outcome == "expired":
+            assert body["status"] == "failed" and "繁忙" in body["error"] and "rows" not in body
+        else:
+            assert body["status"] == "done" and body["summary"]["count"] == 1

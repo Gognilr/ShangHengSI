@@ -255,6 +255,7 @@ watch(() => props.selectedId, async (id) => {
         </SiZone>
       </template>
     </div>
+    <slot name="footer" />
   </aside>
 </template>
 

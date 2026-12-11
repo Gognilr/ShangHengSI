@@ -24,6 +24,9 @@ x-backend: &backend
     COMPOSE_PROFILES: ${COMPOSE_PROFILES:-}
     CONVERT_SPOOL_DIR: /spool
     INVOICE_MEM_DIR: /invoice_mem
+    # app 用于验连与保存；worker 同步前仍独立核对同一许可。未显式配置则拒绝。
+    INVOICE_OA_ALLOWED_BASE_URLS: ${INVOICE_OA_ALLOWED_BASE_URLS:-}
+    INVOICE_OA_SYNC_APPROVED: "${INVOICE_OA_SYNC_APPROVED:-0}"
     TMPDIR: /spool
     TZ: Asia/Shanghai
     MAX_AUDIO_MB: ${MAX_AUDIO_MB:-500}

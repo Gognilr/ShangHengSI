@@ -77,6 +77,7 @@ function updatePdfCache(request, pdfPath) {
  */
 function fileSpecKey(fileObj) {
   if (!fileObj) return '';
+  if (fileObj._pdfPath) return JSON.stringify(['PDF', fileObj._pdfPath, fileObj._pdfPageIdx]);
   return (fileObj.type !== 'ofd' && fileObj._filePath && !fileObj._enhanced)
     ? fileObj._filePath
     : (fileObj.previewUrl || '');
@@ -343,7 +344,10 @@ function syncPrintFailure() {
       !getActiveFiles().some(function(file) { return !file._placeholder; }))) clearPrintFailure();
 }
 
-async function doPrint() {
+async function doPrint(manualRetry) {
+  if (!manualRetry && isTauri && mayUseAutoGroups() && invoiceGroupFiles().length) {
+    return printActiveInvoiceGroup();
+  }
   clearPrintFailure();
   if (!canOutputPaper()) return;
   var files = getActiveFiles();

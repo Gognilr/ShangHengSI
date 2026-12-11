@@ -1144,7 +1144,7 @@ defineExpose({ locate, switchFile, toggleView, cancel, showDiff, reloadActive })
     </div>
     <div v-if="pick || pickNotice" class="pickbar" :style="{ left: `${pickPos.left}px`, top: `${pickPos.top}px` }">
       <template v-if="pick">
-        <span class="pick-label">遮住为</span>
+        <span class="pick-label">本任务遮住为</span>
         <button v-for="c in QUICK_PICK" :key="c" type="button" class="pm-cat" :class="QUICK_KIND[c]" :disabled="locked" @mousedown.prevent @click="submitPick(c)">{{ MANUAL_CATEGORY_OPTIONS[c] }}</button>
         <el-dropdown trigger="click" :disabled="locked" @command="(c: UserCategory) => submitPick(c)">
           <button type="button" class="pm-more" aria-label="其他类别" @mousedown.prevent><Ellipsis :size="15" :stroke-width="1.75" /></button>

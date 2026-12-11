@@ -37,7 +37,8 @@ test('默认拒绝运维入口；共享界面明确区分不可得、只读预�
       return file.startsWith(dist+path.sep)&&fs.existsSync(file)?r.fulfill({path:file}):r.fulfill({status:404})
     }
     const p=u.pathname.slice(7),m=r.request().method();let body={items:[]},code=200
-    if(p==='/auth/me')body={user:{id:who,username:'fixture',display_name:'虚构运维员',roles:[],
+    if(p==='/auth/announcements/next')body=null
+    else if(p==='/auth/me')body={user:{id:who,username:'fixture',display_name:'虚构运维员',roles:[],
       permissions:allowed?['sys.ops']:['use.review','sys.invoice_oa'],must_change_password:false},alerts:[],csrf_token:'fixture',version:'3.9'}
     else if(p==='/auth/notice')body={ip:null,at:null}
     else if(p.startsWith('/admin/ops/')){

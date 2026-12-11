@@ -91,7 +91,7 @@ async function replace(x: Leak) {
   error.value = ''
   try {
     emit('changed', await redactionApi.manual(props.taskId, { loc: x.loc, char_start: x.char_start, char_end: x.char_end, category: x.replace_category }))
-    handled.value = [...handled.value, { key: key(x), text: x.text, how: '已替换为代号' }]
+    handled.value = [...handled.value, { key: key(x), text: x.category === 'TERM' ? '公司词库命中' : x.text, how: '已替换为代号' }]
     await reload()
   } catch (e) { fail(e) } finally { busy.value = false }
 }
@@ -161,7 +161,7 @@ async function fixReview(item: OutboundBlockItem, retain: boolean) {
           <div class="hit-main">
             <b>{{ item.label }}</b>
             <span class="where-static">{{ reviewWhere(item) }}</span>
-            <span v-if="item.text && !record.material_changed" class="ctx">{{ item.before }}<mark>{{ item.text }}</mark>{{ item.after }}</span>
+            <span v-if="item.category !== 'TERM' && item.text && !record.material_changed" class="ctx">{{ item.before }}<mark>{{ item.text }}</mark>{{ item.after }}</span>
             <span v-if="handled.find(h => h.key === reviewKey(item))" class="where-static">{{ handled.find(h => h.key === reviewKey(item))?.how }}</span>
           </div>
           <div class="ops">
@@ -184,10 +184,10 @@ async function fixReview(item: OutboundBlockItem, retain: boolean) {
     <ul class="hits">
       <li v-for="x in items" :key="key(x)" class="hit">
         <div class="hit-main">
-          <b :title="x.text">{{ x.text }}</b>
+          <b v-if="x.category === 'TERM'">公司词库命中</b><b v-else :title="x.text">{{ x.text }}</b>
           <button v-if="x.loc !== 'OUT'" type="button" class="where" title="在原文中定位" @click="emit('locate', x.loc, x.text)">{{ where(x) || '定位' }} · {{ x.label }}</button>
           <span v-else class="where-static">{{ where(x) }} · {{ x.label }}</span>
-          <span class="ctx">{{ x.before }}<mark>{{ x.text }}</mark>{{ x.after }}</span>
+          <span v-if="x.category !== 'TERM'" class="ctx">{{ x.before }}<mark>{{ x.text }}</mark>{{ x.after }}</span>
         </div>
         <div class="ops">
           <el-button v-if="x.replace_category" size="small" :disabled="locked || busy" @click="replace(x)">替换为代号</el-button>
@@ -208,6 +208,7 @@ async function fixReview(item: OutboundBlockItem, retain: boolean) {
 </template>
 
 <style scoped>
+.bc-sum, .hit-main { overflow-wrap: anywhere; }
 .block-card { padding: 14px 16px; border: 1px solid var(--si-warn-line); border-radius: var(--si-radius-card); background: var(--si-warn-soft); animation: bc-in var(--si-d3) var(--si-ease-out) both; }
 @keyframes bc-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
 .bc-h { display: flex; align-items: center; gap: 10px; color: var(--si-ink-1); font: var(--si-font-h4); }

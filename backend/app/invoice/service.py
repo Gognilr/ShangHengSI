@@ -96,7 +96,8 @@ def view(job: Job) -> dict:
            "expires_at": _expires(job).isoformat()}
     if status != "done":
         if status == "failed":
-            out["error"] = MSG_FAILED
+            out["error"] = ("识别资源持续繁忙，本批未生成清单。请稍后重新生成。"
+                            if job.last_error == "InvoiceSlotTimeout" else MSG_FAILED)
         return out
     got = _result(job)
     if got is None:

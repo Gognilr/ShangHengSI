@@ -131,6 +131,13 @@ def has_material_hits(messages, reasons):
                source.section in {"document", "quote_summary", "parties", "delta"} for reason in reasons)
 
 
+def _reason_label(reason) -> str:
+    label = REASON_LABELS.get(reason.category, "未脱敏的信息")
+    if reason.rule_refs:
+        label += '（' + '；'.join(reason.rule_refs[:3]) + '）'
+    return label
+
+
 def review_items(db: Session, task_id: uuid.UUID, messages, reasons) -> list[dict]:
     """直接使用实际请求的偏移和命中，保存安全位置及处理入口。"""
     sources = getattr(messages, "spans", ())
@@ -149,7 +156,7 @@ def review_items(db: Session, task_id: uuid.UUID, messages, reasons) -> list[dic
         role = next((role for a, b, role in ranges if a <= start < end <= b), None)
         section = source.section if source else {"assistant": "model_reply", "system": "system"}.get(role, "request")
         loc = source.loc if source else None
-        item = dict(category=reason.category, label=REASON_LABELS.get(reason.category, "未脱敏的信息"),
+        item = dict(category=reason.category, label=_reason_label(reason),
                     section=section, loc=loc, request_start=start, request_end=end,
                     edit_source=_EDIT_SOURCE.get(section, "review_settings"),
                     action="edit_source", keepable=False)
@@ -220,6 +227,9 @@ def review_block_view(db: Session, task: Task) -> dict | None:
     if record is None:
         return None
     view = public_review_block(record)
+    # 旧回执没有保存规则编号：仍说明作用域，不根据现在的词库猜测历史命中。
+    if any(item.get('category') == 'TERM' and '#' not in item.get('label', '') for item in view['items']):
+        view['message'] += '。本次命中公司词库，旧记录未保存规则编号；请管理员核对已记住的名称和自定义敏感词。'
     current = record["material_version"] == task.material_version
     view["material_changed"] = not current
     if current:
@@ -240,7 +250,7 @@ def review_block_view(db: Session, task: Task) -> dict | None:
 def find_leaks(db: Session, task: Task) -> tuple[list[Leak], int]:
     """(可定位的命中, 无法落到段落的命中数)。后者来自主体说明、报价汇总等附加内容。"""
     ctx = recheck_context(db, task.id)
-    kw = dict(real_values=ctx.real_values, terms=ctx.terms, placeholders=ctx.placeholders, kept=ctx.kept)
+    kw = dict(real_values=ctx.real_values, terms=ctx.terms, placeholders=ctx.placeholders, kept=ctx.kept, term_refs=ctx.term_refs)
     rows = engine._body_rows(db, task.id)
     texts = engine._texts_with_note(rows, task)
     redacted = {r.loc: r.redacted_text or "" for r in rows}
@@ -274,7 +284,7 @@ def find_leaks(db: Session, task: Task) -> tuple[list[Leak], int]:
                 replace = _USER_CATEGORY.get(known.get(P.normalize(surface), ""), "CUSTOM")
             else:
                 replace = _USER_CATEGORY.get(reason.category)
-            leaks.append(Leak(loc, start, end, reason.category, REASON_LABELS.get(reason.category, "未脱敏的信息"),
+            leaks.append(Leak(loc, start, end, reason.category, _reason_label(reason),
                               replace if len(surface.strip()) >= engine.MANUAL_MIN else None,
                               reason.category in KEEPABLE,
                               original[max(0, start - PREVIEW):start], surface, original[end:end + PREVIEW]))
@@ -291,7 +301,7 @@ def find_leaks(db: Session, task: Task) -> tuple[list[Leak], int]:
             loc, section = _section(text, start)
             # 代号原文不是用户的文字，预览中保留；只能确认可以发送，不能就地替换
             leaks.append(Leak(loc or "OUT", start, end, reason.category,
-                              REASON_LABELS.get(reason.category, "未脱敏的信息"), None,
+                              _reason_label(reason), None,
                               reason.category in KEEPABLE, text[max(0, start - PREVIEW):start], text[start:end],
                               text[end:end + PREVIEW], section))
     return leaks, other

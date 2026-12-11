@@ -33,7 +33,8 @@ class CheckResult:
     file_seq: int | None
     detail: str
     ai_summary: str
-    unsure: str | None = None  # 因数字来自 OCR 识读而降为提示时，原来的检查代码（V34-D-02）
+    unsure: str | None = None  # 只能提示核对时，保留原检查代码
+    incomplete: bool = False  # 输入残缺：不可把碎片解释成数值
 
 
 SEVERITY = {"L-13": "high", "L-14": "high", "L-15": "high", "L-16": "low", "L-01": "high", "L-02": "high", "L-03": "medium", "L-04": "high", "L-05": "high",

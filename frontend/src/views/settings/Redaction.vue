@@ -4,6 +4,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { onMounted, ref } from 'vue'
 import { adminRedactionApi, type TermRow } from '@/api/admin'
 import { ApiError } from '@/api/http'
+import { redactionCategoryLabel } from '@/utils/labels'
 import { formatDateTime } from '@/utils/time'
 import { Search } from '@lucide/vue'
 import EmptyState from '@/components/EmptyState.vue'
@@ -62,15 +63,22 @@ async function toggleExtra(key: 'date_shift', value: string | number | boolean) 
 // ---- ② 自定义敏感词 ----
 const custom = ref<TermRow[]>([])
 const customLoading = ref(false)
-const customError = ref('')
+const customError = ref(''), customQuery = ref('')
 const newTerm = ref('')
 const adding = ref(false)
 
 async function loadCustom() {
   customLoading.value = true
   customError.value = ''
+  const query = customQuery.value.trim()
+  if (query && !/^#[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(query)) {
+    custom.value = []
+    customError.value = '请粘贴拦截提示中的完整 #规则编号'
+    customLoading.value = false
+    return
+  }
   try {
-    custom.value = (await adminRedactionApi.terms('custom', '', 1)).items
+    custom.value = (await adminRedactionApi.terms('custom', query, 1)).items
   } catch (e) {
     customError.value = `加载失败：${errText(e, '请刷新页面')}`
   } finally {
@@ -111,7 +119,7 @@ async function toggleTerm(row: TermRow, value: string | number | boolean) {
 async function removeTerm(row: TermRow, reload: () => Promise<void>) {
   try {
     await ElMessageBox.confirm(
-      `将删除「${row.term}」。已解析的任务不受影响，删除后无法恢复。`,
+      `将删除「${row.term}」。已有任务的遮罩不会撤销。后续发送前复检不再引用本条公司规则，删除后无法恢复。`,
       '删除词条',
       { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
     )
@@ -240,8 +248,12 @@ onMounted(() => {
         <SiNotice v-if="maskError" type="error" :closable="false" :title="maskError" />
         <div class="switch-row"><div><h3>数量脱敏</h3><p class="hint">开启后数量也会替换为代号，只影响之后解析的文件。</p></div><el-switch :model-value="maskQuantity" :loading="maskLoading" aria-label="数量脱敏" @change="toggleMask" /></div><div class="switch-row"><div><h3>日期整体平移</h3><p class="hint">发给模型的日期整体平移同一天数，回来后在本机换回；只影响之后重新计算的任务</p></div><el-switch :model-value="dateShift" :loading="maskLoading" aria-label="日期整体平移" @change="toggleExtra('date_shift', $event)" /></div>
       </SettingSection>
-      <SettingSection v-if="auth.can('redaction.words', 'redaction.parties')" title="七类名称" description="颜色与确认页一致。单位卡放我方主体（对所有人有效），其他卡放自定义敏感词；新增、停用、删除只影响之后解析的文件。">
+      <SettingSection v-if="auth.can('redaction.words', 'redaction.parties')" title="七类名称" description="颜色与确认页一致。单位卡放我方主体（对所有人有效），其他卡放自定义敏感词；公司词条用于新解析和每次发送前复检，不覆盖任务自身的保护。">
         <SiNotice v-if="ourError || customError" type="error" :closable="false" :title="ourError || customError" class="gap" />
+        <div v-if="auth.can('redaction.words')" class="filters">
+          <el-input v-model="customQuery" clearable placeholder="粘贴自定义敏感词的 #规则编号" aria-label="按编号核对自定义词" class="learned-query" @keyup.enter="loadCustom" @clear="loadCustom" />
+          <el-button @click="loadCustom">搜索</el-button>
+        </div>
         <div class="kwall">
           <div v-for="k in KINDS" :key="k.key" class="kcard" :class="`k-${k.key}`">
             <div class="kh"><i class="kdot" /><b>{{ k.name }}</b><span class="num">{{ kindWords(k.key).length ? `${kindWords(k.key).length} 个词` : '自动识别' }}</span></div>
@@ -257,23 +269,23 @@ onMounted(() => {
                 </form>
                 <button v-else-if="k.key === 'other' ? auth.can('redaction.words') : auth.can('redaction.parties')" type="button" class="chip add" @click="startAdd(k.key)">+ 添加</button>
               </template>
-              <span v-if="!kindWords(k.key).length && k.key !== 'org' && k.key !== 'other'" class="none">{{ k.key === 'person' ? '人名在确认时记住，见下方“已记住的名称”' : '按规则自动识别，无需词表' }}</span>
+              <span v-if="!kindWords(k.key).length && k.key !== 'org' && k.key !== 'other'" class="none">{{ k.key === 'person' ? '手动遮住的人名仅限本任务' : '按规则自动识别，无需词表' }}</span>
             </div>
           </div>
         </div>
       </SettingSection>
-      <SettingSection v-if="auth.can('redaction.names')" title="已记住的名称" description="确认脱敏时记住的公司和人名。" stacked>
+      <SettingSection v-if="auth.can('redaction.names')" title="已记住的名称" description="公司共用的名称记录。手动遮住仅保护本任务；历史词条不会自动清除。" stacked>
         <div class="filters">
-        <el-input v-model="learnedQuery" clearable placeholder="搜索名称" class="learned-query" @keyup.enter="searchLearned" @clear="searchLearned"><template #prefix><Search :size="16" :stroke-width="1.75" /></template></el-input>
+        <el-input v-model="learnedQuery" clearable placeholder="搜索名称或 #规则编号" aria-label="搜索已记住的名称" class="learned-query" @keyup.enter="searchLearned" @clear="searchLearned"><template #prefix><Search :size="16" :stroke-width="1.75" /></template></el-input>
         <el-button @click="searchLearned">搜索</el-button>
       </div>
       <SiNotice v-if="learnedError" type="error" :closable="false" :title="learnedError" />
       <TableSkeleton v-if="!loadedOnce.learned" :columns="['1fr', '80px', '90px', '120px', '170px', '90px', '70px']" />
       <el-table v-else v-loading="learnedLoading" :data="learned" size="small" :max-height="tableMax">
-        <template #empty><EmptyState compact title="没有已记住的名称" description="确认脱敏时选择“记住”后会出现在这里。" /></template>
+        <template #empty><EmptyState compact title="没有已记住的名称" description="没有符合当前条件的公司名称记录。" /></template>
         <el-table-column prop="term" label="名称" min-width="180" show-overflow-tooltip /><el-table-column label="主写法" min-width="160" show-overflow-tooltip><template #default="{row}">{{ row.alias_of || '—' }}</template></el-table-column>
         <el-table-column label="类别" width="80">
-          <template #default="{ row }">{{ row.category === 'PERSON' ? '人名' : '公司' }}</template>
+          <template #default="{ row }">{{ redactionCategoryLabel(row.category) }}</template>
         </el-table-column>
         <el-table-column label="公司预置" width="90">
           <template #default="{ row }">{{ row.is_our_party ? '是' : '否' }}</template>

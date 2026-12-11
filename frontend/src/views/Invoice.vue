@@ -90,7 +90,9 @@ const canGenerate = computed(() => originals.value.length > 0 && upload.value ==
 const generateLabel = computed(() => replacing.value
   ? `用本次 ${originals.value.length} 个文件重新生成`
   : batch.value?.status === 'failed' || error.value ? '重新生成清单' : '生成清单')
-const trip = computed(() => invoiceTrip({ upload: upload.value, status: batch.value?.status, done: batch.value?.progress.done, total: batch.value?.progress.total }))
+const pollUnavailable = ref(false)
+const waiting = computed(() => batch.value?.status === 'queued' || batch.value?.progress.phase === 'waiting_ocr')
+const trip = computed(() => invoiceTrip({ upload: upload.value, status: batch.value?.status, done: batch.value?.progress.done, total: batch.value?.progress.total, phase: batch.value?.progress.phase }))
 
 let poll: ReturnType<typeof setTimeout> | undefined, expiry: ReturnType<typeof setTimeout> | undefined
 let refreshRequest = 0
@@ -109,6 +111,7 @@ watch(() => auth.user?.id, () => {
 }, { flush: 'sync' })
 
 function forgetBatch() {
+  pollUnavailable.value = false
   stopTimers()
   batch.value = null
   onlyHinted.value = false
@@ -123,6 +126,7 @@ function batchUnavailable() {
 }
 
 function watchBatch(id: string) {
+  pollUnavailable.value = false
   stopTimers()
   batch.value = { id, status: 'queued', progress: { done: 0, total: 0 }, expires_at: '' }
   void refresh(id)
@@ -137,6 +141,7 @@ async function refresh(id: string) {
     if (!isCurrent()) return
     const left = Date.parse(b.expires_at) - Date.now()
     if (left <= 0) { batchUnavailable(); return }
+    pollUnavailable.value = false
     batch.value = b
     if (b.status === 'queued' || b.status === 'running') { poll = setTimeout(() => void refresh(id), 1000); return }
     if (Number.isFinite(left)) expiry = setTimeout(() => {
@@ -148,7 +153,8 @@ async function refresh(id: string) {
       batchUnavailable()
       return
     }
-    // 网络抖动：稍后再取，不打断页面
+    pollUnavailable.value = true
+    // 网络抖动：稍后再取，不重新提交批次
     poll = setTimeout(() => void refresh(id), 3000)
   }
 }
@@ -352,7 +358,7 @@ const unrecognized = computed(() => batch.value?.unrecognized ?? [])
 const pending = computed(() => {
   const p = batch.value?.progress
   if (!p || finished.value || batch.value?.status === 'failed' || (batch.value?.status === 'queued' && !p.done)) return [] as { i: number; cur: boolean }[]
-  const n = Math.min(p.total, p.done + 1)
+  const n = Math.min(p.total, p.done + (waiting.value || pollUnavailable.value ? 0 : 1))
   return Array.from({ length: n }, (_, i) => ({ i, cur: i === p.done }))
 })
 const SHORT: [RegExp, string][] = [
@@ -482,7 +488,8 @@ const folder = ref<HTMLElement>()
 
     <div class="body" :class="{ 'layout-body': view === 'layout' }">
       <div v-if="batch || upload != null" class="batch-state">
-        <SiTrip :trip="trip" scale="bar" />
+        <SiTrip v-if="!pollUnavailable" :trip="trip" scale="bar" />
+        <span v-else class="sum-t wait" role="status">暂时未取得批次状态，正在重新连接；无需重新上传。</span>
         <span v-if="upload != null" class="sum-t wait" role="status">正在把文件送进内存盘…</span>
       </div>
       <SiNotice v-if="notice" class="note" type="info" :title="notice" closable @close="notice = ''" />
@@ -519,7 +526,7 @@ const folder = ref<HTMLElement>()
             </el-button>
           </div>
         </section>
-        <p v-else-if="!finished" class="sum-t wait">{{ resumed && !batch.progress.total ? '正在查询上次批次…' : '正在本机识别，可以先去排版' }}</p>
+        <p v-else-if="!finished" v-show="!pollUnavailable" class="sum-t wait" role="status">{{ resumed && !batch.progress.total ? '正在查询上次批次…' : waiting ? '本批已接收，轮到后自动识别。可以先去排版，也可以清除本批。' : '正在本机识别，可以先去排版' }}</p>
 
         <div class="tbl-wrap" role="region" aria-label="发票清单预览" tabindex="0">
           <table class="tbl">

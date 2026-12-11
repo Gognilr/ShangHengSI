@@ -75,5 +75,6 @@ class RevisionGenerateRequest(BaseModel):
     model_config = {"extra": "forbid"}
     file_seq: int = Field(..., ge=1)
     file_sha256: str = Field(..., min_length=64, max_length=64)
+    skip_blocked_adoptions: bool = False
     draft_mode: Literal["clean", "tracked"] | None = None
     items: list[RevisionGenerateItem] = Field(..., min_length=1, max_length=500)

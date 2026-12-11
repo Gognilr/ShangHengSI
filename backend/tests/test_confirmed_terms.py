@@ -16,19 +16,24 @@ def no_ner(monkeypatch):
     monkeypatch.setattr(ner, 'recognize', lambda text: [])
 
 
-def test_project_confirmation_replaces_in_next_task(alice, ready_task, db_sessionmaker):
-    user, c, h = alice
-    word = '虚构远岚工程'
-    first = suspect_task(ready_task, user, '卖方：星河虚构进出口有限公司', word)
-    assert c.post(url(first, 'redaction/manual'), headers=h,
-                  json={'loc': 'F1-P2', 'char_start': 0, 'char_end': len(word), 'category': 'PROJECT'}).status_code == 200
-    assert c.post(url(first, 'runs'), headers=h).status_code == 201
-    second = suspect_task(ready_task, user, '通知', word)
+def test_one_off_mask_does_not_block_another_task(alice, ready_task, db_sessionmaker):
+    from app.redaction.recheck import recheck, recheck_context
+    user, client, headers = alice
+    word = '云帆'
+    first = suspect_task(ready_task, user, '卖方：星河虚构进出口有限公司', '备注：云帆')
+    body = {'loc': 'F1-P2', 'char_start': 3, 'char_end': 5, 'category': 'PROJECT'}
+    assert client.post(url(first, 'redaction/manual'), headers=headers, json=body).status_code == 200
+    assert client.post(url(first, 'runs'), headers=headers).status_code == 201
+    second = suspect_task(ready_task, user, '通知', '备注：云帆')
     with db_sessionmaker() as db:
-        row = db.scalar(select(RedactionTerm).where(RedactionTerm.term_hash == engine.term_hash(word)))
-        assert row.category == 'PROJECT' and crypto.decrypt_text(row.term_enc) == word
-        item = db.scalar(select(RedactionItem).where(RedactionItem.task_id == second.id))
-        assert item.category == 'PROJECT' and item.detected_by == 'term'
+        assert db.scalar(select(RedactionTerm).where(RedactionTerm.term_hash == engine.term_hash(word))) is None
+        a, b = [recheck_context(db, t.id) for t in (first, second)]
+        def hits(c):
+            return {r.category for r in recheck('备注：云帆', real_values=c.real_values, terms=c.terms,
+                                               placeholders=c.placeholders, kept=c.kept)}
+        assert hits(a) == {'MAP'} and not hits(b)
+        assert word not in engine.build_outbound_text(db, db.get(Task, first.id))
+        assert word in engine.build_outbound_text(db, db.get(Task, second.id))
 
 
 def test_alias_and_main_share_code_even_when_only_alias_appears(alice, ready_task, db_sessionmaker):

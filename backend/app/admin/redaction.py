@@ -279,8 +279,14 @@ def list_terms(
         .order_by(RedactionTerm.created_at.desc(), RedactionTerm.id)
     ).all()
     items = [_row(t, name) for t, name in rows]
-    needle = parties.normalize(q.strip())
-    if needle:
+    query = q.strip()
+    try:
+        by_id = uuid.UUID(query[1:]) if query.startswith('#') else None
+    except ValueError:
+        by_id = None
+    if by_id is not None:
+        items = [r for r in items if r.id == by_id]
+    elif needle := parties.normalize(query):
         items = [r for r in items if needle in parties.normalize(r.term)]
     start = (page - 1) * PAGE_SIZE
     return TermPage(items=items[start:start + PAGE_SIZE], total=len(items), page=page, page_size=PAGE_SIZE)

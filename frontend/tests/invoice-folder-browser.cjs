@@ -51,6 +51,8 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
         let body = {items:[],total:0,page:1,pages:1}
         if (path === '/auth/me') body = { user:{id:owner,username:'fixture',display_name:'虚构经办',roles:[],permissions:['use.assistant','use.invoice_folder'],must_change_password:false},csrf_token:'fixture-only',alerts:[],version:'3.9-fixture'}
         else if (path === '/auth/notice') body = {ip:null,at:null}
+        else if (path === '/auth/announcements/next') body = null
+        else if (path === '/auth/release-notes') body = {user_id:owner,server_version:'3.9.1',items:[],pending_version:null}
         else if (path === '/invoice-folder/pending') body = {count:1,first_event_id:eventId}
         else if (path === '/invoice-folder/coverage') body = {live_allowed:false,ready:false,covered_from:null,covered_to:null,last_success_at:null,failure_count:0}
         else if (path === '/invoice-folder/risks/' + eventId) body = risk

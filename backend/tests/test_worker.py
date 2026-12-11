@@ -388,7 +388,8 @@ def test_default_worker_thread_groups(monkeypatch):
     monkeypatch.setattr(worker.threading, "Thread", Thread)
     worker.run_worker(None, stop)
     assert [t["args"][-1] for t in threads].count(("review",)) == 8
-    assert [t["args"][-1] for t in threads].count(("parse", "law_import", "bid", "invoice")) == 2
+    assert [t["args"][-1] for t in threads].count(("parse", "law_import", "bid")) == 2
+    assert [t["args"][-1] for t in threads].count(("invoice",)) == 1
     workers = [t for t in threads if t["name"].startswith("worker-parse-")]
     assert all(t["kwargs"]["bid_ocr"] is False for t in workers)
     assert [t["args"][-1] for t in threads if t["kwargs"]["bid_ocr"] is True] == [("bid",)]
@@ -396,7 +397,7 @@ def test_default_worker_thread_groups(monkeypatch):
     assert [t["args"][-1] for t in threads].count(("backup", "retention", "law_embed", "law_sync", "template_embed")) == 1
     assert [t['args'][-1] for t in threads].count(('transcribe',)) == 1
     assert [t['args'][-1] for t in threads].count(('translate',)) == 1
-    assert len({t["args"][1] for t in threads}) == 18
+    assert len({t["args"][1] for t in threads}) == 19
 
 
 def test_eight_reviews_with_gateway_sessions_and_heartbeats(handlers, db_sessionmaker, monkeypatch):

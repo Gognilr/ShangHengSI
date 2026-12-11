@@ -159,6 +159,7 @@ function createFileObj(opts) {
     // PDF source info for ocr_pdf_page command (zero IPC round-trip OCR).
     // Set when this fileObj represents a PDF page rendered via render_pdf_pages.
     _pdfPath: opts.pdfPath || '',
+    _pdfSourceName: opts.pdfSourceName || '',
     _pdfPageIdx: opts.pdfPageIdx != null ? opts.pdfPageIdx : -1,
     // Per-slot adjustment: scale & position within the layout slot
     slotScale: opts.slotScale || 1,        // 1.0 = default (contain-fit size)
@@ -1415,6 +1416,7 @@ function updateFileItem(fileObj) {
   }
   // 识别/提取完成后类型标记可能刚出现（如 _isTicket），重算该项筛选可见性
   items[idx].style.display = isFileHidden(f) ? 'none' : '';
+  scheduleInvoiceGroups();
 }
 
 /**
@@ -1535,7 +1537,7 @@ function buildPdfResults(pages, id, name, size, filePath) {
       size: size, type: 'pdf', previewUrl: pg.imageDataUrl,
       ow: pg.width || 0, oh: pg.height || 0,
       renderDpi: pg.renderDpi || PDF_RENDER_DPI,
-      pdfPath: filePath, pdfPageIdx: p
+      pdfPath: filePath, pdfPageIdx: p, pdfSourceName: name
     });
     // 加载批次标识：同一 PDF 在同一次加载中拆出的多页共享 id 前缀，
     // 用于把「单次加载的跨页单票」与「同一文件被拖入两次（真重复）」区分开
@@ -2313,6 +2315,7 @@ function runClarityAudit() {
 }
 
 function renderFileList() {
+  scheduleInvoiceGroups();
   updateDuplicateMarks();
   var list = document.getElementById('fileList');
   var scrollTop = list.scrollTop;
@@ -3119,9 +3122,9 @@ function updateAmountSummary() {
   var mode = S.amtMode || 'tax';
   var amtHtml = '';
   if (mode === 'tax') {
-    amtHtml = '<span class="amt-total">价税合计 \u00A5' + taxTotal.toFixed(2) + '</span>';
+    amtHtml = '<span class="amt-total"><span class="amt-title">价税合计</span> <span class="amt-amount">\u00A5' + taxTotal.toFixed(2) + '</span></span>';
   } else if (mode === 'notax') {
-    amtHtml = '<span class="amt-total">不含税 \u00A5' + noTaxTotal.toFixed(2) + '</span>';
+    amtHtml = '<span class="amt-total"><span class="amt-title">不含税</span> <span class="amt-amount">\u00A5' + noTaxTotal.toFixed(2) + '</span></span>';
   } else {
     var detailLines = '<span>含税 \u00A5' + taxTotal.toFixed(2) + '</span>';
     if (taxAmtTotal > 0) {
@@ -3129,7 +3132,7 @@ function updateAmountSummary() {
     } else {
       detailLines += '<span style="font-size:11px;color:var(--text-muted);font-weight:400">不含税 \u00A5' + noTaxTotal.toFixed(2) + '</span>';
     }
-    amtHtml = '<span class="amt-total" style="font-size:12px;display:flex;flex-direction:column;align-items:flex-end;gap:1px">' + detailLines + '</span>';
+    amtHtml = '<span class="amt-total" style="font-size:12px;display:flex;flex-direction:column;align-items:flex-start;gap:1px">' + detailLines + '</span>';
   }
   var sellerNames = [];
   checked.forEach(function(f) {
@@ -3138,7 +3141,7 @@ function updateAmountSummary() {
   var sellerHtml = sellerNames.length > 0
     ? '<span class="amt-sellers">' + sellerNames.length + ' 个销售方</span>'
     : '';
-  textEl.innerHTML = countHtml + amtHtml + sellerHtml;
+  textEl.innerHTML = amtHtml + countHtml + sellerHtml;
 }
 
 // Invoice modal
@@ -3958,7 +3961,7 @@ function applyCustomLayout() {
   saveSettings();
   updatePreview();
 }
-// 渲染顶部工具栏快捷排版按钮（可插拔，数量受 quickLayoutMax 限制）
+// 渲染预览底部快捷排版按钮（可插拔，数量受 quickLayoutMax 限制）
 function renderQuickLayoutBar() {
   var bar = document.getElementById('quickLayoutBar');
   if (!bar) return;
@@ -4087,11 +4090,12 @@ var parametersPane = document.getElementById('parameters');
 function setParametersOpen(show, focusOnOpen) {
   var toggle = document.getElementById('paramsToggle');
   var wasOpen = !parametersPane.hidden;
+  var hadPanelFocus = parametersPane.contains(document.activeElement);
   parametersPane.hidden = !show;
   parametersPane.parentElement.classList.toggle('parameters-open', show);
   toggle.setAttribute('aria-expanded', String(show));
   if (show && !wasOpen && focusOnOpen) document.getElementById('paramsClose').focus();
-  if (!show && wasOpen) toggle.focus();
+  if (!show && wasOpen && (focusOnOpen || hadPanelFocus)) toggle.focus();
 }
 
 function toggleParameters(open) {
@@ -4582,6 +4586,7 @@ function saveSettings() {
   try { localStorage.setItem('ticketchan-settings', JSON.stringify(collectSettings())); } catch(e) {}
 }
 function updatePreview() {
+  scheduleInvoiceGroups();
   if (_saveTimer) clearTimeout(_saveTimer);
   _saveTimer = setTimeout(saveSettings, 500);
   var files = getActiveFiles();

@@ -692,3 +692,18 @@ def test_app_watermark_text_dropped_at_parse():
     from app.parsing.model import is_app_watermark
     assert all(map(is_app_watermark, ["3亿人都在用的扫描App", "CS 扫描全能王", "由 扫描全能王 扫描创建"]))
     assert not is_app_watermark("本合同扫描件由扫描全能王生成，以原件为准。")
+
+def test_old_fragment_read_as_unverified_without_hiding_proven_difference():
+    from app.bid.results import _project_legacy_uppercase
+    def issue(bid, basis=None):
+        row={"label":"位置", "value":"大写金额“拾”= 10.00，相邻的小写金额 12,300.00", "places":{bid:[{"loc":"F1-PG2-B3"}]}}
+        if basis: row["comparison_basis"]=basis
+        return dict(type="uppercase", source="local", bidder_ids=[bid], rows=[row], title="旧标题", level="general")
+    def cell(bid):
+        return dict(source="local", verdict="no", bidder_id=bid, reason="1 处大写与小写金额不一致")
+    view={"items":[issue("a"),issue("b"),issue("b","complete")],"cells":[cell("a"),cell("b")]}
+    _project_legacy_uppercase(view)
+    assert [r["level"] for r in view["items"]] == ["hint","hint","general"]
+    assert [c["verdict"] for c in view["cells"]] == ["unclear","no"]
+    assert view["items"][0]["rows"][0]["places"]["a"][0]["loc"] == "F1-PG2-B3"
+    assert "10.00" not in view["items"][0]["rows"][0]["value"]

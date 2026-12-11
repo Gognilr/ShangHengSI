@@ -58,6 +58,8 @@ class BlockReason:
     # 对照表 / 词条命中的区间边界可确认：可直接按 [position, end) 自动替换。宽松命中（长数字嵌在更长的数字串里、
     # 紧凑比对跨行或贴着字母数字、只覆盖某个原字符归一化展开的一部分）照常拦截，但不自动改写正文（V35-B-02）
     exact: bool = field(default=True, compare=False)
+    # 仅规则集合和随机行编号，不携带词、词摘要、其他任务或记录人。
+    rule_refs: tuple[str, ...] = field(default=(), compare=False)
 
 
 @dataclass
@@ -66,6 +68,8 @@ class RecheckContext:
     terms: list[str] = field(default_factory=list)
     placeholders: list[str] = field(default_factory=list)  # 本任务对照表中的代号原文（Q-134 ②）
     kept: list[str] = field(default_factory=list)  # 本任务用户明确保留 / 撤销的原文，只豁免重扫（V31Q-51）
+
+    term_refs: dict[str, tuple[str, ...]] = field(default_factory=dict, repr=False)
 
     def __repr__(self) -> str:  # 防止真实值被意外打印进日志
         return f"RecheckContext(real_values={len(self.real_values)}, terms={len(self.terms)})"
@@ -184,7 +188,7 @@ _INVISIBLE_TAG = re.compile('[\U000E0000-\U000E007F]')
 
 
 def recheck(text: str, *, real_values: Iterable[str], terms: Iterable[str], kept: Iterable[str] = (),
-            placeholders: Iterable[str] = ()) -> list[BlockReason]:
+            placeholders: Iterable[str] = (), term_refs: dict[str, tuple[str, ...]] | None = None) -> list[BlockReason]:
     """返回全部拦截原因（按位置排序、去重）；空列表表示可以发送。
 
     placeholders 为本任务对照表中的代号原文：比对真实值、词条前先遮盖（只遮盖这些确切的代号，默认不遮盖）。"""
@@ -193,12 +197,12 @@ def recheck(text: str, *, real_values: Iterable[str], terms: Iterable[str], kept
     normalized = _normalized(text, False)
     preserving = _normalized(text, True)
     reasons = _value_reasons(text, normalized, preserving, codes, [
-        (c, v) for c, vs in (('MAP', real_values), ('TERM', terms)) for v in dict.fromkeys(vs)])
+        (c, v) for c, vs in (('MAP', real_values), ('TERM', terms)) for v in dict.fromkeys(vs)], term_refs=term_refs)
     reasons.update(_allowed(_rescan_hits(text, preserving, _contextual(text, preserving), codes), kept_keys))
     return sorted(reasons, key=lambda r: (r.position, r.category))
 
 
-def _value_reasons(text, normalized, preserving, codes, values, normalized_codes=None) -> set[BlockReason]:
+def _value_reasons(text, normalized, preserving, codes, values, normalized_codes=None, *, term_refs=None) -> set[BlockReason]:
     """不可见字符，以及对照表真实值 / 词条的命中。end 为原文中的终点；同一位置同类多个值命中时优先取边界可确认的、
     其中最长的。片段闭合与脱敏闭环只按 exact 的区间替换，不必再扫一遍（V35-B-02）。"""
     reasons = {BlockReason('INVISIBLE', m.start(), m.end()) for m in _INVISIBLE_TAG.finditer(text)}
@@ -209,12 +213,16 @@ def _value_reasons(text, normalized, preserving, codes, values, normalized_codes
         preserving_masked = _mask_placeholders(preserving.text, upper)
         original_masked = _mask_placeholders(text, codes)
         ends: dict[tuple[str, int], tuple[bool, int]] = {}
+        refs: dict[tuple[str, int], set[str]] = {}
         for category, value in values:
             for start, end, exact in _match_spans(value, original_masked, normalized, masked, preserving,
                                                   preserving_masked):
+                if category == 'TERM' and term_refs and value in term_refs:
+                    refs.setdefault((category, start), set()).update(term_refs[value])
                 if ends.get((category, start), (False, -1)) < (exact, end):
                     ends[(category, start)] = (exact, end)
-        reasons.update(BlockReason(category, start, end, exact) for (category, start), (exact, end) in ends.items())
+        reasons.update(BlockReason(category, start, end, exact, tuple(sorted(refs.get((category, start), ()))))
+                       for (category, start), (exact, end) in ends.items())
     return reasons
 
 
@@ -512,6 +520,12 @@ def recheck_context(db: Session, task_id: uuid.UUID | None) -> RecheckContext:
 
     values = load_real_values(db, task_id) if task_id is not None else []
     codes = load_placeholders(db, task_id) if task_id is not None else []
-    rows = db.scalars(select(RedactionTerm.term_enc).where(RedactionTerm.enabled.is_(True)))
-    return RecheckContext(real_values=values, terms=[crypto.decrypt_text(blob) for blob in rows], placeholders=codes,
+    rows = db.execute(select(RedactionTerm.id, RedactionTerm.kind, RedactionTerm.term_enc)
+                      .where(RedactionTerm.enabled.is_(True)))
+    refs = {}
+    for tid, kind, blob in rows:
+        term = crypto.decrypt_text(blob)
+        source = '已记住的名称' if kind == 'learned' else '自定义敏感词'
+        refs.setdefault(term, []).append(f'{source} #{tid}')
+    return RecheckContext(real_values=values, terms=list(refs), term_refs={k: tuple(v) for k, v in refs.items()}, placeholders=codes,
                           kept=load_kept_values(db, task_id) if task_id is not None else [])

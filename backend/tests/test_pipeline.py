@@ -604,27 +604,22 @@ def test_learn_confirmed_names_and_second_task(db_sessionmaker, text_task):
     with db_sessionmaker() as db:
         rows = db.scalars(select(RedactionTerm).where(RedactionTerm.kind == "learned")).all()
         got = {(crypto.decrypt_text(r.term_enc), r.category, str(task.owner_id) in r.our_party_user_ids) for r in rows}
-        assert got == {("星河虚构进出口有限公司", "ORG", True), ("Orion Fictive Trading LLC", "ORG", False),
-                       ("Bluefin Example", "ORG", False), ("王示例", "PERSON", False)}
+        assert got == {("星河虚构进出口有限公司", "ORG", True), ("Orion Fictive Trading LLC", "ORG", False)}
+        assert "Bluefin Example" in engine.load_real_values(db, task.id)
+        assert "王示例" in engine.load_real_values(db, task.id)
         assert all(r.term_hash == engine.term_hash(crypto.decrypt_text(r.term_enc)) for r in rows)
-        assert all(b"Bluefin" not in r.term_enc for r in rows)
         assert {r.hit_count for r in rows} == {0}
-    # 第二个任务：已记住的名称自动替换，命中计数只在解析时增加，第二步重算不计数（Q-73 ④）
-    second = text_task("BLUEFIN EXAMPLE 与王示例来函，抄送 Orion Fictive Trading LLC。")
+    # 签约方按原契约跨任务保护；手工公司、人名保留本任务而不成为全局词。
+    second = text_task("抄送 Orion Fictive Trading LLC。")
     with db_sessionmaker() as db:
-        out = outbound(db, second.id)
-        assert "bluefin" not in out.casefold() and "王示例" not in out and "Orion" not in out
-        items = db.scalars(select(RedactionItem).where(RedactionItem.task_id == second.id)).all()
-        assert {i.detected_by for i in items} == {"term"}
-        hits = {crypto.decrypt_text(r.term_enc): (r.hit_count, r.last_hit_at is not None)
-                for r in db.scalars(select(RedactionTerm))}
-        assert hits["Bluefin Example"] == (1, True) and hits["王示例"] == (1, True)
-        assert hits["星河虚构进出口有限公司"] == (0, False)
+        assert "Orion" not in outbound(db, second.id)
+        hits = {crypto.decrypt_text(r.term_enc): r.hit_count for r in db.scalars(select(RedactionTerm))}
+        assert hits == {"星河虚构进出口有限公司": 0, "Orion Fictive Trading LLC": 1}
         engine.apply_party_changes(db, db.get(Task, second.id), [])
         db.commit()
     with db_sessionmaker() as db:
         assert db.scalar(select(RedactionTerm.hit_count).where(
-            RedactionTerm.term_hash == engine.term_hash("Bluefin Example"))) == 1
+            RedactionTerm.term_hash == engine.term_hash("Orion Fictive Trading LLC"))) == 1
     # 本人我方记忆只升不降：后续未选为我方不清除既有本人选择。
     third = text_task("买方：Orion Fictive Trading LLC", stance="purchase")
     with db_sessionmaker() as db:

@@ -263,12 +263,33 @@ def test_uppercase_pdf_amount_continues_on_next_line():
     second = CheckNode("F1-PG1-B2", tail, 1, None)
     assert not check_uppercase([CheckNode(first.loc, head + "\n" + tail, 1, None)])
     assert not check_uppercase([first, second])
+    padded = CheckNode(first.loc, "响应报价（大写） _贰万伍仟叁佰贰_", 1, None)
+    [match] = check_uppercase([padded, CheckNode(second.loc, "_拾元整（￥_25330_）", 1, None)])
+    assert match.code == "L-04" and "25,320.00" in match.detail and match.locs == [second.loc, first.loc]
 
     wrong = CheckNode(second.loc, "拾元整（￥25330）", 1, None)
     [result] = check_uppercase([first, wrong])
     assert result.unsure == "L-04" and "25,320.00" in result.detail
     assert result.locs == [second.loc, first.loc]
-    assert check_uppercase([first, CheckNode("F1-PG2-B1", tail, 1, None)])[0].code == "L-04"
+    [fragment] = check_uppercase([first, CheckNode("F1-PG2-B1", tail, 1, None)])
+    assert fragment.incomplete and fragment.locs == ["F1-PG2-B1"]
+    assert "10.00" not in fragment.detail
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("拾元整（￥12080）的报价总价", "fragment"), ("拾整（￥_12080_）的报价总价", "fragment"),
+    ("大写：拾元整（￥11）", "difference"), ("人民币壹拾元整（￥10）", "equal"),
+])
+def test_bid_uppercase_requires_complete_amount(text, expected):
+    from app.checks.amounts import check_uppercase
+    result = check_uppercase([CheckNode("F1-PG2-B2", text, 1, None)])
+    if expected == "equal":
+        assert not result
+    elif expected == "difference":
+        assert len(result) == 1 and result[0].code == "L-04" and not result[0].unsure
+    else:
+        assert len(result) == 1 and result[0].incomplete and result[0].unsure == "L-04"
+        assert "10.00" not in result[0].detail
 
 
 def test_formula_warning_for_all_xlsx_parsed_formats():

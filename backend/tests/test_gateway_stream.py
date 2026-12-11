@@ -92,6 +92,31 @@ def test_t49_8_blocked_before_transport(env, db_sessionmaker, monkeypatch):
     assert requests == []
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_company_rule_receipt_has_only_opaque_rule_reference(env, db_sessionmaker, monkeypatch, stream):
+    from app.db.models import RedactionTerm
+    from app.redaction.engine import term_hash
+    from app.security import crypto
+    requests = transport(monkeypatch)
+    with db_sessionmaker() as db:
+        word = '虚构云帆代号'
+        row = RedactionTerm(kind='custom', category='CUSTOM', term_hash=term_hash(word),
+                            term_enc=crypto.encrypt_text(word), enabled=True)
+        db.add(row)
+        db.commit()
+        kwargs = dict(model_id=1, purpose='assist', messages=[{'role':'user','content':'条款：' + word}])
+        with pytest.raises(gateway.GatewayError) as caught:
+            if stream:
+                gateway.stream_model(db, on_delta=lambda _: None, **kwargs)
+            else:
+                gateway.call_model(db, **kwargs)
+        assert caught.value.code == 'BLOCKED' and not requests
+        summary = gateway.describe_reasons(caught.value.reasons)
+        assert f'自定义敏感词 #{row.id}' in summary and word not in summary
+        call = db.scalar(select(LlmCall))
+        assert call.status == 'blocked' and call.request_text is None and word not in call.block_reason
+
+
 def test_bad_response_and_total_time_limit(env, db_sessionmaker, monkeypatch):
     monkeypatch.setattr(gateway, "TRANSPORT", httpx.MockTransport(lambda request: httpx.Response(200, content=b'data: invalid\n\n')))
     with db_sessionmaker() as db:

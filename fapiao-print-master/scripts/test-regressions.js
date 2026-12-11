@@ -66,71 +66,235 @@ async function run() {
 
   if (process.argv.includes('--groups')) {
     const result = await evaluate(async () => {
-      const file = (name, type, w, h) => createFileObj({
-        id: name, name, type, ow: w, oh: h, renderDpi: 254,
-        previewUrl: 'data:image/png;base64,' + btoa(name)
-      });
-      const a = file('a4-one', 'pdf', 2100, 2970);
-      const v = file('voucher', 'pdf', 2100, 1400);
-      const b = file('a4-two', 'pdf', 2100, 2970);
-      const img = file('estimate', 'image', 2100, 1400);
-      S.files = [a, v, b, img];
-      const submits = [];
+      const el = id => document.getElementById(id);
+      const host = el('autoGroupWorkspace');
+      const sidebar = el('autoGroupSidebar');
+      const rows = () => Array.from(sidebar.querySelectorAll('.auto-invoice-item'), row => row.textContent);
+      const control = id => host.querySelector('[data-focus="' + id + '"]') ||
+        sidebar.querySelector('[data-focus="' + id + '"]');
+      const call = id => control(id).click();
+      const paper = value => {
+        const control = host.querySelector('select[data-focus="paper"]');
+        control.value = value; control.dispatchEvent(new Event('change'));
+      };
+      const clickOutput = key => el('groupActions').querySelector('[data-output-focus="' + key + '"]').click();
+      const outputReady = async () => {
+        for (let i = 0; i < 30 && groupView?.busy; i++) await nextFrame();
+      };
+      const sample = (w, h, text) => {
+        const canvas = document.createElement('canvas');
+        canvas.width = w; canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h);
+        ctx.fillStyle = '#284036'; ctx.font = '16px sans-serif'; ctx.fillText(text, 15, 32);
+        ctx.strokeStyle = '#526b61'; ctx.strokeRect(13, 50, w - 26, h - 64);
+        for (let y = 73; y < h - 20; y += 20) {
+          ctx.beginPath(); ctx.moveTo(13, y); ctx.lineTo(w - 13, y); ctx.stroke();
+        }
+        return canvas.toDataURL();
+      };
+      const files = [
+        { path: '虚构目录一/票据.pdf', name: '票据.pdf', ext: 'pdf', dims: [[210, 297], [210, 297]] },
+        { path: '虚构目录二/票据.pdf', name: '票据.pdf', ext: 'pdf', dims: [[210, 297]] },
+        { path: '旋转来源.pdf', name: '旋转来源.pdf', ext: 'pdf', dims: [[297, 210]] },
+        { path: '标准凭证.pdf', name: '标准凭证.pdf', ext: 'pdf', dims: [[210, 140], [215, 139], [240, 140]] },
+        { path: '扫描.png', name: '扫描.png', ext: 'png', dataUrl: sample(210, 140, '虚构扫描'), origW: 2100, origH: 1400 }
+      ];
+      for (const f of files) if (f.dims) {
+        f.pages = f.dims.map(([w, h], i) => ({width: w * 10, height: h * 10,
+          renderDpi: 254, imageDataUrl: sample(w, h, '虚构票据 ' + f.name + ' 第' + (i + 1) + '页')}));
+      }
+      const submitted = [];
       const exports = [];
-      let fail = true;
+      let failure = true;
+      let cancelSave = true;
       isTauri = true;
       invoke = async (command, args) => {
-        if (command === 'get_printers') return [{name: '虚构设备', is_default: true}];
-        if (command === 'plugin:dialog|save') return 'sample.pdf';
-        if (args.action === 'save') { exports.push(args); return {saved: true}; }
-        if (args.action === 'preview') return {image: 'data:image/png;base64,AAAA'};
-        submits.push([args.request.settings.paperW, args.request.settings.paperH, args.copies,
-          args.request.pages.length, args.printerName, args.forceCustom]);
-        if (fail) { fail = false; throw Error('驱动未采用纸型，请核对设置或保存本组 PDF'); }
-        return {submitted: true};
+        if (command === 'open_invoice_files') return files;
+        if (command === 'render_pdf_pages') return files.find(f => f.path === args.pdfPath).pages;
+        if (command === 'extract_pdf_texts') return {};
+        if (command === 'get_printers') return [{name: '虚构打印设备', is_default: true}];
+        if (command === 'plugin:dialog|save') return cancelSave ? null : 'synthetic-output.pdf';
+        if (command === 'invoice_group_output') {
+          const [w, h] = [args.request.settings.paperW, args.request.settings.paperH];
+          if (args.action === 'save') { exports.push([w, h, args.request.pages.length]); return {saved: true}; }
+          if (args.action === 'preview') return {image: sample(w, h, '虚构排版')};
+          const slots = args.request.pages.map(page => page.slots.map(slot => slot.rotation));
+          submitted.push([w, h, args.request.pages.length, args.forceCustom, slots]);
+          if (failure) { failure = false; throw Error('驱动未采用纸型，请核对设置或保存本组 PDF'); }
+          return {submitted: true};
+        }
+        throw Error('未预期的桥接调用：' + command);
       };
-      await openGroupPrint();
-      const status = () => document.getElementById('groupStatus').textContent;
-      const actions = () => document.getElementById('groupActions').textContent;
-      const blockedUnknown = status().includes('1 项') &&
-        document.querySelector('#groupActions .btn-primary').disabled;
-      await submitPaperGroup(false);
-      changeGroupPaper(3, 'voucher');
-      changeGroupCopies('voucher', 2);
-      changeFirstPaper('voucher');
-      const plan = preparePaperGroups(groupView);
-      const order = plan.groups.map(g => g.files.map(f => f.name));
-      const imageScale = plan.groups[0].settings.fitMode;
-      await submitPaperGroup(false);
-      const rejectedDoesNotAdvance = groupView.job.index === 0 && !groupView.job.awaiting &&
-        status().includes('驱动未采用') && !actions().includes('已换好纸');
-      await savePaperGroup();
-      await submitPaperGroup(false);
-      const waitBeforeNext = groupView.job.awaiting && !actions().includes('已换好纸');
-      await submitPaperGroup(false);
-      changeGroupCopies('voucher', 9);
-      pausePaperGroups(true);
-      await submitPaperGroup(true);
-      pausePaperGroups(false);
-      await submitPaperGroup(true);
-      confirmPaperGroup();
-      const needsChange = actions().includes('已换好纸，打印A4组');
-      await submitPaperGroup(false);
-      confirmPaperGroup();
-      const done = status().includes('均已确认出纸');
-      closeGroupPrint();
-      return { blockedUnknown, order, imageScale, rejectedDoesNotAdvance, waitBeforeNext, needsChange, done,
-        submits, exported: exports.map(e => [e.request.settings.paperW,e.request.settings.paperH,e.request.pages.length]) };
+      // 使用 Windows 导入公共入口，不预先写入 S.files 或打开打印对话框。
+      await addPaths(files.map(f => f.path));
+      await nextFrame();
+      const automatic = !host.hidden && !el('groupPrintDialog').open && submitted.length === 0;
+      const tabs = () => [...host.querySelectorAll('nav button')].map(b => b.textContent);
+      const initialTabs = tabs();
+      const sidebarBounds = sidebar.getBoundingClientRect();
+      const previewBounds = host.querySelector('figure').getBoundingClientRect();
+      const headerBounds = host.querySelector('header').getBoundingClientRect();
+      const tabsBounds = host.querySelector('nav').getBoundingClientRect();
+      const printBounds = control('print').getBoundingClientRect();
+      const labelBounds = host.querySelector('label[for="autoOutputPaper"]').getBoundingClientRect();
+      const paperBounds = control('paper').getBoundingClientRect();
+      const pdfBounds = control('pdf').getBoundingClientRect();
+      const centerY = box => box.top + box.height / 2;
+      const alignedPaperActions = labelBounds.right <= paperBounds.left &&
+        [labelBounds, paperBounds, pdfBounds].every(box => Math.abs(centerY(box) - centerY(printBounds)) < 2);
+      const singleList = el('autoInvoiceRows').closest('aside') !== null &&
+        getComputedStyle(el('panel-files')).display === 'none' && !host.querySelector('.auto-invoice-item');
+      const previewDominates = sidebarBounds.width <= 240 && previewBounds.width >= 740 &&
+        Math.abs(tabsBounds.top - printBounds.top) < 8 && headerBounds.bottom <= previewBounds.top;
+      call('group-pending');
+      const unknown = rows().length === 1 && rows()[0].includes('版式尺寸无法确认') &&
+        !host.querySelector('[data-focus="print"]');
+      call('group-a4');
+      const invoice = S.files[0];
+      Object.assign(invoice, {sellerName: '虚构开票方', amountTax: 120.5, invoiceNo: '12345678901234567890',
+        invoiceType: '普通发票', _multiPageInvoice: {pageNo: 1, total: 2, isSummary: true}});
+      S.files[1]._multiPageInvoice = {pageNo: 2, total: 2, isSummary: false};
+      updateFileItem(invoice);
+      await nextFrame();
+      const listing = rows();
+      const identifiable = listing.length === 3 && listing[0].includes('虚构开票方 · 价税合计 ¥120.50 · 尾号 7890') &&
+        listing[1].includes('续页') && !listing[1].includes('¥') &&
+        !sidebar.textContent.includes('12345678901234567890') && !sidebar.textContent.includes('虚构目录');
+      call('file-2');
+      const previewExact = host.querySelector('figure img').getAttribute('src') === S.files[2].previewUrl &&
+        host.querySelector('figcaption').textContent.includes('本批 #3');
+      paper('a5');
+      const independent = el('paperSize').value === 'A4' && invoice.ow === 2100 && invoice.oh === 2970 &&
+        host.querySelector('select[data-focus="paper"]').value === 'a5';
+      call('print'); await outputReady();
+      const beforeSubmit = submitted.length === 0 && groupView.print.files.length === 3 &&
+        groupView.paper === 'a5';
+      clickOutput('submit'); await outputReady();
+      const rejected = !groupView.submitted && !invoice._printed &&
+        el('groupStatus').textContent.includes('驱动未采用');
+      clickOutput('save'); await outputReady();
+      const cancelledSave = exports.length === 0;
+      cancelSave = false;
+      clickOutput('save'); await outputReady();
+      clickOutput('submit'); await outputReady();
+      const queuedOnly = !invoice._printed && el('groupStatus').textContent.includes('尚未确认出纸');
+      clickOutput('back');
+      const trackingSeen = !el('groupPrintDialog').open && host.querySelector('[data-focus="paper"]').disabled &&
+        host.querySelector('[data-focus="print"]').textContent.includes('查看提交状态');
+      call('print'); await outputReady();
+      const noDoubleSubmit = groupView.submitted && submitted.length === 2 &&
+        !el('groupActions').querySelector('[data-output-focus="submit"]');
+      clickOutput('confirmed'); await nextFrame();
+      const markedOnlyGroup = S.files.slice(0, 3).every(f => f._printed) && !S.files[3]._printed;
+      call('group-a4-landscape');
+      const overrideIsolated = host.querySelector('select[data-focus="paper"]').value === 'a4-landscape';
+      call('print'); await outputReady();
+      const changePrompt = el('groupStatus').textContent.includes('请先确认已换纸');
+      clickOutput('submit'); await outputReady();
+      const landscapeRotation = groupView.print.pages[0].slots[0].rotation;
+      clickOutput('confirmed'); await nextFrame();
+      call('group-pending');
+      const override = control('resolve-7');
+      override.value = 'voucher'; override.dispatchEvent(new Event('change'));
+      const resolved = !tabs().some(t => t.includes('待确认')) && rows().length === 4;
+      call('print'); await outputReady();
+      clickOutput('submit'); await outputReady();
+      clickOutput('confirmed'); await nextFrame();
+      el('groupPrintBtn').click();
+      const manual = host.hidden && sidebar.hidden && !el('printBtn').hidden && getComputedStyle(el('panel-files')).display !== 'none';
+      const manualPreview = (el('previewPages').querySelector('.preview-container')?.getBoundingClientRect().width || 0) > 0;
+      const footerBar = el('quickLayoutBar');
+      const footerPreset = [...footerBar.querySelectorAll('button[data-cols]')].find(b => b.dataset.cols !== '1' || b.dataset.rows !== '1');
+      footerPreset.click();
+      const footerLayout = footerBar.closest('#workspaceFooter') !== null &&
+        !document.querySelector('.toolbar').contains(footerBar) &&
+        S.layout.cols === Number(footerPreset.dataset.cols) && S.layout.rows === Number(footerPreset.dataset.rows);
+      const centerYFooter = node => { const box = node.getBoundingClientRect(); return box.top + box.height / 2; };
+      const amountCenter = Math.abs(centerYFooter(el('amountSummary')) - centerYFooter(el('amountSummaryText'))) <= 1;
+      el('groupPrintBtn').click();
+      const noAutoLayoutOverride = footerBar.getClientRects().length === 0;
+      S.feat.reimburse = true; updatePreview(); await nextFrame();
+      const specialKept = host.hidden && !el('printBtn').hidden;
+      S.feat.reimburse = false; updatePreview(); await nextFrame();
+      const boundary = suggestedGroupPaper(createFileObj({type: 'pdf', ow: 2120, oh: 2970, renderDpi: 254})) === '';
+      return {automatic, initialTabs, singleList, previewDominates, alignedPaperActions, unknown, identifiable, previewExact, independent, beforeSubmit, rejected,
+        cancelledSave, queuedOnly, trackingSeen, noDoubleSubmit, markedOnlyGroup, overrideIsolated, changePrompt, landscapeRotation, resolved, manual,
+        specialKept, manualPreview, footerLayout, amountCenter, noAutoLayoutOverride, boundary, submitted, exports};
     });
-    equal(result, { blockedUnknown: true, order: [['voucher','estimate'],['a4-one','a4-two']],
-      imageScale: 'shrink', rejectedDoesNotAdvance: true, waitBeforeNext: true, needsChange: true, done: true,
-      submits: [[240,140,2,2,'虚构设备',true],[240,140,2,2,'虚构设备',true],[240,140,2,2,'虚构设备',true],[210,297,1,2,'虚构设备',false]],
-      exported: [[240,140,2]]
-    }, '分组顺序、驱动拒绝、首组重打和换纸确认');
-    await cdp('Browser.close');
-    console.log('PASS: ' + checks + ' paper group flow');
+    equal(result.automatic, true, '导入成功后自动展示分组，不提交打印');
+    equal(result.initialTabs, ['A4 纵向 3', 'A4 横向 1', '凭证纸 3', '待确认 1'], '页面识别五种尺寸并单列未知图片');
+    equal([result.singleList, result.previewDominates], [true, true], '整页仅一份可见票据清单、分组头与打印同排且预览占主区域');
+    equal(result.alignedPaperActions, true, '输出纸型标签在下拉左侧，与另存和打印按钮垂直居中对齐');
+    equal([result.unknown, result.identifiable, result.previewExact], [true, true, true], '待确认未猜纸型、同名多页按票定位及最小显示');
+    equal([result.independent, result.beforeSubmit, result.overrideIsolated], [true, true, true], '本组纸型、票面和其他分组互不影响');
+    equal([result.rejected, result.cancelledSave, result.queuedOnly, result.trackingSeen, result.noDoubleSubmit,
+      result.markedOnlyGroup], [true, true, true, true, true, true], '拒绝、取消、排队、保留跟踪和实际出纸状态分开');
+    equal([result.changePrompt, result.landscapeRotation, result.resolved, result.boundary], [true, 0, true, true],
+      '换纸提示、源页不重复旋转、人工放入凭证组、非标尺寸待确认');
+    equal([result.manual, result.manualPreview, result.specialKept], [true, true, true], '保留手工和报销单入口，返回手动排版时票面正常显示');
+    equal([result.footerLayout, result.amountCenter, result.noAutoLayoutOverride], [true, true, true], '手动快捷排版移到底部、金额上下居中、自动分组不影响纸内排版');
+    equal([result.submitted, result.exports], [
+      [[148,210,3,false,[[0],[0],[0]]], [148,210,3,false,[[0],[0],[0]]], [297,210,1,false,[[0]]],
+        [240,140,4,true,[[0],[0],[0],[0]]]], [[148,210,3]]
+    ], '每组独立纸型提交；凭证走自定义尺寸；另存和提交不夹带其他组');
+    if (process.env.INVOICE_TEST_EVIDENCE) {
+      const evidence = process.env.INVOICE_TEST_EVIDENCE;
+      fs.mkdirSync(evidence, {recursive: true});
+      const capture = async name => {
+        await delay(310); // 等弹窗动效完成后再记录，避免把过渡透明度当作界面问题。
+        await evaluate(async () => { hideToast(); await nextFrame(); });
+        const png = await cdp('Page.captureScreenshot', {format:'png', captureBeyondViewport:false});
+        fs.writeFileSync(path.join(evidence, name + '.png'), Buffer.from(png.data, 'base64'));
+      };
+      await evaluate(() => {
+        invoicePaperOverrides.delete(S.files[7]);
+        S.files.forEach(f => { delete f._printed; });
+        selectInvoiceGroup('a4');
+      });
+      await capture('invoice-auto-groups');
+      await evaluate(() => selectInvoiceGroup('pending'));
+      await capture('invoice-auto-groups-pending');
+      await evaluate(() => document.getElementById('groupPrintBtn').click());
+      await capture('invoice-manual-footer');
+      await evaluate(() => openSummaryModal());
+      await capture('invoice-summary-dialog');
+      await evaluate(() => {
+        closeSummaryModal();
+        document.getElementById('groupPrintBtn').click();
+        selectInvoiceGroup('a4');
+        document.getElementById('themeMode').value = 'dark';
+        applyTheme();
+      });
+      await cdp('Emulation.setDeviceMetricsOverride', { width: 960, height: 600, deviceScaleFactor: 1, mobile: false });
+      await capture('invoice-dark-960');
+      await evaluate(() => openGroupOutput('print'));
+      await capture('invoice-group-confirm-dark-960');
+      await evaluate(() => closeGroupPrint());
+      await cdp('Emulation.setDeviceMetricsOverride', { width: 640, height: 600, deviceScaleFactor: 1, mobile: false });
+      await capture('invoice-dark-640');
+      await evaluate(() => {
+        document.getElementById('themeMode').value = 'light';
+        applyTheme();
+      });
+    }
+    await cdp('Emulation.setDeviceMetricsOverride', { width: 960, height: 600, deviceScaleFactor: 1, mobile: false });
+    equal(await evaluate(async () => {
+      selectInvoiceGroup('a4');
+      await nextFrame();
+      const host = document.getElementById('autoGroupWorkspace');
+      const list = document.getElementById('autoGroupSidebar');
+      const frame = host.querySelector('figure');
+      return list.getBoundingClientRect().width <= 220 && frame.getBoundingClientRect().width >= 680 &&
+        host.scrollWidth <= host.clientWidth + 1 && host.querySelector('[data-focus="print"]').getBoundingClientRect().height > 0;
+    }), true, '窄窗口仍保留大预览，纸张和打印操作无横向溢出');
+    // 浏览器关停可能先于 CDP 回执；先记录断言完成，再由 finally 清理本次进程和临时目录。
+    console.log('PASS: ' + checks + ' invoice auto-group checks');
     return;
   }
+
+  // 既有用例验证的是手工排版、文件位次和对应快捷键。
+  await evaluate(() => { manualInvoiceLayout = true; });
 
   if (process.argv.includes('--papers')) {
     const result = await evaluate(async () => {

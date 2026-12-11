@@ -149,6 +149,8 @@ def handle_assist(db: Session, payload: dict) -> None:
             row.status, row.error_code = "failed", exc.code
             if isinstance(exc, AppError) and exc.code.startswith('DISCUSSION_'):
                 row.extras = {**row.extras, 'discussion_error': exc.message}
+            if isinstance(exc, gateway.GatewayError) and exc.code == 'BLOCKED' and exc.reasons:
+                row.extras = {**row.extras, 'outbound_error': '本次请求被发送前复检拦截：' + gateway.describe_reasons(exc.reasons)}
             if compare_tokens is not None:
                 row.tokens_in, row.tokens_out = compare_tokens
             db.commit()
