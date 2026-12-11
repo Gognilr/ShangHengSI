@@ -642,7 +642,11 @@ def test_t08_manually_added_company_stays_in_first_task(db_sessionmaker, alice, 
         assert "青松示例贸易" not in recheck_context(db, second.id).terms
 
 
-def test_task_user_cannot_create_company_word(alice, ready_task, db_sessionmaker):
+def test_task_user_cannot_create_company_word(alice, ready_task, db_sessionmaker, monkeypatch):
+    from app.redaction import ner
+
+    # This synthetic fixture exercises permissions/export, not the NER model.
+    monkeypatch.setattr(ner, "recognize", lambda _text: [])
     user, c, headers = alice
     task = ready_task(user, user_note="虚构标记用于本次提交")
     response = c.post(url(task, 'redaction/manual'), headers=headers,

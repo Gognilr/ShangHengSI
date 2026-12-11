@@ -468,7 +468,11 @@ def test_adopted_draft_only_applies_reviewed_set_to_new_file(rev_case, login, db
     assert generate("clean", keys[:-1], fresh, skip=True).json()["code"] == "DRAFT_CHANGED"
 
 
-def test_one_clean_copy_contains_ten_adoptions(make_user, db_sessionmaker, ready_task, login, tmp_path):
+def test_one_clean_copy_contains_ten_adoptions(make_user, db_sessionmaker, ready_task, login, tmp_path, monkeypatch):
+    from app.redaction import ner
+
+    # This synthetic fixture exercises permissions/export, not the NER model.
+    monkeypatch.setattr(ner, "recognize", lambda _text: [])
     user = make_user("ten-adoptions")
     doc = Document()
     originals = [f"第{number}项交付期限为七个工作日。" for number in range(1, 11)]
