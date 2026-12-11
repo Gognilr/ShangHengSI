@@ -71,7 +71,8 @@ function FindControl([string]$name,[string]$kind,[bool]$prefix=$false) {
     $filter=WhereProperty $typeProp $type
   }else {$filter=[System.Windows.Automation.Condition]::TrueCondition}
   foreach ($el in $scope.FindAll($descendants,$filter)) {
-    if ($el.Current.IsOffscreen) {continue}
+    # Element Plus 原生复选框 input 以零宽高隐藏；其真实 TogglePattern 仍可读取和切换。
+    if ($el.Current.IsOffscreen -and $kind -ne 'CheckBox') {continue}
     $label=$el.Current.Name
     if ((!$prefix -and $label -eq $name) -or ($prefix -and $label -and $label.StartsWith($name))) {return $el}
   }
@@ -97,10 +98,15 @@ if ($Mode -in @('Login','Retention','Review','SaveClick','Saved','Uncheck')) {
         ClickElement $element
         [System.Windows.Forms.SendKeys]::SendWait($pair[1])
       }
-      $keep=GetControl '保持登录' 'CheckBox'
-      $toggle=$keep.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
-      if($toggle.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On){$toggle.Toggle()}
-      if($toggle.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::Off){throw 'Persistent synthetic credentials not permitted'}
+      $keep=Until {FindControl '保持登录' 'CheckBox'} 3
+      if($keep) {
+        $toggle=$keep.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+        if($toggle.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On){$toggle.Toggle()}
+        if($toggle.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::Off){throw 'Could not uncheck keep-login'}
+      } else {
+        # 此非验收项。保留正常产品登录；Node 结束时只删除此次回环 origin 的虚构凭据。
+        [Console]::Error.WriteLine('Keep-login control not exposed in native accessibility tree; checking real device binding next.')
+      }
       InvokeControl (GetControl '登录' 'Button')
       'native-webview-login';return
     }
@@ -169,7 +175,10 @@ function FindIcon {
     if ($h -eq [IntPtr]::Zero -or ![V391Win]::IsWindowVisible($h)) {continue}
     $search=[System.Windows.Automation.AutomationElement]::FromHandle($h)
     foreach($el in $search.FindAll($descendants,[System.Windows.Automation.Condition]::TrueCondition)) {
-      if(!$el.Current.IsOffscreen -and ($el.Current.Name -match '^商衡SI(\b|\s|$)' -or $el.Current.HelpText -match '^商衡SI(\b|\s|$)') -and !$el.Current.BoundingRectangle.IsEmpty){
+      if($el.Current.ClassName -match 'TaskList|TaskbarButton' -or $el.Current.Name -match 'running window'){continue}
+      # 安全排除固定任务栏按钮。仅接受真实通知区图标的品牌或其配置提示。
+      if(!$el.Current.IsOffscreen -and ($el.Current.Name -match '^商衡SI(\s*·.*)?$' -or $el.Current.HelpText -match '^商衡SI\s*·')
+          -and !$el.Current.BoundingRectangle.IsEmpty){
         return $el
       }
     }

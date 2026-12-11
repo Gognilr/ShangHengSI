@@ -4,7 +4,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const https = require('node:https')
 const { createHash } = require('node:crypto')
-const { spawn } = require('node:child_process')
+const { spawn, spawnSync } = require('node:child_process')
 assert.equal(process.platform,'win32')
 assert.equal(process.env.RUNNER_ENVIRONMENT,'github-hosted')
 assert.equal(process.env.SHSI_WIN_FIXTURE,'1')
@@ -161,6 +161,9 @@ async function main(){
     }
   }finally{
     p.kill();server.closeAllConnections();server.close()
+    // 仅用与产品相同的 origin 哈希定位本次虚构凭据；不枚举，不读任何凭据。
+    const target='ShangHengSI:device:'+createHash('sha256').update(origin).digest('hex').slice(0,16)
+    spawnSync(path.join(process.env.WINDIR,'System32','cmdkey.exe'),['/delete:'+target],{stdio:'ignore',timeout:3000})
   }
   process.exitCode=failed?1:0
 }
