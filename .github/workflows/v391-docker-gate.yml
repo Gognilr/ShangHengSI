@@ -1,0 +1,67 @@
+name: V3.9.1 isolated Docker acceptance
+on:
+  push:
+    branches: [work/v391-docker-gate]
+permissions:
+  contents: read
+jobs:
+  docker-acceptance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    env:
+      CANDIDATE: 86bdd04e59136dc4db485482f1d39e9fd5c0ae06
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+      - name: Build Python 3.12 and aireview-db test images
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse HEAD^{tree})" = "69cae106dbff4812335ee486d0bbc3a7b234e4ce"
+          sed '/^RUN cd models\//d' backend/Dockerfile > "$RUNNER_TEMP/V39.Dockerfile"
+          docker build -f "$RUNNER_TEMP/V39.Dockerfile" --target test -t shsi-v39-test backend
+          docker build -t aireview-db:v39-gate deploy/db
+      - name: Verify the OA allowlist is wired to app and worker only
+        run: |
+          set -euo pipefail
+          for fake in '' 'https://oa.example.invalid'; do
+            POSTGRES_PASSWORD=synthetic-only INVOICE_OA_ALLOWED_BASE_URLS="$fake" INVOICE_OA_SYNC_APPROVED=0 docker compose --profile '*' -f deploy/docker-compose.yml config --format json |
+              jq -e --arg v "$fake" '.services | (.app.environment.INVOICE_OA_ALLOWED_BASE_URLS == $v and .worker.environment.INVOICE_OA_ALLOWED_BASE_URLS == $v and .app.environment.INVOICE_OA_SYNC_APPROVED == "0" and .worker.environment.INVOICE_OA_SYNC_APPROVED == "0" and ([to_entries[] | select(.key != "app" and .key != "worker") | .value.environment.INVOICE_OA_ALLOWED_BASE_URLS // empty] | length == 0))' >/dev/null
+          done
+      - name: Run isolated pgvector hotfix regression
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/v39-evidence"
+          echo "$CANDIDATE" > "$RUNNER_TEMP/v39-evidence/candidate.sha"
+          docker network create --internal shsi-v39-isolated
+          db=$(docker run -d --network shsi-v39-isolated --name shsi-v39-db -e POSTGRES_PASSWORD=synthetic-only aireview-db:v39-gate)
+          trap 'docker rm -fv "$db" >/dev/null; docker network rm shsi-v39-isolated >/dev/null' EXIT
+          for i in $(seq 1 50); do docker exec "$db" pg_isready -h 127.0.0.1 -U postgres && break; sleep 1; done
+          docker exec "$db" pg_isready -h 127.0.0.1 -U postgres
+          docker exec -e PGPASSWORD=synthetic-only "$db" psql -h 127.0.0.1 -U postgres -XAtqc "SELECT default_version FROM pg_available_extensions WHERE name='vector'" | tee "$RUNNER_TEMP/v39-evidence/pgvector.version"
+          grep -Eq '^0\.8\.7$' "$RUNNER_TEMP/v39-evidence/pgvector.version"
+          docker run --rm --network none --entrypoint python shsi-v39-test --version | tee "$RUNNER_TEMP/v39-evidence/python.version"
+          grep -Eq '^Python 3\.12\.' "$RUNNER_TEMP/v39-evidence/python.version"
+          set +e
+          docker run --rm --network shsi-v39-isolated -e TEST_DATABASE_URL=postgresql://postgres:synthetic-only@shsi-v39-db:5432/postgres shsi-v39-test pytest -q tests/test_invoice.py::test_busy_ocr_slot_is_visible_and_resolves tests/test_invoice.py::test_batch_api_owner_export_and_clear tests/test_invoice.py::test_sweep_and_new_batch_replaces_old tests/test_worker.py::test_default_worker_thread_groups tests/test_worker.py::test_ocr_slot_is_exclusive tests/test_bid_checks.py::test_old_fragment_read_as_unverified_without_hiding_proven_difference tests/test_checks_amounts.py::test_bid_uppercase_requires_complete_amount tests/test_admin_laws.py::test_fulltext_is_ordered_and_respects_law_permissions tests/test_lawsync.py::test_sync_backfills_existing_catalog_fairly_and_only_on_approval tests/test_ops.py::test_status_reports_real_process_and_distinguishes_unobserved_host tests/test_ops.py::test_executor_endpoints_require_explicit_role_and_refuse_unsupported_action tests/test_ops.py::test_executor_preview_busy_lost_ack_and_read_only_recovery tests/test_confirmed_terms.py::test_one_off_mask_does_not_block_another_task tests/test_gateway_stream.py::test_company_rule_receipt_has_only_opaque_rule_reference tests/test_redaction_api.py::test_task_user_cannot_create_company_word tests/test_invoice_oa.py::test_admin_guard_persisted_password_and_non_destructive_replacement tests/test_revised_docx.py 2>&1 | tee "$RUNNER_TEMP/v39-evidence/pytest.log"
+          rc=${PIPESTATUS[0]}
+          printf '%s\n' "$rc" > "$RUNNER_TEMP/v39-evidence/pytest.exit"
+      - name: Independently read and enforce saved exit status
+        if: always()
+        run: |
+          set -euo pipefail
+          test "$(cat "$RUNNER_TEMP/v39-evidence/candidate.sha")" = "$CANDIDATE"
+          rc=$(cat "$RUNNER_TEMP/v39-evidence/pytest.exit")
+          echo "Independently read Docker pytest exit: $rc"
+          test "$rc" = 0
+          grep -E '[0-9]+ passed' "$RUNNER_TEMP/v39-evidence/pytest.log"
+          if grep -Eq '[1-9][0-9]* skipped' "$RUNNER_TEMP/v39-evidence/pytest.log"; then exit 1; fi
+      - name: Retain acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v391-python312-pgvector
+          path: ${{ runner.temp }}/v39-evidence/
+
