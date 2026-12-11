@@ -3,13 +3,13 @@ import SiNotice from '@/components/ui/SiNotice.vue'
 // 文件审核首页（V34-A-03；澄明二版 6.6）：标题与一句说明 + 纸叠拖放区 + 按天的最近审核 5 条。
 // 拖入、点选或粘贴文件才建会话（不在进入页面时建空会话），上传后进入该会话的审核视图；底层仍是“工作空间就是会话”。
 import { computed, onMounted, ref, watch } from 'vue'
-import SiSegmented from '@/components/ui/SiSegmented.vue'
+import SiBadge from '@/components/ui/SiBadge.vue'
 import { platform } from '@/platform'
 import type { StorageMode } from '@/platform/contracts'
 import { useAuthStore } from '@/stores/auth'
 import { supplyOriginal } from '@/utils/originals'
 import { useRouter } from 'vue-router'
-import { ChevronRight, Ellipsis, FileText, Upload } from '@lucide/vue'
+import { Check, ChevronRight, Ellipsis, FileText, HardDrive, Server, Upload } from '@lucide/vue'
 import { assistantApi, type HistoryItem } from '@/api/assistant'
 import { ApiError } from '@/api/http'
 import { usePasteFiles } from '@/composables/usePasteFiles'
@@ -29,10 +29,20 @@ const recent = ref<HistoryItem[]>([])
 
 const auth = useAuthStore()
 const storageMode = ref<StorageMode>('server'), storageBusy = ref(false), storageReady = ref(!platform.isDesktop)
-const modeOptions = computed(() => [
-  {value: 'server' as const, label: '服务器保留', disabled: storageBusy.value || uploading.value !== null},
-  {value: 'local' as const, label: '本地保留', disabled: storageBusy.value || uploading.value !== null},
-])
+const modeOptions = [
+  { value: 'server', label: '服务器保留', icon: Server, description: '公司服务器按规定保存原件，换一台电脑也能继续查看。' },
+  { value: 'local', label: '本地保留', icon: HardDrive, description: '原件留在这台电脑，公司服务器只在处理期间保留加密副本。' },
+] as const
+const retentionOpen = ref(false), pendingMode = ref<StorageMode>('server')
+const retentionError = ref('')
+function openRetention(mode: StorageMode) {
+  pendingMode.value = mode
+  retentionError.value = ''
+  retentionOpen.value = true
+}
+async function saveRetention() {
+  if (await preference(pendingMode.value)) retentionOpen.value = false
+}
 let prefSeq = 0
 async function preference(next?: StorageMode) {
   if (!platform.isDesktop || !auth.user?.id) return
@@ -40,12 +50,23 @@ async function preference(next?: StorageMode) {
   storageBusy.value = true
   try {
     const {mode} = await platform.originals.preference(owner, next)
-    if (seq === prefSeq && auth.user?.id === owner) { storageMode.value = mode; storageReady.value = true; error.value = '' }
-  } catch { if (seq === prefSeq) { storageReady.value = false; error.value = '无法确认本机原件设置。请重新选择保留方式或重新登录桌面端。' } }
+    if (seq !== prefSeq || auth.user?.id !== owner) return false
+    storageMode.value = mode
+    storageReady.value = true
+    error.value = ''
+    return true
+  } catch {
+    if (seq === prefSeq) {
+      const message = '无法确认本机原件设置。请重新选择保留方式或重新登录桌面端。'
+      if (next && retentionOpen.value) retentionError.value = message
+      else error.value = message
+    }
+    return false
+  }
   finally { if (seq === prefSeq) storageBusy.value = false }
 }
 watch(() => auth.user?.id, () => {
-  ++prefSeq; storageReady.value = !platform.isDesktop; storageMode.value = 'server'
+  ++prefSeq; storageBusy.value = false; storageReady.value = !platform.isDesktop; storageMode.value = 'server'; retentionOpen.value = false
   if (auth.user?.id) void preference()
 }, {immediate: true})
 async function choose() {
@@ -161,9 +182,38 @@ function open(row: HistoryItem) {
     </header>
     <SiNotice v-if="error" type="error" :closable="false" :title="error" class="err" />
     <div v-if="platform.isDesktop" class="original-mode">
-      <b>原件保留方式</b><SiSegmented :model-value="storageMode" :options="modeOptions" ariaLabel="原件保留方式" @update:model-value="v => (v === 'server' || v === 'local') && preference(v)" />
-      <span>首次默认服务器保留。不改变是否使用外部 AI。</span>
+      <b id="retention-label">原件保留方式</b>
+      <div class="mode-actions" role="group" aria-labelledby="retention-label">
+        <button v-for="mode in modeOptions" :key="mode.value" type="button" class="mode-button"
+          :class="{ selected: storageReady && storageMode === mode.value }" :aria-pressed="storageReady && storageMode === mode.value"
+          :disabled="storageBusy || uploading !== null" @click="openRetention(mode.value)">
+          <component :is="mode.icon" :size="16" :stroke-width="1.75" aria-hidden="true" />
+          {{ mode.label }}
+          <Check v-if="storageReady && storageMode === mode.value" :size="16" aria-hidden="true" />
+        </button>
+      </div>
     </div>
+    <el-dialog v-if="platform.isDesktop" v-model="retentionOpen" title="选择原件保留方式" width="min(520px, 92vw)"
+      append-to-body :close-on-click-modal="false" :close-on-press-escape="!storageBusy" :show-close="!storageBusy">
+      <fieldset class="retention-options" :disabled="storageBusy">
+        <legend class="sr-only">原件保留方式</legend>
+        <label v-for="mode in modeOptions" :key="mode.value" class="retention-option" :class="{ selected: pendingMode === mode.value }">
+          <input v-model="pendingMode" type="radio" name="original-retention" :value="mode.value">
+          <component :is="mode.icon" :size="20" :stroke-width="1.75" aria-hidden="true" />
+          <span>
+            <b>{{ mode.label }}</b>
+            <SiBadge v-if="mode.value === 'server'" tone="brand">默认 · 推荐</SiBadge>
+            <span class="mode-description">{{ mode.description }}</span>
+          </span>
+        </label>
+      </fieldset>
+      <p class="mode-description">是否使用外部 AI 仍按本次审核的设置决定。</p>
+      <SiNotice v-if="retentionError" type="error" :title="retentionError" />
+      <template #footer>
+        <el-button :disabled="storageBusy" @click="retentionOpen = false">取消</el-button>
+        <el-button type="primary" :loading="storageBusy" @click="saveRetention">确认保留方式</el-button>
+      </template>
+    </el-dialog>
     <!-- 纸叠（二版 6.6）：拖入时最上一张抬起；松手后纸滑进来，下方出现这份文件的迷你往返线 -->
     <div class="pile si-hov" :class="{ dragging, busy: uploading !== null }" role="button" tabindex="0" :aria-disabled="uploading !== null || !storageReady || storageBusy" aria-label="选择要审核的文件"
       @click="choose()" @keydown.enter.self="choose()" @dragenter.prevent="dragEnter" @dragover.prevent @dragleave="dragLeave" @drop.prevent="drop">
@@ -200,7 +250,19 @@ function open(row: HistoryItem) {
 
 <style scoped>
 .original-mode { display:flex; align-items:center; flex-wrap:wrap; gap:12px; padding:8px 0 16px; color:var(--si-ink-1); font:var(--si-font-label); }
-.original-mode span { color:var(--si-ink-3); font:var(--si-font-meta); }
+.mode-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.mode-button { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 12px; border: 1px solid var(--si-hair-strong); border-radius: var(--si-radius-control); background: var(--si-surface-1); color: var(--si-ink-1); font: var(--si-font-label); cursor: pointer; }
+.mode-button:hover, .retention-option:hover { background: var(--si-hover-bg); }
+.mode-button:disabled { opacity: .6; cursor: default; }
+.mode-button.selected, .retention-option.selected { color: var(--si-blue-ink); border-color: var(--si-brand-line); background: var(--si-blue-tint); }
+.mode-button:focus-visible, .retention-option:has(:focus-visible) { outline: 2px solid var(--si-focus); outline-offset: 2px; }
+.retention-options { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.retention-option { display: flex; align-items: flex-start; gap: 12px; padding: 16px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-card); cursor: pointer; }
+.retention-option input { margin: 4px 0 0; accent-color: var(--si-brand); }
+.retention-option svg { flex: none; }
+.retention-option b { margin-right: 8px; }
+.mode-description { display: block; margin-top: 4px; color: var(--si-ink-3); font: var(--si-font-body); }
+p.mode-description { margin: 12px 0 0; }
 /* 入口页（澄明第七节模板 ②）：内容宽 960 */
 .review-home { max-width: 960px; margin: 0 auto; padding: 48px 24px 64px; box-sizing: border-box; }
 .head { margin-bottom: 24px; }

@@ -13,6 +13,7 @@ export const webPlatform: PlatformAdapter = {
     async bindAfterLogin() {
       return false
     },
+    setLoginState: async () => null,
     async requestResumeTicket() {
       return null
     },

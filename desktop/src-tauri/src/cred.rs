@@ -84,11 +84,38 @@ pub(crate) fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
 
 #[cfg(windows)]
 pub fn save_device_token(origin: &str, token: &str) -> Result<(), String> {
+    save_device_token_with_preference(origin, token, true)
+}
+
+#[cfg(windows)]
+struct CurrentLogin {
+    origin: String,
+    keep_login: bool,
+    token: Option<String>,
+}
+
+#[cfg(windows)]
+static CURRENT_LOGIN: std::sync::Mutex<Option<CurrentLogin>> = std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+pub fn keeps_login(origin: &str) -> bool {
+    CURRENT_LOGIN.lock().ok().and_then(|entry| entry.as_ref()
+        .filter(|login| login.origin == origin).map(|login| login.keep_login)).unwrap_or(true)
+}
+
+#[cfg(windows)]
+pub fn save_device_token_with_preference(origin: &str, token: &str, keep_login: bool) -> Result<(), String> {
     use windows::core::PWSTR;
     use windows::Win32::Security::Credentials::{
         CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
     };
 
+    let mut session = CURRENT_LOGIN.lock().map_err(|_| "无法访问本次设备会话")?;
+    if !keep_login {
+        delete_persistent_device_token(origin);
+        *session = Some(CurrentLogin { origin: origin.into(), keep_login, token: Some(token.into()) });
+        return Ok(());
+    }
     let encrypted = dpapi_protect(token.as_bytes())?;
     let mut target_w: Vec<u16> = target_name_for_origin(origin)
         .encode_utf16()
@@ -118,6 +145,7 @@ pub fn save_device_token(origin: &str, token: &str) -> Result<(), String> {
     unsafe {
         CredWriteW(&cred, 0).map_err(|e| format!("写入 Windows 凭据管理器失败: {e}"))?;
     }
+    *session = None;
     Ok(())
 }
 
@@ -129,6 +157,10 @@ pub fn load_device_token(origin: &str) -> Result<Option<String>, String> {
         CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC,
     };
 
+    if let Some(login) = CURRENT_LOGIN.lock().map_err(|_| "无法访问本次设备会话")?
+        .as_ref().filter(|login| login.origin == origin && !login.keep_login) {
+        return Ok(login.token.clone());
+    }
     let target_w: Vec<u16> = target_name_for_origin(origin)
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -159,6 +191,21 @@ pub fn load_device_token(origin: &str) -> Result<Option<String>, String> {
 
 #[cfg(windows)]
 pub fn delete_device_token(origin: &str) {
+    reset_device_token(origin, None);
+}
+
+#[cfg(windows)]
+pub fn reset_device_token(origin: &str, keep_login: Option<bool>) {
+    if let Ok(mut entry) = CURRENT_LOGIN.lock() {
+        if keep_login.is_some() || entry.as_ref().is_some_and(|login| login.origin == origin) {
+            *entry = keep_login.map(|keep_login| CurrentLogin { origin: origin.into(), keep_login, token: None });
+        }
+        delete_persistent_device_token(origin);
+    }
+}
+
+#[cfg(windows)]
+fn delete_persistent_device_token(origin: &str) {
     use windows::core::PCWSTR;
     use windows::Win32::Security::Credentials::{CredDeleteW, CRED_TYPE_GENERIC};
 

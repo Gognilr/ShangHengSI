@@ -151,23 +151,18 @@ export const desktopPlatform: PlatformAdapter = {
     pause: (ownerId, paused) => invokeDesktop<InvoiceWatchState>('desktop_invoice_pause', { ownerId, paused }),
   },
   deviceSession: {
-    async bindAfterLogin(bindCode: string) {
+    async bindAfterLogin(bindCode: string, keepLogin: boolean) {
       try {
-        return await invokeDesktop<boolean>('desktop_bind_device', { bindCode })
+        return await invokeDesktop<boolean>('desktop_bind_device', { bindCode, keepLogin })
       } catch {
         return false
       }
     },
-    async requestResumeTicket() {
+    requestResumeTicket: () => invokeDesktop<string | null>('desktop_request_resume_ticket'),
+    setLoginState: loggedIn => invokeDesktop<boolean | null>('desktop_set_login_state', { loggedIn }).catch(() => null),
+    async clearLocalCredential(keepLogin?: boolean) {
       try {
-        return await invokeDesktop<string | null>('desktop_request_resume_ticket')
-      } catch {
-        return null
-      }
-    },
-    async clearLocalCredential() {
-      try {
-        await invokeDesktop<void>('desktop_clear_device_credential')
+        await invokeDesktop<void>('desktop_clear_device_credential', { keepLogin })
       } catch {
         // 清理失败不影响退出流程
       }

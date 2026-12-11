@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { FormInstance, FormRules, InputInstance } from 'element-plus'
-import { BookOpen, Check, Download, EyeOff, HardDrive, Lock, Server, ShieldCheck, Sparkle, Undo2, User } from '@lucide/vue'
+import { BookOpen, Check, EyeOff, HardDrive, Lock, MonitorDown, ReceiptText, Server, ShieldCheck, Sparkle, Undo2, User } from '@lucide/vue'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { getDesktopDownloadUrl } from '@/api/desktopDownload'
@@ -21,6 +21,7 @@ const newRef = ref<InputInstance>()
 const formRef = ref<FormInstance>()
 const form = reactive({ username: '', password: '' })
 const remember = ref(false)
+const keepLogin = ref(true)
 const submitting = ref(false)
 const errorText = ref('')
 const desktopDownloadUrl = ref<string | null>(null)
@@ -59,7 +60,7 @@ onMounted(async () => {
   if (step.value === 2) { void nextTick(() => newRef.value?.focus()); return }
   if (remember.value) passwordRef.value?.focus()
   else usernameRef.value?.focus()
-  if (!remember.value || !PasswordCred) return
+  if (platform.isDesktop || !remember.value || !PasswordCred) return
   try {
     const saved = await navigator.credentials.get({ password: true, mediation: 'optional' } as CredentialRequestOptions) as (Credential & { password?: string }) | null
     if (saved?.password && !form.password) { form.username = saved.id; form.password = saved.password }
@@ -85,9 +86,9 @@ async function submit() {
   submitting.value = true
   try {
     const username = form.username.trim()
-    await auth.login(username, form.password)
+    await auth.login(username, form.password, keepLogin.value)
     // 须改密时不把初始密码交给浏览器保存：第二步保存的才是要记住的密码
-    if (remember.value && PasswordCred && !auth.mustChangePassword) {
+    if (!platform.isDesktop && remember.value && PasswordCred && !auth.mustChangePassword) {
       try { await navigator.credentials.store(new PasswordCred({ id: username, password: form.password })) } catch { /* 浏览器拒绝保存时只记住用户名 */ }
     }
     // 仅在登录成功后保存或删除用户名，失败时不改变已记住的值。
@@ -136,7 +137,7 @@ async function savePassword() {
   try {
     await auth.changePassword('', pwd.next)
     // 浏览器密码管理器：表单里的隐藏用户名 + new-password 两个框已能让它提示更新；支持凭据接口的再明确交一次
-    if (PasswordCred && username) {
+    if (!platform.isDesktop && PasswordCred && username) {
       try { await navigator.credentials.store(new PasswordCred({ id: username, password: pwd.next })) } catch { /* 浏览器不保存时照常进入 */ }
     }
     pwd.next = ''; pwd.again = ''
@@ -218,6 +219,7 @@ const tripAria = STOPS.map((s, i) => `第 ${i + 1} 站 ${s.title}`).join('，')
             <div v-if="step === 1" key="s1" class="step">
               <h1 id="login-title">登录</h1>
               <p class="subtitle">请使用内部分发的账号登录</p>
+              <p v-if="auth.sessionNotice" class="session-notice" role="status">{{ auth.sessionNotice }}</p>
               <el-form ref="formRef" :model="form" :rules="rules" label-position="top" @submit.prevent="submit">
                 <el-form-item label="用户名" prop="username">
                   <el-input ref="usernameRef" v-model="form.username" aria-label="用户名" autocomplete="username" @input="errorText = ''"><template #prefix><User :size="16" :stroke-width="1.75" /></template></el-input>
@@ -225,14 +227,19 @@ const tripAria = STOPS.map((s, i) => `第 ${i + 1} 站 ${s.title}`).join('，')
                 <el-form-item label="密码" prop="password" :error="errorText">
                   <el-input ref="passwordRef" v-model="form.password" aria-label="密码" type="password" show-password autocomplete="current-password" @input="errorText = ''"><template #prefix><Lock :size="16" :stroke-width="1.75" /></template></el-input>
                 </el-form-item>
-                <div class="remember-row"><el-checkbox v-model="remember">记住账号</el-checkbox><span class="hint">密码由浏览器保存</span></div>
+                <div v-if="platform.isDesktop" class="remember-row">
+                  <el-checkbox v-model="keepLogin">保持登录</el-checkbox>
+                  <span class="hint">下次打开客户端时自动登录</span>
+                </div>
+                <div v-else class="remember-row"><el-checkbox v-model="remember">记住账号</el-checkbox><span class="hint">密码由浏览器保存</span></div>
                 <el-button type="primary" native-type="submit" :loading="submitting" class="submit">登录</el-button>
               </el-form>
-              <div class="cert-link">
-                <a v-if="!platform.isDesktop" :href="certUrl" target="_blank" rel="noopener"><ShieldCheck :size="16" :stroke-width="1.75" /><span>下载根证书</span></a>
+              <nav class="login-downloads" aria-label="下载">
+                <a v-if="desktopDownloadUrl" :href="desktopDownloadUrl" download><MonitorDown :size="16" :stroke-width="1.75" /><span>下载桌面客户端</span></a>
+                <a v-if="!platform.isDesktop" href="/downloads/windows/ShanghengInvoice-x64-setup.exe" download><ReceiptText :size="16" :stroke-width="1.75" /><span>下载发票管家</span></a>
                 <a href="/manual.pdf" download="系统使用说明书.pdf"><BookOpen :size="16" :stroke-width="1.75" /><span>下载使用说明</span></a>
-                <a v-if="desktopDownloadUrl" :href="desktopDownloadUrl" download><Download :size="16" :stroke-width="1.75" aria-hidden="true" /><span>下载 Windows 客户端</span></a>
-              </div>
+                <a v-if="!platform.isDesktop" :href="certUrl" target="_blank" rel="noopener"><ShieldCheck :size="16" :stroke-width="1.75" /><span>下载根证书</span></a>
+              </nav>
             </div>
             <div v-else key="s2" class="step">
               <ol class="steps" aria-label="步骤">
@@ -318,9 +325,12 @@ h1 { font: var(--si-font-title-lg); margin: 0 0 6px; }
 .login-form :deep(.el-form-item) { margin-bottom: 22px; }
 .remember-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; column-gap: 8px; margin: -4px 0 20px; }
 .submit { width: 100%; height: 44px; }
-.cert-link { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 24px; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--si-hair); }
-.cert-link a { display: inline-flex; align-items: center; gap: 6px; color: var(--si-blue-ink); font: var(--si-font-label); text-decoration: none; }
-.cert-link a:hover > span { text-decoration: underline; }
+.session-notice { margin: 0 0 16px; padding: 8px 12px; border-radius: var(--si-radius-control); color: var(--si-warn-ink); background: var(--si-warn-soft); font: var(--si-font-body); }
+.login-downloads { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--si-hair); }
+.login-downloads a { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 6px 10px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-control); color: var(--si-blue-ink); font: var(--si-font-label); text-decoration: none; }
+.login-downloads svg { flex: none; }
+.login-downloads a:hover { background: var(--si-blue-tint); }
+.login-downloads a:focus-visible { outline: 2px solid var(--si-focus); outline-offset: 2px; }
 
 /* 第二步 */
 .steps { display: flex; align-items: center; gap: 0; margin: 0 0 20px; padding: 0; list-style: none; font: var(--si-font-label-sm); color: var(--si-ink-3); }

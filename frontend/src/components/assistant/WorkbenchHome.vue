@@ -161,7 +161,7 @@ const todos = computed<Todo[]>(() => {
 
 <style scoped>
 .hub { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-.hub-top { position: relative; z-index: 1; flex: none; width: min(760px, calc(100% - 48px)); margin: 0 auto; padding: 36px 0 12px; }
+.hub-top { position: relative; z-index: 1; flex: none; width: min(760px, calc(100% - 48px)); margin: 0 auto; padding: clamp(48px, 12vh, 128px) 0 24px; }
 .greet { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; }
 .greet-row { display: inline-flex; align-items: center; justify-content: center; gap: 12px; }
 .greet-mark { flex: none; }

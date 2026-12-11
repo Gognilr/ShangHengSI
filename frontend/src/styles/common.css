@@ -147,3 +147,8 @@ html[data-fx="off"] .si-badge > .d { animation: none; }
 .recent-list .li-main > span { overflow: hidden; color: var(--si-ink-3); font: var(--si-font-caption); text-overflow: ellipsis; white-space: nowrap; }
 .recent-list .li-t { flex: none; color: var(--si-ink-4); font: var(--si-font-caption); white-space: nowrap; }
 @media (max-width: 760px) { .entry-cards { grid-template-columns: 1fr; } }
+
+/* 发票入口共用页面宽度和页头位置。 */
+.invoice-page { max-width: 1040px; margin: 0 auto; padding: 48px 28px 64px; box-sizing: border-box; }
+.invoice-page-head { display: grid; gap: 16px; margin-bottom: 24px; }
+.invoice-page-head .entry-lede { margin-bottom: 0; }

@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import { authApi, type AdminAlert, type User } from '@/api/auth'
 import { ApiError, setCsrfToken } from '@/api/http'
 import { platform } from '@/platform'
+import { toast } from '@/utils/toast'
 import type { Perm } from '@/utils/permissions'
 
 /** 登录状态。会话本身在服务端（HttpOnly Cookie），这里只保存当前用户和 CSRF 令牌。 */
@@ -10,6 +11,9 @@ export const useAuthStore = defineStore('auth', () => {
   const user = ref<User | null>(null)
   const alerts = ref<AdminAlert[]>([])
   const version = ref('')
+  const sessionNotice = ref('')
+  let keepLogin = true
+  const expiredNotice = '登录已失效，可能是登录有效期已到、密码已修改，或此设备已退出。请重新登录。'
   const dismissedAlerts = ref(new Set<string>())
   const alertKey = (alert: AdminAlert) => JSON.stringify([alert.code ?? '', alert.message])
   const visibleAlerts = computed(() => alerts.value.filter(alert => !dismissedAlerts.value.has(alertKey(alert))))
@@ -38,10 +42,50 @@ export const useAuthStore = defineStore('auth', () => {
     if (!platform.isDesktop || !user.value || user.value.must_change_password) return
     try {
       const { bind_code } = await authApi.createDeviceBindCode()
-      await platform.deviceSession.bindAfterLogin(bind_code)
+      if (await platform.deviceSession.bindAfterLogin(bind_code, keepLogin)) return
     } catch {
-      // 设备绑定失败不阻断正常业务登录
+      // 本次网页登录仍有效。
     }
+    if (keepLogin) toast('本次登录已成功，但未能保存到这台电脑，下次打开时可能需要重新登录。')
+  }
+
+  async function resumeDesktopDevice(): Promise<boolean> {
+    try {
+      const ticket = await platform.deviceSession.requestResumeTicket()
+      if (!ticket) return false
+      await authApi.resumeWithTicket(ticket)
+      await refresh(false)
+      if (user.value) {
+        const saved = await platform.deviceSession.setLoginState(true)
+        if (saved !== null) keepLogin = saved
+        return true
+      }
+    } catch (e) {
+      if (e !== 'DEVICE_SESSION_EXPIRED' && !(e instanceof ApiError && e.status === 401)) throw e
+    }
+    sessionNotice.value = expiredNotice
+    await platform.deviceSession.clearLocalCredential()
+    return false
+  }
+
+  let recovering: Promise<boolean> | null = null
+  function recoverUnauthorized(): Promise<boolean> {
+    recovering ??= (async () => {
+      if (platform.isDesktop && user.value) {
+        try {
+          await refresh()
+          if (user.value) return true
+        } catch {
+          // 暂时无法确认会话，继续保留当前页面和设备凭据。
+          return true
+        }
+      }
+      if (platform.isDesktop) sessionNotice.value = expiredNotice
+      clear()
+      await platform.deviceSession.setLoginState(false)
+      return false
+    })().finally(() => { recovering = null })
+    return recovering
   }
 
   /** 向服务端确认当前登录状态；未登录不算错误。桌面端 401 时尝试凭一次性 resume-ticket 自动恢复同一设备会话。 */
@@ -55,27 +99,14 @@ export const useAuthStore = defineStore('auth', () => {
       setCsrfToken(me.csrf_token)
     } catch (e) {
       if (!(e instanceof ApiError && e.status === 401)) throw e
-      if (allowDesktopResume && platform.isDesktop) {
-        const ticket = await platform.deviceSession.requestResumeTicket()
-        if (ticket) {
-          try {
-            const resumed = await authApi.resumeWithTicket(ticket)
-            user.value = resumed.user
-            setCsrfToken(resumed.csrf_token)
-            await refresh(false)
-            return
-          } catch {
-            // 恢复票据无效或设备会话已被撤销，立即清理本地凭据与路由记录并落回登录页
-            void platform.deviceSession.clearLocalCredential()
-          }
-        } else {
-          // Rust 侧未能换取有效票据（设备会话已被撤销/过期），同步清理本地状态
-          void platform.deviceSession.clearLocalCredential()
-        }
-      }
+      if (allowDesktopResume && platform.isDesktop && await resumeDesktopDevice()) return
       clear()
     }
     loaded.value = true
+    if (allowDesktopResume && platform.isDesktop) {
+      const saved = await platform.deviceSession.setLoginState(Boolean(user.value))
+      if (saved !== null) keepLogin = saved
+    }
   }
 
   // 首次打开时服务器暂不可用（启动、升级、重启中）：显示提示并每 5 秒重试，恢复后继续原来的导航（V31Q-113）
@@ -104,33 +135,41 @@ export const useAuthStore = defineStore('auth', () => {
   }
   function retryNow(): void { wake?.() }
 
-  async function login(username: string, password: string): Promise<void> {
+  async function login(username: string, password: string, keep = true): Promise<void> {
     clear()
     const res = await authApi.login(username, password)
+    sessionNotice.value = ''
+    keepLogin = keep
+    if (platform.isDesktop) await platform.deviceSession.clearLocalCredential(keepLogin)
     user.value = res.user
     setCsrfToken(res.csrf_token)
     loaded.value = true
     // 管理员提醒只在 /auth/me 里返回
     await refresh(false)
     await bindDesktopDevice()
+    await platform.deviceSession.setLoginState(Boolean(user.value))
   }
 
   async function logout(): Promise<void> {
     try {
       await authApi.logout()
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 401)) throw e
     } finally {
+      sessionNotice.value = ''
       clear()
       if (platform.isDesktop) {
         await platform.deviceSession.clearLocalCredential()
+        await platform.deviceSession.setLoginState(false)
       }
     }
   }
 
   async function changePassword(oldPassword: string, newPassword: string): Promise<void> {
     await authApi.changePassword(oldPassword, newPassword)
-    // 改密成功后服务端已吊销旧设备凭据并清除“须改密”标记，重新读取并在桌面端重建绑定
+    // 改密成功后服务端已吊销旧设备凭据，保持当前设备的登录偏好并重新绑定。
     if (platform.isDesktop) {
-      await platform.deviceSession.clearLocalCredential()
+      await platform.deviceSession.clearLocalCredential(keepLogin)
     }
     await refresh(false)
     await bindDesktopDevice()
@@ -138,6 +177,8 @@ export const useAuthStore = defineStore('auth', () => {
 
   return {
     user,
+    sessionNotice,
+    recoverUnauthorized,
     alerts,
     version,
     visibleAlerts,

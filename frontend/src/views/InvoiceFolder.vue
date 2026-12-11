@@ -24,25 +24,34 @@ onBeforeUnmount(() => { active = false })
 </script>
 
 <template>
-  <section class="page">
-    <header><h1 class="entry-title">企业发票夹</h1><p class="entry-lede">查看本人收录与重复报销风险，按授权范围核实命中证据。</p></header>
-    <InvoiceModeTabs />
-    <FolderWatch v-if="auth.can('use.invoice_folder')" :key="auth.user?.id" />
-    <FolderEvents />
-    <SettingSection title="两家公司共同覆盖的日期" description="只列两家模板均已处理的日期。区间内的未知或失败项仍须核验。">
-      <template #actions><el-button :disabled="loading" @click="refresh">刷新范围</el-button></template>
-      <SiCardSkeleton v-if="loading" :count="1" />
-      <SiNotice v-else-if="error" type="error" title="未能读取覆盖范围" description="请检查网络与发票夹权限，再刷新范围。" />
-      <template v-else-if="data">
-        <SiNotice v-if="!data.live_allowed" type="info" title="真实 OA 同步未开放" description="当前记录不能证明生产覆盖。现场出口验收须另行完成。" />
-        <SiNotice v-else-if="!data.ready || data.failure_count > 0 || !data.covered_from || !data.covered_to" type="warning" title="查重范围尚不完整" description="未覆盖日期或待核验项目不能据此判定没有重复。" />
-        <CoverageSummary :data="data" />
-        <p class="hint">以上为服务器记录，不代表全部历史报销或银行实际付款。</p>
-      </template>
-    </SettingSection>
+  <section class="invoice-page si-stagger">
+    <header class="invoice-page-head">
+      <div>
+        <h1 class="entry-title">企业发票夹</h1>
+        <p class="entry-lede">查看本人收录与重复报销风险，按授权范围核实命中证据。</p>
+      </div>
+      <InvoiceModeTabs />
+    </header>
+    <div class="folder-sections">
+      <FolderWatch v-if="auth.can('use.invoice_folder')" :key="auth.user?.id" />
+      <FolderEvents />
+      <SettingSection title="两家公司共同覆盖的日期" description="只列两家模板均已处理的日期。区间内的未知或失败项仍须核验。">
+        <template #actions><el-button :disabled="loading" @click="refresh">刷新范围</el-button></template>
+        <SiCardSkeleton v-if="loading" :count="1" />
+        <SiNotice v-else-if="error" type="error" title="未能读取覆盖范围" description="请检查网络与发票夹权限，再刷新范围。" />
+        <template v-else-if="data">
+          <SiNotice v-if="!data.live_allowed" type="info" title="真实 OA 同步未开放" description="当前记录不能证明生产覆盖。现场出口验收须另行完成。" />
+          <SiNotice v-else-if="!data.ready || data.failure_count > 0 || !data.covered_from || !data.covered_to" type="warning" title="查重范围尚不完整" description="未覆盖日期或待核验项目不能据此判定没有重复。" />
+          <CoverageSummary :data="data" />
+          <p class="hint">以上为服务器记录，不代表全部历史报销或银行实际付款。</p>
+        </template>
+      </SettingSection>
+    </div>
   </section>
 </template>
 
 <style scoped>
+.folder-sections { display: grid; gap: 16px; }
+.folder-sections :deep(.setting-section) { margin-top: 0; }
 .hint { font: var(--si-font-meta); color: var(--si-ink-3); margin: 14px 0 0; }
 </style>

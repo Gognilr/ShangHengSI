@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { ClockFading, FileSearch, FileStack, GitCompareArrows, House, Info, KeyRound, Languages, LogOut, Mic, Moon, Palette, PanelLeftClose, PanelLeftOpen, Plus, ReceiptText, Search, Settings, Sun } from '@lucide/vue'
+import { ClockFading, FileSearch, FileStack, GitCompareArrows, House, Info, KeyRound, Languages, LogOut, Mic, Moon, Palette, PanelLeftClose, Plus, ReceiptText, Search, Settings, Sun } from '@lucide/vue'
 import AboutDialog from '@/components/AboutDialog.vue'
 import AlertList from '@/components/AlertList.vue'
 import AppearanceDialog from '@/components/AppearanceDialog.vue'
@@ -161,7 +161,10 @@ async function onCommand(cmd: string) {
   <div class="layout" :class="{ collapsed }">
     <aside class="sidebar" :style="{ width: `${collapsed ? SIDEBAR_FOLDED : width}px` }" aria-label="主导航">
       <div class="brand">
-        <SiLogo :mark-only="collapsed" />
+        <el-tooltip v-if="collapsed" content="展开侧栏" placement="right">
+          <button type="button" class="toggle brand-expand" aria-label="展开侧栏" aria-expanded="false" @click="toggleCollapsed"><SiLogo mark-only /></button>
+        </el-tooltip>
+        <SiLogo v-else />
         <el-tooltip v-if="!collapsed" content="收起侧栏" placement="right"><button type="button" class="toggle collapse" aria-label="收起侧栏" aria-expanded="true" @click="toggleCollapsed"><PanelLeftClose :size="18" :stroke-width="1.75" /></button></el-tooltip>
       </div>
 
@@ -219,9 +222,6 @@ async function onCommand(cmd: string) {
             <Sun v-if="appearance.shell === 'night'" :size="18" :stroke-width="1.75" /><Moon v-else :size="18" :stroke-width="1.75" />
           </button>
         </el-tooltip>
-        <el-tooltip v-if="collapsed" content="展开侧栏" placement="right">
-          <button type="button" class="toggle" aria-label="展开侧栏" aria-expanded="false" @click="toggleCollapsed"><PanelLeftOpen :size="18" :stroke-width="1.75" /></button>
-        </el-tooltip>
       </div>
 
       <SplitHandle v-if="!collapsed" v-model="width" class="resize" :min="SIDEBAR_MIN" :max="SIDEBAR_MAX" :default-value="SIDEBAR_DEFAULT" storage-key="si.sidebar.width" label="调整侧栏宽度" />
@@ -265,6 +265,7 @@ async function onCommand(cmd: string) {
 }
 .resize { position: absolute; top: 0; bottom: 0; right: -4px; z-index: 2; }
 
+.brand .brand-expand { width: 40px; height: 40px; }
 .brand { flex: none; display: flex; align-items: center; height: 40px; padding: 0 0 0 10px; margin-bottom: 12px; }
 .collapse { margin-left: auto; }
 .collapsed .brand { justify-content: center; padding: 0; }

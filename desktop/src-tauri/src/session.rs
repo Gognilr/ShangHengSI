@@ -62,7 +62,7 @@ pub fn local_device_name() -> String {
 
 /// 用 WebView2 传入的 60 秒一次性 bind_code 向服务端换取高熵 device_token，
 /// 并直接写入 Windows DPAPI + Credential Manager（令牌全程不经过 JS）。
-pub fn bind_device(cfg: &EffectiveConfig, bind_code: &str) -> Result<bool, String> {
+pub fn bind_device(cfg: &EffectiveConfig, bind_code: &str, keep_login: bool) -> Result<bool, String> {
     let device_name = local_device_name();
     let payload = serde_json::to_string(&BindReq {
         bind_code,
@@ -77,12 +77,12 @@ pub fn bind_device(cfg: &EffectiveConfig, bind_code: &str) -> Result<bool, Strin
     }
     let parsed: BindResp =
         serde_json::from_slice(&body).map_err(|e| format!("解析设备绑定响应失败: {e}"))?;
-    cred::save_device_token(&cfg.origin, &parsed.device_token)?;
+    cred::save_device_token_with_preference(&cfg.origin, &parsed.device_token, keep_login)?;
     Ok(true)
 }
 
 /// 凭本地 DPAPI 保存的 device_token 向服务端换取 60 秒单次有效 resume-ticket。
-/// 若设备令牌不存在或已被服务端吊销（401），返回 `Ok(None)` 并自动清理本地失效凭据。
+/// 无凭据时返回空值；服务端拒绝时清理凭据并把失效状态交给登录页。
 pub fn request_resume_ticket(cfg: &EffectiveConfig) -> Result<Option<String>, String> {
     let Some(token) = cred::load_device_token(&cfg.origin)? else {
         return Ok(None);
@@ -90,7 +90,7 @@ pub fn request_resume_ticket(cfg: &EffectiveConfig) -> Result<Option<String>, St
     let (status, body) = https_post_json(cfg, "/api/v1/auth/device/resume-ticket", None, Some(&token))?;
     if status == 401 {
         cred::delete_device_token(&cfg.origin);
-        return Ok(None);
+        return Err("DEVICE_SESSION_EXPIRED".into());
     }
     if status != 200 {
         return Err(format!("获取恢复票据失败（HTTP {status}）"));

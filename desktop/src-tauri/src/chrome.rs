@@ -17,7 +17,7 @@ use windows::{
 };
 
 /// tauri-build 在 Windows 可执行文件中使用的图标组 ID，与安装程序取的是同一组多尺寸 ICO。
-const APP_ICON_RESOURCE: u16 = 32512;
+pub(crate) const APP_ICON_RESOURCE: u16 = 32512;
 // 仅一枚小尺寸掩码图标，整个进程共用；句柄由 Windows 在进程退出时回收。
 static EMPTY_CAPTION_ICON: OnceLock<Option<usize>> = OnceLock::new();
 

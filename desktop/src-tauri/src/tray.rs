@@ -1,16 +1,16 @@
 //! 系统托盘完整能力（V39-A-02 / V39-A-03）：
-//! - 菜单：打开商衡SI、发票夹状态占位、检查更新（内网独立签名更新通道）、开机自启开关、服务器设置、退出登录、完全退出；
+//! - 菜单：打开商衡SI、服务器设置、检查更新、开机自启开关、退出登录、完全退出；
 //! - 多维状态 Tooltip 与状态文案；
 //! - 关闭主窗口最小化到托盘（首次提示行为）。
 
 use crate::autostart;
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::image::Image;
+use tauri::menu::{CheckMenuItem, IconMenuItem, Menu, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager, Wry};
 
 pub const TRAY_ID: &str = "main-tray";
 pub const MENU_SHOW: &str = "tray_show";
-pub const MENU_INVOICE_STATUS: &str = "tray_invoice_status";
 pub const MENU_CHECK_UPDATE: &str = "tray_check_update";
 pub const MENU_AUTOSTART: &str = "tray_autostart";
 pub const MENU_SERVER_SETTINGS: &str = "tray_server_settings";
@@ -41,22 +41,41 @@ pub fn update_tray_status(app: &AppHandle, status: &TrayStatus) {
     }
 }
 
+struct MenuState {
+    logout: IconMenuItem<Wry>,
+    update: IconMenuItem<Wry>,
+}
+
+pub(crate) fn set_logged_in(app: &AppHandle, logged_in: bool) {
+    let _ = app.state::<MenuState>().logout.set_enabled(logged_in);
+}
+
+pub(crate) fn set_server_configured(app: &AppHandle, configured: bool) {
+    let _ = app.state::<MenuState>().update.set_enabled(configured);
+    set_logged_in(app, false);
+}
+
+fn menu_icon(rows: [u16; 12]) -> Image<'static> {
+    let mut rgba = Vec::with_capacity(12 * 12 * 4);
+    for row in rows {
+        for bit in (0..12).rev() {
+            let alpha = if row & (1 << bit) == 0 { 0 } else { 255 };
+            rgba.extend_from_slice(&[7, 138, 118, alpha]);
+        }
+    }
+    Image::new_owned(rgba, 12, 12)
+}
+
 pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
-    let show = MenuItem::with_id(app, MENU_SHOW, "打开商衡SI", true, None::<&str>)
+    let show = IconMenuItem::with_id(app, MENU_SHOW, "打开商衡SI", true, app.default_window_icon().cloned(), None::<&str>)
         .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
-    let invoice_status = MenuItem::with_id(
-        app,
-        MENU_INVOICE_STATUS,
-        "发票夹状态：未启用（第二批接入）",
-        false,
-        None::<&str>,
-    )
-    .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
-    let check_update = MenuItem::with_id(
+    let configured = app.state::<crate::AppState>().effective.read().is_ok_and(|cfg| cfg.is_some());
+    let check_update = IconMenuItem::with_id(
         app,
         MENU_CHECK_UPDATE,
-        format!("检查更新（v{}）", crate::APP_VERSION),
-        true,
+        "检查客户端更新",
+        configured,
+        Some(menu_icon([0, 0x1f0, 0x208, 0x404, 0x40e, 0x01e, 0x780, 0x704, 0x208, 0x1f0, 0, 0])),
         None::<&str>,
     )
     .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
@@ -73,31 +92,37 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     )
     .map_err(|e| format!("创建开机自启菜单失败: {e}"))?;
 
-    let settings = MenuItem::with_id(
+    let settings = IconMenuItem::with_id(
         app,
         MENU_SERVER_SETTINGS,
-        "服务器设置 / 切换服务器",
+        "服务器设置",
         true,
+        Some(menu_icon([0, 0x7fe, 0x402, 0x502, 0x402, 0x7fe, 0x402, 0x502, 0x402, 0x7fe, 0, 0])),
         None::<&str>,
     )
     .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
 
     let sep2 = PredefinedMenuItem::separator(app).map_err(|e| format!("创建分隔线失败: {e}"))?;
 
-    let logout = MenuItem::with_id(app, MENU_LOGOUT, "退出登录", true, None::<&str>)
-        .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
-    let quit = MenuItem::with_id(app, MENU_QUIT, "完全退出", true, None::<&str>)
-        .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
+    let logout = IconMenuItem::with_id(
+        app, MENU_LOGOUT, "退出登录", false,
+        Some(menu_icon([0, 0x780, 0x400, 0x408, 0x404, 0x7fe, 0x404, 0x408, 0x400, 0x780, 0, 0])),
+        None::<&str>,
+    ).map_err(|e| format!("创建托盘菜单失败: {e}"))?;
+    let quit = IconMenuItem::with_id(
+        app, MENU_QUIT, "完全退出", true,
+        Some(menu_icon([0, 0x060, 0x1f8, 0x264, 0x462, 0x462, 0x402, 0x402, 0x204, 0x1f8, 0, 0])),
+        None::<&str>,
+    ).map_err(|e| format!("创建托盘菜单失败: {e}"))?;
 
     let menu = Menu::with_items(
         app,
         &[
             &show,
-            &invoice_status,
-            &check_update,
             &sep1,
-            &autostart_item,
             &settings,
+            &check_update,
+            &autostart_item,
             &sep2,
             &logout,
             &quit,
@@ -105,6 +130,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     )
     .map_err(|e| format!("组装托盘菜单失败: {e}"))?;
 
+    app.manage(MenuState { logout, update: check_update });
     let autostart_handle = autostart_item.clone();
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)

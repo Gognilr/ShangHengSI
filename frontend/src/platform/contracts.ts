@@ -48,11 +48,13 @@ export interface DesktopUpdateCheckResult {
 
 export interface PlatformDeviceSession {
   /** 登录成功后将 60 秒一次性 bindCode 交给 Rust 后台换取并持久化设备令牌（令牌绝不经过 JS）。 */
-  bindAfterLogin(bindCode: string): Promise<boolean>
+  bindAfterLogin(bindCode: string, keepLogin: boolean): Promise<boolean>
   /** WebView2 401 时向 Rust 请求 60 秒一次性 resume-ticket，用于同源 POST 恢复 Cookie。 */
   requestResumeTicket(): Promise<string | null>
+  /** 同步原生菜单的登录状态，并读取当前凭据是否允许跨进程使用。 */
+  setLoginState(loggedIn: boolean): Promise<boolean | null>
   /** 退出登录或本机被踢出时清理本地 DPAPI 设备凭据。 */
-  clearLocalCredential(): Promise<void>
+  clearLocalCredential(keepLogin?: boolean): Promise<void>
 }
 
 export interface PlatformApp {

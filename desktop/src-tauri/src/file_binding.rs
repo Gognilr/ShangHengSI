@@ -67,7 +67,7 @@ fn load<T:DeserializeOwned>(a:&Auth,slot:&str)->Result<Option<T>,String>{
 #[derive(Serialize,Deserialize)]
 struct Record{file_id:String,session_id:String,path:PathBuf,sha256:String,size_bytes:u64,last_verified_at:u64}
 #[derive(Serialize,Deserialize,Default)]
-struct Preference{local:bool,explained:bool}
+struct Preference{local:bool}
 #[derive(Serialize)]
 pub struct PrefOut{mode:&'static str}
 #[derive(Serialize,Default)]
@@ -163,14 +163,7 @@ pub async fn desktop_binding_preference(app:AppHandle,window:WebviewWindow,owner
         if let Some(mode)=mode {
             match mode.as_str(){
                 "server"=>pref.local=false,
-                "local"=>{
-                    if !pref.explained {
-                        let ok=app.dialog().message("服务器保留：原件依公司策略保存。\n本地保留：原件由当前电脑保管，公司服务器临时加密处理；移动、删除或改稿可能需要重新关联，历史结果保留。此选择不更改外部 AI 策略。")
-                          .title("选择原件保留方式").buttons(MessageDialogButtons::OkCancelCustom("选择本地保留".into(),"保持服务器保留".into())).blocking_show();
-                        if !ok{return Ok(PrefOut{mode:"server"})}
-                    }
-                    pref.local=true;pref.explained=true;
-                }
+                "local"=>pref.local=true,
                 _=>return Err("不支持的保留方式".into())
             }
             renew(&app,&window,&owner_id,&a)?;store(&a,"preference",&pref)?;

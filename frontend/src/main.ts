@@ -32,14 +32,15 @@ const auth = useAuthStore(pinia)
 setHttpHooks({
   // 会话失效：清除登录状态，回到登录页（带上当前地址，登录后返回）
   onUnauthorized: () => {
-    auth.clear()
-    const current = router.currentRoute.value
-    if (current.name !== 'login') {
-      void router.replace({
-        name: 'login',
-        query: current.fullPath === '/' ? {} : { redirect: current.fullPath },
-      })
-    }
+    void auth.recoverUnauthorized().then(restored => {
+      const current = router.currentRoute.value
+      if (!restored && current.name !== 'login') {
+        void router.replace({
+          name: 'login',
+          query: current.fullPath === '/' ? {} : { redirect: current.fullPath },
+        })
+      }
+    })
   },
   // 服务端要求先改密（例如管理员刚重置了密码）：重新读取登录状态，送回登录卡第二步，改完回到当前页面
   onPasswordChangeRequired: () => {

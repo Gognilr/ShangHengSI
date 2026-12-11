@@ -10,6 +10,8 @@ const ALLOWED_COMMANDS: &[&str] = &[
     "desktop_get_server_info",
     "desktop_open_server_settings",
     "desktop_bind_device",
+    "desktop_set_login_state",
+    "desktop_frontend_ready",
     "desktop_request_resume_ticket",
     "desktop_clear_device_credential",
     "desktop_get_autostart",

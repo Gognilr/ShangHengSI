@@ -2,6 +2,8 @@ pub mod autostart;
 pub mod cert;
 #[cfg(windows)]
 mod chrome;
+#[cfg(windows)]
+mod startup;
 pub mod config;
 pub mod cred;
 pub mod download;
@@ -54,6 +56,8 @@ pub struct AppState {
     pub lifecycle: LifecycleController,
     pub explicit_quit: AtomicBool,
     pub _single_instance: Mutex<Option<SingleInstanceGuard>>,
+    #[cfg(windows)]
+    startup: Mutex<Option<(usize, startup::Splash)>>,
     update_check: Mutex<()>,
     last_update_prompt: Mutex<Option<(String, String)>>,
 }
@@ -100,6 +104,8 @@ fn register_remote_capability(app: &AppHandle, origin: &str) -> Result<(), Strin
         .permission("allow-desktop-get-server-info")
         .permission("allow-desktop-open-server-settings")
         .permission("allow-desktop-bind-device")
+        .permission("allow-desktop-set-login-state")
+        .permission("allow-desktop-frontend-ready")
         .permission("allow-desktop-request-resume-ticket")
         .permission("allow-desktop-clear-device-credential")
         .permission("allow-desktop-get-autostart")
@@ -218,19 +224,32 @@ fn create_or_recreate_main_window(
     let new_win_app = app.clone();
     let new_win_dir = local_data_dir.to_path_buf();
     let new_win_cfg = locked_cfg.clone();
+    let local_fallback = locked_cfg.is_none();
 
+    #[cfg(windows)]
+    let splash = {
+        if let Ok(mut active) = app.state::<AppState>().startup.lock() { active.take(); }
+        if !start_hidden { startup::Splash::show() } else { None }
+    };
+    #[cfg(windows)]
+    let show_webview = !start_hidden && splash.is_none();
+    #[cfg(not(windows))]
+    let show_webview = !start_hidden;
     let mut builder = WebviewWindowBuilder::new(app, "main", webview_url)
         .title("商衡SI")
         .inner_size(1360.0, 860.0)
         .min_inner_size(1024.0, 680.0)
         .center()
-        .visible(!start_hidden)
+        .visible(show_webview)
+        .background_color(tauri::window::Color(243, 246, 249, 255))
+        .initialization_script(include_str!("../../local-ui/startup-ready.js"))
         .data_directory(profile_dir)
-        .on_page_load(|_window, _payload| {
+        .on_page_load(move |_window, _payload| {
             // WebView2/系统首次绘制完成后再收起重复标识；连接故障标题仍保持可见。
             #[cfg(windows)]
             if _payload.event() == tauri::webview::PageLoadEvent::Finished {
                 chrome::hide_normal_main_caption(&_window);
+                if local_fallback { finish_startup(_window.app_handle(), &_window); }
             }
         })
         .on_navigation(move |target_url| {
@@ -268,7 +287,23 @@ fn create_or_recreate_main_window(
         .build()
         .map_err(|e| format!("创建主窗口失败: {e}"))?;
     #[cfg(windows)]
-    chrome::hide_normal_main_caption(&win);
+    {
+        chrome::hide_normal_main_caption(&win);
+        if let (Some(splash), Some(key)) = (splash, startup::window_key(&win)) {
+            if let Ok(mut active) = app.state::<AppState>().startup.lock() {
+                *active = Some((key, splash));
+            }
+            let startup_app = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(15));
+                if let Ok(active) = startup_app.state::<AppState>().startup.lock() {
+                    if let Some((_, splash)) = active.as_ref().filter(|(pending, _)| *pending == key) {
+                        splash.connection_problem();
+                    }
+                }
+            });
+        }
+    }
 
     // 关闭主窗口时最小化到托盘（仅「完全退出」真正结束进程）
     let close_app = app.clone();
@@ -328,6 +363,8 @@ pub fn wake_main_window(app: &AppHandle) {
     state.lifecycle.mark_active();
 
     if let Some(win) = app.get_webview_window("main") {
+        #[cfg(windows)]
+        if state.startup.lock().is_ok_and(|startup| startup.is_some()) { return }
         lifecycle::apply_webview2_resume(win.as_ref());
         let _ = win.show();
         let _ = win.unminimize();
@@ -344,11 +381,6 @@ pub fn wake_main_window(app: &AppHandle) {
         false,
         restore_route.as_deref(),
     );
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
-    }
 }
 
 /// 打开独立本地可信「服务器设置 / 切换服务器」小窗。
@@ -377,15 +409,29 @@ async fn desktop_open_server_settings(app: AppHandle) -> Result<(), String> {
 
 /// 从托盘触发退出登录：同步注销服务端设备会话与本机 DPAPI 凭据、立即清理忙态与路由并重载至登录页。
 pub fn logout_and_reload(app: &AppHandle) {
-    if app.state::<update_gate::Gate>().frozen(){return}
-    app.state::<invoice_folder::Runtime>().clear();
-    let state = app.state::<AppState>();
-    state.lifecycle.reset_for_logout();
-    let cfg_opt = state.effective.read().ok().and_then(|g| g.clone());
-    if let Some(cfg) = cfg_opt.clone() {
-        session::logout_device(&cfg);
-    }
-    let _ = create_or_recreate_main_window(app, &state.local_data_dir, cfg_opt, false, None);
+    if app.state::<update_gate::Gate>().frozen() { return }
+    tray::set_logged_in(app, false);
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<invoice_folder::Runtime>().clear();
+        let state = app.state::<AppState>();
+        state.lifecycle.reset_for_logout();
+        let cfg = state.effective.read().ok().and_then(|g| g.clone());
+        if let Some(cfg) = cfg.as_ref() {
+            session::logout_device(cfg);
+            if let (Some(win), Ok(url)) = (app.get_webview_window("main"), cfg.login_url()) {
+                if let Ok(cookies) = win.cookies_for_url(url) {
+                    for cookie in cookies.into_iter().filter(|cookie| cookie.name() == "aireview_session") {
+                        let _ = win.delete_cookie(cookie);
+                    }
+                }
+            }
+        }
+        let current_origin = state.effective.read().ok().and_then(|g| g.as_ref().map(|c| c.origin.clone()));
+        if current_origin.as_deref() == cfg.as_ref().map(|c| c.origin.as_str()) {
+            let _ = create_or_recreate_main_window(&app, &state.local_data_dir, cfg, false, None);
+        }
+    });
 }
 
 /// 从托盘触发完全退出：置显式退出标志后优雅结束应用。
@@ -536,34 +582,71 @@ fn desktop_get_server_info(state: State<'_, AppState>) -> Option<DesktopServerIn
 }
 
 #[tauri::command]
-fn desktop_bind_device(state: State<'_, AppState>, bind_code: String) -> Result<bool, String> {
+async fn desktop_bind_device(app: AppHandle, bind_code: String, keep_login: Option<bool>) -> Result<bool, String> {
+    let state = app.state::<AppState>();
     let cfg = state
         .effective
         .read()
         .map_err(|_| "读取服务器配置失败".to_string())?
         .clone()
         .ok_or_else(|| "尚未配置服务器地址".to_string())?;
-    session::bind_device(&cfg, bind_code.trim())
+    tauri::async_runtime::spawn_blocking(move || session::bind_device(&cfg, bind_code.trim(), keep_login.unwrap_or(true)))
+        .await.map_err(|_| "设备绑定未完成")?
 }
 
 #[tauri::command]
-fn desktop_request_resume_ticket(state: State<'_, AppState>) -> Result<Option<String>, String> {
+fn desktop_set_login_state(app: AppHandle, logged_in: bool) -> Option<bool> {
+    tray::set_logged_in(&app, logged_in);
+    let state = app.state::<AppState>();
+    let cfg = state.effective.read().ok()?;
+    cfg.as_ref().map(|cfg| cred::keeps_login(&cfg.origin))
+}
+
+#[tauri::command]
+fn desktop_frontend_ready(app: AppHandle, window: WebviewWindow) {
+    #[cfg(windows)]
+    {
+        if window.label() != "main" { return }
+        let state = app.state::<AppState>();
+        if !state.effective.read().is_ok_and(|cfg| cfg.as_ref().is_some_and(|cfg|
+            window.url().is_ok_and(|url| is_same_origin(url.as_str(), &cfg.origin)))) { return }
+        finish_startup(&app, &window);
+    }
+}
+
+#[cfg(windows)]
+fn finish_startup(app: &AppHandle, window: &WebviewWindow) {
+    let state = app.state::<AppState>();
+    let key = startup::window_key(window);
+    if let Ok(mut pending) = state.startup.lock() {
+        if pending.as_ref().is_some_and(|(owner, _)| Some(*owner) == key) {
+            let _ = window.show();
+            let _ = window.set_focus();
+            pending.take();
+        }
+    };
+}
+
+#[tauri::command]
+async fn desktop_request_resume_ticket(app: AppHandle) -> Result<Option<String>, String> {
+    let state = app.state::<AppState>();
     let cfg = state
         .effective
         .read()
         .map_err(|_| "读取服务器配置失败".to_string())?
         .clone()
         .ok_or_else(|| "尚未配置服务器地址".to_string())?;
-    session::request_resume_ticket(&cfg)
+    tauri::async_runtime::spawn_blocking(move || session::request_resume_ticket(&cfg))
+        .await.map_err(|_| "设备登录恢复未完成")?
 }
 
 #[tauri::command]
-fn desktop_clear_device_credential(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+fn desktop_clear_device_credential(app: AppHandle, state: State<'_, AppState>, keep_login: Option<bool>) -> Result<(), String> {
     app.state::<invoice_folder::Runtime>().clear();
     state.lifecycle.reset_for_logout();
     if let Ok(guard) = state.effective.read() {
         if let Some(cfg) = guard.as_ref() {
-            cred::delete_device_token(&cfg.origin);
+            cred::reset_device_token(&cfg.origin, keep_login);
         }
     }
     Ok(())
@@ -812,6 +895,7 @@ fn save_server_and_reconnect(app: &AppHandle, server_url: String, ca_pem: Option
         *guard = new_effective.clone();
     }
 
+    tray::set_server_configured(app, new_effective.is_some());
     // 清除 WebView2 AlwaysAllow 缓存并重建隔离缓存目录的主窗口
     create_or_recreate_main_window(app, &state.local_data_dir, new_effective, false, None)?;
     if let Some(win) = app.get_webview_window("server-settings") {
@@ -840,6 +924,7 @@ fn reset_server_and_reconnect(app: &AppHandle) -> Result<(), String> {
     if let Ok(mut guard) = state.effective.write() {
         *guard = new_effective.clone();
     }
+    tray::set_server_configured(app, new_effective.is_some());
     create_or_recreate_main_window(app, &state.local_data_dir, new_effective, false, None)?;
     Ok(())
 }
@@ -867,6 +952,8 @@ pub fn run() {
             desktop_get_server_info,
             desktop_open_server_settings,
             desktop_bind_device,
+            desktop_set_login_state,
+            desktop_frontend_ready,
             desktop_request_resume_ticket,
             desktop_clear_device_credential,
             desktop_get_autostart,
@@ -916,6 +1003,8 @@ pub fn run() {
                 lifecycle: lifecycle_ctrl,
                 explicit_quit: AtomicBool::new(false),
                 _single_instance: Mutex::new(taken_guard),
+                #[cfg(windows)]
+                startup: Mutex::new(None),
                 update_check: Mutex::new(()),
                 last_update_prompt: Mutex::new(None),
             });
