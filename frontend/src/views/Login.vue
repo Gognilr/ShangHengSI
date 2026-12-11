@@ -22,7 +22,17 @@ const formRef = ref<FormInstance>()
 const form = reactive({ username: '', password: '' })
 const remember = ref(false)
 const keepLogin = ref(true)
+const canToggleKeepLogin = ref(false)
 const submitting = ref(false)
+
+// 仅 3.9.1 及以上桌面客户端支持取消「保持登录」，旧版 3.9.0 沿用始终保持登录的原行为。
+function supportsKeepLoginToggle(version?: string | null): boolean {
+  if (!version) return false
+  const parts = version.trim().split('.').map(part => Number.parseInt(part, 10))
+  if (parts.length < 3 || parts.some(n => Number.isNaN(n))) return false
+  const [major, minor, patch] = parts
+  return major > 3 || (major === 3 && (minor > 9 || (minor === 9 && patch >= 1)))
+}
 const errorText = ref('')
 const desktopDownloadUrl = ref<string | null>(null)
 const companyLogoReady = ref(false)
@@ -52,7 +62,13 @@ const certUrl = `http://${location.hostname}/cert/`
 const step = computed<1 | 2>(() => auth.isLoggedIn && auth.mustChangePassword ? 2 : 1)
 
 onMounted(async () => {
-  if (!platform.isDesktop) {
+  if (platform.isDesktop) {
+    void platform.app.getAppInfo().then(info => {
+      canToggleKeepLogin.value = supportsKeepLoginToggle(info?.version)
+    }).catch(() => {
+      canToggleKeepLogin.value = false
+    })
+  } else {
     void getDesktopDownloadUrl().then(url => { desktopDownloadUrl.value = url }).catch(() => {
       // 下载元数据不可用时不展示失效链接，登录可继续使用。
     })
@@ -86,7 +102,7 @@ async function submit() {
   submitting.value = true
   try {
     const username = form.username.trim()
-    await auth.login(username, form.password, keepLogin.value)
+    await auth.login(username, form.password, canToggleKeepLogin.value ? keepLogin.value : true)
     // 须改密时不把初始密码交给浏览器保存：第二步保存的才是要记住的密码
     if (!platform.isDesktop && remember.value && PasswordCred && !auth.mustChangePassword) {
       try { await navigator.credentials.store(new PasswordCred({ id: username, password: form.password })) } catch { /* 浏览器拒绝保存时只记住用户名 */ }
@@ -227,11 +243,11 @@ const tripAria = STOPS.map((s, i) => `第 ${i + 1} 站 ${s.title}`).join('，')
                 <el-form-item label="密码" prop="password" :error="errorText">
                   <el-input ref="passwordRef" v-model="form.password" aria-label="密码" type="password" show-password autocomplete="current-password" @input="errorText = ''"><template #prefix><Lock :size="16" :stroke-width="1.75" /></template></el-input>
                 </el-form-item>
-                <div v-if="platform.isDesktop" class="remember-row">
+                <div v-if="platform.isDesktop && canToggleKeepLogin" class="remember-row">
                   <el-checkbox v-model="keepLogin">保持登录</el-checkbox>
                   <span class="hint">下次打开客户端时自动登录</span>
                 </div>
-                <div v-else class="remember-row"><el-checkbox v-model="remember">记住账号</el-checkbox><span class="hint">密码由浏览器保存</span></div>
+                <div v-else-if="!platform.isDesktop" class="remember-row"><el-checkbox v-model="remember">记住账号</el-checkbox><span class="hint">密码由浏览器保存</span></div>
                 <el-button type="primary" native-type="submit" :loading="submitting" class="submit">登录</el-button>
               </el-form>
               <nav class="login-downloads" aria-label="下载">
