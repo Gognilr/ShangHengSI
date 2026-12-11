@@ -88,9 +88,8 @@ def test_build_coverage_includes_a05_samples_and_only_identifiers(db_sessionmake
 
     assert coverage["requirements"] == {"total": 2, "issue": 1, "ok": 0, "na": 0, "unable": 1}
     assert coverage["unable"] == [{"req_id": "G-02", "note": "需人工确认"}]
-    assert {item["part"] for item in coverage["excluded"] if item["file"] == 1} >= {
-        "header", "footer", "comment", "textbox"
-    }
+    assert {item["part"] for item in coverage["excluded"] if item["file"] == 1} == {"comment", "textbox"}
+    assert ctx.story_locations == {"F1-H1": ["F1-H1"], "F1-FT1": ["F1-FT1"]}
     assert any(item["file"] == 2 and item["part"] == "hidden_sheet" for item in coverage["excluded"])
     assert coverage["ocr_low"] and coverage["ocr_low"][0] == {"file": 3, "pages": [2]}
     assert coverage["quote_tables"] == []

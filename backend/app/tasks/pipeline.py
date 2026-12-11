@@ -165,7 +165,10 @@ def _parse_file(db: Session, task: Task, f: TaskFile, ocr_used: int, saved: list
     f.docx_grid = asdict(parsed.docx_grid) if parsed.docx_grid is not None else None
     f.page_count = parsed.page_count
     f.has_revisions = parsed.has_revisions
-    f.warnings = parsed.warnings
+    from app.parsing.docx import WARN_HEADER_FOOTER
+
+    stories_reviewed = task.kind != "bid" and f.ext == "docx"
+    f.warnings = [w for w in parsed.warnings if not (stories_reviewed and w == WARN_HEADER_FOOTER)]
     head = "\n".join(n.text for n in parsed.nodes if n.part == "body")[:_HEAD_CHARS]
     if f.doc_type_source != 'user':
         f.doc_type = detect_doc_type(f.original_name, head)

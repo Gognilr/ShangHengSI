@@ -9,7 +9,6 @@ import { ApiError } from '@/api/http'
 import { bidApi, type BidCategory, type BidFolderTree, type BidListQuery, type BidOpeningRuler, type BidSettings, type BidSummary } from '@/api/bid'
 import { formatDateTimeMinute, formatShort } from '@/utils/time'
 import { bidTrip } from '@/utils/trip'
-import { useAuthStore } from '@/stores/auth'
 import SiSegmented from '@/components/ui/SiSegmented.vue'
 import SiTrip from '@/components/ui/SiTrip.vue'
 import BidSettingsDialog from '@/components/bid/BidSettingsDialog.vue'
@@ -17,7 +16,7 @@ import OpeningRuler from '@/components/bid/OpeningRuler.vue'
 import RowMore from '@/components/RowMore.vue'
 import { folderOptions, folderPath, type FolderNode } from '@/components/bid/folders'
 
-const router = useRouter(), route = useRoute(), auth = useAuthStore()
+const router = useRouter(), route = useRoute()
 const items = ref<BidSummary[]>([]), total = ref(0), loading = ref(true), error = ref(''), ready = ref(false)
 const tree = ref<BidFolderTree>({ folders: [], all: 0, unfiled: 0 }), categories = ref<BidCategory[]>([])
 const ruler = ref<BidOpeningRuler>()
@@ -191,7 +190,6 @@ watch(() => route.query.new, value => { if (value) { openDialog(); void router.r
       </div>
       <el-button type="primary" size="large" class="create" @click="openDialog"><Plus :size="18" :stroke-width="1.75" />新建初审项目</el-button>
     </header>
-    <p v-if="auth.can('use.assistant')" class="aside">只是比较几份报价单？用<router-link to="/assistant">工作台的“比价”</router-link></p>
     <SiNotice v-if="error" class="alert" :title="error" type="error" :closable="false" />
     <p v-if="!ready && loading" class="hint" role="status">正在读取项目…</p>
 
@@ -296,8 +294,6 @@ watch(() => route.query.new, value => { if (value) { openDialog(); void router.r
 .entry-lede { margin-bottom: 0; max-width: 720px; }
 .create { flex: none; margin-top: 4px; }
 .create :deep(> span) { gap: 6px; }
-.aside { margin: 10px 0 0; font: var(--si-font-meta); color: var(--si-ink-3); }
-.aside a { margin-left: 2px; color: var(--si-blue-ink); }
 .alert { margin-top: 20px; }
 
 .how { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 32px; }

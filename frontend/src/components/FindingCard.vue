@@ -192,7 +192,7 @@ async function copy(text: string) {
       </div>
       <div class="act">
         <template v-if="status === 'pending'">
-          <el-button size="small" :disabled="saving" @click="canDraft ? emit('revise', f) : setStatus('adopted')"><Check :size="14" :stroke-width="2" />{{ canDraft ? '采纳并应用' : '采纳' }}</el-button>
+          <el-button size="small" :disabled="saving" @click="setStatus('adopted')"><Check :size="14" :stroke-width="2" />采纳</el-button>
           <el-button size="small" text :disabled="saving" @click="setStatus('ignored')">忽略</el-button>
         </template>
         <el-button v-else size="small" text :disabled="saving" @click="setStatus('pending')"><Undo2 :size="14" :stroke-width="1.75" />{{ status === 'adopted' ? '取消采纳' : '取消忽略' }}</el-button>

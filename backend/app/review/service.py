@@ -279,6 +279,7 @@ def build_context(db: DbSession, task: Task, *, stance: str, source: str, user_n
         ratios=section(db, task, seqs) if delta is None else "",
         boundary_locs=delta.boundaries if delta is not None else chunk_boundaries(db, task.id, seqs),
         quote_tables=built.quote_tables,
+        story_locations=built.story_locations or {},
         line_sources=built.line_sources or {},
         delta=delta,
     )
@@ -533,7 +534,7 @@ def _launch(db: DbSession, task: Task, user: User, ip: str | None, *, stance: st
         model_id=model.id, model_label=model.display_name, model_name=model.model_name,
         prompt_version=load_system_template()[0], builtin_req_version=builtin_version(),
         company_req_version=db.scalar(select(func.max(RequirementVersion.version))),
-        created_by=user.id, queued_at=queued_at, receipt=_receipt(db, task, model.display_name, file_ids),
+        created_by=user.id, queued_at=queued_at, receipt=_receipt(db, task, model.display_name, file_ids, ctx.story_locations),
         file_ids=file_ids, material_version=task.material_version, use_shared_clauses=use_template and delta is None,
         scope="delta" if delta is not None else "full", base_run_id=delta.base_run.id if delta is not None else None,
         map_enc=map_snapshot(db, task.id),
@@ -560,7 +561,7 @@ def _confirm_stats(db, task):
     return finish(db, task)
 
 
-def _receipt(db, task, model_label, file_ids=None):
+def _receipt(db, task, model_label, file_ids, story_locations):
     from app.parsing.docx import WARN_COMMENTS, WARN_HEADER_FOOTER
     from app.parsing.xlsx import WARN_HIDDEN_SHEET
     from app.redaction.engine import suspect_views
@@ -570,13 +571,15 @@ def _receipt(db, task, model_label, file_ids=None):
     files = list(db.scalars(select(TaskFile).where(TaskFile.task_id == task.id)))
     if file_ids is not None:
         files = [f for f in files if str(f.id) in {str(fid) for fid in file_ids}]
+    covered_files = {int(loc.split("-")[0][1:]) for loc in story_locations}
     not_sent = dict(images=0, comments=0, headers_footers=0, hidden_sheets=0)
     for file in files:
         # V31Q-57：无精确数量的旧警告按含该类内容的文件计数，不猜对象数量。
         warnings = file.warnings or []
         for key, warning in [('comments', WARN_COMMENTS), ('headers_footers', WARN_HEADER_FOOTER),
                              ('hidden_sheets', WARN_HIDDEN_SHEET)]:
-            not_sent[key] += int(warning in warnings)
+            if key != "headers_footers" or file.seq not in covered_files:
+                not_sent[key] += int(warning in warnings)
         for warning in warnings:
             match = re.search(r'文件中有 (\d+) 个图片或嵌入对象', warning)
             if match:
@@ -701,6 +704,9 @@ class _View:
             r = rows.get(loc)
             if r is None:
                 shown = loc
+            elif r.part in ("header", "footer") and not r.page:
+                label = "页眉" if r.part == "header" else "页脚"
+                shown = f"{label} · {loc}"
             elif r.clause_no:
                 shown = f'{parents[loc]} {r.clause_no}' if parents.get(loc) else r.clause_no
                 if include_pages and r.page:

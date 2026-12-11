@@ -402,7 +402,7 @@ def test_ocr_slot_is_global_lock():
 def text_task(db_sessionmaker, make_task):
     """直接写入正文节点（原文加密，每行一个段落 F1-P1…）并脱敏的任务，状态 awaiting_confirm。"""
 
-    def _make(*lines: str | tuple[str, str], stance: str = "sales") -> Task:
+    def _make(*lines: str | tuple[str, str], stance: str = "sales", include_header: bool = False) -> Task:
         task = make_task([("文件.docx", b"placeholder")], stance=stance)
         with db_sessionmaker() as db:
             f = db.scalar(select(TaskFile).where(TaskFile.task_id == task.id))
@@ -410,8 +410,9 @@ def text_task(db_sessionmaker, make_task):
                 loc, text = line if isinstance(line, tuple) else (f"F1-P{k}", line)
                 db.add(DocNode(task_id=task.id, file_id=f.id, loc=loc, ord=k, kind="paragraph", part="body",
                                text_enc=crypto.encrypt_text(text)))
-            db.add(DocNode(task_id=task.id, file_id=f.id, loc="F1-H1", ord=0, kind="paragraph", part="header",
-                           text_enc=crypto.encrypt_text("页眉 Header Text")))
+            if include_header:
+                db.add(DocNode(task_id=task.id, file_id=f.id, loc="F1-H1", ord=0, kind="paragraph", part="header",
+                               text_enc=crypto.encrypt_text("页眉 Header Text")))
             t = db.get(Task, task.id)
             engine.redact_task(db, t)
             t.status = "awaiting_confirm"
@@ -529,7 +530,7 @@ def test_decide_suspect_errors(db_sessionmaker, text_task):
 
 
 def test_add_user_term_validation(db_sessionmaker, text_task):
-    task = text_task("卖方：星河虚构进出口有限公司", "请联系 Bluefin Example 确认  。")
+    task = text_task("卖方：星河虚构进出口有限公司", "请联系 Bluefin Example 确认  。", include_header=True)
     with db_sessionmaker() as db:
         t = db.get(Task, task.id)
         # V31-S-02：先明确保留默认不确定项，再验证手动补充原文的原有契约。
@@ -543,7 +544,7 @@ def test_add_user_term_validation(db_sessionmaker, text_task):
             return e.value.status, e.value.code
 
         assert err(loc="F1-P9") == (422, "INVALID_SELECTION")
-        assert err(loc="F1-H1", char_start=0, char_end=2) == (422, "INVALID_SELECTION")  # 不是正文节点
+        assert err(loc="F1-H1", char_start=1, char_end=1) == (422, "INVALID_SELECTION")  # DOCX 页眉仍需有效选区
         assert err(char_start=5, char_end=5) == (422, "INVALID_SELECTION")
         assert err(char_end=999) == (422, "INVALID_SELECTION")
         assert err(char_start=-1) == (422, "INVALID_SELECTION")

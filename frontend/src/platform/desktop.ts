@@ -7,7 +7,7 @@ import type {
   DesktopSaveResult,
   DesktopServerInfo,
   DesktopUpdateCheckResult,
-  PlatformAdapter,
+  PlatformAdapter, OriginalSaveTarget,
 } from './contracts'
 
 interface TauriInvokeOptions {
@@ -198,19 +198,27 @@ export const desktopPlatform: PlatformAdapter = {
     },
   },
   file: {
-    async saveBlob(blob: Blob, filename: string, newOnly = false): Promise<DesktopSaveResult> {
+    async saveBlob(blob: Blob, filename: string, newOnly = false, beside?: OriginalSaveTarget): Promise<DesktopSaveResult> {
       const release = acquireDesktopBusyGuard('download')
       try {
         const bytes = new Uint8Array(await blob.arrayBuffer())
+        const headers: Record<string, string> = { 'x-si-filename': encodeURIComponent(filename) }
+        if (beside) Object.assign(headers, {
+          'x-si-owner': beside.ownerId, 'x-si-conversation': beside.sessionId,
+          'x-si-file': beside.fileId, 'x-si-sha256': beside.sha256,
+        })
         const res = await invokeDesktop<{ status: 'saved' | 'cancelled'; fileName?: string }>(
-          newOnly ? 'desktop_save_new_file' : 'desktop_save_file',
+          beside ? 'desktop_save_beside_original' : newOnly ? 'desktop_save_new_file' : 'desktop_save_file',
           bytes,
-          { headers: { 'x-si-filename': encodeURIComponent(filename) } },
+          { headers },
         )
         return { status: res.status, fileName: res.fileName }
       } catch (cause) {
         if (newOnly) {
           const message = String(cause)
+          if (beside && /无法确认原件目录|写入原件目录失败|同名文件过多|not found|not allowed|unknown command|not permitted/i.test(message)) {
+            throw new Error('无法自动保存到原文件目录。请取消勾选，然后选择保存位置。')
+          }
           if (/not found|not allowed|unknown command|not permitted/i.test(message)) {
             throw new Error('当前桌面客户端不支持安全另存。请更新客户端，或在浏览器打开本次审核下载新稿。')
           }

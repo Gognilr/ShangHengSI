@@ -152,6 +152,26 @@ pub fn save_raw_bytes_via_dialog(
     })
 }
 
+pub(crate) fn save_new_beside(
+    directory: &Path, filename: &str, bytes: &[u8],
+) -> Result<SaveFileResult, String> {
+    validate_save_size(bytes.len())?;
+    let safe = sanitize_filename(filename);
+    let (stem, ext) = safe.rsplit_once('.').ok_or("请使用新的 DOCX 文件名")?;
+    if !ext.eq_ignore_ascii_case("docx") {
+        return Err("请使用新的 DOCX 文件名".into());
+    }
+    for index in 0..1000 {
+        let name = if index == 0 { safe.clone() } else { format!("{stem} ({index}).{ext}") };
+        match write_new(&directory.join(&name), bytes) {
+            Ok(()) => return Ok(SaveFileResult { status: "saved".into(), file_name: Some(name) }),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err("写入原件目录失败".into()),
+        }
+    }
+    Err("同名文件过多，请另选保存位置".into())
+}
+
 /// 同目录的临时文件写完并刷新后再发布。最终一步由系统拒绝任何已存在的目标（含别名）。
 fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);

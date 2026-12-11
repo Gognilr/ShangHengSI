@@ -202,6 +202,76 @@ def test_review_success_writes_results(db_sessionmaker, owner, ready_task, llm):
     assert len(requests) == 1
 
 
+
+def test_docx_stories_are_redacted_deduplicated_and_restored(db_sessionmaker, owner, ready_task, llm):
+    import io
+    from zipfile import ZipFile
+
+    from app.review.prompt import split_outbound
+    from tests.fixtures.docx.make_docx_fixtures import Doc
+
+    phone = "13800138000"
+    email = "fictional-contract@example.invalid"
+    footer = f"{REAL_OUR_NAME} ｜ 售后电话：{phone}"
+    fixture = Doc("fictional-stories", "不同页脚部件含相同正文；共享部件只解析一次")
+    fixture.para("虚构销售合同")
+    fixture.para(f"卖方：{REAL_OUR_NAME}")
+    fixture.para(f"买方：{REAL_BUYER_NAME}")
+    fixture.set_header(f"联系邮箱：{email}")
+    fixture.set_footer(footer)
+    data = io.BytesIO()
+    with ZipFile(io.BytesIO(fixture.build())) as source, ZipFile(data, "w") as target:
+        for name in source.namelist():
+            content = source.read(name)
+            if name == "word/document.xml":
+                content = content.replace(b'<w:pgSz', b'<w:footerReference w:type="even" r:id="rIdEven"/>'
+                                          b'<w:footerReference w:type="first" r:id="rIdFtr"/><w:pgSz')
+            if name == "word/_rels/document.xml.rels":
+                content = content.replace(b"</Relationships>",
+                    b'<Relationship Id="rIdEven" Type="http://schemas.openxmlformats.org/officeDocument/'
+                    b'2006/relationships/footer" Target="footer2.xml"/></Relationships>')
+            if name == "[Content_Types].xml":
+                content = content.replace(b"</Types>", b'<Override PartName="/word/footer2.xml" '
+                                          b'ContentType="application/vnd.openxmlformats-officedocument.'
+                                          b'wordprocessingml.footer+xml"/></Types>')
+            target.writestr(name, content)
+        target.writestr("word/footer2.xml", source.read("word/footer1.xml"))
+    task = ready_task(owner, files=[("虚构合同.docx", data.getvalue())])
+
+    def respond(output, messages):
+        text = messages[1]["content"]
+        line = next(line for line in text.splitlines() if line.startswith("[F1-FT1]"))
+        output["findings"][0].update(locs=["F1-FT1"], quote=line.split("] ", 1)[1])
+
+    requests = llm(handler=custom_reply(respond))
+    blocked = new_run(db_sessionmaker, task, owner)
+    protected = tamper(db_sessionmaker, task, "F1-FT1", footer)
+    run_job(db_sessionmaker, blocked.id)
+    assert not requests
+    assert get_run(db_sessionmaker, blocked.id).status == "blocked"
+    tamper(db_sessionmaker, task, "F1-FT1", protected)
+
+    run = new_run(db_sessionmaker, task, owner)
+    run_job(db_sessionmaker, run.id)
+    assert len(requests) == 1
+    with db_sessionmaker() as db:
+        stored = db.get(ReviewRun, run.id)
+        assert stored.status == "completed"
+        row, = db.scalars(select(Finding).where(Finding.run_id == run.id))
+        assert row.locs == ["F1-FT1", "F1-FT2"] and row.cite_status == "verified"
+        assert crypto.decrypt_text(row.quote_snapshot_enc) == footer
+        assert service.run_detail(db, stored).findings[0].quote == footer
+        assert not any(entry["part"] in ("header", "footer") for entry in stored.coverage["excluded"])
+        assert stored.receipt["not_sent"]["headers_footers"] == 0
+        request, = db.scalars(select(LlmCall).where(LlmCall.run_id == run.id))
+        assert request.status == "sent" and stored.receipt["rechecks"] == 1
+        assert all(raw not in request.request_text for raw in (phone, email, REAL_OUR_NAME))
+        assert request.request_text.count("售后电话") == 1
+        assert "[F1-H1]" in request.request_text and "[F1-FT2]" not in request.request_text
+        built = engine.build_outbound(db, db.get(Task, task.id))
+        assert "售后电话" in split_outbound(built.text)[1]
+        assert built.story_locations["F1-FT1"] == ["F1-FT1", "F1-FT2"]
+
 def test_high_count_and_partial(db_sessionmaker, owner, ready_task, llm):
     task = ready_task(owner)
 

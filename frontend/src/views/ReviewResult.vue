@@ -14,6 +14,8 @@ import SplitHandle, { readStoredWidth } from '@/components/SplitHandle.vue'
 import type { CanvasAnnotation } from '@/components/ConfirmCanvas.vue'
 import FindingsRail, { type Zone } from '@/components/result/FindingsRail.vue'
 import ResultCanvas from '@/components/result/ResultCanvas.vue'
+import { useAuthStore } from '@/stores/auth'
+import RevisionSaveBar from '@/components/result/RevisionSaveBar.vue'
 import RevisionConfirmDialog from '@/components/result/RevisionConfirmDialog.vue'
 import NotFound from '@/views/NotFound.vue'
 import { ApiError } from '@/api/http'
@@ -158,7 +160,7 @@ const findings = computed<Finding[]>(() => (run.value?.findings ?? []).filter(f 
   && (!fHandling.value || f.handling_status === fHandling.value)))
 const noOf = (id: string) => String((run.value?.findings.findIndex(f => f.id === id) ?? -1) + 1).padStart(2, '0')
 const annotations = computed<CanvasAnnotation[]>(() => findings.value.filter(f => f.locs.length)
-  .map(f => ({ id: f.id, no: noOf(f.id), severity: f.severity, loc: f.locs[0]!, excerpt: f.quote_excerpt, title: f.title })))
+  .flatMap(f => f.locs.map(loc => ({ id: f.id, no: noOf(f.id), severity: f.severity, loc, excerpt: f.quote_excerpt, title: f.title }))))
 const localLocs = computed(() => localOnly.value || zone.value === 'local' ? localItems.value.flatMap(l => l.locs) : [])
 
 const canvas = ref<InstanceType<typeof ResultCanvas>>()
@@ -247,6 +249,7 @@ async function exportAnnotated(seq: number) {
 }
 
 // ---- DOCX 原生修订版（V39-D-01）----
+const auth = useAuthStore()
 const revisionOpen = ref(false)
 const revisionSeq = ref(0)
 const revisionFileName = ref('')
@@ -358,6 +361,8 @@ onMounted(() => {
         </div>
       </div>
       <ReRunDialog v-model="rerunOpen" :task="task" />
+      <RevisionSaveBar v-if="reviseEnabled && run && auth.can('use.export')" :key="run.id" :run-id="run.id" :session-id="task.id"
+        :files="revisableFiles" :findings="run.findings" :target="revisionTarget" @details="openRevisionDialog" @saved="onRevisionSaved" />
       <RevisionConfirmDialog
         v-if="run"
         v-model="revisionOpen"

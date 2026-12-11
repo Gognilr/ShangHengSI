@@ -42,16 +42,20 @@ def build_coverage(db: Session, task: Task, ctx: ReviewContext, review: Validate
                 unable_by_reason[normalize_unable_reason(result.verdict, result.unable_reason)] += 1
                 unable.append({"req_id": result.req_id, "note": result.note})
 
+    from app.parsing.docx import WARN_HEADER_FOOTER
+
+    covered_stories = {loc for group in ctx.story_locations.values() for loc in group}
+    covered_files = {int(loc.split("-")[0][1:]) for loc in covered_stories}
     excluded: Counter[tuple[int, str]] = Counter()
     low_pages: dict[int, set[int]] = defaultdict(set)
     rows = db.execute(
-        select(TaskFile.seq, DocNode.part, DocNode.kind, DocNode.page, DocNode.ocr_conf)
+        select(TaskFile.seq, DocNode.part, DocNode.loc, DocNode.page, DocNode.ocr_conf)
         .join(TaskFile, TaskFile.id == DocNode.file_id)
         .where(DocNode.task_id == task.id)
         .order_by(TaskFile.seq, DocNode.ord)
     )
-    for seq, part, kind, page, confidence in rows:
-        if part != "body":
+    for seq, part, loc, page, confidence in rows:
+        if part != "body" and loc not in covered_stories:
             excluded[(seq, part)] += 1
         if (part == "body" and confidence is not None
                 and confidence < LOW_OCR_CONF and page is not None):
@@ -75,6 +79,8 @@ def build_coverage(db: Session, task: Task, ctx: ReviewContext, review: Validate
     files = db.scalars(select(TaskFile).where(TaskFile.task_id == task.id).order_by(TaskFile.seq))
     for file in files:
         for warning in file.warnings or []:
+            if warning == WARN_HEADER_FOOTER and file.seq in covered_files:
+                continue
             warnings.append({"file": file.seq, "text": str(warning)})
 
     # V31Q-67 ①：L-21 只计数量，结果页与报告首页据此加固定提醒

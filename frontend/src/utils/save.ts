@@ -1,5 +1,6 @@
 import { ElMessage } from 'element-plus'
 import { platform } from '@/platform'
+import type { OriginalSaveTarget } from '@/platform/contracts'
 import { saveInto } from '@/utils/workFolder'
 
 type SaveHandle = { name: string; createWritable(): Promise<{ write(data: Blob): Promise<void>; close(): Promise<void>; abort(): Promise<void> }> }
@@ -43,9 +44,9 @@ async function saveAs(blob: Blob, filename: string): Promise<'saved' | 'cancelle
  * 否则弹出系统“另存为”；不支持、激活已过期或写入失败时按普通下载。
  * 区分保存、取消和普通下载，供调用方更新导出状态。
  */
-export async function saveBlob(blob: Blob, filename: string, newOnly = false): Promise<SaveResult> {
+export async function saveBlob(blob: Blob, filename: string, newOnly = false, beside?: OriginalSaveTarget): Promise<SaveResult> {
   if (platform.isDesktop) {
-    const res = await platform.file.saveBlob(blob, filename, newOnly)
+    const res = await platform.file.saveBlob(blob, filename, newOnly, beside)
     if (res.status === 'saved') {
       ElMessage.success(`已保存：${res.fileName ?? filename}`)
       return 'saved'

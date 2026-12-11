@@ -131,7 +131,7 @@ async function handle(status: HandlingStatus) {
     // 已是该状态时不重复保存，只跳到下一条待处理
     if (current.handling_status !== status) emit('updated', await runsApi.patchFinding(current.id, { handling_status: status }))
     const next = [...list.slice(at + 1), ...list.slice(0, at)].find(f => f.handling_status === 'pending')
-    if (next) emit('select', next)
+    emit('select', next ?? current)
   } catch (e) { ElMessage.error(e instanceof ApiError ? e.message : '保存失败，请重试') }
   finally { keyBusy = false }
 }
@@ -142,8 +142,10 @@ function onHandled(f: Finding) {
   window.clearTimeout(handledTimer)
   handledTimer = window.setTimeout(() => {
     if (props.selectedId !== f.id) return
-    const list = live.value, at = list.findIndex(x => x.id === f.id)
-    const next = [...list.slice(at + 1), ...list.slice(0, at)].find(x => x.handling_status === 'pending')
+    const list = allLive.value, at = list.findIndex(x => x.id === f.id)
+    const visibleIds = new Set(live.value.map(x => x.id))
+    const next = [...list.slice(at + 1), ...list.slice(0, at)]
+      .find(x => x.id !== f.id && x.handling_status === 'pending' && visibleIds.has(x.id))
     emit('select', next ?? f) // 选中同一条即收起
   }, motionMs('struct'))
 }

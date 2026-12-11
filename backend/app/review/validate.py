@@ -69,6 +69,7 @@ class DocNodeView:
     clause_no: str | None = None
     target_loc: str | None = None  # 报价明细表汇总行：入库时换成的位置（表头行第一个单元格）
     original_spans: list[tuple[int, int]] | None = None
+    part: str = "body"
 
 
 _SANCTIONS_RANK = {"high": 2, "attention": 1, "none": 0}
@@ -318,7 +319,9 @@ def validate_output(raw: str, ctx: ReviewContext, nodes: dict[str, DocNodeView],
 
     chunk 不为 None 时，第 3 条只保留本段内的位置编号。
     """
-    allowed = nodes if chunk is None else {loc: v for loc, v in nodes.items() if loc in chunk.locs}
+    allowed = {loc: v for loc, v in nodes.items()
+               if (chunk is None or loc in chunk.locs)
+               and (v.part == "body" or loc in ctx.story_locations)}
     if ctx.delta is not None:  # 增量轮：位置只认本次发送的变化行
         allowed = {loc: v for loc, v in allowed.items() if loc in ctx.delta.locs}
     out = parse_output(raw, DeltaOutput if ctx.delta is not None else ModelOutput)
@@ -363,7 +366,9 @@ def validate_output(raw: str, ctx: ReviewContext, nodes: dict[str, DocNodeView],
             first = nodes[locs[0]]
             snapshot = with_clause_no(first.text, first.clause_no)
             original = _quote_original(f.quote, first)
-        locs = list(dict.fromkeys(nodes[loc].target_loc or loc for loc in locs))  # 汇总行 → 表头行（Q-72 ⑥）
+        # 汇总行回到表头；重复页眉页脚回到全部可定位节点。
+        locs = list(dict.fromkeys(target for loc in locs
+                                  for target in ctx.story_locations.get(loc, [nodes[loc].target_loc or loc])))
         findings.append(FindingView(
             title=f.title.strip()[:TITLE_MAX] or "未命名问题",
             category=map_category(f.category), severity=map_severity(f.severity),  # 第 2 条
@@ -442,20 +447,20 @@ def merge_reviews(ctx: ReviewContext, outcomes: list[ChunkOutcome]) -> Validated
 
 def load_node_views(db: Session, task_id: uuid.UUID,
                     quote_tables: list[QuoteTable] | tuple = ()) -> dict[str, DocNodeView]:
-    """本任务正文节点（part=body），按文档顺序；另加报价明细表的汇总行（Q-72 ⑥）：
+    """本任务正文与 DOCX 页眉页脚节点，按文档顺序；另加报价明细表的汇总行（Q-72 ⑥）：
 
     汇总行按外发时的文字校验引用，原文快照为汇总行文字按对照表还原的结果，入库位置换成表头行第一个单元格。
     """
     from app.redaction.engine import (load_redaction_map, NodeIn, _Span, _ratio_inserts, _main_prefix,
-                                      _render, redacted_to_original)
+                                      _render, redacted_to_original, review_region)
     from app.redaction import detect
 
     rows = db.scalars(
         select(DocNode).join(TaskFile, TaskFile.id == DocNode.file_id)
-        .where(DocNode.task_id == task_id, DocNode.part == "body").order_by(TaskFile.seq, DocNode.ord)
+        .where(DocNode.task_id == task_id, review_region()).order_by(DocNode.part != "body", TaskFile.seq, DocNode.ord)
     )
     views = {r.loc: DocNodeView(r.loc, r.redacted_text or "", crypto.decrypt_text(r.text_enc) if r.text_enc else "",
-                                r.clause_no) for r in rows}
+                                r.clause_no, part=r.part) for r in rows}
     originals = [NodeIn(v.loc, v.text, v.clause_no) for v in views.values()]
     by_loc, amount_spans = {}, []
     for item in db.scalars(select(RedactionItem).where(RedactionItem.task_id == task_id)

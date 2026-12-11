@@ -20,6 +20,7 @@ import ExportButton from '@/components/result/ExportButton.vue'
 import FindingsRail, { type Zone } from '@/components/result/FindingsRail.vue'
 import ReceiptStrip from '@/components/result/ReceiptStrip.vue'
 import ResultCanvas from '@/components/result/ResultCanvas.vue'
+import RevisionSaveBar from '@/components/result/RevisionSaveBar.vue'
 import RevisionConfirmDialog from '@/components/result/RevisionConfirmDialog.vue'
 import SplitHandle, { readStoredWidth } from '@/components/SplitHandle.vue'
 import { docTypeLabel, runStatusLabel, sourceLabel, stanceLabel } from '@/utils/labels'
@@ -93,7 +94,7 @@ const findings = computed<Finding[]>(() => (run.value?.findings ?? []).filter(f 
   && (!fHandling.value || f.handling_status === fHandling.value)))
 const noOf = (id: string) => String((run.value?.findings.findIndex(f => f.id === id) ?? -1) + 1).padStart(2, '0')
 const annotations = computed<CanvasAnnotation[]>(() => findings.value.filter(f => f.locs.length && f.carry !== 'resolved')
-  .map(f => ({ id: f.id, no: noOf(f.id), severity: f.severity, loc: f.locs[0]!, excerpt: f.quote_excerpt, title: f.title })))
+  .flatMap(f => f.locs.map(loc => ({ id: f.id, no: noOf(f.id), severity: f.severity, loc, excerpt: f.quote_excerpt, title: f.title }))))
 const localLocs = computed(() => zone.value === 'local' ? localItems.value.flatMap(l => l.locs) : [])
 
 watch(() => props.selectedRun, id => { void loadRun(id) }, { immediate: true })
@@ -403,12 +404,14 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
             <span class="discuss-title">讨论问题 {{ noOf(discussed.id) }}</span>
           </header>
           <div class="discuss-card">
-            <FindingCard :finding="discussed" :no="noOf(discussed.id)" :selected="cardOpen" :revise-enabled="canReviseFinding(discussed)" @select="cardOpen = !cardOpen" @updated="onUpdated" @revise="onReviseFinding" />
+            <FindingCard :finding="discussed" :no="noOf(discussed.id)" :selected="cardOpen" :revise-enabled="canReviseFinding(discussed)" @select="cardOpen = !cardOpen" @handled="cardOpen = false" @updated="onUpdated" @revise="onReviseFinding" />
           </div>
           <div class="discuss-body"><slot name="discussion" :finding="discussed" :no="noOf(discussed.id)" :update="onUpdated" :locate="locateLoc" /></div>
         </section>
       </div>
     </div>
+    <RevisionSaveBar v-if="reviseEnabled && run && auth.can('use.export')" :key="run.id" :run-id="run.id" :session-id="session.id"
+      :files="revisableFiles" :findings="run.findings" :target="revisionTarget" @details="openRevisionDialog" @saved="onRevisionSaved" />
     <RevisionConfirmDialog
       v-if="run"
       v-model="revisionOpen"

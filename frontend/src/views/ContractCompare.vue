@@ -34,7 +34,7 @@ onBeforeUnmount(() => request?.abort())
 
 const LABEL: Record<Side, string> = { baseline: '基准稿', revised: '修改稿' }
 function setFile(side: Side, file: File | undefined) {
-  if (!file) return
+  if (busy.value || !file) return
   if (!/\.docx?$/i.test(file.name)) { files[side].value = null; error.value = `${LABEL[side]}只支持 DOCX 和 DOC 文件，请重新选择。`; return }
   files[side].value = file
   error.value = ''
@@ -64,7 +64,9 @@ async function start() {
     syncScroll.value = true
     result.value = output
   } catch (e) {
-    if (!controller.signal.aborted) error.value = e instanceof ApiError ? e.message : '对比失败，请重新选择文件后重试。'
+    if (!controller.signal.aborted) error.value = e instanceof ApiError
+      ? `${e.message} 可直接重试，或更换文件后再比对。`
+      : '比对失败。已保留两份文件，请重试。'
   } finally {
     request = undefined
     busy.value = false
@@ -364,20 +366,24 @@ function step(delta: number) {
       <p class="entry-lede">把两稿并排放好，逐段找出改动、新增和删除。全程在本机比对，不留记录，离开即清。</p>
     </header>
     <SiNotice v-if="error" class="error" type="error" :title="error" :closable="false" />
-    <div class="two-sheets" :class="{ ready }">
+    <div class="two-sheets" :class="{ ready }" :data-compare-fx="fx">
       <template v-for="side in (['baseline', 'revised'] as const)" :key="side">
-        <div :ref="side === 'baseline' ? (el => { firstSheet = el as HTMLElement }) : undefined" class="sheet si-hov" :class="[side, { full: !!files[side].value, drag: dragSide === side }]"
+        <div :ref="side === 'baseline' ? (el => { firstSheet = el as HTMLElement }) : undefined" class="sheet si-hov" :class="[side, { full: !!files[side].value, drag: dragSide === side, guide: side === 'revised' && !!baseline && !revised }]"
           role="button" tabindex="0" :aria-label="`选择${LABEL[side]}`" :aria-disabled="busy"
           @click="!busy && pickers[side].value?.click()" @keydown.enter.self="!busy && pickers[side].value?.click()"
           @dragenter.prevent="dragSide = side" @dragover.prevent @dragleave.self="dragSide = null" @drop.prevent="drop($event, side)">
           <span class="sp"><component :is="files[side].value ? FileText : FilePlus" :size="26" :stroke-width="1.5" /></span>
           <b>{{ LABEL[side] }}</b>
           <span v-if="files[side].value" class="fname" :title="files[side].value!.name">{{ files[side].value!.name }}</span>
-          <span v-else class="hint">{{ dragSide === side ? '松开即可放好' : side === 'baseline' ? '拖入或点击选择，通常是最初的版本' : '拖入或点击选择，通常是对方改过的版本' }}</span>
+          <span v-else class="hint">{{ dragSide === side ? '松开即可放好' : side === 'baseline' ? '拖入或点击选择，通常是最初的版本' : baseline ? '现在放入修改稿' : '拖入或点击选择，通常是对方改过的版本' }}</span>
         </div>
         <div v-if="side === 'baseline'" class="mid">
           <span class="stitch" aria-hidden="true" />
-          <el-button type="primary" size="large" :disabled="!ready || busy" :loading="busy" @click="start"><GitCompareArrows v-if="!busy" :size="16" :stroke-width="1.75" />{{ busy ? '正在本机对比' : '开始对比' }}</el-button>
+          <el-button type="primary" size="large" :disabled="!ready || busy" :aria-busy="busy" @click="start">
+            <span v-if="busy" class="compare-mix" aria-hidden="true"><i /><i /><i /></span>
+            <GitCompareArrows v-else :size="16" :stroke-width="1.75" />
+            <span role="status">{{ busy ? '比对中…' : error && ready ? '重试比对' : '开始比对' }}</span>
+          </el-button>
           <span class="stitch" aria-hidden="true" />
         </div>
       </template>
@@ -505,6 +511,19 @@ html[data-fx="full"] .sheet.full .sp { animation: sh-in var(--si-d3) var(--si-ea
 .fname { max-width: 100%; overflow: hidden; color: var(--si-ink-2); font: var(--si-font-label); text-overflow: ellipsis; white-space: nowrap; }
 .mid { display: flex; flex-direction: column; align-items: center; gap: 12px; }
 .mid :deep(.el-button > span) { gap: 6px; }
+.sheet.guide { border-color: var(--si-brand-line); }
+[data-compare-fx="full"] .sheet.guide:not(.drag) { animation: compare-guide 2.8s ease-in-out infinite; }
+@keyframes compare-guide { 50% { border-color: var(--si-hair); } }
+.compare-mix { position: relative; display: inline-flex; align-items: center; gap: 2px; width: 22px; height: 16px; }
+.compare-mix i { width: 6px; height: 6px; border-radius: 50%; background: var(--si-danger-soft); }
+.compare-mix i:nth-child(2) { background: var(--si-ok-soft); }
+.compare-mix i:nth-child(3) { background: var(--si-blue-tint); }
+[data-compare-fx="full"] .compare-mix { animation: compare-mix 1.6s ease-in-out infinite; }
+[data-compare-fx="full"] .compare-mix i:nth-child(2) { transform: translateY(-4px); }
+@keyframes compare-mix { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .two-sheets .sheet.guide, .two-sheets .compare-mix { animation: none; }
+}
 .stitch { width: 96px; height: 2px; background: repeating-linear-gradient(90deg, var(--si-hair-strong) 0 6px, transparent 6px 11px); transition: background var(--si-d3) var(--si-ease-out); }
 .ready .stitch { background: repeating-linear-gradient(90deg, var(--si-brand) 0 6px, transparent 6px 11px); }
 .foot { margin: 20px 0 0; color: var(--si-ink-3); font: var(--si-font-meta); text-align: center; }

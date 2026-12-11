@@ -42,7 +42,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::ipc::CapabilityBuilder;
 use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 pub const APP_IDENTIFIER: &str = "com.shangheng.si";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -112,6 +112,7 @@ fn register_remote_capability(app: &AppHandle, origin: &str) -> Result<(), Strin
         .permission("allow-desktop-set-autostart")
         .permission("allow-desktop-save-file")
         .permission("allow-desktop-save-new-file")
+        .permission("allow-desktop-save-beside-original")
         .permission("allow-desktop-print-window")
         .permission("allow-desktop-open-url")
         .permission("allow-desktop-notify")
@@ -244,6 +245,8 @@ fn create_or_recreate_main_window(
         .background_color(tauri::window::Color(243, 246, 249, 255))
         .initialization_script(include_str!("../../local-ui/startup-ready.js"))
         .data_directory(profile_dir)
+        // Windows 由共享页面接收 HTML5 文件拖放，避免 Tauri 抢先接管主窗口的拖放事件。
+        .disable_drag_drop_handler()
         .on_page_load(move |_window, _payload| {
             // WebView2/系统首次绘制完成后再收起重复标识；连接故障标题仍保持可见。
             #[cfg(windows)]
@@ -683,36 +686,71 @@ fn desktop_set_autostart(enabled: bool) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn desktop_save_file(
+async fn desktop_save_file(
     app: AppHandle,
     request: tauri::ipc::Request<'_>,
 ) -> Result<SaveFileResult, String> {
-    save_export(app, request, false)
+    save_export(app, request, false).await
 }
 
 #[tauri::command]
-fn desktop_save_new_file(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<SaveFileResult, String> {
-    save_export(app, request, true)
+async fn desktop_save_new_file(
+    app: AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<SaveFileResult, String> {
+    save_export(app, request, true).await
 }
 
-fn save_export(app: AppHandle, request: tauri::ipc::Request<'_>, new_only: bool) -> Result<SaveFileResult, String> {
-    let gate=app.state::<update_gate::Gate>();
-    let _saving=gate.saving.try_lock().map_err(|_| "另有文件保存正在进行")?;
-    if gate.frozen(){return Err(update_gate::DEFER.into())}
+#[tauri::command]
+fn desktop_save_beside_original(
+    app: AppHandle, window: WebviewWindow, request: tauri::ipc::Request<'_>,
+) -> Result<SaveFileResult, String> {
+    let gate = app.state::<update_gate::Gate>();
+    let _saving = gate.saving.try_lock().map_err(|_| "另有文件保存正在进行")?;
+    if gate.frozen() { return Err(update_gate::DEFER.into()); }
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("桌面端保存仅接受原始二进制 IPC 数据".into());
+    };
+    download::validate_save_size(bytes.len())?;
+    let header = |name| request.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let filename = download::decode_percent_filename(header("x-si-filename"));
+    file_binding::with_verified_original_directory(
+        &app, &window, header("x-si-owner"), header("x-si-conversation"),
+        header("x-si-file"), header("x-si-sha256"),
+        |dir| download::save_new_beside(dir, &filename, bytes),
+    )
+}
+
+async fn save_export(
+    app: AppHandle,
+    request: tauri::ipc::Request<'_>,
+    new_only: bool,
+) -> Result<SaveFileResult, String> {
     let raw_name = request
         .headers()
         .get("x-si-filename")
         .and_then(|v| v.to_str().ok())
         .map(download::decode_percent_filename)
         .unwrap_or_else(|| "导出文件".to_string());
-    match request.body() {
+    let bytes = match request.body() {
         tauri::ipc::InvokeBody::Raw(bytes) => {
-            download::save_raw_bytes_via_dialog(&app, &raw_name, bytes, new_only)
+            download::validate_save_size(bytes.len())?;
+            bytes.to_vec()
         }
         tauri::ipc::InvokeBody::Json(_) => {
-            Err("桌面端保存仅接受原始二进制 IPC 数据（禁止 Base64 编码）".into())
+            return Err("桌面端保存仅接受原始二进制 IPC 数据（禁止 Base64 编码）".into());
         }
-    }
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let gate = app.state::<update_gate::Gate>();
+        let _saving = gate.saving.try_lock().map_err(|_| "另有文件保存正在进行")?;
+        if gate.frozen() {
+            return Err(update_gate::DEFER.into());
+        }
+        download::save_raw_bytes_via_dialog(&app, &raw_name, &bytes, new_only)
+    })
+    .await
+    .map_err(|_| "文件保存任务未完成".to_string())?
 }
 
 #[tauri::command]
@@ -960,6 +998,7 @@ pub fn run() {
             desktop_set_autostart,
             desktop_save_file,
             desktop_save_new_file,
+            desktop_save_beside_original,
             desktop_print_window,
             desktop_open_url,
             desktop_notify,

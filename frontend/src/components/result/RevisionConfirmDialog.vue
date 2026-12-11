@@ -69,15 +69,11 @@ async function handle(i: Item, add: boolean) {
   catch (e) { if (epoch === version) { preview.value = null; notice.value = { type: 'error', title: problem(e, '未能核对工作稿，请刷新后重试') } } }
   finally { if (epoch === version) phase.value = 'idle' }
 }
-async function refresh(candidate = '') {
+async function refresh() {
   const epoch = ++version
   phase.value = 'loading'; notice.value = null; preview.value = null
   try {
-    const loaded = await load(epoch)
-    if (!loaded || !candidate) return
-    const i = loaded.items.find(it => it.finding_id === candidate)
-    if (!i) throw new Error('本条意见不属于当前文件，未应用')
-    if (i.handling_status !== 'adopted') await change(i, true, epoch)
+    await load(epoch)
   } catch (e) {
     if (epoch !== version) return
     if (e instanceof ApiError && e.code === 'ORIGINAL_ACTION_REQUIRED') visible.value = false
@@ -88,7 +84,7 @@ watch(() => [props.modelValue, props.runId, props.fileSeq, props.sessionId, prop
   version++; phase.value = 'idle'; preview.value = null; notice.value = null
   manual.value = {}; editor.value = ''; text.value = ''; mode.value = 'clean'
   focusId.value = props.initialFindingIds?.[0] ?? ''
-  if (visible.value) void refresh(focusId.value)
+  if (visible.value) void refresh()
 }, { immediate: true, flush: 'post' })
 onBeforeUnmount(() => { version++ })
 async function recheck(id: string) {

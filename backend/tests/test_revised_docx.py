@@ -15,7 +15,7 @@ from app.export.annotated_docx import _parts, safe_xml
 from app.parsing.docx import parse_docx
 from app.security import crypto
 from app.tasks import storage
-from tests.review_support import env  # noqa: F401
+from tests.review_support import env, ready_task  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("env")
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -448,3 +448,54 @@ def test_adopted_draft_only_applies_reviewed_set_to_new_file(rev_case, login, db
     handling("duplicate", "adopted")
     assert generate("clean", [key], snapshots()).json()["code"] == "DRAFT_CHANGED"
     assert generate("clean", [key, "duplicate"], snapshots()).json()["code"] == "ANCHOR_NOT_PRECISE"
+
+def test_one_clean_copy_contains_ten_adoptions(make_user, db_sessionmaker, ready_task, login, tmp_path):
+    user = make_user("ten-adoptions")
+    doc = Document()
+    originals = [f"第{number}项交付期限为七个工作日。" for number in range(1, 11)]
+    replacements = [text.replace("七", "十") for text in originals]
+    for text in originals:
+        doc.add_paragraph(text)
+    stream = io.BytesIO()
+    doc.save(stream)
+    data = stream.getvalue()
+    task = ready_task(user, files=[("虚构十条合同.docx", data)])
+    with db_sessionmaker() as db:
+        db.get(Task, task.id).status = "reviewed"
+        run = ReviewRun(task_id=task.id, run_no=1, status="completed", stance="sales", source="outgoing",
+                        main_doc_type="contract", created_by=user.id)
+        db.add(run)
+        db.flush()
+        rid = run.id
+        findings = []
+        for seq, (original, replacement) in enumerate(zip(originals, replacements), 1):
+            findings.append(Finding(task_id=task.id, run_id=rid, seq=seq, title=f"建议{seq}", category="legal",
+                                    severity="medium", locs=[f"F1-P{seq}"], cite_status="verified",
+                                    quote_model=original, quote_orig_enc=crypto.encrypt_text(original),
+                                    problem="核对交付期限", suggested_text=replacement, handling_status="pending"))
+        db.add_all(findings)
+        db.flush()
+        ids = [row.id for row in findings]
+        db.commit()
+
+    client, csrf = login(user.username)
+    headers = {"X-CSRF-Token": csrf}
+    for fid in ids:
+        response = client.patch(f"/api/v1/findings/{fid}", headers=headers, json={"handling_status": "adopted"})
+        assert response.status_code == 200, response.text
+    base = f"/api/v1/runs/{rid}/revisions"
+    response = client.post(f"{base}/preview", headers=headers, json={"file_seq": 1})
+    assert response.status_code == 200, response.text
+    preview = response.json()
+    items = preview["items"]
+    assert len(items) == 10 and all(i["applicable"] and i["handling_status"] == "adopted" for i in items)
+    response = client.post(f"{base}/generate", headers=headers, json={
+        "file_seq": 1, "file_sha256": preview["file_sha256"], "draft_mode": "clean",
+        "items": [{key: i[key] for key in ("finding_id", "preview_token")} for i in items],
+    })
+    assert response.status_code == 200, response.text
+    assert response.headers["X-SI-Applied"] == "10" and response.headers["X-SI-Skipped"] == "0"
+    assert [n.text for n in parse_docx(response.content, 1).nodes] == replacements
+    assert [n.text for n in parse_docx(data, 1).nodes] == originals
+    (tmp_path / "fictional-original.docx").write_bytes(data)
+    (tmp_path / "fictional-applied-ten.docx").write_bytes(response.content)

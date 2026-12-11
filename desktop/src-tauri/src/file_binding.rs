@@ -221,6 +221,30 @@ pub async fn desktop_binding_action(app:AppHandle,window:WebviewWindow,owner_id:
     }).await.map_err(|_|"本机原件操作失败")?
 }
 
+/// 用受保护的原件绑定确定目录；读取时重新核对原件指纹。
+pub(crate) fn with_verified_original_directory<T>(
+    app: &AppHandle, window: &WebviewWindow, owner: &str, conversation: &str,
+    file_id: &str, expected_sha256: &str, operation: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    let missing = "无法确认原件目录";
+    if !uuid_text(conversation) || !uuid_text(file_id) || !valid_sha(expected_sha256) {
+        return Err(missing.into());
+    }
+    let runtime = app.state::<BindingRuntime>();
+    let _guard = runtime.0.lock().map_err(|_| missing)?;
+    let a = auth(app, window, owner).map_err(|_| missing)?;
+    let record = load::<Record>(&a, file_id).map_err(|_| missing)?.ok_or(missing)?;
+    if record.file_id != file_id || record.session_id != conversation || record.sha256 != expected_sha256 {
+        return Err(missing.into());
+    }
+    let (file, sha, _) = inspect(&record.path).map_err(|_| missing)?;
+    if sha != expected_sha256 {
+        return Err(missing.into());
+    }
+    let path = held_path(&file, &record.path).map_err(|_| missing)?;
+    operation(path.parent().ok_or(missing)?)
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
