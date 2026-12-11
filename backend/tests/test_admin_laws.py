@@ -6,7 +6,7 @@ from datetime import date
 import pytest
 from sqlalchemy import func, select
 
-from app.db.models import Law, LawImport, LawImportFile, AuditLog, Job
+from app.db.models import Law, LawArticle, LawImport, LawImportFile, AuditLog, Job
 from app.laws.job import handle_import
 from app.security import crypto
 from tests.review_support import env  # noqa: F401
@@ -195,3 +195,21 @@ def test_effective_date_changes_preserve_other_metadata(admin, db_sessionmaker):
     iid = upload(admin, [['示例旧法', '2020-01-01', None, '司法解释']]).json()['id']
     parse(db_sessionmaker, iid)
     assert admin[0].get(f'{ROOT}/law-imports/{iid}').json()['unchanged'] == 1
+
+
+def test_fulltext_is_ordered_and_respects_law_permissions(admin, db_sessionmaker, make_user, login):
+    seed(db_sessionmaker)
+    with db_sessionmaker() as db:
+        laws = {row.title: row for row in db.scalars(select(Law))}
+        full = laws['示例旧法'].id
+        empty = laws['示例未列法'].id
+        db.add_all([LawArticle(law_id=full, seq=2, text='第二条 交付验收'),
+                    LawArticle(law_id=full, seq=1, text='第一条 交付范围')])
+        db.commit()
+    path = f'{ROOT}/laws/{full}/fulltext'
+    make_user('law_reader_without_permission', role='user')
+    assert login('law_reader_without_permission')[0].get(path).status_code == 403
+    assert admin[0].get(path).json()['articles'] == [
+        {'seq': 1, 'text': '第一条 交付范围'}, {'seq': 2, 'text': '第二条 交付验收'}]
+    assert admin[0].get(f'{ROOT}/laws/{empty}/fulltext').json() == {'articles': []}
+    assert admin[0].get(f'{ROOT}/laws/0/fulltext').status_code == 404

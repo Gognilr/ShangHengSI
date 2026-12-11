@@ -65,7 +65,7 @@ const activeTab = computed(() => {
 .settings { max-width: 1200px; height: 100%; box-sizing: border-box; display: flex; flex-direction: column; padding-top: 32px; padding-bottom: 24px; }
 .settings .entry-lede { margin-bottom: 20px; }
 .shell { flex: 1; min-height: 0; display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 24px; }
-.settings-nav { align-self: start; display: flex; flex-direction: column; gap: 2px; max-height: 100%; padding: 12px; overflow-y: auto; box-sizing: border-box; background: var(--si-surface-1); border: 1px solid var(--si-hair); border-radius: var(--si-radius-card); box-shadow: var(--si-shadow-1); }
+.settings-nav { min-height: 0; display: flex; flex-direction: column; gap: 2px; max-height: 100%; padding: 12px; overflow-y: auto; box-sizing: border-box; background: var(--si-surface-1); border: 1px solid var(--si-hair); border-radius: var(--si-radius-card); box-shadow: var(--si-shadow-1); }
 .nav-group { flex: none; margin: 14px 0 4px; padding: 0 10px; font: var(--si-font-overline); color: var(--si-ink-3); }
 .nav-group:first-child { margin-top: 2px; }
 .nav-item { flex: none; display: flex; align-items: center; gap: 10px; height: 38px; padding: 0 10px; border-radius: var(--si-radius-control); color: var(--si-ink-2); font: var(--si-font-label); text-decoration: none; transition: background-color var(--si-d2) var(--si-ease-out), color var(--si-d2) var(--si-ease-out); }

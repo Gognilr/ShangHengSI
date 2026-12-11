@@ -8,6 +8,7 @@ import { formatDateTime } from '@/utils/time'
 import ReleaseExecution from '@/components/ops/ReleaseExecution.vue'
 import DesktopPublication from '@/components/ops/DesktopPublication.vue'
 import SendAnnouncement from '@/components/ops/SendAnnouncement.vue'
+import SystemStatus from '@/components/settings/SystemStatus.vue'
 import SettingSection from '@/components/SettingSection.vue'
 import SiBadge from '@/components/ui/SiBadge.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
@@ -331,7 +332,9 @@ onBeforeUnmount(()=>{ ++epoch; releaseReset(); discard() })
 </script>
 
 <template>
-  <div v-if="scope" class="ops" role="region" aria-label="系统运维">
+  <div class="ops" role="region" aria-label="系统运维">
+    <SystemStatus v-if="auth.can('sys.data')" :key="auth.user?.id" />
+    <template v-if="scope">
     <DesktopPublication :key="scope" />
     <SendAnnouncement :key="'notices-' + scope" />
     <SettingSection title="公司服务器运行状态" description="来自当前应用进程、任务队列和容器。没有证据的项目不推断为正常。" stacked>
@@ -495,6 +498,7 @@ onBeforeUnmount(()=>{ ++epoch; releaseReset(); discard() })
       <ul><li v-for="r in plan" :key="r.category">{{ CACHE_LABELS[r.category] }}：{{ r.count }} 项，{{ bytes(r.bytes) }}。{{ r.impact }}</li></ul>
       <template #footer><el-button @click="confirmOpen=false">取消</el-button><el-button type="primary" :disabled="executing" @click="cleanup">确认清理</el-button></template>
     </el-dialog>
+    </template>
   </div>
 </template>
 

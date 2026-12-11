@@ -20,9 +20,11 @@ export interface OaState {
   templates: OaTemplate[]
   field_defaults: Record<FieldKey, string>
 }
-export interface OaCandidate extends Connection {
+export interface OaConnectionDraft extends Connection {
   password?: string
   allow_http: boolean
+}
+export interface OaCandidate extends OaConnectionDraft {
   templates: OaTemplate[]
 }
 export type StepKey = 'network' | 'rest_login' | 'flow_list' | 'flow_detail' | 'mapping' | 'attachments' | 'bound_login' | 'download'
@@ -41,6 +43,7 @@ export interface OaSample {
 const base = '/admin/invoice-oa'
 export const invoiceOa = {
   get: () => http.get<OaState>(base + '/config'),
+  testConnection: (body: OaConnectionDraft) => http.post<{ ok: boolean }>(base + '/test-connection', body),
   save: (body: OaCandidate) => http.put<OaState>(base + '/config', body),
   diagnose: (config: OaCandidate, sample: OaSample) =>
     http.post<OaDiagnosis>(base + '/diagnose', { config, ...sample }),

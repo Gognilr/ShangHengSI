@@ -323,3 +323,48 @@ def test_review_gap_does_not_hide_later_discovery_or_become_verified_coverage(wo
         assert set(db.scalars(select(InvoiceOAOrder.flow_id))) == {FLOW_A, FLOW_B}
         assert db.scalar(select(InvoiceOAAttachment.parse_status).where(
             InvoiceOAAttachment.file_id == ATT_COPY)) == "unrecognized"
+
+
+def test_saved_mapping_changes_mock_sync_order(world, actor, monkeypatch, db_sessionmaker):
+    from app.invoice_oa import config_service
+    from app.security.crypto import decrypt_text
+
+    ids, replay, now, _ = world
+    monkeypatch.setenv("INVOICE_OA_SYNC_APPROVED", "1")
+    admin, csrf = actor("mapping-admin", "sys.invoice_oa")
+    api = "/api/v1/admin/invoice-oa/config"
+    headers = {"X-CSRF-Token": csrf}
+    current = admin.get(api).json()
+    body = {key: value for key, value in current["connection"].items() if key != "password_set"}
+    body["templates"] = current["templates"]
+    mapping = body["templates"][0]["field_map"]
+    mapping["order_number"] = "银行账号"
+    assert admin.put(api, json=body, headers=headers).status_code == 422
+    assert admin.get(api).json()["templates"][0]["field_map"]["order_number"] == "申报编号"
+
+    def respond(request):
+        original = replay.respond(request)
+        if "/flow/data/" not in request.url.path:
+            return original
+        content = original.json()
+        content["formContent"]["values"].append({"displayName": "复核编号", "value": "虚构映射结果-009"})
+        return httpx.Response(200, json=content)
+
+    def factory(base_url, **kwargs):
+        return OAClient(base_url, transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(config_service, "OAClient", factory)
+    mapping["order_number"] = "复核编号"
+    saved = admin.put(api, json=body, headers=headers)
+    assert saved.is_success, saved.text
+    assert admin.get(api).json()["templates"][0]["field_map"]["order_number"] == "复核编号"
+    # 编辑映射会暂停并重置覆盖。模拟获准恢复的测试模板。
+    with db_sessionmaker.begin() as db:
+        state = db.get(InvoiceSyncState, ids[0])
+        assert state.paused
+        state.paused = False
+    with db_sessionmaker() as db:
+        sync.run_template(db, ids[0], now=now, client_factory=factory)
+    with db_sessionmaker() as db:
+        order = db.scalar(select(InvoiceOAOrder).where(InvoiceOAOrder.template_id == ids[0]))
+        assert decrypt_text(order.order_number_enc) == "虚构映射结果-009"

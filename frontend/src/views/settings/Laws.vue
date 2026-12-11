@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import SiNotice from '@/components/ui/SiNotice.vue'
 import SiBadge from '@/components/ui/SiBadge.vue'
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { nextTick, computed, watch, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox, type UploadUserFile } from 'element-plus'
 import EmptyState from '@/components/EmptyState.vue'
 import TableSkeleton from '@/components/TableSkeleton.vue'
@@ -23,6 +23,62 @@ const rows = ref<LawRow[]>([])
 const records = ref<LawImport[]>([])
 const counts = ref<Record<string, number>>({})
 const total = ref(0)
+const reading = ref<LawRow | null>(null)
+const readerOpen = ref(false)
+const articles = ref<{ seq: number; text: string }[]>([])
+const textLoading = ref(false)
+const textError = ref('')
+const keyword = ref('')
+const activeMatch = ref(0)
+const readerBody = ref<HTMLElement | null>(null)
+let readRequest = 0
+
+async function openLaw(row: LawRow) {
+  const request = ++readRequest
+  reading.value = row
+  readerOpen.value = true
+  articles.value = []
+  keyword.value = ''
+  textError.value = ''
+  textLoading.value = row.has_fulltext
+  if (!row.has_fulltext) return
+  try {
+    const result = await lawsApi.fulltext(row.id)
+    if (request === readRequest) articles.value = result.articles
+  } catch {
+    if (request === readRequest) textError.value = '未能读取全文，请重试。'
+  } finally {
+    if (request === readRequest) textLoading.value = false
+  }
+}
+
+const markedArticles = computed(() => {
+  const term = keyword.value.trim()
+  let count = 0
+  const rows = articles.value.map(article => {
+    if (!term) return { seq: article.seq, parts: [{ text: article.text, hit: 0 }] }
+    const parts = []
+    let start = 0
+    let found = article.text.indexOf(term)
+    while (found >= 0) {
+      parts.push({ text: article.text.slice(start, found), hit: 0 }, { text: term, hit: ++count })
+      start = found + term.length
+      found = article.text.indexOf(term, start)
+    }
+    parts.push({ text: article.text.slice(start), hit: 0 })
+    return { seq: article.seq, parts }
+  })
+  return { rows, count }
+})
+
+async function jumpMatch(position: number) {
+  const count = markedArticles.value.count
+  activeMatch.value = count ? ((position - 1 + count) % count) + 1 : 0
+  await nextTick()
+  readerBody.value?.querySelector(`[data-match="${activeMatch.value}"]`)?.scrollIntoView({ block: 'nearest' })
+}
+watch(markedArticles, () => void jumpMatch(1))
+
 const filter = reactive({ q: '', category: '', status: '', page: 1, page_size: 20 })
 const enabled = ref(false)
 const settingsLoaded = ref(false)
@@ -271,7 +327,7 @@ onBeforeUnmount(() => { active = false; if (timer) clearInterval(timer); if (syn
       <TableSkeleton v-if="!loaded" :columns="['1fr', '80px', '80px', '100px', '100px', '60px', '120px', '80px', '90px']" />
       <el-table v-else :data="rows" :max-height="tableMax">
         <template #empty><EmptyState compact title="没有符合条件的法规" description="可调整筛选条件，或导入官方导出的目录。" /></template>
-        <el-table-column prop="title" label="法规标题" min-width="180" show-overflow-tooltip />
+        <el-table-column label="法规名称" min-width="250"><template #default="{ row }"><el-button link class="law-name" @click="openLaw(row)">{{ row.title }}</el-button></template></el-table-column>
         <el-table-column prop="category" label="分类" min-width="80" />
         <el-table-column label="时效性" width="80"><template #default="{ row }"><SiBadge :tone="row.status === 'valid' ? 'ok' : row.status === 'repealed' ? 'danger' : row.status === 'amended' ? 'warn' : 'neutral'">{{ LAW_STATUS[row.status] }}</SiBadge></template></el-table-column>
         <el-table-column label="公布日期" width="100" class-name="num"><template #default="{ row }">{{ formatDate(row.published_on) }}</template></el-table-column>
@@ -284,6 +340,25 @@ onBeforeUnmount(() => { active = false; if (timer) clearInterval(timer); if (syn
       <div class="pagination"><span>共 {{ total }} 条</span><el-pagination v-model:current-page="filter.page" :page-size="20" :total="total" layout="prev, pager, next" @current-change="load()" /></div>
     </SettingSection>
     </div>
+    <el-drawer v-model="readerOpen" :title="reading?.title" size="min(760px, 100vw)">
+      <div v-if="textLoading" role="status">正在读取法规全文…</div>
+      <div v-else-if="textError">
+        <SiNotice type="error" :title="textError" />
+        <el-button v-if="reading" @click="openLaw(reading)">重试</el-button>
+      </div>
+      <p v-else-if="!articles.length">此条法规尚未收录全文。</p>
+      <template v-else>
+        <div class="reader-tools">
+          <el-input v-model="keyword" aria-label="搜索法规全文" placeholder="搜索全文" maxlength="100" clearable @keyup.enter="jumpMatch(activeMatch + 1)" />
+          <span v-if="keyword.trim()" aria-live="polite">{{ activeMatch }} / {{ markedArticles.count }}</span>
+          <el-button :disabled="!markedArticles.count" @click="jumpMatch(activeMatch - 1)">上一处</el-button>
+          <el-button :disabled="!markedArticles.count" @click="jumpMatch(activeMatch + 1)">下一处</el-button>
+        </div>
+        <div ref="readerBody" class="reader-text">
+          <p v-for="article in markedArticles.rows" :key="article.seq"><template v-for="(part, index) in article.parts" :key="index"><mark v-if="part.hit" :data-match="part.hit" :class="{ current: part.hit === activeMatch }">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></p>
+        </div>
+      </template>
+    </el-drawer>
     <el-dialog v-model="uploadOpen" :title="kind === 'catalog' ? '导入法规目录' : '导入法规全文'" width="640px" :close-on-click-modal="!saving">
       <SiNotice v-if="uploadError" :title="uploadError" type="error" :closable="false" class="gap" />
       <el-form label-position="left" label-width="140px">
@@ -317,6 +392,13 @@ onBeforeUnmount(() => { active = false; if (timer) clearInterval(timer); if (syn
 </template>
 
 <style scoped>
+.law-name { max-width: 100%; height: auto; white-space: normal; text-align: left; }
+.reader-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.reader-tools .el-input { flex: 1 0 180px; }
+.reader-text { max-height: calc(100dvh - 190px); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.reader-text mark { color: var(--si-ink-1); background: var(--si-select-bg); }
+.reader-text mark.current { outline: 1px solid var(--si-brand); }
+
 h2 { font: var(--si-font-h2); margin: 0 0 16px; }
 h3 { font: var(--si-font-h4); margin: 24px 0 12px; }
 p { overflow-wrap: anywhere; white-space: pre-wrap; }

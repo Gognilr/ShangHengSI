@@ -31,7 +31,7 @@ class TemplateConfig(BaseModel):
                                            min_length=1, max_length=12)
 
 
-class ConnectionConfig(BaseModel):
+class ConnectionDraft(BaseModel):
     model_config = ConfigDict(extra="forbid")
     base_url: str = Field(min_length=1, max_length=512)
     rest_username: Label
@@ -39,6 +39,9 @@ class ConnectionConfig(BaseModel):
     password: SecretStr | None = Field(default=None, max_length=1024)
     enabled: bool = False
     allow_http: bool = False
+
+
+class ConnectionConfig(ConnectionDraft):
     templates: list[TemplateConfig] = Field(min_length=1, max_length=2)
 
 
@@ -115,6 +118,10 @@ def _candidate(db, cfg):
         raise AppError(422, "OA_CONFIG_INVALID", "模板、公司不可重复；登录名与公司不能含控制字符")
     for t in cfg.templates:
         _labels(t)
+    return _connection_candidate(db, cfg)
+
+
+def _connection_candidate(db, cfg):
     base = controlled_base(cfg.base_url, cfg.allow_http)
     conn = _connection(db)
     password = cfg.password.get_secret_value() if cfg.password is not None else ""
@@ -130,6 +137,22 @@ def _in_use(db, t):
             or db.scalar(select(exists().where(InvoiceOAOrder.template_id == t.id))))
 
 
+def test_connection(db, cfg: ConnectionDraft):
+    _, base, password = _connection_candidate(db, cfg)
+    _verify_login(base, cfg, password)
+    return {"ok": True}
+
+
+def _verify_login(base, cfg, password):
+    try:
+        with OAClient(base, allow_http=cfg.allow_http) as client:
+            client.probe()
+            client.login(cfg.rest_username, password)
+            client.login(cfg.rest_username, password, login_name=cfg.login_name)
+    except OAError as exc:
+        raise AppError(422, "OA_TEST_" + exc.code.upper(), "OA 配置验连失败，原配置和密码未改动") from None
+
+
 def save_config(db, user_id, cfg: ConnectionConfig):
     db.execute(text("SELECT pg_advisory_xact_lock(1936289908, 3902)"))
     conn, base, password = _candidate(db, cfg)
@@ -139,14 +162,8 @@ def save_config(db, user_id, cfg: ConnectionConfig):
         new = requested.get(code)
         if _in_use(db, t) and (base != conn.base_url or new is None or t.company != new.company):
             raise AppError(409, "OA_TEMPLATE_IN_USE", "已有同步记录的模板不能移除、更换来源或公司；可先停用")
-    # 两种身份都验连成功后才允许写密码，绝不信任客户端报告的成功标记。
-    try:
-        with OAClient(base, allow_http=cfg.allow_http) as client:
-            client.probe()
-            client.login(cfg.rest_username, password)
-            client.login(cfg.rest_username, password, login_name=cfg.login_name)
-    except OAError as exc:
-        raise AppError(422, "OA_TEST_" + exc.code.upper(), "OA 配置验连失败，原配置和密码未改动") from None
+    # 保存时重新验证当前凭据，不依赖页面上的测试结果。
+    _verify_login(base, cfg, password)
     if conn is None:
         conn = InvoiceOAConnection(adapter="seeyon")
         db.add(conn)

@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.audit import service as audit
 from app.config import get_settings
 from app.db import jobs
-from app.db.models import LAW_STATUSES, Law, LawImport, LawImportFile, User
+from app.db.models import LAW_STATUSES, Law, LawArticle, LawImport, LawImportFile, User
 from app.db.session import get_db
 from app.laws import imports
 from app.security import crypto
@@ -153,6 +153,16 @@ def list_laws(q: str = Query('', max_length=300), category: str = Query('', max_
     return {'items': [law_dict(r) for r in db.scalars(stmt.order_by(Law.title, Law.published_on.desc(), Law.id)
                      .offset((page-1)*page_size).limit(page_size))],
             'page': page, 'page_size': page_size, 'total': total, 'counts': counts}
+
+
+@router.get('/laws/{law_id}/fulltext')
+def law_fulltext(law_id: int, db: Session = Depends(get_db)):
+    law = db.get(Law, law_id)
+    if law is None:
+        raise NotFoundError()
+    articles = db.execute(select(LawArticle.seq, LawArticle.text)
+                          .where(LawArticle.law_id == law_id).order_by(LawArticle.seq))
+    return {"articles": [{"seq": row.seq, "text": row.text} for row in articles]}
 
 
 class LawPatch(BaseModel):

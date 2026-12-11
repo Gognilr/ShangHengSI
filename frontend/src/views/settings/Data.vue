@@ -144,7 +144,6 @@ const retentionFields: { key: keyof RetentionSettings; label: string }[] = [
   { key: 'outbound_days', label: '外发记录正文' }, { key: 'audit_days', label: '审计日志' },
   { key: 'unfinished_days', label: '未完成任务' },
 ]
-const estimateReasons = { insufficient_history: '备份统计不足 7 天，暂无法估算', no_growth: '近 30 天没有新增数据', unavailable: '无法读取数据盘剩余空间' }
 const retentionBase = reactive<RetentionSettings>({ ...retention })
 const retentionError = ref('')
 
@@ -248,15 +247,13 @@ async function openDetail(row: OutboundRow) {
 // ---- ④ 系统状态 ----
 const status = ref<SystemStatus | null>(null)
 const statusLoading = ref(false)
-const statusError = ref('')
 
 async function loadStatus() {
   statusLoading.value = true
-  statusError.value = ''
   try {
     status.value = await adminDataApi.systemStatus()
-  } catch (e) {
-    statusError.value = `加载失败：${errText(e, '请刷新页面')}`
+  } catch {
+    status.value = null
   } finally {
     statusLoading.value = false
   }
@@ -269,6 +266,13 @@ const auditTotal = ref(0)
 const auditPage = ref(1)
 const auditLoading = ref(false)
 const auditError = ref('')
+const selectedAudit = ref<AuditRow | null>(null)
+const auditDrawer = ref(false)
+
+function openAudit(row: AuditRow) {
+  selectedAudit.value = row
+  auditDrawer.value = true
+}
 
 async function loadAudit() {
   auditLoading.value = true
@@ -428,27 +432,7 @@ onBeforeUnmount(stopPolling)
       </div>
     </SettingSection>
 
-      <SettingSection v-if="auth.can('sys.data')" v-loading="statusLoading" title="系统状态" description="版本、任务队列与存储占用。">
-      <SiNotice v-if="statusError" type="error" :closable="false" :title="statusError" />
-      <div v-if="status" class="system-stats">
-        <div class="stat"><div class="stat-label">版本号</div><div class="stat-value">{{ status.version }}</div></div>
-        <div class="stat"><div class="stat-label">排队任务数</div><div class="stat-value">{{ status.queued_jobs }}</div></div>
-        <div class="stat"><div class="stat-label">会话数</div><div class="stat-value">{{ status.assistant_sessions }}</div></div>
-        <div class="stat"><div class="stat-label">数据盘剩余空间</div><div class="stat-value">{{ formatBytes(status.data_free_bytes) }}</div></div>
-        <div class="stat"><div class="stat-label">原件占用</div><div class="stat-value">{{ formatBytes(status.files_bytes) }}</div></div>
-        <div class="stat"><div class="stat-label">数据库占用</div><div class="stat-value">{{ formatBytes(status.db_bytes) }}</div></div>
-        <div class="stat"><div class="stat-label">预计可用天数</div><div class="stat-value" :class="{ warning: status.estimated_days !== null && status.estimated_days < 30 }">{{ status.estimated_days ?? '—' }}</div></div>
-        <div class="stat"><div class="stat-label">备份目录占用</div><div class="stat-value">{{ formatBytes(status.backup_dir_bytes) }}</div></div>
-        <div class="stat"><div class="stat-label">最近一次备份大小</div><div class="stat-value">{{ formatBytes(status.latest_backup_bytes) }}</div></div>
-        <div class="stat"><div class="stat-label">备份盘剩余空间</div><div class="stat-value">{{ formatBytes(status.backup_free_bytes) }}</div></div>
-      </div>
-      <template v-if="status">
-        <h3>本地模型</h3><el-table :data="status.local_models" size="small"><el-table-column prop="purpose" label="用途" min-width="120" /><el-table-column prop="version" label="版本" min-width="180" show-overflow-tooltip /><el-table-column label="校验" width="90"><template #default="{row}">{{ ['sha256_verified','package_verified','container_verified'].includes(row.verification) ? '通过' : '未通过' }}</template></el-table-column><el-table-column label="状态" width="90"><template #default="{row}"><span :class="{ warning: row.status === 'unavailable' }">{{ row.status === 'enabled' ? '已启用' : row.status === 'disabled' ? '未启用' : '不可用' }}</span></template></el-table-column></el-table>
-        <p class="hint">存储用量统计时间：{{ formatDateTime(status.storage_measured_at) }}</p>
-        <p v-if="status.backup_stats_at" class="hint">备份三项（{{ formatDateTime(status.backup_stats_at) }} 备份时统计）</p>
-        <p v-if="status.estimate_reason" class="hint">{{ estimateReasons[status.estimate_reason] }}</p>
-      </template>
-    </SettingSection>
+
 
       <SettingSection v-if="auth.can('sys.data')" title="外发记录" description="每次发给模型的记录，均为脱敏后的内容。" stacked>
       <div class="filters">
@@ -520,18 +504,26 @@ onBeforeUnmount(stopPolling)
       </div>
       <SiNotice v-if="auditError" type="error" :closable="false" :title="auditError" />
       <TableSkeleton v-if="!auditLoaded" :columns="['170px', '100px', '120px', '1fr', '1fr', '110px']" />
-      <el-table v-else v-loading="auditLoading" :data="auditRows" size="small" :max-height="tableMax">
+      <el-table v-else v-loading="auditLoading" :data="auditRows" class="audit-table" size="small" :max-height="tableMax">
         <template #empty><EmptyState compact title="没有符合条件的审计日志" description="可调整上方筛选条件。" /></template>
         <el-table-column label="时间" width="160" class-name="num"><template #default="{ row }">{{ formatDateTime(row.created_at) }}</template></el-table-column>
         <el-table-column label="用户" width="100"><template #default="{ row }">{{ row.user_name ?? '—' }}</template></el-table-column>
         <el-table-column label="动作" width="120"><template #default="{ row }">{{ auditActionLabel(row.action) }}</template></el-table-column>
         <el-table-column label="对象" min-width="150"><template #default="{ row }">{{ row.target_type ? auditTargetLabel(row.target_type) : '—' }} / {{ row.target_id ?? '—' }}</template></el-table-column>
         <el-table-column label="详情" min-width="180"><template #default="{ row }"><span class="audit-detail">{{ JSON.stringify(row.detail) }}</span></template></el-table-column>
+        <el-table-column width="76"><template #default="{ row }"><el-button link @click="openAudit(row)">查看</el-button></template></el-table-column>
         <el-table-column label="IP" min-width="110"><template #default="{ row }">{{ row.ip ?? '—' }}</template></el-table-column>
       </el-table>
       <el-pagination v-if="auditTotal > 20" v-model:current-page="auditPage" class="pager" :page-size="20" :total="auditTotal" layout="total, prev, pager, next" @current-change="loadAudit" />
     </SettingSection>
     </div>
+    <el-drawer v-model="auditDrawer" title="审计日志详情" size="min(560px, 100vw)" @closed="selectedAudit = null">
+      <template v-if="selectedAudit">
+        <p>{{ formatDateTime(selectedAudit.created_at) }} · {{ auditActionLabel(selectedAudit.action) }} · {{ selectedAudit.user_name ?? '—' }}</p>
+        <p>{{ selectedAudit.target_type ? auditTargetLabel(selectedAudit.target_type) : '—' }} / {{ selectedAudit.target_id ?? '—' }}</p>
+        <pre class="plain">{{ JSON.stringify(selectedAudit.detail, null, 2) }}</pre>
+      </template>
+    </el-drawer>
     <el-drawer v-model="drawer" title="外发记录详情" direction="rtl" size="560px">
       <SiNotice v-if="detailError" type="error" :closable="false" :title="detailError" />
       <div v-loading="detailLoading">
@@ -569,8 +561,8 @@ h3.first {
 .danger {
   color: var(--el-color-danger);
 }
-.warning { color: var(--el-color-warning); }
-.audit-detail { white-space: pre-wrap; overflow-wrap: anywhere; }
+.audit-table :deep(.el-table__row) { height: 44px; cursor: default; }
+.audit-table :deep(.cell), .audit-detail { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .retention-select { width: 220px; }
 .pager {
   margin-top: 12px;
@@ -590,8 +582,6 @@ h3.first {
 :deep(.el-table__row) {
   cursor: pointer;
 }
-.system-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
-.system-stats .stat-value { overflow-wrap: anywhere; }
 .user-filter { width: 160px; }
 .date-filter { width: 260px; }
 .status-filter { width: 140px; }

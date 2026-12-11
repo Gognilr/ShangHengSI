@@ -22,6 +22,8 @@ export interface LawImport {
 export const lawsApi = {
   list: (query: { q?: string; category?: string; status?: string; page?: number; page_size?: number }) =>
     http.get<{ items: LawRow[]; total: number; counts: Record<string, number> }>('/admin/laws', query),
+  fulltext: (id: number) =>
+    http.get<{ articles: { seq: number; text: string }[] }>(`/admin/laws/${id}/fulltext`),
   update: (id: number, replaced_by: string) => http.patch<LawRow>(`/admin/laws/${id}`, { replaced_by }),
   settings: () => http.get<{ refs_enabled: boolean }>('/admin/settings/laws'),
   saveSettings: (refs_enabled: boolean) => http.put<{ refs_enabled: boolean }>('/admin/settings/laws', { refs_enabled }),

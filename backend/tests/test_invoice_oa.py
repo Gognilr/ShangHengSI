@@ -129,6 +129,12 @@ def test_admin_guard_persisted_password_and_non_destructive_replacement(replay, 
     assert _request(accountant, "PUT", "/config", conf).status_code == 403
     assert replay.calls == []
     assert admin[0].get(URL + "/config").json()["connection"] is None
+    draft = {key: value for key, value in conf.items() if key != "templates"}
+    assert _request(accountant, "POST", "/test-connection", draft).status_code == 403
+    tested = _request(admin, "POST", "/test-connection", draft)
+    assert tested.json() == {"ok": True}
+    assert admin[0].get(URL + "/config").json()["connection"] is None
+    replay.calls.clear()
     saved = _request(admin, "PUT", "/config", conf)
     assert saved.is_success, saved.text
     assert replay.calls.count(("POST", "token")) == 2
@@ -140,6 +146,9 @@ def test_admin_guard_persisted_password_and_non_destructive_replacement(replay, 
     # 错口令不能替换已验证的密文；省略密码却更换账号也不能向新身份投递旧凭据。
     rejected = _request(admin, "PUT", "/config", {**conf, "password": BAD_PASSWORD})
     assert rejected.is_client_error or rejected.is_server_error
+    bad_test = _request(admin, "POST", "/test-connection", {**draft, "password": BAD_PASSWORD})
+    assert bad_test.json()["code"] == "OA_TEST_UNAUTHORIZED"
+    assert admin[0].get(URL + "/config").json() == public
     conf.pop("password")
     retained = _request(admin, "POST", "/diagnose", _diagnose(conf))
     assert retained.is_success and retained.json()["status"] == "passed"  # 仍能使用原先验证过的密码
