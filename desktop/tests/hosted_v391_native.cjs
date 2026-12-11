@@ -43,7 +43,12 @@ const user={id:owner,username:'synthetic',display_name:'虚构验收员',roles:[
   must_change_password:false}
 const token='only-for-loopback-v391-'+require('node:crypto').randomBytes(32).toString('hex')
 const origin='https://127.0.0.1:48231'
-let loggedIn=false, binding=0, context=0, generated=0, originalUpload=0, invalidGenerate=false
+// 回环 QA 服务额外提供一个实际导航链接，只负责打开同一编译产物的正式审核路由。
+// 不给页面提供测试专用桥、不注入密码、也不替换任何业务组件。
+const fixtureHtml = fs.readFileSync(path.join(dist,'index.html'),'utf8').replace('</body>',
+  '<a href="/assistant/'+tid+'?mode=review" style="position:fixed;top:3px;left:45%;background:white;z-index:2000">验收：打开审核结果</a></body>')
+assert.ok(fixtureHtml.includes('验收：打开审核结果'))
+let loggedIn=false, binding=0, context=0, generated=0, originalUpload=0, invalidGenerate=false, documentRequests=0
 const server=https.createServer({key:fs.readFileSync(path.join(fixture,'leaf.key')),
   cert:fs.readFileSync(path.join(fixture,'leaf.pem'))},async(req,res)=>{
   const url=new URL(req.url,origin), send=(code,body)=>{res.writeHead(code,{'Content-Type':'application/json'});res.end(JSON.stringify(body))}
@@ -54,7 +59,7 @@ const server=https.createServer({key:fs.readFileSync(path.join(fixture,'leaf.key
       res.writeHead(200,{'Content-Type':mime[path.extname(selected)]||'application/octet-stream'});fs.createReadStream(selected).pipe(res);return
     }
     if(path.extname(url.pathname)){res.writeHead(404).end();return}
-    res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'});fs.createReadStream(path.join(dist,'index.html')).pipe(res);return
+    documentRequests++;res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'});res.end(fixtureHtml);return
   }
   const p=url.pathname.slice(7)
   let body={items:[],total:0}
@@ -108,97 +113,50 @@ function runUi(mode,pid,value=''){
     pp.on('error',reject); pp.on('exit',code=>code===0?resolve(stdout.trim()):reject(Error(`Win32 ${mode} exited ${code}: ${stdout.trim()}`)))
   })
 }
-async function connect(){
-  const target=await until(async()=>{
-    const r=await fetch('http://127.0.0.1:48232/json/list',{signal:AbortSignal.timeout(900)})
-    return (await r.json()).find(t=>t.type==='page' && t.url.startsWith(origin))
-  },'真实 WebView2 未打开回环 HTTPS',45000)
-  const ws=new WebSocket(target.webSocketDebuggerUrl)
-  await new Promise((resolve,reject)=>{ws.addEventListener('open',resolve,{once:true});ws.addEventListener('error',reject,{once:true})})
-  const pending=new Map();let seq=0
-  ws.addEventListener('message',e=>{
-    const data=JSON.parse(e.data); const found=pending.get(data.id);if(!found)return
-    pending.delete(data.id);clearTimeout(found.timeout)
-    if(data.error)found.reject(new Error(data.error.message));else found.resolve(data.result)
-  })
-  const call=(method,params={})=>new Promise((resolve,reject)=>{
-    const id=++seq
-    const timeout=setTimeout(()=>{pending.delete(id);reject(Error('CDP timeout: '+method))},9000)
-    pending.set(id,{resolve,reject,timeout}); ws.send(JSON.stringify({id,method,params}))
-  })
-  const ev=async expression=>{
-    const res=await call('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true})
-    if(res.exceptionDetails)throw Error(res.exceptionDetails.exception?.description||res.exceptionDetails.text)
-    return res.result.value
-  }
-  return {call,ev,close:()=>ws.close()}
-}
-const buttons=(s,t)=>`Array.from(document.querySelectorAll(${JSON.stringify(s)})).find(b=>b.getClientRects().length && b.innerText.trim()===${JSON.stringify(t)})`
-async function click(c,s,t){const e=buttons(s,t);await until(()=>c.ev(`!!(${e}) && !(${e}).disabled`),'未找到可用按钮 '+t);await c.ev(`Boolean((${e}).click()||true)`)}
-const notice=(c,s)=>until(()=>c.ev(`document.querySelector('.save-feedback')?.textContent.includes(${JSON.stringify(s)})`),'未显示 '+s)
-const location=(c,p)=>c.call('Page.navigate',{url:origin+p})
 function fileReady(expected){return fs.existsSync(expected)&&fs.readFileSync(expected).equals(output)}
 async function flow(app){
-  const c=await connect()
-  try{
-    await until(()=>c.ev(`typeof window.__TAURI_INTERNALS__?.invoke==='function' && !!document.querySelector('input[autocomplete=username]')`),'未出现桌面登录页')
-    await c.ev(`for(const [q,v] of [['username','synthetic'],['current-password','Fixture123']]){const e=document.querySelector('input[autocomplete='+q+']');e.value=v;e.dispatchEvent(new Event('input',{bubbles:true}))}`)
-    const noKeep=await c.ev(`(()=>{const e=[...document.querySelectorAll('.remember-row .el-checkbox')].find(x=>x.innerText.includes('保持登录'));if(!e)return false;e.click();return true})()`)
-    assert.equal(noKeep,true,'必须在虚构会话中关闭持久登录，不在 CI 写入账户凭据')
-    await click(c,'button','登录')
-    await until(()=>binding===1,'真实设备绑定请求未发生')
-    await location(c,'/review')
-    await click(c,'button','本地保留')
-    await click(c,'[role=dialog] button','确认保留方式')
-    await until(()=>c.ev(`![...document.querySelectorAll('[role=dialog]')].some(d=>d.getClientRects().length&&d.innerText.includes('确认保留方式'))`),
-      '首次切换未完成或发生额外原生确认')
-    assert.equal(await runUi('None',app.pid),'no-native-dialog')
-    assert.ok(context>=1)
-    console.log('native retention switch: completed in WebView2, authenticated IPC, no extra native modal')
-    await location(c,'/assistant/'+tid+'?mode=review')
-    const bar='aside.rail > section[aria-label="保存已采纳的工作稿"]'
-    const checked=()=>c.ev(`document.querySelector(${JSON.stringify(bar+' input[type=checkbox]')})?.checked`)
-    await until(checked,'同目录保存未默认勾选')
-    const save=()=>click(c,bar+' button','保存修改版本（1）')
-    await save()
-    assert.equal(await runUi('Pick',app.pid,original),'native-file-dialog')
-    await notice(c,'已保存到本机')
-    assert.equal(await runUi('None',app.pid),'no-native-dialog')
-    assert.deepEqual(fs.readFileSync(original),input,'原件不得覆盖')
-    assert.equal(fs.readdirSync(originalDir).filter(n=>fileReady(path.join(originalDir,n))).length,1)
-    assert.equal(fs.existsSync(alternate),false)
-    console.log('native first save: selected original for local fingerprint verification; new sibling file, original unchanged')
-    await save()
-    await until(()=>fs.readdirSync(originalDir).filter(n=>fileReady(path.join(originalDir,n))).length===2,'再存未生成不同名的新文件')
-    await notice(c,'已保存到本机')
-    assert.equal(await runUi('None',app.pid),'no-native-dialog')
-    console.log('native repeat save: remembered verified original, no chooser; no-clobber sibling created')
-    await c.ev(`document.querySelector(${JSON.stringify(bar+' .el-checkbox')}).click()`)
-    assert.equal(await checked(),false)
-    await save()
-    assert.equal(await runUi('Save',app.pid,alternate),'native-file-dialog')
-    await until(()=>fileReady(alternate),'真实另存为目标不存在或内容不符')
-    await notice(c,'已保存到本机')
-    assert.equal(generated,3)
-    assert.equal(invalidGenerate,false)
-    assert.equal(originalUpload,0)
-    assert.deepEqual(fs.readFileSync(original),input,'三个出口均不得改动原件')
-    const {data}=await c.call('Page.captureScreenshot',{format:'png'})
-    fs.writeFileSync(path.join(evidence,'native-review-save.png'),Buffer.from(data,'base64'))
-    console.log('native alternate save: unchecked opens actual Windows save dialog and writes requested new DOCX only')
-  }finally{c.close()}
+  await until(()=>documentRequests>0,'真实 WebView2 未访问回环 HTTPS',35000)
+  assert.equal(await runUi('Login',app.pid),'native-webview-login')
+  await until(()=>binding===1,'真实设备绑定请求未发生')
+  assert.equal(await runUi('Retention',app.pid),'native-webview-retention')
+  assert.equal(await runUi('None',app.pid),'no-native-dialog')
+  assert.ok(context>=1)
+  console.log('native retention switch: completed in WebView2, authenticated IPC, no extra native modal')
+  assert.equal(await runUi('Review',app.pid),'native-webview-review-default')
+  await runUi('SaveClick',app.pid)
+  assert.equal(await runUi('Pick',app.pid,original),'native-file-dialog')
+  await runUi('Saved',app.pid)
+  assert.equal(await runUi('None',app.pid),'no-native-dialog')
+  assert.deepEqual(fs.readFileSync(original),input,'原件不得覆盖')
+  assert.equal(fs.readdirSync(originalDir).filter(n=>fileReady(path.join(originalDir,n))).length,1)
+  assert.equal(fs.existsSync(alternate),false)
+  console.log('native first save: selected original for local fingerprint verification; new sibling file, original unchanged')
+  await runUi('SaveClick',app.pid)
+  await until(()=>fs.readdirSync(originalDir).filter(n=>fileReady(path.join(originalDir,n))).length===2,'再存未生成不同名的新文件')
+  await runUi('Saved',app.pid)
+  assert.equal(await runUi('None',app.pid),'no-native-dialog')
+  console.log('native repeat save: remembered verified original, no chooser; no-clobber sibling created')
+  await runUi('Uncheck',app.pid)
+  await runUi('SaveClick',app.pid)
+  assert.equal(await runUi('Save',app.pid,alternate),'native-file-dialog')
+  await until(()=>fileReady(alternate),'真实另存为目标不存在或内容不符')
+  await runUi('Saved',app.pid)
+  assert.equal(generated,3)
+  assert.equal(invalidGenerate,false)
+  assert.equal(originalUpload,0)
+  assert.deepEqual(fs.readFileSync(original),input,'三个出口均不得改动原件')
+  console.log('native alternate save: unchecked opens actual Windows save dialog and writes requested new DOCX only')
 }
 async function main(){
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(48231,'127.0.0.1',resolve)})
-  const p=spawn(appFile,[],{env:{...process.env,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-port=48232 --remote-debugging-address=127.0.0.1'},
-    stdio:['ignore','ignore','pipe']})
+  const p=spawn(appFile,[],{env:process.env,stdio:['ignore','ignore','pipe']})
   p.stderr.on('data',b=>fs.appendFileSync(path.join(evidence,'client-stderr.log'),b))
   p.on('error',e=>console.error(e.message))
   let failed=false
   try{
     for(const [name,fn] of [['native-flow',()=>flow(p)],['native-tray',async()=>{console.log(await runUi('Tray',p.pid))}]]){
       let rc=0
-      try{await fn()}catch(err){console.error(name,err.stack);failed=true;rc=1}
+      try{await fn()}catch(err){console.error(name,err.stack);console.error({documentRequests,binding,context,generated,originalUpload});failed=true;rc=1}
       fs.writeFileSync(path.join(evidence,name+'.exit'),rc+'\n')
     }
   }finally{

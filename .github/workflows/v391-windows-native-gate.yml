@@ -9,7 +9,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 30
     env:
-      CANDIDATE: 86bdd04e59136dc4db485482f1d39e9fd5c0ae06
+      CANDIDATE: 2a8f82eab5b96f0a0d4c56925288ab65e04faad2
     steps:
       - uses: actions/checkout@v4
         with:

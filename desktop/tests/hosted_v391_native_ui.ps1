@@ -1,4 +1,4 @@
-param([ValidateSet('None','Pick','Save','Tray')][string]$Mode, [int]$AppPid, [string]$Value, [string]$Evidence)
+param([ValidateSet('None','Pick','Save','Tray','Login','Retention','Review','SaveClick','Saved','Uncheck')][string]$Mode, [int]$AppPid, [string]$Value, [string]$Evidence)
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:SHSI_WIN_FIXTURE -ne '1' -or !$IsWindows) {
     throw 'Only the disposable hosted Windows runner is supported.'
@@ -8,6 +8,7 @@ Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 public static class V391Win {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
@@ -15,8 +16,11 @@ public static class V391Win {
   [DllImport("user32.dll")] public static extern IntPtr FindWindowW([MarshalAs(UnmanagedType.LPWStr)]string cls,[MarshalAs(UnmanagedType.LPWStr)]string title);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
   [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd,uint msg,IntPtr wp,IntPtr lp);
-  [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr hwnd,int id);
-  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr SendMessageW(IntPtr hwnd,uint msg,IntPtr wp,string lp);
+  [DllImport("user32.dll")] public static extern IntPtr SendMessageW(IntPtr hwnd,uint msg,IntPtr wp,IntPtr lp);
+  [DllImport("user32.dll")] public static extern int GetMenuItemCount(IntPtr menu);
+  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetMenuString(IntPtr menu,uint pos,StringBuilder name,int max,uint flags);
+  [DllImport("user32.dll")] public static extern uint GetMenuState(IntPtr menu,uint pos,uint flags);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);
 }
 '@
 $root = [System.Windows.Automation.AutomationElement]::RootElement
@@ -49,6 +53,84 @@ function ClickElement([System.Windows.Automation.AutomationElement]$element,[boo
     if (![V391Win]::SetCursorPos($x,$y)) { throw 'Cannot move pointer in hosted Windows interactive desktop' }
     [V391Win]::mouse_event($(if($right){8}else{2}),0,0,0,[UIntPtr]::Zero)
     [V391Win]::mouse_event($(if($right){16}else{4}),0,0,0,[UIntPtr]::Zero)
+}
+function MainHandle {
+  foreach($window in $root.FindAll($children,(WhereProperty $processProp $AppPid))){
+    if ($window.Current.Name -eq '商衡SI' -and !$window.Current.IsOffscreen -and $window.Current.NativeWindowHandle) {
+      return [IntPtr]$window.Current.NativeWindowHandle
+    }
+  }
+}
+function FindControl([string]$name,[string]$kind,[bool]$prefix=$false) {
+  $handle=MainHandle
+  if (!$handle) {return}
+  $scope=[System.Windows.Automation.AutomationElement]::FromHandle($handle)
+  if($kind) {
+    $controlTypeClass=[System.Windows.Automation.ControlType]
+    $type=$controlTypeClass.GetField($kind).GetValue($null)
+    $filter=WhereProperty $typeProp $type
+  }else {$filter=[System.Windows.Automation.Condition]::TrueCondition}
+  foreach ($el in $scope.FindAll($descendants,$filter)) {
+    if ($el.Current.IsOffscreen) {continue}
+    $label=$el.Current.Name
+    if ((!$prefix -and $label -eq $name) -or ($prefix -and $label -and $label.StartsWith($name))) {return $el}
+  }
+}
+function GetControl([string]$name,[string]$kind,[bool]$prefix=$false) {
+  $element=Until {FindControl $name $kind $prefix} 18
+  if (!$element) {throw "WebView2 native accessible control not found: $name ($kind)"}
+  return $element
+}
+function InvokeControl([System.Windows.Automation.AutomationElement]$element) {
+  try {$pattern=$element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)}
+  catch {$pattern=$null}
+  if ($pattern) {$pattern.Invoke()} else {ClickElement $element}
+}
+if ($Mode -in @('Login','Retention','Review','SaveClick','Saved','Uncheck')) {
+  $handle=Until {MainHandle} 18
+  if (!$handle) {throw 'No visible main product window in interactive desktop'}
+  [void][V391Win]::SetForegroundWindow($handle)
+  switch($Mode) {
+    'Login' {
+      foreach($pair in @(@('用户名','synthetic'),@('密码','Fixture123'))) {
+        $element=GetControl $pair[0] 'Edit'
+        ClickElement $element
+        [System.Windows.Forms.SendKeys]::SendWait($pair[1])
+      }
+      $keep=GetControl '保持登录' 'CheckBox'
+      $toggle=$keep.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+      if($toggle.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On){$toggle.Toggle()}
+      if($toggle.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::Off){throw 'Persistent synthetic credentials not permitted'}
+      InvokeControl (GetControl '登录' 'Button')
+      'native-webview-login';return
+    }
+    'Retention' {
+      InvokeControl (GetControl '文件审核' 'Hyperlink')
+      InvokeControl (GetControl '本地保留' 'Button')
+      InvokeControl (GetControl '确认保留方式' 'Button')
+      $closed=Until {-not (FindControl '确认保留方式' 'Button')} 10
+      if (!$closed) {throw 'Retention dialog did not close after confirmation.'}
+      'native-webview-retention';return
+    }
+    'Review' {
+      InvokeControl (GetControl '验收：打开审核结果' 'Hyperlink')
+      $check=GetControl '默认保存至原文件同目录' 'CheckBox'
+      if ($check.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On) {
+        throw 'Same-directory mode not default'
+      }
+      'native-webview-review-default';return
+    }
+    'SaveClick' {InvokeControl (GetControl '保存修改版本' 'Button' $true);return}
+    'Saved' {GetControl '已保存到本机' '' $true | Out-Null;return}
+    'Uncheck' {
+      $check=GetControl '默认保存至原文件同目录' 'CheckBox'
+      $toggle=$check.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+      if($toggle.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::On){throw 'Expected initial checked box'}
+      $toggle.Toggle()
+      if($toggle.Current.ToggleState -ne [System.Windows.Automation.ToggleState]::Off){throw 'Did not select alternate destination'}
+      return
+    }
+  }
 }
 if ($Mode -eq 'None') {
   if (Until { FindDialog } 2) {throw 'Unexpected Windows native dialog'}
@@ -107,15 +189,36 @@ if (!$icon) {
   $icon=Until {FindIcon}
 }
 if(!$icon) {throw '商衡SI actual notification-area icon was not located'}
+# 先验证原生图标后再点击，仅用当前 Win32 desktop 发真实操作，不模拟菜单事件。
+$iconName=$icon.Current.Name
+$iconClass=$icon.Current.ClassName
+Write-Output "tray-icon: $iconName ($iconClass)"
 ClickElement $icon $true
-$menuMatch=[System.Windows.Automation.AndCondition]::new(
-    (WhereProperty $classProp '#32768'),(WhereProperty $processProp $AppPid))
-$menu=Until {$root.FindAll($children,$menuMatch)|Where-Object {!$_.Current.IsOffscreen}|Select-Object -First 1}
-if (!$menu) {throw 'Right-click did not open an actual Win32 popup menu for the app'}
-$items=$menu.FindAll($descendants,(WhereProperty $typeProp ([System.Windows.Automation.ControlType]::MenuItem)))
-$labels=@($items|ForEach-Object {$_.Current.Name}|Where-Object {$_})
+$menuHandle=Until {
+  $window=[V391Win]::FindWindowW('#32768',$null)
+  if($window -ne [IntPtr]::Zero -and [V391Win]::IsWindowVisible($window)){
+    $owningProcess=[uint32]0
+    [void][V391Win]::GetWindowThreadProcessId($window,[ref]$owningProcess)
+    if($owningProcess -eq $AppPid){return $window}
+  }
+}
+if (!$menuHandle) {throw 'Right-click did not open an actual Win32 popup menu for the app'}
+# 原生菜单通过 HMENU 验收，不依赖 Narrator/菜单可访问树是否暴露。
+$hm=[V391Win]::SendMessageW($menuHandle,0x1e1,[IntPtr]::Zero,[IntPtr]::Zero) # MN_GETHMENU
+$count=[V391Win]::GetMenuItemCount($hm)
+if($count -ne 8) {throw "Unexpected real menu size: $count"}
+$labels = for($i=0;$i -lt $count;$i++){
+  if($i -in @(1,5)){
+    if(([V391Win]::GetMenuState($hm,$i,0x400) -band 0x800) -eq 0){throw "Missing separator $i"}
+    continue
+  }
+  $buf=[System.Text.StringBuilder]::new(192)
+  [void][V391Win]::GetMenuString($hm,$i,$buf,$buf.Capacity,0x400)
+  $buf.ToString()
+}
 $want=@('打开商衡SI','服务器设置','检查更新','开机自启','退出登录','完全退出商衡SI')
 if (($labels -join '|') -ne ($want -join '|')) {throw ('Unexpected menu labels/order: ' + ($labels -join '|'))}
+$menu=[System.Windows.Automation.AutomationElement]::FromHandle($menuHandle)
 $rect=$menu.Current.BoundingRectangle
 $bitmap=[System.Drawing.Bitmap]::new([int]$rect.Width,[int]$rect.Height)
 $graphics=[System.Drawing.Graphics]::FromImage($bitmap)
@@ -124,6 +227,6 @@ try {
   $bitmap.Save((Join-Path $Evidence 'native-tray-menu.png'),[System.Drawing.Imaging.ImageFormat]::Png)
 } finally {$graphics.Dispose();$bitmap.Dispose()}
 # 经真实菜单选择“打开商衡SI”，同时检查该动作未退出客户端。
-ClickElement $items[0]
+[System.Windows.Forms.SendKeys]::SendWait('{HOME}{ENTER}')
 if (!(Until {(Get-Process -Id $AppPid).MainWindowHandle -ne [IntPtr]::Zero} 6)) {throw 'Main window not available after the tray menu command'}
 "native right-click menu: $($labels -join ' | ')"
