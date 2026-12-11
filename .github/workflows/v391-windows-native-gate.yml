@@ -1,0 +1,64 @@
+name: V391 isolated native Windows acceptance
+on:
+  push:
+    branches: [work/v391-windows-gate]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      CANDIDATE: 86bdd04e59136dc4db485482f1d39e9fd5c0ae06
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: qa
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          path: candidate
+          persist-credentials: false
+      - id: identity
+        name: Record exact candidate
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/shsi-win-evidence" | Out-Null
+          $head = (git -C candidate rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -ne $env:CANDIDATE) { throw "Wrong candidate" }
+          $head | Set-Content "$env:RUNNER_TEMP/shsi-win-evidence/candidate.sha"
+          (git -C candidate rev-parse 'HEAD^{tree}').Trim() | Set-Content "$env:RUNNER_TEMP/shsi-win-evidence/candidate.tree"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Run real Windows Rust library tests
+        working-directory: candidate/desktop/src-tauri
+        shell: pwsh
+        run: |
+          $ev = "$env:RUNNER_TEMP/shsi-win-evidence"
+          rustc -V | Set-Content "$ev/rustc.version"
+          cargo test --locked --lib 2>&1 | Tee-Object "$ev/rust-test.log"
+          $LASTEXITCODE | Set-Content "$ev/rust-test.exit"
+      - name: Build and verify actual desktop with isolated fixture
+        shell: pwsh
+        run: '& qa/desktop/tests/hosted_v391_native.ps1'
+      - if: always()
+        name: Independently read native test exit receipts
+        shell: pwsh
+        run: |
+          $ev = "$env:RUNNER_TEMP/shsi-win-evidence"
+          if ((Get-Content "$ev/candidate.sha").Trim() -ne $env:CANDIDATE) { throw "Wrong candidate receipt" }
+          foreach ($kind in @('rust-test','frontend-build','native-build','native-flow','native-tray')) {
+            $r = "$ev/$kind.exit"
+            if (!(Test-Path $r) -or (Get-Content $r).Trim() -ne '0') { throw "Unsuccessful or missing $kind" }
+          }
+          if (!(Select-String -Quiet -Path "$ev/rust-test.log" -Pattern 'test result: ok\. [1-9][0-9]* passed; 0 failed')) {
+            throw "Rust tests did not report success"
+          }
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v391-native-windows-evidence
+          path: ${{ runner.temp }}/shsi-win-evidence/
+          retention-days: 7
