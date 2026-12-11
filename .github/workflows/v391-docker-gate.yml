@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 24
     env:
-      CANDIDATE: 98e9d13992c8fcc82538889c09e4ba25fad646c2
+      CANDIDATE: 1af408ca33efee4694bac1a2d7d882236e98b668
     steps:
       - uses: actions/checkout@v4
         with:
@@ -19,7 +19,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
-          test "$(git rev-parse HEAD^{tree})" = "bf1fe575cd2edb4d468a7b40768c5ec75b5898d7"
+          test "$(git rev-parse HEAD^{tree})" = "0d9af5e2e49670981cfca360bd0b326d654a1a65"
           sed '/^RUN cd models\//d' backend/Dockerfile > "$RUNNER_TEMP/V39.Dockerfile"
           docker build -f "$RUNNER_TEMP/V39.Dockerfile" --target test -t shsi-v39-test backend
           docker build -t aireview-db:v39-gate deploy/db
