@@ -32,6 +32,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - name: Parse native test scripts before compiling
+        shell: pwsh
+        run: |
+          foreach ($file in @("hosted_v391_native.ps1","hosted_v391_native_ui.ps1")) {
+            $tokens = $null
+            $parseErrors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "qa/desktop/tests/$file").Path, [ref]$tokens, [ref]$parseErrors)
+            if ($parseErrors) { throw ($parseErrors | Out-String) }
+          }
       - name: Run real Windows Rust library tests
         working-directory: candidate/desktop/src-tauri
         shell: pwsh

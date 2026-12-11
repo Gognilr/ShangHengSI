@@ -177,8 +177,8 @@ function FindIcon {
     foreach($el in $search.FindAll($descendants,[System.Windows.Automation.Condition]::TrueCondition)) {
       if($el.Current.ClassName -match 'TaskList|TaskbarButton' -or $el.Current.Name -match 'running window'){continue}
       # 安全排除固定任务栏按钮。仅接受真实通知区图标的品牌或其配置提示。
-      if(!$el.Current.IsOffscreen -and ($el.Current.Name -match '^商衡SI(\s*·.*)?$' -or $el.Current.HelpText -match '^商衡SI\s*·')
-          -and !$el.Current.BoundingRectangle.IsEmpty){
+      $brandIcon = $el.Current.Name -match '^商衡SI(\s*·.*)?$' -or $el.Current.HelpText -match '^商衡SI\s*·'
+      if (!$el.Current.IsOffscreen -and $brandIcon -and !$el.Current.BoundingRectangle.IsEmpty) {
         return $el
       }
     }
