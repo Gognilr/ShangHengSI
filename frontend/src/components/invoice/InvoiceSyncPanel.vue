@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { invoiceSync, type SyncPolicy, type SyncTemplate, type SyncView } from '@/api/invoiceSync'
 import { ApiError } from '@/api/http'
 import { formatDateTimeMinute } from '@/utils/time'
@@ -13,10 +13,28 @@ const data = ref<SyncView | null>(null), reading = ref(true), writing = ref(''),
 const error = ref(''), notice = ref('')
 const start = ref(''), limited = ref(false), from = ref<number | null>(null), until = ref<number | null>(null)
 const hours = Array.from({length:24}, (_,i) => i)
+const props = defineProps<{ connectionPending?: boolean }>()
+const confirming = ref(false)
+const blocked = computed(() => data.value?.blocked_reason || (props.connectionPending
+  ? '请先保存或核对上方连接，再启用或恢复同步。' : ''))
+const switchError = ref('')
 let active = true
+async function switchSync() {
+  const view = data.value
+  if (!view?.revision || !confirming.value || writing.value || reading.value || editing.value) return
+  if (!view.live_allowed && blocked.value) return
+  confirming.value = false; writing.value = 'switch'; switchError.value = ''; error.value = ''; notice.value = ''
+  try {
+    const next = await invoiceSync.switchSync(!view.live_allowed, view.revision)
+    if (active) data.value = next
+  } catch (e) {
+    if (active) switchError.value = e instanceof ApiError && e.status === 403 ? '当前账号没有管理发票与 OA 的权限，请核对授权。'
+      : '未确认操作结果。请刷新状态，核对已保存的连接、来源和权限后再操作。'
+  } finally { if (active) writing.value = '' }
+}
 async function refresh() {
   if (writing.value || editing.value) return
-  reading.value = true; error.value = ''; notice.value = ''
+  reading.value = true; error.value = ''; notice.value = ''; switchError.value = ''
   try { const result = await invoiceSync.status(); if (active) data.value = result }
   catch { if (active) { data.value = null; error.value = '未能读取同步状态，请检查网络与配置权限。' } }
   finally { if (active) reading.value = false }
@@ -29,11 +47,11 @@ function edit(t: SyncTemplate) {
 }
 async function update(t: SyncTemplate, change: SyncPolicy, done: string) {
   if (writing.value || reading.value || !data.value) return
-  if (change.paused === false && (!data.value.live_allowed || !t.enabled || !t.history_start)) return
+  if (change.paused === false && (blocked.value || !data.value.live_allowed || !t.enabled || !t.history_start)) return
   writing.value = t.template_id; error.value = ''; notice.value = ''
-  try { const next = await invoiceSync.update(t.template_id, change); if (active) { data.value = next; editing.value = ''; notice.value = done } }
+  try { const next = await invoiceSync.update(t.template_id, { ...change, revision: data.value.revision }); if (active) { data.value = next; editing.value = ''; notice.value = done } }
   catch (e) {
-    if (active) error.value = e instanceof ApiError && e.status === 403 ? '当前没有执行权限，或部署端未开放真实同步。' :
+    if (active) error.value = e instanceof ApiError && e.status === 403 ? '当前没有执行权限，请核对账号授权。' :
       e instanceof ApiError && e.status === 409 ? '服务器记录已变更，或现有覆盖不允许此次修改。请取消编辑后刷新。' :
       '未确认变更成功。请检查日期、时段和权限，再刷新服务器状态。'
   } finally { if (active) writing.value = '' }
@@ -49,8 +67,8 @@ async function save(t: SyncTemplate) {
   await update(t, change, '同步策略已保存。此操作不会恢复已暂停的同步。')
 }
 function status(t: SyncTemplate) {
-  return !t.enabled ? '连接或来源未启用' : t.paused ? '已暂停' : !t.history_start ? '待设起始日' :
-    !data.value?.live_allowed ? '不调度' : t.failure_count > 0 ? '有待处理异常' : '允许调度'
+  return !t.enabled ? '连接或来源未启用' : !t.history_start ? '待设起始日' : t.paused ? '已暂停' :
+    !data.value?.live_allowed || data.value.blocked_reason ? '不调度' : t.failure_count > 0 ? '有待处理异常' : '允许调度'
 }
 </script>
 
@@ -59,8 +77,26 @@ function status(t: SyncTemplate) {
     <template #actions><el-button :disabled="reading || !!writing || !!editing" @click="refresh">刷新状态</el-button></template>
     <SiCardSkeleton v-if="reading" :count="1" />
     <template v-else-if="data">
-      <SiNotice v-if="!data.live_allowed" type="info" title="后台同步未启用" description="这是独立的部署开关，不影响手动只读测试。保存连接或来源不会开启后台同步。" />
-      <p v-else class="hint">部署端已允许调度，不等于现场已验收，也不代表所有历史报销单都已收录。</p>
+      <div class="sync-switch" data-oa-switch>
+        <div>
+          <h3>{{ data.live_allowed ? '后台同步已启用' : '后台同步未启用' }}</h3>
+          <p class="hint" role="status">{{ blocked || (data.live_allowed
+            ? '只同步已恢复的来源。请核对下方各公司起始日和实际覆盖。'
+            : '启用后各来源仍暂停；按公司确认起始日，再单独恢复。') }}</p>
+        </div>
+        <el-button :type="data.live_allowed ? 'default' : 'primary'" :loading="writing === 'switch'"
+          :disabled="!data.revision || (!data.live_allowed && !!blocked) || !!writing || !!editing"
+          @click="confirming = true">{{ data.live_allowed ? '暂停后台同步' : '启用后台同步' }}</el-button>
+      </div>
+      <SiNotice v-if="switchError" type="error" title="请核对后台同步状态" :description="switchError" />
+      <el-dialog v-model="confirming" width="420px" append-to-body :title="data.live_allowed ? '暂停全部来源的后台同步？' : '启用后台同步？'">
+        <p v-if="data.live_allowed">等待正在处理的一批结束后暂停所有公司。已收录的单据和同步进度保留，恢复时需分公司确认。</p>
+        <p v-else>请确认已完成现场核验并获准只读访问。此操作不拉取单据，仍需按公司单独恢复；恢复后会读取对应期间的报销单及电子发票附件。</p>
+        <template #footer>
+          <el-button @click="confirming = false">取消</el-button>
+          <el-button type="primary" :disabled="!data.live_allowed && !!blocked" @click="switchSync">{{ data.live_allowed ? '确认暂停' : '确认启用' }}</el-button>
+        </template>
+      </el-dialog>
       <p v-if="!data.templates.length" class="hint">先保存来源流程，再设置回溯起始日。系统不会自行选择历史起点。</p>
       <article v-for="t in data.templates" :key="t.template_id" class="sync-template">
         <header><h3>{{ t.company }}</h3><SiBadge :tone="t.failure_count ? 'warn' : 'neutral'">{{ status(t) }}</SiBadge></header>
@@ -82,8 +118,8 @@ function status(t: SyncTemplate) {
         <div v-else class="controls">
           <el-button :disabled="!!writing || !!editing" @click="edit(t)">编辑策略</el-button>
           <el-button v-if="!t.paused" :disabled="!!writing || !!editing" @click="update(t, { paused: true }, '该模板已暂停；已收录记录保留。')">暂停同步</el-button>
-          <el-popconfirm v-else title="恢复该模板的后台只读同步？" confirm-button-text="恢复同步" cancel-button-text="取消" @confirm="update(t, { paused: false }, '已恢复该模板调度，覆盖以服务器完成记录为准。')">
-            <template #reference><el-button :disabled="!data.live_allowed || !t.enabled || !t.history_start || !!writing || !!editing">恢复同步</el-button></template>
+          <el-popconfirm v-else :title="'确认从 ' + t.history_start + ' 起同步' + t.company + '的报销单和发票附件？'" confirm-button-text="恢复同步" cancel-button-text="取消" @confirm="update(t, { paused: false }, '已恢复该模板调度，覆盖以服务器完成记录为准。')">
+            <template #reference><el-button :disabled="!!blocked || !data.live_allowed || !t.enabled || !t.history_start || !!writing || !!editing">恢复同步</el-button></template>
           </el-popconfirm>
         </div>
       </article>
@@ -94,6 +130,8 @@ function status(t: SyncTemplate) {
 </template>
 
 <style scoped>
+.sync-switch { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; padding: 16px; border: 1px solid var(--si-hair-faint); border-radius: 14px; }
+.sync-switch .hint { margin-bottom: 0; }
 .sync-template { padding: 16px 0; border-bottom: 1px solid var(--si-hair-faint); }
 .sync-template:last-of-type { border-bottom: none; }
 header, .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
