@@ -1,0 +1,234 @@
+name: V392 integrated invoice, OA, and review acceptance
+on:
+  push:
+    branches: [work/v392-all-acceptance-ci]
+permissions:
+  contents: read
+concurrency:
+  group: v392-all-acceptance
+  cancel-in-progress: true
+env:
+  CANDIDATE: "ed5ebd8875be4ea5d5abe21c4c2202ec40c277a3"
+  CANDIDATE_TREE: "65d461c906a5ea9f0b92dc9cbdcca2096d9f1606"
+  REQUIRED_BASE: ea7fcf6a95bd665773354209ed2cd371fad2b24a
+jobs:
+  backend-pgvector:
+    name: Python 3.12 / PostgreSQL 16.15 / pgvector
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: "${{ env.CANDIDATE }}"
+          fetch-depth: 64
+          persist-credentials: false
+      - name: Verify the exact product checkout before building
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$CANDIDATE_TREE"
+          git merge-base --is-ancestor "$REQUIRED_BASE" HEAD
+          git diff --check "$REQUIRED_BASE" HEAD
+          mkdir -p "$RUNNER_TEMP/v392-backend"
+          printf '%s\n' "$CANDIDATE" > "$RUNNER_TEMP/v392-backend/candidate.sha"
+          printf '%s\n' "$CANDIDATE_TREE" > "$RUNNER_TEMP/v392-backend/candidate.tree"
+      - name: Build locked test images without optional AI model weights
+        run: |
+          set -euo pipefail
+          sed '/^RUN cd models\//d' backend/Dockerfile > "$RUNNER_TEMP/v392-test.Dockerfile"
+          docker build --target test -f "$RUNNER_TEMP/v392-test.Dockerfile" -t v392-backend-test backend
+          docker build -t v392-pgvector-test deploy/db
+      - name: Verify Compose still keeps OA synchronization opt-in
+        run: |
+          set -euo pipefail
+          for allowed in '' 'http://oa.example.invalid:8080'; do
+            POSTGRES_PASSWORD=synthetic-only INVOICE_OA_ALLOWED_BASE_URLS="$allowed" INVOICE_OA_SYNC_APPROVED=0 \
+              docker compose --profile '*' -f deploy/docker-compose.yml config --format json |
+              jq -e --arg v "$allowed" '.services | (.app.environment.INVOICE_OA_ALLOWED_BASE_URLS == $v and .worker.environment.INVOICE_OA_ALLOWED_BASE_URLS == $v and .app.environment.INVOICE_OA_SYNC_APPROVED == "0" and .worker.environment.INVOICE_OA_SYNC_APPROVED == "0" and ([to_entries[] | select(.key != "app" and .key != "worker") | .value.environment.INVOICE_OA_ALLOWED_BASE_URLS // empty] | length == 0))' >/dev/null
+          done
+      - name: Run specified regressions in isolated PostgreSQL with actual vector extension
+        run: |
+          set -euo pipefail
+          ev="$RUNNER_TEMP/v392-backend"
+          docker network create --internal v392-fixtures
+          trap 'docker rm -fv v392-fixture-db >/dev/null 2>&1 || true; docker network rm v392-fixtures >/dev/null' EXIT
+          docker run -d --network v392-fixtures --name v392-fixture-db -e POSTGRES_PASSWORD=synthetic-only v392-pgvector-test
+          for i in $(seq 1 50); do
+            if docker exec v392-fixture-db pg_isready -h 127.0.0.1 -U postgres; then break; fi
+            sleep 1
+          done
+          docker exec v392-fixture-db pg_isready -h 127.0.0.1 -U postgres
+          docker exec -e PGPASSWORD=synthetic-only v392-fixture-db psql -h 127.0.0.1 -U postgres -XAt -v ON_ERROR_STOP=1 -c 'SHOW server_version_num' | tee "$ev/postgresql.version"
+          grep -Fxq '160015' "$ev/postgresql.version"
+          docker exec -e PGPASSWORD=synthetic-only v392-fixture-db psql -h 127.0.0.1 -U postgres -XAt -v ON_ERROR_STOP=1 -qc 'CREATE EXTENSION IF NOT EXISTS vector'
+          docker exec -e PGPASSWORD=synthetic-only v392-fixture-db psql -h 127.0.0.1 -U postgres -XAt -v ON_ERROR_STOP=1 -c "SELECT extversion FROM pg_extension WHERE extname='vector'" | tee "$ev/pgvector.version"
+          grep -Fxq '0.8.7' "$ev/pgvector.version"
+          docker run --rm --network none --entrypoint python v392-backend-test --version | tee "$ev/python.version"
+          grep -Fxq 'Python 3.12.15' "$ev/python.version"
+          set +e
+          docker run --rm --network v392-fixtures \
+            -e TEST_DATABASE_URL=postgresql://postgres:synthetic-only@v392-fixture-db:5432/postgres \
+            -v "$ev:/receipt" v392-backend-test pytest -q --junitxml=/receipt/backend.xml \
+            tests/test_invoice_oa.py tests/test_invoice_oa_client.py tests/test_invoice_oa_chronology.py \
+            tests/test_invoice_oa_sync.py tests/test_invoice_folder.py tests/test_invoice_folder_device.py \
+            tests/test_invoice_folder_ledger.py tests/test_migrations.py tests/test_rotate_key.py \
+            2>&1 | tee "$ev/backend.log"
+          rc=$?
+          printf '%s\n' "$rc" > "$ev/backend.exit"
+      - name: Independently enforce each required suite and reject skipped tests
+        if: always()
+        run: |
+          set -euo pipefail
+          ev="$RUNNER_TEMP/v392-backend"
+          test "$(cat "$ev/candidate.sha")" = "$CANDIDATE"
+          test "$(cat "$ev/candidate.tree")" = "$CANDIDATE_TREE"
+          test "$(cat "$ev/backend.exit")" = 0
+          python3 - "$ev/backend.xml" <<'PY'
+          import collections, sys, xml.etree.ElementTree as ET
+          expected = set("""test_invoice_oa test_invoice_oa_client test_invoice_oa_chronology
+          test_invoice_oa_sync test_invoice_folder test_invoice_folder_device test_invoice_folder_ledger
+          test_migrations test_rotate_key""".split())
+          suites = collections.Counter()
+          for c in ET.parse(sys.argv[1]).iter("testcase"):
+              assert all(c.find(marker) is None for marker in ("error", "failure", "skipped")), c.attrib
+              suites[c.attrib["classname"].split(".")[-1]] += 1
+          assert expected == set(suites), (expected - set(suites), set(suites) - expected)
+          for name, count in sorted(suites.items()):
+              print(f"{name}: {count} passed")
+          print(f"Backend acceptance: {sum(suites.values())} passed, 0 skipped")
+          PY
+      - name: Retain Docker receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: v392-backend-receipts
+          path: "${{ runner.temp }}/v392-backend"
+          retention-days: 7
+
+  frontend-chromium:
+    name: Vue build / Chromium fixture regressions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: "${{ env.CANDIDATE }}"
+          fetch-depth: 64
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.14.1'
+      - name: Verify product checkout and build shared Vue app
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$CANDIDATE_TREE"
+          git merge-base --is-ancestor "$REQUIRED_BASE" HEAD
+          git diff --check "$REQUIRED_BASE" HEAD
+          ev="$RUNNER_TEMP/v392-frontend"
+          mkdir -p "$ev"
+          printf '%s\n' "$CANDIDATE" > "$ev/candidate.sha"
+          printf '%s\n' "$CANDIDATE_TREE" > "$ev/candidate.tree"
+          npm --prefix frontend ci --include=dev --no-audit --no-fund
+          set +e
+          npm --prefix frontend run build 2>&1 | tee "$ev/build.log"
+          rc=$?
+          printf '%s\n' "$rc" > "$ev/build.exit"
+          exit "$rc"
+      - name: Actual Chrome with synthetic endpoints and mocked desktop bridge
+        run: |
+          set -euo pipefail
+          ev="$RUNNER_TEMP/v392-frontend"
+          npm install --prefix "$RUNNER_TEMP/v392-ui-only" --no-audit --no-fund --ignore-scripts --save-exact playwright-core@1.60.0
+          export NODE_PATH="$RUNNER_TEMP/v392-ui-only/node_modules"
+          export CHROME_BIN="$(command -v google-chrome || command -v chromium)"
+          "$CHROME_BIN" --version | tee "$ev/chrome.version"
+          for test in invoice-folder-browser.cjs invoice-oa-settings-browser.cjs review-save-browser.cjs contract-draft-save.mjs; do
+            set +e
+            node --test --test-reporter=tap "frontend/tests/$test" 2>&1 | tee "$ev/$test.log"
+            rc=$?
+            printf '%s\n' "$rc" > "$ev/$test.exit"
+            set -e
+          done
+      - name: Independently verify build and each frontend suite
+        if: always()
+        run: |
+          set -euo pipefail
+          ev="$RUNNER_TEMP/v392-frontend"
+          test "$(cat "$ev/candidate.sha")" = "$CANDIDATE"
+          test "$(cat "$ev/candidate.tree")" = "$CANDIDATE_TREE"
+          test "$(cat "$ev/build.exit")" = 0
+          for test in invoice-folder-browser.cjs invoice-oa-settings-browser.cjs review-save-browser.cjs contract-draft-save.mjs; do
+            test "$(cat "$ev/$test.exit")" = 0
+            grep -Eq '^# pass [1-9][0-9]*$' "$ev/$test.log"
+            grep -Fxq '# fail 0' "$ev/$test.log"
+            grep -Fxq '# skipped 0' "$ev/$test.log"
+            grep -Fxq '# todo 0' "$ev/$test.log"
+            printf '%s: ' "$test"
+            grep '^# pass ' "$ev/$test.log"
+          done
+      - name: Retain frontend receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: v392-frontend-receipts
+          path: "${{ runner.temp }}/v392-frontend"
+          retention-days: 7
+
+  windows-rust:
+    name: Windows native Rust library / watcher fixtures
+    runs-on: windows-2025
+    timeout-minutes: 24
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: "${{ env.CANDIDATE }}"
+          fetch-depth: 64
+          persist-credentials: false
+      - name: Verify candidate and run locked native library tests
+        shell: pwsh
+        run: |
+          $ev = "$env:RUNNER_TEMP/v392-windows"
+          New-Item -ItemType Directory -Force $ev | Out-Null
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -ne $env:CANDIDATE) { throw 'Wrong candidate' }
+          $tree = (git rev-parse 'HEAD^{tree}').Trim()
+          if ($LASTEXITCODE -ne 0 -or $tree -ne $env:CANDIDATE_TREE) { throw 'Wrong candidate tree' }
+          git merge-base --is-ancestor $env:REQUIRED_BASE HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Missing required baseline ancestry' }
+          git diff --check $env:REQUIRED_BASE HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate diff check failed' }
+          $head | Set-Content "$ev/candidate.sha"
+          $tree | Set-Content "$ev/candidate.tree"
+          rustc --version | Tee-Object "$ev/rustc.version"
+          if ($LASTEXITCODE -ne 0) { throw 'Rust unavailable' }
+          cargo test --locked --lib --manifest-path desktop/src-tauri/Cargo.toml 2>&1 | Tee-Object "$ev/cargo.log"
+          $LASTEXITCODE | Set-Content "$ev/cargo.exit"
+      - name: Independently enforce native watcher and library receipts
+        if: always()
+        shell: pwsh
+        run: |
+          $ev = "$env:RUNNER_TEMP/v392-windows"
+          foreach ($kind in @('candidate.sha','candidate.tree','cargo.exit','cargo.log')) {
+            if (!(Test-Path "$ev/$kind")) { throw "Missing $kind" }
+          }
+          if ((Get-Content "$ev/candidate.sha" -Raw).Trim() -ne $env:CANDIDATE) { throw 'Wrong checkout receipt' }
+          if ((Get-Content "$ev/candidate.tree" -Raw).Trim() -ne $env:CANDIDATE_TREE) { throw 'Wrong tree receipt' }
+          if ((Get-Content "$ev/cargo.exit" -Raw).Trim() -ne '0') { throw 'Cargo tests failed' }
+          foreach ($pattern in @(
+            'test result: ok\. [1-9][0-9]* passed; 0 failed',
+            'test .*idle_hint_reconciles_every_five_minutes_and_a_burst_drains_between_scans \.\.\. ok',
+            'test .*locked_file_restarts_offline_and_confirmed_receipt_does_not_requeue \.\.\. ok'
+          )) {
+            if (!(Select-String -Quiet -Path "$ev/cargo.log" -Pattern $pattern)) { throw "Missing expected passing test result: $pattern" }
+          }
+          Select-String -Path "$ev/cargo.log" -Pattern 'test result: ok\.'
+      - name: Retain native Windows receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: v392-windows-receipts
+          path: "${{ runner.temp }}/v392-windows"
+          retention-days: 7
