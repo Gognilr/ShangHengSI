@@ -45,6 +45,27 @@ class ConnectionConfig(ConnectionDraft):
     templates: list[TemplateConfig] = Field(min_length=1, max_length=2)
 
 
+class AddressDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    base_url: str = Field(max_length=512)
+
+
+class SourceConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_base_url: str = Field(min_length=1, max_length=512)
+    templates: list[TemplateConfig] = Field(min_length=1, max_length=2)
+
+
+class WorkflowDiagnosticInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_base_url: str = Field(min_length=1, max_length=512)
+    allow_http: bool = False
+    template: TemplateConfig
+    start: date
+    end: date
+    sample_flow_id: str | None = Field(default=None, pattern=r"^-?[0-9]{1,32}$")
+
+
 class DiagnosticInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     config: ConnectionConfig
@@ -54,12 +75,31 @@ class DiagnosticInput(BaseModel):
     sample_flow_id: str | None = Field(default=None, pattern=r"^-?[0-9]{1,32}$")
 
 
+def _allowed_bases() -> set[str]:
+    return {validate_base_url(v.strip(), allow_http=True)
+            for v in os.getenv("INVOICE_OA_ALLOWED_BASE_URLS", "").split(",") if v.strip()}
+
+
+def address_status(base_url: str) -> dict:
+    """只检查当前应用容器对候选地址的配置；不查 DNS，不连接 OA，不返回名单。"""
+    try:
+        base = validate_base_url(base_url, allow_http=True)
+    except OAError:
+        return {"status": "invalid_address", "requires_http_confirmation": False}
+    try:
+        allowed = _allowed_bases()
+    except OAError:
+        status = "invalid_allowlist"
+    else:
+        status = "not_configured" if not allowed else "allowed" if base in allowed else "not_allowed"
+    return {"status": status, "requires_http_confirmation": base.startswith("http://")}
+
+
 def controlled_base(base_url: str, allow_http: bool) -> str:
     """出口白名单由部署人员独立设置，不可通过管理接口改变；缓存过的地址亦须重新校验。"""
     try:
         base = validate_base_url(base_url, allow_http=allow_http)
-        allowed = {validate_base_url(v.strip(), allow_http=True)
-                   for v in os.getenv("INVOICE_OA_ALLOWED_BASE_URLS", "").split(",") if v.strip()}
+        allowed = _allowed_bases()
     except OAError:
         raise AppError(422, "OA_INVALID_BASE_URL", "OA 地址或出口白名单不合法，内网 HTTP 需另行确认") from None
     if base not in allowed:
@@ -111,17 +151,23 @@ def config_view(db: Session):
             "templates": templates, "field_defaults": dict(mapper.DEFAULT_FIELDS)}
 
 
-def _candidate(db, cfg):
-    if (len({t.template_code for t in cfg.templates}) != len(cfg.templates)
-            or len({t.company for t in cfg.templates}) != len(cfg.templates)
-            or not all(v.isprintable() for v in (cfg.rest_username, cfg.login_name, *(t.company for t in cfg.templates)))):
-        raise AppError(422, "OA_CONFIG_INVALID", "模板、公司不可重复；登录名与公司不能含控制字符")
-    for t in cfg.templates:
+def _validate_templates(templates):
+    if (len({t.template_code for t in templates}) != len(templates)
+            or len({t.company for t in templates}) != len(templates)
+            or not all(t.company.isprintable() for t in templates)):
+        raise AppError(422, "OA_CONFIG_INVALID", "流程、公司不可重复；公司不能含控制字符")
+    for t in templates:
         _labels(t)
+
+
+def _candidate(db, cfg):
+    _validate_templates(cfg.templates)
     return _connection_candidate(db, cfg)
 
 
 def _connection_candidate(db, cfg):
+    if not cfg.rest_username.isprintable() or not cfg.login_name.isprintable():
+        raise AppError(422, "OA_CONFIG_INVALID", "登录名不能含控制字符")
     base = controlled_base(cfg.base_url, cfg.allow_http)
     conn = _connection(db)
     password = cfg.password.get_secret_value() if cfg.password is not None else ""
@@ -153,28 +199,39 @@ def _verify_login(base, cfg, password):
         raise AppError(422, "OA_TEST_" + exc.code.upper(), "OA 配置验连失败，原配置和密码未改动") from None
 
 
-def save_config(db, user_id, cfg: ConnectionConfig):
+def _config_lock(db):
     db.execute(text("SELECT pg_advisory_xact_lock(1936289908, 3902)"))
-    conn, base, password = _candidate(db, cfg)
-    old = {t.template_code: t for t in _templates(db, conn)}
-    requested = {t.template_code: t for t in cfg.templates}
+
+
+def _check_template_changes(db, conn, base, old, requested):
     for code, t in old.items():
         new = requested.get(code)
         if _in_use(db, t) and (base != conn.base_url or new is None or t.company != new.company):
-            raise AppError(409, "OA_TEMPLATE_IN_USE", "已有同步记录的模板不能移除、更换来源或公司；可先停用")
-    # 保存时重新验证当前凭据，不依赖页面上的测试结果。
-    _verify_login(base, cfg, password)
+            raise AppError(409, "OA_TEMPLATE_IN_USE", "已有同步记录的流程不能移除、更换来源或公司；可先停用")
+
+
+def _write_connection(db, conn, cfg, base, password):
     if conn is None:
         conn = InvoiceOAConnection(adapter="seeyon")
         db.add(conn)
     conn.base_url, conn.rest_username, conn.login_name = base, cfg.rest_username, cfg.login_name
     if cfg.password and cfg.password.get_secret_value():
         conn.rest_password_enc = crypto.encrypt_text(password)
+    if conn.id is not None and cfg.enabled and not conn.enabled:
+        # 曾经停用的连接不能因为此次保存而恢复历史任务。
+        for t in _templates(db, conn):
+            sync = db.get(InvoiceSyncState, t.id)
+            if sync is not None:
+                sync.paused = True
     conn.enabled = cfg.enabled
     db.flush()
+    return conn
+
+
+def _write_templates(db, conn, old, requested):
     for code, t in old.items():
         if code not in requested:
-            db.delete(t)  # 已确认无单据和同步历史；绝不级联删除业务记录。
+            db.delete(t)  # 已确认没有同步历史或单据。
     for code, new in requested.items():
         t = old.get(code)
         fields = _labels(new)
@@ -188,9 +245,61 @@ def save_config(db, user_id, cfg: ConnectionConfig):
                 state.window_cursor = state.unpaid_cursor = state.paid_cursor = None
                 state.last_success_at = state.last_incremental_at = state.last_unpaid_at = state.last_paid_at = None
                 state.next_retry_at, state.failures, state.paused = None, [], True
+        elif new.enabled and not t.enabled:
+            sync = db.get(InvoiceSyncState, t.id)
+            if sync is not None:
+                sync.paused = True
         t.company, t.enabled = new.company, new.enabled
         t.field_map = {"labels": fields, "paid_values": new.paid_values, "unconfirmed_values": new.unconfirmed_values}
+
+
+def save_config(db, user_id, cfg: ConnectionConfig):
+    """兼容既有调用；连接和所有流程仍在同一事务内写入。"""
+    _config_lock(db)
+    conn, base, password = _candidate(db, cfg)
+    old = {t.template_code: t for t in _templates(db, conn)}
+    requested = {t.template_code: t for t in cfg.templates}
+    _check_template_changes(db, conn, base, old, requested)
+    _verify_login(base, cfg, password)
+    conn = _write_connection(db, conn, cfg, base, password)
+    _write_templates(db, conn, old, requested)
     audit.record(db, "invoice_oa_config", user_id=user_id, detail={"templates": len(requested), "enabled": cfg.enabled})
+    db.commit()
+    return config_view(db)
+
+
+def save_connection(db, user_id, cfg: ConnectionDraft):
+    """允许零流程；仅核验并写入连接，不触碰流程与同步状态。"""
+    _config_lock(db)
+    conn, base, password = _connection_candidate(db, cfg)
+    if conn is not None and base != conn.base_url and any(_in_use(db, t) for t in _templates(db, conn)):
+        raise AppError(409, "OA_TEMPLATE_IN_USE", "已有同步记录的流程不能更换来源")
+    _verify_login(base, cfg, password)
+    _write_connection(db, conn, cfg, base, password)
+    audit.record(db, "invoice_oa_config", user_id=user_id, detail={"scope": "connection", "enabled": cfg.enabled})
+    db.commit()
+    return config_view(db)
+
+
+def _saved_connection(db, expected_base_url):
+    c = _connection(db)
+    if c is None:
+        raise AppError(409, "OA_CONNECTION_REQUIRED", "请先保存 OA 服务器连接")
+    if c.base_url != expected_base_url:
+        raise AppError(409, "OA_CONNECTION_CHANGED", "OA 服务器连接已更换，请重新读取配置后再操作")
+    return c
+
+
+def save_templates(db, user_id, cfg: SourceConfig):
+    """不读取密码、不发 OA 请求；不自动开启或恢复同步。"""
+    _config_lock(db)
+    conn = _saved_connection(db, cfg.expected_base_url)
+    _validate_templates(cfg.templates)
+    old = {t.template_code: t for t in _templates(db, conn)}
+    requested = {t.template_code: t for t in cfg.templates}
+    _check_template_changes(db, conn, conn.base_url, old, requested)
+    _write_templates(db, conn, old, requested)
+    audit.record(db, "invoice_oa_config", user_id=user_id, detail={"scope": "sources", "templates": len(requested)})
     db.commit()
     return config_view(db)
 
@@ -199,8 +308,23 @@ def diagnose(db, user_id, body: DiagnosticInput):
     cfg = body.config
     _, base, password = _candidate(db, cfg)
     t = next((t for t in cfg.templates if t.template_code == body.template_code), None)
-    if t is None or not 0 <= (body.end - body.start).days <= 92:
-        raise AppError(422, "OA_SAMPLE_RANGE_INVALID", "请选择配置内模板及不超过 93 天的诊断区间")
+    if t is None:
+        raise AppError(422, "OA_SAMPLE_RANGE_INVALID", "请选择配置内的流程")
+    return _diagnose(db, user_id, body, t, cfg, base, password, cfg.allow_http)
+
+
+def diagnose_workflow(db, user_id, body: WorkflowDiagnosticInput):
+    """使用已保存连接；仅载入本次选中的来源配置，不读其他表单草稿。"""
+    _validate_templates([body.template])
+    conn = _saved_connection(db, body.expected_base_url)
+    base = controlled_base(conn.base_url, body.allow_http)
+    password = crypto.decrypt_text(conn.rest_password_enc)
+    return _diagnose(db, user_id, body, body.template, conn, base, password, body.allow_http)
+
+
+def _diagnose(db, user_id, body, t, cfg, base, password, allow_http):
+    if not 0 <= (body.end - body.start).days <= 92:
+        raise AppError(422, "OA_SAMPLE_RANGE_INVALID", "请选择不超过 93 天的诊断区间")
     steps = {key: {"key": key, "status": "unverified", "code": "NOT_RUN"} for key in STEPS}
 
     def report(key, status="passed", code="OK", count=None):
@@ -211,7 +335,7 @@ def diagnose(db, user_id, body: DiagnosticInput):
     def run():
         at = "network"
         try:
-            with OAClient(base, allow_http=cfg.allow_http) as client:
+            with OAClient(base, allow_http=allow_http) as client:
                 client.probe()
                 report(at)
                 at = "rest_login"

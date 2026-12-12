@@ -27,6 +27,33 @@ def test_connection(body: service.ConnectionDraft, response: Response, user: Use
     return service.test_connection(db, body)
 
 
+@router.post("/address-status")
+def address_status(body: service.AddressDraft, response: Response, user: User = Depends(_oa)):
+    response.headers["Cache-Control"] = "no-store"
+    return service.address_status(body.base_url)
+
+
+@router.put("/connection")
+def save_connection(body: service.ConnectionDraft, response: Response, user: User = Depends(_oa),
+                    db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return service.save_connection(db, user.id, body)
+
+
+@router.put("/sources")
+def save_sources(body: service.SourceConfig, response: Response, user: User = Depends(_oa),
+                 db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return service.save_templates(db, user.id, body)
+
+
+@router.post("/diagnose-workflow")
+def diagnose_workflow(body: service.WorkflowDiagnosticInput, response: Response, user: User = Depends(_oa),
+                      db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return service.diagnose_workflow(db, user.id, body)
+
+
 @router.put("/config")
 def save(body: service.ConnectionConfig, response: Response, user: User = Depends(_oa), db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
