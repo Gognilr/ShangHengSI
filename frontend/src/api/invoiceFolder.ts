@@ -14,6 +14,24 @@ export interface FolderSource {
   source_id: string; observed_at: string; received_at: string; is_baseline: boolean
   number_hint: string | null; parse_status: string; status: string; reason: string
 }
+export interface LedgerRow {
+  file_index?: number
+  source_id: string | null
+  observed_at?: string
+  is_baseline?: boolean
+  number_hint?: string | null
+  issued_on?: string | null
+  total?: string | null
+  reimbursement: 'paid' | 'closed' | 'not_found' | 'unknown'
+  reason: string | null
+  orders?: number
+  paid_date?: string | null
+}
+export interface LedgerPage {
+  items: LedgerRow[]
+  coverage: import('./invoiceSync').FolderCoverage
+  more: boolean
+}
 export interface PendingCount { count: number; first_event_id: string | null }
 export const riskLabels: Record<string,string> = {
   local_duplicate: '本地重复收票', oa_paid: '历史已报销', oa_closed: '历史报销申请', cross_order: '跨报销单重复',
@@ -26,6 +44,7 @@ export const sourceReasons: Record<string,string> = {
 const base = '/invoice-folder'
 export const PAGE_SIZE = 20
 export const folderApi = {
+  ledger: (offset: number) => http.get<LedgerPage>(base + '/ledger', { offset, limit: PAGE_SIZE }),
   risks: (audit: boolean, status: 'open' | 'verified', offset: number) =>
     http.get<{items: FolderRisk[]}>(base + (audit ? '/audit/risks' : '/risks'), { status, offset, limit: PAGE_SIZE + 1 }),
   sources: (exceptions: boolean, offset: number) =>

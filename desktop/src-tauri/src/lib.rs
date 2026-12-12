@@ -129,6 +129,7 @@ fn register_remote_capability(app: &AppHandle, origin: &str) -> Result<(), Strin
         .permission("allow-desktop-invoice-bind")
         .permission("allow-desktop-invoice-pause")
         .permission("allow-desktop-invoice-status")
+        .permission("allow-desktop-invoice-ledger")
         .permission("allow-desktop-invoice-take-notification");
 
     app.add_capability(cap)
@@ -985,6 +986,7 @@ pub fn run() {
             invoice_folder::desktop_invoice_bind,
             invoice_folder::desktop_invoice_pause,
             invoice_folder::desktop_invoice_status,
+            invoice_folder::desktop_invoice_ledger,
             invoice_folder::desktop_invoice_take_notification,
             desktop_get_app_info,
             desktop_get_server_info,

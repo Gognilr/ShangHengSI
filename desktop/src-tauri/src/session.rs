@@ -164,7 +164,7 @@ pub(crate) fn publication_request(
 }
 
 /// 发票夹专用的固定设备端点；不暴露为 IPC，不接受业务页面提供的主机、路径或凭据。
-pub(crate) enum FolderEndpoint { Context, Bind, Ingest, Notifications, Ack }
+pub(crate) enum FolderEndpoint { Context, Bind, Ingest, Ledger, Notifications, Ack }
 
 pub(crate) fn folder_request(
     cfg: &EffectiveConfig, token: &str, endpoint: FolderEndpoint,
@@ -175,6 +175,7 @@ pub(crate) fn folder_request(
         Context => ("GET", "/api/v1/invoice-folder/device/context"),
         Bind => ("POST", "/api/v1/invoice-folder/device/bind"),
         Ingest => ("POST", "/api/v1/invoice-folder/device/ingest"),
+        Ledger => ("POST", "/api/v1/invoice-folder/device/ledger"),
         Notifications => ("GET", "/api/v1/invoice-folder/device/notifications"),
         Ack => ("POST", "/api/v1/invoice-folder/device/notifications/ack"),
     };

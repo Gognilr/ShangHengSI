@@ -1268,6 +1268,7 @@ class InvoiceSource(Base):
         Index("ix_invoice_sources_identity_id_observed_at", "identity_id", "observed_at"),
         Index("ix_invoice_sources_owner_id_observed_at", "owner_id", "observed_at"),
         Index("ix_invoice_sources_attachment_id", "attachment_id"),
+        Index("ix_invoice_sources_folder_receipts", "folder_receipts", postgresql_using="gin"),
     )
 
     id: Mapped[uuid.UUID] = uuid_pk()
@@ -1280,6 +1281,9 @@ class InvoiceSource(Base):
     directory_digest: Mapped[Optional[str]] = mapped_column(CHAR(64))
     attachment_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("invoice_oa_attachments.id"))
     occurrence_key: Mapped[str] = mapped_column(CHAR(64), unique=True)
+    # 不可逆的外层收录摘要 → 本文件应有的回执行数；ZIP 重新封装不覆盖旧关联。
+    folder_receipts: Mapped[Optional[dict]] = mapped_column(JSONB(none_as_null=True))
+    local_facts_enc: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
     observed_at: Mapped[datetime] = _ts_now()
     # 服务器首收时间，重放或离线补送时不得被设备提供的观察时间改写。
     received_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, server_default=text("now()"))

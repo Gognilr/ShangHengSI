@@ -120,6 +120,7 @@ export interface InvoiceWatchState {
   bound: boolean; paused: boolean; recursive: boolean; pending: number; state: string
 }
 export interface PlatformInvoiceFolder {
+  ledger(ownerId: string, offset: number): Promise<import('@/api/invoiceFolder').LedgerPage | null>
   takeNotification(ownerId: string): Promise<string | null>
   onWake(handler: () => void): () => void
   status(ownerId: string): Promise<InvoiceWatchState | null>
