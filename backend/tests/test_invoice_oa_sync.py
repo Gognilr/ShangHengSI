@@ -195,6 +195,26 @@ def test_settings_gate_is_explicit_persistent_and_company_scoped(world, actor, m
         assert all(secret not in str(audits) for secret in (BASE, "fixture-only", "mock-reader", "虚构甲"))
 
 
+def test_legacy_http_switch_does_not_infer_persistent_http_consent(world, actor, monkeypatch, db_sessionmaker):
+    base = BASE.replace("https://", "http://")
+    monkeypatch.setenv("INVOICE_OA_ALLOWED_BASE_URLS", base)
+    monkeypatch.setenv("INVOICE_OA_SYNC_APPROVED", "1")
+    with db_sessionmaker.begin() as db:
+        db.scalar(select(InvoiceOAConnection)).base_url = base
+    admin, csrf = actor("gate-http", "sys.invoice_oa")
+    url = "/api/v1/admin/invoice-oa"
+    assert not admin.get(url + "/config").json()["http_confirmed"]
+    view = admin.get(url + "/sync").json()
+    assert view["live_allowed"] and "旧版" in view["blocked_reason"]
+    headers = {"X-CSRF-Token": csrf}
+    body = {"enabled": False, "confirmed": True, "revision": view["revision"]}
+    paused = admin.put(url + "/sync/switch", json=body, headers=headers).json()
+    assert not paused["live_allowed"] and all(t["paused"] for t in paused["templates"])
+    body.update(enabled=True, revision=paused["revision"])
+    assert admin.put(url + "/sync/switch", json=body, headers=headers).status_code == 409
+    assert not admin.get(url + "/sync").json()["live_allowed"]
+
+
 def test_pause_waits_for_current_slice_and_blocks_stale_job(world, actor, monkeypatch, db_sessionmaker):
     import time
     from concurrent.futures import ThreadPoolExecutor

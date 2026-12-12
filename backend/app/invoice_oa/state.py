@@ -89,7 +89,8 @@ def _switch_view(db, rows):
     elif config_service.address_status(conn.base_url)["status"] != "allowed":
         block = "已保存的 OA 地址未在服务器放行，请核对连接区的地址许可。"
     elif conn.base_url.startswith("http://") and not grant:
-        block = "请在连接区勾选并保存此地址的内网 HTTP 传输确认。"
+        block = ("旧版已批准的任务仍按原策略调度。恢复前请在连接区保存 HTTP 确认。"
+                 if record is None and allowed else "请在连接区勾选并保存此地址的内网 HTTP 传输确认。")
     elif not any(t.enabled for t, _, _ in rows):
         block = "请先启用并保存至少一个 OA 来源流程。"
     # 确认针对这一次看到的连接、映射和起始日期。旧页面不能恢复新一轮已暂停的调度。

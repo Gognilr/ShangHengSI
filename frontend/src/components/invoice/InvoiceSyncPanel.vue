@@ -68,7 +68,7 @@ async function save(t: SyncTemplate) {
 }
 function status(t: SyncTemplate) {
   return !t.enabled ? '连接或来源未启用' : !t.history_start ? '待设起始日' : t.paused ? '已暂停' :
-    !data.value?.live_allowed || data.value.blocked_reason ? '不调度' : t.failure_count > 0 ? '有待处理异常' : '允许调度'
+    !data.value?.live_allowed ? '不调度' : data.value.blocked_reason ? '请核对许可' : t.failure_count > 0 ? '有待处理异常' : '允许调度'
 }
 </script>
 
