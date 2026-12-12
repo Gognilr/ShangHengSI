@@ -166,6 +166,41 @@ pub async fn desktop_invoice_status(app:AppHandle,window:WebviewWindow,owner_id:
         let a=authorized(&app,&window,&owner_id,false,&mut g)?;Ok(status(&g,a.online))
     }).await.map_err(|_|"读取发票夹状态失败")?
 }
+/// 页面只能指定当前账号与页偏移；目录摘要、实例和内容哈希绝不交给 WebView。
+#[tauri::command]
+pub async fn desktop_invoice_ledger(
+    app: AppHandle, window: WebviewWindow, owner_id: String, offset: usize,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let rt = app.state::<Runtime>();
+        let mut g = rt.0.lock().map_err(|_| "发票夹状态不可用")?;
+        let a = authorized(&app, &window, &owner_id, true, &mut g)?;
+        let state = g.active.as_ref().ok_or("目录未绑定")?.2.state();
+        if state.root.is_none() || !state.baseline_bound
+            || state.binding_device_id.as_deref() != Some(a.scope.device_id.as_str())
+        {
+            return Err("请核对设备与目录绑定".into());
+        }
+        let id = state.binding_id.as_deref().ok_or("目录绑定尚未完成")?;
+        let (page, more) = state.watch.receipt_page(offset);
+        let entries: Vec<_> = page.into_iter().map(|(instance, hash)| {
+            let stable = hash.filter(|sha| !state.pending.iter().any(|p|
+                p.instance_id == instance && p.file_sha256.as_str() == *sha));
+            json!({"instance_id": instance, "file_sha256": stable})
+        }).collect();
+        let body = serde_json::to_vec(&json!({
+            "root_digest": state.watch.directory_digest(), "entries": entries
+        })).map_err(|_| "目录清单不可用")?;
+        let mut result = api(&a, FolderEndpoint::Ledger, Some(&body), Some(id), None)
+            .map_err(|_| "未能读取当前目录回执")?;
+        if !result["items"].is_array() || !result["coverage"].is_object() {
+            return Err("目录回执不完整".into());
+        }
+        result["more"] = json!(more);
+        Ok(result)
+    }).await.map_err(|_| "读取目录发票失败")?
+}
+
 #[tauri::command]
 pub async fn desktop_invoice_bind(app:AppHandle,window:WebviewWindow,owner_id:String,recursive:bool)->Result<Status,String>{
     tauri::async_runtime::spawn_blocking(move || {

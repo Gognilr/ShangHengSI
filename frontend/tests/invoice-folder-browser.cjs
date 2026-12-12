@@ -10,6 +10,16 @@ const origin = 'https://invoice-fixture.invalid'
 const dist = resolve(__dirname, '../dist')
 const eventId = '00000000-0000-4000-8000-000000000021'
 const owner = '00000000-0000-4000-8000-000000000019'
+const coverage = {live_allowed:true,ready:true,covered_from:'2026-01-01',covered_to:'2026-12-12',last_success_at:'2026-12-12T00:10:00Z',failure_count:0}
+const ledger = {
+  coverage, more: false,
+  items: ['paid','closed','not_found','unknown'].map((state,i) => ({
+    source_id: 'mock-' + i, observed_at:'2026-12-11T00:30:00Z', is_baseline:i === 0,
+    number_hint: '••••' + (2101 + i), issued_on: i === 3 ? null : '2026-11-02',
+    total: ['563.15','890.00','309.80',null][i], reimbursement:state, reason:i===3?'no_date':null,
+    orders:i<2?1:0, paid_date:i===0?'2026-12-09':null,
+  })),
+}
 const risk = {
   id: eventId, risk_type: 'oa_paid', status: 'open', severity: 'high',
   is_late: true, created_at: '2026-01-05T01:00:00Z', cross_company: false,
@@ -26,17 +36,22 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
       const page = await ctx.newPage(), req = [], pageErrors = [], otherOrigins = []
       page.setDefaultTimeout(15_000)
       page.on('pageerror', error => pageErrors.push(error.message))
-      if (desktop) await page.addInitScript(() => {
+      if (desktop) await page.addInitScript(ledger => {
         let paused = false
         window.__calls = []
         window.__TAURI_INTERNALS__ = {invoke: async (cmd, args) => {
           window.__calls.push({cmd,args})
+          if (cmd === 'desktop_invoice_ledger') {
+            if (window.__oldDesktop) throw Error('unsupported')
+            return {...ledger, items:[...ledger.items.map((r,i)=>({...r, file_index:Math.floor(i/2)})),
+              {source_id:null,file_index:2,reason:'pending',reimbursement:'unknown'}]}
+          }
           if (cmd === 'desktop_invoice_pause') paused = args.paused
           if (cmd === 'desktop_invoice_status' || cmd === 'desktop_invoice_pause')
             return {state: paused ? 'paused' : 'watching', paused, bound:true, recursive:true, pending:1}
           return null
         }}
-      })
+      }, ledger)
       await ctx.route('**/*', async route => {
         const u = new URL(route.request().url())
         if (u.origin !== origin) { otherOrigins.push(u.origin); return route.abort() }
@@ -54,7 +69,8 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
         else if (path === '/auth/announcements/next') body = null
         else if (path === '/auth/release-notes') body = {user_id:owner,server_version:'3.9.1',items:[],pending_version:null}
         else if (path === '/invoice-folder/pending') body = {count:1,first_event_id:eventId}
-        else if (path === '/invoice-folder/coverage') body = {live_allowed:false,ready:false,covered_from:null,covered_to:null,last_success_at:null,failure_count:0}
+        else if (path === '/invoice-folder/coverage') body = coverage
+        else if (path === '/invoice-folder/ledger') body = ledger
         else if (path === '/invoice-folder/risks/' + eventId) body = risk
         else if (path === '/invoice-folder/risks') body = {items: u.searchParams.get('status') === 'open' ? [risk] : []}
         else if (path.endsWith('/stats')) body = {masked:0,blocked:0,calls:0}
@@ -70,11 +86,40 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
         assert.equal(await drawer.getByRole('button',{name:'核实本次事件'}).count(), 0)
         await page.goto(origin + '/invoice') // 只有发票夹权限时不得初始化批量识别。
         await page.waitForURL('**/invoice/folder')
+        const list = page.getByRole('list', {name:'逐票核对结果'})
+        await list.getByText('票号 ••••2101', {exact:true}).waitFor()
+        assert.equal(await list.getByRole('listitem').count(), desktop ? 5 : 4)
+        const content = await list.innerText()
+        for (const label of ['已报销','支付待确认','覆盖内未查到','待核验']) assert.ok(content.includes(label))
+        assert.ok(!content.includes('未报销'))
+        for (const [width, shell] of [[1366,'light'],[1440,'dark'],[1366,'dark'],[1440,'light']]) {
+          await page.setViewportSize({width,height:900})
+          await page.evaluate(t => { document.documentElement.dataset.shell = t === 'dark' ? 'night' : 'light' }, shell)
+          assert.ok(await list.evaluate(el => el.scrollWidth <= el.clientWidth))
+          if (process.env.LEDGER_SHOTS) {
+            await page.screenshot({path:process.env.LEDGER_SHOTS + '/' + (desktop?'desktop':'web') + '-' + shell + '-' + width + '.png'})
+          }
+        }
+        await page.setViewportSize({width:720,height:760})
+        assert.ok(await list.evaluate(el => el.scrollWidth <= el.clientWidth))
+        await page.setViewportSize({width:1366,height:900})
+        await page.getByRole('button',{name:/^已报销/}).click()
+        assert.equal(await list.getByRole('listitem').count(), 1)
+        await page.getByRole('button',{name:/^本页全部/}).click()
         if (desktop) {
+          assert.equal(await list.getByText(/^文件 1 ·/).count(), 2)
+          assert.ok(await page.evaluate(o=>window.__calls.some(x=>x.cmd==='desktop_invoice_ledger' && x.args.ownerId===o && x.args.offset===0),owner))
           await page.getByRole('button',{name:'暂停监听'}).click()
           await page.getByRole('button',{name:'恢复监听'}).waitFor()
           assert.ok(await page.evaluate(o=>window.__calls.some(x=>x.cmd==='desktop_invoice_pause' && x.args.ownerId===o && x.args.paused===true),owner))
           assert.equal(await page.getByText('本地目录监听仅在正式桌面端可用',{exact:true}).count(),0)
+          await page.evaluate(()=>window.__oldDesktop=true)
+          await page.getByRole('button',{name:'刷新清单'}).click()
+          await page.getByText('未能读取发票清单',{exact:true}).waitFor()
+          assert.equal(await list.count(),0)
+          await page.getByRole('button',{name:'本人历史',exact:true}).click()
+          await list.getByText('票号 ••••2101',{exact:true}).waitFor()
+          assert.equal(await list.getByRole('listitem').count(),4)
         } else {
           await page.getByText('本地目录监听仅在正式桌面端可用',{exact:true}).waitFor()
           assert.equal(await page.getByRole('button',{name:'选择本机目录'}).count(),0)

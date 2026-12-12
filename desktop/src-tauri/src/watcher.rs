@@ -27,6 +27,17 @@ pub struct WatchIndex {
 impl WatchIndex {
     /// 首次成功枚举后才有值；包含根目录的物理身份，与发给服务端的文件观测完全一致。
     pub fn directory_digest(&self) -> &str { &self.scope }
+
+    /// 仅返回原生端送服务器的有界摘要。文件写入中、读取受阻时不沿用旧回执。
+    pub fn receipt_page(&self, offset: usize) -> (Vec<(&str, Option<&str>)>, bool) {
+        let entries = self.files.values().skip(offset).take(20).map(|seen| {
+            let hash = seen.published.as_ref()
+                .filter(|(stamp, path, _)| !seen.blocked && stamp == &seen.stamp && path == &seen.path)
+                .map(|(_, _, sha)| sha.as_str());
+            (seen.instance.as_str(), hash)
+        }).collect();
+        (entries, self.files.len() > offset.saturating_add(20))
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +47,8 @@ struct Seen {
     stamp: Stamp,
     since: u64,
     baseline: bool,
+    #[serde(default)]
+    blocked: bool,
     published: Option<(Stamp, String, String)>, // stamp, path digest, SHA-256
 }
 
@@ -342,7 +355,10 @@ where F:FnMut(WatchItem)->Result<(),String> {
     inv.items.sort_by(|a,b|a.file_id.cmp(&b.file_id));
     if inv.items.windows(2).any(|w| w[0].file_id==w[1].file_id) { return Err("watch_retry_inventory".into()); }
     let keys:BTreeSet<_>=inv.items.iter().map(|c|c.file_id.as_str()).collect();
-    index.files.retain(|k,f|keys.contains(k.as_str())||inv.blocked.contains(&f.path));
+    index.files.retain(|k,f| {
+        f.blocked = inv.blocked.contains(&f.path);
+        keys.contains(k.as_str()) || f.blocked
+    });
     index.uncertain_seed.retain(|p|inv.blocked.contains(p));
     if first && baseline { index.uncertain_seed.extend(inv.blocked.iter().cloned()); }
     index.scope=scope.clone();
@@ -355,7 +371,7 @@ where F:FnMut(WatchItem)->Result<(),String> {
         if !index.files.contains_key(&c.file_id) {
             index.seq=index.seq.checked_add(1).ok_or("watch_index_limit")?;
             index.files.insert(c.file_id.clone(),Seen{instance:instance(&scope,&c.file_id,index.seq),
-                path:c.path_hash.clone(),stamp:c.stamp.clone(),since:now,baseline:first&&baseline,published:None});
+                path:c.path_hash.clone(),stamp:c.stamp.clone(),since:now,baseline:first&&baseline,blocked:false,published:None});
         }
         let f=index.files.get_mut(&c.file_id).unwrap();
         if f.stamp!=c.stamp { f.baseline=false; f.stamp=c.stamp.clone(); f.since=now; }
@@ -411,6 +427,9 @@ mod tests {
         settle(&mut idx);
         let a=take(root,&mut idx);assert_eq!(a.len(),1);assert!(a[0].baseline);
         let initial=a[0].instance_id.clone();
+        let (page, more) = idx.receipt_page(0);
+        assert!(!more);
+        assert_eq!(page.iter().filter(|(_, digest)| digest.is_some()).count(), 1);
         settle(&mut idx);
         let b=take(root,&mut idx);assert_eq!(b.len(),1);assert!(!b[0].baseline);
         assert_ne!(initial,b[0].instance_id);assert_eq!(b[0].file_sha256,a[0].file_sha256);
@@ -423,6 +442,10 @@ mod tests {
         let encrypted_payload=serde_json::to_vec(&idx).unwrap();
         let mut restored=serde_json::from_slice(&encrypted_payload).unwrap();
         assert!(take(root,&mut restored).is_empty());
+        assert_eq!(restored.receipt_page(0).0, vec![(initial.as_str(), Some(a[0].file_sha256.as_str()))]);
+        fs::write(root.join("moved").join("renamed.xml"), b"new fixture").unwrap();
+        assert!(take(root, &mut restored).is_empty());
+        assert!(restored.receipt_page(0).0[0].1.is_none());
     }
 
     #[test]

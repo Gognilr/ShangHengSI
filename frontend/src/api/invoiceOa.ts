@@ -24,8 +24,10 @@ export interface OaConnectionDraft extends Connection {
   password?: string
   allow_http: boolean
 }
-export interface OaCandidate extends OaConnectionDraft {
-  templates: OaTemplate[]
+export type OaAddressStatus = 'allowed' | 'not_allowed' | 'not_configured' | 'invalid_address' | 'invalid_allowlist'
+export interface OaAddressReceipt {
+  status: OaAddressStatus
+  requires_http_confirmation: boolean
 }
 export type StepKey = 'network' | 'rest_login' | 'flow_list' | 'flow_detail' | 'mapping' | 'attachments' | 'bound_login' | 'download'
 export type StepStatus = 'passed' | 'failed' | 'unverified'
@@ -35,7 +37,6 @@ export interface OaDiagnosis {
   field_verified: false
 }
 export interface OaSample {
-  template_code: string
   start: string
   end: string
   sample_flow_id?: string // 保留负号与前导零，不经 Number
@@ -44,7 +45,10 @@ const base = '/admin/invoice-oa'
 export const invoiceOa = {
   get: () => http.get<OaState>(base + '/config'),
   testConnection: (body: OaConnectionDraft) => http.post<{ ok: boolean }>(base + '/test-connection', body),
-  save: (body: OaCandidate) => http.put<OaState>(base + '/config', body),
-  diagnose: (config: OaCandidate, sample: OaSample) =>
-    http.post<OaDiagnosis>(base + '/diagnose', { config, ...sample }),
+  addressStatus: (base_url: string) => http.post<OaAddressReceipt>(base + '/address-status', { base_url }),
+  saveConnection: (body: OaConnectionDraft) => http.put<OaState>(base + '/connection', body),
+  saveSources: (expected_base_url: string, templates: OaTemplate[]) =>
+    http.put<OaState>(base + '/sources', { expected_base_url, templates }),
+  diagnoseWorkflow: (expected_base_url: string, allow_http: boolean, template: OaTemplate, sample: OaSample) =>
+    http.post<OaDiagnosis>(base + '/diagnose-workflow', { expected_base_url, allow_http, template, ...sample }),
 }

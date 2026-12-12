@@ -4,6 +4,7 @@ import { useAuthStore } from '@/stores/auth'
 import { platform, type InvoiceWatchState } from '@/platform'
 import SettingSection from '@/components/SettingSection.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
+const emit = defineEmits<{ status: [state: InvoiceWatchState | null, reset: boolean] }>()
 const auth = useAuthStore()
 const states: Record<string,string> = { unbound:'尚未绑定', paused:'监听已暂停', watching:'正在监听', baseline:'正在建立历史基线', offline:'离线，等待连接', restricted:'会话或权限受限', queue_full:'队列已满', scan_error:'扫描未完成', stale_binding:'目录绑定待修复', retrying:'等待重试' }
 const state = ref<InvoiceWatchState | null>(null), recursive = ref(true), busy = ref(false), error = ref('')
@@ -12,6 +13,7 @@ async function act(kind: 'status' | 'bind' | 'pause') {
   const owner = auth.user?.id
   if (!owner || !auth.can('use.invoice_folder') || busy.value || !platform.isDesktop) return
   busy.value = true; error.value = ''
+  if (kind === 'bind') emit('status', null, true)
   try {
     const next = await (kind === 'status' ? platform.invoiceFolder.status(owner) : kind === 'bind' ?
       platform.invoiceFolder.bind(owner, recursive.value) : platform.invoiceFolder.pause(owner, !state.value?.paused))
@@ -20,7 +22,10 @@ async function act(kind: 'status' | 'bind' | 'pause') {
     if (next?.bound && kind !== 'status') recursive.value = next.recursive
     if (!next) error.value = '未能确认监听状态。请确认使用支持发票夹的正式桌面端。'
   } catch { if (active) { state.value = null; error.value = '未能读取或更改本机目录。请核对设备会话，使用本机固定磁盘并重试。' } }
-  finally { if (active) busy.value = false }
+  finally {
+    if (active) busy.value = false
+    if (active && owner === auth.user?.id) emit('status', state.value, kind !== 'status')
+  }
 }
 onMounted(() => { if (platform.isDesktop) { void act('status'); poll = setInterval(() => { if (!document.hidden) void act('status') }, 30000) } })
 onBeforeUnmount(() => { active = false; if (poll) clearInterval(poll) })

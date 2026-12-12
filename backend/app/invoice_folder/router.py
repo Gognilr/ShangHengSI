@@ -14,7 +14,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from app.db.base import utcnow
 from app.db.models import DeviceSession, InvoiceRiskEvent, User
 from app.db.session import get_db
-from app.invoice_folder import device, service
+from app.invoice_folder import device, ledger, service
 from app.invoice_folder.schemas import MAX_BYTES, MAX_FILES, Manifest, VerifyRequest
 from app.invoice_oa.state import folder_coverage
 from app.security.sessions import AuthContext, require_auth
@@ -89,6 +89,13 @@ async def ingest(request: Request, response: Response, user: User = Depends(_fol
     finally:
         files.clear()
         _slots.release()
+
+
+@router.get("/ledger")
+def ledger_history(response: Response, offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=50),
+                   user: User = Depends(_folder), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return ledger.history(db, user.id, offset, limit)
 
 
 @router.get("/sources")

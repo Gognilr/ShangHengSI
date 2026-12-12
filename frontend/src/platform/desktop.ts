@@ -144,6 +144,7 @@ export const desktopPlatform: PlatformAdapter = {
     },
   },
   invoiceFolder: {
+    ledger: (ownerId, offset) => invokeDesktop<import('@/api/invoiceFolder').LedgerPage>('desktop_invoice_ledger', { ownerId, offset }),
     takeNotification: ownerId => invokeDesktop<string | null>('desktop_invoice_take_notification', { ownerId }),
     onWake: handler => listenEvent('desktop:invoice-wake', handler),
     status: ownerId => invokeDesktop<InvoiceWatchState>('desktop_invoice_status', { ownerId }),

@@ -29,6 +29,7 @@ DEVICE_TOKEN_PATHS = frozenset({
     "/api/v1/local-original/device/reassociate",
     "/api/v1/invoice-folder/device/bind",
     "/api/v1/invoice-folder/device/ingest",
+    "/api/v1/invoice-folder/device/ledger",
     "/api/v1/invoice-folder/device/notifications/ack",
     "/api/v1/client/windows-publication",
 })
