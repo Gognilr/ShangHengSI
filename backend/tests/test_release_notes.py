@@ -10,12 +10,14 @@ ACK = URL + "/3.9.0/ack"
 
 
 def test_only_declared_release_prompts():
-    assert announced("3.9.0")
-    assert announced("3.9.1")
-    for version in ("3.9.2", "3.9.0-rc1", "dev", "3.8.0"):
+    for version in ("3.9.0", "3.9.1", "3.9.2", "3.9.3"):
+        assert announced(version)
+    for version in ("3.9.4", "3.10.0", "3.9.3-rc1", "3.9.0-rc1", "dev", "3.8.0"):
         assert not announced(version)
     assert not history("3.8.0") and not history("dev")
-    assert "3.9.0" in [n.version for n in history("3.9.1")]
+    assert [n.version for n in history("3.9.1")] == ["3.9.1", "3.9.0"]
+    assert [n.version for n in history("3.9.2")] == ["3.9.2", "3.9.1", "3.9.0"]
+    assert [n.version for n in history("3.9.3")] == ["3.9.3", "3.9.2", "3.9.1", "3.9.0"]
 
 
 def test_receipt_is_personal_shared_and_idempotent(api, login, make_user, db_sessionmaker, monkeypatch):
