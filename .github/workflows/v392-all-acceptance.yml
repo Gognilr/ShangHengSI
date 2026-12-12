@@ -8,8 +8,8 @@ concurrency:
   group: v392-all-acceptance
   cancel-in-progress: true
 env:
-  CANDIDATE: "ed5ebd8875be4ea5d5abe21c4c2202ec40c277a3"
-  CANDIDATE_TREE: "65d461c906a5ea9f0b92dc9cbdcca2096d9f1606"
+  CANDIDATE: "75358f21b3a46e70f35aa905d3920ed1e3197f8f"
+  CANDIDATE_TREE: "ad63d216e4cec80d414263b8f45c30c32a1fd76b"
   REQUIRED_BASE: ea7fcf6a95bd665773354209ed2cd371fad2b24a
 jobs:
   backend-pgvector:
@@ -38,6 +38,26 @@ jobs:
           sed '/^RUN cd models\//d' backend/Dockerfile > "$RUNNER_TEMP/v392-test.Dockerfile"
           docker build --target test -f "$RUNNER_TEMP/v392-test.Dockerfile" -t v392-backend-test backend
           docker build -t v392-pgvector-test deploy/db
+      - name: Validate actual release-note selection and Windows version metadata
+        run: |
+          set -euo pipefail
+          ev="$RUNNER_TEMP/v392-backend"
+          docker run --rm -i --network none -v "$PWD/desktop/src-tauri:/metadata:ro" v392-backend-test python - <<'PY' | tee "$ev/metadata.log"
+          from pathlib import Path
+          import json, tomllib
+          from app.auth.release_notes import announced, history
+          assert announced("3.9.3")
+          assert not announced("3.9.4") and not announced("3.9.3-rc")
+          assert [n.version for n in history("3.9.3")][:2] == ["3.9.3", "3.9.2"]
+          assert history("3.9.2")[0].version == "3.9.2"
+          assert "3.9.3" not in [n.version for n in history("3.9.2")]
+          desktop = Path("/metadata")
+          assert tomllib.loads((desktop/"Cargo.toml").read_text())["package"]["version"] == "3.9.3"
+          lock = tomllib.loads((desktop/"Cargo.lock").read_text())
+          assert [p["version"] for p in lock["package"] if p["name"] == "shangheng-si-desktop"] == ["3.9.3"]
+          assert json.loads((desktop/"tauri.conf.json").read_text())["version"] == "3.9.3"
+          print("Actual release selector and desktop versions: 3.9.3 / historical 3.9.2 verified")
+          PY
       - name: Verify Compose still keeps OA synchronization opt-in
         run: |
           set -euo pipefail
@@ -71,7 +91,7 @@ jobs:
             -v "$ev:/receipt" v392-backend-test pytest -q --junitxml=/receipt/backend.xml \
             tests/test_invoice_oa.py tests/test_invoice_oa_client.py tests/test_invoice_oa_chronology.py \
             tests/test_invoice_oa_sync.py tests/test_invoice_folder.py tests/test_invoice_folder_device.py \
-            tests/test_invoice_folder_ledger.py tests/test_migrations.py tests/test_rotate_key.py \
+            tests/test_invoice_folder_ledger.py tests/test_migrations.py tests/test_rotate_key.py tests/test_release_notes.py \
             2>&1 | tee "$ev/backend.log"
           rc=$?
           printf '%s\n' "$rc" > "$ev/backend.exit"
@@ -83,11 +103,12 @@ jobs:
           test "$(cat "$ev/candidate.sha")" = "$CANDIDATE"
           test "$(cat "$ev/candidate.tree")" = "$CANDIDATE_TREE"
           test "$(cat "$ev/backend.exit")" = 0
+          grep -Fxq "Actual release selector and desktop versions: 3.9.3 / historical 3.9.2 verified" "$ev/metadata.log"
           python3 - "$ev/backend.xml" <<'PY'
           import collections, sys, xml.etree.ElementTree as ET
           expected = set("""test_invoice_oa test_invoice_oa_client test_invoice_oa_chronology
           test_invoice_oa_sync test_invoice_folder test_invoice_folder_device test_invoice_folder_ledger
-          test_migrations test_rotate_key""".split())
+          test_migrations test_rotate_key test_release_notes""".split())
           suites = collections.Counter()
           for c in ET.parse(sys.argv[1]).iter("testcase"):
               assert all(c.find(marker) is None for marker in ("error", "failure", "skipped")), c.attrib
@@ -150,6 +171,40 @@ jobs:
             printf '%s\n' "$rc" > "$ev/$test.exit"
             set -e
           done
+          node <<'JS' | tee "$ev/login-metadata.log"
+          const assert = require('node:assert/strict')
+          const fs = require('node:fs')
+          const path = require('node:path')
+          const { chromium } = require('playwright-core')
+          const origin = 'https://login-fixture.invalid'
+          const dist = path.resolve('frontend/dist')
+          ;(async() => {
+            const b = await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true,args:['--no-sandbox','--disable-dev-shm-usage','--disable-background-networking']})
+            try {
+              const ctx = await b.newContext({viewport:{width:1440,height:900},serviceWorkers:'block'})
+              const p = await ctx.newPage(), outside=[], errors=[]
+              p.on('pageerror', e => errors.push(e.message))
+              await ctx.route('**/*', async r => {
+                const u = new URL(r.request().url()), name = u.pathname
+                if (u.origin !== origin) { outside.push(u.origin); return r.abort() }
+                if (name.startsWith('/api/')) return r.fulfill({status:401, json:{code:'UNAUTHENTICATED',message:'fixture'}})
+                if (r.request().resourceType() === 'document') return r.fulfill({path:path.join(dist,'index.html')})
+                const f = path.resolve(dist,'.'+name)
+                return f.startsWith(dist+path.sep) && fs.existsSync(f) ? r.fulfill({path:f}) : r.fulfill({status:404})
+              })
+              await p.goto(origin+'/login')
+              await p.getByText('商衡SI V3.9.3',{exact:true}).waitFor({timeout:8000})
+              const link = p.getByRole('link',{name:'下载发票管家',exact:true})
+              await link.waitFor({timeout:8000})
+              assert.equal(await link.getAttribute('href'),'/downloads/windows/ShanghengInvoice-x64-ocr-setup.exe')
+              assert.notEqual(await link.getAttribute('download'),null)
+              assert.deepEqual(outside,[])
+              assert.deepEqual(errors,[])
+              console.log('Built login: 3.9.3 footer and OCR installer link; download not clicked')
+              await ctx.close()
+            } finally { await b.close() }
+          })().catch(e => { console.error(e); process.exitCode = 1 })
+          JS
       - name: Independently verify build and each frontend suite
         if: always()
         run: |
@@ -158,6 +213,7 @@ jobs:
           test "$(cat "$ev/candidate.sha")" = "$CANDIDATE"
           test "$(cat "$ev/candidate.tree")" = "$CANDIDATE_TREE"
           test "$(cat "$ev/build.exit")" = 0
+          grep -Fxq "Built login: 3.9.3 footer and OCR installer link; download not clicked" "$ev/login-metadata.log"
           for test in invoice-folder-browser.cjs invoice-oa-settings-browser.cjs review-save-browser.cjs contract-draft-save.mjs; do
             test "$(cat "$ev/$test.exit")" = 0
             grep -Eq '^# pass [1-9][0-9]*$' "$ev/$test.log"
