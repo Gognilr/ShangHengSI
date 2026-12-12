@@ -93,6 +93,19 @@ class _Observation:
     attachment: InvoiceOAAttachment | None = None
     received_at: datetime | None = None
     binding_key: str | None = None
+    receipt_key: str | None = None
+    receipt_count: int = 0
+
+
+def folder_receipt(owner_id, binding_key, root_digest, instance_id, file_sha256):
+    return _key("folder-receipt-v1", str(owner_id), str(binding_key), root_digest, str(instance_id), file_sha256)
+
+
+def _remember_receipt(obj, obs):
+    # 一个 ZIP 成员可能在原地被再次打包。旧回执只增不改；超限的新关联须待核验，不挤掉旧证据。
+    links = obj.folder_receipts or {}
+    if obs.receipt_key and obs.receipt_key not in links and len(links) < 32:
+        obj.folder_receipts = {**links, obs.receipt_key: obs.receipt_count}
 
 
 def _source(db, obs, identity, slot, parse_status):
@@ -109,6 +122,7 @@ def _source(db, obs, identity, slot, parse_status):
         if meta:
             obj.path_digest = meta.path_digest  # 重命名后的最新位置摘要，不删除原事件
             obj.directory_digest = meta.directory_digest
+        _remember_receipt(obj, obs)
         return obj, False
     receipt = obs.received_at or datetime.now(UTC)
     obj = InvoiceSource(observed_at=(meta.observed_at if meta else None) or receipt, received_at=receipt,
@@ -118,6 +132,7 @@ def _source(db, obs, identity, slot, parse_status):
                         is_baseline=meta.is_baseline if meta else False,
                         directory_digest=meta.directory_digest if meta else None,
                         path_digest=meta.path_digest if meta else None, parse_status=parse_status)
+    _remember_receipt(obj, obs)
     db.add(obj)
     db.flush()
     return obj, True
@@ -280,6 +295,11 @@ def _record(db, obs, classified, scope):
     for norm, inv in valid:
         identity = _identity(db, norm, inv)
         src, fresh = _source(db, obs, identity, "", "recognized")
+        if obs.meta is not None and src.local_facts_enc is None:
+            # 全域首录票面可能来自其他人；列表只读此观察自身的开票日期和十进制合计。
+            src.local_facts_enc = crypto.encrypt_text(json.dumps({
+                "date": inv.date, "total": str(norm.total) if norm.total is not None else None,
+            }))
         status, reason, events, new_ids = _analyze(db, identity, src, obs, fresh, _covered(scope, inv.date))
         out.append({"source_id": str(src.id), "status": status, "reason": reason, "recognized": True,
                     "new_event_ids": new_ids,
@@ -327,6 +347,11 @@ def ingest_local(db: Session, user, manifest: Manifest, files: list[tuple[str, b
             budget = max(0, budget - result.ocr_pages)
             group.append((_Observation(observation.file_sha256, user.id, manifest.device_id, observation,
                                        received_at=receipt, binding_key=binding_key), _classify(result)))
+        if binding_key:
+            receipt_key = folder_receipt(user.id, binding_key, meta.directory_digest, meta.instance_id, digest)
+            total = sum(len(valid) + len(failed) for _, (valid, failed) in group)
+            for obs, _ in group:
+                obs.receipt_key, obs.receipt_count = receipt_key, total
         parsed.append(group)
     files.clear()
     _write_lock(db)

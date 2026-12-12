@@ -15,7 +15,7 @@ from app.audit import service as audit
 from app.db.base import utcnow
 from app.db.models import DeviceSession, InvoiceFolderBinding, InvoiceNoticeAck, InvoiceRiskEvent, Setting
 from app.db.session import get_db
-from app.invoice_folder import service
+from app.invoice_folder import ledger, service
 from app.invoice_folder.schemas import Digest
 from app.security.errors import AppError, NotFoundError
 from app.security.permissions import ensure
@@ -165,6 +165,13 @@ def register(router, read_files, slots):
         finally:
             files.clear()
             slots.release()
+
+    @router.post("/device/ledger")
+    async def ledger_page(request: Request, binding: str | None = Header(None, alias="X-Invoice-Binding"),
+                          ctx=Depends(_actor), db: Session = Depends(get_db)):
+        body = await _body(request, ledger.Snapshot, 8192)
+        row = _binding(db, ctx, binding, lock=True)
+        return await run_in_threadpool(ledger.current, db, row, body)
 
     @router.get("/device/notifications")
     def notifications(binding: str | None = Header(None, alias="X-Invoice-Binding"),
