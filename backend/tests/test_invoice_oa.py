@@ -7,9 +7,10 @@ import httpx
 import pytest
 from sqlalchemy import func, select
 
+from app.db.base import utcnow
 from app.db.models import (
     AuditLog, InvoiceIdentity, InvoiceOAAttachment, InvoiceOAConnection, InvoiceOAOrder,
-    InvoiceOATemplate, InvoiceRiskEvent, InvoiceSource,
+    InvoiceOATemplate, InvoiceRiskEvent, InvoiceSource, InvoiceSyncState,
 )
 from app.invoice_oa import client as oa_client, config_service
 from app.security.crypto import decrypt_text
@@ -217,3 +218,93 @@ def test_diagnostic_short_circuit_and_sanitized_evidence(mode, step, outcome, re
     assert all(s["code"] == "NOT_RUN" for s in steps[i + 1:])
     assert (("GET", f"attachment/file/{FILE}") in replay.calls) == (step == "download")
     _no_sensitive(result.text + caplog.text)
+
+def test_split_connection_and_sources_persist_independently(replay, actor, db_sessionmaker):
+    admin = actor("oa_split_admin", "sys.invoice_oa")
+    other = actor("oa_split_other", "sys.ops", "content.invoice_audit")
+    combined = _config()
+    templates = combined.pop("templates")
+    sources = {"expected_base_url": BASE, "templates": templates}
+    for method, route, payload in (
+        ("POST", "/address-status", {"base_url": BASE}), ("PUT", "/connection", combined),
+        ("PUT", "/sources", sources), ("POST", "/diagnose-workflow", {
+            "expected_base_url": BASE, "template": templates[0], "start": "2026-01-01", "end": "2026-01-07",
+        }),
+    ):
+        assert _request(other, method, route, payload).status_code == 403
+    assert _request(admin, "PUT", "/sources", sources).json()["code"] == "OA_CONNECTION_REQUIRED"
+    assert replay.calls == []
+    r = _request(admin, "PUT", "/connection", combined)
+    assert r.is_success and r.json()["templates"] == []
+    assert r.json()["connection"]["password_set"] and replay.calls == [("POST", "token"), ("POST", "token")]
+    replay.calls.clear()
+    r = _request(admin, "PUT", "/sources", sources)
+    assert r.is_success and len(r.json()["templates"]) == 2 and replay.calls == []
+    with db_sessionmaker() as db:
+        conn_id, secret = db.execute(select(InvoiceOAConnection.id, InvoiceOAConnection.rest_password_enc)).one()
+        template = db.scalars(select(InvoiceOATemplate).where(InvoiceOATemplate.template_code == "MOCK_A")).one()
+        template_id = template.id
+        db.add(InvoiceSyncState(template_id=template_id, paused=False, updated_at=utcnow()))
+        db.commit()
+
+    rejected = _request(admin, "PUT", "/connection", {**combined, "password": BAD_PASSWORD})
+    assert rejected.json()["code"] == "OA_TEST_UNAUTHORIZED"
+    replay.calls.clear()
+    bad_orig = _request(admin, "PUT", "/sources", {**sources, "expected_base_url": BASE.replace("9443", "9444")})
+    assert bad_orig.json()["code"] == "OA_CONNECTION_CHANGED"
+    bad_company = _request(admin, "PUT", "/sources", {**sources, "templates": [
+        {**templates[0], "company": "虚构新公司"}, templates[1],
+    ]})
+    assert bad_company.json()["code"] == "OA_TEMPLATE_IN_USE"
+    # 只有显式变更映射才使旧覆盖失效，不能替换已有来源 ID 或凭据。
+    changed = {**templates[0], "field_map": {"order_number": "凭证号"}}
+    r = _request(admin, "PUT", "/sources", {**sources, "templates": [changed, templates[1]]})
+    assert r.is_success and replay.calls == []
+    with db_sessionmaker() as db:
+        assert db.get(InvoiceOAConnection, conn_id).rest_password_enc == secret
+        assert db.get(InvoiceOATemplate, template_id).field_map["labels"]["order_number"] == "凭证号"
+        assert db.get(InvoiceSyncState, template_id).paused is True
+
+
+def test_address_preflight_and_http_reconfirmation_do_not_send_credentials(replay, actor, monkeypatch):
+    admin = actor("oa_http_admin", "sys.invoice_oa")
+    http_base = BASE.replace("https://", "http://")
+    monkeypatch.delenv("INVOICE_OA_ALLOWED_BASE_URLS")
+    assert _request(admin, "POST", "/address-status", {"base_url": http_base}).json()["status"] == "not_configured"
+    monkeypatch.setenv("INVOICE_OA_ALLOWED_BASE_URLS", "invalid entry")
+    assert _request(admin, "POST", "/address-status", {"base_url": http_base}).json()["status"] == "invalid_allowlist"
+    monkeypatch.setenv("INVOICE_OA_ALLOWED_BASE_URLS", http_base)
+    assert _request(admin, "POST", "/address-status", {"base_url": "https://example.com"}).json()["status"] == "invalid_address"
+    assert _request(admin, "POST", "/address-status", {"base_url": BASE}).json()["status"] == "not_allowed"
+    r = _request(admin, "POST", "/address-status", {"base_url": http_base})
+    assert r.json() == {"status": "allowed", "requires_http_confirmation": True}
+    assert r.headers["Cache-Control"] == "no-store"
+    draft = {key: value for key, value in _config().items() if key != "templates"} | {"base_url": http_base}
+    assert not _request(admin, "PUT", "/connection", draft).is_success
+    assert replay.calls == []
+    assert _request(admin, "PUT", "/connection", {**draft, "allow_http": True}).is_success
+    replay.calls.clear()
+    flow = {"expected_base_url": http_base, "template": _config()["templates"][0],
+            "start": "2026-01-01", "end": "2026-01-07"}
+    assert not _request(admin, "POST", "/diagnose-workflow", flow).is_success
+    assert replay.calls == []
+
+
+def test_selected_source_empty_and_unmatched_samples_are_not_full_passes(replay, actor, db_sessionmaker):
+    admin = actor("oa_sample_admin", "sys.invoice_oa")
+    conf = _config()
+    templates = conf.pop("templates")
+    assert _request(admin, "PUT", "/connection", conf).is_success
+    sample = {"expected_base_url": BASE, "template": templates[0], "start": "2026-01-01", "end": "2026-01-07"}
+    for requested, code in (({}, "SAMPLE_NOT_SELECTED"), ({"sample_flow_id": "-9007199254740912346"}, "SAMPLE_NOT_IN_RANGE")):
+        replay.calls.clear()
+        r = _request(admin, "POST", "/diagnose-workflow", {**sample, **requested})
+        assert r.is_success and r.json()["status"] == "unverified"
+        assert r.json()["steps"][3]["code"] == code
+        assert replay.calls == [("POST", "token"), ("GET", "flow/FromFinish/MOCK_A/2026-01-01/2026-01-07")]
+    assert _request(admin, "POST", "/diagnose-workflow", {**sample, "sample_flow_id": "MOCK_DOC1"}).status_code == 422
+    r = _request(admin, "POST", "/diagnose-workflow", {**sample, "sample_flow_id": FLOW})
+    assert r.is_success and r.json()["status"] == "passed" and r.json()["field_verified"] is False
+    _no_sensitive(r.text)
+    with db_sessionmaker() as db:
+        assert not db.scalars(select(InvoiceOATemplate)).all()  # 诊断所选草稿不保存。
