@@ -1,0 +1,39 @@
+name: Windows workstation (pinned synthetic)
+on:
+  push:
+    branches: [work/shang-oneclick-win-accept]
+permissions: {contents: read}
+jobs:
+  windows-workstation:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: harness, persist-credentials: false}
+      - uses: actions/checkout@v4
+        with:
+          ref: 098ed334dd3a5416d3fdcc271469ec397b77b98b
+          path: product
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Verify unchanged product and native prerequisites
+        shell: pwsh
+        run: |
+          if ((git -C product rev-parse HEAD) -ne '098ed334dd3a5416d3fdcc271469ec397b77b98b') { throw 'wrong product checkout' }
+          if ((git -C product rev-parse 'HEAD^{tree}') -ne 'ed4b54534361a8789fe118b83ba59d9b958af211') { throw 'wrong product tree' }
+          py -3 --version
+          python -c "import tkinter, ssl; print('Tk',tkinter.TkVersion, ssl.OPENSSL_VERSION)"
+          openssl version
+      - name: Open shipped CMD, native picker, real Tk prompt, capture and cancel
+        run: python harness/deploy/validation/windows_workstation_probe.py gui product
+      - name: Run unchanged CLI staging smoke in its private Windows console
+        if: ${{ !cancelled() }}
+        run: python harness/deploy/validation/windows_workstation_probe.py smoke product
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: windows-native-confirm-only
+          path: ${{ runner.temp }}/oneclick-native-confirm.bmp
+          if-no-files-found: warn
+          retention-days: 7
