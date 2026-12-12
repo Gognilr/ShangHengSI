@@ -34,6 +34,7 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
     for (const desktop of [false, true]) {
       const ctx = await browser.newContext({ serviceWorkers: 'block' })
       const page = await ctx.newPage(), req = [], pageErrors = [], otherOrigins = []
+      const checks = []
       page.setDefaultTimeout(15_000)
       page.on('pageerror', error => pageErrors.push(error.message))
       if (desktop) await page.addInitScript(ledger => {
@@ -71,6 +72,14 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
         else if (path === '/invoice-folder/pending') body = {count:1,first_event_id:eventId}
         else if (path === '/invoice-folder/coverage') body = coverage
         else if (path === '/invoice-folder/ledger') body = ledger
+        else if (path === '/invoice-folder/quick-check') {
+          const r = route.request()
+          checks.push([r.method(), r.headers()['x-csrf-token'], u.search, r.headers()['content-type']?.split(';')[0]])
+          const reimbursement = ['paid','closed','not_found','unknown'][checks.length - 1]
+          body = {reimbursement, number_hint: reimbursement === 'unknown' ? null : '••••2101',
+            reason: reimbursement === 'unknown' ? 'multiple' : null,
+            covered_from: coverage.covered_from, covered_to: coverage.covered_to}
+        }
         else if (path === '/invoice-folder/risks/' + eventId) body = risk
         else if (path === '/invoice-folder/risks') body = {items: u.searchParams.get('status') === 'open' ? [risk] : []}
         else if (path.endsWith('/stats')) body = {masked:0,blocked:0,calls:0}
@@ -102,6 +111,48 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
         }
         await page.setViewportSize({width:720,height:760})
         assert.ok(await list.evaluate(el => el.scrollWidth <= el.clientWidth))
+        const openCheck = page.getByRole('button',{name:'核验一张发票',exact:true})
+        await openCheck.click()
+        const dialog = page.getByRole('dialog',{name:'单票核验'})
+        await dialog.getByText(/只查已同步的 OA 记录/).waitFor()
+        async function choose(name) {
+          const [picker] = await Promise.all([
+            page.waitForEvent('filechooser'),
+            dialog.getByRole('button',{name:/选择发票|再核验一张/}).click(),
+          ])
+          assert.equal(picker.isMultiple(),false)
+          await picker.setFiles({name, mimeType:'application/xml', buffer:Buffer.from('<EInvoice/>')})
+        }
+        await choose('rejected.zip')
+        await dialog.getByText('未完成核验',{exact:true}).waitFor()
+        assert.equal(checks.length,0)
+        for (const [index, title] of ['已报销 · OA 已确认付款','已申请报销 · 付款待确认','同步范围内未查到','待核验'].entries()) {
+          await choose('private.xml')
+          await dialog.getByText(title,{exact:true}).waitFor()
+          assert.equal(checks.length,index+1)
+          assert.deepEqual(checks[index], ['POST','fixture-only','','multipart/form-data'])
+          const summary = await dialog.innerText()
+          assert.doesNotMatch(summary,/^未报销|private|虚构经办/m)
+          assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth))
+          if (index === 2) {
+            assert.match(summary, /不代表尚未报销/)
+            assert.match(summary, /2026-12-12/)
+            await page.setViewportSize({width:1366,height:900})
+            if (process.env.LEDGER_SHOTS) {
+              await page.screenshot({path:process.env.LEDGER_SHOTS + '/' + (desktop?'desktop':'web') + '-quick.png'})
+            }
+          }
+          if (index === 3) assert.match(summary,/拆分后逐张核验/)
+        }
+        await dialog.getByRole('button',{name:'完成',exact:true}).click()
+        await dialog.waitFor({state:'hidden'})
+        await openCheck.click()
+        await dialog.getByRole('button',{name:'选择发票'}).waitFor()
+        assert.doesNotMatch(await dialog.innerText(),/拆分|2101/)
+        await dialog.getByRole('button',{name:'关闭',exact:true}).last().click()
+        await dialog.waitFor({state:'hidden'})
+        assert.ok(!req.some(path => path.includes('/ingest') || path.includes('/invoice-oa/')))
+        assert.equal(await list.getByRole('listitem').count(), desktop ? 5 : 4)
         await page.setViewportSize({width:1366,height:900})
         await page.getByRole('button',{name:/^已报销/}).click()
         assert.equal(await list.getByRole('listitem').count(), 1)

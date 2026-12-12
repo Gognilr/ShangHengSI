@@ -5,6 +5,7 @@ import { platform, type InvoiceWatchState } from '@/platform'
 import { folderApi, PAGE_SIZE, type LedgerPage, type LedgerRow } from '@/api/invoiceFolder'
 import { useAuthStore } from '@/stores/auth'
 import { formatDateTimeMinute } from '@/utils/time'
+import InvoiceQuickCheck from './InvoiceQuickCheck.vue'
 import SettingSection from '@/components/SettingSection.vue'
 import SiCardSkeleton from '@/components/ui/SiCardSkeleton.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
@@ -70,7 +71,10 @@ function evidence(row: LedgerRow) {
 <template>
   <SettingSection title="发票清单" :description="current ? '当前目录最近一次扫描，按文件分组，一张发票一行。' : '本人历史收录，包含已移出目录的记录，不代表本机现状。'">
     <template #actions>
-      <el-button :disabled="busy || !!blocked" @click="read"><RefreshCw :size="15" aria-hidden="true" /><span>刷新清单</span></el-button>
+      <div class="ledger-actions">
+        <InvoiceQuickCheck />
+        <el-button :disabled="busy || !!blocked" @click="read"><RefreshCw :size="15" aria-hidden="true" /><span>刷新清单</span></el-button>
+      </div>
     </template>
     <div v-if="platform.isDesktop" class="switch" role="group" aria-label="清单范围">
       <button type="button" :aria-pressed="current" @click="current = true">当前目录</button>
@@ -129,6 +133,11 @@ function evidence(row: LedgerRow) {
 </template>
 
 <style scoped>
+.ledger-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.ledger-actions :deep(.el-button) { margin: 0; }
+@container (max-width: 600px) {
+  .ledger-actions { flex-direction: column; }
+}
 .el-button svg { margin-right: 6px; }
 .switch, .filters, .scope, footer, nav { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .switch { width: fit-content; padding: 4px; background: var(--si-hover-bg); border-radius: 12px; margin-bottom: 12px; }

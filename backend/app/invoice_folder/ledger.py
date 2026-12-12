@@ -50,6 +50,50 @@ def _issued(value):
         return None
 
 
+def _reimbursement(scope, issued, count, paid):
+    # 已同步的付款/申请是正向证据。只有双公司覆盖完整且包含开票日，才允许说“范围内未查到”。
+    if not scope["live_allowed"]:
+        return "unknown", "disabled"
+    if count:
+        return ("paid" if paid else "closed"), None
+    if not scope["ready"] or scope["failure_count"]:
+        return "unknown", "coverage"
+    if not issued:
+        return "unknown", "no_date"
+    if not scope["covered_from"] <= issued <= scope["covered_to"]:
+        return "unknown", "outside"
+    return "not_found", None
+
+
+def quick_check(db, extension, data):
+    """单票只读。只取本次输入的尾号和已同步的 OA 聚合状态，不查他人来源或共享票面。"""
+    parsed = service._parse(extension, data, service.MAX_OCR_PAGES, single=True)
+    valid, failures = service._classify(parsed)
+    result = {"reimbursement": "unknown", "reason": "parse", "number_hint": None,
+              "covered_from": None, "covered_to": None}
+    # 收录会对复印件去重；临时核验不能用去重后的张数掩盖多张、残页和部分识别失败。
+    if len(parsed.invoices) > 1 or any(msg == service.recognize.MSG_MULTI for _, msg in parsed.failures):
+        return {**result, "reason": "multiple"}
+    if failures or len(valid) != 1:
+        return result
+    norm, invoice = valid[0]
+    result["number_hint"] = service._short(norm.number)
+    scope = folder_coverage(db)
+    if not scope["live_allowed"]:
+        return {**result, "reason": "disabled"}
+    if scope["ready"] and not scope["failure_count"]:
+        result.update(covered_from=scope["covered_from"], covered_to=scope["covered_to"])
+    identity = db.execute(select(InvoiceIdentity.id, InvoiceIdentity.confidence).where(
+        InvoiceIdentity.identity_hmac == crypto.invoice_identity_hmac(norm.canonical))).one_or_none()
+    count, paid = 0, False
+    if identity:
+        if identity.confidence != "verified":
+            return result
+        count, paid, _ = _payments(db, [identity.id]).get(identity.id, (0, False, None))
+    state, reason = _reimbursement(scope, _issued(invoice.date), count, paid)
+    return {**result, "reimbursement": state, "reason": reason}
+
+
 def _rows(db, sources, scope):
     ids = {s.identity_id for s in sources if s.identity_id}
     # 身份库只解密规范键取号码末四位，绝不展示其他人最先登记的共享票面摘要。
@@ -57,7 +101,6 @@ def _rows(db, sources, scope):
              db.execute(select(InvoiceIdentity.id, InvoiceIdentity.canonical_enc)
                         .where(InvoiceIdentity.id.in_(ids), InvoiceIdentity.confidence == "verified"))} if ids else {}
     payments = _payments(db, ids) if scope["live_allowed"] else {}
-    ready = scope["ready"] and not scope["failure_count"]
     for s in sources:
         facts = json.loads(crypto.decrypt_text(s.local_facts_enc)) if s.local_facts_enc else {}
         issued = _issued(facts.get("date"))
@@ -65,18 +108,8 @@ def _rows(db, sources, scope):
         count, paid, when = payments.get(s.identity_id, (0, False, None))
         if not number or s.parse_status != "recognized":
             state, reason = "unknown", "parse"
-        elif not scope["live_allowed"]:
-            state, reason = "unknown", "disabled"
-        elif count:
-            state, reason = ("paid" if paid else "closed"), None
-        elif not ready:
-            state, reason = "unknown", "coverage"
-        elif not issued:
-            state, reason = "unknown", "no_date"
-        elif not scope["covered_from"] <= issued <= scope["covered_to"]:
-            state, reason = "unknown", "outside"
         else:
-            state, reason = "not_found", None
+            state, reason = _reimbursement(scope, issued, count, paid)
         yield {"source_id": str(s.id), "observed_at": s.observed_at, "number_hint": number,
                "is_baseline": s.is_baseline, "issued_on": issued, "total": facts.get("total"),
                "reimbursement": state, "reason": reason, "orders": count, "paid_date": when}

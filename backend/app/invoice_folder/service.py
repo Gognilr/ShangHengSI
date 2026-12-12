@@ -56,7 +56,7 @@ def _identity(db: Session, norm: NormalizedIdentity, inv: Invoice) -> InvoiceIde
     return obj
 
 
-def _parse(extension: str, data: bytes, budget: int, *, oa_direct=False, continue_ocr=None) -> recognize.FileResult:
+def _parse(extension: str, data: bytes, budget: int, *, oa_direct=False, continue_ocr=None, single=False) -> recognize.FileResult:
     """复用既有嗅探及解析；丢弃上传文件名，固定原因码入库。"""
     from app.worker import ocr_slot
 
@@ -75,6 +75,8 @@ def _parse(extension: str, data: bytes, budget: int, *, oa_direct=False, continu
             return recognize.FileResult(failures=[(None, "INVALID_FILE")])
         with nullcontext() if oa_direct else ocr_slot():
             opts = {"source_id": "oa"} if oa_direct else {}
+            if single:
+                opts["single"] = True
             if continue_ocr is not None:
                 opts["continue_ocr"] = continue_ocr
             return recognize.recognize("input." + ext, ext, data, ocr_budget=budget, **opts)

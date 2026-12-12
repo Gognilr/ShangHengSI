@@ -127,31 +127,68 @@ def invoice_from_xml_root(root, source: str) -> Invoice | None:
     return inv
 
 
-def read_xml(data: bytes) -> Invoice | str:
+def _ambiguous(values):
+    # 同一张数电票常有 EIid 与 InvoiceNumber 两个同值字段。重复票号节点或不同值不取首张。
+    for names in (FIELDS["number"], FIELDS["code"]):
+        if any(len(values.get(name, [])) > 1 for name in names):
+            return True
+        if len({"".join(v.split()) for name in names for v in values.get(name, []) if v.strip()}) > 1:
+            return True
+    dates = {re.sub(r"\D", "", v)[:8] for name in ("IssueTime", "IssueDate")
+             for v in values.get(name, []) if v.strip()}
+    return len(dates) > 1
+
+
+def _multiple_roots(roots):
+    fields = {}
+    count = 0
+    for root in roots:
+        for el in root.iter():
+            name = _local(el)
+            if name == "EInvoice":
+                count += 1
+            if name in FIELDS["number"] + FIELDS["code"] + FIELDS["date"] and not len(el):
+                fields.setdefault(name, []).append(el.text or "")
+    return count > 1 or _ambiguous(fields)
+
+
+def read_xml(data: bytes, *, single=False) -> Invoice | str:
     root = parse_xml(data)
-    if root is None:
+    if root is None or (single and _multiple_roots([root])):
         return MSG_NOT_INVOICE_XML
     return invoice_from_xml_root(root, "xml") or MSG_NOT_INVOICE_XML
 
 
-def read_ofd(data: bytes) -> Invoice | str:
+def read_ofd(data: bytes, *, single=False) -> Invoice | str:
     """OFD 是 zip：先找内嵌的发票 XML，再按 CustomTag 取文字对象。"""
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
         infos = [i for i in zf.infolist() if not i.is_dir() and i.filename.lower().endswith(".xml")
                  and i.file_size <= MAX_XML_BYTES]
+        if single and (not any(i.filename.lower() == "ofd.xml" for i in infos)
+                       or any(i.file_size > MAX_XML_BYTES for i in zf.infolist())):
+            return MSG_OFD
         docs = {}
         for info in infos[:500]:
             root = parse_xml(zf.read(info))
+            if single and (root is None or info.filename in docs):
+                return MSG_OFD
             if root is not None:
                 docs[info.filename] = root
     except (zipfile.BadZipFile, OSError, RuntimeError, ValueError):
         return MSG_OFD
+    if single and _multiple_roots(docs.values()):
+        return MSG_OFD
+    embedded = None
     for name, root in docs.items():
         if _local(root) == "EInvoice":
             inv = invoice_from_xml_root(root, "ofd")
-            if inv is not None:
+            if not single and inv is not None:
                 return inv
+            if single:
+                if inv is None:
+                    return MSG_OFD
+                embedded = inv
     # 文字对象：ID → 文字（页面与模板中的 TextObject 的 TextCode）
     texts: dict[str, str] = {}
     for root in docs.values():
@@ -168,6 +205,15 @@ def read_ofd(data: bytes) -> Invoice | str:
                 continue
             value = "".join(texts.get((c.text or "").strip(), "") for c in refs)
             values.setdefault(_local(el), []).append(value)
+    if single and _ambiguous(values):
+        return MSG_OFD
+    if embedded is not None:
+        # 有些 OFD 同时附 EInvoice 和标签。不能先取第一份有效 XML，漏掉另一张票。
+        tagged = _fill(Invoice(source="ofd"), values)
+        if any(getattr(tagged, k) and getattr(tagged, k) != getattr(embedded, k)
+               for k in ("number", "code", "date")):
+            return MSG_OFD
+        return embedded
     if not values:
         return MSG_OFD
     inv = _fill(Invoice(source="ofd"), values)
