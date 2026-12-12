@@ -32,6 +32,7 @@ jobs:
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable hosted Windows runner required' }
           rustc --version
       - name: Install existing TLS fixture's test dependency
-        run: python -m pip install --only-binary=:all: --disable-pip-version-check cryptography==44.0.3
+        run: |
+          python -m pip install --only-binary=:all: --disable-pip-version-check cryptography==44.0.3
       - name: Native WinHTTP, CNG, and quiesce checks against isolated signed feed
         run: python -u .github/v392-signed-update/accept.py product
