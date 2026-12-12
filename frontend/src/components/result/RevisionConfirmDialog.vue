@@ -4,6 +4,7 @@ import { ApiError } from '@/api/http'
 import { reportApi, type RevisionPreviewItem as Item, type RevisionPreviewResponse } from '@/api/report'
 import { runsApi, type Finding } from '@/api/runs'
 import type { TaskFile } from '@/api/tasks'
+import { platform } from '@/platform'
 import { withOriginal } from '@/utils/originals'
 import { saveBlob } from '@/utils/save'
 import SiNotice from '@/components/ui/SiNotice.vue'
@@ -34,6 +35,9 @@ const conflict = (i: Item) => i.conflict_with.some(id => ids.value.has(id))
 const blocked = computed(() => chosen.value.filter(i => !i.applicable || conflict(i)))
 const available = computed(() => !!preview.value && chosen.value.length > 0 && !blocked.value.length && !editor.value && phase.value === 'idle')
 const busy = computed(() => phase.value !== 'idle')
+const saveLabel = computed(() => mode.value === 'tracked'
+  ? (platform.isDesktop ? '另存带修订痕迹的 Word' : '下载带修订痕迹的 Word')
+  : (platform.isDesktop ? '另存 Word 清稿' : '下载 Word 清稿'))
 function problem(e: unknown, fallback: string) {
   return e instanceof Error ? e.message : fallback
 }
@@ -130,7 +134,7 @@ async function save() {
   <el-dialog v-model="visible" :title="'合同工作稿 · ' + (fileName || '送审文件')" width="min(780px, 94vw)" top="6vh"
     :close-on-click-modal="!busy" :close-on-press-escape="!busy" :show-close="!busy" destroy-on-close>
     <div class="draft">
-      <p class="intro">逐条采纳，直接保存为新的 Word 文件。送审原件不改，不再次发送给外部 AI。</p>
+      <p class="intro">核对本次修改，可选择清稿或保留本次修订痕迹。送审原件不改，不再次发送给外部 AI。</p>
       <SiNotice v-if="notice" :type="notice.type" :title="notice.title" :closable="false" role="status" />
       <p v-if="phase === 'loading'" aria-live="polite">正在核对原件与已采纳条文…</p>
       <el-button v-if="!preview && !busy" @click="refresh()">重新读取工作稿</el-button>
@@ -164,12 +168,12 @@ async function save() {
           <p v-if="!chosen.length" class="intro">尚未加入修改。请选择要应用的条文；未采纳或已忽略的内容不会写入。</p>
         </div>
         <div class="format"><span>保存格式</span><SiSegmented :model-value="mode" :options="modes.map(option => ({ ...option, disabled: busy }))" ariaLabel="保存格式" @update:model-value="v => { if (!busy) mode = v === 'tracked' ? 'tracked' : 'clean' }" /></div>
-        <p class="intro">清稿只落实本次采纳，不会接受别人原有的修订。</p>
+        <p class="intro">清稿只落实本次采纳，不会接受别人原有的修订。{{ platform.isDesktop ? '在这里另存时，可自行选择位置。' : '在这里导出时，由浏览器下载。' }}</p>
       </template>
     </div>
     <template #footer>
       <el-button :disabled="busy" @click="visible = false">关闭</el-button>
-      <el-button type="primary" :disabled="!available" :loading="phase === 'generating' || phase === 'saving'" @click="save">另存到本机（{{ chosen.length }} 处）</el-button>
+      <el-button type="primary" :disabled="!available" :loading="phase === 'generating' || phase === 'saving'" @click="save">{{ saveLabel }}（{{ chosen.length }} 处）</el-button>
     </template>
   </el-dialog>
 </template>

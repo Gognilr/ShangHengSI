@@ -25,7 +25,7 @@ const adopted = [1,2].map(n=>({id:id(10+n),seq:n,severity:'low',category:'legal'
   title:'虚构建议'+n,problem:'核对条款',locs:['F1-P'+n],marks:{},law_refs:[],cite_status:'verified',suggested_text:'虚构新条款'}))
 const currentDoc={...doc,storage_mode:'server',sha256:undefined}, variantRun={...round,findings:adopted}
 const responses=adopted.map((f,i)=>({finding_id:f.id,handling_status:'adopted',applicable:i===0,conflict_with:[],
-  reason_code:i===0?null:'UNVERIFIED_CITE',preview_token:String(i+1).repeat(64)}))
+  reason_code:i===0?null:'UNVERIFIED_CITE',warnings:[],preview_token:String(i+1).repeat(64)}))
 test('实际路由：意见栏内保存、混合采纳不假报变化、桌面两种路径与旧壳首次切换',async()=>{
   const browser=await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true,args:['--disable-dev-shm-usage','--no-sandbox']})
   try {for(const desktop of [false,true]){
@@ -35,7 +35,7 @@ test('实际路由：意见栏内保存、混合采纳不假报变化、桌面�
       page.setDefaultTimeout(7500)
       page.on('pageerror',e=>errors.push(e.message))
       page.on('dialog',async d=>{unexpected.push(d.type());await d.dismiss()})
-      let race=false
+      let race=false, blockedSecond=true
       if(desktop)await page.addInitScript(()=>{
         window.fake={version:'3.9.0',location:'changed',saves:[],settings:[]}
         window.__TAURI_INTERNALS__={invoke:async(cmd,args,options)=>{
@@ -67,11 +67,12 @@ test('实际路由：意见栏内保存、混合采纳不假报变化、桌面�
         else if(p==='/runs/'+rid)body=variantRun
         else if(p.endsWith('/nodes'))body={text_available:true,items:lines.map((text,i)=>({loc:'F1-P'+(i+1),kind:'paragraph',part:'body',ord:i+1,text,page:1}))}
         else if(p.endsWith('/redaction'))body={summary:{},suspects:[],items:[]}
-        else if(p.endsWith('/revisions/preview'))body={run_id:rid,file_seq:1,file_sha256:sha,items:responses}
+        else if(p.endsWith('/revisions/preview'))body={run_id:rid,file_seq:1,file_sha256:sha,items:blockedSecond?responses:responses.map(item=>({...item,applicable:true,reason_code:null}))}
         else if(p.endsWith('/revisions/generate')){
           generations.push(r.request().postDataJSON())
           if(race)return r.fulfill({status:409,json:{code:'DRAFT_CHANGED',message:'采纳条目已变化，未生成文件'}})
-          return r.fulfill({contentType:'application/octet-stream',headers:{'Content-Disposition':'attachment; filename="test.docx"','X-SI-Applied':'1','X-SI-Skipped':'1'},body:Buffer.from('synthetic')})
+          const quick=generations.at(-1).skip_blocked_adoptions===true
+          return r.fulfill({contentType:'application/octet-stream',headers:{'Content-Disposition':'attachment; filename="test.docx"','X-SI-Applied':quick?'1':'2','X-SI-Skipped':quick?'1':'0'},body:Buffer.from('synthetic')})
         }
         return r.fulfill({json:body})
       })
@@ -131,6 +132,38 @@ test('实际路由：意见栏内保存、混合采纳不假报变化、桌面�
       }
       assert.equal(generations.length,desktop?3:1)
       for(const req of generations){assert.equal(req.skip_blocked_adoptions,true);assert.deepEqual(req.items.map(i=>i.finding_id),adopted.map(f=>f.id))}
+      // 「详情」的严格输出和快速清稿是两条不同路径；普通下载不能声称已落盘。
+      const details=bar.getByRole('button',{name:'工作稿详情',exact:true})
+      await details.click()
+      const draft=page.getByRole('dialog',{name:/合同工作稿/})
+      const clean=draft.getByRole('button',{name:(desktop?'另存':'下载')+' Word 清稿（2 处）',exact:true})
+      await clean.waitFor()
+      assert.equal(await clean.isEnabled(),false,'仍有不可应用的已采纳条目，详情不得部分输出')
+      await draft.getByRole('button',{name:'关闭',exact:true}).click()
+      await draft.waitFor({state:'hidden'})
+      race=false
+      blockedSecond=false
+      await details.click()
+      await clean.waitFor({state:'visible'})
+      assert.ok(await clean.isEnabled())
+      await draft.getByRole('radio',{name:'保留本次修订痕迹',exact:true}).click()
+      const tracked=draft.getByRole('button',{name:(desktop?'另存':'下载')+'带修订痕迹的 Word（2 处）',exact:true})
+      if(desktop){
+        const before=await page.evaluate(()=>window.fake.saves.length)
+        await tracked.click()
+        await draft.getByText('已保存到本机 · 2 处修改；送审原件未变。',{exact:true}).waitFor()
+        const actual=await page.evaluate(()=>window.fake.saves.at(-1))
+        assert.equal(await page.evaluate(()=>window.fake.saves.length),before+1)
+        assert.equal(actual.cmd,'desktop_save_new_file')
+        assert.equal(actual.headers['x-si-file'],undefined,'详情不使用原件目录绑定')
+      }else{
+        const [download]=await Promise.all([page.waitForEvent('download'),tracked.click()])
+        assert.equal(download.suggestedFilename(),'test.docx')
+        await draft.getByText(/已开始下载新稿/).waitFor()
+      }
+      assert.equal(generations.at(-1).draft_mode,'tracked')
+      assert.equal(generations.at(-1).skip_blocked_adoptions,undefined)
+      assert.deepEqual(generations.at(-1).items.map(i=>i.finding_id),adopted.map(f=>f.id))
       assert.deepEqual(unexpected,[]);assert.deepEqual(errors,[])
     }finally{await ctx.close()}
   }}finally{await browser.close()}
