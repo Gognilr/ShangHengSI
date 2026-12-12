@@ -256,6 +256,23 @@ def test_split_connection_and_sources_persist_independently(replay, actor, files
         {**templates[0], "company": "虚构新公司"}, templates[1],
     ]})
     assert bad_company.json()["code"] == "OA_TEMPLATE_IN_USE"
+    with db_sessionmaker() as db:
+        db.get(InvoiceOAConnection, conn_id).enabled = False
+        db.get(InvoiceSyncState, template_id).window_cursor = "old-progress"
+        db.commit()
+    assert _request(admin, "PUT", "/connection", {k: v for k, v in combined.items() if k != "password"}).is_success
+    assert replay.calls == [("POST", "token"), ("POST", "token")]
+    replay.calls.clear()
+    with db_sessionmaker() as db:
+        sync = db.get(InvoiceSyncState, template_id)
+        assert sync.paused is True and sync.window_cursor == "old-progress"
+        db.get(InvoiceOATemplate, template_id).enabled = False
+        sync.paused = False
+        db.commit()
+    assert _request(admin, "PUT", "/sources", sources).is_success and replay.calls == []
+    with db_sessionmaker() as db:
+        sync = db.get(InvoiceSyncState, template_id)
+        assert sync.paused is True and sync.window_cursor == "old-progress"
     # 只有显式变更映射才使旧覆盖失效，不能替换已有来源 ID 或凭据。
     changed = {**templates[0], "field_map": {"order_number": "凭证号"}}
     r = _request(admin, "PUT", "/sources", {**sources, "templates": [changed, templates[1]]})
@@ -264,6 +281,7 @@ def test_split_connection_and_sources_persist_independently(replay, actor, files
         assert db.get(InvoiceOAConnection, conn_id).rest_password_enc == secret
         assert db.get(InvoiceOATemplate, template_id).field_map["labels"]["order_number"] == "凭证号"
         assert db.get(InvoiceSyncState, template_id).paused is True
+        assert db.get(InvoiceSyncState, template_id).window_cursor is None
 
 
 def test_address_preflight_and_http_reconfirmation_do_not_send_credentials(replay, actor, files_dir, monkeypatch):

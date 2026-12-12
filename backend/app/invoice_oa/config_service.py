@@ -217,6 +217,12 @@ def _write_connection(db, conn, cfg, base, password):
     conn.base_url, conn.rest_username, conn.login_name = base, cfg.rest_username, cfg.login_name
     if cfg.password and cfg.password.get_secret_value():
         conn.rest_password_enc = crypto.encrypt_text(password)
+    if conn.id is not None and cfg.enabled and not conn.enabled:
+        # 曾经停用的连接不能因为此次保存而恢复历史任务。
+        for t in _templates(db, conn):
+            sync = db.get(InvoiceSyncState, t.id)
+            if sync is not None:
+                sync.paused = True
     conn.enabled = cfg.enabled
     db.flush()
     return conn
@@ -239,6 +245,10 @@ def _write_templates(db, conn, old, requested):
                 state.window_cursor = state.unpaid_cursor = state.paid_cursor = None
                 state.last_success_at = state.last_incremental_at = state.last_unpaid_at = state.last_paid_at = None
                 state.next_retry_at, state.failures, state.paused = None, [], True
+        elif new.enabled and not t.enabled:
+            sync = db.get(InvoiceSyncState, t.id)
+            if sync is not None:
+                sync.paused = True
         t.company, t.enabled = new.company, new.enabled
         t.field_map = {"labels": fields, "paid_values": new.paid_values, "unconfirmed_values": new.unconfirmed_values}
 
