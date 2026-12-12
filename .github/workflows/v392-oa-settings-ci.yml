@@ -12,13 +12,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-          fetch-depth: 3
-          ref: 5c7635b71f84caffad5bbbf589711e49791cdad0
+          fetch-depth: 8
+          ref: 5f985d69142718bf6503b8a31addaafb099d0a3a
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24.14.1'
       - run: |
-          test "$(git rev-parse HEAD)" = "5c7635b71f84caffad5bbbf589711e49791cdad0"
+          test "$(git rev-parse HEAD)" = "5f985d69142718bf6503b8a31addaafb099d0a3a"
           git diff --check ea7fcf6a95bd665773354209ed2cd371fad2b24a HEAD
           npm --prefix frontend ci --include=dev --no-audit --no-fund
           npm --prefix frontend run build
@@ -32,9 +32,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-          ref: 5c7635b71f84caffad5bbbf589711e49791cdad0
+          ref: 5f985d69142718bf6503b8a31addaafb099d0a3a
       - run: |
-          test "$(git rev-parse HEAD)" = "5c7635b71f84caffad5bbbf589711e49791cdad0"
+          test "$(git rev-parse HEAD)" = "5f985d69142718bf6503b8a31addaafb099d0a3a"
           sed '/^RUN cd models\//d' backend/Dockerfile > "$RUNNER_TEMP/oa-test.Dockerfile"
           docker build --target test -f "$RUNNER_TEMP/oa-test.Dockerfile" -t oa-test backend
           docker build -t oa-pgvector deploy/db
