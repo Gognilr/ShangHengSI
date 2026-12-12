@@ -21,8 +21,9 @@ export interface SyncTemplate extends Coverage {
   ocr_start_hour: number | null
   ocr_end_hour: number | null
 }
-export interface SyncView { live_allowed: boolean; templates: SyncTemplate[] }
+export interface SyncView { live_allowed: boolean; revision: string; blocked_reason: string | null; templates: SyncTemplate[] }
 export interface SyncPolicy {
+  revision?: string
   history_start?: string
   paused?: boolean
   ocr_start_hour?: number | null
@@ -31,6 +32,7 @@ export interface SyncPolicy {
 const admin = '/admin/invoice-oa/sync'
 export const invoiceSync = {
   status: () => http.get<SyncView>(admin),
+  switchSync: (enabled: boolean, revision: string) => http.put<SyncView>(admin + '/switch', { enabled, revision, confirmed: true }),
   update: (templateId: string, changes: SyncPolicy) => http.put<SyncView>(admin + '/' + encodeURIComponent(templateId), changes),
   coverage: () => http.get<FolderCoverage>('/invoice-folder/coverage'),
 }

@@ -308,6 +308,80 @@ def test_address_preflight_and_http_reconfirmation_do_not_send_credentials(repla
     assert replay.calls == []
 
 
+@pytest.mark.parametrize("suffix", ["/seeyon/", ""])
+def test_scoped_http_approval_survives_normalization_and_revokes_without_oa(
+        replay, actor, files_dir, monkeypatch, db_sessionmaker, login, suffix):
+    from app.db.models import Setting
+    from app.invoice_oa.approval import digest
+
+    admin = actor("oa_grant", "sys.invoice_oa")
+    other = actor("oa_other", "sys.ops")
+    base = BASE.replace("https://", "http://")
+    monkeypatch.setenv("INVOICE_OA_ALLOWED_BASE_URLS", base + "," + BASE)
+    draft = {key: value for key, value in _config().items() if key != "templates"}
+    draft.update(base_url=base.removesuffix("/seeyon") + suffix, allow_http=True)
+    view = lambda: admin[0].get(URL + "/config").json()
+    assert not view()["http_confirmed"]
+    assert _request(admin, "POST", "/test-connection", draft).is_success
+    assert not view()["http_confirmed"]  # 草稿测试不持久化
+    draft["save_http_revision"] = view()["http_revision"]
+    assert not _request(admin, "PUT", "/connection", {**draft, "password": BAD_PASSWORD}).is_success
+    assert not view()["http_confirmed"]
+    r = _request(admin, "PUT", "/connection", draft)
+    assert r.is_success and r.json()["connection"]["base_url"] == base
+    assert r.json() == view() and view()["http_confirmed"]
+    _no_sensitive(r.text)
+    with db_sessionmaker() as db:
+        conn = db.scalar(select(InvoiceOAConnection))
+        stored = db.get(Setting, "invoice_oa.http_grant").value
+        assert conn.base_url == base and stored["scope"] == digest(conn.id, base)
+        assert digest(stored) == r.json()["http_revision"]
+        assert PASSWORD not in str(stored) and base not in str(stored)
+    admin = login("oa_grant")  # 新客户端、新会话，不带连接草稿或旧页面复选状态
+    assert view() == r.json()
+    sample = {"expected_base_url": base, "template": _config()["templates"][0],
+              "start": "2026-01-01", "end": "2026-01-07", "allow_http": True}
+    for t in _config()["templates"]:
+        diagnosed = _request(admin, "POST", "/diagnose-workflow", {**sample, "template": t})
+        assert diagnosed.is_success and all(s["status"] == "passed" for s in diagnosed.json()["steps"][:3])
+        assert diagnosed.json()["steps"][3]["code"] == "SAMPLE_NOT_SELECTED"
+    assert _request(admin, "PUT", "/sources", {
+        "expected_base_url": base, "templates": _config()["templates"]}).json()["http_confirmed"]
+    gate = admin[0].get(URL + "/sync").json()
+    assert gate["blocked_reason"] is None and not gate["live_allowed"]
+    assert _request(admin, "PUT", "/sync/switch", {
+        "enabled": True, "confirmed": True, "revision": gate["revision"]}).json()["live_allowed"]
+    replay.calls.clear()
+    for changed in [BASE, base.replace("9443", "9444"), base.replace("201", "202")]:
+        assert _request(admin, "POST", "/diagnose-workflow", {**sample, "expected_base_url": changed}).status_code == 409
+    revoke = {"expected_base_url": base, "http_revision": view()["http_revision"]}
+    assert _request(other, "PUT", "/revoke-http", revoke).status_code == 403
+    monkeypatch.delenv("INVOICE_OA_ALLOWED_BASE_URLS")
+    assert _request(admin, "PUT", "/revoke-http", revoke).is_success
+    with db_sessionmaker() as db:
+        assert db.get(Setting, "invoice_oa.http_grant").value["scope"] is None
+        assert db.get(Setting, "invoice_oa.sync_gate").value["enabled"] is False
+    assert not admin[0].get(URL + "/sync").json()["live_allowed"]
+    monkeypatch.setenv("INVOICE_OA_ALLOWED_BASE_URLS", base + "," + BASE)
+    assert not view()["http_confirmed"]
+    assert _request(admin, "POST", "/diagnose-workflow", sample).status_code == 409
+    assert _request(admin, "PUT", "/connection", draft).status_code == 409  # 撤回前的旧页面
+    assert _request(admin, "POST", "/test-connection", draft).status_code == 409
+    assert replay.calls == []
+    with db_sessionmaker() as db:
+        events = db.scalars(select(AuditLog.detail).where(AuditLog.action == "invoice_oa_http_grant")).all()
+        assert len(events) == 2 and {e["approved"] for e in events} == {True, False}
+        _no_sensitive(str(events))
+    draft["save_http_revision"] = view()["http_revision"]
+    assert _request(admin, "PUT", "/connection", draft).json()["http_confirmed"]
+    assert not _request(admin, "PUT", "/connection", {
+        **draft, "base_url": BASE, "save_http_revision": view()["http_revision"], "allow_http": False,
+    }).json()["http_confirmed"]
+    assert not _request(admin, "PUT", "/connection", {
+        **draft, "save_http_revision": None,  # 旧客户端仅一次性同意
+    }).json()["http_confirmed"]
+
+
 def test_selected_source_empty_and_unmatched_samples_are_not_full_passes(replay, actor, files_dir, db_sessionmaker):
     admin = actor("oa_sample_admin", "sys.invoice_oa")
     conf = _config()

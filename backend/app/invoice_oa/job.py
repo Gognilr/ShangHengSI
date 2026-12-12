@@ -13,9 +13,9 @@ JOB = "invoice_oa_sync"
 
 
 def enqueue_due(db):
-    if not state.live_allowed():
-        return
-    if not db.scalar(text("SELECT pg_try_advisory_xact_lock(1936289908, 3904)")):
+    if (not db.scalar(text("SELECT pg_try_advisory_xact_lock(1936289908, 3904)"))
+            or not db.scalar(text("SELECT pg_try_advisory_xact_lock_shared(1936289908, 3902)"))
+            or not state.live_allowed(db)):
         db.rollback()
         return
     rows = db.scalars(select(InvoiceSyncState)

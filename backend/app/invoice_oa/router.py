@@ -40,6 +40,13 @@ def save_connection(body: service.ConnectionDraft, response: Response, user: Use
     return service.save_connection(db, user.id, body)
 
 
+@router.put("/revoke-http")
+def revoke_http(body: service.RevokeHttp, response: Response, user: User = Depends(_oa),
+                db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return service.revoke_http(db, user.id, body)
+
+
 @router.put("/sources")
 def save_sources(body: service.SourceConfig, response: Response, user: User = Depends(_oa),
                  db: Session = Depends(get_db)):
@@ -70,6 +77,13 @@ def diagnose(body: service.DiagnosticInput, response: Response, user: User = Dep
 def sync_status(response: Response, user: User = Depends(_oa), db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
     return state.admin_view(db)
+
+
+@router.put("/sync/switch")
+def switch_sync(body: state.SyncSwitch, response: Response, user: User = Depends(_oa),
+                db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return state.switch_sync(db, body, user.id)
 
 
 @router.put("/sync/{template_id}")

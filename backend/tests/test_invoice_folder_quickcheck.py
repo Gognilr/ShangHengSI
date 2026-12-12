@@ -52,7 +52,7 @@ def test_read_only_and_positive_evidence(actor, templates, db_sessionmaker, monk
         db.get(InvoiceSyncState, templates[0]).paused = True
     assert _check(clerk, _xml())["reimbursement"] == "paid"
     assert _check(clerk, third)["reason"] == "coverage"
-    monkeypatch.setattr("app.invoice_oa.state.live_allowed", lambda: False)
+    monkeypatch.setattr("app.invoice_oa.state.live_allowed", lambda db: False)
     disabled = _check(clerk, _xml())
     assert disabled["reimbursement"] == "unknown" and disabled["reason"] == "disabled"
     assert disabled["covered_to"] is None

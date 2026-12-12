@@ -82,7 +82,8 @@ function add(t?: OaTemplate) {
 const syncRevision = ref(0)
 function applyConnection(s: OaState) {
   const c = s.connection
-  const keepHttp = !!c && form.base_url.trim() === c.base_url && form.allow_http
+  // 以服务器验连后保存的规范地址为准。用户输入的尾斜杠、缺省 /seeyon 不作授权依据。
+  const keepHttp = !!c?.base_url.startsWith('http://') && s.http_confirmed === true
   Object.assign(form, { base_url: c?.base_url ?? '', rest_username: c?.rest_username ?? '', login_name: c?.login_name ?? '',
     enabled: c?.enabled ?? false, allow_http: keepHttp })
   password.value = ''
@@ -90,6 +91,7 @@ function applyConnection(s: OaState) {
   syncRevision.value++
 }
 function applySources(s: OaState) {
+  if (state.value && s.http_revision !== state.value.http_revision) form.allow_http = false
   const previous = selectedSource.value?.template_code.trim()
   templates.value = []
   s.templates.forEach(add)
@@ -97,6 +99,9 @@ function applySources(s: OaState) {
   state.value = s
   syncRevision.value++
 }
+const hasGrant = computed(() => !!state.value?.http_confirmed && form.base_url.trim() === state.value.connection?.base_url)
+const revokePending = computed(() => hasGrant.value && !form.allow_http)
+const revoked = ref(false)
 const connectionDirty = computed(() => {
   const c = state.value?.connection
   return !c || !!password.value || !reuse.value
@@ -122,6 +127,8 @@ const reasons: Record<string, string> = {
   OA_FIELD_MAP_AMBIGUOUS: '不同业务字段不能对应同一显示名，请调整模板字段。',
   OA_PAYMENT_VALUES_INVALID: '请核对已支付与未确认支付标记，两组不能重叠。',
   OA_CONFIG_AMBIGUOUS: '服务器上存在多个 OA 连接，请部署管理员核对配置。',
+  OA_APPROVAL_CHANGED: '地址或传输授权已变更，请刷新页面并核对当前连接。',
+  OA_HTTP_NOT_CONFIRMED: '请在连接区勾选并保存此地址的内网 HTTP 传输确认。',
   OA_CONNECTION_REQUIRED: '请先在上方保存 OA 服务器连接。',
   OA_CONNECTION_CHANGED: '服务器上已保存的 OA 地址有变化，请重新读取配置后再操作。',
   OA_SAMPLE_RANGE_INVALID: '请选择配置内的模板；区间含首尾最多 93 天。', OA_TEMPLATE_IN_USE: '已同步模板不能删除、更换来源或改属公司；可先停用。',
@@ -150,7 +157,7 @@ watch(() => form.base_url.trim(), () => {
   form.allow_http = false; addressSequence++; addressCheck.value = ''
 }, { flush: 'sync' })
 watch([() => form.base_url, () => form.rest_username, () => form.login_name, () => form.allow_http, password], () => {
-  tested.value = false; errors.test = ''
+  tested.value = false; errors.test = ''; revoked.value = false
 }, { flush: 'sync' })
 watch([form, password], () => {
   if (!needsReadback.connection) { errors.connection = ''; saved.connection = false }
@@ -166,7 +173,8 @@ function connectionDraft(action: Action): OaConnectionDraft | null {
   if (isHttp.value && !form.allow_http) return fail('此 OA 仅通过 HTTP 访问时，请先确认受控内网的明文传输风险。')
   if (!reuse.value && !password.value) return fail('首次配置或更换地址、REST 账号、绑定人员时，请输入 REST 密码。')
   return { ...form, base_url: form.base_url.trim(), rest_username: form.rest_username.trim(), login_name: form.login_name.trim(),
-    allow_http: isHttp.value && form.allow_http, ...(password.value ? { password: password.value } : {}) }
+    allow_http: isHttp.value && form.allow_http, ...(isHttp.value ? { save_http_revision: state.value?.http_revision } : {}),
+    ...(password.value ? { password: password.value } : {}) }
 }
 function sourceDraft(t: TemplateDraft, action: Action): OaTemplate | null {
   const code = t.template_code.trim(), company = t.company.trim()
@@ -208,6 +216,16 @@ async function retryReadback(scope: SaveScope) {
   if (busy.value) return
   busy.value = scope
   try { await readback(scope) }
+  finally { if (alive) busy.value = '' }
+}
+async function revokeHttp() {
+  const s = state.value
+  if (busy.value || !s?.connection || !revokePending.value || !s.http_revision) return
+  errors.connection = ''; saved.connection = false; busy.value = 'connection'
+  try {
+    const result = await invoiceOa.revokeHttp(s.connection.base_url, s.http_revision)
+    if (alive) { applyConnection(result); revoked.value = true; needsReadback.connection = false }
+  } catch (e) { if (alive) showError('connection', message(e)) }
   finally { if (alive) busy.value = '' }
 }
 async function saveConnection() {
@@ -253,7 +271,7 @@ async function diagnose() {
   errors.diagnose = ''; diagnosis.value = null
   const c = state.value.connection
   if (!c || connectionDirty.value) return showError('diagnose', '请先保存上方的 OA 服务器连接，再诊断所选来源。')
-  if (isHttp.value && !form.allow_http) return showError('diagnose', '请在连接区确认本次受控内网 HTTP 传输，再诊断所选来源。')
+  if (isHttp.value && (!hasGrant.value || !form.allow_http)) return showError('diagnose', '请先在连接区保存此地址的内网 HTTP 传输确认。')
   if (!selectedSource.value) return showError('diagnose', '请选择要诊断的 OA 来源流程。')
   const source = sourceDraft(selectedSource.value, 'diagnose')
   if (!source) return
@@ -289,7 +307,13 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
             <p v-if="addressCheck" class="hint" role="status" data-oa-address>{{ addressMessages[addressCheck] }}</p>
             <p v-else class="hint">商衡服务器需单独放行此地址；本页不能修改允许地址。</p>
           </el-form-item>
-          <el-form-item v-if="isHttp" label="明文传输"><el-checkbox v-model="form.allow_http">已获准在受控内网使用 HTTP</el-checkbox><p class="hint">测试会提交 REST 密码；HTTP 不加密密码和令牌。确认只对本页的当前地址有效。</p></el-form-item>
+          <el-form-item v-if="isHttp" label="明文传输">
+            <el-checkbox v-model="form.allow_http">已获准在受控内网使用 HTTP</el-checkbox>
+            <p class="hint">HTTP 不加密密码和令牌。测试会提交密码；验证并保存后，仅对此地址保留确认。</p>
+            <p v-if="hasGrant && form.allow_http" class="hint">已保存此地址的确认，取消勾选可撤回。</p>
+            <p v-if="revokePending" class="hint">当前仍有已保存的确认。撤回会暂停所有来源，不发起连接。</p>
+            <p v-if="revoked" class="hint" role="status">已撤回 HTTP 确认并暂停后台同步。</p>
+          </el-form-item>
           <el-form-item label="REST 账号"><el-input v-model="form.rest_username" maxlength="128" autocomplete="off" /></el-form-item>
           <el-form-item label="REST 密码"><el-input v-model="password" type="password" autocomplete="new-password" :placeholder="reuse ? '已设置；留空沿用现有密码' : '输入专用 REST 账号密码'" /></el-form-item>
           <el-form-item label="绑定人员"><el-input v-model="form.login_name" maxlength="128" autocomplete="off" /><p class="hint">填写专用只读 OA 人员登录名，不是人员密码。</p></el-form-item>
@@ -297,7 +321,10 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
           <div class="oa-action">
             <div class="oa-action-controls">
               <el-button :loading="busy === 'test'" @click="testConnection">测试只读连接</el-button>
-              <el-button class="pilot-primary" type="primary" :loading="busy === 'connection'" :disabled="needsReadback.connection" @click="saveConnection">保存并验证连接</el-button>
+              <el-popconfirm v-if="revokePending" title="撤回此地址的 HTTP 确认并暂停全部后台同步？" confirm-button-text="确认撤回" cancel-button-text="取消" @confirm="revokeHttp">
+                <template #reference><el-button :loading="busy === 'connection'">撤回并暂停同步</el-button></template>
+              </el-popconfirm>
+              <el-button v-else class="pilot-primary" type="primary" :loading="busy === 'connection'" :disabled="needsReadback.connection" @click="saveConnection">保存并验证连接</el-button>
             </div>
             <SiNotice v-if="errors.test" data-oa-feedback="test" type="error" title="只读连接测试未通过" :description="errors.test" />
             <SiNotice v-else-if="tested" type="success" title="只读连接已验证"
@@ -357,7 +384,7 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
           <p class="hint">诊断只验证本次所选样本，不代表历史同步已覆盖，也不替代服务器实际出口的现场验收。</p>
         </SettingSection>
       </el-form>
-      <InvoiceSyncPanel :key="syncRevision" class="sync-panel" />
+      <InvoiceSyncPanel :key="syncRevision" class="sync-panel" :connection-pending="!!busy || connectionDirty || revokePending || needsReadback.connection || needsReadback.sources" />
     </template>
   </div>
 </template>

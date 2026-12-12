@@ -134,6 +134,116 @@ def _tick(factory, template_id, clock, mock, **kwargs):
         return sync.run_template(db, template_id, now=clock, client_factory=mock.factory, **kwargs)
 
 
+def test_settings_gate_is_explicit_persistent_and_company_scoped(world, actor, monkeypatch, db_sessionmaker):
+    from app.db.models import AuditLog, Job
+    from app.invoice_oa.job import enqueue_due
+
+    (a, b), mock, now, _ = world
+    monkeypatch.delenv("INVOICE_OA_SYNC_APPROVED", raising=False)
+    admin, csrf = actor("gate-admin", "sys.invoice_oa")
+    other, token = actor("gate-other", "sys.ops", "use.invoice_folder")
+    url = "/api/v1/admin/invoice-oa/sync"
+    headers = {"X-CSRF-Token": csrf}
+    view = lambda: admin.get(url).json()
+    initial = view()
+    assert not initial["live_allowed"] and initial["blocked_reason"] is None
+    data = {"enabled": True, "confirmed": True, "revision": initial["revision"]}
+    assert other.put(url + "/switch", json=data, headers={"X-CSRF-Token": token}).status_code == 403
+    assert admin.put(url + "/switch", json=data).status_code == 403
+    assert admin.put(url + "/switch", json={**data, "confirmed": False}, headers=headers).status_code == 422
+    monkeypatch.delenv("INVOICE_OA_ALLOWED_BASE_URLS")
+    assert admin.put(url + "/switch", json=data, headers=headers).status_code == 409
+    monkeypatch.setenv("INVOICE_OA_ALLOWED_BASE_URLS", BASE)
+    assert _tick(db_sessionmaker, a, now, mock)["code"] == "field_gate_closed"
+    enabled = admin.put(url + "/switch", json=data, headers=headers)
+    assert enabled.is_success and enabled.json()["live_allowed"]
+    assert enabled.json() == view() and all(t["paused"] for t in view()["templates"])
+    assert other.get("/api/v1/invoice-folder/coverage").json()["live_allowed"]
+    with db_sessionmaker() as db:
+        enqueue_due(db)
+        assert not db.scalar(select(Job).where(Job.type == "invoice_oa_sync"))
+    for tid in (a, b):
+        _tick(db_sessionmaker, tid, now, mock, kind="history")
+    assert mock.windows == []
+    assert admin.put(f"{url}/{a}", json={"paused": False}, headers=headers).status_code == 409
+    with db_sessionmaker.begin() as db:
+        db.get(InvoiceSyncState, a).history_start = None
+    resume = {"paused": False, "revision": view()["revision"]}
+    assert admin.put(f"{url}/{a}", json=resume, headers=headers).status_code == 422
+    resume["history_start"] = mock.old.isoformat()
+    result = admin.put(f"{url}/{a}", json=resume, headers=headers)
+    assert result.is_success, result.text
+    with db_sessionmaker() as db:
+        enqueue_due(db)
+        assert {j.payload["template_id"] for j in db.scalars(select(Job).where(Job.type == "invoice_oa_sync"))} == {str(a)}
+    for tid in (a, b):
+        _tick(db_sessionmaker, tid, now, mock, kind="history")
+    assert mock.windows and {w[0] for w in mock.windows} == {"MOCK_A"}
+    before = len(mock.windows)
+    stop = {"enabled": False, "confirmed": True, "revision": view()["revision"]}
+    monkeypatch.delenv("INVOICE_OA_ALLOWED_BASE_URLS")
+    assert admin.put(url + "/switch", json=stop, headers=headers).is_success
+    monkeypatch.setenv("INVOICE_OA_SYNC_APPROVED", "1")
+    assert not view()["live_allowed"] and all(t["paused"] for t in view()["templates"])
+    assert admin.put(url + "/switch", json=data, headers=headers).status_code == 409
+    assert _tick(db_sessionmaker, a, now, mock, kind="history")["code"] == "field_gate_closed"
+    assert len(mock.windows) == before
+    with db_sessionmaker() as db:
+        assert db.get(InvoiceSyncState, a).covered_from == mock.old
+        audits = db.scalars(select(AuditLog.detail).where(AuditLog.action == "invoice_oa_sync_switch")).all()
+        assert len(audits) == 2 and {e["enabled"] for e in audits} == {True, False}
+        assert all(secret not in str(audits) for secret in (BASE, "fixture-only", "mock-reader", "虚构甲"))
+
+
+def test_legacy_http_switch_does_not_infer_persistent_http_consent(world, actor, monkeypatch, db_sessionmaker):
+    base = BASE.replace("https://", "http://")
+    monkeypatch.setenv("INVOICE_OA_ALLOWED_BASE_URLS", base)
+    monkeypatch.setenv("INVOICE_OA_SYNC_APPROVED", "1")
+    with db_sessionmaker.begin() as db:
+        db.scalar(select(InvoiceOAConnection)).base_url = base
+    admin, csrf = actor("gate-http", "sys.invoice_oa")
+    url = "/api/v1/admin/invoice-oa"
+    assert not admin.get(url + "/config").json()["http_confirmed"]
+    view = admin.get(url + "/sync").json()
+    assert view["live_allowed"] and "旧版" in view["blocked_reason"]
+    headers = {"X-CSRF-Token": csrf}
+    body = {"enabled": False, "confirmed": True, "revision": view["revision"]}
+    paused = admin.put(url + "/sync/switch", json=body, headers=headers).json()
+    assert not paused["live_allowed"] and all(t["paused"] for t in paused["templates"])
+    body.update(enabled=True, revision=paused["revision"])
+    assert admin.put(url + "/sync/switch", json=body, headers=headers).status_code == 409
+    assert not admin.get(url + "/sync").json()["live_allowed"]
+
+
+def test_pause_waits_for_current_slice_and_blocks_stale_job(world, actor, monkeypatch, db_sessionmaker):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from sqlalchemy import text
+
+    (a, _), mock, now, _ = world
+    monkeypatch.setenv("INVOICE_OA_SYNC_APPROVED", "1")
+    admin, csrf = actor("gate-pause", "sys.invoice_oa")
+    url = "/api/v1/admin/invoice-oa/sync"
+    old = admin.get(url).json()
+    assert old["live_allowed"]
+    body = {"enabled": False, "confirmed": True, "revision": old["revision"]}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with db_sessionmaker.begin() as db:
+            # 与同步切片相同的共享锁。暂停必须等其释放，不能预先发出成功回执。
+            db.execute(text("SELECT pg_advisory_xact_lock_shared(1936289908, 3902)"))
+            future = pool.submit(admin.put, url + "/switch", json=body, headers={"X-CSRF-Token": csrf})
+            deadline = time.monotonic() + 8
+            waiting = text("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' "
+                           "AND classid=1936289908 AND objid=3902 AND NOT granted)")
+            while not db.scalar(waiting):
+                assert not future.done() and time.monotonic() < deadline
+                time.sleep(0.03)
+            assert not future.done()
+        assert future.result(timeout=8).is_success
+    assert _tick(db_sessionmaker, a, now, mock)["code"] == "field_gate_closed"
+    assert not mock.windows and not admin.get(url).json()["live_allowed"]
+
+
 def test_backfill_retry_isolation_overlap_and_order_risks(world, db_sessionmaker, monkeypatch):
     (a, b), mock, now, today = world
     monkeypatch.setenv("INVOICE_OA_SYNC_APPROVED", "1")  # 仅虚构工厂；不调用实际 OA

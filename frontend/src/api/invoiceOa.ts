@@ -16,6 +16,8 @@ interface Connection {
   enabled: boolean
 }
 export interface OaState {
+  http_confirmed: boolean
+  http_revision: string
   connection: (Connection & { password_set: boolean }) | null
   templates: OaTemplate[]
   field_defaults: Record<FieldKey, string>
@@ -23,6 +25,7 @@ export interface OaState {
 export interface OaConnectionDraft extends Connection {
   password?: string
   allow_http: boolean
+  save_http_revision?: string
 }
 export type OaAddressStatus = 'allowed' | 'not_allowed' | 'not_configured' | 'invalid_address' | 'invalid_allowlist'
 export interface OaAddressReceipt {
@@ -47,6 +50,8 @@ export const invoiceOa = {
   testConnection: (body: OaConnectionDraft) => http.post<{ ok: boolean }>(base + '/test-connection', body),
   addressStatus: (base_url: string) => http.post<OaAddressReceipt>(base + '/address-status', { base_url }),
   saveConnection: (body: OaConnectionDraft) => http.put<OaState>(base + '/connection', body),
+  revokeHttp: (expected_base_url: string, http_revision: string) =>
+    http.put<OaState>(base + '/revoke-http', { expected_base_url, http_revision }),
   saveSources: (expected_base_url: string, templates: OaTemplate[]) =>
     http.put<OaState>(base + '/sources', { expected_base_url, templates }),
   diagnoseWorkflow: (expected_base_url: string, allow_http: boolean, template: OaTemplate, sample: OaSample) =>
