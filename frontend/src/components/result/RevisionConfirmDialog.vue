@@ -110,7 +110,8 @@ async function save() {
     const out = await withOriginal(props.sessionId, props.originalFile, () => reportApi.generateRevisions(rid, payload))
     if (epoch !== version) return
     if (out.applied !== payload.items.length || out.skipped !== 0) throw new Error('公司服务器未完整应用本次选择，已阻止保存。')
-    phase.value = 'saving'; notice.value = { type: 'info', title: '公司服务器已生成，正在另存到本机…' }
+    phase.value = 'saving'; notice.value = { type: 'info', title: platform.isDesktop
+      ? '公司服务器已生成，正在选择保存位置…' : '公司服务器已生成，正在发起浏览器下载…' }
     const status = await saveBlob(out.blob, out.filename, true)
     if (epoch !== version) return
     if (status === 'saved') {
