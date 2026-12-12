@@ -1,6 +1,14 @@
 /* Synthetic relay page for an actual disposable Windows client; no app-side changes. */
 const ipc=window.__TAURI_INTERNALS__
-const send=(kind,data={})=>fetch('/fixture/report',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind,...data})})
+const send=(kind,data={})=>new Promise(resolve=>{
+  const u=new URL('/fixture/report',location.origin)
+  u.searchParams.set('event',JSON.stringify({kind,...data}))
+  const img=new Image()
+  const done=()=>resolve()
+  img.onload=done;img.onerror=done
+  img.src=u.href
+  setTimeout(done,750)
+})
 const sleep=(ms)=>new Promise(r=>setTimeout(r,ms))
 let consent=false
 async function watch(event,handler){
@@ -9,6 +17,7 @@ async function watch(event,handler){
 }
 async function main(){
   await ipc.invoke('desktop_frontend_ready')
+  await send('frontend-ready-ack')
   const info=await ipc.invoke('desktop_get_app_info')
   for(let i=0;i<60&&document.visibilityState!=='visible';i++) await sleep(100)
   if(document.visibilityState!=='visible')throw Error('fixture page was not visible')
@@ -44,4 +53,4 @@ async function main(){
   try { await ipc.invoke('desktop_install_update') }
   catch(e) { await send('install-error',{message:String(e).slice(0,200)}) }
 }
-main().catch(e=>{void send('driver-error',{message:String(e).slice(0,200)})})
+send('js-start',{bridge:typeof ipc?.invoke==='function'}).then(main).catch(e=>{void send('driver-error',{message:String(e).slice(0,200)})})

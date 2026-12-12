@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import parse_qs, urlsplit
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -23,34 +24,33 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "v392-signed-update"))
 from accept import BASE, NEW, Feed, load_ca_helper
 
 DRIVER = Path(__file__).with_name("driver.js").read_bytes()
-PAGE = b'<!doctype html><meta charset=utf-8><title>Synthetic update fixture</title><div id=app><p>Synthetic signed desktop update</p></div><script src="/fixture/driver.js" defer></script>'
+PAGE = (b'<!doctype html><meta charset=utf-8><title>Synthetic update fixture</title>'
+        b'<div id=app><p>Synthetic signed desktop update</p><img src="/fixture/parser"></div>'
+        b'<script>window.addEventListener("DOMContentLoaded",()=>{\n' + DRIVER + b'\n});</script>')
 EXE = "shangheng-si-desktop.exe"
 
 
 def attach_page(feed, events):
     class Handler(feed.server.RequestHandlerClass):
         def do_GET(handler):
-            if handler.path in ("/", "/fixture/driver.js"):
-                data, kind = (PAGE, "text/html") if handler.path == "/" else (DRIVER, "text/javascript")
-                handler.send_response(200)
-                handler.send_header("Content-Type", kind)
+            req = urlsplit(handler.path)
+            if req.path in ("/", "/fixture/parser", "/fixture/report"):
+                feed.calls.append(req.path)
+                if req.path == "/fixture/report":
+                    raw = parse_qs(req.query).get("event", [""])[0]
+                    if not raw or len(raw) >= 1024:
+                        return handler.send_error(400)
+                    events.append(json.loads(raw))
+                content = PAGE if req.path == "/" else b""
+                handler.send_response(200 if content else 204)
+                handler.send_header("Content-Type", "text/html" if content else "image/png")
                 handler.send_header("Cache-Control", "no-store")
-                handler.send_header("Content-Length", str(len(data)))
+                handler.send_header("Content-Length", str(len(content)))
                 handler.end_headers()
-                handler.wfile.write(data)
+                if content:
+                    handler.wfile.write(content)
                 return
             return super().do_GET()
-
-        def do_POST(handler):
-            if handler.path != "/fixture/report":
-                return handler.send_error(404)
-            length = int(handler.headers.get("Content-Length", "0"))
-            if not 0 < length < 1024:
-                return handler.send_error(400)
-            data = json.loads(handler.rfile.read(length))
-            events.append(data)
-            handler.send_response(204)
-            handler.end_headers()
     feed.server.RequestHandlerClass = Handler
 
 
