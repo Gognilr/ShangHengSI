@@ -27,6 +27,13 @@ export interface LedgerRow {
   orders?: number
   paid_date?: string | null
 }
+export interface QuickCheckResult {
+  reimbursement: LedgerRow['reimbursement']
+  number_hint: string | null
+  reason: string | null
+  covered_from: string | null
+  covered_to: string | null
+}
 export interface LedgerPage {
   items: LedgerRow[]
   coverage: import('./invoiceSync').FolderCoverage
@@ -44,6 +51,11 @@ export const sourceReasons: Record<string,string> = {
 const base = '/invoice-folder'
 export const PAGE_SIZE = 20
 export const folderApi = {
+  quickCheck: (file: File, extension: string, signal: AbortSignal) => {
+    const form = new FormData()
+    form.append('file', file, 'invoice.' + extension)
+    return http.postForm<QuickCheckResult>(base + '/quick-check', form, signal)
+  },
   ledger: (offset: number) => http.get<LedgerPage>(base + '/ledger', { offset, limit: PAGE_SIZE }),
   risks: (audit: boolean, status: 'open' | 'verified', offset: number) =>
     http.get<{items: FolderRisk[]}>(base + (audit ? '/audit/risks' : '/risks'), { status, offset, limit: PAGE_SIZE + 1 }),
