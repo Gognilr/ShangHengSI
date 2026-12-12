@@ -11,13 +11,13 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: c639ad8cdd57b0682af144af911e22a055eb15cc
+          ref: 8aaf9941b1af50b0571b9f29e858e7bc3965edc4
           fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24.14.1'
-      - run: test "$(git rev-parse HEAD)" = "c639ad8cdd57b0682af144af911e22a055eb15cc" && git diff HEAD^ --check
+      - run: test "$(git rev-parse HEAD)" = "8aaf9941b1af50b0571b9f29e858e7bc3965edc4" && git diff HEAD^ --check
       - run: npm --prefix frontend ci --include=dev
       - run: npm --prefix frontend run build
       - run: node --test frontend/tests/contract-draft-save.mjs
