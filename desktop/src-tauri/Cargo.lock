@@ -2814,7 +2814,7 @@ dependencies = [
 
 [[package]]
 name = "shangheng-si-desktop"
-version = "3.9.1"
+version = "3.9.3"
 dependencies = [
  "base64 0.22.1",
  "hex",
