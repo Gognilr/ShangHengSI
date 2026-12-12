@@ -1,7 +1,9 @@
 """回环 TLS + 临时 Ed25519 签发与上传。不会接触真实服务或使用企业密钥。"""
+import contextlib
 import hashlib
 import json
 import os
+import runpy
 import ssl
 import subprocess as sp
 import sys
@@ -19,7 +21,18 @@ DATA=b"synthetic staging fixture"
 SHA=hashlib.sha256(DATA).hexdigest()
 
 
+def receipt_sinks():
+    # 已经确认暂存后，即便 stdout 管道断开也能向 stderr 交付同一编号；双端均不可写不改结果。
+    report=runpy.run_path(str(ROOT/"scripts/submit_server_release.py"))["_stage_receipt"]
+    read,write=os.pipe();os.close(read)
+    with os.fdopen(write,"w",encoding="cp1252") as broken, tempfile.TemporaryFile("w+",encoding="cp1252") as backup:
+        with contextlib.redirect_stdout(broken),contextlib.redirect_stderr(backup): report(ID)
+        backup.seek(0); assert backup.read().startswith("STAGED "+ID+" NOT_DEPLOYED")
+        with contextlib.redirect_stdout(broken),contextlib.redirect_stderr(broken): report(ID)
+
+
 def main():
+    receipt_sinks()
     received=bytearray()
     calls=[]
     class Handler(BaseHTTPRequestHandler):
@@ -74,6 +87,7 @@ def main():
                 return sp.run([*cmd,sha],cwd=d,input=b"sample\n",capture_output=True,timeout=25)
             assert invoke("0"*64).returncode!=0 and not calls
             p=invoke(SHA);assert p.returncode==0 and bytes(received)==DATA,p.stderr[-250:]
+            assert ("STAGED "+ID+" NOT_DEPLOYED").encode() in p.stdout
             parts=calls.count(("PUT",PKG+"/"+ID+"/content"))
             p=invoke(SHA);assert p.returncode==0 and calls.count(("PUT",PKG+"/"+ID+"/content"))==parts
             assert calls.count(("POST","/api/v1/auth/logout"))==2

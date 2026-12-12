@@ -9,6 +9,7 @@ import hashlib
 import http.client
 import ipaddress
 import json
+import os
 import re
 import ssl
 import sys
@@ -99,6 +100,26 @@ def submit(api, stream, envelope, expected, size):
     return pid
 
 
+def _notice(stream, human, machine):
+    """交互终端使用中文；管道只写短 ASCII 行，不受 Windows 本地代码页影响。"""
+    try:
+        if stream.isatty():
+            print(human, file=stream, flush=True)
+            return True
+        line = (machine+"\n").encode("ascii")
+        return os.write(stream.fileno(), line) == len(line)
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _stage_receipt(pid):
+    # 到这里已经拿到服务端的最终暂存回执。显示故障不能把已收全变成失败或再次提交。
+    human = "已暂存（未执行）："+pid+"。请用同一账号进入系统运维核对，不要重复提交。"
+    machine = "STAGED "+pid+" NOT_DEPLOYED; inspect the original receipt; do not resubmit."
+    if not _notice(sys.stdout, human, machine):
+        _notice(sys.stderr, human, machine)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
@@ -119,13 +140,14 @@ def main():
             size=stream.seek(0,2)
             stream.seek(0)
             pid=submit(api,stream,envelope.decode("ascii"),args.approved_sha256,size)
-        print("已暂存（未执行）："+pid+"。请用同一账号进入系统运维核对。")
+        _stage_receipt(pid)
     finally:
         if api.headers:
             try:
                 api.call("POST",AUTH+"logout")
             except (OSError, ValueError, http.client.HTTPException):
-                print("未收到退出回执，请核对本次运维会话。", file=sys.stderr)
+                _notice(sys.stderr, "未收到退出回执，请核对本次运维会话。",
+                        "LOGOUT_UNCONFIRMED; check the operator session.")
             api.headers.clear()
 
 
