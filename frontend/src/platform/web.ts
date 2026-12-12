@@ -8,7 +8,7 @@ export const webPlatform: PlatformAdapter = {
     upload: async () => ({status: 'unbound'}),
     action: async () => ({status: 'unbound'}),
   },
-  invoiceFolder: { takeNotification: async () => null, onWake: () => () => {}, status: async () => null, bind: async () => null, pause: async () => null },
+  invoiceFolder: { ledger: async () => null, takeNotification: async () => null, onWake: () => () => {}, status: async () => null, bind: async () => null, pause: async () => null },
   deviceSession: {
     async bindAfterLogin() {
       return false
