@@ -1,0 +1,28 @@
+name: V392 review detail regression
+on:
+  push:
+    branches: [work/v392-review-detail-save-ci]
+permissions:
+  contents: read
+jobs:
+  review-detail:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: c639ad8cdd57b0682af144af911e22a055eb15cc
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.14.1'
+      - run: test "$(git rev-parse HEAD)" = "c639ad8cdd57b0682af144af911e22a055eb15cc" && git diff HEAD^ --check
+      - run: npm --prefix frontend ci --include=dev
+      - run: npm --prefix frontend run build
+      - run: node --test frontend/tests/contract-draft-save.mjs
+      - run: |
+          set -euxo pipefail
+          npm install --prefix "$RUNNER_TEMP/review-browser" --no-audit --no-fund --save-exact playwright-core@1.60.0
+          export NODE_PATH="$RUNNER_TEMP/review-browser/node_modules"
+          export CHROME_BIN="$(command -v google-chrome || command -v chromium)"
+          node --test frontend/tests/review-save-browser.cjs
