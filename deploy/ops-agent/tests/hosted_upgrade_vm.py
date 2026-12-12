@@ -214,6 +214,13 @@ def main():
         assert (PROJECT/"Caddyfile").read_bytes()==b"# synthetic fixed config\n"
         assert int(run(["sudo","stat","-c","%s",str(PROJECT/"backup/synthetic-preupgrade.sql")]))>0
         assert sql("SELECT count(*) FROM jobs WHERE status='done'")=="1"
+        # 只在本次临时 VM 新建独立空库，以同一份变更前样本实测恢复，不覆盖演练服务库。
+        sql("CREATE DATABASE fixture_restore")
+        dump=run(["sudo","cat",str(PROJECT/"backup/synthetic-preupgrade.sql")])
+        restored=COMPOSE+["exec","-T","db","psql","-X","-qAt","-v","ON_ERROR_STOP=1","-U","aireview","-d","fixture_restore"]
+        run(restored,stdin=dump+"\n")
+        assert run(restored+["-c","SELECT status FROM jobs"])=="done"
+        print("PASS identified synthetic pre-upgrade dump restored into a separate empty fixture database; sampled row verified",flush=True)
         assert ok(request)["state"]=="succeeded" and evidence()==after
         run(["sudo","systemctl","restart",UNIT])
         until(jid,"succeeded");assert evidence()==after
