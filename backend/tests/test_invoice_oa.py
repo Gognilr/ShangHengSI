@@ -219,7 +219,7 @@ def test_diagnostic_short_circuit_and_sanitized_evidence(mode, step, outcome, re
     assert (("GET", f"attachment/file/{FILE}") in replay.calls) == (step == "download")
     _no_sensitive(result.text + caplog.text)
 
-def test_split_connection_and_sources_persist_independently(replay, actor, db_sessionmaker):
+def test_split_connection_and_sources_persist_independently(replay, actor, files_dir, db_sessionmaker):
     admin = actor("oa_split_admin", "sys.invoice_oa")
     other = actor("oa_split_other", "sys.ops", "content.invoice_audit")
     combined = _config()
@@ -266,7 +266,7 @@ def test_split_connection_and_sources_persist_independently(replay, actor, db_se
         assert db.get(InvoiceSyncState, template_id).paused is True
 
 
-def test_address_preflight_and_http_reconfirmation_do_not_send_credentials(replay, actor, monkeypatch):
+def test_address_preflight_and_http_reconfirmation_do_not_send_credentials(replay, actor, files_dir, monkeypatch):
     admin = actor("oa_http_admin", "sys.invoice_oa")
     http_base = BASE.replace("https://", "http://")
     monkeypatch.delenv("INVOICE_OA_ALLOWED_BASE_URLS")
@@ -290,7 +290,7 @@ def test_address_preflight_and_http_reconfirmation_do_not_send_credentials(repla
     assert replay.calls == []
 
 
-def test_selected_source_empty_and_unmatched_samples_are_not_full_passes(replay, actor, db_sessionmaker):
+def test_selected_source_empty_and_unmatched_samples_are_not_full_passes(replay, actor, files_dir, db_sessionmaker):
     admin = actor("oa_sample_admin", "sys.invoice_oa")
     conf = _config()
     templates = conf.pop("templates")
