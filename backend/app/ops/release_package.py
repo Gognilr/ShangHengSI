@@ -191,6 +191,7 @@ class ReleaseInfo:
     reused_images: dict[str, tuple[str, str]]
     unpacked_bytes: int
     caddy_hashes: dict[str, str]
+    announcement: str | None = None
 
 
 def _images(src, version):
@@ -278,9 +279,9 @@ def _inspect(src):
     dirs = {"caddy","scripts","ops-agent","docs","images","model-manifests","licenses","licenses/models",
             "downloads","downloads/windows","downloads/desktop",
             *("licenses/models/"+n for n in ("asr","asr-vad","asr-seg","asr-punc","asr-spk","embedding","ocr","mt","ner"))}
-    root = version = base = None
+    root = version = base = announcement = None
     def member(path, directory, body):
-        nonlocal root, version, base
+        nonlocal root, version, base, announcement
         top, _, name = path.partition("/")
         if root is None:
             matched = ROOT.fullmatch(top)
@@ -294,7 +295,19 @@ def _inspect(src):
         image_tar = name == f"images/aireview-images-{version}.tar"
         _require(name and (name in REQUIRED or name in OPTIONAL or LIC.fullmatch(name) or DESKTOP.fullmatch(name)
                  or image_tar), "ARCHIVE_PATH")
-        if image_tar:
+        if name == "docs/运维说明.md":
+            head = body.read(min(body.left, 8192))
+            # 旧版运维手册没有标记。只读首行的有界文本，不解释 HTML、链接或命令。
+            prefix = b"<!-- shsi-release-note-v1 "
+            if head.startswith(prefix):
+                line, sep, _ = head.partition(b"\n")
+                _require(sep and line.endswith(b" -->"), "ARCHIVE_MANIFEST")
+                note = _json(line[len(prefix):-4])
+                _require(type(note) is dict and set(note) == {"version", "text"} and note["version"] == version
+                         and type(note["text"]) is str and 0 < len(note["text"]) <= 1600, "ARCHIVE_MANIFEST")
+                announcement = note["text"]
+            _pump(body)
+        elif image_tar:
             image_sets.append(_images(body, version))
         else:
             keep = name in ("VERSION","SHA256SUMS","images/images.txt","images/reuse.txt")
@@ -326,7 +339,7 @@ def _inspect(src):
     if built:
         _require(image_sets[0].keys() == built.keys() and all(
                  value in image_sets[0][name] for name,value in built.items()), "IMAGE_MANIFEST")
-    return ReleaseInfo(version, base, built, reused, unpacked, {k:hashes[k] for k in sorted(CADDY)})
+    return ReleaseInfo(version, base, built, reused, unpacked, {k:hashes[k] for k in sorted(CADDY)}, announcement)
 
 
 def verify_archive(source, signature: bytes, *, public_key_pem: bytes,

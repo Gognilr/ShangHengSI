@@ -111,7 +111,9 @@ def prepare(db,user,pid):
     backup=_proof_backup(db); ctx=_ctx()
     review,witness=_preconditions(db,info,ctx)
     meta={"job_id":uuid.uuid4().hex,"package_id":pid,"sha256":digest,"from_version":ctx["installed_version"],"to_version":info.version}
-    return _issue(user,"submit",meta,[vars(info),stamp,pin,backup,witness],review)
+    # 公告由已验签的同一 SHA 绑定，不进入授权令牌或审计。
+    manifest = {k:v for k,v in vars(info).items() if k != "announcement"}
+    return _issue(user,"submit",meta,[manifest,stamp,pin,backup,witness],review)
 
 
 def _decode(user,action,id_,token,version):

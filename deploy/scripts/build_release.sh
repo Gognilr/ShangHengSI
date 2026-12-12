@@ -198,6 +198,10 @@ cp "$repo/backend/app/ops/release_package.py" "$package/ops-agent/release_packag
 
 chmod +x "$package/scripts/"*.sh
 if [ -f "$repo/docs/ops/运维说明.md" ]; then cp "$repo/docs/ops/运维说明.md" "$package/docs/"; else info '警告：M8-04 运维说明尚未生成'; fi
+# 复用旧执行器已允许的运维手册；前缀是签名覆盖的本版纯文本公告，不增归档权限。
+if [ -f "$package/docs/运维说明.md" ]; then
+  "${py[@]}" "$(host_path "$ROOT/scripts/stamp_release_note.py")" "$version" "$(host_path "$repo/backend/app/auth/release_notes.json")" "$(host_path "$package/docs/运维说明.md")"
+fi
 printf '%s\n' "$version" > "$package/VERSION"
 if [ -n "$windows_release" ]; then stage_windows_packages "$windows_release" "$package/downloads/windows"; fi
 if [ -n "$desktop_release" ]; then stage_desktop_release "$desktop_release" "$package/downloads/desktop"; fi

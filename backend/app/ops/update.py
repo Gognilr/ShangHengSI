@@ -383,5 +383,7 @@ def preflight(db,pid,user_id):
     now=utcnow()
     checks=_checks(db,info,ctx,now)
     return {"package_id":pid,"version":info.version,"base_version":info.base_version,"sha256":digest,
+            "installed_version":ctx.get("installed_version") if _version(ctx.get("installed_version")) else None,
+            "announcement":info.announcement,
             "state":"blocked" if any(c["state"]=="blocked" for c in checks) else "manual_review",
             "remote_execution":False,"checks":checks,"checked_at":now}
