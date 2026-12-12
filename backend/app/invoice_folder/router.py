@@ -1,5 +1,6 @@
 """发票夹独立入站与授权证据接口。原文件只在受限内存中解析。"""
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
+from time import monotonic
 from typing import Literal
 from uuid import UUID
 
@@ -14,6 +15,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from app.db.base import utcnow
 from app.db.models import DeviceSession, InvoiceRiskEvent, User
 from app.db.session import get_db
+from app.invoice import intake
 from app.invoice_folder import device, ledger, service
 from app.invoice_folder.schemas import MAX_BYTES, MAX_FILES, Manifest, VerifyRequest
 from app.invoice_oa.state import folder_coverage
@@ -30,7 +32,8 @@ class _InMemory(MultiPartParser):
     spool_max_size = 0  # 0 禁止 SpooledTemporaryFile 按大小滚动到明文临时文件
 
 
-async def _read(request):
+async def _form(request, *, single=False):
+    limit = intake.MAX_FILE_BYTES if single else MAX_BYTES
     if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "multipart/form-data":
         raise AppError(422, "INVALID_UPLOAD", "请使用发票夹文件上传")
     exceeded = False
@@ -40,18 +43,24 @@ async def _read(request):
         total = 0
         async for chunk in request.stream():
             total += len(chunk)
-            if total > MAX_BYTES + 64 * 1024:
+            if total > limit + 64 * 1024:
                 exceeded = True
                 raise MultiPartException("limit")
             yield chunk
 
     try:
-        form = await _InMemory(request.headers, bounded(), max_files=MAX_FILES, max_fields=1,
-                               max_part_size=16 * 1024).parse()
+        return await _InMemory(request.headers, bounded(), max_files=1 if single else MAX_FILES,
+                              max_fields=0 if single else 1, max_part_size=16 * 1024).parse()
     except MultiPartException:
+        if exceeded and single:
+            raise AppError(413, "UPLOAD_TOO_LARGE", "单张发票不能超过 20 MB") from None
         if exceeded:
             raise AppError(413, "UPLOAD_TOO_LARGE", "每批文件合计不能超过 32 MB") from None
         raise AppError(422, "INVALID_UPLOAD", "文件上传或清单格式不正确") from None
+
+
+async def _read(request):
+    form = await _form(request)
     try:
         value = form.get("manifest")
         if not isinstance(value, str) or set(form) != {"manifest", "files"}:
@@ -68,6 +77,48 @@ async def _read(request):
         return manifest, [((f.filename or "").rpartition(".")[2].lower(), await f.read()) for f in uploads]
     finally:
         await form.close()
+
+
+# 只留进程内一分钟计数，不留文件名、内容、票号、命中结果或查询历史。
+_quota: dict[UUID, tuple[float, int]] = {}
+_quota_lock = Lock()
+
+
+def _check_quota(uid):
+    with _quota_lock:
+        now = monotonic()
+        for key in [key for key, (end, _) in _quota.items() if end <= now]:
+            del _quota[key]
+        end, count = _quota.get(uid, (now + 60, 0))
+        if count >= 10:
+            raise AppError(429, "QUICK_CHECK_LIMIT", "核验过于频繁，请稍后再试")
+        _quota[uid] = end, count + 1
+
+
+@router.post("/quick-check")
+async def quick_check(request: Request, response: Response, user: User = Depends(_folder),
+                      db: Session = Depends(get_db)):
+    _check_quota(user.id)
+    if not _slots.acquire(blocking=False):
+        raise AppError(429, "INVOICE_FOLDER_BUSY", "发票解析繁忙，请稍后重试")
+    try:
+        form = await _form(request, single=True)
+        try:
+            upload = form.get("file")
+            if not isinstance(upload, UploadFile) or not upload.size:
+                raise AppError(422, "INVALID_UPLOAD", "请选择一张发票")
+            ext = intake.EXTS.get((upload.filename or "").rpartition(".")[2].lower())
+            if not ext or ext == "zip":
+                raise AppError(422, "UNSUPPORTED_FILE", "请选择单张 PDF、XML、OFD、JPG 或 PNG 发票")
+            if upload.size > intake.MAX_FILE_BYTES:
+                raise AppError(413, "UPLOAD_TOO_LARGE", "单张发票不能超过 20 MB")
+            data = await upload.read()
+        finally:
+            await form.close()
+        response.headers["Cache-Control"] = "no-store"
+        return await run_in_threadpool(ledger.quick_check, db, ext, data)
+    finally:
+        _slots.release()
 
 
 @router.post("/ingest")

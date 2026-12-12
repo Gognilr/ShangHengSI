@@ -38,11 +38,11 @@ class FileResult:
 
 
 def recognize(name: str, ext: str, data: bytes, *, ocr_budget: int, source_id: str | None = None,
-              continue_ocr=None) -> FileResult:
+              continue_ocr=None, single=False) -> FileResult:
     if ext == "xml":
-        return _single(name, structured.read_xml(data), source_id)
+        return _single(name, structured.read_xml(data, single=single), source_id)
     if ext == "ofd":
-        return _single(name, structured.read_ofd(data), source_id)
+        return _single(name, structured.read_ofd(data, single=single), source_id)
     if ext == "pdf":
         return _read_pdf(name, data, ocr_budget, source_id, continue_ocr=continue_ocr)
     return _read_photo(name, data, ocr_budget, source_id)
