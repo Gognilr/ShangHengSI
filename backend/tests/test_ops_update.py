@@ -31,6 +31,8 @@ def package(version="3.9.1", docker_image=None):
     files = {p: DUMMY for p in (*CADDY, ".env.example", "docker-compose.yml", "models.yaml",
               "model-manifests/asr.sha256", "model-manifests/mt.sha256", *(f"scripts/{s}.sh" for s in
               ("lib", "install", "upgrade", "backup_now", "restore", "rotate_key")))}
+    import json
+    files["docs/运维说明.md"]=b"<!-- shsi-release-note-v1 "+json.dumps({"version":version,"text":"本版合成公告"}).encode()+b" -->\nmanual"
     files["VERSION"] = (version + "\n").encode("ascii")
     files["images/images.txt"] = b""
     reuse=NAMES
@@ -128,6 +130,7 @@ def test_real_offline_signer_chunk_resume_and_read_only_prerequisites(ops_user,s
     assert done.is_success and done.json()["state"]=="staged", done.text
     report,checks=checked(op,csrf,receipt)
     assert report["version"]=="3.9.1" and report["sha256"]==hashlib.sha256(data).hexdigest()
+    assert report["announcement"]=="本版合成公告" and report["installed_version"]=="3.9.0"
     for name in ("signature","archive","version","base_images","disk"):assert checks[name]["state"]=="pass", checks[name]
     for name in ("pve_snapshot","maintenance_window","recovery"):assert checks[name]["state"]=="manual"
     assert {"backup","caddy"}<=checks.keys()

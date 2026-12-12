@@ -1,0 +1,43 @@
+name: One-click signed release (synthetic)
+on:
+  push:
+    branches: [work/shang-oneclick-upgrade]
+    paths-ignore: ['docs/**']
+permissions: {contents: read}
+jobs:
+  staging-and-ui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@v4
+        with: {node-version: '24'}
+      - run: python3 deploy/validation/oneclick_staging_probe.py
+      - run: npm --prefix frontend ci --include=dev --no-audit --no-fund && npm --prefix frontend run build
+      - run: |
+          npm install --prefix "$RUNNER_TEMP/ui-only" --no-audit --no-fund --ignore-scripts playwright-core@1.62.1
+          CHROME_BIN="$(command -v google-chrome)" NODE_PATH="$RUNNER_TEMP/ui-only/node_modules" node --test frontend/tests/ops-release-job-browser.cjs frontend/tests/ops-update-browser.cjs
+  disposable-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: SHSI_SYNTHETIC_VM=1 /usr/bin/python3 deploy/ops-agent/tests/hosted_upgrade_vm.py
+  application:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          set -eu
+          # 本次只测签发/预检与授权；不打包、不使用 NER/向量模型。
+          sed '/^RUN cd models\//d' backend/Dockerfile > "$RUNNER_TEMP/ops-test.Dockerfile"
+          docker build --target test -f "$RUNNER_TEMP/ops-test.Dockerfile" -t oneclick-test backend
+          docker build -t oneclick-pgvector deploy/db
+          docker network create --internal oneclick-fixture
+          docker run -d --network oneclick-fixture --name fixture-db -e POSTGRES_PASSWORD=synthetic-only oneclick-pgvector
+          for i in $(seq 1 50); do docker exec fixture-db pg_isready -U postgres && break; sleep 1; done
+          docker run --rm --network oneclick-fixture -e TEST_DATABASE_URL=postgresql://postgres:synthetic-only@fixture-db:5432/postgres -v "$PWD:/srv" -w /srv/backend oneclick-test pytest -q tests/test_ops_update.py tests/test_ops_upgrade.py
