@@ -82,6 +82,15 @@ def test_one_complete_invoice_only(actor, templates, db_sessionmaker, monkeypatc
     assert _check(clerk, _xml().replace(NUMBER.encode(), SECOND.encode(), 1))["reason"] == "parse"
     ofd = _zip([("OFD.xml", b"<OFD/>"), ("one.xml", _xml()), ("two.xml", _xml(SECOND))])
     assert _check(clerk, ofd, "two.ofd")["reason"] == "parse"
+    def dual(number):
+        tags = b'<Tags><InvoiceNumber><ObjectRef>5</ObjectRef></InvoiceNumber></Tags>'
+        page = b'<TextObject ID="5"><TextCode>' + number.encode() + b'</TextCode></TextObject>'
+        return _zip([("OFD.xml", b"<OFD/>"), ("one.xml", _xml()), ("Tags.xml", tags), ("Page.xml", page)])
+
+    assert _check(clerk, dual(SECOND), "one.ofd")["reason"] == "parse"
+    assert _check(clerk, dual(NUMBER), "one.ofd")["reimbursement"] == "not_found"
+    mixed_date = _xml().replace(b"</IssueTime>", b"</IssueTime><IssueDate>2020-05-06</IssueDate>")
+    assert _check(clerk, mixed_date)["reason"] == "parse"
     partial = service._parse("xml", _xml(), 0)
     partial.failures.append((2, "fixture"))
     monkeypatch.setattr(service, "_parse", lambda *args, **kw: partial)

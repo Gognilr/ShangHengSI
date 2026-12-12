@@ -44,8 +44,8 @@ def recognize(name: str, ext: str, data: bytes, *, ocr_budget: int, source_id: s
     if ext == "ofd":
         return _single(name, structured.read_ofd(data, single=single), source_id)
     if ext == "pdf":
-        return _read_pdf(name, data, ocr_budget, source_id, continue_ocr=continue_ocr)
-    return _read_photo(name, data, ocr_budget, source_id)
+        return _read_pdf(name, data, ocr_budget, source_id, continue_ocr=continue_ocr, single=single)
+    return _read_photo(name, data, ocr_budget, source_id, single=single)
 
 
 def _single(name: str, got: Invoice | str, source_id: str | None) -> FileResult:
@@ -124,9 +124,9 @@ def _ocr_segs(img) -> list[Seg]:
 # ---------------------------------------------------------------- 一页 → 票
 
 def _page_invoices(name: str, segs: list[Seg], qrs, width: float, source: str,
-                   page: int, source_id: str | None, res: FileResult) -> None:
+                   page: int, source_id: str | None, res: FileResult, *, single=False) -> None:
     groups = layout.split_page(segs, width)
-    if groups is None:
+    if groups is None or (single and (len(groups) > 1 or len(qrs) > 1)):
         res.failures.append((page, MSG_MULTI))
         return
     for group, code in zip(groups, layout.assign_qr(groups, qrs)):
@@ -163,7 +163,7 @@ def _render(pdfium_doc, i: int, dpi: int):
         page.close()
 
 
-def _read_pdf(name: str, data: bytes, budget: int, source_id: str | None, *, continue_ocr=None) -> FileResult:
+def _read_pdf(name: str, data: bytes, budget: int, source_id: str | None, *, continue_ocr=None, single=False) -> FileResult:
     import pdfplumber
     import pypdfium2
     from pdfminer.pdfdocument import PDFPasswordIncorrect
@@ -202,7 +202,7 @@ def _read_pdf(name: str, data: bytes, budget: int, source_id: str | None, *, con
                         qrs = qr.decode(img, scale)
                         if qrs:
                             break
-                    _page_invoices(name, segs, qrs, float(page.width), "text", i + 1, source_id, res)
+                    _page_invoices(name, segs, qrs, float(page.width), "text", i + 1, source_id, res, single=single)
                     continue
                 if res.ocr_pages >= budget:
                     res.failures.append((i + 1, MSG_OCR_FULL))
@@ -213,7 +213,7 @@ def _read_pdf(name: str, data: bytes, budget: int, source_id: str | None, *, con
                 if not qrs:
                     big, k = _render(doc, i, QR_DPI[1])
                     qrs = qr.decode(big, k / scale)
-                _page_invoices(name, _ocr_segs(img), qrs, float(img.width), "scan", i + 1, source_id, res)
+                _page_invoices(name, _ocr_segs(img), qrs, float(img.width), "scan", i + 1, source_id, res, single=single)
         finally:
             doc.close()
     finally:
@@ -223,7 +223,7 @@ def _read_pdf(name: str, data: bytes, budget: int, source_id: str | None, *, con
     return res
 
 
-def _read_photo(name: str, data: bytes, budget: int, source_id: str | None) -> FileResult:
+def _read_photo(name: str, data: bytes, budget: int, source_id: str | None, *, single=False) -> FileResult:
     from PIL import Image
 
     from app.parsing.image import _open
@@ -240,7 +240,7 @@ def _read_photo(name: str, data: bytes, budget: int, source_id: str | None) -> F
         img = img.resize((max(1, math.floor(img.width * k)), max(1, math.floor(img.height * k))), Image.LANCZOS)
     img = straighten(img)
     res = FileResult(ocr_pages=1)
-    _page_invoices(name, _ocr_segs(img), qr.decode(img), float(img.width), "photo", 1, source_id, res)
+    _page_invoices(name, _ocr_segs(img), qr.decode(img), float(img.width), "photo", 1, source_id, res, single=single)
     if not res.invoices and not res.failures:
         res.failures.append((1, MSG_NOT_INVOICE))
     return res

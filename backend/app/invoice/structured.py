@@ -134,7 +134,9 @@ def _ambiguous(values):
             return True
         if len({"".join(v.split()) for name in names for v in values.get(name, []) if v.strip()}) > 1:
             return True
-    return False
+    dates = {re.sub(r"\D", "", v)[:8] for name in ("IssueTime", "IssueDate")
+             for v in values.get(name, []) if v.strip()}
+    return len(dates) > 1
 
 
 def _multiple_roots(roots):
@@ -145,7 +147,7 @@ def _multiple_roots(roots):
             name = _local(el)
             if name == "EInvoice":
                 count += 1
-            if name in FIELDS["number"] + FIELDS["code"] and not len(el):
+            if name in FIELDS["number"] + FIELDS["code"] + FIELDS["date"] and not len(el):
                 fields.setdefault(name, []).append(el.text or "")
     return count > 1 or _ambiguous(fields)
 
@@ -177,11 +179,16 @@ def read_ofd(data: bytes, *, single=False) -> Invoice | str:
         return MSG_OFD
     if single and _multiple_roots(docs.values()):
         return MSG_OFD
+    embedded = None
     for name, root in docs.items():
         if _local(root) == "EInvoice":
             inv = invoice_from_xml_root(root, "ofd")
-            if inv is not None:
+            if not single and inv is not None:
                 return inv
+            if single:
+                if inv is None:
+                    return MSG_OFD
+                embedded = inv
     # 文字对象：ID → 文字（页面与模板中的 TextObject 的 TextCode）
     texts: dict[str, str] = {}
     for root in docs.values():
@@ -198,7 +205,16 @@ def read_ofd(data: bytes, *, single=False) -> Invoice | str:
                 continue
             value = "".join(texts.get((c.text or "").strip(), "") for c in refs)
             values.setdefault(_local(el), []).append(value)
-    if not values or (single and _ambiguous(values)):
+    if single and _ambiguous(values):
+        return MSG_OFD
+    if embedded is not None:
+        # 有些 OFD 同时附 EInvoice 和标签。不能先取第一份有效 XML，漏掉另一张票。
+        tagged = _fill(Invoice(source="ofd"), values)
+        if any(getattr(tagged, k) and getattr(tagged, k) != getattr(embedded, k)
+               for k in ("number", "code", "date")):
+            return MSG_OFD
+        return embedded
+    if not values:
         return MSG_OFD
     inv = _fill(Invoice(source="ofd"), values)
     title = " ".join(texts.values())
