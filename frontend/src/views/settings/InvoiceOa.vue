@@ -91,6 +91,7 @@ function applyConnection(s: OaState) {
   syncRevision.value++
 }
 function applySources(s: OaState) {
+  if (state.value && s.http_revision !== state.value.http_revision) form.allow_http = false
   const previous = selectedSource.value?.template_code.trim()
   templates.value = []
   s.templates.forEach(add)
@@ -172,7 +173,8 @@ function connectionDraft(action: Action): OaConnectionDraft | null {
   if (isHttp.value && !form.allow_http) return fail('此 OA 仅通过 HTTP 访问时，请先确认受控内网的明文传输风险。')
   if (!reuse.value && !password.value) return fail('首次配置或更换地址、REST 账号、绑定人员时，请输入 REST 密码。')
   return { ...form, base_url: form.base_url.trim(), rest_username: form.rest_username.trim(), login_name: form.login_name.trim(),
-    allow_http: isHttp.value && form.allow_http, ...(password.value ? { password: password.value } : {}) }
+    allow_http: isHttp.value && form.allow_http, ...(isHttp.value ? { save_http_revision: state.value?.http_revision } : {}),
+    ...(password.value ? { password: password.value } : {}) }
 }
 function sourceDraft(t: TemplateDraft, action: Action): OaTemplate | null {
   const code = t.template_code.trim(), company = t.company.trim()
@@ -233,7 +235,6 @@ async function saveConnection() {
   if (!body) return
   busy.value = 'connection'
   try {
-    if (body.allow_http) body.save_http_revision = state.value.http_revision
     const result = await invoiceOa.saveConnection(body)
     if (!alive) return
     applyConnection(result)

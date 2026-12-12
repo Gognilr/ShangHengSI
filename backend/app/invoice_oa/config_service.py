@@ -147,6 +147,7 @@ def _templates(db, conn):
 
 
 def config_view(db: Session):
+    db.execute(text("SELECT pg_advisory_xact_lock_shared(1936289908, 3902)"))
     conn = _connection(db)
     templates = []
     for t in _templates(db, conn):
@@ -196,6 +197,7 @@ def _in_use(db, t):
 
 
 def test_connection(db, cfg: ConnectionDraft):
+    db.execute(text("SELECT pg_advisory_xact_lock_shared(1936289908, 3902)"))
     _, base, password = _connection_candidate(db, cfg)
     _verify_login(base, cfg, password)
     return {"ok": True}
@@ -339,6 +341,7 @@ def save_templates(db, user_id, cfg: SourceConfig):
 
 
 def diagnose(db, user_id, body: DiagnosticInput):
+    db.execute(text("SELECT pg_advisory_xact_lock_shared(1936289908, 3902)"))
     cfg = body.config
     _, base, password = _candidate(db, cfg)
     t = next((t for t in cfg.templates if t.template_code == body.template_code), None)

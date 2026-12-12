@@ -172,7 +172,7 @@ async function exercise(syncOnly) {
     assert.equal(sourceRequest.templates.length,1)
     assert.equal(requests.filter(x=>x.p===testUrl).length,1)
     await page.reload()
-    await consent.waitFor()
+    await consent.waitFor({state:'attached'})
     assert.equal(await consent.isChecked(),true)
     await tpl.getByRole('button',{name:'添加来源流程'}).click() // 乙公司草稿未完成
     const start = diag.getByPlaceholder('选择起始日'), end = diag.getByPlaceholder('选择结束日')
@@ -208,7 +208,7 @@ async function exercise(syncOnly) {
       await address.fill(fakeAddress)
       assert.equal(await consent.isChecked(),false)
       await page.reload()
-      await consent.waitFor()
+      await consent.waitFor({state:'attached'})
       assert.equal(await consent.isChecked(),true)
     }
     await conn.getByText('已获准在受控内网使用 HTTP',{exact:true}).click()
@@ -217,7 +217,7 @@ async function exercise(syncOnly) {
     await conn.getByText('已撤回 HTTP 确认并暂停后台同步。').waitFor()
     assert.deepEqual(Object.keys(requests.find(x=>x.p===prefix+'/revoke-http').payload).sort(),['expected_base_url','http_revision'])
     await page.reload()
-    await consent.waitFor()
+    await consent.waitFor({state:'attached'})
     assert.equal(await consent.isChecked(),false)
     await conn.getByText('已获准在受控内网使用 HTTP',{exact:true}).click()
     await runDiagnostic.click()

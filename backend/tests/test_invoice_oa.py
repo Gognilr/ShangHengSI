@@ -343,6 +343,7 @@ def test_scoped_http_approval_survives_normalization_and_revokes_without_oa(
     assert not view()["http_confirmed"]
     assert _request(admin, "POST", "/diagnose-workflow", sample).status_code == 409
     assert _request(admin, "PUT", "/connection", draft).status_code == 409  # 撤回前的旧页面
+    assert _request(admin, "POST", "/test-connection", draft).status_code == 409
     assert replay.calls == []
     with db_sessionmaker() as db:
         events = db.scalars(select(AuditLog.detail).where(AuditLog.action == "invoice_oa_http_grant")).all()

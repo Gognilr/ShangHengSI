@@ -195,6 +195,35 @@ def test_settings_gate_is_explicit_persistent_and_company_scoped(world, actor, m
         assert all(secret not in str(audits) for secret in (BASE, "fixture-only", "mock-reader", "虚构甲"))
 
 
+def test_pause_waits_for_current_slice_and_blocks_stale_job(world, actor, monkeypatch, db_sessionmaker):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from sqlalchemy import text
+
+    (a, _), mock, now, _ = world
+    monkeypatch.setenv("INVOICE_OA_SYNC_APPROVED", "1")
+    admin, csrf = actor("gate-pause", "sys.invoice_oa")
+    url = "/api/v1/admin/invoice-oa/sync"
+    old = admin.get(url).json()
+    assert old["live_allowed"]
+    body = {"enabled": False, "confirmed": True, "revision": old["revision"]}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with db_sessionmaker.begin() as db:
+            # 与同步切片相同的共享锁。暂停必须等其释放，不能预先发出成功回执。
+            db.execute(text("SELECT pg_advisory_xact_lock_shared(1936289908, 3902)"))
+            future = pool.submit(admin.put, url + "/switch", json=body, headers={"X-CSRF-Token": csrf})
+            deadline = time.monotonic() + 8
+            waiting = text("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' "
+                           "AND classid=1936289908 AND objid=3902 AND NOT granted)")
+            while not db.scalar(waiting):
+                assert not future.done() and time.monotonic() < deadline
+                time.sleep(0.03)
+            assert not future.done()
+        assert future.result(timeout=8).is_success
+    assert _tick(db_sessionmaker, a, now, mock)["code"] == "field_gate_closed"
+    assert not mock.windows and not admin.get(url).json()["live_allowed"]
+
+
 def test_backfill_retry_isolation_overlap_and_order_risks(world, db_sessionmaker, monkeypatch):
     (a, b), mock, now, today = world
     monkeypatch.setenv("INVOICE_OA_SYNC_APPROVED", "1")  # 仅虚构工厂；不调用实际 OA
