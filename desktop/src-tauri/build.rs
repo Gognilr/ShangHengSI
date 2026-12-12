@@ -34,6 +34,7 @@ const ALLOWED_COMMANDS: &[&str] = &[
     "desktop_binding_upload",
     "desktop_binding_action",
     "desktop_invoice_status",
+    "desktop_invoice_ledger",
     "desktop_invoice_bind",
     "desktop_invoice_pause",
     "desktop_invoice_take_notification",
