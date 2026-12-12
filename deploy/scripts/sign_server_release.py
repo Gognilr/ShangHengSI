@@ -28,6 +28,7 @@ def main():
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--key", type=Path, help="离线 Ed25519 PEM 私钥；已有签名不覆盖")
     g.add_argument("--verify-key", type=Path, help="独立可信来源的 Ed25519 PEM 公钥")
+    p.add_argument("--approved-sha256", help="仅签发独立审批记录中指定的归档摘要")
     args = p.parse_args()
     digest, size = hashlib.sha256(), 0
     with args.archive.open("rb") as stream:
@@ -39,6 +40,9 @@ def main():
     if not size:
         raise ValueError("空发布包")
     hexsum = digest.hexdigest()
+    if args.approved_sha256 is not None and (
+            not re.fullmatch("[0-9a-f]{64}", args.approved_sha256) or hexsum != args.approved_sha256):
+        raise ValueError("构建与批准的摘要不同")
     sidecar = Path(str(args.archive) + ".sig")
     key = args.key or args.verify_key
     inspect = ["openssl", "pkey", *(["-pubin"] if args.verify_key else []),
