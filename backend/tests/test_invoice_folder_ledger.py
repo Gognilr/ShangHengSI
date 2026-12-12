@@ -74,7 +74,19 @@ def test_folder_silent_baseline_and_later_payment_by_own_receipt(api, actor, tem
         assert not row["source_id"] and row["reason"] == reason and row["reimbursement"] == "unknown"
     other = actor("clerk_2", "use.invoice_folder")
     assert not _items(other[0].get(URL + "/ledger"))
-    assert actor("audit_only", "content.invoice_audit")[0].get(URL + "/ledger").status_code == 403
+    # 同根摘要和同一份清单也不能跨账号复用绑定。只获审计权限的设备不能查本人清单。
+    foreign, _ = _credentials(api, other)
+    own_binding = _register(api, foreign, [], root=b"inbox").json()["binding_id"]
+    assert api.post(DEVICE + "/ledger", headers={**foreign, "X-Invoice-Binding": binding},
+                    json=body).status_code == 409
+    missing, = _items(api.post(DEVICE + "/ledger", headers={**foreign, "X-Invoice-Binding": own_binding},
+                               json=body))
+    assert missing["reason"] == "unlinked" and missing["source_id"] is None
+    auditor = actor("audit_only", "content.invoice_audit")
+    assert auditor[0].get(URL + "/ledger").status_code == 403
+    weak, _ = _credentials(api, auditor)
+    assert api.post(DEVICE + "/ledger", headers={**weak, "X-Invoice-Binding": binding}, json=body).status_code == 403
+    assert api.post(DEVICE + "/ledger", headers=token, json=body).status_code == 409
     assert web[0].post(DEVICE + "/ledger", json=body).status_code in (401, 403)
     assert _register(api, token, [], root=b"new", previous_binding_id=binding).is_success
     assert lookup(body).status_code == 409
