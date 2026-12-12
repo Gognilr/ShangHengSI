@@ -36,6 +36,10 @@ test('授权明确、丢回执只查询、Caddy人工继续与恢复证据',asyn
    let body={items:[]}
    if(q==='/api/v1/auth/me')body={user:{id:'33000000-0000-4000-8000-000000000001',username:'operator',display_name:'虚构运维员',
       roles:[],permissions:['sys.ops'],must_change_password:false},alerts:[],csrf_token:'fixture-csrf',version:'3.9'}
+   else if(q==='/api/v1/auth/announcements/next')return route.fulfill({contentType:'application/json',body:'null'})
+   else if(q==='/api/v1/auth/notice')body={at:null,ip:null}
+   else if(q==='/api/v1/auth/release-notes')body={user_id:'33000000-0000-4000-8000-000000000001',server_version:'3.9.0',items:[],pending_version:null}
+   else if(q===api+'/windows-release'&&method==='GET')body={available:false,version:null}
    else if(q===api+'/status')body=status
    else if(q===packages&&method==='GET'){read++;body={items:item?[item]:[],chunk_bytes:32*1024**2,max_bytes:12*1024**3}}
    else if(q===packages+'/'+id+'/preflight'&&method==='POST'){preflight++;const blocked=desktop
