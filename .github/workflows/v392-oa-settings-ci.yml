@@ -1,0 +1,43 @@
+name: V392 OA connection settings
+on:
+  push:
+    branches: [work/v392-oa-connection-settings-ci]
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: 5c7635b71f84caffad5bbbf589711e49791cdad0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.14.1'
+      - run: |
+          test "$(git rev-parse HEAD)" = "5c7635b71f84caffad5bbbf589711e49791cdad0"
+          git diff --check ea7fcf6a95bd665773354209ed2cd371fad2b24a HEAD
+          npm --prefix frontend ci --include=dev --no-audit --no-fund
+          npm --prefix frontend run build
+      - run: |
+          npm install --prefix "$RUNNER_TEMP/ui-only" --no-audit --no-fund --ignore-scripts playwright-core@1.62.1
+          CHROME_BIN="$(command -v google-chrome)" NODE_PATH="$RUNNER_TEMP/ui-only/node_modules" node --test frontend/tests/invoice-oa-settings-browser.cjs
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: 5c7635b71f84caffad5bbbf589711e49791cdad0
+      - run: |
+          test "$(git rev-parse HEAD)" = "5c7635b71f84caffad5bbbf589711e49791cdad0"
+          sed '/^RUN cd models\//d' backend/Dockerfile > "$RUNNER_TEMP/oa-test.Dockerfile"
+          docker build --target test -f "$RUNNER_TEMP/oa-test.Dockerfile" -t oa-test backend
+          docker build -t oa-pgvector deploy/db
+          docker network create --internal oa-fixture-net
+          docker run -d --network oa-fixture-net --name oa-fixture-db -e POSTGRES_PASSWORD=synthetic-only oa-pgvector
+          for i in $(seq 1 50); do docker exec oa-fixture-db pg_isready -U postgres && break; sleep 1; done
+          docker run --rm --network oa-fixture-net -e TEST_DATABASE_URL=postgresql://postgres:synthetic-only@oa-fixture-db:5432/postgres -v "$PWD:/srv" -w /srv/backend oa-test pytest -q tests/test_invoice_oa.py tests/test_invoice_oa_sync.py
