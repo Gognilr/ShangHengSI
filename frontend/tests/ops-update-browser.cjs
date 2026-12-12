@@ -32,6 +32,8 @@ test('暂存、预检和 SSH 人工处理严格分开，不触发部署',async()
    let body={items:[]},http=200
    if(q==='/api/v1/auth/me')body={user:{id:'33000000-0000-4000-8000-000000000001',username:'operator',display_name:'虚构运维员',
       roles:[],permissions:['sys.ops'],must_change_password:false},alerts:[],csrf_token:'fixture-csrf',version:'3.9'}
+   else if(q===api+'/updates/capability')body={available:false}
+   else if(q===api+'/updates/jobs')body={items:[]}
    else if(q===api+'/status')body=status
    else if(q===packages&&method==='GET'){read++;body={items:item?[item]:[],chunk_bytes:32*1024**2,max_bytes:12*1024**3}}
    else if(q===packages&&method==='POST'){post++;assert.deepEqual(req.postDataJSON(),{signature:sig})
@@ -42,7 +44,7 @@ test('暂存、预检和 SSH 人工处理严格分开，不触发部署',async()
    else if(q===packages+'/'+id+'/preflight'&&method==='POST'){preflight++;const blocked=preflight===1
      const checks=['signature','archive','version','base_images','disk','backup','caddy','pve_snapshot','maintenance_window','recovery'].map((key,i)=>({
        id:key,state:i>=7?'manual':(blocked&&key==='disk'?'blocked':'pass'),code:key==='disk'&&blocked?'DISK_INSUFFICIENT':['SIGNATURE_VERIFIED','ARCHIVE_VERIFIED','VERSION_NEWER','BASE_IMAGES_VERIFIED','DISK_SUFFICIENT','BACKUP_VERIFIED','CADDY_UNCHANGED','PVE_SNAPSHOT_REQUIRED','WINDOW_CONFIRMATION_REQUIRED','SSH_RECOVERY_GUIDE'][i]}))
-     body={package_id:id,version:'3.9.1',base_version:'3.9.0',sha256:digest,state:blocked?'blocked':'manual_review',remote_execution:false,checks,checked_at:when}}
+     body={package_id:id,version:'3.9.1',base_version:'3.9.0',installed_version:'3.9.0',sha256:digest,state:blocked?'blocked':'manual_review',remote_execution:false,checks,checked_at:when}}
    else if(q===packages+'/'+id&&method==='DELETE'){assert.deepEqual(req.postDataJSON(),{confirm:true});deleted++;item=null;http=204}
    else if(q.startsWith(api+'/')&&q!==api+'/jobs'){unknown.push([method,q]);return route.abort()}
    return http===204?route.fulfill({status:204}):route.fulfill({status:http,contentType:'application/json',body:JSON.stringify(body)})
@@ -57,10 +59,9 @@ test('暂存、预检和 SSH 人工处理严格分开，不触发部署',async()
    await archive.setInputFiles({name:'fictional-release.tar.gz',mimeType:'application/gzip',buffer:payload})
    await signature.setInputFiles({name:'fictional-release.tar.gz.sig',mimeType:'text/plain',buffer:Buffer.from(sig)})
    assert.equal(post+parts+preflight,0);await button('暂存更新包').click()
-   await button('运行预检').waitFor();assert.equal(post,1);assert.equal(parts,1);assert.equal(preflight,0)
-   await button('运行预检').click()
+   // 同一包收全后自动预检，不提交执行。
    const report=p.getByText('预检有阻塞，不能进入部署',{exact:true});await report.waitFor();await report.scrollIntoViewIfNeeded();await shot(p,mode,'blocked')
-   assert.equal(preflight,1)
+   assert.equal(preflight,1);assert.equal(post,1);assert.equal(parts,1)
    await button('运行预检').click()
    for(let i=0;i<60&&preflight<2;i++)await p.waitForTimeout(50)
    const manual=p.getByText('技术预检已返回，仍须现场核对',{exact:true});await manual.waitFor();await manual.scrollIntoViewIfNeeded();await shot(p,mode,'manual-review')

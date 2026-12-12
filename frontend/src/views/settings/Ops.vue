@@ -245,11 +245,13 @@ const checkRows=computed(()=>Object.entries(checkNames).map(([id,label])=>{
   const known=c && Object.hasOwn(reasons,c.code) && ['pass','manual','blocked'].includes(c.state)
   return {id,label,state:known?c!.state:'blocked',reason:known?reasons[c!.code]:'未取得可核对的结论'}
 }))
-const manualOnly=computed(()=>report.value?.state==='manual_review' && report.value.remote_execution===false
-  && checkRows.value.every(r=>r.state!=='blocked') && checkRows.value.filter(r=>['signature','archive','version'].includes(r.id)).every(r=>r.state==='pass'))
-const caddyOnly=computed(()=>report.value?.state==='blocked' && checkRows.value.some(r=>r.id==='caddy'&&r.state==='blocked')
+const shapeKnown=computed(()=>report.value?.checks.length===Object.keys(checkNames).length && report.value.checks.every(c=>Object.hasOwn(checkNames,c.id)))
+const manualSteps=['pve_snapshot','maintenance_window','recovery']
+const manualOnly=computed(()=>shapeKnown.value && report.value?.state==='manual_review' && report.value.remote_execution===false
+  && checkRows.value.every(r=>r.state===(manualSteps.includes(r.id)?'manual':'pass')))
+const caddyOnly=computed(()=>shapeKnown.value && report.value?.remote_execution===false && report.value?.state==='blocked' && checkRows.value.some(r=>r.id==='caddy'&&r.state==='blocked')
   && report.value.checks.some(c=>c.id==='caddy'&&c.code==='CADDY_REVIEW_REQUIRED')
-  && checkRows.value.every(r=>r.id==='caddy' || (['pve_snapshot','maintenance_window','recovery'].includes(r.id) ? r.state==='manual' : r.state==='pass')))
+  && checkRows.value.every(r=>r.id==='caddy' || (manualSteps.includes(r.id) ? r.state==='manual' : r.state==='pass')))
 const onsite=[
   ['snapshot','已在 PVE 创建可回退快照，并记录其标识。'],
   ['backup','已核对最近备份、校验结果、对应密钥和恢复验证记录。'],
@@ -265,12 +267,15 @@ async function listReleases(){
   if(!scope.value || releaseBusy.value) return
   releaseOpen.value=true;releaseBusy.value='list';releaseError.value='';releaseNote.value='';listKnown.value=false;clearReport()
   const n=epoch
+  let sole:StagedRelease|undefined
   try {const list=await opsApi.packages();if(n!==epoch)return
     if(!Array.isArray(list.items)||!list.items.every(validRelease)||!Number.isSafeInteger(list.chunk_bytes)||list.chunk_bytes<=0||!Number.isSafeInteger(list.max_bytes)||list.max_bytes<=0) throw new Error('shape')
     objects.value=list.items;limits.value={chunk:Math.min(list.chunk_bytes,chunkLimit),max:Math.min(list.max_bytes,totalLimit)};listKnown.value=true
+    if(objects.value.length===1 && objects.value[0]?.state==='staged') sole=objects.value[0]
     if(resumeId.value && !objects.value.some(r=>r.id===resumeId.value && r.state==='uploading')) clearPicks()
   } catch{if(n===epoch){objects.value=[];releaseError.value='未取得可用暂存列表。请检查权限和连接后刷新。'}}
   finally{if(n===epoch)releaseBusy.value=''}
+  if(sole && n===epoch)await checkRelease(sole)
 }
 function pickRelease(event:Event, sig:boolean) {
   const file=(event.target as HTMLInputElement).files?.[0] ?? null
@@ -295,6 +300,7 @@ async function uploadRelease(){
   if(!archive.size || archive.size>limits.value.max){releaseError.value='归档为空或超过当前暂存上限。';return}
   if(resumeId.value && (!prev || prev.state!=='uploading' || prev.expected_bytes!==archive.size)){releaseError.value='所选归档大小与这次暂存记录不同。';return}
   const ctl=new AbortController();transfer=ctl;releaseBusy.value='upload';const done=platform.lifecycle.acquireBusyGuard('upload')
+  let staged:StagedRelease|undefined
   try{
     let row=prev
     if(!row){
@@ -320,9 +326,10 @@ async function uploadRelease(){
       row=ack;record(row)
     }
     if(row.state!=='staged')throw new Error('not staged')
-    clearPicks();releaseNote.value='公司服务器已收全此包。尚未预检，也没有执行升级。'
+    clearPicks();staged=row
   }catch(e){if(n===epoch){listKnown.value=false;releaseError.value=releaseProblem(e)+'请先刷新暂存列表，再决定是否续传。不会自动重试。'}}
   finally{done();if(n===epoch){releaseBusy.value='';transfer=undefined}}
+  if(staged && n===epoch)await checkRelease(staged)
 }
 async function checkRelease(r:StagedRelease){
   if(!scope.value||!listKnown.value||releaseBusy.value||r.state!=='staged')return
@@ -424,7 +431,7 @@ onBeforeUnmount(()=>{ ++epoch; releaseReset(); discard() })
         <p v-if="releaseNote" aria-live="polite">{{ releaseNote }}</p>
         <template v-if="listKnown">
           <h3>{{ resumeId ? '继续已有暂存' : '暂存新包' }}</h3>
-          <p class="muted">选择受信任发布来源的 .tar.gz 与配套 .sig；不上传任何密钥。上限 {{ bytes(limits.max) }}。此处不解压或运行更新包。</p>
+          <p class="muted">选择服务器包与 Ed25519 配套 .sig；不是 Windows 代码签名，不上传密钥。上限 {{ bytes(limits.max) }}。此处不解压或运行更新包。</p>
           <fieldset :key="inputKey" class="release-input" :disabled="!!releaseBusy">
             <legend class="sr-only">选择离线发布材料</legend>
             <label>离线发布包<input type="file" accept=".tar.gz,.tgz" aria-label="离线发布包" @change="pickRelease($event,false)"></label>
@@ -449,6 +456,8 @@ onBeforeUnmount(()=>{ ++epoch; releaseReset(); discard() })
         <p v-if="releaseBusy==='check'" role="status">正在核对签名、版本、归档内容与部署前置条件…</p>
         <div v-if="report" class="preflight">
           <SiNotice :type="manualOnly?'info':'warning'" :closable="false" :title="manualOnly?'技术预检已返回，仍须现场核对':caddyOnly?'Caddy 配置待核对，不能直接启动服务':'预检有阻塞，不能进入部署'" description="没有安装、重启或更改现有部署。预检不是发布授权。" />
+          <h3>服务器 {{ report.installed_version || '当前版本未核实' }} → {{ report.version || '目标版本未知' }}</h3>
+          <p class="release-announcement">{{ report.announcement || '此包未随附本版升级公告，请核对发布说明。' }}</p>
           <p>目标版本 {{ report.version || '未知' }} · 基础版本 {{ report.base_version || '未指定' }} · 检查于 {{ formatDateTime(report.checked_at) }}</p>
           <ul class="rows"><li v-for="c in checkRows" :key="c.id"><b>{{ c.label }}</b><SiBadge :tone="c.state==='pass'?'ok':c.state==='manual'?'neutral':'warn'">{{ c.state==='pass'?'已核对':c.state==='manual'?'现场核对':'阻塞' }}</SiBadge><span>{{ c.reason }}</span></li></ul>
           <h3>人工部署前必核对</h3>
@@ -521,7 +530,7 @@ dt {color:var(--si-ink-3);font:var(--si-font-caption)}dd {margin:5px 0 0;font:va
 fieldset {min-width:0;padding:0;margin:8px 0 16px;border:0}.check-row>div {flex:1;min-width:10em}.check-row input {accent-color:var(--si-brand)}
 .release-input {display:flex;align-items:flex-start;flex-wrap:wrap;gap:16px}.release-input label,.package-meta {display:grid;gap:4px}
 .package-meta {min-width:12em;flex:1}.package-meta span {color:var(--si-ink-3);font:var(--si-font-caption)}
-.preflight {margin:20px 0}details {margin:8px 0}summary {cursor:pointer;color:var(--si-brand)}
+.release-announcement {white-space:pre-line;overflow-wrap:anywhere}.preflight {margin:20px 0}details {margin:8px 0}summary {cursor:pointer;color:var(--si-brand)}
 .handoff {padding-inline-start:1.5em}.handoff li {margin:8px 0}.package-meta code {overflow-wrap:anywhere}
 .host-name {display:grid;gap:3px;flex:1;min-width:11em}.host-name span {font:var(--si-font-caption);color:var(--si-ink-3)}
 .ctrls {display:flex;align-items:center;flex-wrap:wrap;gap:6px}.receipt {padding:12px;margin-top:12px;background:var(--si-card-2);border:1px solid var(--si-hair);border-radius:var(--si-radius-md)}

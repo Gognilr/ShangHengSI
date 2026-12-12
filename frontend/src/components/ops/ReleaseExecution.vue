@@ -41,7 +41,7 @@ const canStart=computed(()=>shown.value&&known.value&&available.value&&props.rep
 const canResume=computed(()=>known.value&&available.value&&fresh.value&&receipt.value?.state==='manual_caddy'&&consent.value.length===rechecks.length&&!processing.value)
 const confirmations=():UpdateAssertions=>({snapshot_confirmed:true,window_confirmed:true,backup_confirmed:true,recovery_confirmed:true})
 const key='si.ops.release-job.'+props.owner // sessionStorage is origin-specific, only ID survives a reload.
-let alive=true, seq=0, readSeq=0, listSeq=0, round=0
+let attempted='', alive=true, seq=0, readSeq=0, listSeq=0, round=0
 let timer:ReturnType<typeof setTimeout>|undefined, expiry:ReturnType<typeof setTimeout>|undefined
 function clearPlan(){clearTimeout(expiry);preview.value=null;entered.value='';continuation.value=false}
 function close(v:boolean){if(!v&&!processing.value)clearPlan()}
@@ -69,6 +69,8 @@ async function list(){
     if(!alive||n!==listSeq)return
     if(typeof gate.available!=='boolean'||!Array.isArray(recent.items)||!recent.items.every(validJob))throw Error('unknown')
     available.value=gate.available;history.value=recent.items;known.value=true;error.value=''
+    const pending=recent.items.find(j=>!final(j))
+    if(!tracked.value&&pending)save(pending.job_id)
   }catch{if(alive&&n===listSeq)error.value='未取得受控执行能力或任务记录；不能发起升级。'}
   if(alive&&n===listSeq&&tracked.value)await read(tracked.value)
 }
@@ -85,7 +87,7 @@ async function prepare(resume:boolean){
     const p=resume?await opsApi.prepareContinuation(receipt.value!.job_id,confirmations()):await opsApi.prepareUpdate(expectedId,confirmations())
     if(!alive||n!==seq)return
     const ttl=Date.parse(p.expires_at)-Date.now()
-    if(!ident(p)||p.package_id!==expectedId||p.sha256!==expectedSha||typeof p.preview_token!=='string'||!p.preview_token||typeof p.caddy_review!=='boolean'||!Number.isFinite(ttl)||ttl<=0
+    if(!ident(p)||(!resume && p.from_version!==props.report?.installed_version)||p.package_id!==expectedId||p.sha256!==expectedSha||typeof p.preview_token!=='string'||!p.preview_token||typeof p.caddy_review!=='boolean'||!Number.isFinite(ttl)||ttl<=0
       ||(resume?(p.job_id!==receipt.value?.job_id||p.to_version!==receipt.value?.to_version||!fresh.value||receipt.value?.state!=='manual_caddy'||consent.value.length!==rechecks.length)
           :(p.to_version!==props.report?.version||props.report?.sha256!==expectedSha||!props.attested||!props.eligible)))throw Error('changed')
     preview.value=p;continuation.value=resume
@@ -126,7 +128,14 @@ async function getServiceLogs(){
 }
 function reconnect(){if(tracked.value&&!processing.value){round=0;void read(tracked.value)}}
 function visible(){if(!document.hidden)reconnect()}
-watch(()=>[props.report,props.eligible,props.attested],()=>{if(!continuation.value)clearPlan()})
+watch(()=>[props.report,props.eligible,props.attested],()=>{attempted='';if(!continuation.value)clearPlan()})
+watch(()=>props.open,open=>{if(open&&!processing.value)void list()})
+// 只自动签发短期预览令牌；没有逐项同意不准备，不替人填版本，不自动提交。
+watch(canStart,ready=>{
+  const r=props.report
+  if(!ready||!r?.installed_version||preview.value||attempted===r.package_id)return
+  attempted=r.package_id;void prepare(false)
+},{flush:'post'})
 onMounted(()=>{window.addEventListener('online',reconnect);document.addEventListener('visibilitychange',visible)
   try{const id=sessionStorage.getItem(key);if(uid(id)){save(id);void list()}}catch{/* Nothing tracked in this session. */}})
 onBeforeUnmount(()=>{alive=false;++seq;++readSeq;++listSeq;clearTimeout(timer);clearPlan();window.removeEventListener('online',reconnect);document.removeEventListener('visibilitychange',visible)})
@@ -137,8 +146,9 @@ onBeforeUnmount(()=>{alive=false;++seq;++readSeq;++listSeq;clearTimeout(timer);c
     <el-button v-if="open||shown" :disabled="processing" @click="list">{{ shown?'刷新升级能力与记录':'查看受控升级与任务' }}</el-button>
     <template v-if="shown">
       <p v-if="known&&!available">此实例未启用受控升级；仍可预检或按手册经 SSH 人工处理。</p>
-      <p v-if="known&&available&&!active">只有已预检的包和逐项现场确认可进入二次确认；准备不会执行部署。</p>
-      <el-button v-if="known&&available&&report&&eligible&&!active" :disabled="!canStart" @click="prepare(false)">准备受控升级</el-button>
+      <p v-if="known&&available&&!active">逐项核对现场条件后，系统会准备确认页。输入目标版本并确认前不会部署。</p>
+      <p v-if="processing&&!tracked" role="status">正在核对宿主与本次授权依据…</p>
+      <el-button v-if="known&&available&&report?.installed_version&&eligible&&attested&&!active&&!preview&&!processing" @click="prepare(false)">重新准备确认</el-button>
       <SiNotice v-if="error" type="warning" :closable="false" :title="error" />
       <div v-if="tracked" role="status" class="release-receipt">
         <h3>升级任务回执</h3>

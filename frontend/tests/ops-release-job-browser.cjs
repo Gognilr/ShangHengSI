@@ -41,7 +41,7 @@ test('授权明确、丢回执只查询、Caddy人工继续与恢复证据',asyn
    else if(q===packages+'/'+id+'/preflight'&&method==='POST'){preflight++;const blocked=desktop
      const checks=['signature','archive','version','base_images','disk','backup','caddy','pve_snapshot','maintenance_window','recovery'].map((key,i)=>({
        id:key,state:i>=7?'manual':(blocked&&key==='caddy'?'blocked':'pass'),code:key==='caddy'&&blocked?'CADDY_REVIEW_REQUIRED':['SIGNATURE_VERIFIED','ARCHIVE_VERIFIED','VERSION_NEWER','BASE_IMAGES_VERIFIED','DISK_SUFFICIENT','BACKUP_VERIFIED','CADDY_UNCHANGED','PVE_SNAPSHOT_REQUIRED','WINDOW_CONFIRMATION_REQUIRED','SSH_RECOVERY_GUIDE'][i]}))
-     body={package_id:id,version:target,base_version:'3.9.0',sha256:digest,state:blocked?'blocked':'manual_review',remote_execution:false,checks,checked_at:when}}
+     body={package_id:id,version:target,base_version:'3.9.0',installed_version:'3.9.0',announcement:'本版合成公告',sha256:digest,state:blocked?'blocked':'manual_review',remote_execution:false,checks,checked_at:when}}
    else if(q===api+'/updates/capability'&&method==='GET')body={available:gate}
    else if(q===api+'/updates/jobs'&&method==='GET')body={items:job?[job]:[]}
    else if(q===packages+'/'+id+'/prepare'&&method==='POST'){assert.deepEqual(req.postDataJSON(),asserted);prepared++;body=prep()}
@@ -58,14 +58,16 @@ test('授权明确、丢回执只查询、Caddy人工继续与恢复证据',asyn
    await p.goto(ORIGIN+'/settings/ops')
    await button('管理离线更新包').waitFor();assert.equal(read+preflight+executed+continued,0)
    await button('管理离线更新包').click()
-   await button('运行预检').click();await p.getByText(desktop?'Caddy 配置待核对，不能直接启动服务':'技术预检已返回，仍须现场核对',{exact:true}).waitFor()
-   await button('查看受控升级与任务').click();await p.getByText(/此实例未启用受控升级/).waitFor();assert.equal(await button('准备受控升级').count(),0)
-   gate=true;await button('刷新升级能力与记录').click();await button('准备受控升级').waitFor();assert.equal(await button('准备受控升级').isEnabled(),false)
+   await p.getByText(desktop?'Caddy 配置待核对，不能直接启动服务':'技术预检已返回，仍须现场核对',{exact:true}).waitFor()
+   await p.getByText('本版合成公告',{exact:true}).waitFor()
+   assert.equal(preflight,1);assert.equal(prepared+executed,0)
+   await p.getByText(/此实例未启用受控升级/).waitFor();assert.equal(await button('准备受控升级').count(),0)
+   gate=true;await button('刷新升级能力与记录').click();await p.getByText(/逐项核对现场条件后/).waitFor();assert.equal(prepared,0)
    for(const box of await p.locator('.preflight input[type=checkbox]').all())await box.check()
-   await button('准备受控升级').click();await p.getByRole('dialog').waitFor();assert.equal(prepared,1);await shot(p,mode,'typed-approval')
+   await p.getByRole('dialog').waitFor();assert.equal(prepared,1);await shot(p,mode,'typed-approval')
    await p.getByRole('textbox',{name:'目标版本号'}).fill('3.9.9');assert.equal(await button('确认提交升级').isEnabled(),false)
    await button('取消').click();await p.getByRole('dialog').waitFor({state:'hidden'});assert.equal(executed,0)
-   await button('准备受控升级').click();await p.getByRole('textbox',{name:'目标版本号'}).fill(target);await button('确认提交升级').click()
+   await button('重新准备确认').click();await p.getByRole('textbox',{name:'目标版本号'}).fill(target);await button('确认提交升级').click()
    await p.getByText('人工核对 Caddy 配置后，继续原任务',{exact:true}).waitFor();assert.equal(executed,1);assert.ok(queries>=1)
    await p.reload();await p.getByText('人工核对 Caddy 配置后，继续原任务',{exact:true}).waitFor()
    assert.equal(executed,1);assert.equal(continued,0);assert.equal(reprepared,0)

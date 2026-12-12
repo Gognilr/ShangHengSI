@@ -48,7 +48,7 @@ export interface StagedRelease {
 }
 export interface StagingList {items:StagedRelease[];chunk_bytes:number;max_bytes:number}
 export interface ReleaseCheck {id:string;state:'pass'|'manual'|'blocked';code:string}
-export interface ReleasePreflight {package_id:string;version:string;base_version:string|null;sha256:string;state:'manual_review'|'blocked';remote_execution:false;checks:ReleaseCheck[];checked_at:string}
+export interface ReleasePreflight {package_id:string;version:string;base_version:string|null;installed_version?:string|null;announcement?:string|null;sha256:string;state:'manual_review'|'blocked';remote_execution:false;checks:ReleaseCheck[];checked_at:string}
 export interface UpdateAssertions {snapshot_confirmed:true;window_confirmed:true;backup_confirmed:true;recovery_confirmed:true}
 export interface UpdateIdentity {job_id:string;package_id:string;from_version:string;to_version:string;sha256:string}
 export interface UpdatePreparation extends UpdateIdentity {expires_at:string;preview_token:string;caddy_review:boolean}
