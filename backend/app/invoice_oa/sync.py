@@ -12,6 +12,7 @@ from app.invoice_folder.service import refresh_oa_order
 from app.invoice_oa import mapper, state
 from app.invoice_oa.attachments import AttachmentRetry, process_attachment
 from app.invoice_oa.client import OAClient, OAError
+from app.invoice_oa import approval
 from app.invoice_oa.config_service import controlled_base, template_rules
 from app.security import crypto
 from app.security.errors import AppError
@@ -276,19 +277,25 @@ def run_template(db, template_id, *, now=None, client_factory=None, kind="auto")
     now = now or datetime.now(UTC)
     if now.tzinfo is None or kind not in ("auto", *_MODES):
         raise ValueError("invalid_sync_request")
-    if not state.live_allowed():
-        return _result("disabled", "field_gate_closed")
     # 范围是事务而非进程：多 worker 或多次排队仍只有一个 OA 下载在途。
     if not db.scalar(text("SELECT pg_try_advisory_xact_lock(1936289908, 3903)")) or not db.scalar(
             text("SELECT pg_try_advisory_xact_lock_shared(1936289908, 3902)")):
         db.rollback()
         return _result("deferred", "busy")
+    # 持有配置共享锁后再读总开关，保证暂停确认返回后，旧排队任务也不能越过开关。
+    if not state.live_allowed(db):
+        db.rollback()
+        return _result("disabled", "field_gate_closed")
     s = db.scalar(select(InvoiceSyncState).where(InvoiceSyncState.template_id == template_id).with_for_update())
     t = db.get(InvoiceOATemplate, template_id)
     c = db.get(InvoiceOAConnection, t.connection_id) if t else None
     if not (s and t and c and c.enabled and t.enabled and not s.paused and s.history_start):
         db.rollback()
         return _result("disabled", "not_configured")
+    if (c.base_url.startswith("http://") and approval.sync_record(db) is not None
+            and not approval.http_grant(db, c)[0]):
+        db.rollback()
+        return _result("disabled", "http_not_confirmed")
     mode = due_kind(s, now) if kind == "auto" else kind
     if mode is None or not _due(s, mode, now):
         db.rollback()

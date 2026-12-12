@@ -336,10 +336,8 @@ def run_worker(
               ("transcribe", transcribe_concurrency, ("transcribe",)),
               ("translate", 1, ("translate",)),
               ("maintenance", 1, ("backup", "retention", "law_embed", "law_sync", "template_embed")))
-    from app.invoice_oa.state import live_allowed as oa_sync_allowed
-    if oa_sync_allowed():
-        # 一个低优先级专线程，不占用备份、合同、标书或审批线程；未现场放行时不启动。
-        groups += (("invoice-oa", 1, ("invoice_oa_sync",)),)
+    # 专线程常驻，入队和执行前分别核对数据库开关；设置启停不要求重启 worker。
+    groups += (("invoice-oa", 1, ("invoice_oa_sync",)),)
     threads = []
     wakeup = _Wakeup()
     listener = None

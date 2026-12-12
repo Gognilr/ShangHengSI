@@ -102,7 +102,7 @@ def actor(make_user, db_sessionmaker, login):
 @pytest.fixture
 def templates(db_sessionmaker, files_dir, monkeypatch):  # noqa: F811
     # 只种本地数据，没有真实 OA、网络请求或真实凭据；仅在本用例中模拟已授权状态。
-    monkeypatch.setattr("app.invoice_oa.state.live_allowed", lambda: True)
+    monkeypatch.setattr("app.invoice_oa.state.live_allowed", lambda db: True)
     with db_sessionmaker.begin() as db:
         conn = InvoiceOAConnection(
             base_url="https://example.invalid", rest_username="fixture", login_name="fixture-reader",

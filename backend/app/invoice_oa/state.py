@@ -1,5 +1,4 @@
-"""每模板持久同步状态。现场出口批准属于部署配置，不能通过业务界面开启。"""
-import os
+"""后台调度由授权人员明确控制，部署侧独立限制目标地址，每家公司单独恢复。"""
 from datetime import date, datetime
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -12,14 +11,11 @@ from sqlalchemy.orm import Session
 from app.audit import service as audit
 from app.db.base import utcnow
 from app.db.models import InvoiceOAConnection, InvoiceOATemplate, InvoiceOAOrder, InvoiceOAAttachment, InvoiceSyncState
+from app.invoice_oa import approval, config_service
+from app.invoice_oa.approval import live_allowed
 from app.security.errors import AppError, NotFoundError
 
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
-
-
-def live_allowed() -> bool:
-    """即使模板已启用，未在已验收的部署单独放行时也绝不下载。"""
-    return os.environ.get("INVOICE_OA_SYNC_APPROVED") == "1"
 
 
 def ocr_allowed(state: InvoiceSyncState, now: datetime) -> bool:
@@ -45,6 +41,7 @@ def get_state(db: Session, template_id: UUID, *, lock: bool = False) -> InvoiceS
 
 class SyncControl(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    revision: str | None = Field(default=None, min_length=64, max_length=64)
     history_start: date | None = None
     paused: bool | None = Field(default=None, strict=True)
     ocr_start_hour: int | None = Field(default=None, ge=0, le=23, strict=True)
@@ -74,7 +71,54 @@ def _open_attachment_counts(db, ids):
     ).all())
 
 
+class SyncSwitch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = Field(strict=True)
+    confirmed: bool = Field(strict=True)
+    revision: str = Field(min_length=64, max_length=64)
+
+
+def _switch_view(db, rows):
+    conn = config_service._connection(db)
+    grant, http_revision = approval.http_grant(db, conn)
+    record = approval.sync_record(db)
+    allowed = approval.enabled(record)
+    block = None
+    if not conn or not conn.enabled or not conn.rest_password_enc:
+        block = "请先保存并启用上方的 OA 服务器连接。"
+    elif config_service.address_status(conn.base_url)["status"] != "allowed":
+        block = "已保存的 OA 地址未在服务器放行，请核对连接区的地址许可。"
+    elif conn.base_url.startswith("http://") and not grant:
+        block = "请在连接区勾选并保存此地址的内网 HTTP 传输确认。"
+    elif not any(t.enabled for t, _, _ in rows):
+        block = "请先启用并保存至少一个 OA 来源流程。"
+    # 确认针对这一次看到的连接、映射和起始日期。旧页面不能恢复新一轮已暂停的调度。
+    revision = approval.digest(record, allowed, http_revision,
+                               (conn.id, conn.base_url, conn.enabled, conn.rest_username, conn.login_name,
+                                conn.rest_password_enc.hex()) if conn else None,
+                               [(t.id, t.company, t.template_code, t.field_map, t.enabled,
+                                 s.history_start if s else None, s.paused if s else True)
+                                for t, _, s in rows])
+    return {"live_allowed": allowed, "revision": revision, "blocked_reason": block}
+
+
+def switch_sync(db, body: SyncSwitch, user_id: UUID):
+    config_service._config_lock(db)
+    if not body.confirmed:
+        raise AppError(422, "OA_SYNC_CONFIRM", "请明确确认本次后台同步操作")
+    view = _switch_view(db, _rows(db))
+    approval.check_revision(body.revision, view["revision"])
+    if body.enabled == view["live_allowed"]:
+        raise AppError(409, "OA_APPROVAL_CHANGED", "后台同步状态已变更，请刷新后核对")
+    if body.enabled and view["blocked_reason"]:
+        raise AppError(409, "OA_SYNC_NOT_READY", view["blocked_reason"])
+    approval.switch(db, body.enabled, user_id)
+    db.commit()
+    return admin_view(db)
+
+
 def admin_view(db: Session) -> dict:
+    db.execute(text("SELECT pg_advisory_xact_lock_shared(1936289908, 3902)"))
     rows = _rows(db)
     counts = _open_attachment_counts(db, [template.id for template, _, _ in rows])
     items = []
@@ -88,7 +132,7 @@ def admin_view(db: Session) -> dict:
             "failure_count": len(state.failures or []) + counts.get(template.id, 0) if state else counts.get(template.id, 0),
             "ocr_start_hour": state.ocr_start_hour if state else None, "ocr_end_hour": state.ocr_end_hour if state else None,
         })
-    return {"live_allowed": live_allowed(), "templates": items}
+    return {**_switch_view(db, rows), "templates": items}
 
 
 def control(db: Session, template_id: UUID, changes: SyncControl, user_id: UUID):
@@ -97,9 +141,15 @@ def control(db: Session, template_id: UUID, changes: SyncControl, user_id: UUID)
     template = db.get(InvoiceOATemplate, template_id)
     if template is None:
         raise NotFoundError()
-    fields = changes.model_fields_set
+    fields = changes.model_fields_set - {"revision"}
     if not fields:
         raise AppError(422, "OA_SYNC_EMPTY_CONTROL", "没有需要修改的同步设置")
+    if changes.paused is False or changes.revision is not None:
+        view = _switch_view(db, _rows(db))
+        if changes.revision is not None or approval.sync_record(db) is not None:
+            approval.check_revision(changes.revision, view["revision"])
+        if changes.paused is False and view["blocked_reason"]:
+            raise AppError(409, "OA_SYNC_NOT_READY", view["blocked_reason"])
     state = get_state(db, template_id, lock=True)
     if "history_start" in fields and state.history_start != changes.history_start:
         if state.covered_from or state.window_cursor or state.next_retry_at or state.failures:
@@ -116,8 +166,8 @@ def control(db: Session, template_id: UUID, changes: SyncControl, user_id: UUID)
     if "paused" in fields:
         if changes.paused is None:
             raise AppError(422, "OA_SYNC_INVALID_PAUSE", "请选择暂停或继续")
-        if not changes.paused and not live_allowed():
-            raise AppError(409, "OA_SYNC_NOT_APPROVED", "服务器尚未放行 OA 同步，不能继续")
+        if not changes.paused and not live_allowed(db):
+            raise AppError(409, "OA_SYNC_NOT_APPROVED", "请先在设置中启用后台同步")
         if not changes.paused and (not template.enabled or not db.get(InvoiceOAConnection, template.connection_id).enabled):
             raise AppError(409, "OA_SYNC_TEMPLATE_DISABLED", "请先启用连接和模板")
         if not changes.paused and any(f.get("blocked") for f in state.failures):
@@ -147,7 +197,7 @@ def folder_coverage(db: Session) -> dict:
         start = end = None
     # 对两家共同覆盖而言应取较早的最近成功值，而不是某个模板的最新重试时间。
     last = min(s.last_success_at for s in states) if full and all(s.last_success_at for s in states) else None
-    allowed = live_allowed()
+    allowed = live_allowed(db)
     return {"live_allowed": allowed, "ready": bool(allowed and full and start and last and summary["complete"]
                                                   and all(not s.paused and s.history_start for s in states)),
             "covered_from": start, "covered_to": end, "last_success_at": last,

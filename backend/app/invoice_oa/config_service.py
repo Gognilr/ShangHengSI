@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.audit import service as audit
 from app.db.models import InvoiceOAConnection, InvoiceOATemplate, InvoiceOAOrder, InvoiceSyncState
-from app.invoice_oa import mapper
+from app.invoice_oa import approval, mapper
 from app.invoice_oa.client import OAClient, OAError, validate_base_url
 from app.security import crypto
 from app.security.errors import AppError
@@ -38,7 +38,15 @@ class ConnectionDraft(BaseModel):
     login_name: Label
     password: SecretStr | None = Field(default=None, max_length=1024)
     enabled: bool = False
-    allow_http: bool = False
+    allow_http: bool = Field(default=False, strict=True)
+    # 老客户端的 allow_http 只代表本次同意，不得推断为持久确认。
+    save_http_revision: str | None = Field(default=None, min_length=64, max_length=64)
+
+
+class RevokeHttp(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_base_url: str = Field(min_length=1, max_length=512)
+    http_revision: str = Field(min_length=64, max_length=64)
 
 
 class ConnectionConfig(ConnectionDraft):
@@ -59,7 +67,7 @@ class SourceConfig(BaseModel):
 class WorkflowDiagnosticInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_base_url: str = Field(min_length=1, max_length=512)
-    allow_http: bool = False
+    allow_http: bool = Field(default=False, strict=True)
     template: TemplateConfig
     start: date
     end: date
@@ -145,7 +153,9 @@ def config_view(db: Session):
         fields, paid, unconfirmed = template_rules(t)
         templates.append({"template_code": t.template_code, "company": t.company, "enabled": t.enabled,
                           "field_map": fields, "paid_values": paid, "unconfirmed_values": unconfirmed})
-    return {"connection": {"base_url": conn.base_url, "rest_username": conn.rest_username,
+    approved, revision = approval.http_grant(db, conn)
+    return {"http_revision": revision, "http_confirmed": approved,
+            "connection": {"base_url": conn.base_url, "rest_username": conn.rest_username,
                            "login_name": conn.login_name, "password_set": bool(conn.rest_password_enc),
                            "enabled": conn.enabled} if conn else None,
             "templates": templates, "field_defaults": dict(mapper.DEFAULT_FIELDS)}
@@ -170,6 +180,8 @@ def _connection_candidate(db, cfg):
         raise AppError(422, "OA_CONFIG_INVALID", "登录名不能含控制字符")
     base = controlled_base(cfg.base_url, cfg.allow_http)
     conn = _connection(db)
+    if cfg.save_http_revision is not None:
+        approval.check_revision(cfg.save_http_revision, approval.http_grant(db, conn)[1])
     password = cfg.password.get_secret_value() if cfg.password is not None else ""
     if not password:
         if not conn or (base, cfg.rest_username, cfg.login_name) != (conn.base_url, conn.rest_username, conn.login_name):
@@ -210,21 +222,29 @@ def _check_template_changes(db, conn, base, old, requested):
             raise AppError(409, "OA_TEMPLATE_IN_USE", "已有同步记录的流程不能移除、更换来源或公司；可先停用")
 
 
-def _write_connection(db, conn, cfg, base, password):
+def _write_connection(db, conn, cfg, base, password, user_id):
+    moved = conn is not None and conn.base_url != base
+    changed = conn is not None and (moved or cfg.rest_username != conn.rest_username
+                                    or cfg.login_name != conn.login_name
+                                    or bool(cfg.password and cfg.password.get_secret_value()))
     if conn is None:
         conn = InvoiceOAConnection(adapter="seeyon")
         db.add(conn)
     conn.base_url, conn.rest_username, conn.login_name = base, cfg.rest_username, cfg.login_name
     if cfg.password and cfg.password.get_secret_value():
         conn.rest_password_enc = crypto.encrypt_text(password)
-    if conn.id is not None and cfg.enabled and not conn.enabled:
-        # 曾经停用的连接不能因为此次保存而恢复历史任务。
+    if conn.id is not None and (changed or (cfg.enabled and not conn.enabled)):
+        # 更换身份和恢复连接不自动恢复旧的同步任务。
         for t in _templates(db, conn):
             sync = db.get(InvoiceSyncState, t.id)
             if sync is not None:
                 sync.paused = True
     conn.enabled = cfg.enabled
     db.flush()
+    if cfg.save_http_revision is not None and base.startswith("http://") and cfg.allow_http:
+        approval.set_http(db, conn, True, user_id)
+    elif moved:
+        approval.set_http(db, conn, False, user_id)
     return conn
 
 
@@ -261,7 +281,7 @@ def save_config(db, user_id, cfg: ConnectionConfig):
     requested = {t.template_code: t for t in cfg.templates}
     _check_template_changes(db, conn, base, old, requested)
     _verify_login(base, cfg, password)
-    conn = _write_connection(db, conn, cfg, base, password)
+    conn = _write_connection(db, conn, cfg, base, password, user_id)
     _write_templates(db, conn, old, requested)
     audit.record(db, "invoice_oa_config", user_id=user_id, detail={"templates": len(requested), "enabled": cfg.enabled})
     db.commit()
@@ -269,13 +289,13 @@ def save_config(db, user_id, cfg: ConnectionConfig):
 
 
 def save_connection(db, user_id, cfg: ConnectionDraft):
-    """允许零流程；仅核验并写入连接，不触碰流程与同步状态。"""
+    """允许零流程；仅核验连接，变更身份后须重新确认恢复同步。"""
     _config_lock(db)
     conn, base, password = _connection_candidate(db, cfg)
     if conn is not None and base != conn.base_url and any(_in_use(db, t) for t in _templates(db, conn)):
         raise AppError(409, "OA_TEMPLATE_IN_USE", "已有同步记录的流程不能更换来源")
     _verify_login(base, cfg, password)
-    _write_connection(db, conn, cfg, base, password)
+    _write_connection(db, conn, cfg, base, password, user_id)
     audit.record(db, "invoice_oa_config", user_id=user_id, detail={"scope": "connection", "enabled": cfg.enabled})
     db.commit()
     return config_view(db)
@@ -288,6 +308,20 @@ def _saved_connection(db, expected_base_url):
     if c.base_url != expected_base_url:
         raise AppError(409, "OA_CONNECTION_CHANGED", "OA 服务器连接已更换，请重新读取配置后再操作")
     return c
+
+
+def revoke_http(db, user_id, body: RevokeHttp):
+    """撤回不以地址仍获放行或 OA 可达为条件，不验连、不解密密码。"""
+    _config_lock(db)
+    conn = _saved_connection(db, body.expected_base_url)
+    approved, revision = approval.http_grant(db, conn)
+    approval.check_revision(body.http_revision, revision)
+    if not approved:
+        raise AppError(409, "OA_APPROVAL_CHANGED", "当前连接未确认明文传输，请刷新后核对")
+    approval.set_http(db, conn, False, user_id)
+    approval.switch(db, False, user_id)
+    db.commit()
+    return config_view(db)
 
 
 def save_templates(db, user_id, cfg: SourceConfig):
@@ -316,8 +350,11 @@ def diagnose(db, user_id, body: DiagnosticInput):
 def diagnose_workflow(db, user_id, body: WorkflowDiagnosticInput):
     """使用已保存连接；仅载入本次选中的来源配置，不读其他表单草稿。"""
     _validate_templates([body.template])
+    db.execute(text("SELECT pg_advisory_xact_lock_shared(1936289908, 3902)"))
     conn = _saved_connection(db, body.expected_base_url)
     base = controlled_base(conn.base_url, body.allow_http)
+    if base.startswith("http://") and not approval.http_grant(db, conn)[0]:
+        raise AppError(409, "OA_HTTP_NOT_CONFIRMED", "请在连接区保存当前地址的明文传输确认")
     password = crypto.decrypt_text(conn.rest_password_enc)
     return _diagnose(db, user_id, body, body.template, conn, base, password, body.allow_http)
 

@@ -134,6 +134,67 @@ def _tick(factory, template_id, clock, mock, **kwargs):
         return sync.run_template(db, template_id, now=clock, client_factory=mock.factory, **kwargs)
 
 
+def test_settings_gate_is_explicit_persistent_and_company_scoped(world, actor, monkeypatch, db_sessionmaker):
+    from app.db.models import AuditLog, Job
+    from app.invoice_oa.job import enqueue_due
+
+    (a, b), mock, now, _ = world
+    monkeypatch.delenv("INVOICE_OA_SYNC_APPROVED", raising=False)
+    admin, csrf = actor("gate-admin", "sys.invoice_oa")
+    other, token = actor("gate-other", "sys.ops", "use.invoice_folder")
+    url = "/api/v1/admin/invoice-oa/sync"
+    headers = {"X-CSRF-Token": csrf}
+    view = lambda: admin.get(url).json()
+    initial = view()
+    assert not initial["live_allowed"] and initial["blocked_reason"] is None
+    data = {"enabled": True, "confirmed": True, "revision": initial["revision"]}
+    assert other.put(url + "/switch", json=data, headers={"X-CSRF-Token": token}).status_code == 403
+    assert admin.put(url + "/switch", json=data).status_code == 403
+    assert admin.put(url + "/switch", json={**data, "confirmed": False}, headers=headers).status_code == 422
+    monkeypatch.delenv("INVOICE_OA_ALLOWED_BASE_URLS")
+    assert admin.put(url + "/switch", json=data, headers=headers).status_code == 409
+    monkeypatch.setenv("INVOICE_OA_ALLOWED_BASE_URLS", BASE)
+    assert _tick(db_sessionmaker, a, now, mock)["code"] == "field_gate_closed"
+    enabled = admin.put(url + "/switch", json=data, headers=headers)
+    assert enabled.is_success and enabled.json()["live_allowed"]
+    assert enabled.json() == view() and all(t["paused"] for t in view()["templates"])
+    assert other.get("/api/v1/invoice-folder/coverage").json()["live_allowed"]
+    with db_sessionmaker() as db:
+        enqueue_due(db)
+        assert not db.scalar(select(Job).where(Job.type == "invoice_oa_sync"))
+    for tid in (a, b):
+        _tick(db_sessionmaker, tid, now, mock, kind="history")
+    assert mock.windows == []
+    assert admin.put(f"{url}/{a}", json={"paused": False}, headers=headers).status_code == 409
+    with db_sessionmaker.begin() as db:
+        db.get(InvoiceSyncState, a).history_start = None
+    resume = {"paused": False, "revision": view()["revision"]}
+    assert admin.put(f"{url}/{a}", json=resume, headers=headers).status_code == 422
+    resume["history_start"] = mock.old.isoformat()
+    result = admin.put(f"{url}/{a}", json=resume, headers=headers)
+    assert result.is_success, result.text
+    with db_sessionmaker() as db:
+        enqueue_due(db)
+        assert {j.payload["template_id"] for j in db.scalars(select(Job).where(Job.type == "invoice_oa_sync"))} == {str(a)}
+    for tid in (a, b):
+        _tick(db_sessionmaker, tid, now, mock, kind="history")
+    assert mock.windows and {w[0] for w in mock.windows} == {"MOCK_A"}
+    before = len(mock.windows)
+    stop = {"enabled": False, "confirmed": True, "revision": view()["revision"]}
+    monkeypatch.delenv("INVOICE_OA_ALLOWED_BASE_URLS")
+    assert admin.put(url + "/switch", json=stop, headers=headers).is_success
+    monkeypatch.setenv("INVOICE_OA_SYNC_APPROVED", "1")
+    assert not view()["live_allowed"] and all(t["paused"] for t in view()["templates"])
+    assert admin.put(url + "/switch", json=data, headers=headers).status_code == 409
+    assert _tick(db_sessionmaker, a, now, mock, kind="history")["code"] == "field_gate_closed"
+    assert len(mock.windows) == before
+    with db_sessionmaker() as db:
+        assert db.get(InvoiceSyncState, a).covered_from == mock.old
+        audits = db.scalars(select(AuditLog.detail).where(AuditLog.action == "invoice_oa_sync_switch")).all()
+        assert len(audits) == 2 and {e["enabled"] for e in audits} == {True, False}
+        assert all(secret not in str(audits) for secret in (BASE, "fixture-only", "mock-reader", "虚构甲"))
+
+
 def test_backfill_retry_isolation_overlap_and_order_risks(world, db_sessionmaker, monkeypatch):
     (a, b), mock, now, today = world
     monkeypatch.setenv("INVOICE_OA_SYNC_APPROVED", "1")  # 仅虚构工厂；不调用实际 OA

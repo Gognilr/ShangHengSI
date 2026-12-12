@@ -144,7 +144,7 @@ def coverage(db: Session) -> dict:
     """只有两家公司所有启用模板的连续成功区间交集可作覆盖证明。"""
     from app.invoice_oa.state import live_allowed
 
-    if not live_allowed():
+    if not live_allowed(db):
         return {"covered_from": None, "covered_to": None, "complete": False}
     rows = db.execute(select(InvoiceOATemplate.id, InvoiceOATemplate.company, InvoiceSyncState)
                       .join(InvoiceOAConnection, InvoiceOAConnection.id == InvoiceOATemplate.connection_id)
