@@ -1,4 +1,5 @@
 """发票夹独立入站与授权证据接口。原文件只在受限内存中解析。"""
+from datetime import date
 from threading import BoundedSemaphore, Lock
 from time import monotonic
 from typing import Literal
@@ -144,9 +145,13 @@ async def ingest(request: Request, response: Response, user: User = Depends(_fol
 
 @router.get("/ledger")
 def ledger_history(response: Response, offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=50),
+                   date_from: date | None = Query(None, alias="from"), date_to: date | None = Query(None, alias="to"),
+                   reimbursement: Literal["paid", "closed", "not_found", "unknown"] | None = None,
                    user: User = Depends(_folder), db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
-    return ledger.history(db, user.id, offset, limit)
+    if date_from and date_to and date_from > date_to:
+        raise AppError(422, "LEDGER_DATE_RANGE", "收录开始日期不能晚于结束日期")
+    return ledger.history(db, user.id, offset, limit, date_from, date_to, reimbursement)
 
 
 @router.get("/sources")

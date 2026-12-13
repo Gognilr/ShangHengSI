@@ -1,7 +1,8 @@
 """虚构目录、OA 回执和密钥。只在已隔离的 PostgreSQL 测试库运行。"""
 import json
-from datetime import timedelta
-from uuid import uuid4
+from datetime import datetime, timedelta
+from time import perf_counter
+from uuid import UUID, uuid4
 
 import psycopg
 import pytest
@@ -9,7 +10,7 @@ from alembic import command
 from sqlalchemy import select
 
 from app.db.base import utcnow
-from app.db.models import InvoiceSource, InvoiceSyncState
+from app.db.models import InvoiceIdentity, InvoiceOrderLink, InvoiceSource, InvoiceSyncState, User
 from app.security import crypto, rotate
 from tests.test_invoice_folder import (
     NUMBER, URL, _attach, _hash, _items, _manifest, _order, _post, _xml, actor, templates,
@@ -90,6 +91,78 @@ def test_folder_silent_baseline_and_later_payment_by_own_receipt(api, actor, tem
     assert web[0].post(DEVICE + "/ledger", json=body).status_code in (401, 403)
     assert _register(api, token, [], root=b"new", previous_binding_id=binding).is_success
     assert lookup(body).status_code == 409
+
+
+def test_history_filters_before_paging_and_counts_only_own_dates(actor, templates, db_sessionmaker, monkeypatch):
+    clerk = actor("history", "use.invoice_folder")[0]
+    other = actor("another", "use.invoice_folder")[0]
+    auditor = actor("audit", "content.invoice_audit")[0]
+    midnight = datetime.fromisoformat("2026-12-11T00:00:00+08:00")
+    ids = [UUID(int=i + 1) for i in range(42)]
+    # 两个同秒组，跨上海午夜，已支付在原三页上分布为 10、10、1。最后另加一条他人来源。
+    with db_sessionmaker.begin() as db:
+        owner = db.scalar(select(User.id).where(User.username == "history"))
+        foreign = db.scalar(select(User.id).where(User.username == "another"))
+        paid = _order(db, templates[0], "paid", midnight, True)
+        closed = _order(db, templates[1], "pending", midnight, False)
+        for i, sid in enumerate(ids):
+            key = f"digital:{i + 1:020d}"
+            identity = InvoiceIdentity(id=uuid4(), identity_hmac=crypto.invoice_identity_hmac(key),
+                                       canonical_enc=crypto.encrypt_text(key))
+            db.add(identity)
+            db.flush()
+            if i % 2 == 0 or i % 6 == 1:
+                db.add(InvoiceOrderLink(identity_id=identity.id, order_id=paid.id if i % 2 == 0 else closed.id))
+            facts = {"date": "2019-12-31" if i % 6 == 5 else "2026-01-01"}
+            db.add(InvoiceSource(id=sid, identity_id=identity.id, source_kind="local",
+                                 owner_id=owner if i < 41 else foreign, file_sha256=_hash(sid.bytes),
+                                 occurrence_key=_hash(sid.bytes), parse_status="recognized",
+                                 observed_at=midnight if i < 20 else midnight - timedelta(microseconds=1),
+                                 local_facts_enc=crypto.encrypt_text(json.dumps(facts))))
+
+    # 只计虚构样本的解密次数、响应字节与请求耗时，不输出明细。
+    decrypt, calls = crypto.decrypt_text, 0
+
+    def measure(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return decrypt(*args, **kwargs)
+
+    monkeypatch.setattr(crypto, "decrypt_text", measure)
+
+    def page(**params):
+        start, before = perf_counter(), calls
+        response = clerk.get(URL + "/ledger", params=params)
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        if params == {"offset": 0} or "to" in params:
+            print("B-04:", calls - before, "decryptions,", len(response.content), "bytes,",
+                  round((perf_counter() - start) * 1000, 1), "ms")
+        return response.json()
+
+    pages = [page(offset=i) for i in (0, 20, 40)]
+    expected = [str(sid) for sid in ids[:41]]
+    assert [r["source_id"] for p in pages for r in p["items"]] == expected
+    assert [p["more"] for p in pages] == [True, True, False]
+    assert all(p["total"] == 41 for p in pages)
+    paid_pages = [page(offset=i, reimbursement="paid") for i in (0, 20)]
+    assert [r["source_id"] for p in paid_pages for r in p["items"]] == expected[::2]
+    assert [p["more"] for p in paid_pages] == [True, False]
+    assert all(p["total"] == 21 and p["counts"] == {
+        "paid": 21, "closed": 7, "not_found": 7, "unknown": 6,
+    } for p in paid_pages)
+    day = page(**{"from": "2026-12-10", "to": "2026-12-10"}, reimbursement="paid")
+    assert day["total"] == 11 and sum(day["counts"].values()) == 21
+    assert all(r["reason"] == "outside" for r in page(reimbursement="unknown")["items"])
+    assert not page(**{"from": "2026-12-12"})["total"]
+    assert other.get(URL + "/ledger").json()["total"] == 1
+    assert auditor.get(URL + "/ledger?reimbursement=paid").status_code == 403
+    assert clerk.get(URL + "/ledger?reimbursement=invalid").status_code == 422
+    assert clerk.get(URL + "/ledger?from=2026-12-11&to=2026-12-10").status_code == 422
+    with db_sessionmaker.begin() as db:
+        db.get(InvoiceSyncState, templates[1]).paused = True
+    gap = page(reimbursement="not_found")
+    assert not gap["coverage"]["ready"] and not gap["items"] and not gap["total"]
+    assert gap["counts"] == {"paid": 21, "closed": 7, "not_found": 0, "unknown": 13}
 
 
 def test_old_receipt_needs_exact_occurrence_and_cannot_borrow_shared_amount(api, actor, templates, db_sessionmaker):

@@ -1,7 +1,7 @@
 """本人逐票报销核对。目录快照只选来源，不接收票号、路径、支付状态或用户指定的身份 ID。"""
 import json
 from collections import defaultdict
-from datetime import date
+from datetime import date, datetime, time
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -115,11 +115,30 @@ def _rows(db, sources, scope):
                "reimbursement": state, "reason": reason, "orders": count, "paid_date": when}
 
 
-def history(db, owner, offset, limit):
-    rows = db.scalars(_own(owner).order_by(InvoiceSource.observed_at.desc(), InvoiceSource.id)
-                      .offset(offset).limit(limit + 1)).all()
+def history(db, owner, offset, limit, date_from=None, date_to=None, reimbursement=None):
+    # 收录日与列表中的观察时间一致；先用本人、日期索引收窄，不把加密开票日当作收录日。
+    src = InvoiceSource
+    query = _own(owner).with_only_columns(src.id, src.identity_id, src.local_facts_enc, src.observed_at,
+                                          src.is_baseline, src.parse_status)
+    if date_from:
+        query = query.where(src.observed_at >= datetime.combine(date_from, time.min, service._SHANGHAI))
+    if date_to:
+        query = query.where(src.observed_at <= datetime.combine(date_to, time.max, service._SHANGHAI))
+    query = query.order_by(src.observed_at.desc(), src.id)
     scope = folder_coverage(db)
-    return {"items": list(_rows(db, rows[:limit], scope)), "coverage": scope, "more": len(rows) > limit}
+    # 日期和金额是同一份密文。流式分批复用逐票规则，计数覆盖日期范围，明细仅保留命中页。
+    counts = dict.fromkeys(("paid", "closed", "not_found", "unknown"), 0)
+    items, total = [], 0
+    for batch in db.execute(query.execution_options(yield_per=40)).partitions():
+        for row in _rows(db, batch, scope):
+            state = row["reimbursement"]
+            counts[state] += 1
+            if reimbursement and state != reimbursement:
+                continue
+            if offset <= total < offset + limit:
+                items.append(row)
+            total += 1
+    return {"items": items, "coverage": scope, "counts": counts, "total": total, "more": total > offset + limit}
 
 
 def _matches(db, binding, entries):
