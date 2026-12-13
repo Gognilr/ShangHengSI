@@ -1,6 +1,6 @@
 """外发文本构建（SPEC 9.7、17.5）。
 
-调用方提供已脱敏正文及纳入审核的 DOCX 页眉页脚，每个节点一行，以位置编号开头，有 clause_no 时编号放在文字前；
+调用方只提供已脱敏正文，每个节点一行，以位置编号开头，有 clause_no 时编号放在文字前；
 正文前加【主体说明】。文件中的 <document>、</document> 字样换成全角，防止提前闭合提示词中的 document 标签。
 报价明细表（9.7 后半）整表（表头行至最后一个数据行）换成一行汇总，放在表头行第一个单元格的位置（M4）。
 """
@@ -50,6 +50,11 @@ class ReviewMessages(list):
 
 
 _STANCE_ROLE = {"sales": "卖方", "purchase": "买方"}
+
+
+def docx_story_loc(loc: str) -> bool:
+    """旧版审核记录只有位置号，按 DOCX 页眉、页脚编号识别，不重新外发这些位置的历史问题。"""
+    return re.fullmatch(r"F\d+-(?:H|FT)\d+", loc) is not None
 
 
 def escape_document_tags(text: str) -> str:

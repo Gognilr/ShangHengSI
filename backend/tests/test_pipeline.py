@@ -544,7 +544,7 @@ def test_add_user_term_validation(db_sessionmaker, text_task):
             return e.value.status, e.value.code
 
         assert err(loc="F1-P9") == (422, "INVALID_SELECTION")
-        assert err(loc="F1-H1", char_start=1, char_end=1) == (422, "INVALID_SELECTION")  # DOCX 页眉仍需有效选区
+        assert err(loc="F1-H1", char_start=0, char_end=2) == (422, "INVALID_SELECTION")  # 非正文不补遮、不学习
         assert err(char_start=5, char_end=5) == (422, "INVALID_SELECTION")
         assert err(char_end=999) == (422, "INVALID_SELECTION")
         assert err(char_start=-1) == (422, "INVALID_SELECTION")

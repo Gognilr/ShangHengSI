@@ -137,6 +137,15 @@ def test_delta_review_three_drafts(files_dir, session_client, db_sessionmaker, m
 
     with sm() as db:
         finding = prior_problem(db)
+        # 旧轮次曾引用页眉页脚时，不能把这条意见混进变化包；不影响正常正文问题。
+        from app.db.models import Task, TaskFile
+        from app.review.delta import plan
+        original_locs = finding.locs
+        finding.locs = ["F1-H1"]
+        db.flush()
+        legacy = plan(db, db.get(Task, uuid.UUID(sid)), db.get(TaskFile, uuid.UUID(two["id"])), stance="purchase")
+        assert not legacy.available and "页眉" in legacy.reason
+        finding.locs = original_locs
         clean_problem = finding.problem
         finding.problem = "华岳精工设备有限公司的付款期限过长"
         db.commit()

@@ -23,7 +23,7 @@ from app.parsing.model import strip_invisible
 from app.redaction import dates, detect, ner, parties, placeholders, recheck, suspects
 from app.redaction.engine import (_load_full_map, build_outbound, load_redaction_map, load_date_pairs, snapshot_map,
                                   write_full_map)
-from app.redaction.outbound import escape_document_tags
+from app.redaction.outbound import docx_story_loc, escape_document_tags
 from app.redaction.restore import check, restore, _LOCATION
 from app.review.service import _View, MarkOut
 from app.review.prompt import chat_system_prompt, split_outbound
@@ -430,8 +430,9 @@ def _document(db: Session, task: Task, chunk_chars: int = 60000) -> str:
 def _findings_summary(db: Session, run: ReviewRun) -> str:
     rows = sorted(db.scalars(select(Finding).where(Finding.run_id == run.id)),
                   key=lambda f: (_SEVERITY_ORDER.get(f.severity, 9), f.seq))
+    rows = [f for f in rows if not any(docx_story_loc(loc) for loc in f.locs or [])]
     if not rows:
-        return "【问题清单摘要】本轮没有列出问题"
+        return "【问题清单摘要】本轮没有可附带的问题"
     lines = []
     for i, f in enumerate(rows, start=1):
         where = "、".join(f.locs or []) or ("缺失项" if f.missing else "无位置")

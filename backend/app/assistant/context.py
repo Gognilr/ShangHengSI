@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models import AssistantMessage, DocNode, Finding, Task, TaskFile
 from app.models_api import select_model
-from app.redaction.outbound import escape_document_tags
+from app.redaction.outbound import docx_story_loc, escape_document_tags
 from app.security.errors import AppError, NotFoundError
 
 NEAR = 2          # 问题位置前后各取的段落数
@@ -54,6 +54,8 @@ def _related(db: Session, finding: Finding) -> list[DocNode]:
 
 def finding_block(db: Session, task: Task, finding: Finding, *, omit_advice: bool = False) -> str:
     from app.assistant.meeting import render
+    if any(docx_story_loc(loc) for loc in finding.locs or []):
+        raise AppError(409, "LOCAL_ONLY", "这条历史意见涉及页眉或页脚，仅可在本地查看，不能附带到模型讨论。")
     nodes = _related(db, finding)
     files = {f.id: f for f in db.scalars(select(TaskFile).where(TaskFile.task_id == task.id))}
     where = "、".join(str(x) for x in (finding.locs or [])[:MAX_LOCS]) or "（缺失型问题，无对应原文）"

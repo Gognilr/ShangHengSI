@@ -1514,7 +1514,7 @@ def outbound_text(nodes: list[NodeIn], parties: list[outbound.PartyInfo], redact
     docx = tables.docx_contexts(nodes, docx_grids) if docx_grids else None
     return outbound.build(
         parties,
-        [(n.loc, n.clause_no, redacted.get(n.loc, "")) for n in nodes] + story_lines,
+        [(n.loc, n.clause_no, redacted.get(n.loc, "")) for n in nodes],
         quotes.find_quote_tables(nodes, redacted, docx=docx),
         docx=docx,
     )
@@ -1531,22 +1531,6 @@ def _scope(task: Task) -> tuple:
 def _docx_grids(db: Session, task: Task) -> list[dict]:
     return [grid for grid in db.scalars(select(TaskFile.docx_grid).where(
         TaskFile.task_id == task.id, *_scope(task))) if grid]
-
-
-# 只扩展 DOCX 原件；PDF/OCR 的重复版面区仍留在本地。
-DOCX_STORY_PARTS = ('header', 'footer')
-
-
-def docx_story_region():
-    return (TaskFile.ext == "docx") & DocNode.part.in_(DOCX_STORY_PARTS)
-
-
-def review_region():
-    return (DocNode.part == "body") | docx_story_region()
-
-
-def _redaction_region(task: Task):
-    return DocNode.part == "body" if task.kind == "bid" else review_region()
 
 
 def _body_rows(db: Session, task_id: uuid.UUID) -> list[DocNode]:
@@ -1576,8 +1560,8 @@ def task_texts(db: Session, task: Task) -> dict[str, str]:
     texts = {loc: crypto.decrypt_text(enc) if enc is not None else "" for loc, enc in db.execute(
         select(DocNode.loc, DocNode.text_enc)
         .join(TaskFile, TaskFile.id == DocNode.file_id)
-        .where(DocNode.task_id == task.id, _redaction_region(task), *_scope(task))
-        .order_by(DocNode.part != "body", TaskFile.seq, DocNode.ord))}
+        .where(DocNode.task_id == task.id, DocNode.part == "body", *_scope(task))
+        .order_by(TaskFile.seq, DocNode.ord))}
     if task.user_note_enc is not None:
         texts["NOTE"] = crypto.decrypt_text(task.user_note_enc)
     return texts
@@ -1781,8 +1765,8 @@ def _run(db: Session, task: Task, overrides: dict[str, PartyOverride] | None,
     rows = db.execute(
         select(DocNode.id, DocNode.loc, DocNode.text_enc, DocNode.clause_no, DocNode.kind, DocNode.redacted_text)
         .join(TaskFile, TaskFile.id == DocNode.file_id)
-        .where(DocNode.task_id == task.id, _redaction_region(task), *_scope(task))
-        .order_by(DocNode.part != "body", TaskFile.seq, DocNode.ord)).all()
+        .where(DocNode.task_id == task.id, DocNode.part == "body", *_scope(task))
+        .order_by(TaskFile.seq, DocNode.ord)).all()
     texts = _texts_with_note(rows, task)
     nodes = [NodeIn(r.loc, texts[r.loc], r.clause_no, r.kind) for r in rows]
     if texts.get("NOTE"):
@@ -1966,10 +1950,8 @@ def ensure_default_replacements(db: Session, task: Task) -> None:
     if uncovered:
         vector_spans = _vector_kept_spans(db, task)
         uncovered = [s for s in uncovered if (s.loc, s.char_start, s.char_end) not in vector_spans]
-    legacy_story = task.kind != "bid" and db.scalar(
-        select(DocNode.id).join(TaskFile, TaskFile.id == DocNode.file_id).where(
-            DocNode.task_id == task.id, docx_story_region(),
-            DocNode.text_enc.is_not(None), DocNode.redacted_text.is_(None)).limit(1))
+    # 旧版曾将页眉页脚识别为主体或词条。仅在确认旧草稿时按正文重算，不改历史轮次和原件。
+    legacy_story = any(outbound.docx_story_loc(item.loc) for item in items)
     if uncovered or legacy_story or _uncovered_table_org(db, task, items):
         existing = _existing_parties(db, task)
         _run(db, task, _current_overrides(existing), existing)
@@ -2063,7 +2045,7 @@ def apply_party_changes(db: Session, task: Task, changes: list[PartyChange]) -> 
 
 def _editable_node(db: Session, task: Task, loc: str) -> DocNode | None:
     return db.scalar(select(DocNode).join(TaskFile, TaskFile.id == DocNode.file_id).where(
-        DocNode.task_id == task.id, DocNode.loc == loc, _redaction_region(task)))
+        DocNode.task_id == task.id, DocNode.loc == loc, DocNode.part == "body"))
 
 
 def _strip_span(text: str, start: int, end: int) -> tuple[int, int]:
@@ -2329,7 +2311,7 @@ def decide_suspect(db: Session, task: Task, suspect_id: int, *, decision: str, c
     ignore：本条及本任务中文字相同（规范形式）的全部原因 pending 疑似遗漏都置 ignore（V2Q-145）。
     """
     row = db.get(RedactionSuspect, suspect_id)
-    if row is None or row.task_id != task.id or row.decision == 'replace':
+    if row is None or row.task_id != task.id or row.decision == 'replace' or outbound.docx_story_loc(row.loc):
         raise RedactionInputError(404, "SUSPECT_NOT_FOUND", "疑似遗漏不存在")
     if decision not in ("replace", "ignore", "reset") or (decision == "replace" and category not in (*USER_CATEGORIES, 'NAME', 'TERM')):
         raise RedactionInputError(422, "VALIDATION_ERROR", "处理方式或类别不正确")
@@ -2382,7 +2364,7 @@ def suspect_views(db: Session, task: Task) -> list[dict]:
     out = []
     groups = {}
     for r in suspects:
-        if r.decision == 'replace':
+        if r.decision == 'replace' or r.loc not in texts:
             continue  # 已处理替换沿用原有列表行为；其来源行只参与本地数量统计。
         t = texts.get(r.loc, "")
         key = P.normalize(t[r.char_start:r.char_end])
@@ -2515,7 +2497,6 @@ class OutboundBuild:
     text: str  # 与 build_outbound_text 相同
     quote_tables: list[quotes.QuoteTable]  # 本次识别出的报价明细表（M5：分段、覆盖说明、汇总行位置映射）
     line_sources: dict[str, tuple[outbound.SourceSpan, ...]] | None = None
-    story_locations: dict[str, list[str]] | None = None
 
 
 def build_outbound(db: Session, task: Task, mode: str | None = None, *, file_ids: Sequence[str] | None = None,
@@ -2537,34 +2518,14 @@ def build_outbound(db: Session, task: Task, mode: str | None = None, *, file_ids
     if file_ids is not None:
         chosen = {uuid.UUID(str(fid)) for fid in file_ids}
         rows = [r for r in rows if r.file_id in chosen]
-    # 分开读取并排在正文之后，避免页眉表格影响正文报价识别。未脱敏的历史节点不得发出。
-    stories = []
-    if task.kind != "bid":
-        query = (select(DocNode).join(TaskFile, TaskFile.id == DocNode.file_id)
-                 .where(DocNode.task_id == task.id, docx_story_region(),
-                        DocNode.redacted_text.is_not(None)).order_by(TaskFile.seq, DocNode.ord))
-        if file_ids is not None:
-            query = query.where(DocNode.file_id.in_(chosen))
-        stories = list(db.scalars(query))
-    story_locations: dict[str, list[str]] = {}
-    first: dict[tuple, str] = {}
-    story_lines = []
-    for row in stories:
-        if not row.redacted_text or not row.text_enc:
-            continue
-        # 相同原文和脱敏文本才共享审核引用，避免合并不同含义或不同处理决定。
-        key = (row.file_id, row.part, crypto.decrypt_text(row.text_enc), row.redacted_text)
-        loc = first.setdefault(key, row.loc)
-        story_locations.setdefault(loc, []).append(row.loc)
-        if loc == row.loc:
-            story_lines.append((row.loc, None, row.redacted_text))
+    # 仅取 _body_rows 的结果。即便旧任务缓存了脱敏后的页眉页脚，也不得拼回模型请求。
     parties = list(db.scalars(select(Party).where(Party.task_id == task.id)))
     texts = _node_texts(rows)
     nodes = [NodeIn(r.loc, texts[r.loc], r.clause_no) for r in rows]
     redacted = {r.loc: r.redacted_text or "" for r in rows}
     if task.kind == "assistant":
         # 会话的主体可能只出现在未选的文件里：只说明本轮正文用到的代号，我方始终说明
-        body = "\n".join([*redacted.values(), *(text for _, _, text in story_lines)])
+        body = "\n".join(redacted.values())
         parties = [p for p in parties if p.is_our_party or p.code in body]
     docx = tables.docx_contexts(nodes, _docx_grids(db, task))
     quote_tables = quotes.find_quote_tables(nodes, redacted, docx=docx)
@@ -2578,14 +2539,14 @@ def build_outbound(db: Session, task: Task, mode: str | None = None, *, file_ids
     text = outbound.build(
         [outbound.PartyInfo(p.code, p.role_label, p.country, p.org_type, p.is_our_party, stance=stance or task.stance)
          for p in parties],
-        [(n.loc, n.clause_no, redacted.get(n.loc, "")) for n in nodes] + story_lines,
+        [(n.loc, n.clause_no, redacted.get(n.loc, "")) for n in nodes],
         quote_tables,
         table_notes=table_notes(check_nodes, check_files),
         line_sources=line_sources,
         date_shifted=load_date_pairs(db, task.id) is not None,
         docx=docx,
     )
-    return OutboundBuild(text, quote_tables, line_sources, story_locations)
+    return OutboundBuild(text, quote_tables, line_sources)
 
 
 def build_outbound_text(db: Session, task: Task) -> str:

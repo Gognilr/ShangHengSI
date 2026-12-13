@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import DocNode, Finding, ReviewRun, Task, TaskFile
-from app.redaction.outbound import escape_document_tags
+from app.redaction.outbound import docx_story_loc, escape_document_tags
 from app.review import drafts
 from app.review.chunking import outbound_lines
 from app.review.clauses import first_level
@@ -139,7 +139,7 @@ def base_run(db: Session, task: Task, prev: TaskFile) -> ReviewRun | None:
 def plan(db: Session, task: Task, file: TaskFile, *, stance: str | None = None,
          base_run_id=None) -> DeltaPlan:
     """本稿 file 的增量复审计划。base_run_id 给出时（worker 重算）用该基准轮，不再重新挑选。"""
-    from app.redaction.engine import build_outbound, docx_story_region
+    from app.redaction.engine import build_outbound
     from app.review.prompt import split_outbound
 
     files = list(db.scalars(select(TaskFile).where(TaskFile.task_id == task.id).order_by(TaskFile.seq)))
@@ -147,9 +147,6 @@ def plan(db: Session, task: Task, file: TaskFile, *, stance: str | None = None,
     prev = by_id.get(file.prev_file_id)
     if prev is None:
         return _unavailable("这份文件没有上一稿")
-    if db.scalar(select(DocNode.id).join(TaskFile, TaskFile.id == DocNode.file_id).where(
-            DocNode.file_id.in_((prev.id, file.id)), docx_story_region()).limit(1)):
-        return _unavailable("这两稿含 DOCX 页眉页脚，请全文审核以覆盖这些内容")
     base = db.get(ReviewRun, base_run_id) if base_run_id else base_run(db, task, prev)
     if (base is None or base.task_id != task.id or base.status not in ("completed", "partial")
             or not base.file_ids or str(base.file_ids[0]) != str(prev.id)):
@@ -248,6 +245,8 @@ def plan(db: Session, task: Task, file: TaskFile, *, stance: str | None = None,
         if f.carry == "resolved":
             continue  # 已解决的不再往下带（4.3）
         locs = [str(x) for x in (f.locs or [])]
+        if any(docx_story_loc(loc) for loc in locs):
+            return _unavailable("上轮问题涉及页眉或页脚，请改为全文审核。页眉页脚仅在本地查看，不参与 AI 审核。")
         own = [x for x in locs if x.startswith(prefix)]
         mapped = [loc_map.get(x) for x in own]
         new_locs = list(dict.fromkeys([m for m in mapped if m] + [x for x in locs if not x.startswith(prefix)]))

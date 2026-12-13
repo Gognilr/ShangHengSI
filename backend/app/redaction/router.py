@@ -4,6 +4,7 @@
 返回的疑似遗漏文字和上下文是本人的原文，只用于第二步显示；日志不写任何文字，不写审计日志（Q-70 ⑥）。
 """
 import uuid
+from collections import Counter
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Request
@@ -14,6 +15,7 @@ from sqlalchemy.orm import Session as DbSession
 from app.db.models import Party, RedactionItem, RedactionSuspect, Task, User
 from app.db.session import get_db
 from app.redaction import engine, stats
+from app.redaction.outbound import docx_story_loc
 from app.security import permissions
 from app.security.deps import current_user, owned_party_task, owned_readable_task, owned_redaction_task as owned_task
 from app.security.errors import AppError, NotFoundError
@@ -231,14 +233,16 @@ def put_parties(
 def _redaction(db: DbSession, task: Task) -> RedactionOut:
     rows = db.scalars(select(RedactionItem).where(RedactionItem.task_id == task.id)
                       .order_by(RedactionItem.loc, RedactionItem.char_start, RedactionItem.id))
+    # 旧草稿的页眉页脚标记不能再成为可操作的遮罩；已发送轮次的回执、快照仍按当时事实读取。
+    visible = [r for r in rows if not docx_story_loc(r.loc)]
     return RedactionOut(
-        summary=engine.redaction_summary(db, task),
+        summary=dict(Counter(r.category for r in visible)),
         suspects=[SuspectView(**v) for v in engine.suspect_views(db, task)],
         auto_kept=[AutoKeptView(**v) for v in engine.auto_kept_views(db, task)],
         items=[RedactionItemOut(loc=r.loc, char_start=r.char_start, char_end=r.char_end,
                                 category=r.category, placeholder=r.placeholder, detected_by=r.detected_by,
                                 can_revoke=task.status == 'awaiting_confirm' and r.category != 'AMOUNT')
-               for r in rows],
+               for r in visible],
     )
 
 

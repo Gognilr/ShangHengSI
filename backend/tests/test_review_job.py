@@ -202,75 +202,91 @@ def test_review_success_writes_results(db_sessionmaker, owner, ready_task, llm):
     assert len(requests) == 1
 
 
-
-def test_docx_stories_are_redacted_deduplicated_and_restored(db_sessionmaker, owner, ready_task, llm):
+def test_docx_stories_stay_local_even_with_legacy_redacted_text(db_sessionmaker, owner, ready_task, llm):
     import io
-    from zipfile import ZipFile
 
-    from app.review.prompt import split_outbound
-    from tests.fixtures.docx.make_docx_fixtures import Doc
+    from docx import Document
+    from lxml import etree
 
-    phone = "13800138000"
-    email = "fictional-contract@example.invalid"
-    footer = f"{REAL_OUR_NAME} ｜ 售后电话：{phone}"
-    fixture = Doc("fictional-stories", "不同页脚部件含相同正文；共享部件只解析一次")
-    fixture.para("虚构销售合同")
-    fixture.para(f"卖方：{REAL_OUR_NAME}")
-    fixture.para(f"买方：{REAL_BUYER_NAME}")
-    fixture.set_header(f"联系邮箱：{email}")
-    fixture.set_footer(footer)
+    from app.db.models import RedactionItem, RedactionTerm, TaskFile
+    from app.redaction.router import get_redaction
+    from app.tasks.service import preview_nodes
+    from tests.fixtures.docx.make_docx_fixtures import NS, textbox_run
+
+    doc = Document()
+    doc.add_paragraph("虚构销售合同")
+    doc.add_paragraph(f"卖方：{REAL_OUR_NAME}")
+    doc.add_paragraph(f"买方：{REAL_BUYER_NAME}")
+    doc.settings.odd_and_even_pages_header_footer = True
+    section = doc.sections[0]
+    section.different_first_page_header_footer = True
+    side_name = "星溪虚构包装有限公司"
+    markers = []
+    for index, prefix in enumerate(("", "first_page_", "even_page_")):
+        for part in ("header", "footer"):
+            para = getattr(section, prefix + part).paragraphs[0]
+            marker = f"边栏标记{index}{part}"
+            markers.append(marker)
+            para.text = f"{marker} 联系电话：13800138000" if part == "header" else f"{marker} 第 1 页"
+            box = f"边框标记{index}{part}"
+            markers.append(box)
+            para._p.append(etree.fromstring(f"<w:p {NS}>{textbox_run(box)}</w:p>".encode())[0])
+    section.header.add_paragraph(f"运输方：{side_name}")
     data = io.BytesIO()
-    with ZipFile(io.BytesIO(fixture.build())) as source, ZipFile(data, "w") as target:
-        for name in source.namelist():
-            content = source.read(name)
-            if name == "word/document.xml":
-                content = content.replace(b'<w:pgSz', b'<w:footerReference w:type="even" r:id="rIdEven"/>'
-                                          b'<w:footerReference w:type="first" r:id="rIdFtr"/><w:pgSz')
-            if name == "word/_rels/document.xml.rels":
-                content = content.replace(b"</Relationships>",
-                    b'<Relationship Id="rIdEven" Type="http://schemas.openxmlformats.org/officeDocument/'
-                    b'2006/relationships/footer" Target="footer2.xml"/></Relationships>')
-            if name == "[Content_Types].xml":
-                content = content.replace(b"</Types>", b'<Override PartName="/word/footer2.xml" '
-                                          b'ContentType="application/vnd.openxmlformats-officedocument.'
-                                          b'wordprocessingml.footer+xml"/></Types>')
-            target.writestr(name, content)
-        target.writestr("word/footer2.xml", source.read("word/footer1.xml"))
+    doc.save(data)
     task = ready_task(owner, files=[("虚构合同.docx", data.getvalue())])
+    with db_sessionmaker() as db:
+        current = db.get(Task, task.id)
+        file = db.scalar(select(TaskFile).where(TaskFile.task_id == task.id))
+        preview = preview_nodes(db, current, file)
+        local = {n.loc: n.text for n in preview.items if n.part != "body"}
+        assert all(any(marker in text for text in local.values()) for marker in markers)
+        assert not db.scalar(select(RedactionItem.id).where(
+            RedactionItem.task_id == task.id, RedactionItem.loc.in_(list(local))))
+        # 旧版曾单独脱敏页眉页脚。即使保留了旧稿，也不能凭已有脱敏文本重新纳入外发。
+        for row in db.scalars(select(DocNode).where(DocNode.task_id == task.id, DocNode.part != "body")):
+            row.redacted_text = "旧版边栏留存"
+        db.add(RedactionItem(task_id=task.id, loc="F1-H1", char_start=0, char_end=2, category="CUSTOM",
+                             placeholder="[自定义_1]", detected_by="user"))
+        db.commit()
+        assert all(i.loc not in local for i in get_redaction(current, db).items)
 
-    def respond(output, messages):
-        text = messages[1]["content"]
-        line = next(line for line in text.splitlines() if line.startswith("[F1-FT1]"))
-        output["findings"][0].update(locs=["F1-FT1"], quote=line.split("] ", 1)[1])
-
-    requests = llm(handler=custom_reply(respond))
-    blocked = new_run(db_sessionmaker, task, owner)
-    protected = tamper(db_sessionmaker, task, "F1-FT1", footer)
-    run_job(db_sessionmaker, blocked.id)
-    assert not requests
-    assert get_run(db_sessionmaker, blocked.id).status == "blocked"
-    tamper(db_sessionmaker, task, "F1-FT1", protected)
-
+    requests = llm("normal")
     run = new_run(db_sessionmaker, task, owner)
     run_job(db_sessionmaker, run.id)
     assert len(requests) == 1
     with db_sessionmaker() as db:
         stored = db.get(ReviewRun, run.id)
         assert stored.status == "completed"
-        row, = db.scalars(select(Finding).where(Finding.run_id == run.id))
-        assert row.locs == ["F1-FT1", "F1-FT2"] and row.cite_status == "verified"
-        assert crypto.decrypt_text(row.quote_snapshot_enc) == footer
-        assert service.run_detail(db, stored).findings[0].quote == footer
-        assert not any(entry["part"] in ("header", "footer") for entry in stored.coverage["excluded"])
-        assert stored.receipt["not_sent"]["headers_footers"] == 0
-        request, = db.scalars(select(LlmCall).where(LlmCall.run_id == run.id))
-        assert request.status == "sent" and stored.receipt["rechecks"] == 1
-        assert all(raw not in request.request_text for raw in (phone, email, REAL_OUR_NAME))
-        assert request.request_text.count("售后电话") == 1
-        assert "[F1-H1]" in request.request_text and "[F1-FT2]" not in request.request_text
-        built = engine.build_outbound(db, db.get(Task, task.id))
-        assert "售后电话" in split_outbound(built.text)[1]
-        assert built.story_locations["F1-FT1"] == ["F1-FT1", "F1-FT2"]
+        call, = db.scalars(select(LlmCall).where(LlmCall.run_id == run.id))
+        assert call.status == "sent" and stored.receipt["rechecks"] == 1
+        current = db.get(Task, task.id)
+        for sent in (engine.build_outbound(db, current, "review", file_ids=[str(file.id)]).text,
+                     json.dumps(json.loads(requests[0].content), ensure_ascii=False), call.request_text):
+            assert "[F1-P1]" in sent
+            assert not any(key in sent for key in [*markers, *local, side_name, "旧版边栏留存", "13800138000"])
+        assert not set(engine.task_texts(db, current)).intersection(local)
+        assert not db.scalar(select(RedactionItem.id).where(
+            RedactionItem.task_id == task.id, RedactionItem.loc.in_(list(local))))
+        assert not db.scalar(select(RedactionTerm.id).where(RedactionTerm.term_hash == engine.term_hash(side_name)))
+        assert {i["part"]: i["count"] for i in stored.coverage["excluded"]} == {
+            "header": 4, "footer": 3, "textbox": 6}
+        assert stored.receipt["not_sent"]["headers_footers"] == 1
+        finding, = db.scalars(select(Finding).where(Finding.run_id == run.id))
+        assert finding.locs == ["F1-P1"] and finding.cite_status == "verified"
+
+        # 旧轮次中曾引用页脚的问题不能随摘要或按问题讨论再次外发。
+        from app.assistant.context import finding_block
+        from app.chat.service import build_messages
+        from app.security.errors import AppError
+        finding.locs = ["F1-FT1"]
+        finding.title = "旧版边栏留存"
+        db.flush()
+        assert "旧版边栏留存" not in str(build_messages(db, current, stored, "请说明本轮审核范围"))
+        with pytest.raises(AppError, match="LOCAL_ONLY"):
+            finding_block(db, current, finding)
+        assert service.run_detail(db, stored).findings[0].locs == ["F1-FT1"]
+
 
 def test_high_count_and_partial(db_sessionmaker, owner, ready_task, llm):
     task = ready_task(owner)
