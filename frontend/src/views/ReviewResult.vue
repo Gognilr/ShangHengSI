@@ -11,6 +11,7 @@ import ResultToolbar from '@/components/ResultToolbar.vue'
 import ChatPanel from '@/components/ChatPanel.vue'
 import ReRunDialog from '@/components/ReRunDialog.vue'
 import SplitHandle, { readStoredWidth } from '@/components/SplitHandle.vue'
+import { findingNumbers, matchesCarry, type CarryFilter } from '@/utils/findingNumbers'
 import type { CanvasAnnotation } from '@/components/ConfirmCanvas.vue'
 import FindingsRail, { type Zone } from '@/components/result/FindingsRail.vue'
 import ResultCanvas from '@/components/result/ResultCanvas.vue'
@@ -159,9 +160,11 @@ const findings = computed<Finding[]>(() => (run.value?.findings ?? []).filter(f 
   (!fSeverity.value || f.severity === fSeverity.value)
   && (!fCategory.value || f.category === fCategory.value)
   && (!fHandling.value || f.handling_status === fHandling.value)))
-const noOf = (id: string) => String((run.value?.findings.findIndex(f => f.id === id) ?? -1) + 1).padStart(2, '0')
-const annotations = computed<CanvasAnnotation[]>(() => findings.value.filter(f => f.locs.length)
-  .flatMap(f => f.locs.map(loc => ({ id: f.id, no: noOf(f.id), severity: f.severity, loc, excerpt: f.quote_excerpt, title: f.title }))))
+const carry = ref<CarryFilter>('')
+const numberFor = computed(() => findingNumbers(run.value?.findings ?? []))
+const noOf = (id: string) => numberFor.value(id)
+const annotations = computed<CanvasAnnotation[]>(() => findings.value.filter(f => f.locs.length && matchesCarry(f, carry.value))
+  .flatMap(f => [...new Set(f.locs)].map(loc => ({ id: f.id, no: noOf(f.id), severity: f.severity, loc, excerpt: f.quote_excerpt, title: f.title }))))
 const localLocs = computed(() => localOnly.value || zone.value === 'local' ? localItems.value.flatMap(l => l.locs) : [])
 
 const canvas = ref<InstanceType<typeof ResultCanvas>>()
@@ -355,7 +358,7 @@ onMounted(() => {
         <div class="rail-col" :style="{ flexBasis: `${railWidth}px` }">
           <FindingsRail v-model:severity="fSeverity" v-model:category="fCategory" v-model:handling="fHandling" v-model:zone="zone"
             :task-id="task.id" :run="run" :run-loading="runLoading" :run-error="runError" :local-only="localOnly" :findings="findings"
-            :selected-id="selectedId" :ask-enabled="askEnabled" :can-revise-finding="canReviseFinding" :local-loader="localLoader" :fresh="fresh"
+            :no-of="noOf" v-model:carry="carry" :selected-id="selectedId" :ask-enabled="askEnabled" :can-revise-finding="canReviseFinding" :local-loader="localLoader" :fresh="fresh"
             @select="onSelect" @revise="onReviseFinding" @local-select="onLocalSelect" @updated="onUpdated" @ask="ask" @ai-notice="onAiNotice">
             <template #footer>
               <RevisionSaveBar v-if="reviseEnabled && run && auth.can('use.export')" :key="run.id" :book="revisionBook"

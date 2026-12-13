@@ -14,6 +14,7 @@ import DiffRail from '@/components/result/DiffRail.vue'
 import { loadDiff, substantive } from '@/utils/drafts'
 import { reportApi } from '@/api/report'
 import { canAnnotateRunFile, roundLabel, runsApi, type Finding, type RunDetail, type RunListItem } from '@/api/runs'
+import { findingNumbers, matchesCarry, type CarryFilter } from '@/utils/findingNumbers'
 import type { CanvasAnnotation } from '@/components/ConfirmCanvas.vue'
 import FindingCard from '@/components/FindingCard.vue'
 import ExportButton from '@/components/result/ExportButton.vue'
@@ -87,9 +88,11 @@ const findings = computed<Finding[]>(() => (run.value?.findings ?? []).filter(f 
   (!fSeverity.value || f.severity === fSeverity.value)
   && (!fCategory.value || f.category === fCategory.value)
   && (!fHandling.value || f.handling_status === fHandling.value)))
-const noOf = (id: string) => String((run.value?.findings.findIndex(f => f.id === id) ?? -1) + 1).padStart(2, '0')
-const annotations = computed<CanvasAnnotation[]>(() => findings.value.filter(f => f.locs.length && f.carry !== 'resolved')
-  .flatMap(f => f.locs.map(loc => ({ id: f.id, no: noOf(f.id), severity: f.severity, loc, excerpt: f.quote_excerpt, title: f.title }))))
+const carry = ref<CarryFilter>('')
+const numberFor = computed(() => findingNumbers(run.value?.findings ?? []))
+const noOf = (id: string) => numberFor.value(id)
+const annotations = computed<CanvasAnnotation[]>(() => findings.value.filter(f => f.locs.length && matchesCarry(f, carry.value) && f.carry !== 'resolved')
+  .flatMap(f => [...new Set(f.locs)].map(loc => ({ id: f.id, no: noOf(f.id), severity: f.severity, loc, excerpt: f.quote_excerpt, title: f.title }))))
 const localLocs = computed(() => zone.value === 'local' ? localItems.value.flatMap(l => l.locs) : [])
 
 watch(() => props.selectedRun, id => { void loadRun(id) }, { immediate: true })
@@ -375,7 +378,7 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
           :ask-tab="canAsk && !session.review_running" :selected-id="pickedChange" @pick="onPickChange" @findings-tab="railTab = 'findings'" @ask-tab="emit('ask')" />
         <FindingsRail :local-key="localKey" v-show="!discussing && railTab === 'findings'" v-model:severity="fSeverity" v-model:category="fCategory" v-model:handling="fHandling" v-model:zone="zone"
           :task-id="session.id" :run="run" :run-loading="runLoading" :run-error="runError" :local-only="false" :findings="findings"
-          :selected-id="selectedId" :ask-enabled="false" :discuss-enabled="discussEnabled" :can-revise-finding="canReviseFinding" :local-loader="localLoader" :fresh="fresh"
+          :no-of="noOf" v-model:carry="carry" :selected-id="selectedId" :ask-enabled="false" :discuss-enabled="discussEnabled" :can-revise-finding="canReviseFinding" :local-loader="localLoader" :fresh="fresh"
           :model-name="modelShort" :ask-tab="canAsk && !session.review_running" @ask-tab="emit('ask')"
           :diff-count="diffFile?.prev_file_id ? (diff ? substantive(diff).length : null) : undefined" @diff-tab="railTab = 'diff'"
           @select="onSelect" @discuss="onDiscuss" @revise="onReviseFinding" @local-select="onLocalSelect" @updated="onUpdated" @ai-notice="onAiNotice">

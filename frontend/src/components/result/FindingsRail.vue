@@ -15,6 +15,7 @@ import RequirementList from '@/components/result/RequirementList.vue'
 import SiSegmented from '@/components/ui/SiSegmented.vue'
 import SiZone from '@/components/ui/SiZone.vue'
 import { CARRY_LABELS, CATEGORY_OPTIONS, HANDLING_OPTIONS, toOptions } from '@/utils/labels'
+import { matchesCarry, type CarryFilter } from '@/utils/findingNumbers'
 import { motionMs, useFx } from '@/utils/motion'
 
 /**
@@ -29,6 +30,7 @@ const props = defineProps<{
   runError: string
   localOnly: boolean
   findings: Finding[]
+  noOf: (id: string) => string
   selectedId: string
   askEnabled: boolean
   discussEnabled?: boolean
@@ -65,10 +67,9 @@ const categoryOptions = [{ value: '', label: '全部类别' }, ...toOptions(CATE
 const emptyFilterValues = [null, undefined]
 // 增量轮（V35-D-03，diff.md 4.3）：摘要“本轮新增 · 仍存在 · 已解决”可点击筛选；已解决不计入问题数，默认折叠在最后
 const delta = computed(() => props.run?.scope === 'delta')
-const carry = ref<'' | 'new' | 'persists' | 'resolved'>('')
+const carry = defineModel<CarryFilter>('carry', { required: true })
 const resolvedOpen = ref(false)
 const isResolved = (f: Finding) => f.carry === 'resolved'
-const carryOf = (f: Finding) => f.carry === 'unchanged' ? 'persists' : f.carry
 const allLive = computed(() => (props.run?.findings ?? []).filter(f => !isResolved(f)))
 // 本轮全部可处理意见为分母，不随筛选变化，也不把增量轮的已解决项算作待办。
 const detailsOpen = ref(false)
@@ -85,13 +86,13 @@ const handlingSummary = computed(() => {
 })
 const carryCounts = computed(() => {
   const list = props.run?.findings ?? []
-  return (['new', 'persists', 'resolved'] as const).map(value => ({ value, label: CARRY_LABELS[value], n: list.filter(f => carryOf(f) === value).length }))
+  return (['new', 'persists', 'resolved'] as const).map(value => ({ value, label: CARRY_LABELS[value], n: list.filter(f => matchesCarry(f, value)).length }))
 })
 function pickCarry(value: 'new' | 'persists' | 'resolved') {
   carry.value = carry.value === value ? '' : value
   if (value === 'resolved') resolvedOpen.value = carry.value === 'resolved'
 }
-const live = computed(() => carry.value === 'resolved' ? [] : props.findings.filter(f => !isResolved(f) && (!carry.value || carryOf(f) === carry.value)))
+const live = computed(() => carry.value === 'resolved' ? [] : props.findings.filter(f => !isResolved(f) && matchesCarry(f, carry.value)))
 const resolved = computed(() => carry.value && carry.value !== 'resolved' ? [] : props.findings.filter(isResolved))
 const visible = computed(() => resolvedOpen.value ? [...live.value, ...resolved.value] : live.value)
 watch(() => props.run?.id, () => { carry.value = ''; resolvedOpen.value = false })
@@ -111,7 +112,6 @@ const severityOptions = computed(() => {
 const localOpen = computed(() => props.localOnly || zone.value === 'local')
 function toggleLocal() { zone.value = zone.value === 'local' ? 'ai' : 'local' }
 const reqOpen = ref(false)
-const no = (f: Finding) => String((props.run?.findings.findIndex(item => item.id === f.id) ?? -1) + 1).padStart(2, '0')
 
 // 刚完成的轮次第一次打开：完整特效下卡片依次上浮（每张 30ms，最多 12 张）
 const stagger = ref(false)
@@ -255,7 +255,7 @@ watch(() => props.selectedId, async (id) => {
             </div>
           </div>
           <TransitionGroup name="si-list" tag="div" class="cards" :appear="stagger">
-            <FindingCard v-for="(f, i) in live" :key="f.id" :data-finding="f.id" :finding="f" :no="no(f)" :selected="f.id === selectedId" :ask-enabled="askEnabled" :discuss-enabled="discussEnabled" :revise-enabled="canReviseFinding?.(f)"
+            <FindingCard v-for="(f, i) in live" :key="f.id" :data-finding="f.id" :finding="f" :no="noOf(f.id)" :selected="f.id === selectedId" :ask-enabled="askEnabled" :discuss-enabled="discussEnabled" :revise-enabled="canReviseFinding?.(f)"
               :style="stagger && i < 8 ? { transitionDelay: `${i * 45}ms` } : undefined"
               @select="emit('select', $event)" @updated="emit('updated', $event)" @handled="onHandled" @ask="emit('ask', $event)" @discuss="emit('discuss', $event)" @revise="emit('revise', $event)" />
           </TransitionGroup>
@@ -265,7 +265,7 @@ watch(() => props.selectedId, async (id) => {
               <component :is="resolvedOpen ? ChevronDown : ChevronRight" class="calc-chev" :size="15" :stroke-width="1.75" />
             </button>
             <div v-if="resolvedOpen" class="cards">
-              <FindingCard v-for="f in resolved" :key="f.id" :data-finding="f.id" :finding="f" :no="no(f)" :selected="f.id === selectedId" :ask-enabled="askEnabled" :discuss-enabled="discussEnabled"
+              <FindingCard v-for="f in resolved" :key="f.id" :data-finding="f.id" :finding="f" :no="noOf(f.id)" :selected="f.id === selectedId" :ask-enabled="askEnabled" :discuss-enabled="discussEnabled"
                 @select="emit('select', $event)" @updated="emit('updated', $event)" @handled="onHandled" @ask="emit('ask', $event)" @discuss="emit('discuss', $event)" />
             </div>
           </section>

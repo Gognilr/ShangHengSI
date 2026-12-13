@@ -81,7 +81,7 @@ const categoryOptions = toOptions(MANUAL_CATEGORY_OPTIONS)
 const FOLD_LIMIT = 800
 
 // ---- 文件页签与节点 ----
-interface FileState { loading: boolean; error: string; available: boolean; nodes: PreviewNode[]; grid?: PreviewNodes['docx_grid']; notices?: string[] }
+interface FileState { pending?: Promise<void>; loading: boolean; error: string; available: boolean; nodes: PreviewNode[]; grid?: PreviewNodes['docx_grid']; notices?: string[] }
 const states = reactive<Record<string, FileState>>({})
 // 已被下一稿取代的文件排在最后，默认打开最新一稿（V35-D-02）
 const supersededIds = computed(() => new Set(props.files.map(f => f.prev_file_id).filter(Boolean)))
@@ -266,10 +266,16 @@ const diffHint = computed(() => {
   return notes.join(' · ')
 })
 
-async function loadFile(id: string) {
-  if (!id || states[id]) return
+function loadFile(id: string) {
+  if (!id) return
+  // 选卡时画布可能还在读取同一份文件，定位必须等待这次读取。
+  if (states[id]) return states[id].pending
   const st = reactive<FileState>({ loading: true, error: '', available: true, nodes: [] })
   states[id] = st
+  st.pending = readNodes(id, st)
+  return st.pending
+}
+async function readNodes(id: string, st: FileState) {
   try {
     const res = await (props.nodeLoader ?? previewApi.nodes)(props.taskId, id)
     st.available = res.text_available
@@ -278,7 +284,7 @@ async function loadFile(id: string) {
     st.notices = res.docx_grid_notices
   } catch (e) {
     st.error = e instanceof ApiError ? e.message : '加载失败，请重试'
-  } finally { st.loading = false }
+  } finally { st.loading = false; st.pending = undefined }
 }
 async function reloadActive() {
   const fileId = activeId.value
@@ -391,7 +397,11 @@ function cellsWithGaps(cells: NodeView[]) {
 const unfolded = ref(new Set<string>())
 const annByLoc = computed(() => {
   const m = new Map<string, CanvasAnnotation[]>()
-  for (const a of props.annotations ?? []) m.set(a.loc, [...(m.get(a.loc) ?? []), a])
+  for (const a of props.annotations ?? []) {
+    const list = m.get(a.loc)
+    if (list) list.push(a)
+    else m.set(a.loc, [a])
+  }
   for (const list of m.values()) list.sort((a, b) => (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9))
   return m
 })
@@ -591,7 +601,44 @@ const SpeakerName: FunctionalComponent<{ node: PreviewNode; layer: 'r' | 'c' | '
   return h('span', { class: 'rx rx-meta' }, [h('span', { class: 'rx-r' }, utteranceLabel(node)), h('span', { class: ['rx-c', { code: coded }] }, code ?? '')])
 }
 SpeakerName.props = ['node', 'layer']
-const tagText = (tags: CanvasAnnotation[]) => `问题 ${tags.map(a => a.no).join(' · ')}`
+// 同处优先显示两条，其他编号只在展开时挂载；选中折叠项时仍显示其原编号。
+const expandedLoc = ref('')
+watch([activeId, view, () => props.annotations], () => { expandedLoc.value = '' })
+const FindingTags: FunctionalComponent<{ tags: CanvasAnnotation[] }> = ({ tags }) => {
+  const loc = tags[0]!.loc
+  const open = expandedLoc.value === loc
+  const hidden = props.selectedFindingId && tags.find((a, i) => i >= 2 && a.id === props.selectedFindingId)
+  const button = (a: CanvasAnnotation) => h('button', {
+    type: 'button', class: 'ann-tag', key: a.id, 'data-fid': a.id, title: a.title,
+    'aria-label': `问题 ${a.no}`, 'aria-pressed': a.id === props.selectedFindingId,
+    onClick: () => { closePop(); emit('select', a.id) },
+  }, a.no)
+  return h('span', {
+    class: ['ann-tags', { expanded: open }], role: 'group', 'aria-label': '此处问题',
+    onClick: (e: MouseEvent) => e.stopPropagation(),
+    onKeydown: (e: KeyboardEvent) => {
+      if (!open || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
+      const group = e.currentTarget as HTMLElement
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        group.querySelector<HTMLElement>('.ann-more')?.focus()
+        expandedLoc.value = ''
+      } else if (e.key === 'Home' || e.key === 'End') {
+        e.preventDefault()
+        const buttons = group.querySelectorAll<HTMLElement>('.ann-tag')
+        buttons[e.key === 'Home' ? 0 : buttons.length - 1]?.focus()
+      }
+    },
+  }, [
+    '问题', ...tags.slice(0, 2).map(button),
+    tags.length > 2 && h('button', {
+      type: 'button', class: 'ann-more', 'aria-expanded': open,
+      onClick: () => { expandedLoc.value = open ? '' : loc },
+    }, (open ? '收起' : `另有 ${tags.length - 2} 条`) + (hidden ? ' · 已选 ' + hidden.no : '')),
+    open && h('span', { class: 'ann-list' }, tags.slice(2).map(button)),
+  ])
+}
+FindingTags.props = ['tags']
 
 const flipping = ref(false)
 let flipTimer: ReturnType<typeof setTimeout> | undefined
@@ -780,20 +827,36 @@ const QUICK_PICK: UserCategory[] = ['PERSON', 'ORG', 'IM', 'ADDR']
 const QUICK_KIND: Record<string, string> = { PERSON: 'k-person', ORG: 'k-org', IM: 'k-contact', ADDR: 'k-addr' }
 
 // ---- 定位（4.4） ----
+const missingAnchor = ref('')
+let locateGeneration = 0
 async function locate(loc: string, text?: string, findingId?: string, reviewBlock = false) {
+  const generation = ++locateGeneration
+  missingAnchor.value = ''
   const file = loc === 'NOTE' ? sortedFiles.value[sortedFiles.value.length - 1] : sortedFiles.value.find(f => loc.startsWith(`F${f.seq}-`))
-  if (!file) return
+  if (!file) { missingAnchor.value = findingId ?? ''; return }
   // 原件视图下只切页签，由原件视图按 bbox 高亮
   if (view.value === 'raw' && rawAvailable(file) && !reviewBlock) { activeId.value = file.id; return }
   if (reviewBlock || !textView.value) view.value = textViewName()
   activeId.value = file.id
   await loadFile(file.id)
-  unfolded.value = new Set(unfolded.value).add(file.id)
+  if (!findingId) unfolded.value = new Set(unfolded.value).add(file.id)
   await nextTick()
+  const current = () => generation === locateGeneration && file.id === activeId.value && textView.value
+    && (!findingId || props.selectedFindingId === findingId)
+  if (!current()) return
   const box = scroller.value
+  if (!box || active.value?.error || !active.value?.available) return
   const targetLoc = wordGrid.value.masterByCell.get(loc) ?? loc
-  const node = box?.querySelector<HTMLElement>(`[data-node="${CSS.escape(targetLoc)}"]`)
-  if (!box || !node) return
+  const findNode = () => box.querySelector<HTMLElement>(`[data-node="${CSS.escape(targetLoc)}"]`)
+  let node = findNode()
+  // 长文已保留标注段；仅当锚点真实存在却被折叠时才展开。
+  if (!node && !unfolded.value.has(file.id) && active.value.nodes.some(n => n.loc === targetLoc)) {
+    unfolded.value = new Set(unfolded.value).add(file.id)
+    await nextTick()
+    if (!current()) return
+    node = findNode()
+  }
+  if (!node) { missingAnchor.value = findingId ?? ''; return }
   box.scrollTop += node.getBoundingClientRect().top - box.getBoundingClientRect().top - 80
   const marked = findingId ? node.querySelector<HTMLElement>(`[data-fid="${CSS.escape(findingId)}"]:not(.ann-tag)`) : null
   const candidates = Array.from(node.querySelectorAll<HTMLElement>('[data-seg]'))
@@ -998,6 +1061,7 @@ defineExpose({ locate, switchFile, toggleView, cancel, showDiff, reloadActive })
         </div>
       </div>
     </section>
+    <SiNotice v-if="isResult && missingAnchor && missingAnchor === selectedFindingId" type="warning" title="未找到这条意见对应的原文位置，请对照原件核实。" :closable="false" />
     <DocPreview v-if="!ocrDraft && view === 'raw' && activeFile" :task-id="taskId" :file="activeFile" :highlight="rawHighlight ?? (pickedOcr ? [pickedOcr] : [])" :node-loader="nodeLoader" :raw-loader="rawLoader" />
     <div v-else v-show="!ocrDraft" class="stage-wrap">
     <span v-if="restoring" class="sweep" :style="{ '--h': `${sweepH}px` }" aria-hidden="true" />
@@ -1021,7 +1085,7 @@ defineExpose({ locate, switchFile, toggleView, cancel, showDiff, reloadActive })
           <div v-if="b.t === 'node'" class="node" :class="[`kind-${b.nv.node.kind}`, { head: b.nv.node.kind === 'heading', note: b.nv.node.loc === 'NOTE', side: b.nv.node.part !== 'body' }, ...nodeClass(b.nv), { 'ocr-picked': pickedOcr === b.nv.node.loc, 'ocr-pickable': canPickOcr(b.nv.node) && b.nv.node.ocr_editable }]" :data-node="dn(layer, b.nv.node.loc)"
             :tabindex="layer !== 'c' && canPickOcr(b.nv.node) ? 0 : undefined" @keydown.enter.self.prevent="openOcr(b.nv.node)">
             <div v-if="b.nv.node.kind === 'utterance'" class="utterance-meta"><SpeakerName :node="b.nv.node" :layer="layer" /> · {{ stamp(b.nv.node.t_start_ms ?? 0) }}</div>
-            <button v-if="b.nv.tags" type="button" class="ann-tag" :data-fid="b.nv.tags[0]!.id">{{ tagText(b.nv.tags) }}</button>
+            <FindingTags v-if="b.nv.tags" :tags="b.nv.tags" />
             <span v-if="b.nv.diff && (b.nv.diff.untracked || diffTag(b.nv.diff))" class="d-tag" :class="{ 'd-tag-u': b.nv.diff.untracked && b.nv.diff.type !== 'format' }">{{ b.nv.diff.untracked && b.nv.diff.type !== 'format' ? (b.nv.diff.mixed ? '部分未留痕' : '未留痕') : diffTag(b.nv.diff) }}</span>
             <div v-if="b.nv.node.loc === 'NOTE'" class="side-label">本次补充说明</div>
             <span v-else-if="b.nv.node.part !== 'body'" class="side-label">{{ PART_LABELS[b.nv.node.part] ?? b.nv.node.part }}</span>
@@ -1037,10 +1101,11 @@ defineExpose({ locate, switchFile, toggleView, cancel, showDiff, reloadActive })
           </div>
           <div v-else-if="b.t === 'para'" class="node kind-utterance">
             <div class="utterance-meta"><SpeakerName :node="b.nvs[0]!.node" :layer="layer" /> · {{ stamp(b.nvs[0]!.node.t_start_ms ?? 0) }}</div>
-            <span v-for="nv in b.nvs" :key="nv.node.loc" class="sent" :data-node="dn(layer, nv.node.loc)" :class="nodeClass(nv)"><NodeText :nv="nv" :ai="view === 'ai'" :sel-id="selectedSuspectId" :sel-ph="selectedPlaceholder" :sel-fid="selectedFindingId" :layer="lyr(layer)" :kf="kindFilter" /></span>
+            <span v-for="nv in b.nvs" :key="nv.node.loc" class="sent" :data-node="dn(layer, nv.node.loc)" :class="nodeClass(nv)"><FindingTags v-if="nv.tags" :tags="nv.tags" /><NodeText :nv="nv" :ai="view === 'ai'" :sel-id="selectedSuspectId" :sel-ph="selectedPlaceholder" :sel-fid="selectedFindingId" :layer="lyr(layer)" :kf="kindFilter" /></span>
           </div>
           <div v-else-if="b.t === 'grid'" class="word-grid">
             <WordGrid :table="b.table" :cells="b.cells" :layer="layer" v-slot="{ nv }">
+              <FindingTags v-if="nv.tags" :tags="nv.tags" />
               <DiffText v-if="nv.diff" :c="nv.diff" />
               <NodeText v-else :nv="nv" :ai="view === 'ai'" :sel-id="selectedSuspectId" :sel-ph="selectedPlaceholder" :sel-fid="selectedFindingId" :layer="lyr(layer)" :kf="kindFilter" />
             </WordGrid>
@@ -1050,7 +1115,7 @@ defineExpose({ locate, switchFile, toggleView, cancel, showDiff, reloadActive })
               <td v-if="gap" :colspan="gap"></td>
               <td :data-node="dn(layer, c.node.loc)" :class="[nodeClass(c), { 'ocr-picked': pickedOcr === c.node.loc, 'ocr-pickable': canPickOcr(c.node) && c.node.ocr_editable }]"
               :tabindex="layer !== 'c' && canPickOcr(c.node) ? 0 : undefined" :data-fid="c.bar ? c.tags?.[0]?.id : undefined"
-              @keydown.enter.self.prevent="openOcr(c.node)"><DiffText v-if="c.diff" :c="c.diff" /><NodeText v-else :nv="c" :ai="view === 'ai'" :sel-id="selectedSuspectId" :sel-ph="selectedPlaceholder" :sel-fid="selectedFindingId" :layer="lyr(layer)" :kf="kindFilter" /></td></template></tr></tbody>
+              @keydown.enter.self.prevent="openOcr(c.node)"><FindingTags v-if="c.tags" :tags="c.tags" /><DiffText v-if="c.diff" :c="c.diff" /><NodeText v-else :nv="c" :ai="view === 'ai'" :sel-id="selectedSuspectId" :sel-ph="selectedPlaceholder" :sel-fid="selectedFindingId" :layer="lyr(layer)" :kf="kindFilter" /></td></template></tr></tbody>
           </table>
           <button v-else type="button" class="fold" :tabindex="layer === 'c' ? -1 : undefined" @click="unfolded = new Set(unfolded).add(activeId)">{{ b.n }} 段{{ isResult ? '无标注' : '未改动' }} · 展开</button>
         </template>
@@ -1220,8 +1285,13 @@ defineExpose({ locate, switchFile, toggleView, cancel, showDiff, reloadActive })
 .ann-bar-low { --bar: var(--si-info); }
 .local-bar { --bar: var(--si-ink-3); }
 td.ann-bar, td.local-bar { margin-left: 0; padding-left: 8px; cursor: pointer; }
-.ann-tag { float: right; margin: 0 0 4px 8px; padding: 0 6px; border: 0; border-radius: var(--si-radius-tag); background: var(--si-surface-2); color: var(--si-ink-2); font: var(--si-font-label-sm); line-height: 20px; cursor: pointer; }
-.ann-hit > .ann-tag { background: var(--el-color-primary); color: var(--si-white); }
+:deep(.ann-tags) { float: right; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px; max-width: calc(100% - 8px); margin: 0 0 4px 8px; color: var(--si-ink-2); font: var(--si-font-label-sm); }
+:deep(.ann-tags.expanded) { float: none; margin-left: 0; }
+:deep(.ann-list) { flex: 1 1 100%; min-width: 0; display: flex; flex-wrap: wrap; gap: 4px; max-height: 136px; overflow-y: auto; padding: 4px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-sm); }
+:deep(.ann-tag), :deep(.ann-more) { min-height: 24px; padding: 0 6px; border: 0; border-radius: var(--si-radius-tag); background: var(--si-surface-2); color: var(--si-ink-2); font: inherit; font-variant-numeric: tabular-nums; cursor: pointer; }
+:deep(.ann-more), :deep(.ann-tag:hover) { color: var(--si-blue-ink); background: var(--si-blue-tint); }
+:deep(.ann-tag[aria-pressed="true"]) { background: var(--el-color-primary); color: var(--si-white); }
+:deep(.ann-tag:focus-visible), :deep(.ann-more:focus-visible) { outline: 2px solid var(--si-focus); outline-offset: -2px; }
 :deep(.ann) { color: inherit; border-radius: 2px; cursor: pointer; }
 :deep(.ann-high) { background: var(--si-hl-high); box-shadow: inset 0 -2px 0 var(--si-danger); }
 :deep(.ann-medium) { background: var(--si-hl-medium); box-shadow: inset 0 -2px 0 var(--si-warn); }
