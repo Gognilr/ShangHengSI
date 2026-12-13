@@ -19,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const DESKTOP_MANIFEST_PATH: &str = "/downloads/desktop/latest.json";
 pub const DESKTOP_MANIFEST_SIG_PATH: &str = "/downloads/desktop/latest.json.sig";
 pub const DESKTOP_DOWNLOAD_PREFIX: &str = "/downloads/desktop/";
+const MANUAL_DOWNLOAD_PATH: &str = "/api/v1/client/desktop-download";
 pub const CLIENT_VERSION_API_PATH: &str = "/api/v1/client/version";
 pub const EXPECTED_ARCH: &str = "windows-x86_64";
 
@@ -32,7 +33,7 @@ const P256_SPKI_PREFIX: [u8; 27] = [
     0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
 ];
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct UpdatePackage {
     pub filename: String,
     pub url: String,
@@ -41,7 +42,7 @@ pub struct UpdatePackage {
     pub signature: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct UpdateManifest {
     pub version: String,
     pub arch: String,
@@ -179,7 +180,7 @@ pub fn embedded_updater_pubkey_pem() -> &'static str {
 
 /// 严格校验安装包文件名与下载路径：仅允许同源 `/downloads/desktop/ShanghengSI-<ver>-x64-setup.exe`。
 pub fn validate_package_target(pkg: &UpdatePackage) -> Result<(), String> {
-    let fname = pkg.filename.trim();
+    let fname = pkg.filename.as_str();
     if fname.is_empty()
         || fname.contains('/')
         || fname.contains('\\')
@@ -189,11 +190,13 @@ pub fn validate_package_target(pkg: &UpdatePackage) -> Result<(), String> {
     {
         return Err("更新包文件名不符合正式桌面客户端安全白名单".into());
     }
-    let ver_part = &fname["ShanghengSI-".len()..fname.len() - "-x64-setup.exe".len()];
+    let ver_part = fname.strip_prefix("ShanghengSI-")
+        .and_then(|s| s.strip_suffix("-x64-setup.exe"))
+        .ok_or("更新包文件名缺少版本号")?;
     SemVer::parse(ver_part).map_err(|_| "更新包文件名中的版本号格式无效".to_string())?;
 
     let expected_url = format!("{DESKTOP_DOWNLOAD_PREFIX}{fname}");
-    if pkg.url.trim() != expected_url {
+    if pkg.url != expected_url {
         return Err("更新包下载地址不在允许的内网独立更新目录内，已拒绝".into());
     }
     if pkg.size == 0 || pkg.size as usize > MAX_INSTALLER_BYTES {
@@ -397,7 +400,12 @@ pub fn verify_and_parse_manifest(
     verify_ecdsa_p256_bytes(pubkey_pem, manifest_bytes, manifest_sig_b64)?;
     let manifest: UpdateManifest = serde_json::from_slice(manifest_bytes)
         .map_err(|e| format!("更新清单 JSON 解析失败: {e}"))?;
-    if manifest.arch.trim() != EXPECTED_ARCH {
+    validate_manifest(&manifest)?;
+    Ok(manifest)
+}
+
+fn validate_manifest(manifest: &UpdateManifest) -> Result<(), String> {
+    if manifest.arch != EXPECTED_ARCH {
         return Err(format!(
             "更新包架构不匹配（期望 {EXPECTED_ARCH}，实际 {}）",
             manifest.arch
@@ -406,7 +414,10 @@ pub fn verify_and_parse_manifest(
     SemVer::parse(&manifest.version)?;
     SemVer::parse(&manifest.min_server_version)?;
     validate_package_target(&manifest.package)?;
-    Ok(manifest)
+    if manifest.package.filename != format!("ShanghengSI-{}-x64-setup.exe", manifest.version) {
+        return Err("更新清单与安装包版本不一致，请管理员核对发布内容".into());
+    }
+    Ok(())
 }
 
 /// 综合当前客户端版本、公司服务器版本与已验签更新清单，给出明确判定（不兼容绝不循环重启）。
@@ -420,24 +431,24 @@ pub fn evaluate_compatibility(
     let min_srv = SemVer::parse(&manifest.min_server_version)?;
     let min_cli = SemVer::parse(&server.min_client_version)?;
 
-    // 1. 服务端版本若为正式语义版本，必须 >= 新客户端声明的 min_server_version
-    if let Ok(srv_ver) = SemVer::parse(&server.server_version) {
-        if srv_ver < min_srv {
-            return Ok(UpdateCheckResult {
-                status: UpdateCheckStatus::Incompatible,
-                current_version: current_version.to_string(),
-                latest_version: Some(manifest.version.clone()),
-                server_version: Some(server.server_version.clone()),
-                min_server_version: Some(manifest.min_server_version.clone()),
-                min_client_version: Some(server.min_client_version.clone()),
-                notes: Some(manifest.notes.trim().to_string()),
-                package_size: Some(manifest.package.size),
-                message: format!(
-                    "发现新客户端版本 v{}，但公司服务器当前版本为 v{}（要求不低于 v{}），暂不安装以避免兼容问题，请联系管理员先升级公司服务器。",
-                    manifest.version, server.server_version, manifest.min_server_version
-                ),
-            });
-        }
+    // 无法核对兼容性时不推断服务端版本，更不能将其当作新版客户端。
+    let srv_ver = SemVer::parse(&server.server_version)
+        .map_err(|_| "无法核对公司服务器版本，已暂停安装。".to_string())?;
+    if srv_ver < min_srv {
+        return Ok(UpdateCheckResult {
+            status: UpdateCheckStatus::Incompatible,
+            current_version: current_version.to_string(),
+            latest_version: Some(manifest.version.clone()),
+            server_version: Some(server.server_version.clone()),
+            min_server_version: Some(manifest.min_server_version.clone()),
+            min_client_version: Some(server.min_client_version.clone()),
+            notes: Some(manifest.notes.trim().to_string()),
+            package_size: Some(manifest.package.size),
+            message: format!(
+                "发现新客户端版本 v{}，但公司服务器当前版本为 v{}（要求不低于 v{}），暂不安装以避免兼容问题，请联系管理员先升级公司服务器。",
+                manifest.version, server.server_version, manifest.min_server_version
+            ),
+        });
     }
 
     // 2. 新客户端版本必须 >= 服务端声明的 min_client_version
@@ -497,12 +508,12 @@ pub fn evaluate_compatibility(
 }
 
 /// 联网（仅限单一锁定内网商衡 HTTPS 服务器）拉取并严格验签更新清单与服务端兼容信息。
-pub fn fetch_verified_plan(
+fn fetch_verified_plan(
     cfg: &EffectiveConfig,
     pubkey_pem: &str,
-) -> Result<VerifiedUpdatePlan, String> {
+) -> Result<Option<VerifiedUpdatePlan>, String> {
     if pubkey_pem.trim().is_empty() {
-        return Err("当前安装包未内置更新验签公钥，已拒绝自动更新".into());
+        return Ok(None);
     }
 
     let (ver_status, ver_body) =
@@ -518,7 +529,7 @@ pub fn fetch_verified_plan(
     let (m_status, manifest_bytes) =
         session::https_get_bytes(cfg, DESKTOP_MANIFEST_PATH, MAX_MANIFEST_BYTES)?;
     if m_status == 404 {
-        return Err("公司服务器暂未发布新的桌面客户端更新包".into());
+        return Ok(None);
     }
     if m_status != 200 {
         return Err(format!("获取客户端更新清单失败（HTTP {m_status}）"));
@@ -534,53 +545,65 @@ pub fn fetch_verified_plan(
         .trim();
 
     let manifest = verify_and_parse_manifest(pubkey_pem, &manifest_bytes, sig_str)?;
-    Ok(VerifiedUpdatePlan { manifest, server })
+    Ok(Some(VerifiedUpdatePlan { manifest, server }))
 }
 
-/// 检查当前锁定内网服务器的客户端更新状态。
-pub fn check_for_update(cfg: &EffectiveConfig) -> UpdateCheckResult {
-    let pubkey = embedded_updater_pubkey_pem();
-    if pubkey.is_empty() {
-        return UpdateCheckResult {
-            status: UpdateCheckStatus::Unconfigured,
-            current_version: APP_VERSION.to_string(),
-            latest_version: None,
-            server_version: None,
-            min_server_version: None,
-            min_client_version: None,
-            notes: None,
-            package_size: None,
-            message: "当前安装包未内置更新验签公钥，未启用自动更新。".into(),
-        };
+/// 人工下载清单只提供浏览器登录页提示。绝不把其中的地址、安装包或版本交给安装流程。
+fn newer_manual_version(current: &str, bytes: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Link { filename: String, url: String }
+    #[derive(Deserialize)]
+    struct Listing { version: String, arch: String, package: Link }
+    let entry: Listing = serde_json::from_slice(bytes).ok()?;
+    let v = SemVer::parse(&entry.version).ok()?;
+    let filename = format!("ShanghengSI-{}-x64-setup.exe", entry.version);
+    if entry.arch != EXPECTED_ARCH || entry.version != format!("{}.{}.{}", v.major, v.minor, v.patch)
+        || entry.package.filename != filename || entry.package.url != format!("{DESKTOP_DOWNLOAD_PREFIX}{filename}")
+        || v <= SemVer::parse(current).ok()? {
+        return None;
     }
+    Some(entry.version)
+}
 
-    match fetch_verified_plan(cfg, pubkey) {
-        Ok(plan) => match evaluate_compatibility(APP_VERSION, &plan.server, &plan.manifest) {
-            Ok(res) => res,
-            Err(e) => UpdateCheckResult {
-                status: UpdateCheckStatus::Error,
-                current_version: APP_VERSION.to_string(),
-                latest_version: None,
-                server_version: Some(plan.server.server_version),
-                min_server_version: None,
-                min_client_version: Some(plan.server.min_client_version),
-                notes: None,
-                package_size: None,
-                message: e,
-            },
+fn inspect_channel(
+    current: &str,
+    signed: Result<Option<VerifiedUpdatePlan>, String>,
+    manual: impl FnOnce() -> Option<String>,
+) -> (UpdateCheckResult, Option<UpdateManifest>) {
+    let notice = |status, latest_version, message| UpdateCheckResult {
+        status, current_version: current.to_owned(), latest_version, message,
+        server_version: None, min_server_version: None, min_client_version: None,
+        notes: None, package_size: None,
+    };
+    // 只在未配置、未发布或签名通道没有新版时查看人工入口。验签失败和不兼容绝不降级。
+    let fallback = match signed {
+        Ok(Some(plan)) => match evaluate_compatibility(current, &plan.server, &plan.manifest) {
+            Ok(res) if res.status == UpdateCheckStatus::Available => return (res, Some(plan.manifest)),
+            Ok(res) if res.status == UpdateCheckStatus::UpToDate => res,
+            Ok(res) => return (res, None),
+            Err(e) => return (notice(UpdateCheckStatus::Error, None, e), None),
         },
-        Err(e) => UpdateCheckResult {
-            status: UpdateCheckStatus::Error,
-            current_version: APP_VERSION.to_string(),
-            latest_version: None,
-            server_version: None,
-            min_server_version: None,
-            min_client_version: None,
-            notes: None,
-            package_size: None,
-            message: e,
-        },
+        Err(e) => return (notice(UpdateCheckStatus::Error, None, e), None),
+        Ok(None) => notice(UpdateCheckStatus::Unconfigured, None,
+            "本机未配置更新公钥，或公司服务器尚未发布签名清单，无法在线升级。".into()),
+    };
+    if let Some(version) = manual() {
+        let message = format!("公司浏览器登录页提供客户端 v{version}（本机 v{current}）。\n此为人工下载信息，未通过应用内更新验签，不会自动安装。请与管理员核对后，在浏览器打开公司登录页选择「下载桌面客户端」。");
+        return (notice(UpdateCheckStatus::Unconfigured, Some(version), message), None);
     }
+    (fallback, None)
+}
+
+pub(crate) fn check_for_prompt(cfg: &EffectiveConfig) -> (UpdateCheckResult, Option<UpdateManifest>) {
+    inspect_channel(APP_VERSION, fetch_verified_plan(cfg, embedded_updater_pubkey_pem()), || {
+        let (status, body) = session::https_get_bytes(cfg, MANUAL_DOWNLOAD_PATH, MAX_MANIFEST_BYTES).ok()?;
+        if status != 200 { return None; }
+        newer_manual_version(APP_VERSION, &body)
+    })
+}
+
+pub fn check_for_update(cfg: &EffectiveConfig) -> UpdateCheckResult {
+    check_for_prompt(cfg).0
 }
 
 /// 对已下载的临时安装包执行字节大小、SHA-256 与 ECDSA P-256 公钥严格验签；失败立即删除临时文件。
@@ -650,17 +673,28 @@ pub(crate) fn record_checked_install(
     Ok(state_path)
 }
 
-/// 下载、严格验签并准备执行安装（返回已验签并落盘的安装包路径，由调用方安全退出后启动）。
-pub fn download_and_prepare_install(
-    cfg: &EffectiveConfig,
-    local_data_dir: &Path,
-) -> Result<(PathBuf, UpdateManifest), String> {
-    let pubkey = embedded_updater_pubkey_pem();
-    let plan = fetch_verified_plan(cfg, pubkey)?;
-    let eval = evaluate_compatibility(APP_VERSION, &plan.server, &plan.manifest)?;
+fn recheck_target(
+    current: &str, confirmed: &UpdateManifest, plan: &VerifiedUpdatePlan,
+) -> Result<(), String> {
+    if &plan.manifest != confirmed {
+        return Err("发布内容已变化，请重新检查更新并确认。".into());
+    }
+    let eval = evaluate_compatibility(current, &plan.server, &plan.manifest)?;
     if eval.status != UpdateCheckStatus::Available {
         return Err(eval.message);
     }
+    Ok(())
+}
+
+/// 下载、严格验签并准备执行安装（返回已验签并落盘的安装包路径，由调用方安全退出后启动）。
+pub(crate) fn download_and_prepare_install(
+    cfg: &EffectiveConfig,
+    local_data_dir: &Path,
+    confirmed: &UpdateManifest,
+) -> Result<(PathBuf, UpdateManifest), String> {
+    let pubkey = embedded_updater_pubkey_pem();
+    let plan = fetch_verified_plan(cfg, pubkey)?.ok_or("签名更新通道已不可用，请重新检查更新。")?;
+    recheck_target(APP_VERSION, confirmed, &plan)?;
 
     let pending_dir = local_data_dir.join("updates").join("pending");
     fs::create_dir_all(&pending_dir).map_err(|e| format!("创建临时更新目录失败: {e}"))?;
@@ -1020,6 +1054,23 @@ mod tests {
     }
 
     #[test]
+    fn manual_metadata_is_notice_only_and_cannot_replace_failed_verification() {
+        let listing = r#"{"version":"3.9.5","arch":"windows-x86_64","package":{"filename":"ShanghengSI-3.9.5-x64-setup.exe","url":"/downloads/desktop/ShanghengSI-3.9.5-x64-setup.exe"}}"#;
+        let manual = || newer_manual_version("3.9.3", listing.as_bytes());
+        let (res, target) = inspect_channel("3.9.3", Ok(None), manual);
+        assert_eq!(res.status, UpdateCheckStatus::Unconfigured);
+        assert_eq!(res.latest_version.as_deref(), Some("3.9.5"));
+        assert!(target.is_none());
+        assert!(newer_manual_version("3.9.5", listing.as_bytes()).is_none());
+        for invalid in [listing.replace("x86_64", "arm64"), listing.replace("/desktop/", "/windows/")] {
+            assert!(newer_manual_version("3.9.3", invalid.as_bytes()).is_none());
+        }
+        let (failed, target) = inspect_channel("3.9.3", Err("验签失败".into()), || panic!("不得降级"));
+        assert_eq!(failed.status, UpdateCheckStatus::Error);
+        assert!(target.is_none());
+    }
+
+    #[test]
     fn compatibility_check_blocks_incompatible_server_without_restart_loop() {
         let manifest = UpdateManifest {
             version: "3.9.1".into(),
@@ -1061,5 +1112,21 @@ mod tests {
         // 已是 3.9.1 -> UpToDate（不重复安装）
         let res3 = evaluate_compatibility("3.9.1", &ok_server, &manifest).unwrap();
         assert_eq!(res3.status, UpdateCheckStatus::UpToDate);
+
+        let mut plan = VerifiedUpdatePlan { server: ok_server, manifest: manifest.clone() };
+        let (notice, target) = inspect_channel("3.9.1", Ok(Some(plan.clone())), || Some("3.9.5".into()));
+        assert_eq!(notice.status, UpdateCheckStatus::Unconfigured);
+        assert!(target.is_none());
+        let (_, signed) = inspect_channel("3.9.0", Ok(Some(plan.clone())), || panic!("签名通道优先"));
+        let accepted = signed.unwrap();
+        assert!(recheck_target("3.9.0", &accepted, &plan).is_ok());
+        plan.server.server_version = "dev".into();
+        assert!(recheck_target("3.9.0", &accepted, &plan).is_err());
+        plan.server.server_version = "3.9.2".into();
+        plan.manifest.package.sha256 = "c".repeat(64);
+        assert!(recheck_target("3.9.0", &accepted, &plan).is_err());
+        assert!(validate_manifest(&accepted).is_ok());
+        plan.manifest.version = "3.9.2".into();
+        assert!(validate_manifest(&plan.manifest).is_err());
     }
 }

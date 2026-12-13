@@ -16,6 +16,8 @@ test('an update lease cannot interrupt microphone permission, recording, drafts 
         return f.startsWith(dist+path.sep)&&fs.existsSync(f)?route.fulfill({path:f}):route.fulfill({status:404})
       }
       assert.equal(req.method(), 'GET')
+      // 无全员公告时服务端返回 null，不能用通用列表占位触发无内容的遮挡弹窗。
+      if (u.pathname === '/api/v1/auth/announcements/next') return route.fulfill({contentType:'application/json', body:'null'})
       const data = u.pathname==='/api/v1/auth/me' ? {user:{id:'33000000-0000-4000-8000-000000000001',username:'fixture',
         display_name:'测试',roles:[],permissions:['use.meeting'],must_change_password:false},alerts:[],csrf_token:'fixture',version:'3.9.0'}
         : {items:[],asr_enabled:true}
