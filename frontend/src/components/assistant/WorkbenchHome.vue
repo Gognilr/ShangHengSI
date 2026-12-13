@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import SiBadge from '@/components/ui/SiBadge.vue'
+import SiNotice from '@/components/ui/SiNotice.vue'
 // 工作台首页（V39Q-13，Web 与桌面端共用）：顶部轻量化问候与出口信任条 → 中间聚焦「待你处理」（最多 5 条，无待办时一行清爽空态）→ 底部居中固定问答输入框（宽 760）+ 紧贴其上的 4 个快捷开始小胶囊。
 // busy：已加入文件、还没发出第一条消息的会话，中间仅保留“只在本机”提示，输入框原地不动。
 import { computed, onBeforeUnmount, onMounted, ref, type Component } from 'vue'
@@ -47,25 +48,46 @@ function pickQuick(item: Quick) {
 }
 
 // ---- 待你处理与出口信任条数据 ----
-const pendingInvoice = ref<PendingCount | null>(null), invoiceUnavailable = ref(false)
-let historyActive = true
-onBeforeUnmount(() => { historyActive = false })
-const history = ref<HistoryItem[]>([]), stats = ref<MyStats | null>(null), loaded = ref(false)
+const history = ref<HistoryItem[]>([]), pendingInvoice = ref<PendingCount | null>(null)
+const stats = ref<MyStats | null>(null)
+const canReadInvoice = computed(() => auth.can('use.invoice_folder', 'content.invoice_audit'))
+type ReadState = 'loading' | 'failed' | 'ready'
+const historyState = ref<ReadState>('loading'), invoiceState = ref<ReadState>('loading')
+const reading = computed(() => historyState.value === 'loading' || (canReadInvoice.value && invoiceState.value === 'loading'))
+const complete = computed(() => historyState.value === 'ready' && (!canReadInvoice.value || invoiceState.value === 'ready'))
+let active = true
+const owner = auth.user?.id
+const current = () => active && owner === auth.user?.id
+onBeforeUnmount(() => { active = false })
+
+// 只重试失败来源；统计或某项延迟时，已取得的待办照常可用。
+async function readHistory() {
+  historyState.value = 'loading'
+  try {
+    const data = await assistantApi.history({ page: 1 })
+    if (!current()) return
+    history.value = data.items
+    historyState.value = 'ready'
+  } catch { if (current()) historyState.value = 'failed' }
+}
+async function readInvoice() {
+  if (!canReadInvoice.value) return
+  invoiceState.value = 'loading'
+  try {
+    const data = await folderApi.pending()
+    if (!current() || !canReadInvoice.value) return
+    pendingInvoice.value = data
+    invoiceState.value = 'ready'
+  } catch { if (current()) invoiceState.value = 'failed' }
+}
 onMounted(async () => {
   if (props.busy) return
-  const owner = auth.user?.id
-  const allowed = auth.can('use.invoice_folder', 'content.invoice_audit')
-  const [h, st, inv] = await Promise.allSettled([
-    assistantApi.history({ page: 1 }),
-    assistantApi.stats(),
-    allowed ? folderApi.pending() : Promise.resolve(null),
-  ])
-  if (!historyActive || owner !== auth.user?.id) return
-  if (inv.status === 'fulfilled') pendingInvoice.value = inv.value
-  else invoiceUnavailable.value = allowed
-  if (h.status === 'fulfilled') history.value = h.value.items
-  if (st.status === 'fulfilled') stats.value = st.value
-  loaded.value = true
+  void readHistory()
+  void readInvoice()
+  try {
+    const data = await assistantApi.stats()
+    if (current()) stats.value = data
+  } catch { /* 非必需统计不可用时，保留安全说明，不补零。 */ }
 })
 
 type ModKey = 'review' | 'bid' | 'meet' | 'trans' | 'inv'
@@ -120,15 +142,24 @@ const todos = computed<Todo[]>(() => {
       </div>
     </div>
 
-    <div class="hub-mid" :class="{ 'is-empty': !busy && loaded && !todos.length }">
+    <div class="hub-mid" :class="{ 'is-empty': !busy && complete && !todos.length }">
       <p v-if="busy && hasFiles" class="busy-note">
         <span class="local-tag"><Lock :size="13" :stroke-width="2" />公司内网</span>
         读取和遮住都在公司服务器上完成。可以离开页面，处理完会在“待你处理”里提醒。
       </p>
       <template v-else-if="!busy">
+        <SiNotice v-if="historyState === 'failed'" type="error" class="gap">
+          {{ canReadInvoice ? '发票以外的待办暂时读不到。' : '待办暂时读不到。' }}
+          <el-button link type="primary" @click="readHistory">重试读取待办</el-button>
+        </SiNotice>
+        <SiNotice v-if="canReadInvoice && invoiceState === 'failed'" type="error" class="gap">
+          发票待办暂时读不到。
+          <el-button link type="primary" @click="readInvoice">重试读取发票待办</el-button>
+        </SiNotice>
+        <div v-if="reading" class="todo-wait si-wait" role="status">正在读取待办…</div>
         <section v-if="todos.length" class="todo" aria-label="待你处理">
           <div class="todo-bar">
-            <h2 class="todo-h">待你处理<SiBadge tone="warning" class="num">{{ todos.length }}</SiBadge></h2>
+            <h2 class="todo-h">待你处理<SiBadge v-if="complete" tone="warning" class="num">{{ todos.length }}</SiBadge></h2>
             <router-link v-if="todos.length > 5" to="/history" class="todo-more">查看全部</router-link>
           </div>
           <div class="todo-list">
@@ -140,9 +171,9 @@ const todos = computed<Todo[]>(() => {
             </div>
           </div>
         </section>
-        <p v-else-if="loaded" class="todo-empty" role="status">
+        <p v-else-if="complete" class="todo-empty" role="status">
           <CheckCircle2 :size="15" :stroke-width="1.75" aria-hidden="true" />
-          <span>{{ invoiceUnavailable ? '其他事项已读取；发票待办尚未取得，可到企业发票夹重试。' : '当前没有待你处理的事项，可直接拖入文件或向商衡提问。' }}</span>
+          <span>当前没有待你处理的事项，可直接拖入文件或向商衡提问。</span>
         </p>
       </template>
     </div>
@@ -191,6 +222,7 @@ const todos = computed<Todo[]>(() => {
 .m-bid { --mc: var(--si-m-bid); --mc-soft: var(--si-m-bid-soft); }
 .m-meet { --mc: var(--si-m-meet); --mc-soft: var(--si-m-meet-soft); }
 .m-trans { --mc: var(--si-m-trans); --mc-soft: var(--si-m-trans-soft); }
+.todo-wait { padding: 16px; margin-bottom: 12px; border-radius: var(--si-radius-card); background: var(--si-hover-bg); color: var(--si-ink-3); }
 .todo { width: 100%; }
 .todo-bar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
 .todo-h { display: flex; align-items: center; gap: 10px; margin: 0; font: var(--si-font-h3); color: var(--si-ink-1); }

@@ -8,7 +8,8 @@ import { isReviewSession, sessionLocation } from '@/api/assistant'
 import { searchApi, type SearchResult } from '@/api/search'
 import { useAuthStore } from '@/stores/auth'
 import SiTrip from '@/components/ui/SiTrip.vue'
-import { formatShort } from '@/utils/time'
+import SiNotice from '@/components/ui/SiNotice.vue'
+import { formatShort, formatDateTime } from '@/utils/time'
 import { rowTrip, type Trip } from '@/utils/trip'
 
 // 全局搜索（V3-A 6.2，澄明二版 6.2）：操作、页面在本地过滤；审核、标书初审与会话来自接口（只含本人任务），
@@ -23,7 +24,9 @@ interface Entry { key: string; group: string; label: string; icon: Component; mo
 
 const query = ref('')
 const result = ref<SearchResult>({ reviews: [], sessions: [], findings: [], bids: [] })
-const searching = ref(false)
+const searching = ref(false), failed = ref(false)
+const updatedAt = ref('')
+let displayedQuery = ''
 const active = ref(0)
 const input = ref<HTMLInputElement | null>(null)
 let timer: ReturnType<typeof setTimeout> | undefined
@@ -76,27 +79,49 @@ const groups = computed(() => {
   }
   return out
 })
-const noResult = computed(() => query.value.trim().length > 0 && !searching.value && !entries.value.length)
+const noResult = computed(() => !!updatedAt.value && !searching.value && !failed.value && !entries.value.length)
 
-watch(open, value => {
-  if (value) { query.value = ''; result.value = { reviews: [], sessions: [], findings: [], bids: [] }; active.value = 0; void nextTick(() => input.value?.focus()) }
-  else { clearTimeout(timer); ++version }
-})
-watch(query, value => {
-  clearTimeout(timer)
-  const q = value.trim()
+function resetResults() {
+  result.value = { reviews: [], sessions: [], findings: [], bids: [] }
+  displayedQuery = ''
+  updatedAt.value = ''
   active.value = 0
+}
+watch(open, value => {
+  clearTimeout(timer)
+  ++version
+  searching.value = failed.value = false
+  if (value) {
+    query.value = ''
+    resetResults()
+    void nextTick(() => input.value?.focus())
+  }
+})
+function search(retry = false) {
+  clearTimeout(timer)
+  const q = query.value.trim()
   const current = ++version
-  if (!q) { result.value = { reviews: [], sessions: [], findings: [], bids: [] }; searching.value = false; return }
+  failed.value = false
+  if (q !== displayedQuery) resetResults()
+  if (!q || !open.value) { searching.value = false; return }
   searching.value = true
   timer = setTimeout(async () => {
     try {
       const data = await searchApi.search(q.slice(0, 50))
-      if (current === version) result.value = data
-    } catch { if (current === version) result.value = { reviews: [], sessions: [], findings: [], bids: [] } }
+      if (current !== version) return
+      result.value = data
+      displayedQuery = q
+      updatedAt.value = formatDateTime(new Date())
+      active.value = 0
+    } catch { if (current === version) failed.value = true }
     finally { if (current === version) searching.value = false }
-  }, 300)
-})
+  }, retry ? 0 : 300)
+}
+watch(query, () => search())
+function retrySearch() {
+  search(true)
+  input.value?.focus()
+}
 
 function choose(entry: Entry | undefined) {
   if (!entry) return
@@ -127,6 +152,11 @@ function parts(label: string): [string, string, string] {
       <input ref="input" v-model="query" placeholder="搜索审核、标书、问题、会话、页面或操作" aria-label="搜索" maxlength="50" @keydown="onKey">
       <kbd class="si-kbd">Esc</kbd>
     </div>
+    <SiNotice v-if="failed" type="error" class="gs-notice">
+      个人记录搜索失败。<span v-if="updatedAt">上次更新 {{ updatedAt }}。</span>
+      <el-button link type="primary" @click="retrySearch">重试</el-button>
+    </SiNotice>
+    <div v-if="searching" class="gs-notice si-wait" role="status">正在搜索个人记录…</div>
     <div class="results" role="listbox" aria-label="搜索结果">
       <template v-if="!noResult">
         <div v-for="g in groups" :key="g.name" class="group">
@@ -154,6 +184,7 @@ html[data-fx="full"] .global-search.el-dialog { background: var(--si-glass); bac
 .global-search .gs-in { display: flex; align-items: center; gap: 12px; height: 60px; padding: 0 20px; border-bottom: 1px solid var(--si-hair); color: var(--si-ink-3); }
 .global-search .gs-in input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--si-ink-1); font: var(--si-font-body); font-size: calc(17px * var(--si-fs)); }
 .global-search .gs-in input::placeholder { color: var(--si-ink-4); }
+.global-search .gs-notice { margin: 8px 8px 0; }
 .global-search .results { padding: 8px; max-height: min(420px, 50vh); overflow-y: auto; }
 .global-search .group-title { display: flex; align-items: center; gap: 8px; padding: 10px 12px 6px; font: var(--si-font-caption); font-weight: 500; color: var(--si-ink-4); }
 .global-search .group-title .gm { width: 10px; height: 10px; border-radius: 3px; background: var(--mc, var(--si-brand-2)); }

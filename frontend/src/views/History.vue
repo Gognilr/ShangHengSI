@@ -17,7 +17,7 @@ import EmptyState from '@/components/EmptyState.vue'
 import RowMore from '@/components/RowMore.vue'
 import { ASSISTANT_STATUS, docTypeLabel, stanceLabel, statusLabel, statusTag } from '@/utils/labels'
 import type { SaveResult } from '@/utils/save'
-import { formatShort } from '@/utils/time'
+import { formatShort, formatDateTime } from '@/utils/time'
 import { FileSearch, Search } from '@lucide/vue'
 
 const router = useRouter(), route = useRoute(), auth = useAuthStore()
@@ -28,8 +28,9 @@ const items = ref<HistoryItem[]>([])
 const total = ref(0)
 const page = ref(1)
 const pageSize = ref(20)
-const loading = ref(false)
-const initialLoad = ref(true)
+const loading = ref(true)
+const updatedAt = ref('')
+const retryPage = ref(1)
 const error = ref('')
 const exporting = ref('')
 
@@ -69,6 +70,9 @@ const q = ref('')
 // 日期范围：YYYY-MM-DD（按 Asia/Shanghai 日界，由后端换算）
 const range = ref<[string, string] | null>(null)
 
+const filtered = computed(() => !!q.value.trim() || !!range.value || kind.value !== 'all')
+const filterKey = computed(() => JSON.stringify([kind.value, q.value.trim(), range.value]))
+let displayedFilters = ''
 let requestVersion = 0
 let debounce: ReturnType<typeof setTimeout> | undefined
 
@@ -97,22 +101,26 @@ async function load(requestedPage = page.value) {
     items.value = res.items
     total.value = res.total
     pageSize.value = res.page_size
+    displayedFilters = filterKey.value
+    updatedAt.value = formatDateTime(new Date())
   } catch (e) {
-    if (version === requestVersion) error.value = e instanceof ApiError ? e.message : '加载失败，请刷新页面'
+    if (version !== requestVersion) return
+    retryPage.value = requestedPage
+    error.value = e instanceof ApiError ? e.message : '暂时无法连接服务器'
   } finally {
-    if (version === requestVersion) {
-      loading.value = false
-      initialLoad.value = false
-    }
+    if (version === requestVersion) loading.value = false
   }
 }
 
 function resetFilters() {
   clearTimeout(debounce)
   ++requestVersion
-  page.value = 1
-  items.value = []
-  total.value = 0
+  if (displayedFilters !== filterKey.value) {
+    page.value = 1
+    items.value = []
+    total.value = 0
+    updatedAt.value = ''
+  }
   error.value = ''
   loading.value = true
 }
@@ -189,6 +197,7 @@ async function remove(row: HistoryItem) {
   try {
     await (bid ? bidApi.remove(row.id) : session ? assistantApi.remove(row.id) : tasksApi.remove(row.id))
     ElMessage.success('已删除')
+    items.value = items.value.filter(item => item.id !== row.id)
     await load()
   } catch (e) {
     ElMessage.error(e instanceof ApiError ? e.message : '删除失败，请重试')
@@ -222,7 +231,7 @@ onMounted(load)
 
 <template>
   <div class="page history-page">
-    <header class="head"><h1 class="entry-title">历史记录</h1><p class="entry-lede">你做过的审核、标书、会议、翻译和对话都在这里，只有你自己能看到。共 {{ total }} 条。</p></header>
+    <header class="head"><h1 class="entry-title">历史记录</h1><p class="entry-lede">你做过的审核、标书、会议、翻译和对话都在这里，只有你自己能看到。<span v-if="updatedAt && !loading && !error">共 {{ total }} 条。</span></p></header>
     <div class="filters">
       <SiSegmented v-model="kind" :options="kindOptions" ariaLabel="类型" />
       <el-input v-model="q" aria-label="按文件名搜索" clearable placeholder="按文件名搜索" class="q" @input="typing" @keyup.enter="search" @clear="search"><template #prefix><Search :size="16" :stroke-width="1.75" /></template></el-input>
@@ -237,14 +246,21 @@ onMounted(load)
       />
     </div>
 
-    <SiNotice v-if="error" type="error" :closable="false" :title="error" class="gap" />
+    <SiNotice v-if="error" type="error" :title="`第 ${retryPage} 页读取失败：${error}`" class="gap">
+      <span v-if="items.length">仍显示第 {{ page }} 页，上次更新 {{ updatedAt }}。</span>
+      <el-button link type="primary" @click="load(retryPage)">重试</el-button>
+    </SiNotice>
 
-    <div v-if="loading && initialLoad && !items.length" class="tl-skel si-wait" aria-busy="true"><i v-for="n in 5" :key="n" /></div>
-    <EmptyState v-else-if="!items.length && !loading" :icon="FileSearch" title="没有历史记录" description="使用已开通的功能后，记录会出现在这里。"><el-button @click="router.push(emptyAction[1]!)">{{ emptyAction[0] }}</el-button></EmptyState>
-    <div v-else v-loading="loading" class="tl-wrap">
+    <div v-if="loading && !items.length" class="tl-skel si-wait" aria-busy="true"><i v-for="n in 5" :key="n" /></div>
+    <template v-else-if="updatedAt && !error && !items.length">
+      <EmptyState v-if="filtered" :icon="FileSearch" title="没有符合筛选条件的记录" description="请调整类型、文件名或日期范围后再试。" />
+      <EmptyState v-else :icon="FileSearch" title="没有历史记录" description="使用已开通的功能后，记录会出现在这里。"><el-button @click="router.push(emptyAction[1]!)">{{ emptyAction[0] }}</el-button></EmptyState>
+    </template>
+    <div v-else-if="items.length" :aria-busy="loading" class="tl-wrap">
+      <p v-if="loading" role="status" class="si-wait">正在读取历史记录，仍显示上次结果…</p>
       <TripTimeline :items="rows" @open="it => open(it.row)">
         <template #actions="{ item }">
-          <RowMore>
+          <RowMore v-if="!loading && !error">
             <el-dropdown-item v-if="canExport(item.row)" :disabled="!!exporting" @click="exportReport(item.row)">{{ item.row.kind === 'bid' ? '导出问题清单' : '导出最新一轮报告' }}</el-dropdown-item>
             <el-dropdown-item class="danger-item" @click="remove(item.row)">删除</el-dropdown-item>
           </RowMore>
