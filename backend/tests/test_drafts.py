@@ -218,3 +218,40 @@ def test_v395_b03_return_check_text_not_compliance():
     [moved] = compare_return(_word_nodes(1, [clause, *stable]), _word_nodes(2, [*stable, clause]),
                              {"F1-P1": clause})["items"]
     assert moved["verdict"] == "same" and moved["loc"] == "F2-P3"
+
+
+def test_v395_b03_local_wording_requires_independent_anchors():
+    from app.review.drafts import compare_return
+
+    left, right = "交付凭证由双方签章。", "结算单寄往指定地点。"
+    original = "验收合格后按月支付尾款。"
+    target = "验收合格后按季支付尾款。"
+    extra = "首批设备不受上述验收条件限制。"
+    first = _word_nodes(1, [left, original, right])
+    revised = _word_nodes(2, [left, target, right])
+
+    def check(a, b, wanted=target):
+        return compare_return(a, b, {"F1-P2": wanted})["items"][0]
+
+    row = check(first, revised)
+    assert (row["verdict"], row["loc"], row["returned"]) == ("same", "F2-P2", target)
+    # 改变拟核对文字不应影响该位置的定位证据。
+    row = check(first, revised, original)
+    assert (row["verdict"], row["loc"], row["returned"]) == ("changed", "F2-P2", target)
+    # 回稿有完全一致的目标文字，也不能倒推定位。
+    for other in [
+        _word_nodes(2, [left, right, target]),  # 重排
+        _word_nodes(2, [left, target, right, target]),  # 重复
+        _word_nodes(2, [left, right], [target]),  # 转表
+        _word_nodes(2, [left, target, extra, right]),  # 邻接新增例外
+        _word_nodes(2, [left, target, "仍需另行核对。"]),  # 右锚点变化
+    ]:
+        row = check(first, other)
+        assert (row["verdict"], row["loc"]) == ("unknown", None)
+    changes = compare_return(first, _word_nodes(2, [left, target, extra, right]), {"F1-P2": target})["changes"]
+    assert any(c["after"] == extra for c in changes)
+    twin = "验收合格后按日支付尾款。"
+    assert check(_word_nodes(1, [left, original, right, twin]),
+                 _word_nodes(2, [left, target, right, twin]))["verdict"] == "unknown"
+    rewrite = "双方另行签订补充协议。"
+    assert check(first, _word_nodes(2, [left, rewrite, right]), rewrite)["verdict"] == "unknown"

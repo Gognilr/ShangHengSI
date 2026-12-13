@@ -830,6 +830,38 @@ def return_pair(db: Session, task: Task, reference: TaskFile, current: TaskFile,
     return pair
 
 
+def _isolated_replacement(old, new, diff, counts) -> str | None:
+    """不使用拟核对文字找位置：全稿只改一处，前后两个独立锚点和句内两端均保留。"""
+    if len(old) != len(new) or len(diff['changes']) != 1 or diff['changes'][0]['type'] != 'mod':
+        return None
+    loc = diff['changes'][0]['prev_loc']
+    i = next((k for k, p in enumerate(old) if p.loc == loc), -1)
+    if not 0 < i < len(old) - 1:
+        return None
+    for j in (i - 1, i, i + 1):
+        p, n = old[j], new[j]
+        if (not _return_paragraph(p) or not _return_paragraph(n) or p.has_revision or n.has_revision
+                or p.kind != n.kind or p.clause_no != n.clause_no or p.loc.partition('-')[2] != n.loc.partition('-')[2]
+                or diff['map'].get(p.loc) != n.loc or counts[0][key(p.text)] != 1 or counts[1][key(n.text)] != 1
+                or (j != i and p.text != n.text)):
+            return None
+    a, b = key(old[i].text), key(new[i].text)
+    ops = _ops(a, b)
+    if [op[0] for op in ops] != ['equal', 'replace', 'equal']:
+        return None
+    _, start, end, other_start, other_end = ops[1]
+    left, right = a[:start], a[end:]
+    removed, inserted = a[start:end], b[other_start:other_end]
+    if not removed.isalpha() or not inserted.isalpha():
+        return None
+    # 两边各保留的文字都须长于改词，且没有同样开头结尾的另一句可混淆。
+    if any(sum(c.isalpha() for c in side) <= max(len(removed), len(inserted)) for side in (left, right)):
+        return None
+    if any(sum(n for k, n in side.items() if k.startswith(left) and k.endswith(right)) != 1 for side in counts):
+        return None
+    return loc
+
+
 def compare_return(old: list, new: list, requests: dict[str, str]) -> dict:
     """对照用户选定的整段文字，不判定条款效果。定位用对齐键，结论必须逐字符相等。"""
     before, after = ({n.loc: n for n in nodes} for nodes in (old, new))
@@ -840,6 +872,8 @@ def compare_return(old: list, new: list, requests: dict[str, str]) -> dict:
     # 数字变化只有在两侧骨架唯一时可用（如两条近似金额同时调序，不能猜配）。
     counts = [Counter(key(n.text) for n in nodes) for nodes in (old, new)]
     shapes = [Counter(_NUMBER.sub('#', key(n.text)) for n in nodes) for nodes in (old, new)]
+
+    local_edit = _isolated_replacement(old, new, diff, counts)
 
     def uncertainty(p, n, expected):
         a, wanted = key(p.text), key(expected)
@@ -852,8 +886,8 @@ def compare_return(old: list, new: list, requests: dict[str, str]) -> dict:
             return '回稿对应文字不唯一或位于别处，请人工核对'
         if a != b:
             shape = _NUMBER.sub('#', a)
-            if (counts[1][a] or counts[0][b] or shape != _NUMBER.sub('#', b)
-                    or shapes[0][shape] != 1 or shapes[1][shape] != 1):
+            numeric = shape == _NUMBER.sub('#', b) and shapes[0][shape] == shapes[1][shape] == 1
+            if counts[1][a] or counts[0][b] or (not numeric and local_edit != p.loc):
                 return '改写或重排超出可核对范围，请查看两稿变化'
         return None
 
