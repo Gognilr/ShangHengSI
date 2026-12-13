@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
-import { homeFor } from '@/utils/permissions'
+import { homeFor, homeLabels } from '@/utils/permissions'
 import { ClockFading, House } from '@lucide/vue'
 import SiLogo from '@/components/brand/SiLogo.vue'
 // 统一的“页面不存在”（V33-B-03）：route 为未知地址；content 为整页内容打不开（不存在、已删除或他人的，接口一律 404，文案不区分）
@@ -12,7 +12,6 @@ const COPY = {
   route: { title: '这一页没找平', description: '地址可能写错了，或者这条记录已经过期删除。' },
   content: { title: '这项内容打不开', description: '要打开的内容不存在、已经删除，或者不属于你。如果确实是你自己的，请确认登录的是正确账号。' },
 }
-const HOME_LABEL: Record<string, string> = { '/assistant': '回到工作台', '/meeting': '回到会议纪要', '/translate': '回到翻译' }
 
 const route = useRoute(), router = useRouter(), auth = useAuthStore()
 const copy = computed(() => COPY[props.kind])
@@ -33,7 +32,7 @@ onBeforeUnmount(() => { document.title = baseTitle })
     <p class="description">{{ copy.description }}</p>
     <p class="path" :title="path">{{ path }}</p>
     <div class="actions">
-      <el-button type="primary" @click="router.push(home)"><House :size="16" :stroke-width="1.75" />{{ HOME_LABEL[home] }}</el-button>
+      <el-button type="primary" @click="router.push(home)"><House :size="16" :stroke-width="1.75" />回到{{ homeLabels[home] }}</el-button>
       <el-button @click="router.push('/history')"><ClockFading :size="16" :stroke-width="1.75" />历史记录</el-button>
     </div>
   </div>

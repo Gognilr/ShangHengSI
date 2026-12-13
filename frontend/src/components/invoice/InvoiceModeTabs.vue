@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { FolderClosed, Printer } from '@lucide/vue'
 import { useAuthStore } from '@/stores/auth'
+import { batchPage, folderPage } from '@/utils/permissions'
 const auth = useAuthStore()
 </script>
 
 <template>
-  <nav v-if="auth.can('use.export') && auth.can('use.invoice_folder', 'content.invoice_audit')" class="modes" aria-label="发票管家分页">
-    <router-link to="/invoice"><Printer :size="16" :stroke-width="1.75" />批量识别与打印</router-link>
-    <router-link to="/invoice/folder"><FolderClosed :size="16" :stroke-width="1.75" />企业发票夹</router-link>
+  <nav v-if="auth.can(...batchPage.perms) && auth.can(...folderPage.perms)" class="modes" aria-label="发票管家分页">
+    <router-link :to="batchPage.path"><Printer :size="16" :stroke-width="1.75" />{{ batchPage.tab }}</router-link>
+    <router-link :to="folderPage.path"><FolderClosed :size="16" :stroke-width="1.75" />{{ folderPage.label }}</router-link>
   </nav>
 </template>
 

@@ -5,7 +5,7 @@ import { useAuthStore } from '@/stores/auth'
 import Assistant from '@/views/Assistant.vue'
 import Login from '@/views/Login.vue'
 import NotFound from '@/views/NotFound.vue'
-import { SETTING_TABS, homeFor, type Perm } from '@/utils/permissions'
+import { SETTING_TABS, batchPage, folderPage, homeFor, invoicePerms, loginTarget, type Perm } from '@/utils/permissions'
 // 首屏只带登录页、主布局与工作台首页（工作台引用了页面不存在页，一并带上），其余页面按路由懒加载（V31Q-114）
 
 declare module 'vue-router' {
@@ -15,7 +15,7 @@ declare module 'vue-router' {
     /** 仅管理员可访问 */
     admin?: boolean
     /** 持有任一权限点才能进入（V31-U5F-07）；设置分页按 SETTING_TABS 自动填写 */
-    perms?: Perm[]
+    perms?: readonly Perm[]
   }
 }
 
@@ -29,7 +29,6 @@ export const router = createRouter({
       path: '/',
       component: MainLayout,
       children: [
-        { path: '', redirect: HOME_PATH },
         // 文件审核首页（V34-A-03）：拖入文件即建会话，进入会话的审核视图
         { path: 'review', name: 'review', component: () => import('@/views/Review.vue'), meta: { perms: ['use.review'] } },
         // 合同对比（V351-E-01）：侧栏“文件审查”下的一项，原在文件审核首页右上角
@@ -54,9 +53,9 @@ export const router = createRouter({
         { path: 'translate', name: 'translate', component: () => import('@/views/Translate.vue') },
         { path: 'translate/:sessionId', name: 'translate-session', component: () => import('@/views/Translate.vue') },
         // 同一工具入口，但批量打印与企业发票夹分别校验；无导出权限不挂载旧批次页面。
-        { path: 'invoice', name: 'invoice', component: () => import('@/views/Invoice.vue'), meta: { perms: ['use.export', 'use.invoice_folder', 'content.invoice_audit'] },
-          beforeEnter: () => useAuthStore().can('use.export') ? true : { name: 'invoice-folder', replace: true } },
-        { path: 'invoice/folder', name: 'invoice-folder', component: () => import('@/views/InvoiceFolder.vue'), meta: { perms: ['use.invoice_folder', 'content.invoice_audit'] } },
+        { path: batchPage.path, name: 'invoice', component: () => import('@/views/Invoice.vue'), meta: { perms: invoicePerms },
+          beforeEnter: () => useAuthStore().can(...batchPage.perms) ? true : { name: 'invoice-folder', replace: true } },
+        { path: folderPage.path, name: 'invoice-folder', component: () => import('@/views/InvoiceFolder.vue'), meta: { perms: folderPage.perms } },
         {
           path: 'settings',
           component: () => import('@/views/settings/SettingsLayout.vue'),
@@ -92,9 +91,9 @@ router.beforeEach(async (to) => {
   if (!auth.loaded) await auth.load()
 
   if (to.meta.public) {
-    // 已登录但须改密：停在登录卡第二步（澄明二版 6.3）；其余已登录的人回到首页
+    // 已登录但须改密：停在登录卡第二步（澄明二版 6.3）；其余已登录的人优先回到原页面
     if (auth.isLoggedIn && auth.mustChangePassword) return to.name === 'login' ? true : { name: 'login' }
-    return auth.isLoggedIn ? { path: homeFor(auth.can) } : true
+    return auth.isLoggedIn ? loginTarget(router, to.query.redirect, auth.can) : true
   }
 
   // 未登录：去登录页，登录后回到原来要去的地方
@@ -107,6 +106,8 @@ router.beforeEach(async (to) => {
     return { name: 'login', query: to.fullPath === '/' || to.fullPath === HOME_PATH ? {} : { redirect: to.fullPath } }
   }
 
+  if (to.path === '/') return { path: homeFor(auth.can), query: to.query, hash: to.hash }
+
   // 非管理员不能进入管理员页面
   if (to.meta.admin && !auth.isAdmin) {
     ElMessage.error('没有权限访问该页面')
@@ -117,8 +118,7 @@ router.beforeEach(async (to) => {
   const perms = tab?.perms ?? to.meta.perms ?? []
   if (!auth.can(...perms)) {
     if (tab) return { path: '/settings/personal' }
-    const home = homeFor(auth.can)
-    return to.path === home ? true : { path: home }
+    return { path: homeFor(auth.can) }
   }
 
   return true

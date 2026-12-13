@@ -8,6 +8,7 @@ import { ApiError } from '@/api/http'
 import SiLogo from '@/components/brand/SiLogo.vue'
 import { platform } from '@/platform'
 import { useAuthStore } from '@/stores/auth'
+import { loginTarget } from '@/utils/permissions'
 import { useFx } from '@/utils/motion'
 import { toast } from '@/utils/toast'
 
@@ -90,10 +91,8 @@ const rules: FormRules = {
   password: [{ required: true, message: '请输入密码', trigger: 'blur' }],
 }
 
-// 只接受站内路径，避免被构造的 redirect 参数跳到别的网站。
 function safeRedirect(): string {
-  const r = route.query.redirect
-  return typeof r === 'string' && r.startsWith('/') && !r.startsWith('//') && !r.startsWith('/login') ? r : '/'
+  return loginTarget(router, route.query.redirect, auth.can)
 }
 
 async function submit() {

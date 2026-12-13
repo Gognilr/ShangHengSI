@@ -10,6 +10,7 @@ const emptySearch = { bids: [], sessions: [], findings: [], reviews: [] }
 const history = (items = [], total = items.length) => ({ items, total, page_size: 20 })
 const pending = { count: 1, first_event_id: 'e1' }
 const idle = { count: 0, first_event_id: null }
+const coverage = { live_allowed: false, ready: false, failure_count: 0, covered_from: null, covered_to: null, last_success_at: null }
 
 function summary(...rows) {
   const counts = () => ({ review: 0, workbench: 0, bid: 0, meeting: 0, translate: 0 })
@@ -47,6 +48,9 @@ async function fixture(t, route, run, acceptDownloads = true) {
     else if (p.endsWith('/assistant/sessions/pending')) json = await data.summary
     else if (p.endsWith('/waiting')) json = { review: 1, workbench: 0, bid: 0, meeting: 0, translate: 0 }
     else if (p.endsWith('/assistant/sessions/history')) json = await data.history
+    else if (p.endsWith('/bid/folders')) json = { folders: [], all: 0, unfiled: 0 }
+    else if (p.endsWith('/invoice-folder/coverage')) json = coverage
+    else if (p.endsWith('/invoice-folder/ledger')) json = { items: [], total: 0, more: false, coverage, counts: { paid: 0, closed: 0, not_found: 0, unknown: 0 } }
     else if (p.endsWith('/invoice-folder/pending')) json = await data.pending
     else if (p.endsWith('/assistant/sessions/stats')) json = await data.stats
     else if (p.endsWith('/search')) json = typeof data.search === 'function' ? await data.search() : data.search
@@ -253,7 +257,7 @@ test('待办：第 21 条合同 + 两件发票，聚焦合并；前台满一分�
   await page.getByText(/2 个待核实事件/).waitFor()
   await page.getByRole('link', { name: '文件审核 1', exact: true }).waitFor()
   assert.equal(await badge(page, '/review').textContent(), '1')
-  assert.equal(await badge(page, '/invoice').textContent(), '2')
+  assert.equal(await badge(page, '/invoice/folder').textContent(), '2')
   assert.equal(await page.locator('.todo-h .si-badge').count(), 0)
   assert.equal(count(data, '/sessions/pending'), 2)
   assert.equal(count(data, '/invoice-folder/pending'), 2)
@@ -377,4 +381,94 @@ test('历史：本人处理后立即刷新；筛选、翻页失败与重试保�
   await page.locator('.el-message-box').getByRole('button', { name: '删除' }).click()
   await h.getByText('没有符合筛选条件的记录').waitFor()
   await badge(page, '/review').waitFor({ state: 'detached' })
+}))
+
+test('发票导航：登录、首页、授权入口、拒绝回退和 404 一致，不挂载无权页面', t => fixture(t, '/', async (page, data) => {
+  const folder = '/invoice/folder', batch = '/invoice'
+  const menu = page.locator('.menu a[href^="/invoice"]')
+  const tabs = page.locator('[aria-label="发票管家分页"] a')
+  const shell = page.locator('aside[aria-label="主导航"]')
+  async function visit(path, target) {
+    await page.goto(base + path)
+    await shell.waitFor()
+    assert.equal(new URL(page.url()).pathname, target)
+  }
+  for (const [permissions, home, label] of [
+    [['use.invoice_folder'], folder, '企业发票夹'],
+    [['content.invoice_audit'], folder, '企业发票夹'],
+    [['use.export'], batch, '发票管家'],
+    [['use.export', 'use.invoice_folder'], folder, '企业发票夹'],
+    [['use.review', 'use.invoice_folder'], '/review', '文件审核'],
+    [[], '/translate', '翻译'],
+    [['use.review'], '/review', '文件审核'],
+    [['use.bid'], '/bid', '标书初审'],
+    [['use.translate', 'use.export'], '/translate', '翻译'],
+    [['use.assistant', 'use.invoice_folder'], '/assistant', '工作台'],
+    [['use.meeting', 'use.invoice_folder'], '/meeting', '会议纪要'],
+  ]) {
+    data.user.permissions = permissions
+    data.calls.length = 0
+    const own = permissions.includes('use.invoice_folder'), audit = permissions.includes('content.invoice_audit')
+    const print = permissions.includes('use.export'), see = own || audit
+    await visit('/', home)
+    assert.deepEqual(await menu.evaluateAll(links => links.map(a => a.pathname)), see ? [folder] : print ? [batch] : [])
+    await visit('/missing', '/missing')
+    const back = page.locator('.not-found .actions button').first()
+    assert.equal((await back.innerText()).trim(), '回到' + label)
+    await back.click()
+    await page.waitForURL(base + home)
+    await page.keyboard.press('Control+k')
+    await page.getByRole('textbox', { name: '搜索', exact: true }).fill('发票')
+    await frame(page)
+    const options = page.getByRole('option')
+    assert.deepEqual(await options.allTextContents(), [
+      ...(see ? ['企业发票夹'] : []), ...(print ? ['发票管家 · 批量识别与打印'] : []),
+    ])
+    if (see || print) {
+      await options.last().click()
+      await page.waitForURL(base + (print ? batch : folder))
+    }
+    await visit(batch, print ? batch : see ? folder : home)
+    assert.equal(await page.getByRole('heading', { name: '发票管家', exact: true }).count(), Number(print))
+    await visit(folder, see ? folder : home)
+    assert.equal(await tabs.count(), see && print ? 2 : 0)
+    if (see && print) {
+      await tabs.first().click()
+      await page.waitForURL(base + batch)
+      await tabs.last().click()
+      await page.waitForURL(base + folder)
+    }
+    assert.equal(await page.getByRole('button', { name: '核验一张发票', exact: true }).count(), Number(own))
+    await page.locator('.user').click()
+    await page.getByRole('button', { name: '退出', exact: true }).click()
+    await page.locator('input[aria-label="用户名"]').fill('fixture')
+    await page.locator('input[aria-label="密码"]').fill('synthetic')
+    await page.locator('.submit').click()
+    await shell.waitFor()
+    assert.equal(new URL(page.url()).pathname, home)
+    assert.equal(count(data, '/invoice/windows-client') > 0, print)
+    assert.equal(count(data, '/invoice-folder/ledger') > 0, own)
+    assert.equal(count(data, '/invoice-folder/audit/risks') > 0, audit)
+    assert.equal(count(data, '/invoice-folder/risks') > 0, own)
+    if (!see) assert.ok(!data.calls.some(url => url.pathname.includes('/invoice-folder/')))
+    assert.ok(!data.calls.some(url => url.pathname.includes('/invoice-oa/')))
+  }
+}))
+
+test('发票导航：优先保留站内返回地址，首次改密前不挂载；无权或无效去处回本人首页', t => fixture(t, '/invoice/folder?from=fixture#details', async (page, data, go) => {
+  data.user.permissions = ['use.invoice_folder', 'use.review']
+  data.user.must_change_password = true
+  await go()
+  await page.locator('input[name="new-password"]').fill('Synthetic1')
+  await page.locator('input[name="confirm-password"]').fill('Synthetic1')
+  assert.ok(!data.calls.some(url => url.pathname.includes('/invoice-folder/')))
+  data.user.must_change_password = false
+  await page.locator('.submit').click()
+  await page.waitForURL(base + '/invoice/folder?from=fixture#details')
+  await page.getByRole('heading', { name: '企业发票夹', exact: true }).waitFor()
+  for (const [target, expected] of [['/invoice/folder?from=test', '/invoice/folder?from=test'], ['/missing', '/review'], ['/bid', '/review'], ['//else.invalid', '/review']]) {
+    await page.goto(base + '/login?redirect=' + encodeURIComponent(target))
+    await page.locator('aside[aria-label="主导航"]').waitFor()
+    assert.equal(page.url(), base + expected)
+  }
 }))

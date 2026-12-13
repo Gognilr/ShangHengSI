@@ -1,3 +1,5 @@
+import type { Router } from 'vue-router'
+
 // 权限点（V31-U5F-07）：与 backend/app/security/permissions.py 一致；界面按权限点显示菜单、分页与分区。
 // 后端每个接口仍会再校验，这里只决定显示什么。
 export type Perm =
@@ -23,7 +25,33 @@ export const SETTING_TABS: { name: string; label: string; search?: string; perms
   { name: 'ops', label: '系统运维', search: '系统运维（公司服务器、服务状态、模型校验、缓存清理）', perms: ['sys.ops', 'sys.data'] },
 ]
 
-/** 首页按使用权限依次取工作台、文件审核、标书初审、会议纪要；最后是人人可用的本地翻译。 */
-export function homeFor(can: (...p: Perm[]) => boolean): string {
-  return can('use.assistant') ? '/assistant' : can('use.review') ? '/review' : can('use.bid') ? '/bid' : can('use.meeting') ? '/meeting' : '/translate'
+// 发票管家仍只有一个侧栏入口。批量与发票夹各自校验，进入夹后仍由原页面区分本人和审计。
+export const batchPage = { path: '/invoice', label: '发票管家', tab: '批量识别与打印', perms: ['use.export'] } as const
+export const folderPage = { path: '/invoice/folder', label: '企业发票夹', perms: ['use.invoice_folder', 'content.invoice_audit'] } as const
+export const invoicePerms = [...batchPage.perms, ...folderPage.perms]
+
+export const homeLabels = {
+  '/assistant': '工作台', '/review': '文件审核', '/bid': '标书初审', '/meeting': '会议纪要',
+  [folderPage.path]: folderPage.label, [batchPage.path]: batchPage.label, '/translate': '翻译',
+}
+
+type Can = (...p: Perm[]) => boolean
+export function homeFor(can: Can): keyof typeof homeLabels {
+  if (can('use.assistant')) return '/assistant'
+  if (can('use.review')) return '/review'
+  if (can('use.bid')) return '/bid'
+  if (can('use.meeting')) return '/meeting'
+  if (can(...folderPage.perms)) return folderPage.path
+  // 导出也是其他岗位的通用权限，不覆盖翻译岗位；本地翻译仍向所有人开放。
+  if (can(...batchPage.perms) && !can('use.translate')) return batchPage.path
+  return '/translate'
+}
+
+// 登录、已登录重入和改密共用。只保留真实站内路由，权限仍由全局守卫按新账号复核。
+export function loginTarget(router: Router, redirect: unknown, can: Can): string {
+  if (typeof redirect === 'string' && redirect.startsWith('/') && !redirect.startsWith('//') && !redirect.includes('\\')) {
+    const target = router.resolve(redirect)
+    if (target.name !== 'not-found' && !target.meta.public) return target.fullPath
+  }
+  return homeFor(can)
 }
