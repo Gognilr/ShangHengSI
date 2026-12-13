@@ -31,7 +31,7 @@ const auth = useAuthStore()
 const storageMode = ref<StorageMode>('server'), storageBusy = ref(false), storageReady = ref(!platform.isDesktop)
 const modeOptions = [
   { value: 'server', label: '服务器保留', icon: Server, description: '公司服务器按规定保存原件，换一台电脑也能继续查看。' },
-  { value: 'local', label: '本地保留', icon: HardDrive, description: '原件留在这台电脑，公司服务器只在处理期间保留加密副本。' },
+  { value: 'local', label: '本地保留', icon: HardDrive, description: '原件留在这台电脑，仍会上传到公司内网服务器处理。服务器仅在处理期间保留加密副本。' },
 ] as const
 const retentionOpen = ref(false), pendingMode = ref<StorageMode>('server')
 const retentionError = ref('')

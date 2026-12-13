@@ -64,6 +64,8 @@ test('两条核查路径：关键原件、低置信折叠、独立证据对及�
     let obj={items:[],total:0,count:0}
     if (sub==='/auth/me') obj={user:{id:'fixture',username:'fixture',display_name:'李工',roles:[],permissions:['use.bid','use.export'],must_change_password:false},csrf_token:'fixture',alerts:[],version:'fixture'}
     else if(sub==='/auth/notice') obj={ip:null,at:null}
+    else if(sub==='/auth/announcements/next') obj=null
+    else if(sub===routePath+'/report') return r.fulfill({contentType:'application/octet-stream',body:'fixture'})
     else if(sub==='/bid/folders') obj={folders:[],all:0,unfiled:0}
     else if(sub===routePath) obj=project
     else if(sub===routePath+'/check' && fail) return r.fulfill({status:503,contentType:'application/json',body:'{"message":"虚构读取中断"}'})
@@ -148,6 +150,19 @@ test('两条核查路径：关键原件、低置信折叠、独立证据对及�
     await toCross.click(); await capture(page,'04-pairs-dark')
     assert.equal(await page.evaluate(()=>document.documentElement.dataset.shell),'night')
     await page.setViewportSize({width:1024,height:768}); assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+    await page.evaluate(()=>{window.showSaveFilePicker=undefined})
+    for (const [scope,label] of [['full','问题清单'],['clues','跨家线索']]) {
+      const download=page.waitForEvent('download')
+      if(scope==='full') await page.getByRole('button',{name:'导出问题清单'}).click()
+      else {
+        await page.locator('header.head').getByRole('button',{name:'更多操作'}).click()
+        await page.getByRole('menuitem',{name:'只导出跨家线索'}).click()
+      }
+      await download
+      assert.ok(seen.includes('GET '+routePath+'/report?scope='+scope))
+      const receipt=page.locator('.el-message').filter({hasText:label})
+      assert.match(await receipt.innerText(),/已发起下载，请在下载记录中确认/)
+    }
     assert.deepEqual(errors,[])
   } finally {await ctx.close();await browser.close()}
 })

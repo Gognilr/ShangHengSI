@@ -295,8 +295,11 @@ async function reopen() {
 async function exportReport(scope: 'full' | 'clues') {
   if (exporting.value) return
   exporting.value = true
-  try { if (await reportApi.bid(id.value, scope) === 'downloaded') ElMessage.success(scope === 'full' ? '问题清单已下载' : '跨家线索已下载') }
-  catch (e) { ElMessage.error(e instanceof ApiError ? e.message : '导出失败，请稍后重试') }
+  try {
+    if (await reportApi.bid(id.value, scope) === 'downloaded') {
+      ElMessage.info(`${scope === 'full' ? '问题清单' : '跨家线索'}已发起下载，请在下载记录中确认。`)
+    }
+  } catch (e) { ElMessage.error(e instanceof ApiError ? e.message : '导出失败，请稍后重试') }
   finally { exporting.value = false }
 }
 async function reparse() { await mutate(() => bidApi.parse(id.value)) }

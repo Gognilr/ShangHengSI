@@ -280,7 +280,7 @@ async function onDraftPicked(event: Event) {
   try {
     if (base.storage_mode === 'local') await supplyOriginal(props.session.id, base.id, file, true)
     else await assistantApi.addFiles(props.session.id, [file], undefined, [], base.id)
-    ElMessage.success('已传入新一稿，正在本机读取并与上一稿对比')
+    ElMessage.success('已传入新一稿，公司内网服务器正在读取并与上一稿对比')
     emit('uploaded')
   } catch (e) { ElMessage.error(e instanceof ApiError ? e.message : '上传失败，请稍后重试') }
   finally { uploadingDraft.value = false }
@@ -343,7 +343,7 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
         <el-tooltip :content="newReason" :disabled="!newReason" placement="bottom">
           <span><el-button :disabled="!!newReason" @click="emit('newRound')"><RefreshCw :size="15" :stroke-width="1.75" />重新审核</el-button></span>
         </el-tooltip>
-        <el-tooltip :content="draftReason || '对方改回的二稿、三稿：本机对比改了哪里，包括没开修订悄悄改的'" placement="bottom">
+        <el-tooltip :content="draftReason || '对方改回的二稿、三稿：在公司内网对比改了哪里，包括没开修订悄悄改的'" placement="bottom">
           <span><el-button :disabled="!!draftReason || uploadingDraft" @click="chooseDraft"><FilePlus2 :size="15" :stroke-width="1.75" />{{ uploadingDraft ? '正在上传…' : '传新一稿' }}</el-button></span>
         </el-tooltip>
         <input ref="draftPicker" type="file" hidden :accept="DOC_ACCEPT" @change="onDraftPicked">

@@ -2,7 +2,7 @@
 import SiBadge from '@/components/ui/SiBadge.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
 // 待办、异常分项与发票事件优先，问候和本人统计在后；底部保留快捷开始和输入框。
-// busy：已加入文件、还没发出第一条消息的会话，中间仅保留“只在本机”提示，输入框原地不动。
+// busy：已加入文件、还没发出第一条消息的会话，中间仅保留公司内网处理提示，输入框原地不动。
 import { computed, onBeforeUnmount, watch, ref, type Component } from 'vue'
 import { useRouter } from 'vue-router'
 import { CheckCircle2, Columns2, EyeOff, FileSearch, FileX, ListChecks, Lock, PenLine, ShieldAlert } from '@lucide/vue'
@@ -144,9 +144,9 @@ function open(r: HistoryItem) {
         <!-- 轻量化出口信任条：一条迷你出口线（青、青、紫三点）加三组数字，取不到时写两句事实 -->
         <p v-if="!busy && stats" class="trust">
           <svg class="exit" viewBox="0 0 64 12" aria-hidden="true"><path class="xl" d="M5 6H32" /><path class="xm" d="M32 6H59" /><circle class="xl" cx="5" cy="6" r="4" /><circle class="xl" cx="32" cy="6" r="4" /><circle class="xm" cx="59" cy="6" r="4" /></svg>
-          <span>本月公司服务器遮住<b class="num"><SiCount :value="stats.masked" /></b>处</span><i />
+          <span>本人本月 · 遮住<b class="num"><SiCount :value="stats.masked" /></b>处</span><i />
           <span>发送前复检拦截<b class="num"><SiCount :value="stats.blocked" /></b>次</span><i />
-          <span>经网关发出<b class="num"><SiCount :value="stats.calls" /></b>次</span>
+          <span>模型额度已用<b class="num"><SiCount :value="stats.calls" /></b>次（审核按轮计）</span>
         </p>
         <p v-else class="trust">
           <svg class="exit" viewBox="0 0 64 12" aria-hidden="true"><path class="xl" d="M5 6H32" /><path class="xm" d="M32 6H59" /><circle class="xl" cx="5" cy="6" r="4" /><circle class="xl" cx="32" cy="6" r="4" /><circle class="xm" cx="59" cy="6" r="4" /></svg>
@@ -163,7 +163,7 @@ function open(r: HistoryItem) {
         </button>
       </div>
       <div class="composer-slot"><slot /></div>
-      <p class="dock-note">模型只看到遮住名称后的文字。AI 建议请结合原文核实。</p>
+      <p class="dock-note">材料在公司内网服务器处理。使用外部模型时，发送脱敏后的文字。请结合原文核实建议。</p>
     </div>
   </div>
 </template>

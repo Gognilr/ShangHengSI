@@ -86,7 +86,7 @@ function chip(file: SessionFile) {
     return { label, tone: m.stage === 'failed' ? 'danger' : file.confirmed_at ? 'ok' : m.stage === 'done' ? 'warn' : 'busy', openable: m.stage === 'done' }
   }
   if (file.parse_state === 'failed') return { label: '解析失败', tone: 'danger', openable: false }
-  if (file.parse_state === 'parsing') return { label: '本机解析中', tone: 'busy', openable: false }
+  if (file.parse_state === 'parsing') return { label: '内网解析中', tone: 'busy', openable: false }
   if (file.confirmed_at) return { label: '已确认', tone: 'ok', openable: false }
   return { label: '待确认', tone: 'warn', openable: true }
 }
@@ -110,8 +110,8 @@ function tag(file: SessionFile): { text: string; tone: string; progress: number 
   if (file.parse_state === 'failed') return { text: '读取失败', tone: 'danger', progress: null }
   if (file.parse_state === 'parsing' || props.session?.status === 'parsing' && !file.confirmed_at) {
     const p = props.session?.parse_progress?.files?.[file.id]
-    if (p?.total) return { text: `正在本机读取 · 第 ${Math.min(p.done ?? 0, p.total)} / ${p.total} 页`, tone: 'busy', progress: Math.min(1, (p.done ?? 0) / p.total) }
-    return { text: props.session?.parse_progress?.phase === 'detect' ? '正在本机遮住名称与金额' : '正在本机读取', tone: 'busy', progress: null }
+    if (p?.total) return { text: `内网服务器正在读取 · 第 ${Math.min(p.done ?? 0, p.total)} / ${p.total} 页`, tone: 'busy', progress: Math.min(1, (p.done ?? 0) / p.total) }
+    return { text: props.session?.parse_progress?.phase === 'detect' ? '内网服务器正在遮住名称与金额' : '内网服务器正在读取', tone: 'busy', progress: null }
   }
   if (!file.confirmed_at) {
     // 遮住数是整个会话的合计：只有一份文件待确认时才写数字
@@ -129,7 +129,7 @@ const removable = (file: SessionFile) => !file.in_review && props.session?.statu
 const target = ref('英文'), focus = ref('全部'), tone = ref('正式'), language = ref('同来函'), fileIds = ref<string[]>([])
 watch(() => files.value.map(f => f.id).join(','), () => { fileIds.value = files.value.map(f => f.id) }, { immediate: true })
 const limits = computed(() => props.template ? TEMPLATE_LIMITS[props.template] : [0, 10] as [number, number])
-const TEMPLATE_DESC: Partial<Record<Template, string>> = { translate: '分段翻译并核对原文', summary: '提取文件中的重点', reply: '根据来函起草回复', crosscheck: '在本机逐项核对多份单证是否一致', compare: '对齐报价项目，在本地比较价格', minutes: '把录音整理为议题、决议与待办' }
+const TEMPLATE_DESC: Partial<Record<Template, string>> = { translate: '分段翻译并核对原文', summary: '提取文件中的重点', reply: '根据来函起草回复', crosscheck: '先在公司内网核对单证，缺项可能由外部模型从脱敏文本中补取', compare: '模型对齐脱敏后的报价项目，内网服务器还原并比较价格', minutes: '把录音整理为议题、决议与待办' }
 const need = computed(() => {
   if (!props.template) return ''
   const [min, max] = limits.value, unit = props.template === 'minutes' ? '个录音' : '个文件'
@@ -194,7 +194,7 @@ const reason = computed(() => {
 // 文件处理中：有提问（或模板）才能先提交排队，读完确认后自动续发；空输入时按钮不可用
 const sendBlocked = computed(() => processing.value ? !text.value.trim() && !props.template : !!reason.value)
 const sendTitle = computed(() => processing.value && sendBlocked.value
-  ? (props.session?.status === 'awaiting_confirm' ? '请先确认脱敏；也可以先输入问题，确认后自动发送' : '文件正在本机读取；可以先输入问题，读完并确认后自动发送')
+  ? (props.session?.status === 'awaiting_confirm' ? '请先确认脱敏；也可以先输入问题，确认后自动发送' : '内网服务器正在读取文件；可以先输入问题，读完并确认后自动发送')
   : reason.value || '发送（Enter）')
 const modelName = computed(() => modelItems.value.find(m => m.id === modelId.value)?.display_name ?? (modelLoading.value ? '加载模型…' : '选择模型'))
 const modelLocked = computed(() => allowedModels.value.length <= 1 || sending.value || busy.value || props.generating !== null)
@@ -311,7 +311,7 @@ defineExpose({ pick, attach, cancelWaiting })
           <el-select v-if="template === 'summary'" v-model="focus" size="small" class="param" aria-label="侧重点"><el-option v-for="option in ['全部','义务与期限','金额与付款','风险']" :key="option" :label="`侧重：${option}`" :value="option" /></el-select>
           <el-select v-if="template === 'reply'" v-model="tone" size="small" class="param" aria-label="回复语气"><el-option v-for="option in ['正式','简洁','友好坚定']" :key="option" :label="option" :value="option" /></el-select>
           <el-select v-if="template === 'reply'" v-model="language" size="small" class="param" aria-label="回复语言"><el-option v-for="option in ['中文','英文','同来函']" :key="option" :label="option" :value="option" /></el-select>
-          <span class="hint where">{{ TEMPLATE_DESC[template] }}<template v-if="template === 'translate'"> · 云端 · 脱敏后发送</template> · {{ need }}</span>
+          <span class="hint where">{{ localOnly ? '仅在公司内网处理，不调用模型' : TEMPLATE_DESC[template] }}<template v-if="!localOnly && template === 'translate'"> · 云端 · 脱敏后发送</template> · {{ need }}</span>
           <el-button v-if="short && canPick" link size="small" type="primary" @click="pick(template === 'minutes' ? 'audio' : 'doc')">加入文件</el-button>
         </div>
         <el-input ref="questionInput" v-model="text" type="textarea" :autosize="{ minRows: hero ? 2 : 1, maxRows: 8 }" maxlength="4000" :show-word-limit="text.length > 3500" :placeholder="anchor ? '就这个问题继续讨论，例如：怎么改更稳妥？' : hero ? '问一个问题，或把合同、报价单拖进来、粘贴进来…' : '继续追问…'" aria-label="问题或来函" @keydown="onKeydown" />
@@ -320,7 +320,7 @@ defineExpose({ pick, attach, cancelWaiting })
         <div class="bar">
           <button v-if="!anchor" type="button" class="cp-btn" :disabled="!!session && (session.files.length >= 10 || !!session.generating || session.review_running)" @click="pick()"><Paperclip :size="16" :stroke-width="1.75" />添加文件</button>
           <input ref="picker" class="file-input" type="file" multiple :accept="accept" @change="picked">
-          <span v-if="localOnly" class="local-tag"><Lock :size="13" :stroke-width="2" />只在本机</span>
+          <span v-if="localOnly" class="local-tag"><Lock :size="13" :stroke-width="2" />仅在公司内网</span>
           <el-dropdown v-else trigger="click" :disabled="modelLocked" @visible-change="onModelMenu" @command="pickModel">
             <button type="button" class="cp-btn ai-pick" :disabled="modelLocked" aria-label="助手模型"><Sparkle :size="14" :stroke-width="2" /><span class="ai-name">{{ modelName }}</span><ChevronDown v-if="!modelLocked" :size="14" :stroke-width="1.75" /></button>
             <template #dropdown><el-dropdown-menu><el-dropdown-item v-for="model in allowedModels" :key="model.id" :command="model.id" :class="{ 'is-current': model.id === modelId }">{{ model.display_name }}</el-dropdown-item></el-dropdown-menu></template>

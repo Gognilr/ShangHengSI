@@ -92,7 +92,7 @@ async function exportTable() {
   try {
     const blob = await exportContractComparison(baseline.value, revised.value, controller.signal)
     if (!controller.signal.aborted && await saveBlob(blob, '合同对比表.docx') === 'downloaded') {
-      ElMessage.success('对照表已下载')
+      ElMessage.info('对照表已发起下载，请在下载记录中确认。')
     }
   } catch (e) {
     if (!controller.signal.aborted) error.value = e instanceof ApiError ? e.message : '导出失败，请稍后重试。'
@@ -363,7 +363,7 @@ function step(delta: number) {
   <section v-if="!result" class="compare-entry si-stagger">
     <header class="head">
       <h1 class="entry-title">合同对比</h1>
-      <p class="entry-lede">把两稿并排放好，逐段找出改动、新增和删除。全程在本机比对，不留记录，离开即清。</p>
+      <p class="entry-lede">两稿由公司内网服务器临时比对，不加入审核历史。导出对比表时会再次上传两稿。</p>
     </header>
     <SiNotice v-if="error" class="error" type="error" :title="error" :closable="false" />
     <div class="two-sheets" :class="{ ready }" :data-compare-fx="fx">
@@ -399,7 +399,7 @@ function step(delta: number) {
       <button type="button" class="ibtn" aria-label="重新对比" title="重新对比" @click="restart"><ArrowLeft :size="18" :stroke-width="1.75" /></button>
       <div class="ttl">
         <b :title="names.revised">{{ names.revised }}</b>
-        <span>对照《{{ names.baseline }}》 · 不留记录，离开即清<template v-if="result.converted"> · DOC 已在本机转换，位置以转换后为准</template></span>
+        <span>导出时两稿将重新上传至公司内网 · 对照《{{ names.baseline }}》<template v-if="result.converted"> · DOC 已在内网转换，位置以转换后为准</template></span>
       </div>
       <div v-if="changes.length" class="legend" aria-label="缎带颜色说明">
         <span><i class="lg cm" />改动 <b class="num">{{ counts.cm }}</b></span>

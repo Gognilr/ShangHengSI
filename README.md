@@ -6,25 +6,25 @@ An AI-assisted first-pass reviewer for business documents (contracts, quotations
 
 **Source candidate: V3.9.0 (under review, not released).** [V3.9 acceptance plan](docs/v39/PLAN.md) · [Previous release: V3.8.0](docs/v38/reports/V38-Z.md).
 
-Sensitive information never leaves the internal network: documents are parsed, checked and **redacted locally**. Only the redacted text is sent to a cloud LLM, and the results are restored to real names locally before they are shown.
+The company’s intranet server parses, checks and **redacts documents**. When an external model is used, the gateway rechecks and sends redacted text, not the original files. The server restores names in the results before display. Local retention on Windows determines where originals are kept, not where processing runs.
 
 > ⚠️ This tool performs a **preliminary** review only. Its output does not replace review by legal, compliance or business professionals.
 
 ## How it works
 
 ```text
-Upload → Local parsing & checks → Automatic redaction → User confirmation
-       → Cloud LLM review → Local restoration & issue list → Follow-up questions & discussion
+Upload → Intranet server parsing & checks → Automatic redaction → User confirmation
+       → Cloud LLM review → Intranet restoration & issue list → Follow-up questions & discussion
        → Word report / issue list / annotated copy
 ```
 
-1. **Upload**: one or more files, with the stance (sales / purchase / other), source (sent by us / received) and outbound policy.
-2. **Local processing**: parsing into a unified document model, local consistency checks (amounts, totals, dates, currencies), and redaction of company names, people, amounts, accounts, phone numbers and more, replaced by codes such as `客户_A` (Customer A) or `[金额_1]` (Amount 1).
+1. **Upload**: add one or more files. New Workbench and Document Review sessions do not offer an outbound policy switch.
+2. **Intranet processing**: parsing into a unified document model, local consistency checks (amounts, totals, dates, currencies), and redaction of company names, people, amounts, accounts, phone numbers and more, replaced by codes such as `客户_A` (Customer A) or `[金额_1]` (Amount 1).
 3. **Confirmation**: the user confirms which party is "us", reviews the redaction summary and previews the exact text that will be sent.
-4. **AI review**: the LLM gives a verdict on every review requirement and lists issues with locations and verbatim quotes. Quotes are verified locally.
+4. **AI review**: the LLM gives a verdict on every review requirement and lists issues with locations and verbatim quotes. Quotes are verified on the intranet server.
 5. **Results**: issues are shown with real names restored, streamed in as the review progresses. Users can ask follow-up questions (also redacted before sending), discuss individual issues and adopt a discussion draft, and export a Word report, an issue list or an annotated copy. Review replies carry citation anchors; clicking one shows the cited source (knowledge base, history or law) in a popover.
 
-Tasks with the policy `local_only` never call the model. Only local checks are performed.
+Existing `local_only` tasks run intranet checks without calling an external model. Document cross-checks start on the intranet; if model use is allowed, an external model may locate missing fields in redacted text.
 
 ## Modules and highlights
 
@@ -34,7 +34,7 @@ The sidebar is grouped by task (V3.4: one entry per job):
 |-|-|
 | Workbench | The unified home: ask questions about documents and discuss issues in one session; four entry tiles with live status |
 | Document Review | The document review flow described above (start page `/review`) |
-| Contract Compare | Compare two Word drafts side by side and export a Word comparison. Processing is local and does not create history. |
+| Contract Compare | Both comparison and Word export upload both drafts to the intranet server for temporary comparison. Neither adds a review history entry. |
 | Bid Pre-screening | For the tendering side: compare 3–5 bids against the tender for qualification, compliance and collusion signals (new in V3.4) |
 | Meeting Minutes | Transcribe meeting audio locally and generate minutes |
 | Translation | Translate documents and pasted text; runs locally |

@@ -21,10 +21,10 @@ const refocus = page => page.evaluate(() => {
   document.dispatchEvent(new Event('visibilitychange'))
   window.dispatchEvent(new Event('focus'))
 })
-async function fixture(t, route, run) {
+async function fixture(t, route, run, acceptDownloads = true) {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, args: ['--no-sandbox'] })
   t.after(() => browser.close())
-  const page = await browser.newPage({ viewport: { width: Number(process.env.WIDTH || 1366), height: Number(process.env.HEIGHT || 768) }, reducedMotion: 'reduce', serviceWorkers: 'block' })
+  const page = await browser.newPage({ acceptDownloads, viewport: { width: Number(process.env.WIDTH || 1366), height: Number(process.env.HEIGHT || 768) }, reducedMotion: 'reduce', serviceWorkers: 'block' })
   page.setDefaultTimeout(4500)
   await page.addInitScript(([shell, fs]) => localStorage.setItem('si.appearance', JSON.stringify({ shell, fx: 'off', fs })), [process.env.SHELL_THEME || 'light', process.env.FONT_SIZE || 'md'])
   const errors = []
@@ -56,6 +56,79 @@ async function fixture(t, route, run) {
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false)
   assert.deepEqual(errors, [])
 }
+
+test('处理范围：本人本月额度、单证补取和终端保留互不混淆', t => fixture(t, '/assistant', async (page, data, go) => {
+  await go()
+  const trust = page.locator('.trust')
+  await trust.locator('.num').first().waitFor()
+  await page.getByRole('button', { name: '核对单证' }).click()
+  const note = await page.locator('.template-row .where').innerText()
+  assert.match(note, /先在.*内网.*缺项.*可能.*模型.*补取/)
+  assert.match(await trust.innerText(), /本人本月[\s\S]*模型额度[\s\S]*审核按轮计/)
+  assert.doesNotMatch(await trust.innerText(), /经网关发出/)
+  assert.equal(data.calls.some(url => url.pathname.endsWith('/messages')), false)
+}))
+
+const downloadResponse = { contentType: 'application/octet-stream', headers: { 'Content-Disposition': 'attachment; filename="demo.docx"' }, body: 'demo' }
+test('处理范围：两稿对比与导出各提交一次，普通下载不报已保存', t => fixture(t, '/compare', async (page, data, go) => {
+  data.user.permissions.push('use.export')
+  await page.addInitScript(() => { window.showSaveFilePicker = undefined })
+  const forms = []
+  await page.route(base + '/api/v1/review/contract-compare**', r => {
+    const request = r.request(), content = request.postDataBuffer().toString()
+    forms.push([new URL(request.url()).pathname, request.method(), content.includes('name="baseline"'), content.includes('name="revised"')])
+    return request.url().endsWith('/export') ? r.fulfill(downloadResponse) : r.fulfill({ json: {
+      changes: [], converted: true, baseline: [], revised: [], pairs: {}, baseline_omitted: [], revised_omitted: [],
+    } })
+  })
+  await go()
+  const lede = await page.locator('.compare-entry .entry-lede').innerText()
+  for (const i of [0, 1]) await page.locator('.compare-entry input[type=file]').nth(i).setInputFiles({
+    name: 'example-' + i + '.doc', mimeType: 'application/msword', buffer: Buffer.from('fixture-' + i),
+  })
+  await page.locator('.compare-entry .mid button').click()
+  const message = await page.locator('.compare-seam .ttl').innerText()
+  const event = page.waitForEvent('download')
+  await page.getByRole('button', { name: '导出对比表' }).click()
+  await event
+  assert.deepEqual(forms, ['', '/export'].map(s => ['/api/v1/review/contract-compare' + s, 'POST', true, true]))
+  assert.match(await page.locator('.el-message').innerText(), /已发起下载，请在下载记录中确认/)
+  assert.match(lede, /由公司内网服务器临时比对，不加入审核历史/)
+  assert.match(message, /导出.*两稿.*内网/)
+  assert.doesNotMatch(message, /本机转换|不留记录/)
+}))
+
+test('处理范围：历史报告未获授权不可见，取消、确认写入和浏览器拒收分别回执', t => fixture(t, '/history', async (page, data, go) => {
+  data.history = history([{ ...row, status: 'reviewed', latest_run_id: 'rr', queue: null, queue_reason: null, queue_module: null }])
+  const more = page.locator('.history-page').getByRole('button', { name: '更多操作' })
+  const action = page.getByRole('menuitem', { name: '导出最新一轮报告' })
+  await go()
+  await more.click()
+  await page.getByRole('menuitem', { name: /删除/ }).waitFor()
+  assert.equal(await action.count(), 0)
+  data.user.permissions.push('use.export')
+  let count = 0
+  await page.route(base + '/api/v1/runs/rr/report', r => { count++; return r.fulfill(downloadResponse) })
+  for (const [mode, receipt] of [['cancel', /已取消保存/], ['write', /已保存：demo/], ['deny', /已发起下载，请在下载记录中确认/]]) {
+    await go()
+    await page.evaluate(mode => {
+      window.showSaveFilePicker = mode === 'deny' ? undefined : async () => {
+        if (mode === 'cancel') throw new DOMException('', 'AbortError')
+        return { name: 'demo.docx', createWritable: async () => ({
+          write: async blob => { window.bytes = blob.size }, close: async () => { window.closedWrite = true },
+        }) }
+      }
+    }, mode)
+    const downloaded = mode === 'deny' ? page.waitForEvent('download') : null
+    await more.click()
+    await action.click()
+    if (downloaded) assert.ok(await (await downloaded).failure())
+    assert.match(await page.locator('.el-message').innerText(), receipt)
+    assert.deepEqual(await page.evaluate(() => [window.bytes || 0, !!window.closedWrite]), mode === 'write' ? [4, true] : [0, false])
+  }
+  assert.equal(count, 3)
+}, false))
+
 const retry = region => region.getByRole('button', { name: /重试/ }).click()
 
 test('工作台：分项读取，失败不报清空，单项重试恢复，统计不阻塞业务', t => fixture(t, '/assistant', async (page, data, go) => {
@@ -230,7 +303,7 @@ test('队列：确认、异常分项，标书两步与首轮拦截不显示已�
   await h.getByText(done.title).waitFor()
   assert.equal(last().has('queue'), false)
   await h.locator('.ti-trip:visible').waitFor()
-  assert.match(await h.innerText(), /全程本机/)
+  assert.match(await h.innerText(), /仅内网处理/)
 }))
 
 test('待办：刷新失败，快照带时间只读；单项重试不重复拉发票，事件链接直达', t => fixture(t, '/assistant', async (page, data, go) => {

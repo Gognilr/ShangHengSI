@@ -43,7 +43,7 @@ async function exportReport(row: HistoryItem) {
     const result: SaveResult = row.kind === 'bid' ? await reportApi.bid(row.id)
       : row.status === 'completed_local' && row.kind === 'review' ? await reportApi.local(row.id)
       : row.latest_run_id ? await reportApi.run(row.latest_run_id) : 'cancelled'
-    if (result === 'downloaded') ElMessage.success('报告已下载')
+    if (result === 'downloaded') ElMessage.info('已发起下载，请在下载记录中确认。')
   } catch (e) {
     ElMessage.error(e instanceof ApiError ? e.status === 404 ? '任务不存在或已被删除' : e.message : '导出失败，请稍后重试')
   } finally { exporting.value = '' }
@@ -236,7 +236,7 @@ function badgeOf(row: HistoryItem): { text: string; tone: BadgeTone; dot?: boole
   if (hasRun(row) && row.high_count > 0) return { text: `严重 ${row.high_count}`, tone: 'danger', dot: true }
   if (hasRun(row) && row.pending_count > 0) return { text: `待处理 ${row.pending_count}`, tone: 'warn' }
   const trip = rowTrip(row)
-  if (trip.state === 'done' && isLocalTrip(trip)) return { text: '全程本机', tone: 'brand' }
+  if (trip.state === 'done' && isLocalTrip(trip)) return { text: '仅内网处理', tone: 'brand' }
   const s = statusView(row)
   if (s.tone === 'danger') return { text: s.text, tone: 'danger' }
   if (s.tone === 'warning') return { text: s.text, tone: 'warn' }
