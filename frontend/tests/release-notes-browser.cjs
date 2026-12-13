@@ -9,6 +9,7 @@ const dist = path.resolve(__dirname, '../dist')
 const origin = 'https://release-notes-fixture.invalid'
 const out = process.env.RELEASE_SCREENSHOTS
 const note = catalog.find(n => n.version === '3.9.0')
+const candidate = catalog.find(n => n.version === '3.9.5')
 const pause = ms => new Promise(r => setTimeout(r, ms))
 
 test('首次进入、双端回执、历史和不可打扰场景', async () => {
@@ -36,11 +37,13 @@ test('首次进入、双端回执、历史和不可打扰场景', async () => {
       const user = { id, display_name:'演示用户', username:id, roles:['普通用户'], permissions:['use.assistant','use.review'], must_change_password:forced }
       let body = { items:[] }
       if (p === '/auth/me') body = { user, version, alerts:[], csrf_token:'synthetic' }
+      // 没有未读的管理员通知时服务端返回 null；不能用通用列表响应制造一个阻挡更新说明的弹窗。
+      else if (p === '/auth/announcements/next') body = null
       else if (p === '/auth/release-notes') {
         reads++
         if (offline) return route.fulfill({ status:503, json:{message:'暂不可用'} })
         if (slow) await pause(800)
-        body = { user_id:id, server_version:version, items:[note], pending_version:version === note.version && !receipts.has(id) ? version : null }
+        body = { user_id:id, server_version:version, items:version === candidate.version ? [candidate,note] : [note], pending_version:version === note.version && !receipts.has(id) ? version : null }
       } else if (p === '/auth/release-notes/3.9.0/ack') {
         assert.equal(req.method(), 'POST'); assert.equal(req.headers()['x-csrf-token'], 'synthetic')
         receipts.add(id); writes.push(id); return route.fulfill({ status:204 })
@@ -91,6 +94,18 @@ test('首次进入、双端回执、历史和不可打扰场景', async () => {
     const patch = await client({ id:'fixture-patch', version:'3.9.1' })
     await patch.go('/assistant'); await patch.page.locator('.greet-title').waitFor(); await pause(450)
     assert.ok(patch.reads() > 0); assert.equal(await patch.modal.count(), 0); await patch.ctx.close()
+
+    // 本次小版本只记历史，不主动弹窗或产生已读回执。
+    assert.equal(candidate.announce, false)
+    const silent = await client({ id:'fixture-silent', version:candidate.version })
+    await silent.go('/assistant'); await silent.page.locator('.greet-title').waitFor(); await pause(450)
+    assert.ok(silent.reads() > 0); assert.equal(await silent.page.getByRole('dialog').count(), 0)
+    await silent.go('/settings/personal')
+    const entry = silent.page.locator('details').filter({ hasText:candidate.title })
+    await entry.locator('summary').click()
+    await entry.getByText(candidate.changes[0].title, { exact:true }).waitFor()
+    assert.equal(await entry.locator('li').count(), candidate.changes.length)
+    assert.deepEqual(writes,['fixture-a','fixture-b']); await silent.ctx.close()
 
     const work = await client({id:'fixture-working'})
     await work.go('/review/fictional-review'); await pause(500)

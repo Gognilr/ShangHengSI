@@ -4,7 +4,7 @@
 
 An AI-assisted first-pass reviewer for business documents (contracts, quotations, orders, inquiries and letters), designed to run inside a company LAN.
 
-**Source candidate: V3.9.0 (under review, not released).** [V3.9 acceptance plan](docs/v39/PLAN.md) · [Previous release: V3.8.0](docs/v38/reports/V38-Z.md).
+**V3.9.5 source candidate, not a release.** [Plan](docs/v395/PLAN.md) · [Verification by task](docs/v395/TASKS.md)
 
 The company’s intranet server parses, checks and **redacts documents**. When an external model is used, the gateway rechecks and sends redacted text, not the original files. The server restores names in the results before display. Local retention on Windows determines where originals are kept, not where processing runs.
 
@@ -32,7 +32,7 @@ The sidebar is grouped by task (V3.4: one entry per job):
 
 | Module | What it does |
 |-|-|
-| Workbench | The unified home: ask questions about documents and discuss issues in one session; four entry tiles with live status |
+| Workbench | See confirmations by module, with exceptions and invoice events listed separately. Ask about a document and discuss individual findings in one session. |
 | Document Review | The document review flow described above (start page `/review`) |
 | Contract Compare | Both comparison and Word export upload both drafts to the intranet server for temporary comparison. Neither adds a review history entry. |
 | Bid Pre-screening | For the tendering side: compare 3–5 bids against the tender for qualification, compliance and collusion signals (new in V3.4) |
@@ -40,6 +40,12 @@ The sidebar is grouped by task (V3.4: one entry per job):
 | Translation | Translate documents and pasted text; runs locally |
 | Invoice Organizer | Recognize domestic invoices locally, build the list and lay out printing: jobs are grouped by paper (A4 / voucher) and each group waits for confirmation before continuing; save to PDF or export an Excel list. A Windows desktop client, “Shangheng Invoice”, is also available. Batch contents are held in memory and cleared automatically. |
 | History | All past review tasks and sessions (called "Review history" before V3.2) |
+
+### What’s changing in the V3.9.5 candidate
+
+- **Review and save**: Check which parts were reviewed, which findings you addressed and which edits can go into a copy. Expand grouped findings without losing their original numbers when filtering. If you export only the edits that can be applied, the rest still need review. Starting a browser download does not confirm a local save.
+- **Pending work and invoices**: The workbench and sidebar share confirmation counts. Beyond the first five items, open the filtered history. Retry a failed section independently. Invoice-only accounts land on an authorized page. Press Ctrl+K and search for “发票” to find available invoice pages.
+- **Scope**: Text identified as a header or footer remains available on the intranet and are not sent to external models. Filter your own invoice history by date and reimbursement status across pages. Current-folder filters still apply to the displayed page only. OA status rules are unchanged.
 
 V3.7.x highlights:
 
@@ -176,7 +182,9 @@ docker run --rm --network aireview-test -e TEST_DATABASE_URL=postgresql://postgr
 
 The acceptance branch adds a Windows client sharing the Web UI, server-generated tracked changes in Word, optional local retention with hash-based reattachment, and an enterprise invoice folder with read-only OA integration. Office documents are still processed by the company server. [D-02](docs/v39/reports/V39-D-02.md) and [I-04](docs/v39/reports/V39-I-04.md) distinguish synthetic tests from office-PC and OA pilot checks.
 
-Host operations are optional; signed server upgrades require a separately enabled executor, explicit approval and a Caddy review gate. [O-03](docs/v39/reports/V39-O-03.md) includes a real, disposable Ubuntu VM rehearsal using fictional workloads. V3.9.0 has not been merged, tagged, signed for distribution or deployed to production. The live two-company OA pilot, a representative 24-hour low-memory office-PC observation and release acceptance remain separate gates.
+Host operations are optional; signed server upgrades require a separately enabled executor, explicit approval and a Caddy review gate. [O-03](docs/v39/reports/V39-O-03.md) includes a real, disposable Ubuntu VM rehearsal using fictional workloads.
+
+The running server reports its `APP_VERSION` under Settings → Personal → Version updates. Source versions for the [Windows client](desktop/src-tauri/tauri.conf.json) and [standalone invoice printing tool](fapiao-print-master/src-tauri/tauri.conf.json) are 3.9.3 and 3.7.1 respectively. These numbers do not establish which packages are installed. Windows upgrades and file writes on real PCs, live OA integration, extended use on low-memory PCs and user acceptance require separate checks.
 
 ## Documentation
 
