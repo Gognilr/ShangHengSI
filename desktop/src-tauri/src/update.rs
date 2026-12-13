@@ -1070,6 +1070,87 @@ mod tests {
         assert!(target.is_none());
     }
 
+    /// 已验签结果用内存对象代替；这里只测后续判定和停机，不下载、不签名、不写回执。
+    #[cfg(windows)]
+    #[test]
+    fn offline_channel_to_gate() {
+        use crate::update_gate::{nonce, Gate};
+        use std::{cell::Cell, io::Write, time::Duration};
+
+        let mut plan = VerifiedUpdatePlan {
+            manifest: UpdateManifest {
+                version: "3.9.5".into(), arch: EXPECTED_ARCH.into(),
+                min_server_version: "3.9.0".into(), pub_date: None, notes: String::new(),
+                package: UpdatePackage {
+                    filename: "ShanghengSI-3.9.5-x64-setup.exe".into(),
+                    url: "/downloads/desktop/ShanghengSI-3.9.5-x64-setup.exe".into(),
+                    size: 8, sha256: "b".repeat(64), signature: "fixture".into(),
+                },
+            },
+            server: ServerVersionInfo {
+                server_version: "3.9.4".into(), min_client_version: "3.9.0".into(),
+                desktop_channel_path: None, desktop_download_prefix: None,
+            },
+        };
+        let current = "3.9.3";
+        let (_, manual) = inspect_channel(current, Ok(None), || Some("3.9.5".into()));
+        let (_, denied) = inspect_channel(current, Err("验签拒绝".into()), || panic!("禁止降级"));
+        let (_, signed) = inspect_channel(current, Ok(Some(plan.clone())), || panic!("签名通道优先"));
+        // 弹窗取消仅作输入替身；真实的二次清单比对、挑战、超时和冻结均由产品代码执行。
+        let eligible = |offer: Option<&UpdateManifest>, accepted: bool, next: &VerifiedUpdatePlan|
+            offer.is_some_and(|m| accepted && recheck_target(current, m, next).is_ok());
+        assert!(!eligible(manual.as_ref(), true, &plan));
+        assert!(!eligible(denied.as_ref(), true, &plan));
+        assert!(!eligible(signed.as_ref(), false, &plan));
+        plan.manifest.package.size += 1;
+        assert!(!eligible(signed.as_ref(), true, &plan));
+        plan.manifest.package.size -= 1;
+        assert!(eligible(signed.as_ref(), true, &plan));
+
+        let gate = Gate::default();
+        let starts = Cell::new(0);
+        let resumes = Cell::new(0);
+        // 默认单测不依赖 Node。仅浏览器联跑时通过匿名管道传本次挑战和布尔回执。
+        let bridge = matches!(std::env::var("SHANGHENG_TEST_GATE_PIPE").as_deref(), Ok("1"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        if bridge {
+            std::thread::spawn(move || {
+                for _ in 0..2 {
+                    let mut line = String::new();
+                    if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 || tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        for (stage, ready) in [("timeout", false), ("busy", false), ("idle", true)] {
+            let n = nonce().unwrap();
+            let outcome = gate.quiesce(&n, Duration::from_millis(20), || {
+                if stage == "timeout" { return Ok(()); }
+                let (reply, answer) = if bridge {
+                    println!("GATE_TEST {stage} {n}");
+                    std::io::stdout().flush().unwrap();
+                    let line = rx.recv_timeout(Duration::from_secs(10)).expect("缺少浏览器回执");
+                    serde_json::from_str::<(String, bool)>(&line).unwrap()
+                } else {
+                    (n.clone(), ready)
+                };
+                assert_eq!(answer, ready);
+                gate.ack(&reply, answer)?;
+                assert!(gate.ack(&reply, answer).is_err());
+                Ok(())
+            }, || resumes.set(resumes.get() + 1), || {
+                starts.set(starts.get() + 1); // 下游替身：只计数，不调用安装器。
+                Ok(())
+            });
+            assert_eq!(outcome.is_ok(), ready);
+            assert_eq!(gate.frozen(), ready);
+            assert_eq!(starts.get(), if ready { 1 } else { 0 });
+            assert!(gate.ack(&n, true).is_err());
+        }
+        assert_eq!(resumes.get(), 2);
+    }
+
     #[test]
     fn compatibility_check_blocks_incompatible_server_without_restart_loop() {
         let manifest = UpdateManifest {

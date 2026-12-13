@@ -75,6 +75,41 @@ test('an update lease cannot interrupt microphone permission, recording, drafts 
     await p.evaluate(()=>{const el=document.createElement('textarea');el.id='fixture-draft';document.body.append(el)})
     const draft=p.locator('#fixture-draft');await draft.fill('虚构草稿')
     await ask(4,false);assert.equal(await draft.inputValue(),'虚构草稿')
+    if (process.env.SHANGHENG_TEST_NATIVE_GATE === '1') {
+      // 只联跑隔离单测；管道只传本次挑战和布尔回执，不连接 Tauri 或启动客户端。
+      const child=require('node:child_process').spawn('cargo', [
+        'test','--offline','--locked','--manifest-path','desktop/src-tauri/Cargo.toml',
+        '--lib','update::tests::offline_channel_to_gate','--','--exact','--nocapture',
+      ], {cwd:path.resolve(__dirname,'../..'),stdio:['pipe','pipe','inherit'],windowsHide:true,
+          env:{...process.env,SHANGHENG_TEST_GATE_PIPE:'1'}})
+      const closed=require('node:events').once(child,'close').catch(()=>[null])
+      const steps=[]
+      try {
+        for await (const line of require('node:readline').createInterface({input:child.stdout})) {
+          const request=line.match(/GATE_TEST (busy|idle) ([a-f0-9]{32})$/)
+          if (!request) continue
+          const [,stage,n]=request
+          steps.push(stage)
+          if(stage==='idle') await draft.fill('')
+          const count=await answerCount()
+          await event('quiesce',n)
+          assert.equal(await answerCount(),count+1)
+          const ack=await p.evaluate(()=>window.fixture.acks.at(-1))
+          assert.deepEqual(ack,{nonce:n,ready:stage==='idle'})
+          assert.equal(await inert(),ack.ready)
+          child.stdin.write(JSON.stringify([ack.nonce,ack.ready])+'\n')
+          if(ack.ready) await event('resume',n) // 计数替身不退出；测试页面恢复输入。
+          else assert.equal(await draft.inputValue(),'虚构草稿')
+        }
+        const [code]=await closed
+        assert.equal(code,0)
+        assert.deepEqual(steps,['busy','idle'])
+        assert.equal(await inert(),false)
+      } finally {
+        child.stdin.end()
+        if(child.exitCode===null) child.kill()
+      }
+    }
     await draft.fill('');await p.evaluate(()=>window.fixture.refuse=true)
     await ask(5,true);await p.waitForFunction(()=>!document.body.inert)
     assert.deepEqual(errors,[])
