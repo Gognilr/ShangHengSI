@@ -119,7 +119,7 @@
 ### V395-B-02-HF 页眉页脚外发边界
 
 - **范围**　2026-12-13 追加的独立隐私专项，不以 B-01 为前置，不代表 B-01 或 B-02 整卡完成。针对文件审核，调整 [V39Q-31](../v39/open_questions.md#L248) 中 DOCX 页眉、页脚曾与正文一起脱敏外发的做法。保留本地原文和历史定位，只将正文节点用于本次脱敏、词条学习和模型请求。按结构识别，不按文字相同删除正文。PDF/OCR 版面区不在此卡承诺内。
-- **文件**　`B/assistant/context.py`、`B/chat/service.py`、`B/redaction/{engine,outbound,router}.py`、`B/review/{coverage,delta,prompt,service,validate}.py`；`backend/tests/{test_coverage,test_delta_review,test_pipeline,test_review_job}.py`。
+- **文件**　`B/assistant/context.py`、`B/chat/service.py`、`B/tasks/pipeline.py`、`B/redaction/{engine,outbound,router}.py`、`B/review/{coverage,delta,prompt,service,validate}.py`；`backend/tests/{test_coverage,test_delta_review,test_pipeline,test_review_job}.py`。
 - **验收**　用虚构 DOCX 对照普通、首页、偶数页的页眉、页脚与其文本框。核对本地预览仍在、模型请求及复检留证不含对应位置或标记，排除项与回执一致。历史脱敏缓存和旧问题不能随增量复审、摘要和按问题讨论重新带出，旧记录及原件不改。Docker 专项通过后才记工程验证通过。
 
 ### V395-B-03 回稿逐条核对我方改法
