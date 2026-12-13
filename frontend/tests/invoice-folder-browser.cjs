@@ -20,6 +20,21 @@ const ledger = {
     orders:i<2?1:0, paid_date:i===0?'2026-12-09':null,
   })),
 }
+// 按原顺序分成 20 / 20 / 1，已报销分散在三页，收录日期与开票日不同。
+const history = Array.from({length:41}, (_,i) => ({
+  ...ledger.items[i % 2 === 0 ? 0 : 1 + ((i - 1) / 2) % 3],
+  source_id:'history-' + i, number_hint:'••••' + (2101+i),
+  observed_at:i<20?'2026-12-11T00:30:00+08:00':'2026-12-10T23:59:59+08:00',
+}))
+function historyPage(params) {
+  const offset = Number(params.get('offset')), limit = Number(params.get('limit'))
+  const from = params.get('from'), to = params.get('to'), state = params.get('reimbursement')
+  const inRange = history.filter(r => (!from || r.observed_at.slice(0,10)>=from) && (!to || r.observed_at.slice(0,10)<=to))
+  const counts = {paid:0,closed:0,not_found:0,unknown:0}
+  for (const row of inRange) counts[row.reimbursement]++
+  const hits = inRange.filter(r => !state || state === r.reimbursement)
+  return {coverage, items:hits.slice(offset,offset+limit), total:hits.length, counts, more:offset+limit<hits.length}
+}
 const risk = {
   id: eventId, risk_type: 'oa_paid', status: 'open', severity: 'high',
   is_late: true, created_at: '2026-01-05T01:00:00Z', cross_company: false,
@@ -35,6 +50,7 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
       const ctx = await browser.newContext({ serviceWorkers: 'block' })
       const page = await ctx.newPage(), req = [], pageErrors = [], otherOrigins = []
       const checks = []
+      let offline = false
       page.setDefaultTimeout(15_000)
       page.on('pageerror', error => pageErrors.push(error.message))
       if (desktop) await page.addInitScript(ledger => {
@@ -71,7 +87,10 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
         else if (path === '/auth/release-notes') body = {user_id:owner,server_version:'3.9.1',items:[],pending_version:null}
         else if (path === '/invoice-folder/pending') body = {count:1,first_event_id:eventId}
         else if (path === '/invoice-folder/coverage') body = coverage
-        else if (path === '/invoice-folder/ledger') body = ledger
+        else if (path === '/invoice-folder/ledger') {
+          if (offline) return route.fulfill({status:503})
+          body = historyPage(u.searchParams)
+        }
         else if (path === '/invoice-folder/quick-check') {
           const r = route.request()
           checks.push([r.method(), r.headers()['x-csrf-token'], u.search, r.headers()['content-type']?.split(';')[0]])
@@ -97,7 +116,7 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
         await page.waitForURL('**/invoice/folder')
         const list = page.getByRole('list', {name:'逐票核对结果'})
         await list.getByText('票号 ••••2101', {exact:true}).waitFor()
-        assert.equal(await list.getByRole('listitem').count(), desktop ? 5 : 4)
+        assert.equal(await list.getByRole('listitem').count(), desktop ? 5 : 20)
         const content = await list.innerText()
         for (const label of ['已报销','支付待确认','覆盖内未查到','待核验']) assert.ok(content.includes(label))
         assert.ok(!content.includes('未报销'))
@@ -152,12 +171,13 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
         await dialog.getByRole('button',{name:'关闭',exact:true}).last().click()
         await dialog.waitFor({state:'hidden'})
         assert.ok(!req.some(path => path.includes('/ingest') || path.includes('/invoice-oa/')))
-        assert.equal(await list.getByRole('listitem').count(), desktop ? 5 : 4)
+        assert.equal(await list.getByRole('listitem').count(), desktop ? 5 : 20)
         await page.setViewportSize({width:1366,height:900})
-        await page.getByRole('button',{name:/^已报销/}).click()
-        assert.equal(await list.getByRole('listitem').count(), 1)
-        await page.getByRole('button',{name:/^本页全部/}).click()
         if (desktop) {
+          assert.equal(await page.getByPlaceholder('收录开始日期').count(),0)
+          await page.getByRole('button',{name:/^已报销/}).click()
+          assert.equal(await list.getByRole('listitem').count(), 1)
+          await page.getByRole('button',{name:/^本页全部/}).click()
           assert.equal(await list.getByText(/^文件 1 ·/).count(), 2)
           assert.ok(await page.evaluate(o=>window.__calls.some(x=>x.cmd==='desktop_invoice_ledger' && x.args.ownerId===o && x.args.offset===0),owner))
           await page.getByRole('button',{name:'暂停监听'}).click()
@@ -170,11 +190,54 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
           assert.equal(await list.count(),0)
           await page.getByRole('button',{name:'本人历史',exact:true}).click()
           await list.getByText('票号 ••••2101',{exact:true}).waitFor()
-          assert.equal(await list.getByRole('listitem').count(),4)
+          assert.equal(await list.getByRole('listitem').count(),20)
         } else {
           await page.getByText('本地目录监听仅在正式桌面端可用',{exact:true}).waitFor()
           assert.equal(await page.getByRole('button',{name:'选择本机目录'}).count(),0)
         }
+        const filters = page.getByRole('group',{name:'筛选历史报销状态'})
+        const nav = page.getByRole('navigation',{name:'发票清单翻页'})
+        const next = nav.getByRole('button',{name:'下一页'})
+        await page.getByText('共匹配 41 条',{exact:true}).waitFor()
+        assert.deepEqual(await filters.locator('b').allTextContents(), ['41','21','7','7','6'])
+        await filters.getByRole('button',{name:/^已报销/}).click()
+        await page.getByText('共匹配 21 条',{exact:true}).waitFor()
+        assert.equal(await list.getByRole('listitem').count(),20)
+        assert.equal(await list.getByText('已报销',{exact:true}).count(),20)
+        await next.click()
+        await list.getByText('票号 ••••2141',{exact:true}).waitFor()
+        assert.equal(await list.getByRole('listitem').count(),1)
+        assert.ok(await next.isDisabled())
+        const from = page.getByPlaceholder('收录开始日期'), to = page.getByPlaceholder('收录结束日期')
+        async function setDay(day) {
+          await from.fill(day)
+          await to.fill(day)
+          await to.press('Enter')
+        }
+        await setDay('2026-12-10')
+        await page.getByText('共匹配 11 条',{exact:true}).waitFor()
+        assert.equal(await list.getByRole('listitem').count(),11)
+        assert.deepEqual(await filters.locator('b').allTextContents(), ['21','11','3','4','3'])
+        await page.getByRole('button',{name:'清空筛选'}).click()
+        await page.getByText('共匹配 41 条',{exact:true}).waitFor()
+        await setDay('2026-12-12')
+        await page.getByText('没有符合条件的收录记录。').waitFor()
+        await page.getByRole('button',{name:'清空筛选'}).click()
+        await page.getByText('共匹配 41 条',{exact:true}).waitFor()
+        assert.equal(await from.inputValue(),'')
+        await next.click()
+        await nav.getByText('第 2 页').waitFor()
+        await next.click()
+        await nav.getByText('第 3 页').waitFor()
+        assert.equal(await list.getByRole('listitem').count(),1)
+        offline = true
+        await filters.getByRole('button',{name:/^待核验/}).click()
+        await page.getByText('未能读取发票清单',{exact:true}).waitFor()
+        assert.equal(await list.count(),0)
+        offline = false
+        await page.getByRole('button',{name:'刷新清单'}).click()
+        await page.getByText('共匹配 6 条',{exact:true}).waitFor()
+        assert.equal(await list.getByRole('listitem').count(),6)
         await Promise.all([
           page.waitForResponse(resp => resp.url().includes('/invoice-folder/sources?') && resp.url().includes('parse_failed=true')),
           page.getByRole('button',{name:'识别异常',exact:true}).click(),

@@ -38,6 +38,9 @@ export interface LedgerPage {
   items: LedgerRow[]
   coverage: import('./invoiceSync').FolderCoverage
   more: boolean
+  // 仅本人历史返回：日期范围内四类计数，及选定状态后的跨页匹配数。
+  counts?: Record<LedgerRow['reimbursement'], number>
+  total?: number
 }
 export interface PendingCount { count: number; first_event_id: string | null }
 export const riskLabels: Record<string,string> = {
@@ -56,7 +59,8 @@ export const folderApi = {
     form.append('file', file, 'invoice.' + extension)
     return http.postForm<QuickCheckResult>(base + '/quick-check', form, signal)
   },
-  ledger: (offset: number) => http.get<LedgerPage>(base + '/ledger', { offset, limit: PAGE_SIZE }),
+  ledger: (offset: number, range: string[] | null, reimbursement?: LedgerRow['reimbursement']) =>
+    http.get<LedgerPage>(base + '/ledger', { offset, limit: PAGE_SIZE, from: range?.[0], to: range?.[1], reimbursement }),
   risks: (audit: boolean, status: 'open' | 'verified', offset: number) =>
     http.get<{items: FolderRisk[]}>(base + (audit ? '/audit/risks' : '/risks'), { status, offset, limit: PAGE_SIZE + 1 }),
   sources: (exceptions: boolean, offset: number) =>
