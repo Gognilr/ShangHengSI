@@ -44,6 +44,7 @@ The sidebar is grouped by task (V3.4: one entry per job):
 ### What’s changing in the V3.9.5 candidate
 
 - **Review and save**: Check which parts were reviewed, which findings you addressed and which edits can go into a copy. Expand grouped findings without losing their original numbers when filtering. If you export only the edits that can be applied, the rest still need review. Starting a browser download does not confirm a local save.
+- **Returned drafts**: Choose a reference draft and the edits to check. Compare only passages that can be reliably located in the returned draft. Review additions and exceptions separately. Matching text does not establish compliance or mean the whole document was checked.
 - **Pending work and invoices**: The workbench and sidebar share confirmation counts. Beyond the first five items, open the filtered history. Retry a failed section independently. Invoice-only accounts land on an authorized page. Press Ctrl+K and search for “发票” to find available invoice pages.
 - **Scope**: Text identified as a header or footer remains available on the intranet and are not sent to external models. Filter your own invoice history by date and reimbursement status across pages. Current-folder filters still apply to the displayed page only. OA status rules are unchanged.
 
