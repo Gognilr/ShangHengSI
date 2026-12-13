@@ -1,0 +1,21 @@
+description: V395-B-01 R01 虚构长合同；公司跨两行、金额居中、末段保留期限，日期固定平移 70 天。
+stance: sales
+style: neutral
+must_replace:
+  - {text: "NORTHWIND FICTIVE", category: ORG}
+  - {text: "TRADING LLC", category: ORG}
+  - {text: 清原虚构有限公司, category: ORG}
+  - {text: "45678.93", category: AMOUNT}
+must_keep: ["买方 Buyer", "验收合格后支付", "不可抗力仅影响部分交付时", "30天内"]
+must_shift:
+  - {text: 2026年3月5日, shifted: 2026年5月14日}
+  - {text: 2026年4月5日, shifted: 2026年6月14日}
+returns:
+  - field: clause
+    model: "[[ORG_1]]与[[ORG_2]]于2026年5月14日签约，约定2026年6月14日交付，合同金额为人民币[[AMT_1]]元。"
+    expect: "NORTHWIND FICTIVE TRADING LLC与清原虚构有限公司于2026年3月5日签约，约定2026年4月5日交付，合同金额为人民币45678.93元。"
+    marks: []
+  - field: clause
+    model: "另行核对[[ORG_99]]。"
+    expect: "另行核对[[ORG_99]]。"
+    marks: [{raw: "[[ORG_99]]", kind: unknown}]

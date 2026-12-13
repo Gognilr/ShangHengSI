@@ -73,3 +73,25 @@ def test_recognize_real_engine_reused_and_telemetry_disabled(monkeypatch):
     assert all(0 <= ln.conf <= 1 for ln in lines)
     ocr.recognize(img)
     assert ocr._engine is engine and calls == [1]  # 复用，不重复创建
+
+
+def test_v395_b01_ocr_contract_fields():
+    """O01：既有虚构扫描页，真值按字段而非识别行数；只输出序号，不输出识别内容。"""
+    import unicodedata
+
+    import yaml
+
+    folder = FIXTURES.parent / "ocr_eval"
+    sample = yaml.safe_load((folder / "manifest.yaml").read_text(encoding="utf-8"))["samples"]["contract_body"]
+
+    def key(value):
+        return "".join(unicodedata.normalize("NFKC", value).split())
+
+    fields = sample["fields"] + [line.split("：", 1)[1] for line in sample["lines"][2:4]]
+    assert len(fields) == 12 and all(key(v) in key("".join(sample["lines"])) for v in fields)
+    with Image.open(folder / sample["file"]) as page:
+        lines = ocr.recognize(page)
+    assert lines
+    text = key("".join(line.text for line in lines))
+    missed = [i for i, value in enumerate(fields, 1) if key(value) not in text]
+    print("B01-O01 fields=12 unmatched=", missed)

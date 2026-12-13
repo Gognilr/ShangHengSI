@@ -95,9 +95,11 @@ def _build_contract_docx() -> bytes:
 
 
 @pytest.fixture
-def rev_case(make_user, db_sessionmaker):
+def rev_case(make_user, db_sessionmaker, request):
     user = make_user("revised-owner")
     data = _build_contract_docx()
+    if getattr(request, "param", None) == "W01":
+        data = _b01_complex_docx(data)
     parsed = parse_docx(data, 1)
     nodes_by_text = {n.text: n.loc for n in parsed.nodes}
     cell_loc = next(n.loc for n in parsed.nodes if "货到三日内验收完毕" in n.text)
@@ -522,3 +524,99 @@ def test_one_clean_copy_contains_ten_adoptions(make_user, db_sessionmaker, ready
     assert [n.text for n in parse_docx(data, 1).nodes] == originals
     (tmp_path / "fictional-original.docx").write_bytes(data)
     (tmp_path / "fictional-applied-ten.docx").write_bytes(response.content)
+
+
+def _b01_complex_docx(source):
+    """W01：只为本例叠加真实的两级列表、跨列合并和跨改动的既有批注。"""
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+
+    doc = Document(io.BytesIO(source))
+    numbering = doc.part.numbering_part.element
+    abstract = parse_xml(f'''<w:abstractNum {nsdecls("w")} w:abstractNumId="35">
+        <w:multiLevelType w:val="multilevel"/>
+        <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>
+        <w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1.%2"/></w:lvl>
+        </w:abstractNum>''')
+    numbering.find(qn("w:num")).addprevious(abstract)
+    num_id = numbering.add_num(35).numId
+    for level, p in enumerate(doc.paragraphs[:2]):
+        props = p._p.get_or_add_pPr().get_or_add_numPr()
+        props.get_or_add_ilvl().val = level
+        props.get_or_add_numId().val = num_id
+    doc.add_comment(doc.paragraphs[0].runs[0], text="应由双方复核。", author="虚构经办")
+    table = doc.tables[0]
+    table.add_column(table.columns[1].width)
+    table.cell(0, 1).merge(table.cell(0, 2))
+    stream = io.BytesIO()
+    doc.save(stream)
+    return stream.getvalue()
+
+
+@pytest.mark.parametrize("rev_case", ["W01"], indirect=True)
+def test_v395_b01_complex_copies(rev_case, login, db_sessionmaker):
+    user, _, rid, fid, digest, original, ids = rev_case
+    client, csrf = login(user.username)
+    headers = {"X-CSRF-Token": csrf}
+    prefix = f"/api/v1/runs/{rid}/revisions"
+    edits = {
+        "p1_first": ("F1-P1", "七日内支付首期货款", "十五个工作日内支付首期货款"),
+        "p2_cross_run": ("F1-P2", "应按期交付", "应按约定进度交付"),
+        "table_cell": ("F1-T1-R1-C2", "货到三日内验收完毕", "货到十个工作日内验收完毕"),
+    }
+    preview = client.post(prefix + "/preview", headers=headers, json={"file_seq": 1})
+    assert preview.status_code == 200
+    # 全集包含旧夹具故意保留的另一条重叠改法，不能用它的冲突状态替代本组预检。
+    rows = {v["finding_id"]: v for v in preview.json()["items"]}
+    assert str(ids["p1_conflict"]) in rows[str(ids["p1_first"])]["conflict_with"]
+    assert str(ids["p1_first"]) in rows[str(ids["p1_conflict"])]["conflict_with"]
+    selected = [str(ids[k]) for k in (*edits, "duplicate", "existing_ins")]
+    preview = client.post(prefix + "/preview", headers=headers, json={"file_seq": 1, "finding_ids": selected})
+    assert preview.status_code == 200
+    rows = {v["finding_id"]: v for v in preview.json()["items"]}
+    assert set(rows) == set(selected) and not preview.json()["conflicts"]
+    for key in ("duplicate", "existing_ins"):
+        row = rows[str(ids[key])]
+        assert not row["applicable"] and row["reason_code"] == "ANCHOR_NOT_PRECISE"
+    # 人工排除两项及本例以外的意见后，按完整采纳集合严格生成，两种稿件共用同一真值。
+    with db_sessionmaker() as db:
+        for f in db.scalars(select(Finding).where(Finding.run_id == rid)):
+            f.handling_status = "adopted" if f.id in {ids[k] for k in edits} else "pending"
+        db.commit()
+
+    def view(data):
+        return {n.loc: (n.part, n.clause_no, n.text) for n in parse_docx(data, 1).nodes}
+
+    expected = view(original)
+    items = []
+    for key, (loc, before, after) in edits.items():
+        row = rows[str(ids[key])]
+        assert row["applicable"] and not row["conflict_with"]
+        items.append({"finding_id": str(ids[key]), "preview_token": row["preview_token"]})
+        part, clause, text = expected[loc]
+        assert text.count(before) == 1
+        expected[loc] = part, clause, text.replace(before, after)
+    assert expected["F1-P1"][1] and expected["F1-P2"][1] and expected["F1-P1"][1] != expected["F1-P2"][1]
+    parts = _parts(original)
+    assert "word/comments.xml" in parts
+    for mode in ("clean", "tracked"):
+        out = client.post(prefix + "/generate", headers=headers, json={
+            "draft_mode": mode, "file_seq": 1, "file_sha256": digest, "items": items,
+        })
+        assert out.status_code == 200
+        assert (out.headers["X-SI-Applied"], out.headers["X-SI-Skipped"]) == ("3", "0")
+        assert view(out.content) == expected
+        generated = _parts(out.content)
+        assert set(generated) == set(parts)
+        assert all(generated[k] == parts[k] for k in parts if k != "word/document.xml")
+        root = safe_xml(generated["word/document.xml"])
+        assert [e.get(qn("w:val")) for e in root.iter(qn("w:gridSpan"))] == ["2"]
+        assert [e.get(qn("w:id")) for e in root.iter(qn("w:commentRangeStart"))] == ["0"]
+        assert [e.get(qn("w:id")) for e in root.iter(qn("w:commentRangeEnd"))] == ["0"]
+        assert [e.get(qn("w:id")) for e in root.iter(qn("w:commentReference"))] == ["0"]
+        assert any(e.get(qn("w:id")) == "42" and e.get(qn("w:author")) == "法务甲" for e in root.iter(qn("w:ins")))
+        for tag in ("ins", "del"):
+            count = sum(e.get(qn("w:author")) == "商衡SI" for e in root.iter(qn("w:" + tag)))
+            assert count == (0 if mode == "clean" else len(items))
+    with db_sessionmaker() as db:
+        assert storage.load_original(db.get(TaskFile, fid).storage_key) == original

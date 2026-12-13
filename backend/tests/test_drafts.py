@@ -94,7 +94,9 @@ def test_inserted_clause_groups_numbering_but_keeps_each_delta_position():
     [added, numbering] = compare(old, new, compact_numbering=True)['changes']
     assert added['type'] == 'add' and numbering['detail_type'] == 'numbering'
     assert numbering['brief']['text'] == '第二条起编号顺延 2 处'
-    assert [c['loc'] for c in compare(old, new, with_map=True)['changes'] if c.get('detail_type') == 'numbering'] == ['F2-P3', 'F2-P4']
+    diff = compare(old, new, with_map=True)
+    assert [c['loc'] for c in diff['changes'] if c.get('detail_type') == 'numbering'] == ['F2-P3', 'F2-P4']
+    assert [diff['map'][loc] for loc in ('F1-P2', 'F1-P3')] == ['F2-P3', 'F2-P4']
 
 
 def _upload(client, headers, sid, name, draft_of=None):
@@ -134,3 +136,33 @@ def test_session_links_drafts_diff_and_export(files_dir, session_client, db_sess
     other, csrf = login(make_user("drafts_other").username)
     assert other.get(f"{BASE}/{sid}/diff", params={"file_id": two["id"]}).status_code == 404
     assert other.put(f"{BASE}/{sid}/files/{two['id']}/draft", headers={"X-CSRF-Token": csrf}, json={"prev_file_id": None}).status_code == 404
+
+
+def test_v395_b01_alignment_boundaries():
+    """D01–06：按人工对应位置核查，普通差异 map 不能直接作为回稿承诺。"""
+    payment = "验收合格后支付尾款。"
+    stable = ["全部设备随附资料。", "保密期限为三年。"]
+    moved = compare(_word_nodes(1, [payment, *stable]), _word_nodes(2, [*stable, payment]), with_map=True)
+    assert moved["map"]["F1-P1"] == "F2-P3"
+    assert [(c["type"], c["prev_loc"], c["loc"]) for c in moved["changes"]] == [("move", "F1-P1", "F2-P3")]
+
+    # D02：原稿两句一模一样，制作样本时删的是第一句；算法无法从文本证明哪句被删。
+    repeated = compare(_word_nodes(1, [payment, payment]), _word_nodes(2, [payment]), with_map=True)
+    assert repeated["summary"]["del"] == 1
+    print("B01-D02 ambiguous=1 mapped_deleted=", int(repeated["map"].get("F1-P1") == "F2-P1"))
+
+    # D03、05：改写和转表应至少保留两侧变更，不把“看见增删”当作“找到了原条款”。
+    for case, revised, target in [
+        ("D03", _word_nodes(2, ["所有费用改为分批预付，交接手续均以签收记录为准。"]), "F2-P1"),
+        ("D05", _word_nodes(2, [], [payment]), "F2-T1-R1-C1"),
+    ]:
+        diff = compare(_word_nodes(1, [payment]), revised, with_map=True)
+        assert {c["prev_loc"] for c in diff["changes"] if c["prev_loc"]} == {"F1-P1"}
+        assert {c["loc"] for c in diff["changes"] if c["loc"]} == {target}
+        print("B01-" + case, "paired=", int(diff["map"].get("F1-P1") == target))
+
+    # D04 编号顺延两处已有独立样本。D06 原句虽在，新加例外不能漏报。
+    exception = "首批设备不受上述验收条件限制。"
+    result = compare(_word_nodes(1, [payment]), _word_nodes(2, [payment, exception]), with_map=True)
+    assert result["map"]["F1-P1"] == "F2-P1"
+    assert [(c["type"], c["loc"]) for c in result["changes"]] == [("add", "F2-P2")]
