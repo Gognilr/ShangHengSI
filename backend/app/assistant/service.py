@@ -3,6 +3,7 @@ import os
 from sqlalchemy import delete, exists, func, or_, select
 from sqlalchemy.orm import Session
 
+from app.assistant import pending as inbox
 from app.audit import service as audit
 from app.admin.settings_store import get_setting
 from app.config import get_settings
@@ -17,7 +18,7 @@ from app.redaction.restore import check
 from app.review.service import MarkOut
 from app.security.errors import AppError, NotFoundError
 from app.tasks import service as tasks, storage, filecheck
-from app.assistant.schemas import HistoryItem, HistoryPage, SessionDetail, SessionFile, SessionItem, SessionPage, SessionPatch
+from app.assistant.schemas import HistoryItem, HistoryPage, PendingSummary, QueueFilter, SessionDetail, SessionFile, SessionItem, SessionPage, SessionPatch
 
 
 def asr_enabled() -> bool:
@@ -717,13 +718,21 @@ def list_sessions(db: Session, user: User, q: str | None, page: int, purpose: st
                        kb_enabled=bool(get_setting(db, 'assistant.kb_enabled')), asr_enabled=asr_enabled(), mt_enabled=mt_enabled())
 
 
-def history(db: Session, user: User, q: str | None, date_from, date_to, page: int, kind: str | None = None) -> HistoryPage:
+def _history_select():
+    doc_type = select(TaskFile.doc_type).where(TaskFile.task_id == Task.id, TaskFile.is_main).scalar_subquery()
+    return select(Task, doc_type.label("doc_type")).select_from(Task)
+
+
+def _queued(stmt, projects):
+    return stmt.join(projects, projects.c.task_id == Task.id).add_columns(
+        projects.c.queue, projects.c.module, projects.c.reason)
+
+
+def history(db: Session, user: User, q: str | None, date_from, date_to, page: int,
+            kind: str | None = None, queue: QueueFilter | None = None) -> HistoryPage:
     """本人的审核、标书和会话按权限合并，按最近活动倒序返回。kind 可筛选审核、标书、对话、会议和翻译。"""
     from datetime import datetime, time, timedelta
-    from app.bid import service as bid_service
-    from app.db.models import BidItem, BidProject, Finding
     from app.security.permissions import user_permissions
-    from app.tasks.schemas import TaskListItem
     size = tasks.PAGE_SIZE
     perms = user_permissions(db, user.id)
     reviewed = review_session_clause()
@@ -739,10 +748,18 @@ def history(db: Session, user: User, q: str | None, date_from, date_to, page: in
         types["meeting"] = (Task.kind == "assistant") & (Task.purpose == "meeting")
     if kind and kind not in types:
         return HistoryPage(items=[], total=0, page=page, page_size=size)
-    conds = [Task.owner_id == user.id, types[kind] if kind else or_(*types.values())]
-    # 没有发过消息、没有文件的空会话不列
+    stmt = _history_select()
+    conds = [Task.owner_id == user.id]
+    if queue:
+        projects = inbox.projects(user.id, perms, reviewed, _translation_replies())
+        stmt = _queued(stmt, projects)
+        if queue != "pending":
+            conds.append(projects.c.queue == queue)
+        if kind:
+            conds.append(projects.c.module == ("workbench" if kind == "chat" else kind))
+    else:
+        conds.extend([types[kind] if kind else or_(*types.values()), inbox.visible_task()])
     # 日期筛选按“最近活动”，与列表显示和排序一致（V32-B-01 评审）
-    conds.append((Task.kind != "assistant") | (Task.title != "新会话") | exists().where(TaskFile.task_id == Task.id))
     if q and q.strip():
         pattern = tasks._like_pattern(q.strip())
         conds.append(Task.title.ilike(pattern, escape="\\") | exists().where(
@@ -752,10 +769,20 @@ def history(db: Session, user: User, q: str | None, date_from, date_to, page: in
         conds.append(Task.last_activity_at >= datetime.combine(date_from, time.min, tz))
     if date_to is not None:
         conds.append(Task.last_activity_at < datetime.combine(date_to + timedelta(days=1), time.min, tz))
-    main_doc_type = select(TaskFile.doc_type).where(TaskFile.task_id == Task.id, TaskFile.is_main).scalar_subquery()
-    total = db.scalar(select(func.count()).select_from(Task).where(*conds)) or 0
-    rows = db.execute(select(Task, main_doc_type.label("doc_type")).where(*conds)
-                      .order_by(Task.last_activity_at.desc(), Task.id.desc()).offset((page - 1) * size).limit(size)).all()
+    stmt = stmt.where(*conds)
+    total = db.scalar(stmt.with_only_columns(func.count())) or 0
+    rows = db.execute(stmt.order_by(Task.last_activity_at.desc(), Task.id.desc())
+                      .offset((page - 1) * size).limit(size)).all()
+    return HistoryPage(items=_history_items(db, rows), total=total, page=page, page_size=size)
+
+
+def _history_items(db: Session, results) -> list[HistoryItem]:
+    """只补齐本页的历史详情；分类与计数不依赖这里的逐行展示数据。"""
+    from app.bid import service as bid_service
+    from app.db.models import Finding
+    from app.tasks.schemas import TaskListItem
+
+    rows = [(r[0], r.doc_type) for r in results]
     ids = [t.id for t, _ in rows]
     runs = dict(db.execute(select(ReviewRun.task_id, func.count()).where(ReviewRun.task_id.in_(ids))
                            .group_by(ReviewRun.task_id)).all()) if ids else {}
@@ -797,29 +824,37 @@ def history(db: Session, user: User, q: str | None, date_from, date_to, page: in
                                  policy=t.policy, run_status=last.status if last else None,
                                  generating=t.id in generating, meeting=meetings.get(t.id),
                                  **_translation_state(t, translations.get(t.id))))
-    return HistoryPage(items=items, total=total, page=page, page_size=size)
+    for item, row in zip(items, results):
+        if "queue" in row._mapping:
+            item.queue, item.queue_module, item.queue_reason = row.queue, row.module, row.reason
+    return items
+
+
+def _projects(db: Session, user: User):
+    from app.security.permissions import user_permissions
+    return inbox.projects(user.id, user_permissions(db, user.id), review_session_clause(), _translation_replies())
 
 
 def waiting(db: Session, user: User) -> dict[str, int]:
-    """侧栏菜单右侧的数字（V35-F-02）：只数等本人处理的事，即待确认遮住的会话、旧审核任务与标书项目。
-    文件审核入口或已有审核轮次的会话算文件审核，其余对话算工作台。"""
-    from app.db.models import BidProject
-    reviewed = review_session_clause()
-    waiting_task = (Task.owner_id == user.id) & (Task.status == "awaiting_confirm")
-    def count(*conds) -> int:
-        return db.scalar(select(func.count()).select_from(Task).where(waiting_task, *conds)) or 0
-    chat = (Task.kind == "assistant") & (Task.purpose == "chat")
-    bid = db.scalar(select(func.count()).select_from(BidProject).join(Task, Task.id == BidProject.task_id).where(
-        Task.owner_id == user.id, or_(BidProject.extract_state == "awaiting", BidProject.model_state == "awaiting"))) or 0
-    from app.security.permissions import user_permissions
-    latest_engine = _translation_replies().with_only_columns(AssistantMessage.params['engine'].astext).where(
-        AssistantMessage.task_id == Task.id).order_by(AssistantMessage.id.desc()).limit(1).scalar_subquery()
-    translate = (count(Task.kind == "assistant", Task.purpose == "translate",
-                       func.coalesce(Task.translation_engine, latest_engine) == 'cloud')
-                 if 'use.translate' in user_permissions(db, user.id) else 0)
-    return {"workbench": count(chat, ~reviewed), "review": count((Task.kind == "review") | reviewed), "bid": bid,
-            "meeting": count(Task.kind == "assistant", Task.purpose == "meeting"),
-            "translate": translate}
+    """兼容旧侧栏：只数需本人确认的项目，异常另列，不计待处理意见。"""
+    projects = _projects(db, user)
+    counts = db.execute(select(projects.c.module, func.count()).where(
+        projects.c.queue == "waiting").group_by(projects.c.module))
+    return {**dict.fromkeys(inbox.MODULES, 0), **dict(counts.all())}
+
+
+def pending_summary(db: Session, user: User) -> PendingSummary:
+    projects = _projects(db, user)
+    stmt = _queued(_history_select(), projects).add_columns(*inbox.counters(projects))
+    rows = db.execute(stmt.where(Task.owner_id == user.id)
+                      .order_by(Task.last_activity_at.desc(), Task.id.desc()).limit(5)).all()
+
+    def counts(bucket):
+        return {key: rows[0]._mapping[f"{bucket}_{key}"] if rows else 0 for key in inbox.MODULES}
+
+    waiting_counts, exceptions = counts("waiting"), counts("exception")
+    return PendingSummary(total=sum(waiting_counts.values()) + sum(exceptions.values()),
+                          waiting=waiting_counts, exceptions=exceptions, items=_history_items(db, rows))
 
 
 def my_stats(db: Session, user: User) -> dict[str, int]:

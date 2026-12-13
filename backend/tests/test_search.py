@@ -93,3 +93,103 @@ def test_trip_fields_on_history_and_search(db_sessionmaker, make_user, login):
     assert (rows["虚构本机合同.docx"]["policy"], rows["虚构本机合同.docx"]["run_status"]) == ("local_only", None)
     hits = client.post(URL, json={"q": "虚构往返"}, headers={"X-CSRF-Token": csrf}).json()["reviews"]
     assert [(h["title"], h["policy"], h["run_status"]) for h in hits] == [("虚构往返合同.docx", "ai", "blocked")]
+
+
+SESSIONS = API_PREFIX + "/assistant/sessions"
+
+
+def test_pending_filters_before_pagination(db_sessionmaker, make_user, login):
+    """20 条更近的已办任务不能挤掉第 21 条；时间相同按 id 稳定排序。"""
+    from datetime import timedelta
+    from app.db.base import utcnow
+
+    alice, bob = make_user("queue_a", role="admin"), make_user("queue_b")
+    now = utcnow()
+
+    def task(user, status, stamp):
+        return Task(owner_id=user.id, title="虚构待办合同", stance="sales", source="incoming",
+                    policy="ai", status=status, last_activity_at=stamp)
+
+    with db_sessionmaker() as db:
+        older = task(alice, "awaiting_confirm", now - timedelta(days=1))
+        db.add_all([task(alice, "reviewed", now) for _ in range(20)])
+        db.add_all([older, task(bob, "awaiting_confirm", now)])
+        db.commit()
+    c, _ = login(alice.username)
+    url = SESSIONS + "/history"
+    first = c.get(url).json()
+    assert first["total"] == 21 and all(i["status"] == "reviewed" for i in first["items"])
+    filtered = c.get(url, params={"queue": "waiting", "type": "review"}).json()
+    assert filtered["total"] == 1 and filtered["items"][0]["id"] == str(older.id)
+    assert c.get(url + "?queue=unknown").status_code == 422
+    with db_sessionmaker() as db:
+        tasks = [task(alice, "awaiting_confirm", now) for _ in range(20)]
+        db.add_all(tasks)
+        db.commit()
+    expected = sorted((str(t.id) for t in tasks), reverse=True) + [str(older.id)]
+    home = c.get(SESSIONS + "/pending").json()
+    assert home["queue"] == "pending" and home["total"] == home["waiting"]["review"] == 21
+    assert [i["id"] for i in home["items"]] == expected[:5]
+    pages = [c.get(url, params={"queue": home["queue"], "page": n}).json() for n in (1, 2, 3)]
+    assert [page["total"] for page in pages] == [21, 21, 21]
+    assert [i["id"] for page in pages for i in page["items"]] == expected
+
+
+def test_pending_separates_failures_and_checks_permissions(db_sessionmaker, make_user, login):
+    """提取和补查共存只算一项；读取失败、当前发送受阻优先，同账号撤权后待办消失。"""
+    from datetime import date
+    from sqlalchemy import delete
+    from app.db.models import AssistantMessage, BidProject, UserRole
+    from tests.test_bid_projects import grant
+
+    user = make_user("queue_owner")
+    grant(db_sessionmaker, user)
+    with db_sessionmaker() as db:
+        def add(title, kind="assistant", status="awaiting_confirm", **kwargs):
+            row = Task(owner_id=user.id, title=title, kind=kind, stance="sales", source="incoming",
+                       policy="ai", status=status, **kwargs)
+            db.add(row)
+            db.flush()
+            return row
+
+        for title, extract, model, status in (("提取", True, False, "draft"), ("模型", False, True, "draft"),
+                                               ("两项", True, True, "draft"), ("失败", True, True, "parse_failed")):
+            bid = add(title, "bid", status)
+            db.add(BidProject(task_id=bid.id, opening_date=date(2026, 1, 1),
+                              extract_state="awaiting" if extract else None, model_state="awaiting" if model else None))
+        add("普通对话")
+        add("待审会话", review_intent=True)
+        add("会议", purpose="meeting")
+        add("本机", purpose="translate", translation_engine="local")
+        old = add("云端", purpose="translate")
+        db.add(AssistantMessage(task_id=old.id, role="assistant", template="translate",
+                                status="done", params={"engine": "cloud"}))
+        add("预检受阻", review_intent=True, outbound_block={"material_version": 0, "status": "pending"})
+        for title, states in (("已受阻", ["blocked"]), ("曾受阻", ["blocked", "completed"])):
+            review = add(title, "review")
+            for n, status in enumerate(states, 1):
+                db.add(ReviewRun(task_id=review.id, run_no=n, status=status, stance="sales",
+                                 source="incoming", main_doc_type="contract", created_by=user.id))
+        db.commit()
+    c, _ = login(user.username)
+    summary = c.get(SESSIONS + "/pending").json()
+    waiting = {"workbench": 1, "review": 2, "bid": 3, "meeting": 1, "translate": 1}
+    assert summary["waiting"] == c.get(SESSIONS + "/waiting").json() == waiting
+    assert summary["exceptions"] == {**dict.fromkeys(waiting, 0), "review": 2, "bid": 1}
+    assert summary["total"] == 11 and len(summary["items"]) == 5
+    url = SESSIONS + "/history"
+    bids = c.get(url + "?queue=waiting&type=bid").json()
+    assert {i["title"]: i["queue_reason"] for i in bids["items"]} == {
+        "提取": "bid_extract", "模型": "bid_model", "两项": "bid_extract"}
+    errors = c.get(url + "?queue=exception").json()
+    assert {i["title"]: i["queue_reason"] for i in errors["items"]} == {
+        "已受阻": "blocked", "预检受阻": "blocked", "失败": "parse_failed"}
+    assert all(i["queue"] == "exception" for i in errors["items"])
+    assert c.get(url, params={"queue": "waiting", "q": "云端"}).json()["items"][0]["queue_module"] == "translate"
+    with db_sessionmaker() as db:
+        db.execute(delete(UserRole).where(UserRole.user_id == user.id))
+        db.commit()
+    assert c.get(SESSIONS + "/pending").json()["total"] == 0
+    assert c.get(SESSIONS + "/waiting").json() == dict.fromkeys(waiting, 0)
+    assert c.get(url + "?queue=pending").json()["items"] == []
+    assert c.get(url + "?type=translate").json()["total"] == 2  # 旧历史仍可查看本人译稿

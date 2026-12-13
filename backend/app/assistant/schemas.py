@@ -124,6 +124,10 @@ class MessageIn(BaseModel):
         return strip_invisible(value).strip() if isinstance(value, str) else value
 
 
+QueueFilter = Literal["pending", "waiting", "exception"]
+QueueModule = Literal["workbench", "review", "bid", "meeting", "translate"]
+
+
 class HistoryItem(TaskListItem):
     """历史记录行（V32-B-01）：kind 区分工作台会话与旧审核任务；会话的 run_count 为已发起的审核轮数。"""
     kind: Literal['session', 'review', 'bid']
@@ -147,6 +151,10 @@ class HistoryItem(TaskListItem):
     generating: bool = False
     meeting: dict | None = None
     model_state: str | None = None
+    # 待办摘要和筛选历史使用同一主因；不改变最新一轮 blocked 或意见 pending_count 的含义。
+    queue: Literal["waiting", "exception"] | None = None
+    queue_module: QueueModule | None = None
+    queue_reason: Literal["parse_failed", "blocked", "bid_extract", "bid_model", "awaiting_confirm"] | None = None
 
 
 class HistoryPage(BaseModel):
@@ -154,3 +162,11 @@ class HistoryPage(BaseModel):
     total: int
     page: int
     page_size: int
+
+
+class PendingSummary(BaseModel):
+    queue: Literal["pending"] = "pending"
+    total: int
+    waiting: dict[QueueModule, int]
+    exceptions: dict[QueueModule, int]
+    items: list[HistoryItem]

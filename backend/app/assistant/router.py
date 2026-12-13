@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, Up
 from sqlalchemy.orm import Session
 
 from app.assistant import service
-from app.assistant.schemas import AssistantPreviewNode, AssistantPreviewNodes, HistoryPage, MessageIn, SessionCreate, SessionDetail, SessionPage, SessionPatch
+from app.assistant.schemas import AssistantPreviewNode, AssistantPreviewNodes, HistoryPage, MessageIn, PendingSummary, QueueFilter, SessionCreate, SessionDetail, SessionPage, SessionPatch
 from app.db.models import Task, TaskFile, User
 from app.db.session import get_db
 from app.security.deps import _parse_id, current_user, load_owned_task
@@ -79,9 +79,16 @@ def list_sessions(q: str | None = Query(None, max_length=100), page: int = Query
 def history(q: str | None = Query(None, max_length=100), page: int = Query(1, ge=1, le=100000),
             date_from: date | None = Query(None, alias="from"), date_to: date | None = Query(None, alias="to"),
             kind: Literal['review', 'chat', 'bid', 'meeting', 'translate'] | None = Query(None, alias="type"),
+            queue: QueueFilter | None = Query(None),
             user: User = Depends(current_user), db: Session = Depends(get_db)):
     """历史记录合并列表（V32-B-01）：须声明在 /{id} 之前；type 按类型筛选：文件审核、对话、标书初审（V34-B-07）。"""
-    return service.history(db, user, q, date_from, date_to, page, kind)
+    return service.history(db, user, q, date_from, date_to, page, kind, queue)
+
+
+@router.get("/pending", response_model=PendingSummary)
+def pending(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """本人可处理的待确认、异常分项数及最近五项；用相同 queue 条件继续查历史。"""
+    return service.pending_summary(db, user)
 
 
 @router.get("/waiting")
