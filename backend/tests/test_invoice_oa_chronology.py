@@ -57,5 +57,7 @@ def test_pause_and_runtime_gate_never_promote_saved_intervals(templates, db_sess
         assert coverage(db)["complete"]
         db.get(InvoiceSyncState, templates[0]).paused = True
         assert not coverage(db)["complete"]
-        monkeypatch.setattr("app.invoice_oa.state.live_allowed", lambda: False)
+        db.get(InvoiceSyncState, templates[0]).paused = False
+        assert coverage(db)["complete"]
+        monkeypatch.setattr("app.invoice_oa.state.live_allowed", lambda db: False)
         assert coverage(db) == {"complete": False, "covered_from": None, "covered_to": None}

@@ -72,8 +72,8 @@ def test_t06_contract_all_categories(db_sessionmaker, alice, llm, monkeypatch):
     assert [i["text"] for i in expected if i["text"] in sent.request_text] == []
 
 
-def test_t08_manual_org_auto_replaced_in_second_task(db_sessionmaker, alice, llm, monkeypatch):
-    """第一个任务中手动补充一个公司名，确认发送后第二个任务（另一个文件）自动识别并替换该名称。"""
+def test_t08_only_independent_party_is_learned_for_second_task(db_sessionmaker, alice, llm, monkeypatch):
+    """手工补遮限本任务；独立识别的签约主体仍在下一任务中按词条替换。"""
     from app.review import job as review_job  # 单组：本用例只验证其他行为（V321-Z；D-03 后的写法同 test_review_job）
     monkeypatch.setattr(review_job, "group_requirements", lambda requirements: [requirements])
     c, h = alice
@@ -97,15 +97,16 @@ def test_t08_manual_org_auto_replaced_in_second_task(db_sessionmaker, alice, llm
     assert confirm_and_review(c, h, db_sessionmaker, t1)["status"] == "completed"
     with db_sessionmaker() as db:
         learned = {decrypt_text(t.term_enc) for t in db.scalars(select(RedactionTerm).where(RedactionTerm.kind == "learned"))}
-    assert name in learned
+    party_name = "星河虚构进出口有限公司"
+    assert name not in learned and party_name in learned
 
     second = Sample("到访通知.docx", _docx_bytes([
         "到访通知", "卖方：星河虚构进出口有限公司", "买方：Fictional Metals Trading FZE",
-        f"{name}将于下月到访贵司仓库，请{name}的人员提前登记。",
+        f"{party_name}将于下月到访贵司仓库，请{party_name}的人员提前登记。",
     ]))
     t2 = upload_and_parse(c, h, db_sessionmaker, second)
     text = outbound(c, t2)
-    assert name not in text
+    assert party_name not in text
     line = next(line for line in text.splitlines() if "将于下月到访" in line)
     code = re.match(r"\[F1-P\d+\] (\S+?)将于", line).group(1)
     assert line.count(code) == 2  # 同一名称同一代号
@@ -116,4 +117,5 @@ def test_t08_manual_org_auto_replaced_in_second_task(db_sessionmaker, alice, llm
     settle_suspects(c, h, t2, [])
     assert confirm_and_review(c, h, db_sessionmaker, t2)["status"] == "completed"
     assert len(requests) == 2
-    assert all(name not in m["content"] for r in requests for m in json.loads(r.content)["messages"])
+    assert all(name not in m["content"] and party_name not in m["content"]
+               for r in requests for m in json.loads(r.content)["messages"])

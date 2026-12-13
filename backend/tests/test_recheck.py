@@ -35,9 +35,11 @@ def test_real_values_block_with_position_only():
     text = "客户_A 即 Fictional  metals TRADING fze，简称 FMT。"
     reasons = recheck(text, real_values=["Fictional Metals Trading FZE", "FMT"], terms=[])
     assert reasons == [BlockReason("MAP", text.index("Fictional")), BlockReason("MAP", text.index("FMT"))]
-    # 拦截原因只有类别和位置（结束位置供本机定位，V31-U5F-02；边界可确认标记供闭合，V35-B-02）
-    assert set(vars(reasons[0])) == {"category", "position", "end", "exact"}
-    assert "Fictional" not in repr(reasons)
+    # MAP 允许本机定位元数据，但不得带出原文或关联公司词库的规则编号。
+    for reason in reasons:
+        assert set(vars(reason)) == {"category", "position", "end", "exact", "rule_refs"}
+        assert reason.rule_refs == ()
+    assert "Fictional" not in repr(reasons) and "FMT" not in repr(reasons)
 
 
 def test_chinese_names_and_terms():

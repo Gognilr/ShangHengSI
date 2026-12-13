@@ -47,6 +47,7 @@ The sidebar is grouped by task (V3.4: one entry per job):
 - **Returned drafts**: Choose a reference draft and the edits to check. Compare only passages that can be reliably located in the returned draft. Review additions and exceptions separately. Matching text does not establish compliance or mean the whole document was checked.
 - **Pending work and invoices**: The workbench and sidebar share confirmation counts. Beyond the first five items, open the filtered history. Retry a failed section independently. Invoice-only accounts land on an authorized page. Press Ctrl+K and search for “发票” to find available invoice pages.
 - **Scope**: Text identified as a header or footer remains available on the intranet and are not sent to external models. Filter your own invoice history by date and reimbursement status across pages. Current-folder filters still apply to the displayed page only. OA status rules are unchanged.
+- **Windows client**: Starting with the 3.9.5 client, a newer manual installer can prompt you to download it from the browser login page. This notice never installs software. In-app installation requires a verified signed update and your confirmation.
 
 V3.7.x highlights:
 
@@ -185,7 +186,7 @@ The acceptance branch adds a Windows client sharing the Web UI, server-generated
 
 Host operations are optional; signed server upgrades require a separately enabled executor, explicit approval and a Caddy review gate. [O-03](docs/v39/reports/V39-O-03.md) includes a real, disposable Ubuntu VM rehearsal using fictional workloads.
 
-The running server reports its `APP_VERSION` under Settings → Personal → Version updates. Source versions for the [Windows client](desktop/src-tauri/tauri.conf.json) and [standalone invoice printing tool](fapiao-print-master/src-tauri/tauri.conf.json) are 3.9.3 and 3.7.1 respectively. These numbers do not establish which packages are installed. Windows upgrades and file writes on real PCs, live OA integration, extended use on low-memory PCs and user acceptance require separate checks.
+The running server reports its `APP_VERSION` under Settings → Personal → Version updates. Source versions for the [Windows client](desktop/src-tauri/tauri.conf.json) and [standalone invoice printing tool](fapiao-print-master/src-tauri/tauri.conf.json) are 3.9.5 and 3.7.1 respectively. These numbers do not establish which packages are installed. Windows upgrades and file writes on real PCs, live OA integration, extended use on low-memory PCs and user acceptance require separate checks.
 
 ## Documentation
 

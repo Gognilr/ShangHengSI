@@ -1,5 +1,6 @@
 """review 处理函数（M2-12）：成功、部分成功、网关拦截（T-07）、各类失败、不外发（A-04）、任务被删除。需要 TEST_DATABASE_URL。"""
 import json
+import re
 
 import httpx
 import pytest
@@ -429,13 +430,16 @@ def test_t07_gateway_block_returns_task_to_awaiting_confirm(db_sessionmaker, own
         r = db.get(ReviewRun, run.id)
         t = db.get(Task, task.id)
         assert r.status == "blocked" and r.finished_at is not None
-        assert r.error_message.startswith("出口复检发现未脱敏的信息，已拦截，未发送（已替换的内容在别处仍是原文")
+        assert r.error_message.startswith("出口复检发现未脱敏的信息，已拦截，未发送")
+        assert "本任务已替换的内容在别处仍是原文" in r.error_message
+        assert "公司词库：敏感词未替换" in r.error_message and "已记住的名称 #" in r.error_message
         assert REAL_OUR_NAME not in r.error_message
         assert t.status == "awaiting_confirm"
         assert db.scalar(select(func.count()).select_from(Finding)) == 0
         (call,) = llm_calls(db_sessionmaker)
         assert (call.status, call.request_text, call.response_text) == ("blocked", None, None)
-        assert call.block_reason.startswith("MAP@") and REAL_OUR_NAME not in call.block_reason
+        assert re.fullmatch(r"MAP@\d+；TERM@\d+", call.block_reason)
+        assert REAL_OUR_NAME not in call.block_reason
         block = t.outbound_block
         assert block["delivery"] == "not_sent" and block["sent_calls"] == 0
         hit = next(i for i in block["items"] if i["category"] == "MAP")
