@@ -827,6 +827,8 @@ def _history_items(db: Session, results) -> list[HistoryItem]:
     for item, row in zip(items, results):
         if "queue" in row._mapping:
             item.queue, item.queue_module, item.queue_reason = row.queue, row.module, row.reason
+            if item.kind == "session" and row.module == "review":
+                item.is_review = True  # 预检已拦截但尚无轮次时，也应回到审核视图。
     return items
 
 

@@ -164,7 +164,8 @@ def test_pending_separates_failures_and_checks_permissions(db_sessionmaker, make
         old = add("云端", purpose="translate")
         db.add(AssistantMessage(task_id=old.id, role="assistant", template="translate",
                                 status="done", params={"engine": "cloud"}))
-        add("预检受阻", review_intent=True, outbound_block={"material_version": 0, "status": "pending"})
+        # 普通对话首次切到全面审核，预检即被拦截，没有审核入口标记或轮次。
+        add("预检受阻", outbound_block={"material_version": 0, "status": "pending"})
         for title, states in (("已受阻", ["blocked"]), ("曾受阻", ["blocked", "completed"])):
             review = add(title, "review")
             for n, status in enumerate(states, 1):
@@ -185,6 +186,8 @@ def test_pending_separates_failures_and_checks_permissions(db_sessionmaker, make
     assert {i["title"]: i["queue_reason"] for i in errors["items"]} == {
         "已受阻": "blocked", "预检受阻": "blocked", "失败": "parse_failed"}
     assert all(i["queue"] == "exception" for i in errors["items"])
+    preflight = next(i for i in errors["items"] if i["title"] == "预检受阻")
+    assert preflight["queue_module"] == "review" and preflight["is_review"]
     assert c.get(url, params={"queue": "waiting", "q": "云端"}).json()["items"][0]["queue_module"] == "translate"
     with db_sessionmaker() as db:
         db.execute(delete(UserRole).where(UserRole.user_id == user.id))

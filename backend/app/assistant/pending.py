@@ -13,13 +13,17 @@ def visible_task():
     return (Task.kind != "assistant") | (Task.title != "新会话") | exists().where(TaskFile.task_id == Task.id)
 
 
+def _current_receipt():
+    # 从普通会话首次发起审核，在提交阶段就被拦截时，尚无审核轮次或入口标记。
+    return Task.outbound_block["material_version"].astext == cast(Task.material_version, String)
+
+
 def _review_blocked():
-    # 提交阶段拦截时还没有轮次。材料已变的回执或历史旧轮不能盖过当前确认。
-    current = (Task.outbound_block["material_version"].astext == cast(Task.material_version, String))
+    # 材料已变的回执或历史旧轮不能盖过当前确认。
     latest = select((ReviewRun.status == "blocked") & or_(
         ReviewRun.material_version.is_(None), ReviewRun.material_version == Task.material_version,
     )).where(ReviewRun.task_id == Task.id).order_by(ReviewRun.run_no.desc()).limit(1).scalar_subquery()
-    return current | latest
+    return _current_receipt() | latest
 
 
 def _reply_blocked():
@@ -34,7 +38,7 @@ def projects(user_id, perms, reviewed, translation_replies):
         AssistantMessage.task_id == Task.id).order_by(AssistantMessage.id.desc()).limit(1).scalar_subquery()
     cloud = func.coalesce(Task.translation_engine, latest_engine) == "cloud"
     chat = (Task.kind == "assistant") & (Task.purpose == "chat")
-    review = (Task.kind == "review") | reviewed
+    review = (Task.kind == "review") | reviewed | (chat & _current_receipt())
     bid = Task.kind == "bid"
     module = case((bid, "bid"), (review, "review"), (chat, "workbench"), else_=Task.purpose)
     allowed = [name for name in MODULES if ("use.assistant" if name == "workbench" else f"use.{name}") in perms]
