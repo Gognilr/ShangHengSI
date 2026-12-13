@@ -185,3 +185,36 @@ def test_v395_b02_repeat_count_is_not_a_position():
     assert "F2-P1" not in reverse["map"] and reverse["ambiguous_locs"] == ["F2-P1"]
     same = compare(old, old, with_map=True)
     assert not same["ambiguous_locs"] and len(same["map"]) == 5
+
+
+def test_v395_b03_return_check_text_not_compliance():
+    from app.review.drafts import compare_return
+
+    clause = "验收合格后支付尾款。"
+    extra = "首批设备不受上述验收条件限制。"
+    price = "采购总价为10000元。"
+    change = "采购总价为20000元。"
+    old = _word_nodes(1, [clause, price, "另行约定。"])
+    new = _word_nodes(3, [clause, extra, change])
+    result = compare_return(old, new, {"F1-P1": clause, "F1-P2": price, "F1-P3": "另行协商。"})
+    assert [(r["verdict"], r["loc"]) for r in result["items"]] == [
+        ("same", "F3-P1"), ("changed", "F3-P3"), ("unknown", None)]
+    assert result["items"][1]["returned"] == change
+    assert any(c["type"] == "add" and c["after"] == extra for c in result["changes"])
+    assert any(c["type"] == "del" and c["before"] == "另行约定。" for c in result["changes"])
+    assert compare_return(old, new, {"F1-P2": change})["items"][0]["verdict"] == "same"
+
+    # B02 的歧义列表针对旧位置。即便重复数不变、或只在表格里找到，也不能猜配。
+    for a, b in [
+        (_word_nodes(1, [clause, clause]), _word_nodes(2, [clause])),
+        (_word_nodes(1, [clause, clause]), _word_nodes(2, [clause, clause])),
+        (_word_nodes(1, [clause]), _word_nodes(2, [], [clause])),
+        (_word_nodes(1, [clause]), _word_nodes(2, [clause], [clause])),
+        (_word_nodes(1, [clause]), _word_nodes(2, ["费用全额预付，交接凭签收单办理。"])),
+    ]:
+        [item] = compare_return(a, b, {"F1-P1": clause})["items"]
+        assert item["verdict"] == "unknown" and not item["loc"] and not item["returned"] and item["reason"]
+    stable = ["设备随附证明。", "资料保存三年。"]
+    [moved] = compare_return(_word_nodes(1, [clause, *stable]), _word_nodes(2, [*stable, clause]),
+                             {"F1-P1": clause})["items"]
+    assert moved["verdict"] == "same" and moved["loc"] == "F2-P3"

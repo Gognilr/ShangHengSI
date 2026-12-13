@@ -288,3 +288,28 @@ def plan(db: Session, task: Task, file: TaskFile, *, stance: str | None = None,
 def main_file(db: Session, run: ReviewRun) -> TaskFile | None:
     import uuid
     return db.get(TaskFile, uuid.UUID(str(run.file_ids[0]))) if run.file_ids else None
+
+
+def return_options(db: Session, task: Task, reference: TaskFile, old: list) -> dict:
+    """只提供参考稿可精确还原的改法供选择，不把采纳、下载当作已发送证据。"""
+    from app.review.service import run_detail
+
+    paragraphs = {n.loc: dict(loc=n.loc, text=n.text, proposals=[]) for n in old if drafts._return_paragraph(n)}
+    base = base_run(db, task, reference)
+    if base and paragraphs:
+        for f in run_detail(db, base).findings:
+            if f.missing or f.carry == "resolved" or f.cite_status != "verified" or len(f.locs) != 1:
+                continue
+            p = paragraphs.get(f.locs[0])
+            q = f.quote_excerpt
+            if not p or not q or p['text'].count(q) != 1:
+                continue
+            for field in ('suggested_text', 'discussed_text'):
+                text = getattr(f, field)
+                if not text or not text.strip() or f.marks.get(field):
+                    continue
+                candidate = p['text'].replace(q, text, 1)
+                if (len(candidate) <= 4000 and candidate.splitlines() == [candidate]
+                        and candidate != p['text'] and candidate not in p['proposals']):
+                    p['proposals'].append(candidate)
+    return {'paragraphs': list(paragraphs.values())}

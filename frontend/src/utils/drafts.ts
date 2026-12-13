@@ -2,8 +2,8 @@ import { assistantApi, type DiffChange, type DiffResult, type DiffType } from '@
 
 /** 多稿对比（V35-D-02）：对比结果本机现算、不存；同一会话、同一对稿只取一次，改了稿次关系换键重取。 */
 const cache = new Map<string, Promise<DiffResult>>()
-export function loadDiff(sessionId: string, fileId: string, prevId: string | null | undefined): Promise<DiffResult> {
-  const key = `${sessionId}:${fileId}:${prevId ?? ''}`
+export function loadDiff(sessionId: string, fileId: string, prevId: string | null | undefined, version?: number): Promise<DiffResult> {
+  const key = `${sessionId}:${fileId}:${version ?? ''}:${prevId ?? ''}`
   let promise = cache.get(key)
   if (!promise) {
     promise = assistantApi.diff(sessionId, fileId)

@@ -229,20 +229,27 @@ const diffFile = computed(() => {
   const fromMain = main ? latest(main) : undefined
   return fromMain?.prev_file_id ? fromMain : files.find(f => f.prev_file_id && !next.has(f.id))
 })
-const diffLoader = (fid: string, prev: string) => loadDiff(props.session.id, fid, prev)
+const diffLoader = (fid: string, prev: string) => loadDiff(props.session.id, fid, prev, props.session.material_version)
 const diff = ref<DiffResult | null>(null)
 const diffLoading = ref(false), diffError = ref('')
 const railTab = ref<'findings' | 'diff'>('findings')
-watch(() => `${diffFile.value?.id}:${diffFile.value?.prev_file_id}`, async () => {
+const pickedChange = ref('')
+watch(() => `${props.session.id}:${props.session.material_version}:${diffFile.value?.id}:${diffFile.value?.prev_file_id}`, async (_, __, onCleanup) => {
+  let stale = false
+  onCleanup(() => { stale = true })
   const file = diffFile.value
-  diff.value = null; diffError.value = ''
+  diff.value = null; diffError.value = ''; pickedChange.value = ''; diffLoading.value = false
   if (!file?.prev_file_id) { railTab.value = 'findings'; return }
   diffLoading.value = true
-  try { diff.value = await diffLoader(file.id, file.prev_file_id) }
-  catch (e) { diffError.value = e instanceof ApiError ? e.message : '对比失败，请刷新页面后重试' }
-  finally { diffLoading.value = false }
+  try {
+    const current = await diffLoader(file.id, file.prev_file_id)
+    if (stale) return
+    if (current.file_id === file.id && current.prev_file_id === file.prev_file_id) diff.value = current
+    else diffError.value = '稿次关系已变化，请刷新后重新选择'
+  } catch (e) {
+    if (!stale) diffError.value = e instanceof ApiError ? e.message : '对比失败，请刷新页面后重试'
+  } finally { if (!stale) diffLoading.value = false }
 }, { immediate: true })
-const pickedChange = ref('')
 function onPickChange(c: DiffChange) {
   pickedChange.value = c.id
   if (diffFile.value) void canvas.value?.showDiff(diffFile.value.id, c)
@@ -374,7 +381,7 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
       </div>
       <SplitHandle v-model="railWidth" reverse :min="RAIL_MIN" :max="railMax" :default-value="railDefault" :storage-key="RAIL_KEY" label="调整问题栏宽度" />
       <div class="rail-col" :style="{ flexBasis: `${railWidth}px` }">
-        <DiffRail v-if="railTab === 'diff' && !discussing" :session-id="session.id" :diff="diff" :loading="diffLoading" :error="diffError"
+        <DiffRail v-if="railTab === 'diff' && !discussing" :session="session" @locate="locateLoc" :diff="diff" :loading="diffLoading" :error="diffError"
           :ask-tab="canAsk && !session.review_running" :selected-id="pickedChange" @pick="onPickChange" @findings-tab="railTab = 'findings'" @ask-tab="emit('ask')" />
         <FindingsRail :local-key="localKey" v-show="!discussing && railTab === 'findings'" v-model:severity="fSeverity" v-model:category="fCategory" v-model:handling="fHandling" v-model:zone="zone"
           :task-id="session.id" :run="run" :run-loading="runLoading" :run-error="runError" :local-only="false" :findings="findings"

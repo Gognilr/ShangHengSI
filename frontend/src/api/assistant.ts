@@ -117,6 +117,15 @@ export interface DiffResult {
   trace: 'exact' | 'flag' | 'none'; ocr: boolean; elapsed_ms: number; omitted?: string[]
   summary: Record<DiffType | 'untracked', number>; changes: DiffChange[]
 }
+export interface ReturnPair { file_id: string; reference_id: string; expected_material_version: number }
+export interface ReturnParagraph { loc: string; text: string; proposals: string[] }
+export interface ReturnResult {
+  items: {
+    reference_loc: string; original: string; expected: string; loc: string | null; returned: string | null
+    verdict: 'same' | 'changed' | 'unknown'; reason: string | null
+  }[]
+  changes: { type: DiffType; prev_loc: string | null; loc: string | null; before: string | null; after: string | null }[]
+}
 export interface ParseProgress { phase?: 'files' | 'detect'; files?: Record<string, { stage: string; done: number | null; total: number | null }> }
 export interface SessionPage { items: SessionItem[]; total: number; page: number; page_size: number; kb_enabled?: boolean; asr_enabled: boolean; mt_enabled: boolean }
 export interface Quote { file: number; unit_price: string | null; amount: string | null; currency: string | null; difference_pct: string | null; status: string; qty: string }
@@ -174,6 +183,10 @@ export const assistantApi = {
       { mode: 'review', ...query, include_pending: query.include_pending ? 'true' : undefined }),
   raw: (id: string, fid: string) => http.getBlob(`${base}/${id}/files/${fid}/raw`),
   diff: (id: string, fileId: string) => http.get<DiffResult>(`${base}/${id}/diff?file_id=${encodeURIComponent(fileId)}`),
+  returnOptions: (id: string, pair: ReturnPair) =>
+    http.post<{ paragraphs: ReturnParagraph[] }>(`${base}/${id}/diff/return-options`, pair),
+  returnCheck: (id: string, body: ReturnPair & { items: { loc: string; text: string }[] }) =>
+    http.post<ReturnResult>(`${base}/${id}/diff/return-check`, body),
   diffExport: (id: string, fileId: string) => http.getDownload(`${base}/${id}/diff/export?file_id=${encodeURIComponent(fileId)}`),
   setDraft: (id: string, fid: string, prev: string | null) => http.put<Session>(`${base}/${id}/files/${fid}/draft`, { prev_file_id: prev }),
   create: (purpose: Purpose = 'chat', reviewIntent = false, translationEngine?: TranslationEngine) => http.post<Session>(base, {

@@ -170,3 +170,27 @@ class PendingSummary(BaseModel):
     waiting: dict[QueueModule, int]
     exceptions: dict[QueueModule, int]
     items: list[HistoryItem]
+
+
+class ReturnDraftIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    file_id: uuid.UUID
+    reference_id: uuid.UUID
+    expected_material_version: StrictInt = Field(ge=0)
+
+
+class ReturnItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    loc: str = Field(min_length=1, max_length=64)
+    text: str = Field(min_length=1, max_length=4000)
+
+    @field_validator("text")
+    @classmethod
+    def one_paragraph(cls, value):
+        if not strip_invisible(value).strip() or value.splitlines() != [value]:
+            raise ValueError("请填写一段拟核对的文字")
+        return value
+
+
+class ReturnCheckIn(ReturnDraftIn):
+    items: list[ReturnItem] = Field(min_length=1, max_length=20)

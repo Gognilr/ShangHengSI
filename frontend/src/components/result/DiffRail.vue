@@ -1,9 +1,10 @@
 <script setup lang="ts">
+import ReturnCheck from './ReturnCheck.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { ChevronDown, ChevronRight, Download, GitCompareArrows } from '@lucide/vue'
-import { assistantApi, type DiffChange, type DiffResult } from '@/api/assistant'
+import { assistantApi, type DiffChange, type DiffResult, type Session } from '@/api/assistant'
 import { ApiError } from '@/api/http'
 import { saveBlob } from '@/utils/save'
 import EmptyState from '@/components/EmptyState.vue'
@@ -14,8 +15,8 @@ import { DIFF_TYPE, diffParts, traceText } from '@/utils/drafts'
  * 右栏“变化”页签（V35-D-02，设计 diff.md 3.4）：对照上一稿的摘要、分段筛选、逐条变化；点一条在纸面切到对比并定位。
  * 标点、空格折叠在最后。页签行与“意见”栏一致。
  */
-const props = defineProps<{ sessionId: string; diff: DiffResult | null; loading: boolean; error: string; askTab?: boolean; selectedId?: string }>()
-const emit = defineEmits<{ pick: [c: DiffChange]; findingsTab: []; askTab: [] }>()
+const props = defineProps<{ session: Session; diff: DiffResult | null; loading: boolean; error: string; askTab?: boolean; selectedId?: string }>()
+const emit = defineEmits<{ locate: [loc: string]; pick: [c: DiffChange]; findingsTab: []; askTab: [] }>()
 
 type Filter = '' | 'u' | 'add' | 'del' | 'mod'
 const filter = ref<Filter>('')
@@ -52,7 +53,7 @@ async function exportTable() {
   if (!props.diff || exporting.value) return
   exporting.value = true
   try {
-    const { blob, filename } = await assistantApi.diffExport(props.sessionId, props.diff.file_id)
+    const { blob, filename } = await assistantApi.diffExport(props.session.id, props.diff.file_id)
     if (await saveBlob(blob, filename) === 'downloaded') ElMessage.success('对照表已下载')
   } catch (e) { ElMessage.error(e instanceof ApiError ? e.message : '导出失败，请稍后重试') }
   finally { exporting.value = false }
@@ -65,11 +66,12 @@ async function exportTable() {
       <button type="button" class="tab" @click="emit('findingsTab')">意见</button>
       <span class="tab on">变化<span v-if="diff" class="tab-n num">{{ main.length }}</span></span>
       <button v-if="askTab" type="button" class="tab" @click="emit('askTab')">追问</button>
-      <el-button v-if="diff && main.length" class="export" link type="primary" size="small" :disabled="exporting" @click="exportTable"><Download :size="14" :stroke-width="1.75" />{{ exporting ? '正在生成…' : '导出对照表' }}</el-button>
+      <el-button v-if="diff && main.length" class="export" title="仅导出与上一稿的变化" link type="primary" size="small" :disabled="exporting" @click="exportTable"><Download :size="14" :stroke-width="1.75" />{{ exporting ? '正在生成…' : '导出对照表' }}</el-button>
     </div>
     <p v-if="loading" class="loading si-wait" role="status"><GitCompareArrows :size="15" :stroke-width="1.75" /><span>正在本机比对两稿</span><span class="num">· {{ seconds }} 秒</span></p>
     <SiNotice v-else-if="error" type="error" :closable="false" :title="error" class="alert" />
     <div v-else-if="diff" class="zone">
+      <ReturnCheck :session="session" :diff="diff" @locate="emit('locate', $event)" />
       <div class="sum">
         <span class="sum-ic"><GitCompareArrows :size="15" :stroke-width="1.75" /></span>
         <div class="sum-main">

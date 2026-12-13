@@ -268,3 +268,56 @@ def test_v395_b02_ambiguous_prior_does_not_become_deleted_or_unchanged(
     assert c.get(f"{API_PREFIX}/runs/{first}").json()["findings"] == before
     second, calls_full = _run(c, h, db_sessionmaker, sid, **{k: q[k] for k in ("file_ids", "main_file_id")})
     assert calls_full and c.get(f"{API_PREFIX}/runs/{second}").json()["scope"] == "full"
+
+
+def test_v395_b03_explicit_reference_and_originals(files_dir, session_client, db_sessionmaker, model, make_user, login):
+    from app.db.models import TaskFile
+    from app.tasks import storage
+
+    c, h, _ = session_client
+    sid = create(c, h)["id"]
+    url = f"{BASE}/{sid}/diff/return-"
+    _upload(c, h, sid, NAMES[0])
+    parse(db_sessionmaker, sid)
+    _confirm(c, h, sid)
+    rid, _ = _run(c, h, db_sessionmaker, sid)
+    with db_sessionmaker() as db:
+        f = db.scalar(select(Finding).where(Finding.run_id == uuid.UUID(rid), Finding.title == "付款期限过长"))
+        f.suggested_text = "付款安排"
+        f.handling_status = "adopted"
+        db.commit()
+    first = c.get(f"{BASE}/{sid}").json()["files"][0]
+    for name in NAMES[1:]:
+        _upload(c, h, sid, name, draft_of=first["id"])
+        parse(db_sessionmaker, sid)
+    detail = c.get(f"{BASE}/{sid}").json()
+    one, two, three = detail["files"]
+    assert three["prev_file_id"] == two["id"]
+    calls = len(model)
+    query = {"file_id": three["id"], "reference_id": one["id"],
+             "expected_material_version": detail["material_version"]}
+    opts = c.post(url + "options", headers=h, json=query)
+    assert opts.status_code == 200 and opts.headers["cache-control"] == "no-store"
+    para = next(p for p in opts.json()["paragraphs"] if "付款方式" in p["text"])
+    assert any("付款安排" in text for text in para["proposals"])
+    # 有采纳不代表已发送：不指定参考稿或改法均不能出结论。主动选第一稿而非上一稿。
+    assert c.post(url + "check", headers=h, json=query).status_code == 422
+    body = {**query, "items": [{"loc": para["loc"], "text": para["text"]}]}
+    assert c.post(url + "check", headers=h, json={k: v for k, v in body.items() if k != "reference_id"}).status_code == 422
+    res = c.post(url + "check", headers=h, json=body)
+    assert res.status_code == 200 and res.headers["cache-control"] == "no-store"
+    [item] = res.json()["items"]
+    assert item["original"] == item["expected"] == item["returned"] == para["text"]
+    assert item["verdict"] == "same" and item["loc"].startswith("F3-")
+    assert c.post(url + "check", headers=h, json={**body, "expected_material_version": 0}).status_code == 409
+    assert c.post(url + "check", headers=h, json={**body, "items": [{"loc": "F2-P1", "text": "另稿"}]}).status_code == 422
+    other, token = login(make_user("return_admin", role="admin").username)
+    assert other.post(url + "check", headers={"X-CSRF-Token": token}, json=body).status_code == 404
+
+    with db_sessionmaker() as db:
+        document = db.get(TaskFile, uuid.UUID(one["id"]))
+        storage.delete_original(document.storage_key)
+    assert c.post(url + "check", headers=h, json=body).status_code == 410
+    assert c.put(f"{BASE}/{sid}/files/{two['id']}/draft", headers=h, json={"prev_file_id": None}).status_code == 200
+    assert c.post(url + "check", headers=h, json=body).status_code == 409
+    assert len(model) == calls

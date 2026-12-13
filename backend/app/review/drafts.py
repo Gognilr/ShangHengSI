@@ -788,3 +788,85 @@ def draft_hint(db: Session, task: Task, files: list[TaskFile]) -> dict | None:
         if name_stem(row.original_name) == stem:
             return {'session_id': str(row.id), 'title': row.title, 'file_name': row.original_name}
     return None
+
+
+def _return_paragraph(node) -> bool:
+    """只在可见、单段的 DOCX 正文开放核对；分区、表格等仍进入变化清单。"""
+    return (getattr(node, 'part', 'body') == 'body' and node.kind in ('paragraph', 'list_item', 'heading')
+            and re.fullmatch(r'F\d+-P\d+', node.loc) is not None and not getattr(node, 'hidden_spans', None)
+            and len(node.text) <= 4000 and node.text.splitlines() == [node.text])
+
+
+def return_pair(db: Session, task: Task, reference: TaskFile, current: TaskFile, version: int):
+    """限定在同一会话的最新回稿及其上游，不能把其他材料当作改法来源。"""
+    import hashlib
+
+    from app.tasks import storage
+
+    files = _files(db, task)
+    chains = chain_info(files)
+    if (task.material_version != version or current.id not in chains or reference.id not in chains
+            or chains[reference.id][1] != chains[current.id][1] or chains[reference.id][0] >= chains[current.id][0]
+            or current.id in superseded(files)):
+        raise AppError(409, 'RETURN_PAIR_CHANGED', '稿次关系或材料已变化，请刷新后重新选择参考稿')
+    pair = []
+    for file in (reference, current):
+        if file.ext != 'docx' or file.parse_error or not file.parser_version:
+            raise AppError(409, 'RETURN_UNSUPPORTED', '未覆盖此稿，请使用解析完成的 DOCX 正文，或人工查看变化')
+        storage.business_file(db, file)
+        unavailable = AppError(410, 'RETURN_ORIGINAL_REQUIRED', '原件不可用，请先提供与该稿匹配的原件')
+        if file.original_deleted_at:
+            raise unavailable
+        try:
+            digest = hashlib.sha256(storage.load_original(file.storage_key, storage_mode=file.storage_mode)).hexdigest()
+            nodes = body_nodes(db, file, include_regions=True)
+        except (OSError, crypto.DecryptionError):
+            raise unavailable from None
+        if digest != file.sha256:
+            raise AppError(409, 'RETURN_ORIGINAL_CHANGED', '原件与本稿不一致，无法核对')
+        if nodes is None:
+            raise unavailable
+        pair.append(nodes)
+    return pair
+
+
+def compare_return(old: list, new: list, requests: dict[str, str]) -> dict:
+    """对照用户选定的整段文字，不判定条款效果。定位用对齐键，结论必须逐字符相等。"""
+    before, after = ({n.loc: n for n in nodes} for nodes in (old, new))
+    if any(loc not in before or not _return_paragraph(before[loc]) for loc in requests):
+        raise AppError(422, 'RETURN_SELECTION_INVALID', '所选段落不在参考稿可核对的正文内')
+    diff = compare(old, new, with_map=True, include_regions=True)
+    ambiguous = set(diff['ambiguous_locs'])
+    # 数字变化只有在两侧骨架唯一时可用（如两条近似金额同时调序，不能猜配）。
+    counts = [Counter(key(n.text) for n in nodes) for nodes in (old, new)]
+    shapes = [Counter(_NUMBER.sub('#', key(n.text)) for n in nodes) for nodes in (old, new)]
+
+    def uncertainty(p, n, expected):
+        a, wanted = key(p.text), key(expected)
+        if p.loc in ambiguous or counts[0][a] != 1:
+            return '参考稿存在重复或歧义，未覆盖此段'
+        if n is None or not _return_paragraph(n):
+            return '未找到可核对的正文对应段，请查看删除、新增或区域变化'
+        b = key(n.text)
+        if counts[1][b] != 1 or (wanted != b and counts[1][wanted]):
+            return '回稿对应文字不唯一或位于别处，请人工核对'
+        if a != b:
+            shape = _NUMBER.sub('#', a)
+            if (counts[1][a] or counts[0][b] or shape != _NUMBER.sub('#', b)
+                    or shapes[0][shape] != 1 or shapes[1][shape] != 1):
+                return '改写或重排超出可核对范围，请查看两稿变化'
+        return None
+
+    items = []
+    for loc, expected in requests.items():
+        p, n = before[loc], after.get(diff['map'].get(loc))
+        reason = uncertainty(p, n, expected)
+        items.append(dict(reference_loc=loc, original=p.text, expected=expected, reason=reason,
+                          loc=None if reason else n.loc, returned=None if reason else n.text,
+                          verdict='unknown' if reason else 'same' if n.text == expected else 'changed'))
+    # 单独列出所选两稿的所有可见变化，不能把“变化”栏默认上一稿的清单误当成本次核对。
+    changes = [dict(type=c['type'], prev_loc=c['prev_loc'], loc=c['loc'],
+                    before=before[c['prev_loc']].text if c['prev_loc'] else None,
+                    after=after[c['loc']].text if c['loc'] else None)
+               for c in diff['changes']]
+    return {'items': items, 'changes': changes}

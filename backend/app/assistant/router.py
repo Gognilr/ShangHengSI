@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, Up
 from sqlalchemy.orm import Session
 
 from app.assistant import service
+from app.assistant.schemas import ReturnCheckIn, ReturnDraftIn
 from app.assistant.schemas import AssistantPreviewNode, AssistantPreviewNodes, HistoryPage, MessageIn, PendingSummary, QueueFilter, SessionCreate, SessionDetail, SessionPage, SessionPatch
 from app.db.models import Task, TaskFile, User
 from app.db.session import get_db
@@ -205,6 +206,38 @@ def diff(response: Response, file_id: str = Query(..., max_length=64), task: Tas
     from app.review import drafts
     response.headers['Cache-Control'] = 'no-store'
     return drafts.diff(db, task, _diff_file(task, db, file_id))
+
+
+def _return_drafts(db: Session, task: Task, body: ReturnDraftIn):
+    from app.review import drafts
+    task = service.lock(db, task)
+    reference = _diff_file(task, db, str(body.reference_id))
+    current = _diff_file(task, db, str(body.file_id))
+    old, new = drafts.return_pair(db, task, reference, current, body.expected_material_version)
+    return reference, old, new
+
+
+@router.post("/{id}/diff/return-options", dependencies=[Depends(require("use.review"))])
+def return_options(body: ReturnDraftIn, response: Response, task: Task = Depends(owned_session), db: Session = Depends(get_db)):
+    from app.review import delta
+    response.headers["Cache-Control"] = "no-store"
+    reference, old, _ = _return_drafts(db, task, body)
+    result = delta.return_options(db, task, reference, old)
+    db.commit()  # 仅沿用临时副本使用期限；不保存参考选项、明文或核对结果。
+    return result
+
+
+@router.post("/{id}/diff/return-check", dependencies=[Depends(require("use.review"))])
+def return_check(body: ReturnCheckIn, response: Response, task: Task = Depends(owned_session), db: Session = Depends(get_db)):
+    from app.review import drafts
+    response.headers["Cache-Control"] = "no-store"
+    _, old, new = _return_drafts(db, task, body)
+    requests = {item.loc: item.text for item in body.items}
+    if len(requests) != len(body.items):
+        raise AppError(422, "RETURN_SELECTION_INVALID", "每个位置只能选择一种改法")
+    result = drafts.compare_return(old, new, requests)
+    db.commit()
+    return result
 
 
 @router.get("/{id}/diff/export", dependencies=[Depends(require("use.export"))])
