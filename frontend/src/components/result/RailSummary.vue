@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { TriangleAlert } from '@lucide/vue'
 import type { RunDetail } from '@/api/runs'
 import MarkedText from '@/components/result/MarkedText.vue'
-import { aiInstructionNotice } from '@/utils/labels'
+import { aiInstructionNotice, unableReasonLabel } from '@/utils/labels'
 
 /** 问题栏顶部的说明（V31-U3 3.4）：制裁、覆盖说明、L-21 提醒、文件摘要与限制事项；问题数与等级筛选在问题栏的分段控件上。 */
 const props = defineProps<{ run: RunDetail | null; localOnly: boolean }>()
@@ -12,12 +12,20 @@ const emit = defineEmits<{ aiNotice: [] }>()
 const SANCTIONS_SHORT: Record<string, string> = { none: '无明显风险', attention: '需注意', high: '高风险' }
 const aiInstructions = computed(() => props.run?.coverage?.ai_instructions ?? 0)
 const notes = computed(() => props.run?.coverage?.notes ?? [])
-const detailsOpen = ref(false)
-watch(() => props.run?.id, () => { detailsOpen.value = false })
+const partial = computed(() => props.run?.status === 'partial')
+const unable = computed(() => props.run?.requirement_results.filter(r => r.verdict === 'unable') ?? [])
+const detailsOpen = defineModel<boolean>('detailsOpen', { required: true })
+const summary = ref<HTMLElement>()
+watch(detailsOpen, open => {
+  if (open && partial.value && summary.value) {
+    summary.value.scrollTop = 0
+    summary.value.focus({ preventScroll: true })
+  }
+}, { flush: 'post' })
 </script>
 
 <template>
-  <section class="rail-summary" :class="{ open: detailsOpen }">
+  <section ref="summary" :tabindex="partial && detailsOpen ? -1 : undefined" class="rail-summary" :class="{ open: detailsOpen, partial }">
     <p v-if="localOnly" class="local">未做 AI 审核 · 仅本地校验</p>
     <template v-else-if="run">
       <p v-if="run.status === 'failed'" class="local">本次审核失败，未取得有效 AI 结论</p>
@@ -36,13 +44,22 @@ watch(() => props.run?.id, () => { detailsOpen.value = false })
       <button v-if="aiInstructions > 0" type="button" class="ai-notice" @click="emit('aiNotice')">
         <TriangleAlert :size="14" :stroke-width="1.75" aria-hidden="true" /><span>{{ aiInstructionNotice(aiInstructions) }}</span>
       </button>
-      <template v-if="run.doc_summary || notes.length">
-        <el-button link type="primary" size="small" class="details-toggle" :aria-expanded="detailsOpen" @click="detailsOpen = !detailsOpen">
+      <template v-if="partial || run.doc_summary || notes.length">
+        <el-button v-if="(!partial || !detailsOpen) && (run.doc_summary || notes.length)" link type="primary" size="small" class="details-toggle" :aria-expanded="detailsOpen" @click="detailsOpen = !detailsOpen">
           {{ detailsOpen ? '收起文件摘要与限制事项' : `文件摘要与限制事项${notes.length ? `（限制事项 ${notes.length} 条）` : ''}` }}
         </el-button>
         <div v-if="detailsOpen" class="details">
-          <MarkedText v-if="run.doc_summary" class="doc-summary" :text="run.doc_summary" :marks="run.doc_summary_marks" summary />
+          <template v-if="partial">
+            <p v-if="run.error_message" class="gap">{{ run.error_message }}</p>
+            <p v-if="!run.error_message && !unable.length" class="gap">未返回明确的缺项明细，未覆盖范围未知，请人工核对。</p>
+            <ul v-if="unable.length">
+              <li v-for="r in unable" :key="`${r.req_source}:${r.req_id}`">
+                {{ r.req_id }} 无法判断{{ r.unable_reason ? '（' + unableReasonLabel(r.unable_reason) + '）' : '' }}：{{ r.req_text }}
+              </li>
+            </ul>
+          </template>
           <ul v-if="notes.length"><li v-for="(n, i) in notes" :key="i">{{ n }}</li></ul>
+          <MarkedText v-if="run.doc_summary" class="doc-summary" :text="run.doc_summary" :marks="run.doc_summary_marks" summary />
         </div>
       </template>
     </template>
@@ -52,7 +69,7 @@ watch(() => props.run?.id, () => { detailsOpen.value = false })
 <style scoped>
 .rail-summary { flex: none; display: flex; flex-direction: column; gap: 4px; }
 .rail-summary:empty { display: none; }
-.rail-summary.open { max-height: 50%; overflow-y: auto; }
+.rail-summary.open:not(.partial) { max-height: 50%; overflow-y: auto; }
 .local { margin: 0; font: var(--si-font-h3); color: var(--el-text-color-primary); }
 .line1 { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .total { display: flex; align-items: baseline; gap: 4px; font: var(--si-font-meta); color: var(--si-ink-2); }
@@ -71,6 +88,7 @@ watch(() => props.run?.id, () => { detailsOpen.value = false })
 .ai-notice { display: flex; align-items: flex-start; gap: 6px; padding: 0; border: 0; background: transparent; color: var(--si-warn-ink); font: var(--si-font-meta); text-align: left; cursor: pointer; }
 .ai-notice svg { flex: none; margin-top: 3px; }
 .details-toggle { align-self: flex-start; padding: 0; }
+.gap { margin: 0; color: var(--si-warn-ink); overflow-wrap: anywhere; }
 .details { font: var(--si-font-meta); color: var(--si-ink-2); }
 .doc-summary { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
 .details ul { margin: 6px 0 0; padding-left: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }

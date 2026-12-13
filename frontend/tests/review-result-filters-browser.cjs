@@ -28,13 +28,14 @@ const receipt = { model: '虚构模型', protected: {}, protected_total: 0, kept
   not_sent: { images: 0, comments: 0, headers_footers: 0, hidden_sheets: 0 }, sent_at: stamp, calls: 1, chars: 9, rechecks: 1, blocked: 0 }
 const chosen = { ...run, receipt, restore_stats: { restored: 0 }, doc_summary: '虚构摘要', doc_summary_marks: [] }
 
-test('审核结果保留三个可组合筛选、顺序、原文与法规库状态', async () => {
+test('审核结果按本轮覆盖展示处理进度，保留筛选、顺序、原文与法规库状态', async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] })
   try {
     for (const variant of [{ width: 1440, shell: 'light', fs: 'md' }, { width: 1366, shell: 'night', fs: 'xl', rail: 400 }]) {
       const ctx = await browser.newContext({ viewport: { width: variant.width, height: 900 }, serviceWorkers: 'block', reducedMotion: 'reduce' })
       try {
         const page = await ctx.newPage(), errors = [], writes = [], outside = []
+        let result = chosen
         page.setDefaultTimeout(8000)
         page.on('pageerror', e => errors.push(e.message))
         await page.addInitScript(({ shell, fs, rail }) => {
@@ -56,11 +57,16 @@ test('审核结果保留三个可组合筛选、顺序、原文与法规库状�
           if (p === '/auth/me') body = { user: { id: 'fixture', username: 'fixture', display_name: '验收样例',
             permissions: ['use.review', 'use.export', 'use.assistant'], roles: [], must_change_password: false }, csrf_token: 'fixture', alerts: [], version: '3.9' }
           else if (p === '/auth/notice') body = { ip: null, at: null }
+          else if (p === '/auth/announcements/next') body = null
+          else if (p === '/assistant/sessions/' + tid) body = { ...task, status: 'active', purpose: 'chat', is_review: true, review_running: false,
+            material_version: 1, participants: [], messages: [], run_count: 1, generating: false, file_count: 1, can_send: true }
+          else if (p === '/assistant/sessions/' + tid + '/runs') body = { items: [result] }
+          else if (p.endsWith('/runs/outbound-block')) body = null
           else if (p === '/tasks/' + tid) body = task
           else if (p === '/tasks/' + tid + '/runs') body = { items: [run, { ...run, id: 'older', run_no: 1 }] }
           else if (p === '/runs/' + rid) body = variant.shell === 'light'
-            ? { ...chosen, flow: { state: 'unconfirmed', confirmed: 1, unconfirmed: 1, blocked: 0 } }
-            : { ...chosen, receipt: null, flow: { state: 'legacy_unknown', confirmed: 0, unconfirmed: 0, blocked: 0 } }
+            ? { ...result, flow: { state: 'unconfirmed', confirmed: 1, unconfirmed: 1, blocked: 0 } }
+            : { ...result, receipt: null, flow: { state: 'legacy_unknown', confirmed: 0, unconfirmed: 0, blocked: 0 } }
           else if (p.endsWith('/redaction')) body = { summary: {}, items: [], suspects: [], nodes: [] }
           else if (p.endsWith('/nodes')) body = { text_available: true, items: clauses.map((text, index) => ({
             loc: 'F1-P' + (index + 1), kind: 'paragraph', part: 'body', ord: index + 1, text, page: 1,
@@ -133,12 +139,47 @@ test('审核结果保留三个可组合筛选、顺序、原文与法规库状�
           await page.screenshot({ path: path.join(process.env.SI_REVIEW_FILTER_SHOTS, variant.shell + '.png') })
         }
         // “全部”是有效下拉选项，不需要依赖鼠标清除按钮。
+        const summary = page.locator('.rail .scope-status')
+        assert.match(await summary.innerText(), /本轮已按所选范围完成审核 · 已返回 3 条意见，1 条待处理/, '筛选不改变本轮计数')
         await status.press('Enter')
         await page.getByRole('option', { name: '全部状态 1', exact: true }).click()
         await category.press('Enter')
         await page.getByRole('option', { name: '全部类别', exact: true }).click()
         await severity.getByRole('radio', { name: '全部 3' }).click()
         assert.deepEqual(await order(), ['a', 'b', 'c'])
+        // 本轮覆盖和意见处理相互独立。仅取两条已处理的意见，分别走会话与旧任务路由。
+        const workspace = origin + '/assistant/' + tid + '?mode=review'
+        const handled = [findings[0], findings[2]]
+        await page.setViewportSize({ width: variant.width, height: 640 })
+        result = { ...chosen, findings: handled, scope: 'full', status: 'partial', error_message: '第 2 段审核失败，结果不完整',
+          coverage: { summary: '虚构审核范围', notes: ['第 2 段（F1-P2 至 F1-P3）审核失败，该部分没有审核结果'] } }
+        const show = page.getByRole('button', { name: '查看未覆盖内容' })
+        const gaps = page.locator('.rail-summary .details')
+        for (const mode of ['failedChunk', 'unable', 'unknown']) {
+          if (mode === 'unable') result = { ...result, error_message: null, coverage: { summary: '无法判断 1 条', notes: [] },
+            requirement_results: [{ req_id: 'R-1', verdict: 'unable', req_text: '虚构要求', unable_reason: 'absent' }] }
+          if (mode === 'unknown') result = { ...result, requirement_results: [], coverage: null, doc_summary: null }
+          await page.goto(mode === 'unknown' ? origin + '/review/' + tid : workspace)
+          await show.waitFor()
+          assert.match(await summary.innerText(), /本轮仅部分完成 · 已返回的 2 条意见均已处理/)
+          assert.equal(await page.locator('.wrap-up').count(), 0)
+          assert.equal(await report.count(), 1)
+          assert.ok(await report.isEnabled())
+          await show.click()
+          await gaps.waitFor()
+          assert.match(await gaps.innerText(), mode === 'failedChunk' ? /F1-P2 至 F1-P3/ : mode === 'unable' ? /R-1 无法判断.*虚构要求/ : /未覆盖范围未知/)
+          const positions = await page.locator('aside.rail').evaluate(el => {
+            const rect = s => el.querySelector(s).getBoundingClientRect()
+            const top = rect('.scope-status'), scroll = rect('.zone'), save = rect('.revision-save')
+            return top.bottom <= scroll.top + 1 && scroll.height > 0 && scroll.bottom <= save.top + 1 && save.bottom <= innerHeight
+          })
+          assert.equal(positions, true, '收尾、滚动区、保存栏互不遮挡')
+        }
+        result = { ...chosen, scope: 'delta', findings: [...handled, { ...findings[1], carry: 'resolved' }] }
+        await page.goto(workspace)
+        await summary.waitFor()
+        assert.match(await summary.innerText(), /增量复审已完成（仅审变化） · 已返回的 2 条意见均已处理/)
+        assert.equal(await report.count(), 1)
         assert.deepEqual(errors, [])
         assert.deepEqual(writes, [])
         assert.deepEqual(outside, [])

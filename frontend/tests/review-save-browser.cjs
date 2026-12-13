@@ -50,6 +50,8 @@ test('实际路由：意见栏内保存、混合采纳不假报变化、桌面�
       page.on('dialog',async d=>{unexpected.push(d.type());await d.dismiss()})
       let race=false, kind='mixed', noExport=false
       const findings=adopted.map(f=>({...f})),run={...variantRun,findings}
+      // 模拟桌面桥在部分轮次仍可处理、预检和另存已返回的意见。
+      if(desktop) Object.assign(run,{status:'partial',error_message:'第 2 段审核失败，结果不完整'})
       if(desktop)await page.addInitScript(()=>{
         window.fake={version:'3.9.0',location:'changed',saves:[],settings:[]}
         window.__TAURI_INTERNALS__={invoke:async(cmd,args,options)=>{

@@ -69,6 +69,19 @@ const resolvedOpen = ref(false)
 const isResolved = (f: Finding) => f.carry === 'resolved'
 const carryOf = (f: Finding) => f.carry === 'unchanged' ? 'persists' : f.carry
 const allLive = computed(() => (props.run?.findings ?? []).filter(f => !isResolved(f)))
+// 本轮全部可处理意见为分母，不随筛选变化，也不把增量轮的已解决项算作待办。
+const detailsOpen = ref(false)
+const gapReason = computed(() => {
+  if (props.run?.error_message) return '有分段未审完'
+  return props.run?.requirement_results.some(r => r.verdict === 'unable') ? '有要求无法判断' : '未覆盖范围未知'
+})
+const handlingSummary = computed(() => {
+  const list = allLive.value
+  if (!list.length) return '本轮未返回需处理的意见'
+  const handled = list.filter(f => ['adopted', 'ignored'].includes(f.handling_status)).length
+  return handled === list.length ? `已返回的 ${list.length} 条意见均已处理`
+    : `已返回 ${list.length} 条意见，${list.length - handled} 条待处理`
+})
 const carryCounts = computed(() => {
   const list = props.run?.findings ?? []
   return (['new', 'persists', 'resolved'] as const).map(value => ({ value, label: CARRY_LABELS[value], n: list.filter(f => carryOf(f) === value).length }))
@@ -163,8 +176,12 @@ onMounted(() => document.addEventListener('keydown', onKey))
 onBeforeUnmount(() => { document.removeEventListener('keydown', onKey); window.clearTimeout(handledTimer) })
 
 const aiEl = ref<HTMLElement>()
+function showCoverage() {
+  detailsOpen.value = !detailsOpen.value
+  if (aiEl.value) aiEl.value.scrollTop = 0
+}
 // 切换轮次时回到顶部
-watch(() => props.run?.id, () => { if (aiEl.value) aiEl.value.scrollTop = 0; reqOpen.value = false })
+watch(() => props.run?.id, () => { if (aiEl.value) aiEl.value.scrollTop = 0; reqOpen.value = false; detailsOpen.value = false })
 // 选中（画布点标注、采纳 / 忽略后跳下一条、↑↓）：展开的卡片顶部对齐问题栏顶部。
 // 展开后的卡片常比可视区高，按“最近”滚动会停在半截。
 // 位置按排版（offsetTop）算：上一条收起时卡片列表的移动动画会把后面的卡片暂时平移回旧位置，按屏幕位置算会滚过头
@@ -191,11 +208,22 @@ watch(() => props.selectedId, async (id) => {
     <SiNotice v-if="runError" type="error" :closable="false" :title="runError" class="alert" />
     <template v-if="run">
       <SiNotice v-if="run.status === 'failed'" type="error" :closable="false" :title="run.error_message || '审核失败'" class="alert" />
-      <SiNotice v-else-if="run.status === 'partial' && run.error_message" type="warning" :closable="false" :title="run.error_message" class="alert" />
+      <SiNotice v-else-if="!localOnly && run.status === 'partial'" type="warning" class="alert scope-status">
+        <template #title>本轮仅部分完成 · <span class="handling-progress">{{ handlingSummary }}</span></template>
+        <div class="scope-actions">
+          <span>{{ delta ? '仅审变化 · ' : '' }}{{ gapReason }}</span>
+          <el-button link type="primary" size="small" :aria-expanded="detailsOpen" @click="showCoverage">
+            {{ detailsOpen ? '收起未覆盖内容' : '查看未覆盖内容' }}
+          </el-button>
+        </div>
+      </SiNotice>
+      <p v-else-if="!localOnly && run.status === 'completed'" role="status" class="alert scope-status full">
+        {{ delta ? '增量复审已完成（仅审变化）' : '本轮已按所选范围完成审核' }} · {{ handlingSummary }}
+      </p>
     </template>
     <div v-if="runLoading" class="loading"><SiCardSkeleton /></div>
     <div v-else ref="aiEl" class="zone">
-      <RailSummary :run="run" :local-only="localOnly" @ai-notice="emit('aiNotice')" />
+      <RailSummary v-model:details-open="detailsOpen" :run="run" :local-only="localOnly" @ai-notice="emit('aiNotice')" />
 
       <!-- 二版 6.8：上面青色“本机计算 · 结果确定”，下面紫色“AI 建议 · 请核实”；计数放进地带标题 -->
       <SiZone kind="local" :count="localCount ?? undefined">
@@ -270,6 +298,10 @@ watch(() => props.selectedId, async (id) => {
 .ai-tag { display: inline-flex; align-items: center; gap: 5px; height: 24px; margin-left: auto; padding: 0 10px; border-radius: var(--si-radius-badge); background: var(--si-ai-soft); color: var(--si-ai-ink); font: var(--si-font-badge); }
 .ai-tag svg { color: var(--si-ai); }
 .alert { flex: none; margin: 12px 16px 0; width: auto; }
+.scope-status { padding: 6px 10px; }
+.scope-status.full { font: var(--si-font-meta); color: var(--si-ink-2); background: var(--si-card-2); border-radius: var(--si-radius-md); }
+.handling-progress { display: inline-block; max-width: 100%; }
+.scope-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; font: var(--si-font-meta); }
 .loading { padding: 16px; }
 .zone { position: relative; flex: 1; min-height: 0; overflow-y: auto; padding: 12px 16px 16px; display: flex; flex-direction: column; gap: 14px; }
 .zone > .si-zone + .si-zone { margin-top: 0; }

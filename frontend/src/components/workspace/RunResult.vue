@@ -217,15 +217,8 @@ function onReviseFinding(f: Finding) {
 
 const revisionBook = useRevisionReceipt(() => props.session.id, () => run.value, () => revisableFiles.value, revisionTarget)
 
-// ---- 收尾（V321-E-05）：待处理归零后顶部给出下一步，不让人自己找导出入口 ----
+// 部分轮次仍可使用已取得的结果；覆盖与处理进度由新旧页面共用的意见栏呈现。
 const doneRun = computed(() => !!run.value && ['completed', 'partial'].includes(run.value.status))
-const handled = computed(() => {
-  const list = run.value?.findings ?? []
-  return { total: list.length, pending: list.filter(f => f.handling_status === 'pending').length,
-    adopted: list.filter(f => f.handling_status === 'adopted').length, ignored: list.filter(f => f.handling_status === 'ignored').length }
-})
-const wrapUp = computed(() => doneRun.value && !props.session.review_running && handled.value.total > 0 && handled.value.pending === 0)
-const wrapUpClosed = ref('')
 
 // ---- 多稿对比（V35-D-02）：右栏“变化”页签、纸面“对比上一稿”、传新一稿 ----
 const router = useRouter()
@@ -361,11 +354,6 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
           :changes="exportChanges" @report="exportReport" @annotated="exportAnnotated" @revised="openRevisionDialog($event)" />
       </div>
     </Teleport>
-    <div v-if="wrapUp && wrapUpClosed !== run?.id" class="wrap-up" role="status">
-      <span class="wrap-text">✓ {{ handled.total }} 条问题都处理完了（采纳 {{ handled.adopted }} · 忽略 {{ handled.ignored }}）</span>
-      <el-button size="small" type="primary" :disabled="!!exporting || !!exportReason" @click="exportReport()">导出报告</el-button>
-      <el-button size="small" link aria-label="关闭提示" @click="wrapUpClosed = run?.id ?? ''">×</el-button>
-    </div>
     <div v-if="hint" class="draft-hint" role="status">
       <span class="wrap-text">这像是《{{ hint.file_name }}》的新一稿。要和上一稿对比，请在那次审核里点“传新一稿”传入。</span>
       <el-button size="small" link type="primary" @click="openHint">打开那次审核</el-button>
@@ -435,7 +423,6 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
 .actions { display: flex; align-items: center; gap: 8px; margin: 0 0 0 auto; }
 .actions :deep(.el-button + .el-button) { margin-left: 0; }
 .actions :deep(.el-button > span) { gap: 6px; }
-.wrap-up { flex: none; display: flex; align-items: center; gap: 8px; margin-top: 8px; padding: 6px 12px; border-radius: var(--si-radius-card); background: var(--el-color-success-light-9); color: var(--si-ok-ink); }
 .wrap-text { flex: 1; min-width: 0; font: var(--si-font-label); }
 .annotation-notice { flex: none; margin-top: 8px; }
 .draft-hint { flex: none; display: flex; align-items: center; gap: 8px; margin-top: 8px; padding: 6px 12px; border-radius: var(--si-radius-card); background: var(--si-blue-tint); color: var(--si-blue-ink); }
