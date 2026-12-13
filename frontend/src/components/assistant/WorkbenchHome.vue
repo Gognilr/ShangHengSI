@@ -1,18 +1,16 @@
 <script setup lang="ts">
 import SiBadge from '@/components/ui/SiBadge.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
-// 工作台首页（V39Q-13，Web 与桌面端共用）：顶部轻量化问候与出口信任条 → 中间聚焦「待你处理」（最多 5 条，无待办时一行清爽空态）→ 底部居中固定问答输入框（宽 760）+ 紧贴其上的 4 个快捷开始小胶囊。
+// 待办、异常分项与发票事件优先，问候和本人统计在后；底部保留快捷开始和输入框。
 // busy：已加入文件、还没发出第一条消息的会话，中间仅保留“只在本机”提示，输入框原地不动。
-import { computed, onBeforeUnmount, onMounted, ref, type Component } from 'vue'
+import { computed, onBeforeUnmount, watch, ref, type Component } from 'vue'
 import { useRouter } from 'vue-router'
-import { AudioLines, CheckCircle2, Columns2, EyeOff, FileSearch, FileX, ListChecks, Lock, PenLine, ShieldAlert } from '@lucide/vue'
+import { CheckCircle2, Columns2, EyeOff, FileSearch, FileX, ListChecks, Lock, PenLine, ShieldAlert } from '@lucide/vue'
 import { assistantApi, sessionLocation, type HistoryItem, type MyStats, type Template } from '@/api/assistant'
-import { folderApi, type PendingCount } from '@/api/invoiceFolder'
+import { moduleNames, reasonNames, usePendingStore } from '@/stores/pending'
+import type { Waiting } from '@/api/assistant'
 import { useAuthStore } from '@/stores/auth'
-import SiLogo from '@/components/brand/SiLogo.vue'
 import SiCount from '@/components/ui/SiCount.vue'
-import SiTrip from '@/components/ui/SiTrip.vue'
-import { rowTrip, type Trip } from '@/utils/trip'
 
 const props = defineProps<{ busy?: boolean; hasFiles?: boolean; template: Template | null }>()
 const emit = defineEmits<{ 'update:template': [value: Template | null]; review: [] }>()
@@ -47,85 +45,101 @@ function pickQuick(item: Quick) {
   emit('update:template', props.template === item.template ? null : item.template)
 }
 
-// ---- 待你处理与出口信任条数据 ----
-const history = ref<HistoryItem[]>([]), pendingInvoice = ref<PendingCount | null>(null)
+const pending = usePendingStore()
+const summary = computed(() => pending.tasks.data)
+const invoice = computed(() => pending.canInvoice ? pending.invoices.data : null)
+const complete = computed(() => pending.tasks.state === 'ready' && (!pending.canInvoice || pending.invoices.state === 'ready'))
+const reading = computed(() => pending.tasks.state === 'loading' || (pending.canInvoice && pending.invoices.state === 'loading'))
+const empty = computed(() => complete.value && !summary.value?.total && !invoice.value?.count)
 const stats = ref<MyStats | null>(null)
-const canReadInvoice = computed(() => auth.can('use.invoice_folder', 'content.invoice_audit'))
-type ReadState = 'loading' | 'failed' | 'ready'
-const historyState = ref<ReadState>('loading'), invoiceState = ref<ReadState>('loading')
-const reading = computed(() => historyState.value === 'loading' || (canReadInvoice.value && invoiceState.value === 'loading'))
-const complete = computed(() => historyState.value === 'ready' && (!canReadInvoice.value || invoiceState.value === 'ready'))
-let active = true
-const owner = auth.user?.id
-const current = () => active && owner === auth.user?.id
-onBeforeUnmount(() => { active = false })
-
-// 只重试失败来源；统计或某项延迟时，已取得的待办照常可用。
-async function readHistory() {
-  historyState.value = 'loading'
-  try {
-    const data = await assistantApi.history({ page: 1 })
-    if (!current()) return
-    history.value = data.items
-    historyState.value = 'ready'
-  } catch { if (current()) historyState.value = 'failed' }
-}
-async function readInvoice() {
-  if (!canReadInvoice.value) return
-  invoiceState.value = 'loading'
-  try {
-    const data = await folderApi.pending()
-    if (!current() || !canReadInvoice.value) return
-    pendingInvoice.value = data
-    invoiceState.value = 'ready'
-  } catch { if (current()) invoiceState.value = 'failed' }
-}
-onMounted(async () => {
-  if (props.busy) return
-  void readHistory()
-  void readInvoice()
+watch(() => [pending.scope, props.busy] as const, async ([owner, busy], _, onCleanup) => {
+  stats.value = null
+  if (!owner || busy) return
+  let current = true
+  onCleanup(() => { current = false })
   try {
     const data = await assistantApi.stats()
-    if (current()) stats.value = data
+    if (current) stats.value = data
   } catch { /* 非必需统计不可用时，保留安全说明，不补零。 */ }
-})
+}, { immediate: true })
 
-type ModKey = 'review' | 'bid' | 'meet' | 'trans' | 'inv'
-
-// 待你处理：只列要你动手的事（待确认、被拦截、转写待校对、读取失败），最多 5 条。
-// 每行一条迷你往返线，卡住的那一站是琥珀（失败为红），行尾按钮就是解法。
-interface Todo { id: string; mod: ModKey; icon: Component; title: string; text: string; trip?: Trip; action: string; primary: boolean; open: () => void }
+const modules = Object.keys(moduleNames) as (keyof Waiting)[]
+const groups = computed(() => [
+  { key: 'waiting', label: '待确认', counts: summary.value?.waiting },
+  { key: 'exception', label: '异常', counts: summary.value?.exceptions },
+] as const)
+const modIcon = { review: 'review', bid: 'bid', workbench: 'review', meeting: 'meet', translate: 'trans' }
 function open(r: HistoryItem) {
   if (r.kind === 'bid') { void router.push(`/bid/${r.id}`); return }
   if (r.kind === 'session') { void router.push(sessionLocation(r, can('use.review'))); return }
   void router.push(r.status === 'draft' ? { name: 'review-new', query: { task: r.id } } : { name: 'review-result', params: { taskId: r.id } })
 }
-const historyTodos = computed<Todo[]>(() => history.value.flatMap<Todo>(r => {
-  const mod: ModKey = r.kind === 'bid' ? 'bid' : r.purpose === 'meeting' ? 'meet' : r.purpose === 'translate' ? 'trans' : 'review'
-  const base = { id: r.id, mod, title: r.title, trip: rowTrip(r), open: () => open(r) }
-  if (r.status === 'parse_failed') return [{ ...base, icon: FileX, text: r.kind === 'bid' ? '有投标文件读取失败，需要重新上传或移除' : '文件读取失败，需要重新上传', action: '重新上传', primary: false }]
-  if (r.kind === 'bid') return []
-  if (r.blocked) return [{ ...base, icon: ShieldAlert, text: '发送前复检拦下了未遮住的名称或金额', action: '去处理', primary: false }]
-  if (r.status !== 'awaiting_confirm') return []
-  if (r.purpose === 'translate' && (r.translation_engine !== 'cloud' || !can('use.translate'))) return []
-  if (r.purpose === 'meeting') return [{ ...base, icon: AudioLines, text: '转写完成，等你校对后整理纪要', action: '去校对', primary: false }]
-  return [{ ...base, icon: EyeOff, text: '已在本机遮住名称与金额，等你确认后发送', action: '去确认', primary: true }]
-}))
-const todos = computed<Todo[]>(() => {
-  const p = pendingInvoice.value
-  if (!p?.count || !p.first_event_id || !auth.can('use.invoice_folder','content.invoice_audit')) return historyTodos.value
-  return [{ id:'invoice-pending', mod:'inv', icon:ShieldAlert, title:'发票查重待核实', text:p.count + ' 个待核实事件，打开后按权限读取证据',
-    action:'去核实', primary:false, open:() => void router.push({path:'/invoice/folder',query:{risk:p.first_event_id}}) }, ...historyTodos.value]
-})
 </script>
 
 <template>
   <div class="hub">
+    <div class="hub-mid" :class="{ 'is-empty': !busy && empty }">
+      <p v-if="busy && hasFiles" class="busy-note">
+        <span class="local-tag"><Lock :size="13" :stroke-width="2" />公司内网</span>
+        读取和遮住都在公司服务器上完成。可以离开页面，处理完会在“待你处理”里提醒。
+      </p>
+      <template v-else-if="!busy">
+        <section class="todo" aria-label="待你处理">
+          <div class="todo-bar">
+            <h1 class="todo-h">待你处理</h1>
+            <router-link v-if="summary && summary.total > 5 && pending.tasks.state === 'ready'" to="/history?queue=pending" class="todo-more">查看全部</router-link>
+          </div>
+          <SiNotice v-if="pending.tasks.state === 'failed'" type="error" class="gap">
+            {{ pending.canInvoice ? '发票以外的待办暂时读不到。' : '待办暂时读不到。' }}
+            <span v-if="summary">上次更新 {{ pending.tasks.updatedAt }}，仅供查看。</span>
+            <el-button link type="primary" @click="pending.retryTasks()">重试读取待办</el-button>
+          </SiNotice>
+          <div v-if="reading" class="todo-wait si-wait" role="status">正在读取待办…</div>
+          <template v-if="summary?.total">
+            <template v-for="g in groups" :key="g.key">
+              <div v-if="g.counts && modules.some(m => g.counts?.[m])" class="module-counts">
+                <SiBadge :tone="g.key === 'waiting' ? 'warn' : 'danger'">{{ g.label }}</SiBadge>
+                <template v-for="m in modules" :key="m">
+                  <router-link v-if="g.counts[m] && pending.tasks.state === 'ready'" class="todo-more"
+                    :to="{ path: '/history', query: { queue: g.key, type: m === 'workbench' ? 'chat' : m } }">{{ moduleNames[m] }} {{ g.counts[m] }}</router-link>
+                  <span v-else-if="g.counts[m]">{{ moduleNames[m] }} {{ g.counts[m] }}</span>
+                </template>
+              </div>
+            </template>
+            <div class="todo-list">
+              <div v-for="t in summary.items" :key="t.id" class="td">
+                <span class="si-mod-icon td-ic" :class="`m-${modIcon[t.queue_module]}`">
+                  <component :is="t.queue_reason === 'parse_failed' ? FileX : t.queue === 'exception' ? ShieldAlert : EyeOff" :size="18" :stroke-width="1.75" />
+                </span>
+                <div class="td-main"><b :title="t.title">{{ t.title }}</b><span>{{ moduleNames[t.queue_module] }} · {{ reasonNames[t.queue_reason] }}</span></div>
+                <el-button size="small" :disabled="pending.tasks.state !== 'ready'" @click="open(t)">{{ t.queue === 'exception' ? '去处理' : '去确认' }}</el-button>
+              </div>
+            </div>
+          </template>
+          <SiNotice v-if="pending.canInvoice && pending.invoices.state === 'failed'" type="error" class="gap">
+            发票待办暂时读不到。
+            <span v-if="invoice">上次更新 {{ pending.invoices.updatedAt }}，仅供查看。</span>
+            <el-button link type="primary" @click="pending.retryInvoices()">重试读取发票待办</el-button>
+          </SiNotice>
+          <div v-if="invoice?.count && invoice.first_event_id" class="todo-list invoice-row">
+            <div class="td">
+              <span class="si-mod-icon td-ic m-inv"><ShieldAlert :size="18" :stroke-width="1.75" /></span>
+              <div class="td-main"><b>发票查重待核实</b><span>{{ invoice.count }} 个待核实事件，打开后按权限读取证据</span></div>
+              <el-button size="small" :disabled="pending.invoices.state !== 'ready'" @click="router.push({ path: '/invoice/folder', query: { risk: invoice.first_event_id } })">去核实</el-button>
+            </div>
+          </div>
+        </section>
+        <p v-if="empty" class="todo-empty" role="status">
+          <CheckCircle2 :size="15" :stroke-width="1.75" aria-hidden="true" />
+          <span>当前没有待你处理的事项，可直接拖入文件或向商衡提问。</span>
+        </p>
+      </template>
+    </div>
+
     <div class="hub-top">
       <div class="greet">
         <div class="greet-row">
-          <SiLogo size="nav" mark-only intro class="greet-mark" />
-          <h1 class="greet-title">{{ greeting }}</h1>
+          <p class="greet-title">{{ greeting }}</p>
         </div>
         <!-- 轻量化出口信任条：一条迷你出口线（青、青、紫三点）加三组数字，取不到时写两句事实 -->
         <p v-if="!busy && stats" class="trust">
@@ -142,42 +156,6 @@ const todos = computed<Todo[]>(() => {
       </div>
     </div>
 
-    <div class="hub-mid" :class="{ 'is-empty': !busy && complete && !todos.length }">
-      <p v-if="busy && hasFiles" class="busy-note">
-        <span class="local-tag"><Lock :size="13" :stroke-width="2" />公司内网</span>
-        读取和遮住都在公司服务器上完成。可以离开页面，处理完会在“待你处理”里提醒。
-      </p>
-      <template v-else-if="!busy">
-        <SiNotice v-if="historyState === 'failed'" type="error" class="gap">
-          {{ canReadInvoice ? '发票以外的待办暂时读不到。' : '待办暂时读不到。' }}
-          <el-button link type="primary" @click="readHistory">重试读取待办</el-button>
-        </SiNotice>
-        <SiNotice v-if="canReadInvoice && invoiceState === 'failed'" type="error" class="gap">
-          发票待办暂时读不到。
-          <el-button link type="primary" @click="readInvoice">重试读取发票待办</el-button>
-        </SiNotice>
-        <div v-if="reading" class="todo-wait si-wait" role="status">正在读取待办…</div>
-        <section v-if="todos.length" class="todo" aria-label="待你处理">
-          <div class="todo-bar">
-            <h2 class="todo-h">待你处理<SiBadge v-if="complete" tone="warning" class="num">{{ todos.length }}</SiBadge></h2>
-            <router-link v-if="todos.length > 5" to="/history" class="todo-more">查看全部</router-link>
-          </div>
-          <div class="todo-list">
-            <div v-for="t in todos.slice(0, 5)" :key="t.id" class="td">
-              <span class="si-mod-icon td-ic" :class="`m-${t.mod}`"><component :is="t.icon" :size="18" :stroke-width="1.75" /></span>
-              <div class="td-main"><b>{{ t.title }}</b><span>{{ t.text }}</span></div>
-              <SiTrip v-if="t.trip" :trip="t.trip" class="td-trip" />
-              <el-button size="small" :type="t.primary ? 'primary' : undefined" @click="t.open()">{{ t.action }}</el-button>
-            </div>
-          </div>
-        </section>
-        <p v-else-if="complete" class="todo-empty" role="status">
-          <CheckCircle2 :size="15" :stroke-width="1.75" aria-hidden="true" />
-          <span>当前没有待你处理的事项，可直接拖入文件或向商衡提问。</span>
-        </p>
-      </template>
-    </div>
-
     <div class="hub-dock">
       <div v-if="quick.length" class="quick" role="group" aria-label="快捷开始">
         <button v-for="item in quick" :key="item.key" type="button" :class="{ active: item.template && template === item.template }" :aria-pressed="item.template ? template === item.template : undefined" @click="pickQuick(item)">
@@ -192,11 +170,10 @@ const todos = computed<Todo[]>(() => {
 
 <style scoped>
 .hub { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-.hub-top { position: relative; z-index: 1; flex: none; width: min(760px, calc(100% - 48px)); margin: 0 auto; padding: clamp(48px, 12vh, 128px) 0 24px; }
+.hub-top { position: relative; z-index: 1; flex: none; width: min(760px, calc(100% - 48px)); margin: 0 auto; padding: 6px 0 12px; }
 .greet { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; }
 .greet-row { display: inline-flex; align-items: center; justify-content: center; gap: 12px; }
-.greet-mark { flex: none; }
-.greet-title { margin: 0; font: var(--si-font-greeting); letter-spacing: -.015em; color: var(--si-ink-1); overflow-wrap: anywhere; }
+.greet-title { margin: 0; font: var(--si-font-label); color: var(--si-ink-2); overflow-wrap: anywhere; }
 
 /* 轻量化出口信任条 */
 .trust { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px 16px; margin: 0; font: var(--si-font-caption); color: var(--si-ink-3); }
@@ -212,12 +189,15 @@ const todos = computed<Todo[]>(() => {
 
 /* 中间聚焦区：待你处理清单或一行清爽空态 */
 .hub-mid { position: relative; z-index: 1; flex: 1; min-height: 0; overflow-y: auto; width: min(760px, calc(100% - 48px)); margin: 0 auto; padding: 16px 0 12px; display: flex; flex-direction: column; justify-content: flex-start; }
-.hub-mid.is-empty { justify-content: center; }
+.hub-mid.is-empty .todo-bar { justify-content: center; }
 
 .busy-note { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; margin: auto 0; font: var(--si-font-caption); color: var(--si-ink-3); }
 .local-tag { display: inline-flex; flex: none; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: var(--si-radius-badge); background: var(--si-blue-tint); color: var(--si-blue-ink); font: var(--si-font-badge); }
 
-/* 待你处理：一张卡，最多 5 条，每行一条迷你往返线与一键直达按钮 */
+/* 待办最多五项，发票事件另列，不挤占任务名额。 */
+.module-counts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; margin-bottom: 8px; font: var(--si-font-caption); color: var(--si-ink-2); }
+.invoice-row { margin-top: 12px; }
+.m-inv { --mc: var(--si-m-inv); --mc-soft: var(--si-m-inv-soft); }
 .m-review { --mc: var(--si-m-review); --mc-soft: var(--si-m-review-soft); }
 .m-bid { --mc: var(--si-m-bid); --mc-soft: var(--si-m-bid-soft); }
 .m-meet { --mc: var(--si-m-meet); --mc-soft: var(--si-m-meet-soft); }
@@ -236,7 +216,6 @@ const todos = computed<Todo[]>(() => {
 .td-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .td-main b { font: var(--si-font-h3); font-size: calc(14.5px * var(--si-fs)); color: var(--si-ink-1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .td-main span { font: var(--si-font-caption); color: var(--si-ink-3); }
-.td-trip { flex: none; width: 200px; }
 .td :deep(.el-button) { margin-left: 0; }
 
 /* 无待办清爽一行空态（不留大片死白） */

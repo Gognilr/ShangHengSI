@@ -5,32 +5,46 @@ const { chromium } = require('playwright-core')
 const path = require('node:path')
 const dist = path.resolve(__dirname, '../dist')
 const base = 'https://workbench.invalid'
-const row = { id: 't1', kind: 'review', status: 'awaiting_confirm', title: '虚构待办', last_activity_at: '2026-12-11T15:30:00Z' }
+const row = { id: 't1', kind: 'review', queue: 'waiting', queue_module: 'review', queue_reason: 'awaiting_confirm', status: 'awaiting_confirm', title: '虚构待办', last_activity_at: '2026-12-11T15:30:00Z' }
 const emptySearch = { bids: [], sessions: [], findings: [], reviews: [] }
 const history = (items = [], total = items.length) => ({ items, total, page_size: 20 })
 const pending = { count: 1, first_event_id: 'e1' }
 const idle = { count: 0, first_event_id: null }
 
+function summary(...rows) {
+  const counts = () => ({ review: 0, workbench: 0, bid: 0, meeting: 0, translate: 0 })
+  const waiting = counts(), exceptions = counts()
+  for (const r of rows) (r.queue === 'waiting' ? waiting : exceptions)[r.queue_module]++
+  return { queue: 'pending', total: rows.length, items: rows.slice(0, 5), waiting, exceptions }
+}
+const refocus = page => page.evaluate(() => {
+  document.dispatchEvent(new Event('visibilitychange'))
+  window.dispatchEvent(new Event('focus'))
+})
 async function fixture(t, route, run) {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, args: ['--no-sandbox'] })
   t.after(() => browser.close())
-  const page = await browser.newPage({ viewport: { width: Number(process.env.WIDTH || 1366), height: 800 }, reducedMotion: 'reduce', serviceWorkers: 'block' })
+  const page = await browser.newPage({ viewport: { width: Number(process.env.WIDTH || 1366), height: Number(process.env.HEIGHT || 768) }, reducedMotion: 'reduce', serviceWorkers: 'block' })
   page.setDefaultTimeout(4500)
-  await page.addInitScript(shell => localStorage.setItem('si.appearance', JSON.stringify({ shell, fx: 'off', fs: 'md' })), process.env.SHELL_THEME || 'light')
+  await page.addInitScript(([shell, fs]) => localStorage.setItem('si.appearance', JSON.stringify({ shell, fx: 'off', fs })), [process.env.SHELL_THEME || 'light', process.env.FONT_SIZE || 'md'])
   const errors = []
   page.on('pageerror', () => errors.push('脚本异常'))
   page.on('console', msg => { if (msg.type() === 'error' && !msg.text().includes('503')) errors.push('控制台报错') })
-  const data = { history: history(), pending: idle, stats: { masked: 2, blocked: 1, calls: 1 }, search: emptySearch }
+  const data = { user: { id: 'u1', username: 'fixture', roles: [], permissions: ['use.assistant', 'use.review', 'use.bid', 'use.invoice_folder'] },
+    summary: summary(), calls: [], history: history(), pending: idle, stats: { masked: 2, blocked: 1, calls: 1 }, search: emptySearch }
   await page.route('**/*', async r => {
     const url = new URL(r.request().url()), p = url.pathname
     if (url.origin !== base) { errors.push('非模拟请求'); return r.abort() }
+    if (p === '/branding/company-logo.png') return r.fulfill({ status: 204 })
     if (!p.startsWith('/api/v1/')) {
       const file = path.resolve(dist, r.request().resourceType() === 'document' ? 'index.html' : '.' + p)
       return file.startsWith(dist + path.sep) ? r.fulfill({ path: file }) : r.abort()
     }
     let json = { items: [], total: 0 }
-    if (p.endsWith('/auth/me')) json = { user: { id: 'u1', username: 'fixture', roles: [], permissions: ['use.assistant', 'use.review', 'use.invoice_folder'] }, alerts: [], csrf_token: 'test' }
+    data.calls.push(url)
+    if (p.endsWith('/auth/me') || p.endsWith('/auth/login')) json = { user: data.user, alerts: [], csrf_token: 'test' }
     else if (p.endsWith('/announcements/next')) json = null
+    else if (p.endsWith('/assistant/sessions/pending')) json = await data.summary
     else if (p.endsWith('/waiting')) json = { review: 1, workbench: 0, bid: 0, meeting: 0, translate: 0 }
     else if (p.endsWith('/assistant/sessions/history')) json = await data.history
     else if (p.endsWith('/invoice-folder/pending')) json = await data.pending
@@ -46,7 +60,7 @@ const retry = region => region.getByRole('button', { name: /重试/ }).click()
 
 test('工作台：分项读取，失败不报清空，单项重试恢复，统计不阻塞业务', t => fixture(t, '/assistant', async (page, data, go) => {
   const hub = page.locator('.hub-mid')
-  data.history = 503
+  data.summary = 503
   data.pending = pending
   const stats = Promise.withResolvers()
   data.stats = stats.promise
@@ -54,7 +68,7 @@ test('工作台：分项读取，失败不报清空，单项重试恢复，统�
   await hub.getByText('发票查重待核实').waitFor()
   await hub.getByRole('alert').waitFor()
   stats.resolve(503)
-  data.history = history([row])
+  data.summary = summary(row)
   await retry(hub)
   await hub.getByText(row.title).waitFor()
   assert.equal(await hub.locator('.todo-empty').count(), 0)
@@ -67,11 +81,11 @@ test('工作台：分项读取，失败不报清空，单项重试恢复，统�
   await retry(hub)
   await hub.getByText('发票查重待核实').waitFor()
   data.pending = idle
-  data.history = 503
+  data.summary = 503
   await go()
   await hub.getByRole('alert').waitFor()
   assert.equal(await hub.locator('.todo-empty').count(), 0)
-  data.history = history()
+  data.summary = summary()
   await retry(hub)
   await hub.locator('.todo-empty').waitFor()
 }))
@@ -145,4 +159,149 @@ test('全局搜索：503 不报无命中，也不丢本地入口；改词时晚�
   await box.getByRole('alert').waitFor()
   await box.getByRole('option', { name: /新结果/ }).waitFor()
   assert.match(await box.innerText(), /上次更新.*\d\d:\d\d/)
+}))
+
+const count = (data, path) => data.calls.filter(url => url.pathname.endsWith(path)).length
+const badge = (page, path) => page.locator('.menu .item[href="' + path + '"] .count')
+const frame = page => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))
+const blocked = { ...row, kind: 'session', id: 's1', title: '虚构首轮拦截', status: 'active', blocked: false, queue: 'exception', queue_reason: 'blocked' }
+const bid = { ...row, kind: 'bid', id: 'b1', title: '虚构条款', status: 'active', stage: 'checked', queue_module: 'bid', queue_reason: 'bid_extract' }
+const done = { ...bid, id: 'b0', title: '普通历史已完成', queue_module: null, queue_reason: null, queue: null }
+
+test('待办：第 21 条合同 + 两件发票，聚焦合并；前台满一分钟后处理完成', { timeout: 80000 }, t => fixture(t, '/assistant', async (page, data, go) => {
+  data.history = history(Array.from({ length: 20 }, (_, i) => ({ ...done, id: 'd' + i })), 21)
+  await go()
+  await page.locator('.todo-empty').waitFor()
+  assert.equal(count(data, '/sessions/pending'), 1)
+  data.summary = summary(row)
+  data.pending = { ...pending, count: 2 }
+  await refocus(page)
+  await page.getByText(row.title).waitFor()
+  await page.getByText(/2 个待核实事件/).waitFor()
+  await page.getByRole('link', { name: '文件审核 1', exact: true }).waitFor()
+  assert.equal(await badge(page, '/review').textContent(), '1')
+  assert.equal(await badge(page, '/invoice').textContent(), '2')
+  assert.equal(await page.locator('.todo-h .si-badge').count(), 0)
+  assert.equal(count(data, '/sessions/pending'), 2)
+  assert.equal(count(data, '/invoice-folder/pending'), 2)
+  data.summary = summary()
+  data.pending = idle
+  // 实际保持前台，无聚焦、路由切换或模拟时钟。
+  await page.waitForTimeout(61000)
+  await page.locator('.todo-empty').waitFor()
+  assert.equal(await page.locator('.menu .count').count(), 0)
+  assert.equal(count(data, '/sessions/pending'), 3)
+  assert.equal(count(data, '/invoice-folder/pending'), 3)
+  assert.equal(count(data, '/sessions/history') + count(data, '/waiting'), 0)
+}))
+
+test('队列：确认、异常分项，标书两步与首轮拦截不显示已完成，查看全部不混入普通历史', t => fixture(t, '/assistant', async (page, data, go) => {
+  const rows = [blocked, bid, { ...bid, id: 'b2', title: '虚构补查', model_state: 'awaiting', queue_reason: 'bid_model' },
+    { ...row, id: 'r2', title: '虚构异常', queue: 'exception', queue_reason: 'parse_failed' }, row,
+    { ...row, id: 's2', title: '第六项', kind: 'session', queue_module: 'workbench' }]
+  data.summary = summary(...rows)
+  data.pending = pending
+  data.history = history(rows)
+  await go()
+  const hub = page.locator('.hub-mid')
+  await hub.getByText(bid.title, { exact: true }).waitFor()
+  assert.equal(await hub.locator('.td').count(), 6)
+  assert.match(await hub.innerText(), /条款提取待确认/)
+  assert.match(await hub.innerText(), /模型补查待确认/)
+  assert.match(await hub.innerText(), /发送前复检拦截/)
+  assert.doesNotMatch(await hub.innerText(), /第六项|已完成/)
+  assert.equal(await badge(page, '/bid').textContent(), '2')
+  assert.equal(await badge(page, '/review').textContent(), '1')
+  assert.equal(await hub.getByText('文件审核 2').getAttribute('href'), '/history?queue=exception&type=review')
+  assert.equal(await hub.getByText('对话 1').getAttribute('href'), '/history?queue=waiting&type=chat')
+  await hub.getByText('查看全部').click()
+  const h = page.locator('.history-page')
+  await h.getByText('第六项').waitFor()
+  const last = () => data.calls.findLast(url => url.pathname.endsWith('/sessions/history')).searchParams
+  assert.equal(last().get('queue'), 'pending')
+  assert.match(await h.innerText(), /条款提取待确认/)
+  assert.match(await h.innerText(), /发送前复检拦截/)
+  assert.equal(await h.locator('.ti-trip:visible').count(), 0)
+  data.history = history([done])
+  await h.getByRole('textbox', { name: '按文件名搜索' }).press('Enter')
+  await h.getByRole('alert').waitFor()
+  assert.doesNotMatch(await h.innerText(), /普通历史已完成/)
+  await h.getByText('取消待办筛选').click()
+  await h.getByText(done.title).waitFor()
+  assert.equal(last().has('queue'), false)
+  await h.locator('.ti-trip:visible').waitFor()
+  assert.match(await h.innerText(), /全程本机/)
+}))
+
+test('待办：刷新失败，快照带时间只读；单项重试不重复拉发票，事件链接直达', t => fixture(t, '/assistant', async (page, data, go) => {
+  data.summary = summary(row)
+  data.pending = pending
+  await go()
+  const hub = page.locator('.hub-mid')
+  await hub.getByText(row.title).waitFor()
+  data.summary = 503
+  await refocus(page)
+  await hub.getByRole('alert').waitFor()
+  assert.match(await hub.innerText(), /上次更新.*\d\d:\d\d/)
+  assert.equal(await hub.getByText('去确认').isDisabled(), true)
+  assert.equal(await hub.locator('a[href*="queue="]').count(), 0)
+  assert.equal(await hub.getByText('去核实').isEnabled(), true)
+  data.summary = summary()
+  await retry(hub)
+  await hub.getByText(row.title).waitFor({ state: 'detached' })
+  assert.equal(count(data, '/invoice-folder/pending'), 2)
+  await hub.getByText('去核实').click()
+  await page.waitForURL('**/invoice/folder?risk=e1')
+}))
+
+test('待办：旧账号两个晚到响应均不得污染新账号，未授权不读取发票', t => fixture(t, '/assistant', async (page, data, go) => {
+  const old = Promise.withResolvers(), invoice = Promise.withResolvers()
+  data.summary = old.promise
+  data.pending = invoice.promise
+  const requests = ['/sessions/pending', '/invoice-folder/pending'].map(path => page.waitForRequest(r => r.url().endsWith(path)))
+  await go()
+  await Promise.all(requests)
+  await page.locator('.user').click()
+  await page.getByRole('button', { name: '退出', exact: true }).click()
+  await page.locator('input[aria-label="用户名"]').fill('second')
+  data.user = { ...data.user, id: 'u2', username: 'second', permissions: ['use.assistant'] }
+  data.summary = summary()
+  await page.locator('input[aria-label="密码"]').fill('synthetic')
+  await page.locator('.submit').click()
+  await page.locator('.todo-empty').waitFor()
+  const responses = ['/sessions/pending', '/invoice-folder/pending'].map(path => page.waitForResponse(r => r.url().endsWith(path)))
+  old.resolve(summary(row))
+  invoice.resolve(pending)
+  await Promise.all(responses)
+  await frame(page)
+  assert.doesNotMatch(await page.locator('.hub-mid').innerText(), /虚构待办|发票查重待核实/)
+  assert.equal(count(data, '/invoice-folder/pending'), 1)
+  assert.equal(await page.locator('.menu .count').count(), 0)
+}))
+
+test('历史：本人处理后立即刷新；筛选、翻页失败与重试保留队列和模块', t => fixture(t, '/history?queue=exception&type=review', async (page, data, go) => {
+  data.summary = summary(blocked, row)
+  data.history = history([blocked], 21)
+  await go()
+  const h = page.locator('.history-page')
+  await badge(page, '/review').waitFor()
+  await h.getByText(blocked.title).waitFor()
+  const box = h.getByRole('textbox', { name: '按文件名搜索' })
+  await box.fill('虚构')
+  await box.press('Enter')
+  await h.locator('.btn-next').waitFor()
+  data.history = 503
+  await h.locator('.btn-next').click()
+  await h.getByRole('alert').waitFor()
+  data.history = history([blocked], 21)
+  await retry(h)
+  await h.getByRole('button', { name: '更多操作' }).click()
+  const query = data.calls.findLast(url => url.pathname.endsWith('/sessions/history')).searchParams
+  for (const [key, value] of Object.entries({ page: '2', queue: 'exception', type: 'review', q: '虚构' })) assert.equal(query.get(key), value)
+  await page.getByRole('menuitem', { name: '删除' }).click()
+  data.history = history()
+  data.summary = summary()
+  await page.locator('.el-message-box').getByRole('button', { name: '删除' }).click()
+  await h.getByText('没有符合筛选条件的记录').waitFor()
+  await badge(page, '/review').waitFor({ state: 'detached' })
 }))

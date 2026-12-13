@@ -25,6 +25,10 @@ export const ASSISTANT_ERROR_MESSAGES: Record<string, string> = { ASR_DISABLED: 
 /** 历史记录行（V32-B-01）：工作台会话与旧审核任务合并列出 */
 export type TranslationEngine = "local" | "cloud"
 export interface HistoryItem extends TaskListItem { kind: 'session' | 'review' | 'bid'; purpose?: Purpose | null; /** 标书初审的阶段（高风险为本机否决类问题数，待处理恒为 0） */ stage?: string | null; /** 标书分类名（V34-B-01a） */ category?: string | null; last_activity_at: string; run_count: number; file_count: number
+  /** 待办摘要及筛选历史中的当前主因。不同于轮次、意见数及主流程状态。 */
+  queue?: 'waiting' | 'exception' | null
+  queue_module?: keyof Waiting | null
+  queue_reason?: 'parse_failed' | 'blocked' | 'bid_extract' | 'bid_model' | 'awaiting_confirm' | null
   /** 最新一轮：待处理问题数、可导出报告的轮次 id、审核进行中（V321-E-04） */
   pending_count: number; latest_run_id: string | null; reviewing: boolean
   /** 最新一轮被发送前复检拦下（V35-F-03） */
@@ -33,6 +37,11 @@ export interface HistoryItem extends TaskListItem { kind: 'session' | 'review' |
   policy?: 'ai' | 'local_only'; run_status?: string | null; generating?: boolean; meeting?: SessionItem['meeting']; model_state?: string | null }
 /** 侧栏菜单右侧的数字：待确认遮住的会话、旧审核任务与标书项目（V35-F-02） */
 export interface Waiting { workbench: number; review: number; bid: number; meeting: number; translate: number }
+export type QueueFilter = 'pending' | 'waiting' | 'exception'
+export type PendingItem = HistoryItem & {
+  queue: 'waiting' | 'exception'; queue_module: keyof Waiting; queue_reason: NonNullable<HistoryItem['queue_reason']>
+}
+export interface PendingSummary { queue: 'pending'; total: number; waiting: Waiting; exceptions: Waiting; items: PendingItem[] }
 /** 工作台信任条的本人本月数字（V35-F-03）；daily_cap 为 0 表示不限 */
 export interface MyStats { masked: number; blocked: number; calls: number; today_calls: number; daily_cap: number }
 export interface HistoryPage { items: HistoryItem[]; total: number; page: number; page_size: number }
@@ -68,9 +77,9 @@ export function isReviewSession(item?: { is_review?: boolean; run_count?: number
   return Boolean(item?.is_review || item?.run_count)
 }
 
-export function sessionLocation(item: { id: string; purpose?: Purpose | null; is_review?: boolean; run_count?: number }, canReview: boolean) {
+export function sessionLocation(item: { id: string; queue_module?: keyof Waiting | null; purpose?: Purpose | null; is_review?: boolean; run_count?: number }, canReview: boolean) {
   const prefix = item.purpose === 'meeting' || item.purpose === 'translate' ? item.purpose : 'assistant'
-  return { path: `/${prefix}/${item.id}`, query: prefix === 'assistant' && canReview && isReviewSession(item) ? { mode: 'review' } : {} }
+  return { path: `/${prefix}/${item.id}`, query: prefix === 'assistant' && canReview && (item.queue_module === 'review' || isReviewSession(item)) ? { mode: 'review' } : {} }
 }
 
 export interface Session extends SessionItem {
@@ -151,9 +160,10 @@ const base = '/assistant/sessions'
 export const assistantApi = {
   list: (page = 1, q = '', purpose: Purpose | '' = '') => http.get<SessionPage>(base, { page, q, purpose }),
   /** 侧栏各菜单等本人处理的数量（V35-F-02） */
+  pending: () => http.get<PendingSummary>(`${base}/pending`),
   waiting: () => http.get<Waiting>(`${base}/waiting`),
   stats: () => http.get<MyStats>(`${base}/stats`),
-  history: (query: { page?: number; q?: string; from?: string; to?: string; type?: 'review' | 'chat' | 'bid' | 'meeting' | 'translate' }) => http.get<HistoryPage>(`${base}/history`, query),
+  history: (query: { queue?: QueueFilter; page?: number; q?: string; from?: string; to?: string; type?: 'review' | 'chat' | 'bid' | 'meeting' | 'translate' }) => http.get<HistoryPage>(`${base}/history`, query),
   runs: (id: string) => http.get<{ items: RunListItem[] }>(`${base}/${id}/runs`),
   createRun: (id: string, body: SessionRunInput) => http.post<RunCreated>(`${base}/${id}/runs`, body),
   outboundBlock: (id: string) => http.get<OutboundBlock | null>(`${base}/${id}/runs/outbound-block`),

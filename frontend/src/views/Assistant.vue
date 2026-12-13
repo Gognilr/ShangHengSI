@@ -12,6 +12,7 @@ import NotFound from '@/views/NotFound.vue'
 import type { Finding } from '@/api/runs'
 import { provideSessionRead } from '@/composables/useSessionRead'
 import { useAuthStore } from '@/stores/auth'
+import { usePendingStore } from '@/stores/pending'
 import { useSessionsStore } from '@/stores/sessions'
 import SiSegmented from '@/components/ui/SiSegmented.vue'
 import ReviewPane from '@/components/workspace/ReviewPane.vue'
@@ -26,6 +27,7 @@ import DraftDialog from '@/components/workspace/DraftDialog.vue'
 // 文件审核的步骤条由审核视图报来，显示在顶部工具条（澄明 8.4）
 const reviewProgress = ref<ReviewProgress | null>(null)
 const reviewTrip = computed(() => reviewProgress.value ? progressTrip(reviewProgress.value) : null)
+const pending = usePendingStore()
 const route = useRoute(), router = useRouter(), sessions = useSessionsStore(), auth = useAuthStore()
 // 会话的两种视图（V32-B-01）：直接提问 / 全面审核。切换只改视图，不外发、不清空输入；没有“文件审核”权限的人看不到审核视图；会话以外的审核首页在 /review（V34-A-03）。
 // 工作台首页不再有切换（V34-A-04）；会话里没有审核过时工具条只放“全面审核 →”，审核过或打开过审核视图才显示两个页签
@@ -135,6 +137,7 @@ async function poll() {
     }
     const detail = await assistantApi.get(selected)
     if (!active || current !== version) return
+    if (finished || session.value?.status !== detail.status || session.value?.review_running !== detail.review_running) pending.refresh(true)
     session.value = detail; error.value = ''
     // 生成结束后刷新侧栏，去掉“生成中”圆点
     if (finished) void sessions.refresh()
@@ -154,7 +157,7 @@ async function refresh() {
       const previous = messages.value.find(old => old.id === item.id)
       return ['queued', 'streaming'].includes(item.status) ? { ...item, content: previous?.content ?? '' } : item
     })
-    error.value = ''; void sessions.refresh(); schedule()
+    error.value = ''; void sessions.refresh(); pending.refresh(true); schedule()
   } catch (e) { if (active && current === version) error.value = failure(e) }
 }
 // 首页：第一次发送、加入文件或选模板时才建会话（不再先建空会话，V31-U5 2.1）

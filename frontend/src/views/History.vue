@@ -5,12 +5,13 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ApiError } from '@/api/http'
 import { reportApi } from '@/api/report'
-import { assistantApi, isReviewSession, sessionLocation, type HistoryItem } from '@/api/assistant'
+import { assistantApi, isReviewSession, sessionLocation, type QueueFilter, type HistoryItem } from '@/api/assistant'
 import { bidApi, bidState } from '@/api/bid'
 import SiSegmented from '@/components/ui/SiSegmented.vue'
 import TripTimeline, { type TimelineItem } from '@/components/TripTimeline.vue'
 import type { BadgeTone } from '@/components/ui/SiBadge.vue'
 import { isLocalTrip, rowTrip } from '@/utils/trip'
+import { isPendingItem, reasonNames, usePendingStore } from '@/stores/pending'
 import { useAuthStore } from '@/stores/auth'
 import { tasksApi } from '@/api/tasks'
 import EmptyState from '@/components/EmptyState.vue'
@@ -66,12 +67,18 @@ const kind = computed<Kind>({
   set: value => { void router.replace({ query: { ...route.query, type: value === 'all' ? undefined : value } }) },
 })
 
+const pending = usePendingStore()
+const queue = computed<QueueFilter | undefined>(() => {
+  const key = route.query.queue
+  return key === 'pending' || key === 'waiting' || key === 'exception' ? key : undefined
+})
+const queueNames = { pending: '全部待办', waiting: '待确认', exception: '异常' }
 const q = ref('')
 // 日期范围：YYYY-MM-DD（按 Asia/Shanghai 日界，由后端换算）
 const range = ref<[string, string] | null>(null)
 
-const filtered = computed(() => !!q.value.trim() || !!range.value || kind.value !== 'all')
-const filterKey = computed(() => JSON.stringify([kind.value, q.value.trim(), range.value]))
+const filtered = computed(() => !!queue.value || !!q.value.trim() || !!range.value || kind.value !== 'all')
+const filterKey = computed(() => JSON.stringify([pending.scope, queue.value, kind.value, q.value.trim(), range.value]))
 let displayedFilters = ''
 let requestVersion = 0
 let debounce: ReturnType<typeof setTimeout> | undefined
@@ -80,6 +87,7 @@ async function load(requestedPage = page.value) {
   clearTimeout(debounce)
   const version = ++requestVersion
   const filters = {
+    queue: queue.value,
     q: q.value.trim() || undefined,
     from: range.value?.[0],
     to: range.value?.[1],
@@ -96,6 +104,12 @@ async function load(requestedPage = page.value) {
       requestedPage = lastPage
       if (res.total) res = await assistantApi.history({ ...filters, page: requestedPage })
       if (version !== requestVersion) return
+    }
+    // 服务端未应用队列筛选时，不把普通历史误当成待办。
+    if (filters.queue && !res.items.every(item => isPendingItem(item) && (filters.queue === 'pending' || filters.queue === item.queue))) {
+      retryPage.value = requestedPage
+      error.value = '未能核实所选待办条件，请重试'
+      return
     }
     page.value = requestedPage
     items.value = res.items
@@ -128,7 +142,11 @@ function search() {
   resetFilters()
   void load()
 }
-watch(kind, search)
+watch([kind, queue], search)
+watch(() => pending.scope, () => {
+  resetFilters()
+  if (auth.user) void load()
+}, { flush: 'sync' })
 // 输入变化时立即让旧请求失效；停顿 300ms 再查，回车、清除、选日期立即查
 function typing() {
   resetFilters()
@@ -142,7 +160,7 @@ onBeforeUnmount(() => { clearTimeout(debounce); ++requestVersion })
 /** 名称第二行小字：类型 · 文件类型 · 立场（V34-A-05，原三列并入名称） */
 function subline(row: HistoryItem) {
   if (row.kind === 'bid') return ['标书初审', row.category, `${row.file_count} 个文件`].filter(Boolean).join(' · ')
-  const parts = [row.kind === 'review' ? '审核任务' : row.purpose === 'meeting' ? '会议纪要' : row.purpose === 'translate' ? '翻译' : isReviewSession(row) && auth.can('use.review') ? '文件审核' : '会话']
+  const parts = [row.kind === 'review' ? '审核任务' : row.purpose === 'meeting' ? '会议纪要' : row.purpose === 'translate' ? '翻译' : (row.queue_module === 'review' || isReviewSession(row)) && auth.can('use.review') ? '文件审核' : '会话']
   if (row.doc_type) parts.push(docTypeLabel(row.doc_type))
   if (row.kind === 'review' || row.run_count) parts.push(`${stanceLabel(row.stance)}立场`)
   return parts.join(' · ')
@@ -196,6 +214,7 @@ async function remove(row: HistoryItem) {
   }
   try {
     await (bid ? bidApi.remove(row.id) : session ? assistantApi.remove(row.id) : tasksApi.remove(row.id))
+    pending.refresh(true)
     ElMessage.success('已删除')
     items.value = items.value.filter(item => item.id !== row.id)
     await load()
@@ -210,9 +229,10 @@ function expiring(value: string | null) { if (!value) return false; const remain
 type Row = TimelineItem & { row: HistoryItem }
 function modOf(row: HistoryItem): TimelineItem['mod'] {
   return row.kind === 'bid' ? 'bid' : row.purpose === 'meeting' ? 'meet' : row.purpose === 'translate' ? 'trans'
-    : row.kind === 'review' || (isReviewSession(row) && auth.can('use.review')) ? 'review' : 'chat'
+    : row.kind === 'review' || ((row.queue_module === 'review' || isReviewSession(row)) && auth.can('use.review')) ? 'review' : 'chat'
 }
 function badgeOf(row: HistoryItem): { text: string; tone: BadgeTone; dot?: boolean } | null {
+  if (queue.value && row.queue_reason) return { text: reasonNames[row.queue_reason], tone: row.queue === 'exception' ? 'danger' : 'warn' }
   if (hasRun(row) && row.high_count > 0) return { text: `严重 ${row.high_count}`, tone: 'danger', dot: true }
   if (hasRun(row) && row.pending_count > 0) return { text: `待处理 ${row.pending_count}`, tone: 'warn' }
   const trip = rowTrip(row)
@@ -232,6 +252,10 @@ onMounted(load)
 <template>
   <div class="page history-page">
     <header class="head"><h1 class="entry-title">历史记录</h1><p class="entry-lede">你做过的审核、标书、会议、翻译和对话都在这里，只有你自己能看到。<span v-if="updatedAt && !loading && !error">共 {{ total }} 条。</span></p></header>
+    <div v-if="queue" class="queue-filter">
+      当前筛选：{{ queueNames[queue] }}
+      <el-button link type="primary" @click="router.replace({ query: { ...route.query, queue: undefined } })">取消待办筛选</el-button>
+    </div>
     <div class="filters">
       <SiSegmented v-model="kind" :options="kindOptions" ariaLabel="类型" />
       <el-input v-model="q" aria-label="按文件名搜索" clearable placeholder="按文件名搜索" class="q" @input="typing" @keyup.enter="search" @clear="search"><template #prefix><Search :size="16" :stroke-width="1.75" /></template></el-input>
@@ -258,7 +282,8 @@ onMounted(load)
     </template>
     <div v-else-if="items.length" :aria-busy="loading" class="tl-wrap">
       <p v-if="loading" role="status" class="si-wait">正在读取历史记录，仍显示上次结果…</p>
-      <TripTimeline :items="rows" @open="it => open(it.row)">
+      <!-- 队列主因可与已完成的上一轮不同；仅队列视图隐藏旧轮进度，普通历史仍展示。 -->
+      <TripTimeline :class="{ 'queue-history': queue }" :items="rows" @open="it => open(it.row)">
         <template #actions="{ item }">
           <RowMore v-if="!loading && !error">
             <el-dropdown-item v-if="canExport(item.row)" :disabled="!!exporting" @click="exportReport(item.row)">{{ item.row.kind === 'bid' ? '导出问题清单' : '导出最新一轮报告' }}</el-dropdown-item>
@@ -280,6 +305,8 @@ onMounted(load)
 </template>
 
 <style scoped>
+.queue-filter { display: flex; gap: 12px; align-items: center; font: var(--si-font-label); color: var(--si-ink-2); }
+.queue-history :deep(.ti-trip) { display: none; }
 .history-page { max-width: 1120px; }
 .filters { align-items: center; }
 .q { width: 240px; }

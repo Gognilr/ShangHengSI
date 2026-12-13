@@ -14,7 +14,8 @@ import type { Perm } from '@/utils/permissions'
 import SidebarSessions from '@/components/SidebarSessions.vue'
 import SplitHandle, { readStoredWidth } from '@/components/SplitHandle.vue'
 import SiLogo from '@/components/brand/SiLogo.vue'
-import { assistantApi, type Waiting } from '@/api/assistant'
+import { usePendingStore } from '@/stores/pending'
+import type { Waiting } from '@/api/assistant'
 import { ApiError } from '@/api/http'
 import { useAppearanceStore } from '@/stores/appearance'
 import { useAuthStore } from '@/stores/auth'
@@ -53,7 +54,7 @@ onBeforeUnmount(() => narrowQuery.removeEventListener('change', onNarrow))
 
 // 菜单按权限点显示（V31-U5F-07）；翻译可只用本地翻译、历史记录是本人的记录，人人可见
 // V3.4 一事一入口（V34Q-01）：工作台｜文件审查｜工具｜历史记录、搜索；分组名在收起的窄栏里变为一条短线
-// 合同对比（V351-E-01）放在文件审核之后，同属审核权限与审核模块色；它与发票管家（V36-I）都不留记录，没有等待数
+// 合同对比（V351-E-01）放在文件审核之后，同属审核权限与审核模块色；发票管家只显示有权核实的事件件数
 // 澄明 8.0：选中时图标变成模块色（mc），工作台、历史记录、搜索没有模块色，用衡青
 type Menu = { key: keyof Waiting | 'history' | 'compare' | 'invoice'; to: string; label: string; icon: typeof House; mc?: string; perms?: Perm[] }
 const SECTIONS: { title: string; items: Menu[] }[] = [
@@ -94,20 +95,26 @@ const initial = computed(() => Array.from(displayName.value)[0] ?? '')
 const hasAlerts = computed(() => auth.isAdmin && auth.visibleAlerts.length > 0)
 const roleLine = computed(() => (auth.user?.roles ?? []).join('、'))
 
-// 菜单右侧的数字只数等你处理的（澄明 8.0）：进页面、换页和每分钟（页面在前台时）各取一次
-const waiting = ref<Waiting | null>(null)
-async function refreshWaiting() {
-  if (!auth.user) { waiting.value = null; return }
-  try { waiting.value = await assistantApi.waiting() } catch { /* 数字取不到时不显示，不打断页面 */ }
+// 等待数与首页共用同一份回执，绝不混入异常或把发票事件算成一组。
+const pending = usePendingStore()
+function badge(m: Menu) {
+  if (m.key === 'history' || m.key === 'compare') return ''
+  const n = m.key === 'invoice' ? pending.invoices.data?.count : pending.tasks.data?.waiting[m.key]
+  return n && n > 99 ? '99+' : n || ''
 }
-function badge(m: Menu) { const n = m.key === 'history' || m.key === 'compare' || m.key === 'invoice' ? 0 : waiting.value?.[m.key] ?? 0; return n > 99 ? '99+' : n || '' }
-const BADGE_TIP: Record<string, string> = { workbench: '等你确认遮住的会话', review: '等你确认遮住的文件', bid: '等你确认后发送的标书项目', meeting: '等你确认遮住的会议', translate: '等你确认遮住的译稿' }
+function badgeTitle(m: Menu) {
+  const source = m.key === 'invoice' ? pending.invoices : pending.tasks
+  const label = m.key === 'invoice' ? '待核实事件' : '待确认'
+  return label + (source.state === 'failed' ? '（上次更新 ' + source.updatedAt + '）' : '')
+}
 let waitTimer: number | undefined
-watch(() => route.path, () => void refreshWaiting())
+watch(() => pending.scope, () => { pending.clear(); pending.refresh() }, { immediate: true, flush: 'sync' })
+watch(() => route.path, () => pending.refresh())
+onBeforeUnmount(() => pending.clear())
 // 近期会话：别处（另一台电脑）的增删改靠这里同步——每分钟看一次，切回本页时立即看一次
 function syncSessions() { if (!document.hidden && auth.can('use.assistant', 'use.review')) void sessions.refresh() }
-function onVisible() { if (!document.hidden) { syncSessions(); void refreshWaiting() } }
-onMounted(() => { waitTimer = window.setInterval(() => { if (!document.hidden) { void refreshWaiting(); syncSessions() } }, 60000); document.addEventListener('visibilitychange', onVisible); window.addEventListener('focus', onVisible) })
+function onVisible() { if (!document.hidden) { syncSessions(); pending.refresh() } }
+onMounted(() => { waitTimer = window.setInterval(() => { if (!document.hidden) { pending.refresh(); syncSessions() } }, 60000); document.addEventListener('visibilitychange', onVisible); window.addEventListener('focus', onVisible) })
 onBeforeUnmount(() => { window.clearInterval(waitTimer); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('focus', onVisible) })
 
 // 全局搜索：侧栏按钮或 Ctrl+K（Mac 为 ⌘K）打开
@@ -134,7 +141,6 @@ async function createSession() {
 watch(() => auth.user?.id, id => {
   sessions.clear()
   if (id && auth.can('use.assistant', 'use.review')) void sessions.refresh()
-  void refreshWaiting()
 }, { immediate: true })
 
 const inSettings = computed(() => route.path.startsWith('/settings'))
@@ -180,10 +186,10 @@ async function onCommand(cmd: string) {
         <template v-for="(s, i) in sections" :key="s.title || i">
           <div v-if="s.title" class="group" role="presentation"><span class="label">{{ s.title }}</span></div>
           <div v-else-if="i > 0" class="rule" role="presentation" />
-          <el-tooltip v-for="m in s.items" :key="m.key" :content="badge(m) ? `${m.label} · ${BADGE_TIP[m.key]} ${badge(m)}` : m.label" placement="right" :disabled="!collapsed">
+          <el-tooltip v-for="m in s.items" :key="m.key" :content="badge(m) ? `${m.label} · ${badgeTitle(m)} ${badge(m)}` : m.label" placement="right" :disabled="!collapsed">
             <router-link :to="m.to" class="item" :class="[{ selected: activeMenu === m.key }, m.mc ? `m-${m.mc}` : '']" :aria-current="activeMenu === m.key ? 'page' : undefined" :aria-label="collapsed ? m.label : undefined">
               <component :is="m.icon" class="icon" :size="18" :stroke-width="1.75" /><span class="label">{{ m.label }}</span>
-              <span v-if="badge(m)" class="count num" :title="BADGE_TIP[m.key]" :aria-label="`${BADGE_TIP[m.key]} ${badge(m)}`">{{ badge(m) }}</span>
+              <span v-if="badge(m)" class="count num" :title="badgeTitle(m)" :aria-label="`${badgeTitle(m)} ${badge(m)}`">{{ badge(m) }}</span>
             </router-link>
           </el-tooltip>
         </template>
