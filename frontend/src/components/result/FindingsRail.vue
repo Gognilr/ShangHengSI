@@ -34,6 +34,7 @@ const props = defineProps<{
   discussEnabled?: boolean
   canReviseFinding?: (f: Finding) => boolean
   localLoader: () => Promise<{ items: LocalFinding[] }>
+  localKey?: string
   fresh: boolean
   /** 顶部模型徽标 */
   modelName?: string
@@ -230,7 +231,7 @@ watch(() => props.selectedId, async (id) => {
         <template v-if="!localOnly" #actions>
           <button type="button" class="z-btn" :aria-expanded="localOpen" @click="toggleLocal">{{ localOpen ? '收起' : '展开' }}<component :is="localOpen ? ChevronDown : ChevronRight" :size="14" :stroke-width="1.75" /></button>
         </template>
-        <div v-show="localOpen" class="calc-body"><LocalCheckList :loader="localLoader" :load-key="taskId" @count="localCount = $event" @select="emit('localSelect', $event)" /></div>
+        <div v-show="localOpen" class="calc-body"><LocalCheckList :loader="localLoader" :load-key="localKey ?? taskId" @count="localCount = $event" @select="emit('localSelect', $event)" /></div>
       </SiZone>
 
       <template v-if="!localOnly">

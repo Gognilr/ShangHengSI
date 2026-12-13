@@ -10,7 +10,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { assistantApi, confirmationTask, type MessageSource, type Session, type SessionFile, type SourceDetail } from '@/api/assistant'
 import ResultCanvas from '@/components/result/ResultCanvas.vue'
 import { saveBlob } from '@/utils/save'
-import type { LocalFinding } from '@/api/localFindings'
+import { useSessionRead } from '@/composables/useSessionRead'
 import TranscriptEditor from './TranscriptEditor.vue'
 import MediaRow from './MediaRow.vue'
 import LocalCheckList from '@/components/result/LocalCheckList.vue'
@@ -29,7 +29,8 @@ const emit = defineEmits<{ refresh: []; 'update:open': [value: boolean]; 'review
 const upload = ref<HTMLInputElement>(), busy = ref(false), error = ref(''), confirmOpen = ref(false), outboundOpen = ref(false), outbound = ref('')
 const transcriptFile = ref<SessionFile | null>(null)
 const currentTranscript = computed(() => props.session.files.find(f => f.id === transcriptFile.value?.id) ?? transcriptFile.value)
-const uploadProgress = ref<number | null>(null), localOpen = ref(false), findings = ref<LocalFinding[]>([])
+const uploadProgress = ref<number | null>(null), localOpen = ref(false)
+const { read: loadLocal, items: findings, error: localError, loadKey, invalidate } = useSessionRead()
 const audioExts = ['mp3','m4a','wav','amr','aac','mp4']
 const docAccept = '.docx,.pdf,.xlsx,.doc,.wps,.rtf,.xls,.et,.jpg,.jpeg,.png', audioAccept = '.mp3,.m4a,.wav,.amr,.aac,.mp4'
 const accept = computed(() => docAccept + (props.session.asr_enabled && props.session.purpose === 'meeting' ? ',' + audioAccept : ''))
@@ -40,12 +41,11 @@ const guided = ref(false)
 const certain = computed(() => findings.value.filter(f => f.check_code !== 'L-INFO'))
 const unverified = computed(() => findings.value.length - certain.value.length)
 const counts = computed(() => ['high','medium','low'].map(level => certain.value.filter(f => f.severity === level).length))
-let localVersion = 0
-watch(() => [props.session.id, props.session.status, props.session.files.map(f => f.id).join(',')].join(':'), async () => {
-  if (!['active','awaiting_confirm'].includes(props.session.status)) return
-  const version = ++localVersion
-  try { const result = await assistantApi.localFindings(props.session.id); if (version === localVersion) findings.value = result.items }
-  catch (e) { if (version === localVersion) error.value = e instanceof ApiError ? e.message : '本地校验加载失败，请刷新页面' }
+// 文件抽屉未展开时，交给结果页按需读取；打开时与结果列表共用同一份进行中或已成功的校验。
+watch([() => props.open, loadKey], ([open]) => {
+  if (!open || !['active','awaiting_confirm'].includes(props.session.status)) return
+  if (localError.value) invalidate() // 首次加载失败后重试，让已打开的列表同步刷新
+  void loadLocal().catch(() => { /* 错误由抽屉单独展示 */ })
 }, { immediate: true })
 const now = ref(Date.now()), parsingStart = ref(Date.now())
 watch(() => props.session.status, status => {
@@ -109,7 +109,6 @@ async function stance(value: Stance) { await perform(() => assistantApi.patch(pr
 async function showOutbound() {
   await perform(async () => { const data = await assistantApi.outbound(props.session.id); outbound.value = data.text; outboundOpen.value = true })
 }
-const loadLocal = () => assistantApi.localFindings(props.session.id)
 async function retryMedia(file: SessionFile) { await perform(() => assistantApi.retranscribe(props.session.id, file.id)) }
 async function downloadTranscript(file: SessionFile) { await perform(async () => { const data = await assistantApi.transcript(props.session.id, file.id); await saveBlob(data.blob, data.filename) }) }
 function confirmed() {
@@ -202,11 +201,12 @@ defineExpose({ pick, openConfirm, openTranscript, remove, addList, uploadProgres
     </div>
     <EmptyState v-if="!session.files.length" compact :icon="FileText" title="还没有文件" description="加入文件后，在本机解析与脱敏。" />
     <el-button v-if="session.status === 'awaiting_confirm'" type="primary" @click="openConfirm">确认脱敏（{{ pending.length }} 个文件）</el-button>
+    <SiNotice v-if="localError" :title="localError" type="error" :closable="false" />
     <div v-if="findings.length" class="session-settings"><ZoneHeader kind="local" :count="certain.length" /><p>高 {{ counts[0] }} · 中 {{ counts[1] }} · 低 {{ counts[2] }}</p><p v-if="unverified" class="hint">无法核验 {{ unverified }} 项</p><el-button link @click="localOpen = true">查看</el-button><p class="hint">发给模型的只有不含金额的摘要</p></div>
     <div class="session-settings"><h3>会话设置</h3><label>我方立场</label><el-select :model-value="session.stance" :disabled="!canStance || busy" @change="stance"><el-option label="销售" value="sales" /><el-option label="采购" value="purchase" /><el-option label="其他" value="other" /></el-select><p class="hint">第一个文件确认后不能修改立场</p><p>本会话代号 <span class="num">{{ session.code_count }}</span> 个</p><el-button :disabled="busy || session.status === 'parsing'" @click="showOutbound">查看外发文本</el-button><p class="hint">发给模型的只有脱敏后的文字，回复在本机还原</p></div>
   </div>
   </el-drawer>
-    <el-drawer append-to-body v-model="localOpen" title="本地校验" size="560px" destroy-on-close><LocalCheckList :loader="loadLocal" :load-key="session.id" readonly-locations /></el-drawer>
+    <el-drawer append-to-body v-model="localOpen" title="本地校验" size="560px" destroy-on-close><LocalCheckList :loader="loadLocal" :load-key="loadKey" readonly-locations /></el-drawer>
     <el-dialog append-to-body :model-value="!!transcriptFile" fullscreen destroy-on-close :close-on-click-modal="false" @update:model-value="!$event && (transcriptFile = null)"><template #header="{ close }"><DialogBackHeader :title="`校对逐字稿 · ${currentTranscript?.original_name ?? ''}`" back="返回对话" @close="close" /></template><div class="transcript-frame"><TranscriptEditor v-if="currentTranscript && transcriptFile" :session="session" :file="currentTranscript" @refresh="emit('refresh')" @confirm="transcriptFile = null; confirmOpen = true" /></div></el-dialog>
     <el-dialog append-to-body :model-value="confirmOpen" fullscreen destroy-on-close :close-on-click-modal="false" @update:model-value="setConfirmOpen"><template #header="{ close }"><DialogBackHeader title="确认脱敏" back="返回对话" @close="close" /></template><div class="confirmation"><ConfirmWorkbench :task="task" mode="assistant" :continue-question="continueQuestion" @cancel-waiting="emit('cancel-waiting')" @confirmed="confirmed" @stale="emit('refresh')" /></div></el-dialog>
     <el-dialog append-to-body v-model="outboundOpen" title="查看外发文本" width="960px"><pre>{{ outbound }}</pre></el-dialog>

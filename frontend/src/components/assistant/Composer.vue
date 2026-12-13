@@ -26,6 +26,7 @@ const props = withDefaults(defineProps<{
   initial?: { text: string; submitted: boolean; modelId?: number } | null
   active?: boolean
   confirmedTick?: number
+  preferredModel?: number | null
   /** 讨论锚点：设置后消息带 finding_id，只围绕该问题讨论（V32-B-02） */
   anchor?: { id: string } | null
 }>(), { active: true })
@@ -54,10 +55,8 @@ async function loadModels(preferred?: number | null) {
   finally { modelLoading.value = false }
 }
 onMounted(async () => {
-  let preferred: number | null | undefined
-  if (props.session) { try { preferred = [...(await assistantApi.messages(props.session.id)).items].reverse().find(m => m.role === 'assistant' && m.model_id)?.model_id } catch { /* 用默认模型 */ } }
   // 首页选的模型带到新会话的第一条消息，不被默认模型替换
-  await loadModels(init?.modelId ?? preferred)
+  await loadModels(init?.modelId ?? props.preferredModel)
   if (init?.submitted && !destroyed) { await nextTick(); void submit() }
 })
 watch(() => !!props.anchor, anchored => { if (anchored && !modelItems.value.length) void loadModels() })

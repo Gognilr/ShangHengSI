@@ -10,6 +10,7 @@ import { confirmRemoveSession } from '@/utils/removeSession'
 import { ApiError } from '@/api/http'
 import NotFound from '@/views/NotFound.vue'
 import type { Finding } from '@/api/runs'
+import { provideSessionRead } from '@/composables/useSessionRead'
 import { useAuthStore } from '@/stores/auth'
 import { useSessionsStore } from '@/stores/sessions'
 import SiSegmented from '@/components/ui/SiSegmented.vue'
@@ -48,6 +49,8 @@ const baseTitle = document.title
 function syncTitle() { document.title = session.value?.review_running ? `（审核中）${baseTitle}` : reviewDone.value ? `（审核完成）${baseTitle}` : baseTitle }
 const id = computed(() => typeof route.params.sessionId === 'string' ? route.params.sessionId : '')
 const session = ref<Session | null>(null), messages = ref<Message[]>([]), template = ref<Template | null>(null)
+provideSessionRead(() => auth.user?.id, () => session.value)
+const preferredModel = computed(() => [...messages.value].reverse().find(m => m.role === 'assistant' && m.model_id)?.model_id)
 const loading = ref(false), error = ref(''), working = ref(false)
 // 会话不存在、已删除或不是本人的：整页显示“页面不存在”（V33-B-03）
 const missing = ref(false)
@@ -94,7 +97,7 @@ async function load() {
   clearTimeout(timer); session.value = null; messages.value = []; offsets.clear(); drawerOpen.value = false; anchor.value = null; reviewDone.value = false; syncTitle()
   template.value = carryTemplate; carryTemplate = null
   loading.value = !!selected; error.value = ''; missing.value = false
-  if (!selected || !active || current !== version) { loading.value = false; return }
+  if (!selected || !auth.user || !active || current !== version) { loading.value = false; return }
   try {
     const [detail, response] = await Promise.all([assistantApi.get(selected), assistantApi.messages(selected)])
     if (!active || current !== version) return
@@ -227,7 +230,7 @@ const modelLabel = computed(() => [...messages.value].reverse().find(m => m.role
 const generating = computed(() => messages.value.find(m => m.role === 'assistant' && ['queued', 'streaming'].includes(m.status))?.id ?? null)
 // 在侧栏改名后同步标题
 watch(() => sessions.items.find(item => item.id === id.value)?.title, title => { if (title && session.value) session.value.title = title })
-watch(id, load, { immediate: true })
+watch([id, () => auth.user?.id], load, { immediate: true })
 function visibility() {
   if (document.hidden) clearTimeout(timer)
   else { void poll(); if (reviewDone.value && mode.value === 'review') reviewDone.value = false }
@@ -243,7 +246,7 @@ const reviewMainFile = computed(() => mode.value === 'review' ? (session.value?.
     <template v-if="session">
       <!-- 只加了文件、还没发出第一条消息：保持首页底置构图，文件标签在输入框里（V39Q-13） -->
       <WorkbenchHome v-if="homeLike" busy :has-files="session.files.length > 0" v-model:template="template" @review="seeResult">
-        <Composer v-if="canAsk" ref="askComposer" :key="id" :active="mode === 'ask'" :confirmed-tick="confirmedTick" @waiting="askWaiting = $event" v-model:template="template" :session="session" :generating="generating" :asr-enabled="session.asr_enabled" show-templates :uploading="uploading" :initial="initial" @sent="sent" @stop="stop" @busy="refresh" @files="addFiles" @open="openFile" @remove="filePanel?.remove($event)" @confirm="filePanel?.openConfirm()" @retry="filePanel?.retryMedia($event)" />
+        <Composer v-if="canAsk" ref="askComposer" :key="id" :active="mode === 'ask'" :confirmed-tick="confirmedTick" @waiting="askWaiting = $event" v-model:template="template" :session="session" :preferred-model="preferredModel" :generating="generating" :asr-enabled="session.asr_enabled" show-templates :uploading="uploading" :initial="initial" @sent="sent" @stop="stop" @busy="refresh" @files="addFiles" @open="openFile" @remove="filePanel?.remove($event)" @confirm="filePanel?.openConfirm()" @retry="filePanel?.retryMedia($event)" />
       </WorkbenchHome>
       <template v-else>
         <header class="chat-head">
@@ -279,14 +282,14 @@ const reviewMainFile = computed(() => mode.value === 'review' ? (session.value?.
         <Conversation v-show="mode === 'ask'" :messages="shown" :session-id="id" :reading="session?.status === 'parsing'" :code-count="session.code_count" @cite="cite" @stop="stop" @retry="retry" />
         <!-- 切换到审核视图时只隐藏输入框，不卸载，未发出的文字保留（V32-B-01 评审） -->
         <div v-if="canAsk" v-show="mode === 'ask'" class="dock">
-          <Composer ref="askComposer" :key="id" :active="mode === 'ask'" :confirmed-tick="confirmedTick" @waiting="askWaiting = $event" v-model:template="template" :session="session" :generating="generating" :asr-enabled="session.asr_enabled" :uploading="uploading" :initial="initial" @sent="sent" @stop="stop" @busy="refresh" @files="addFiles" @open="openFile" @remove="filePanel?.remove($event)" @confirm="filePanel?.openConfirm()" @retry="filePanel?.retryMedia($event)" />
+          <Composer ref="askComposer" :key="id" :active="mode === 'ask'" :confirmed-tick="confirmedTick" @waiting="askWaiting = $event" v-model:template="template" :session="session" :preferred-model="preferredModel" :generating="generating" :asr-enabled="session.asr_enabled" :uploading="uploading" :initial="initial" @sent="sent" @stop="stop" @busy="refresh" @files="addFiles" @open="openFile" @remove="filePanel?.remove($event)" @confirm="filePanel?.openConfirm()" @retry="filePanel?.retryMedia($event)" />
           <p class="dock-note">模型只看到遮住名称后的文字。AI 建议请结合原文核实。</p>
         </div>
         <ReviewPane ref="reviewPane" v-if="canReview && reviewSeen" v-show="mode === 'review'" :key="id" class="review-pane" :session="session" :discuss-id="anchor?.id" :active="mode === 'review'" @refresh="refresh" @pick="filePanel?.pick('doc')" @remove="filePanel?.remove($event)" @discuss="discuss" @close-discuss="anchor = null" @progress="reviewProgress = $event" @ask="modeModel = 'ask'">
           <template #discussion="{ finding, no, update, locate }">
             <Conversation :messages="threadOf(finding.id)" :session-id="id" :view-key="`${id}:${finding.id}`" :code-count="session.code_count" hint="围绕这个问题继续讨论。发给模型的是该问题的结论与相关条款（已遮住名称与金额），不含其他条款。"
               :draftable="!session.original_deleted" :saved-id="finding.discussed_message_id" :saved-no="no" @draft="openDraft($event, update)" @cite="(m: Message, src: MessageSource, el: HTMLElement) => cite(m, src, el, locate)" @stop="stop" @retry="retry" />
-            <Composer :key="`${id}:${finding.id}`" :template="null" :session="session" :anchor="anchor" :generating="generating" :asr-enabled="false" @sent="sent" @stop="stop" @busy="refresh" @confirm="filePanel?.openConfirm()" />
+            <Composer :key="`${id}:${finding.id}`" :template="null" :session="session" :preferred-model="preferredModel" :anchor="anchor" :generating="generating" :asr-enabled="false" @sent="sent" @stop="stop" @busy="refresh" @confirm="filePanel?.openConfirm()" />
           </template>
         </ReviewPane>
       </template>

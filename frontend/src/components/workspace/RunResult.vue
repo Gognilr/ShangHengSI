@@ -20,6 +20,7 @@ import ExportButton from '@/components/result/ExportButton.vue'
 import FindingsRail, { type Zone } from '@/components/result/FindingsRail.vue'
 import ReceiptStrip from '@/components/result/ReceiptStrip.vue'
 import ResultCanvas from '@/components/result/ResultCanvas.vue'
+import { useSessionRead } from '@/composables/useSessionRead'
 import { useRevisionReceipt } from '@/composables/useRevisionReceipt'
 import RevisionSaveBar from '@/components/result/RevisionSaveBar.vue'
 import RevisionConfirmDialog from '@/components/result/RevisionConfirmDialog.vue'
@@ -62,6 +63,7 @@ function resetView() {
   fSeverity.value = ''; fCategory.value = ''; fHandling.value = ''
 }
 async function loadRun(id: string) {
+  if (runVersion) invalidate() // 显式刷新或切轮次时重新读取，首次挂载复用抽屉已有结果
   const version = ++runVersion
   runLoading.value = true; runError.value = ''; annotationNotice.value = ''; run.value = null
   resetView()
@@ -74,15 +76,7 @@ async function loadRun(id: string) {
 }
 
 // ---- 本地校验 ----
-let localPromise: Promise<unknown> | null = null
-const localItems = ref<Awaited<ReturnType<typeof assistantApi.localFindings>>['items']>([])
-function localLoader() {
-  const promise = assistantApi.localFindings(props.session.id)
-  localPromise = promise
-  void promise.then(res => { if (localPromise === promise) localItems.value = res.items }).catch(() => { /* 列表自己显示错误 */ })
-  return promise
-}
-watch(() => `${props.session.id}:${props.session.material_version}`, () => { localPromise = null; localItems.value = [] })
+const { read: localLoader, items: localItems, loadKey: localKey, invalidate } = useSessionRead()
 
 // ---- 筛选、分区与选中（与审核结果页一致）----
 const fSeverity = ref(''), fCategory = ref(''), fHandling = ref('')
@@ -379,7 +373,7 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
       <div class="rail-col" :style="{ flexBasis: `${railWidth}px` }">
         <DiffRail v-if="railTab === 'diff' && !discussing" :session-id="session.id" :diff="diff" :loading="diffLoading" :error="diffError"
           :ask-tab="canAsk && !session.review_running" :selected-id="pickedChange" @pick="onPickChange" @findings-tab="railTab = 'findings'" @ask-tab="emit('ask')" />
-        <FindingsRail v-show="!discussing && railTab === 'findings'" v-model:severity="fSeverity" v-model:category="fCategory" v-model:handling="fHandling" v-model:zone="zone"
+        <FindingsRail :local-key="localKey" v-show="!discussing && railTab === 'findings'" v-model:severity="fSeverity" v-model:category="fCategory" v-model:handling="fHandling" v-model:zone="zone"
           :task-id="session.id" :run="run" :run-loading="runLoading" :run-error="runError" :local-only="false" :findings="findings"
           :selected-id="selectedId" :ask-enabled="false" :discuss-enabled="discussEnabled" :can-revise-finding="canReviseFinding" :local-loader="localLoader" :fresh="fresh"
           :model-name="modelShort" :ask-tab="canAsk && !session.review_running" @ask-tab="emit('ask')"
