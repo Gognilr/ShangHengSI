@@ -124,19 +124,51 @@ def history(db, owner, offset, limit, date_from=None, date_to=None, reimbursemen
         query = query.where(src.observed_at >= datetime.combine(date_from, time.min, service._SHANGHAI))
     if date_to:
         query = query.where(src.observed_at <= datetime.combine(date_to, time.max, service._SHANGHAI))
-    query = query.order_by(src.observed_at.desc(), src.id)
+    sources = db.execute(query.order_by(src.observed_at.desc(), src.id)).all()
     scope = folder_coverage(db)
-    # 日期和金额是同一份密文。流式分批复用逐票规则，计数覆盖日期范围，明细仅保留命中页。
+    # 先物化轻量标量列再分批查关联表，避免打开游标期间复用同一连接嵌套查询；
+    # 计数仅在需要判断开票日覆盖时才解密 local_facts_enc，canonical_enc 仅对命中页解密。
     counts = dict.fromkeys(("paid", "closed", "not_found", "unknown"), 0)
     items, total = [], 0
-    for batch in db.execute(query.execution_options(yield_per=40)).partitions():
-        for row in _rows(db, batch, scope):
-            state = row["reimbursement"]
+    batch_size = 200
+    for start in range(0, len(sources), batch_size):
+        batch = sources[start:start + batch_size]
+        ids = {s.identity_id for s in batch if s.identity_id}
+        verified = {iid: blob for iid, blob in db.execute(
+            select(InvoiceIdentity.id, InvoiceIdentity.canonical_enc)
+            .where(InvoiceIdentity.id.in_(ids), InvoiceIdentity.confidence == "verified")
+        )} if ids else {}
+        payments = _payments(db, ids) if scope["live_allowed"] else {}
+        for s in batch:
+            blob = verified.get(s.identity_id)
+            count, paid, when = payments.get(s.identity_id, (0, False, None))
+            facts = None
+            issued = None
+            if blob is None or s.parse_status != "recognized":
+                state, reason = "unknown", "parse"
+            elif not scope["live_allowed"]:
+                state, reason = "unknown", "disabled"
+            elif count:
+                state, reason = ("paid" if paid else "closed"), None
+            elif not scope["ready"] or scope["failure_count"]:
+                state, reason = "unknown", "coverage"
+            else:
+                facts = json.loads(crypto.decrypt_text(s.local_facts_enc)) if s.local_facts_enc else {}
+                issued = _issued(facts.get("date"))
+                state, reason = _reimbursement(scope, issued, count, paid)
             counts[state] += 1
             if reimbursement and state != reimbursement:
                 continue
             if offset <= total < offset + limit:
-                items.append(row)
+                if facts is None:
+                    facts = json.loads(crypto.decrypt_text(s.local_facts_enc)) if s.local_facts_enc else {}
+                    issued = _issued(facts.get("date"))
+                number = service._short(crypto.decrypt_text(blob).rsplit(":", 1)[-1]) if blob is not None else None
+                items.append({
+                    "source_id": str(s.id), "observed_at": s.observed_at, "number_hint": number,
+                    "is_baseline": s.is_baseline, "issued_on": issued, "total": facts.get("total"),
+                    "reimbursement": state, "reason": reason, "orders": count, "paid_date": when,
+                })
             total += 1
     return {"items": items, "coverage": scope, "counts": counts, "total": total, "more": total > offset + limit}
 

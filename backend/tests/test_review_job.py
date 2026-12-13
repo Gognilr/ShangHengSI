@@ -327,6 +327,9 @@ def test_receipt_docx_stories_selected_files(db_sessionmaker, owner, ready_task)
             db.flush()
             assert counts() == expected  # 新旧混合、全旧均不得漏报或重复计数
             assert WARN_HEADER_FOOTER not in file.warnings
+        files[0].ext = "doc"
+        db.flush()
+        assert counts() == expected  # 旧格式 Word 转换后缺警告同样补计
 
 
 def test_high_count_and_partial(db_sessionmaker, owner, ready_task, llm):
