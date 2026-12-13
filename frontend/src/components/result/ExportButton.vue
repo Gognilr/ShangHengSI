@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ChevronDown, Download } from '@lucide/vue'
 import { canAnnotateRunFile, type RunDetail } from '@/api/runs'
 import type { TaskDetail } from '@/api/tasks'
+import { useAuthStore } from '@/stores/auth'
 import { useFx } from '@/utils/motion'
 
 /**
@@ -15,6 +16,7 @@ const props = defineProps<{ task: TaskDetail; run: RunDetail | null; exportReaso
 const emit = defineEmits<{ report: [format?: 'issue-list']; annotated: [seq: number, includeChanges: boolean]; revised: [seq: number] }>()
 const withChanges = ref(true)
 const fx = useFx()
+const auth = useAuthStore()
 
 const localOnly = computed(() => props.task.status === 'completed_local')
 const runDone = computed(() => !!props.run && ['completed', 'partial'].includes(props.run.status))
@@ -53,7 +55,7 @@ function onCommand(command: string) {
             <div class="item"><span class="name">问题清单</span><span class="sub">{{ fileReason || 'Word · 可能含原条款与还原后的建议' }}</span></div>
           </el-dropdown-item>
           <template v-for="file in files" :key="file.id">
-            <el-dropdown-item :command="`revised:${file.seq}`" :disabled="!!fileReason">
+            <el-dropdown-item v-if="auth.can('use.export')" :command="`revised:${file.seq}`" :disabled="!!fileReason">
               <div class="item"><span class="name" :title="file.original_name">保存已采纳的工作稿：{{ file.original_name }}</span><span class="sub">{{ fileReason || '默认 Word 清稿，也可保留本次修订痕迹' }}</span></div>
             </el-dropdown-item>
             <el-dropdown-item :command="`annotated:${file.seq}`" :disabled="!!fileReason">

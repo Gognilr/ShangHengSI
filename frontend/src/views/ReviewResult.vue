@@ -15,6 +15,7 @@ import type { CanvasAnnotation } from '@/components/ConfirmCanvas.vue'
 import FindingsRail, { type Zone } from '@/components/result/FindingsRail.vue'
 import ResultCanvas from '@/components/result/ResultCanvas.vue'
 import { useAuthStore } from '@/stores/auth'
+import { useRevisionReceipt } from '@/composables/useRevisionReceipt'
 import RevisionSaveBar from '@/components/result/RevisionSaveBar.vue'
 import RevisionConfirmDialog from '@/components/result/RevisionConfirmDialog.vue'
 import NotFound from '@/views/NotFound.vue'
@@ -258,7 +259,7 @@ const revisableFiles = computed(() => (task.value?.files ?? []).filter(file => c
 const reviseEnabled = computed(() => !localOnly.value && !!run.value && ['completed', 'partial'].includes(run.value.status) && revisableFiles.value.length > 0 && !exportReason.value && !deleting.value)
 
 function openRevisionDialog(seq: number, findingIds: string[] = []) {
-  if (!task.value || !run.value || deleting.value || exportReason.value) return
+  if (!task.value || !run.value || !auth.can('use.export') || !reviseEnabled.value) return
   const target = task.value.files.find(file => file.seq === seq && canAnnotateRunFile(run.value, file))
   if (!target) return
   revisionSeq.value = target.seq
@@ -276,7 +277,7 @@ function revisionTarget(f: Finding) {
 }
 
 function canReviseFinding(f: Finding) {
-  return !!reviseEnabled.value && !!revisionTarget(f)
+  return auth.can('use.export') && !!reviseEnabled.value && !!revisionTarget(f)
 }
 
 function onReviseFinding(f: Finding) {
@@ -284,9 +285,7 @@ function onReviseFinding(f: Finding) {
   if (seq) openRevisionDialog(seq, [f.id])
 }
 
-function onRevisionSaved() {
-  savedTick.value++
-}
+const revisionBook = useRevisionReceipt(() => task.value?.id ?? '', () => run.value, () => revisableFiles.value, revisionTarget)
 
 async function remove() {
   if (!task.value || deleting.value) return
@@ -359,21 +358,21 @@ onMounted(() => {
             :selected-id="selectedId" :ask-enabled="askEnabled" :can-revise-finding="canReviseFinding" :local-loader="localLoader" :fresh="fresh"
             @select="onSelect" @revise="onReviseFinding" @local-select="onLocalSelect" @updated="onUpdated" @ask="ask" @ai-notice="onAiNotice">
             <template #footer>
-              <RevisionSaveBar v-if="reviseEnabled && run && auth.can('use.export')" :key="run.id" :run-id="run.id" :session-id="task.id"
-                :files="revisableFiles" :findings="run.findings" :target="revisionTarget" @refresh="selectRun(selectedRun)" @details="openRevisionDialog" @saved="onRevisionSaved" />
+              <RevisionSaveBar v-if="reviseEnabled && run && auth.can('use.export')" :key="run.id" :book="revisionBook"
+                @refresh="selectRun(selectedRun)" @details="openRevisionDialog" />
             </template>
           </FindingsRail>
         </div>
       </div>
       <ReRunDialog v-model="rerunOpen" :task="task" />
       <RevisionConfirmDialog
-        v-if="run"
+        v-if="run && reviseEnabled && auth.can('use.export')" :book="revisionBook"
         v-model="revisionOpen"
         :run-id="run.id"
         :file-seq="revisionSeq" :session-id="task.id" :original-file="task.files.find(f => f.seq === revisionSeq)"
         :file-name="revisionFileName"
         :initial-finding-ids="revisionFindingIds"
-        @updated="onUpdated" @saved="onRevisionSaved"
+        @updated="onUpdated" @locate="onLocalSelect" @refresh="selectRun(selectedRun)"
       />
     </template>
     <div v-else-if="loading" class="split">

@@ -2,48 +2,30 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ApiError } from '@/api/http'
 import { reportApi } from '@/api/report'
-import type { Finding } from '@/api/runs'
-import type { TaskFile } from '@/api/tasks'
 import { platform } from '@/platform'
-import { useAuthStore } from '@/stores/auth'
 import { withOriginal } from '@/utils/originals'
-import { saveBlob } from '@/utils/save'
+import { receiptText, type RevisionBook } from '@/composables/useRevisionReceipt'
 
-const props = defineProps<{
-  runId: string
-  sessionId: string
-  files: TaskFile[]
-  findings: Finding[]
-  target: (finding: Finding) => number | undefined
-}>()
-const emit = defineEmits<{ details: [seq: number]; saved: []; refresh: [] }>()
-const auth = useAuthStore()
+const props = defineProps<{ book: RevisionBook }>()
+const emit = defineEmits<{ details: [seq: number, ids?: string[]]; refresh: [] }>()
 const beside = ref(true)
 const busy = ref(false)
 const selected = ref<number>()
-const saved = ref<Record<number, string>>({})
 const notice = ref(''), stale = ref(false)
 let active = true
 onBeforeUnmount(() => { active = false })
 
-const groups = computed(() => props.files.flatMap(file => {
-  const findings = props.findings.filter(f => f.handling_status === 'adopted' && f.carry !== 'resolved' && props.target(f) === file.seq)
-  if (!findings.length) return []
-  const signature = JSON.stringify(findings.map(f => [f.id, f.use_discussed, f.suggested_text, f.discussed_text]))
-  return [{ file, ids: findings.map(f => f.id), count: findings.length, signature, dirty: saved.value[file.seq] !== signature }]
-}))
+const groups = computed(() => props.book.groups.value.filter(g => g.adopted.length))
 const current = computed(() => groups.value.find(group => group.file.seq === selected.value)
   ?? groups.value.find(group => group.dirty) ?? groups.value[0])
-watch([() => props.runId, () => props.sessionId, () => current.value?.file.id, () => auth.user?.id], () => { notice.value = ''; stale.value = false })
+const check = computed(() => current.value?.check)
+watch([() => current.value?.scope, () => current.value?.receipt], () => { notice.value = ''; stale.value = false }, { flush: 'sync' })
 
 async function save() {
   const group = current.value
   if (!group || busy.value) return
-  const { file, signature } = group
-  const { runId, sessionId } = props
-  const ownerId = auth.user?.id
-  const stillCurrent = () => active && auth.user?.id === ownerId && props.runId === runId && props.sessionId === sessionId
-  const unchanged = () => current.value?.file.id === file.id && current.value.signature === signature
+  const { file, scope, sessionId, runId, ownerId } = group
+  const stillCurrent = () => active && current.value?.scope === scope
   const useBeside = platform.isDesktop && beside.value
   let generated = false
   busy.value = true
@@ -52,26 +34,17 @@ async function save() {
   try {
     const preview = await withOriginal(sessionId, file, () => reportApi.previewRevisions(runId, { file_seq: file.seq }))
     if (!stillCurrent()) return
-    if (preview.run_id !== runId || preview.file_seq !== file.seq) throw new Error('轮次或文件已变化，请重新保存。')
-    const adopted = preview.items.filter(item => item.handling_status === 'adopted')
-    const eligible = new Set(adopted.filter(item => item.applicable).map(item => item.finding_id))
-    if (!unchanged() || adopted.length !== group.ids.length || adopted.some(i => !group.ids.includes(i.finding_id))) {
-      stale.value = true
-      notice.value = '当前意见列表和服务器的采纳状态不一致，请重新读取意见再核对；未输出文件。'
+    const next = props.book.inspect(group, preview)
+    // 第一次发现跳过项只预告。二次点击须命中刚才确认的同一批条目及正文版本。
+    if (!next.writable || ((next.blocked.length || group.check?.blocked.length) && group.check?.key !== next.key)) {
+      notice.value = !next.writable ? '没有可自动写入的条文，请核对原因。'
+        : next.blocked.length ? '只生成可写部分，其余采纳不会写入。' : '核对结果已变化，请确认后再保存。'
       return
     }
-    const items = adopted.map(item => ({ finding_id: item.finding_id, preview_token: item.preview_token }))
-    const applicable = adopted.filter(i => eligible.has(i.finding_id) && !i.conflict_with.some(id => eligible.has(id))).length
-    const skipped = items.length - applicable
-    if (!applicable) {
-      notice.value = '本文件暂无可自动写入的采纳。可打开工作稿详情核对原因。'
-      return
-    }
-    const target = useBeside && ownerId ? { ownerId, sessionId, fileId: file.id, sha256: preview.file_sha256 } : undefined
-    if (useBeside && !target) throw new Error('账号已变化，请重新打开本次审核。')
+    const target = useBeside ? { ownerId, sessionId, fileId: file.id, sha256: preview.file_sha256 } : undefined
     if (target && file.storage_mode !== 'local') {
       let state
-      try { state = (await platform.originals.action(target.ownerId, sessionId, file.id, target.sha256, 'save-location')).status }
+      try { state = (await platform.originals.action(ownerId, sessionId, file.id, target.sha256, 'save-location')).status }
       catch { throw new Error('当前客户端未能关联原件目录。可取消勾选后选择保存位置，或更新 Windows 客户端。') }
       if (!stillCurrent()) return
       if (state !== 'ready') {
@@ -79,26 +52,14 @@ async function save() {
         return
       }
     }
-    if (!unchanged()) { notice.value = '采纳内容已变化，请核对后再次保存。'; return }
-    const out = await withOriginal(sessionId, file, () => reportApi.generateRevisions(runId, {
-      file_seq: file.seq, file_sha256: preview.file_sha256, draft_mode: 'clean', skip_blocked_adoptions: true, items,
-    }))
-    if (!stillCurrent()) return
-    generated = true
-    if (!unchanged()) { notice.value = '生成期间采纳内容已变化，未下载或写入。请核对后再次保存。'; return }
-    if (out.applied !== applicable || out.skipped !== skipped) throw new Error('公司服务器未完整生成工作稿，请重新保存。')
-    const result = await saveBlob(out.blob, out.filename, true, target)
-    if (!stillCurrent()) return
-    if (result === 'cancelled') { notice.value = '已取消保存，可再次保存工作稿。'; return }
-    if (!skipped) saved.value[file.seq] = signature
-    else delete saved.value[file.seq]
-    selected.value = file.seq
-    const other = skipped ? `。另有 ${skipped} 处需在工作稿详情核对` : ''
-    notice.value = `${result === 'downloaded' ? '已开始下载' : '已保存到本机'}，共写入 ${out.applied} 处${other}。`
-    if (result === 'saved') emit('saved')
+    await props.book.generate(group, preview, 'clean', true, {}, stillCurrent, () => { generated = true }, target)
+    if (active && props.book.current(scope)) selected.value = file.seq
   } catch (e) {
     if (!stillCurrent()) return
-    stale.value = e instanceof ApiError && e.code === 'DRAFT_CHANGED'
+    if (e instanceof ApiError && e.code === 'DRAFT_CHANGED') {
+      props.book.invalidate(scope)
+      stale.value = true
+    }
     notice.value = generated ? '公司服务器已生成，本机未确认保存：' + (e instanceof Error ? e.message : '请重试。')
       : e instanceof ApiError && e.code === 'ORIGINAL_ACTION_REQUIRED'
       ? '请按原文预览上的提示处理本机原件后重试。'
@@ -116,20 +77,23 @@ async function save() {
         <el-select v-if="groups.length > 1" :model-value="current.file.seq" aria-label="选择要保存的文件"
           size="small" :disabled="busy" @update:model-value="(v: number) => { selected = v; notice = '' }">
           <el-option v-for="group in groups" :key="group.file.id" :value="group.file.seq"
-            :label="group.file.original_name + (group.dirty ? ' · 待保存' : '')" />
+            :label="group.file.original_name + (group.dirty ? ' · 待保存清稿' : '')" />
         </el-select>
-        <span v-if="current.dirty" class="save-pending">待保存</span>
+        <span aria-live="polite">已采纳 {{ current.adopted.length }} 处 · {{ check ? '可写入 ' + check.writable + ' 处' : '待核对' }}</span>
+        <el-button v-if="check?.blocked.length" text size="small" class="save-check" :disabled="busy"
+          @click="emit('details', current.file.seq, check.blocked)">{{ check.blocked.length }} 处需核对</el-button>
+        <el-button v-else text size="small" aria-label="工作稿详情" :disabled="busy" @click="emit('details', current.file.seq)">详情</el-button>
         <el-button v-if="stale" size="small" :disabled="busy" @click="emit('refresh')">重新读取意见</el-button>
-        <el-button text size="small" aria-label="工作稿详情" :disabled="busy" @click="emit('details', current.file.seq)">详情</el-button>
       </div>
       <div class="save-submit">
+        <span v-if="current.dirty" class="save-pending">{{ current.receipt?.result === 'downloaded' ? '待确认' : '清稿待保存' }}</span>
         <el-checkbox v-if="platform.isDesktop" v-model="beside" :disabled="busy" size="small">默认保存至原文件同目录</el-checkbox>
         <el-button class="pilot-primary" size="small" :type="current.dirty ? 'primary' : 'default'" :loading="busy" @click="save">
-          保存修改版本（{{ current.count }}）
+          {{ check?.blocked.length ? check.writable ? '仅保存可写的 ' + check.writable + ' 处' : '重新核对' : '保存修改版本' }}
         </el-button>
       </div>
     </div>
-    <p v-if="notice" class="save-note save-feedback" role="status">{{ notice }}</p>
+    <p v-if="notice || current.receipt" class="save-note save-feedback" role="status">{{ notice || (current.receipt && receiptText(current.receipt)) }}</p>
   </section>
 </template>
 
@@ -142,6 +106,7 @@ async function save() {
 .save-row, .save-context, .save-submit {
   display: flex; align-items: center; flex-wrap: wrap; min-width: 0; gap: 4px 8px;
 }
+.save-check { color: var(--si-warn-ink); }
 .save-submit { justify-content: flex-end; margin-inline-start: auto; }
 .save-pending {
   padding: 2px 6px; border-radius: var(--si-radius-sm); background: var(--si-warn-soft);

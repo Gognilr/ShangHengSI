@@ -20,6 +20,7 @@ import ExportButton from '@/components/result/ExportButton.vue'
 import FindingsRail, { type Zone } from '@/components/result/FindingsRail.vue'
 import ReceiptStrip from '@/components/result/ReceiptStrip.vue'
 import ResultCanvas from '@/components/result/ResultCanvas.vue'
+import { useRevisionReceipt } from '@/composables/useRevisionReceipt'
 import RevisionSaveBar from '@/components/result/RevisionSaveBar.vue'
 import RevisionConfirmDialog from '@/components/result/RevisionConfirmDialog.vue'
 import SplitHandle, { readStoredWidth } from '@/components/SplitHandle.vue'
@@ -188,7 +189,7 @@ const revisableFiles = computed(() => task.value.files.filter(file => canAnnotat
 const reviseEnabled = computed(() => doneRun.value && revisableFiles.value.length > 0 && !exportReason.value)
 
 function openRevisionDialog(seq: number, findingIds: string[] = []) {
-  if (!run.value || exportReason.value) return
+  if (!run.value || !auth.can('use.export') || !reviseEnabled.value) return
   const target = task.value.files.find(file => file.seq === seq && canAnnotateRunFile(run.value, file))
   if (!target) return
   revisionSeq.value = target.seq
@@ -206,7 +207,7 @@ function revisionTarget(f: Finding) {
 }
 
 function canReviseFinding(f: Finding) {
-  return !!reviseEnabled.value && !!revisionTarget(f)
+  return auth.can('use.export') && !!reviseEnabled.value && !!revisionTarget(f)
 }
 
 function onReviseFinding(f: Finding) {
@@ -214,9 +215,7 @@ function onReviseFinding(f: Finding) {
   if (seq) openRevisionDialog(seq, [f.id])
 }
 
-function onRevisionSaved() {
-  savedTick.value++
-}
+const revisionBook = useRevisionReceipt(() => props.session.id, () => run.value, () => revisableFiles.value, revisionTarget)
 
 // ---- 收尾（V321-E-05）：待处理归零后顶部给出下一步，不让人自己找导出入口 ----
 const doneRun = computed(() => !!run.value && ['completed', 'partial'].includes(run.value.status))
@@ -399,8 +398,8 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
           :diff-count="diffFile?.prev_file_id ? (diff ? substantive(diff).length : null) : undefined" @diff-tab="railTab = 'diff'"
           @select="onSelect" @discuss="onDiscuss" @revise="onReviseFinding" @local-select="onLocalSelect" @updated="onUpdated" @ai-notice="onAiNotice">
             <template #footer>
-              <RevisionSaveBar v-if="reviseEnabled && run && auth.can('use.export')" :key="run.id" :run-id="run.id" :session-id="session.id"
-                :files="revisableFiles" :findings="run.findings" :target="revisionTarget" @refresh="loadRun(selectedRun)" @details="openRevisionDialog" @saved="onRevisionSaved" />
+              <RevisionSaveBar v-if="reviseEnabled && run && auth.can('use.export')" :key="run.id" :book="revisionBook"
+                @refresh="loadRun(selectedRun)" @details="openRevisionDialog" />
             </template>
           </FindingsRail>
         <section v-if="discussed" class="discuss" aria-label="讨论问题">
@@ -416,13 +415,13 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
       </div>
     </div>
     <RevisionConfirmDialog
-      v-if="run"
+      v-if="run && reviseEnabled && auth.can('use.export')" :book="revisionBook"
       v-model="revisionOpen"
       :run-id="run.id"
       :file-seq="revisionSeq" :session-id="session.id" :original-file="task.files.find(f => f.seq === revisionSeq)"
       :file-name="revisionFileName"
       :initial-finding-ids="revisionFindingIds"
-      @updated="onUpdated" @saved="onRevisionSaved"
+      @updated="onUpdated" @locate="onLocalSelect" @refresh="loadRun(selectedRun)"
     />
   </div>
 </template>

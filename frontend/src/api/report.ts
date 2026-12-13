@@ -64,6 +64,12 @@ async function download(path: string) {
   return saveBlob(blob, filename)
 }
 
+function revisionCount(headers: Headers, name: string) {
+  const raw = headers.get(name)
+  if (raw === null || !/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) throw new Error('未能确认工作稿写入数，已停止保存。')
+  return Number(raw)
+}
+
 function countHeader(headers: Headers, name: string): number {
   const value = Number(headers.get(name))
   return Number.isFinite(value) ? value : 0
@@ -94,8 +100,8 @@ export const reportApi = {
     return {
       blob,
       filename,
-      applied: countHeader(headers, 'X-SI-Applied'),
-      skipped: countHeader(headers, 'X-SI-Skipped'),
+      applied: revisionCount(headers, 'X-SI-Applied'),
+      skipped: revisionCount(headers, 'X-SI-Skipped'),
     }
   },
 }
