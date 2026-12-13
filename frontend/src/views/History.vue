@@ -13,6 +13,7 @@ import type { BadgeTone } from '@/components/ui/SiBadge.vue'
 import { isLocalTrip, rowTrip } from '@/utils/trip'
 import { isPendingItem, reasonNames, usePendingStore } from '@/stores/pending'
 import { useAuthStore } from '@/stores/auth'
+import { homeFor, homeLabels } from '@/utils/permissions'
 import { tasksApi } from '@/api/tasks'
 import EmptyState from '@/components/EmptyState.vue'
 import RowMore from '@/components/RowMore.vue'
@@ -22,9 +23,10 @@ import { formatShort, formatDateTime } from '@/utils/time'
 import { FileSearch, Search } from '@lucide/vue'
 
 const router = useRouter(), route = useRoute(), auth = useAuthStore()
-const emptyAction = computed(() => auth.can('use.assistant') ? ['去工作台', '/assistant']
-  : auth.can('use.review') ? ['去文件审核', '/review'] : auth.can('use.bid') ? ['去标书初审', '/bid']
-    : auth.can('use.meeting') ? ['去会议纪要', '/meeting'] : ['去翻译', '/translate'])
+const emptyAction = computed(() => {
+  const path = homeFor(auth.can)
+  return [`去${homeLabels[path]}`, path] as const
+})
 const items = ref<HistoryItem[]>([])
 const total = ref(0)
 const page = ref(1)

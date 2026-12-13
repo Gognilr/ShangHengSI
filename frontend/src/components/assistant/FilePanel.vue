@@ -42,9 +42,12 @@ const certain = computed(() => findings.value.filter(f => f.check_code !== 'L-IN
 const unverified = computed(() => findings.value.length - certain.value.length)
 const counts = computed(() => ['high','medium','low'].map(level => certain.value.filter(f => f.severity === level).length))
 // 文件抽屉未展开时，交给结果页按需读取；打开时与结果列表共用同一份进行中或已成功的校验。
-watch([() => props.open, loadKey], ([open]) => {
+watch([() => props.open, loadKey], ([open], prev) => {
   if (!open || !['active','awaiting_confirm'].includes(props.session.status)) return
-  if (localError.value) invalidate() // 首次加载失败后重试，让已打开的列表同步刷新
+  if (!prev?.[0] && localError.value) {
+    invalidate() // 首次加载失败后重新打开抽屉时重置错误，由递增后的 loadKey 统一触发重读
+    return
+  }
   void loadLocal().catch(() => { /* 错误由抽屉单独展示 */ })
 }, { immediate: true })
 const now = ref(Date.now()), parsingStart = ref(Date.now())

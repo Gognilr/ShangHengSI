@@ -54,7 +54,7 @@ async function exportTable() {
   exporting.value = true
   try {
     const { blob, filename } = await assistantApi.diffExport(props.session.id, props.diff.file_id)
-    if (await saveBlob(blob, filename) === 'downloaded') ElMessage.success('对照表已下载')
+    if (await saveBlob(blob, filename) === 'downloaded') ElMessage.info('对照表已发起下载，请在下载记录中确认。')
   } catch (e) { ElMessage.error(e instanceof ApiError ? e.message : '导出失败，请稍后重试') }
   finally { exporting.value = false }
 }
@@ -68,7 +68,7 @@ async function exportTable() {
       <button v-if="askTab" type="button" class="tab" @click="emit('askTab')">追问</button>
       <el-button v-if="diff && main.length" class="export" title="仅导出与上一稿的变化" link type="primary" size="small" :disabled="exporting" @click="exportTable"><Download :size="14" :stroke-width="1.75" />{{ exporting ? '正在生成…' : '导出对照表' }}</el-button>
     </div>
-    <p v-if="loading" class="loading si-wait" role="status"><GitCompareArrows :size="15" :stroke-width="1.75" /><span>正在本机比对两稿</span><span class="num">· {{ seconds }} 秒</span></p>
+    <p v-if="loading" class="loading si-wait" role="status"><GitCompareArrows :size="15" :stroke-width="1.75" /><span>正在公司内网比对两稿</span><span class="num">· {{ seconds }} 秒</span></p>
     <SiNotice v-else-if="error" type="error" :closable="false" :title="error" class="alert" />
     <div v-else-if="diff" class="zone">
       <ReturnCheck :session="session" :diff="diff" @locate="emit('locate', $event)" />
@@ -113,7 +113,7 @@ async function exportTable() {
           </li>
         </ul>
       </section>
-      <p class="foot hint">本机对比 · 会话留痕判断仅覆盖正文和表格</p>
+      <p class="foot hint">公司内网对比 · 会话留痕判断仅覆盖正文和表格</p>
     </div>
   </aside>
 </template>

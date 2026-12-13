@@ -129,11 +129,20 @@ watch([() => props.modelValue, () => props.runId, () => props.fileSeq, () => pro
 onBeforeUnmount(() => { version++ })
 async function recheck(id: string) {
   if (!text.value.trim() || busy.value) return
+  const hadPrevious = Object.hasOwn(manual.value, id)
+  const previousValue = manual.value[id]
   manual.value[id] = text.value.trim()
   editor.value = ''
   const epoch = version + 1
   await refresh()
-  if (epoch !== version || !preview.value?.items.find(i => i.finding_id === id)?.applicable) return
+  if (epoch !== version) return
+  if (!preview.value) {
+    // 复检失败时回滚本次手工覆盖，避免弹窗清掉卡片后持续带着坏输入卡死重试。
+    if (hadPrevious && previousValue !== undefined) manual.value[id] = previousValue
+    else delete manual.value[id]
+    return
+  }
+  if (!preview.value.items.find(i => i.finding_id === id)?.applicable) return
   notice.value = { type: 'info', title: '本次工作稿的文字已通过复检。关闭窗口后需重新核对人工调整。' }
 }
 async function save(partial = false) {

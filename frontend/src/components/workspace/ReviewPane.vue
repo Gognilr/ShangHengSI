@@ -131,7 +131,7 @@ watch(() => candidates.value.map(f => `${f.id}:${f.prev_file_id ?? ''}`).join(',
     mainId.value = picked.value.includes(preferred) ? preferred : picked.value[0] ?? ''
   }
 }, { immediate: true })
-const diffLoader = (fid: string, prev: string) => loadDiff(props.session.id, fid, prev)
+const diffLoader = (fid: string, prev: string) => loadDiff(props.session.id, fid, prev, props.session.material_version, auth.user?.id ?? '')
 const router = useRouter()
 // 审核范围（V35-D-03）：主文件有上一稿时可以只审变化
 const scope = ref<'full' | 'delta'>('full')

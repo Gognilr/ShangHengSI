@@ -1,11 +1,21 @@
 import { assistantApi, type DiffChange, type DiffResult, type DiffType } from '@/api/assistant'
 
-/** 多稿对比（V35-D-02）：对比结果本机现算、不存；同一会话、同一对稿只取一次，改了稿次关系换键重取。 */
+/** 多稿对比（V35-D-02）：对比结果内网现算、不存；按账号隔离并限制缓存容量，换账号立即清空。 */
+const MAX_CACHE = 24
 const cache = new Map<string, Promise<DiffResult>>()
-export function loadDiff(sessionId: string, fileId: string, prevId: string | null | undefined, version?: number): Promise<DiffResult> {
-  const key = `${sessionId}:${fileId}:${version ?? ''}:${prevId ?? ''}`
+let cachedOwner = ''
+export function loadDiff(sessionId: string, fileId: string, prevId: string | null | undefined, version?: number, ownerId = ''): Promise<DiffResult> {
+  if (ownerId !== cachedOwner) {
+    cache.clear()
+    cachedOwner = ownerId
+  }
+  const key = `${ownerId}:${sessionId}:${fileId}:${version ?? ''}:${prevId ?? ''}`
   let promise = cache.get(key)
   if (!promise) {
+    if (cache.size >= MAX_CACHE) {
+      const oldest = cache.keys().next().value
+      if (oldest !== undefined) cache.delete(oldest)
+    }
     promise = assistantApi.diff(sessionId, fileId)
     cache.set(key, promise)
     promise.catch(() => cache.delete(key))

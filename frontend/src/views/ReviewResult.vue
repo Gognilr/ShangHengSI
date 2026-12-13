@@ -163,7 +163,7 @@ const findings = computed<Finding[]>(() => (run.value?.findings ?? []).filter(f 
 const carry = ref<CarryFilter>('')
 const numberFor = computed(() => findingNumbers(run.value?.findings ?? []))
 const noOf = (id: string) => numberFor.value(id)
-const annotations = computed<CanvasAnnotation[]>(() => findings.value.filter(f => f.locs.length && matchesCarry(f, carry.value))
+const annotations = computed<CanvasAnnotation[]>(() => findings.value.filter(f => f.locs.length && matchesCarry(f, carry.value) && f.carry !== 'resolved')
   .flatMap(f => [...new Set(f.locs)].map(loc => ({ id: f.id, no: noOf(f.id), severity: f.severity, loc, excerpt: f.quote_excerpt, title: f.title }))))
 const localLocs = computed(() => localOnly.value || zone.value === 'local' ? localItems.value.flatMap(l => l.locs) : [])
 

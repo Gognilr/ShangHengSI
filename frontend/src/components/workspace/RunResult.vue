@@ -229,7 +229,7 @@ const diffFile = computed(() => {
   const fromMain = main ? latest(main) : undefined
   return fromMain?.prev_file_id ? fromMain : files.find(f => f.prev_file_id && !next.has(f.id))
 })
-const diffLoader = (fid: string, prev: string) => loadDiff(props.session.id, fid, prev, props.session.material_version)
+const diffLoader = (fid: string, prev: string) => loadDiff(props.session.id, fid, prev, props.session.material_version, auth.user?.id ?? '')
 const diff = ref<DiffResult | null>(null)
 const diffLoading = ref(false), diffError = ref('')
 const railTab = ref<'findings' | 'diff'>('findings')
