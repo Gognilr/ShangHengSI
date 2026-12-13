@@ -570,7 +570,14 @@ def _receipt(db, task, model_label, file_ids):
     files = list(db.scalars(select(TaskFile).where(TaskFile.task_id == task.id)))
     if file_ids is not None:
         files = [f for f in files if str(f.id) in {str(fid) for fid in file_ids}]
-    not_sent = dict(images=0, comments=0, headers_footers=0, hidden_sheets=0)
+    # V39Q-31 时期的 DOCX 解析曾过滤掉未审提示。仅给本轮所选文件补计，
+    # 只查分区与文件 ID，不读取正文或回写旧文件、旧回执。
+    missing_warning = [f.id for f in files if f.ext == "docx" and WARN_HEADER_FOOTER not in (f.warnings or [])]
+    legacy_sides = db.scalar(select(func.count(func.distinct(DocNode.file_id))).where(
+        DocNode.task_id == task.id, DocNode.file_id.in_(missing_warning),
+        DocNode.part.in_(("header", "footer")),
+    )) if missing_warning else 0
+    not_sent = dict(images=0, comments=0, headers_footers=legacy_sides, hidden_sheets=0)
     for file in files:
         # V31Q-57：无精确数量的旧警告按含该类内容的文件计数，不猜对象数量。
         warnings = file.warnings or []

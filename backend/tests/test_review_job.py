@@ -288,6 +288,47 @@ def test_docx_stories_stay_local_even_with_legacy_redacted_text(db_sessionmaker,
         assert service.run_detail(db, stored).findings[0].locs == ["F1-FT1"]
 
 
+def test_receipt_docx_stories_selected_files(db_sessionmaker, owner, ready_task):
+    """V31Q-57 按含侧区的文件计数；覆盖当前解析与旧解析缺警告的同一组样本。"""
+    import io
+
+    from docx import Document
+
+    from app.db.models import TaskFile
+    from app.parsing.docx import WARN_HEADER_FOOTER
+
+    def sample(seq):
+        doc = Document()
+        doc.add_paragraph(f"虚构材料{seq}")
+        doc.add_table(rows=1, cols=1).cell(0, 0).text = "页眉页脚仅为本格文字"
+        if seq == 1:
+            doc.sections[0].header.paragraphs[0].text = "合成页眉"
+        if seq <= 2:
+            doc.sections[0].footer.paragraphs[0].text = "合成页脚"
+        output = io.BytesIO()
+        doc.save(output)
+        return f"虚构材料{seq}.docx", output.getvalue()
+
+    task = ready_task(owner, files=[sample(i) for i in (1, 2, 3)])
+    with db_sessionmaker() as db:
+        current = db.get(Task, task.id)
+        files = list(db.scalars(select(TaskFile).where(TaskFile.task_id == task.id).order_by(TaskFile.seq)))
+        both, footer, body = (str(f.id) for f in files)
+        assert [WARN_HEADER_FOOTER in (f.warnings or []) for f in files] == [True, True, False]
+
+        def counts():
+            return [service._receipt(db, current, "mock", ids)["not_sent"]["headers_footers"]
+                    for ids in (None, [], [body], [both], [footer], [footer, body], [both, footer])]
+
+        expected = [2, 0, 0, 1, 1, 1, 2]
+        assert counts() == expected
+        for file in files[:2]:
+            file.warnings = [w for w in file.warnings if w != WARN_HEADER_FOOTER]
+            db.flush()
+            assert counts() == expected  # 新旧混合、全旧均不得漏报或重复计数
+            assert WARN_HEADER_FOOTER not in file.warnings
+
+
 def test_high_count_and_partial(db_sessionmaker, owner, ready_task, llm):
     task = ready_task(owner)
 
