@@ -204,6 +204,29 @@ export const assistantApi = {
   retry: (id: string, mid: number) => http.post<{ user: Message; assistant: Message }>(`${base}/${id}/messages/${mid}/retry`),
   download: (id: string, mid: number, format: 'docx' | 'xlsx', variant = 'translation') => http.getDownload(`${base}/${id}/messages/${mid}/export?format=${format}&variant=${variant}`),
 }
+
+// 仅用于连续、可见的同一会话轮询。返回 null 表示当前页需以全量响应校准。
+export async function pollLongReply(id: string, template: 'minutes' | 'translate', history: Message[]): Promise<Message[] | null> {
+  const last = history.at(-1)
+  const pending = (status: string) => status === 'queued' || status === 'streaming'
+  if (!last || last.template !== template || last.role !== 'assistant' || !pending(last.status)
+      || history.some(m => m !== last && pending(m.status))) return null
+
+  if (template === 'minutes') {
+    // 服务端的 offset 是还原后的 Unicode 字符数，不是 JS 的 UTF-16 长度。
+    const offset = Array.from(last.content).length
+    const delta = await assistantApi.delta(id, last.id, offset)
+    if (!pending(delta.status) || delta.offset !== offset + Array.from(delta.text_from_offset).length) return null
+    return [...history.slice(0, -1), { ...last, status: delta.status, error: delta.error,
+      content: last.content + delta.text_from_offset }]
+  }
+  // 译文段落映射和进度不在文字增量里，按消息游标只取当前一条，整条替换而非拼接。
+  const { items } = await assistantApi.messages(id, last.id - 1)
+  const item = items[0]
+  if (items.length !== 1 || item.id !== last.id || item.role !== last.role || item.template !== template
+      || !pending(item.status)) return null
+  return [...history.slice(0, -1), item]
+}
 /** 确认组件复用审核的只读展示类型；不调用审核任务接口。 */
 export function confirmationTask(session: Session): TaskDetail {
   return { ...session, status: 'awaiting_confirm', user_note: null, latest_run: null, queue_position: null,

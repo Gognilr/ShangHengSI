@@ -9,7 +9,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { ElMessageBox } from 'element-plus'
 import { ArrowLeft, ChevronRight, Ellipsis, Mic, Sparkles, UploadCloud } from '@lucide/vue'
-import { assistantApi, confirmationTask, type Message, type Session, type SessionItem } from '@/api/assistant'
+import { assistantApi, confirmationTask, pollLongReply, type Message, type Session, type SessionItem } from '@/api/assistant'
 import { modelsApi, type AvailableModel } from '@/api/models'
 import { platform } from '@/platform'
 import { ApiError } from '@/api/http'
@@ -64,15 +64,23 @@ function failure(e: unknown) { return e instanceof ApiError ? (e.status === 404 
 async function loadRecent() {
   try { const page = await assistantApi.list(1, '', 'meeting'); recent.value = page.items.filter(i => i.file_count > 0).slice(0, 5); asrEnabled.value = page.asr_enabled } catch (e) { error.value = failure(e) }
 }
-async function load() {
-  const current = ++version
+async function load(poll = false) {
+  const current = ++version, selected = id.value
+  const previous = poll && !error.value && generating.value && session.value?.id === selected ? session.value : null
   clearTimeout(timer); error.value = ''; missing.value = false
   if (!id.value) { session.value = null; messages.value = []; await loadRecent(); return }
   loading.value = !session.value
   try {
-    const [detail, list] = await Promise.all([assistantApi.get(id.value), assistantApi.messages(id.value)])
+    const [detail, incremental] = await Promise.all([
+      assistantApi.get(selected),
+      previous ? pollLongReply(selected, 'minutes', messages.value) : assistantApi.messages(selected).then(r => r.items),
+    ])
     if (current !== version) return
-    session.value = detail; messages.value = list.items; asrEnabled.value = detail.asr_enabled
+    // 完成、换稿、停止、断线再连和从后台返回都以服务端完整消息为准。
+    const list = !incremental || (previous && previous.material_version !== detail.material_version)
+      ? (await assistantApi.messages(selected)).items : incremental
+    if (current !== version) return
+    session.value = detail; messages.value = list; asrEnabled.value = detail.asr_enabled
   } catch (e) {
     // 不存在、已删除或不是本人的：整页显示“页面不存在”（V33-B-03）
     if (current === version) { if (e instanceof ApiError && e.status === 404) missing.value = true; else error.value = failure(e) }
@@ -84,10 +92,10 @@ function schedule() {
   clearTimeout(timer)
   const media = audio.value?.media
   const waiting = session.value?.status === 'parsing' || (media && !['done', 'failed'].includes(media.stage))
-  if (!document.hidden && (waiting || generating.value)) timer = setTimeout(load, generating.value ? 1000 : 3000)
+  if (!document.hidden && (waiting || generating.value)) timer = setTimeout(() => void load(true), generating.value ? 1000 : 3000)
 }
 watch(id, () => { session.value = null; outboundBlocked.value = false; view.value = 'tools'; void load() }, { immediate: true })
-function visibility() { if (!document.hidden) void load() }
+function visibility() { if (document.hidden) clearTimeout(timer); else void load() }
 document.addEventListener('visibilitychange', visibility)
 onBeforeUnmount(() => { clearTimeout(timer); ++version; document.removeEventListener('visibilitychange', visibility) })
 

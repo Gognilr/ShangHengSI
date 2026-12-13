@@ -9,7 +9,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { ElMessageBox } from 'element-plus'
 import { ArrowLeft, ChevronRight, Ellipsis, Languages, Lock, Sparkles, UploadCloud } from '@lucide/vue'
-import { assistantApi, confirmationTask, type Message, type Session, type SessionItem, type TranslationEngine } from '@/api/assistant'
+import { assistantApi, confirmationTask, pollLongReply, type Message, type Session, type SessionItem, type TranslationEngine } from '@/api/assistant'
 import { modelsApi, type AvailableModel } from '@/api/models'
 import { ApiError } from '@/api/http'
 import NotFound from '@/views/NotFound.vue'
@@ -54,15 +54,23 @@ const step = computed(() => !file.value ? 'empty' : session.value?.status === 'p
 
 const recentRows = computed<TimelineItem[]>(() => recent.value.map(item => ({ key: item.id, title: item.title, sub: item.translation_engine === 'cloud' ? '云端翻译' : item.translation_engine === 'local' ? '本机翻译' : '', trip: rowTrip(item), time: item.last_activity_at, mod: 'trans' as const })))
 function failure(e: unknown) { return e instanceof ApiError ? (e.status === 404 ? '翻译记录不存在或已被删除' : e.message) : '加载失败，请刷新页面后重试' }
-async function load() {
-  const current = ++version
+async function load(poll = false) {
+  const current = ++version, selected = id.value
+  const previous = poll && !error.value && running.value && session.value?.id === selected ? session.value : null
   clearTimeout(timer); error.value = ''; missing.value = false
   if (!id.value) { session.value = null; messages.value = []; try { const list = await assistantApi.list(1, '', 'translate'); recent.value = list.items; mtAvailable.value = list.mt_enabled; if (!enginePicked) { engine.value = list.mt_enabled || !canCloud.value ? 'local' : 'cloud'; enginePicked = true } } catch (e) { error.value = failure(e) } return }
   loading.value = !session.value
   try {
-    const [detail, list] = await Promise.all([assistantApi.get(id.value), assistantApi.messages(id.value)])
+    const [detail, incremental] = await Promise.all([
+      assistantApi.get(selected),
+      previous ? pollLongReply(selected, 'translate', messages.value) : assistantApi.messages(selected).then(r => r.items),
+    ])
     if (current !== version) return
-    session.value = detail; messages.value = list.items
+    // 完成、换稿、停止、断线再连和从后台返回都以服务端完整消息为准。
+    const list = !incremental || (previous && previous.material_version !== detail.material_version)
+      ? (await assistantApi.messages(selected)).items : incremental
+    if (current !== version) return
+    session.value = detail; messages.value = list
     if (!enginePicked) {
       const selected = detail.translation_engine ?? queryEngine()
       engine.value = selected === 'cloud' && !canCloud.value ? '' : selected ?? ''
@@ -76,10 +84,10 @@ async function load() {
 }
 function schedule() {
   clearTimeout(timer)
-  if (!document.hidden && (session.value?.status === 'parsing' || running.value)) timer = setTimeout(load, running.value ? 1000 : 2000)
+  if (!document.hidden && (session.value?.status === 'parsing' || running.value)) timer = setTimeout(() => void load(true), running.value ? 1000 : 2000)
 }
 watch(id, () => { session.value = null; messages.value = []; confirmOpen.value = false; autoOpened = false; enginePicked = false; void load() }, { immediate: true })
-function visibility() { if (!document.hidden) void load() }
+function visibility() { if (document.hidden) clearTimeout(timer); else void load() }
 document.addEventListener('visibilitychange', visibility)
 onBeforeUnmount(() => { clearTimeout(timer); ++version; document.removeEventListener('visibilitychange', visibility) })
 
