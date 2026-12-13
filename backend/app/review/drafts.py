@@ -419,7 +419,20 @@ def _before_text(node):
     return getattr(node, 'text_before', getattr(node, 'before', None))
 
 
-def _compare_part(old, new, *, mode, literal, compact_numbering):
+def _ambiguous_sources(old_keys, new_keys, aligned):
+    """同文数量变化时，排版配对不能证明哪一处幸存。全删且无配对候选的仍属删除。"""
+    old_count, new_count = Counter(old_keys), Counter(new_keys)
+    uncertain = set()
+    for i, j in aligned:
+        source, target = old_keys[i], new_keys[j]
+        if ((old_count[source] > 1 and old_count[source] != new_count[source])
+                or (new_count[target] > 1 and new_count[target] != old_count[target])):
+            uncertain.add(source)
+    # 包含对齐时标为删除的同文旧段，避免上轮意见被误作已删除。
+    return [i for i, key in enumerate(old_keys) if key in uncertain]
+
+
+def _compare_part(old, new, *, mode, literal, compact_numbering, check_repeats):
     deleted_revisions = [n for n in new if not n.text and _before_text(n)]
     old, new = [n for n in old if n.text], [n for n in new if n.text]
     old_keys, new_keys = [_alignment_key(n) for n in old], [_alignment_key(n) for n in new]
@@ -456,7 +469,8 @@ def _compare_part(old, new, *, mode, literal, compact_numbering):
     def node_trace(p, n):
         return _Trace(p, n.text, _before_text(n), mode, literal=literal)
 
-    for i, j in [*pairs, *moves.items()]:
+    aligned = [*pairs, *moves.items()]
+    for i, j in aligned:
         p, n = old[i], new[j]
         visibility = _visibility(p, n)
         change = {'type': 'mod', 'loc': n.loc, 'prev_loc': p.loc, 'clause': new_labels[j], 'order': j, 'old_index': i}
@@ -505,8 +519,11 @@ def _compare_part(old, new, *, mode, literal, compact_numbering):
     if compact_numbering:
         changes = _numbering_runs(changes, old_no, new_no, set(added) - moved)
     changes.sort(key=lambda c: c['order'])
-    loc_map = {old[i].loc: new[j].loc for i, j in [*pairs, *moves.items()]}
-    return changes, loc_map
+    loc_map = {old[i].loc: new[j].loc for i, j in aligned}
+    uncertain = [old[i].loc for i in _ambiguous_sources(old_keys, new_keys, aligned)] if check_repeats else []
+    for loc in uncertain:
+        loc_map.pop(loc, None)
+    return changes, loc_map, uncertain
 
 
 def compare(old: list, new: list, *, mode: str = 'exact', with_map: bool = False, literal: bool = False,
@@ -514,16 +531,20 @@ def compare(old: list, new: list, *, mode: str = 'exact', with_map: bool = False
     """old / new：上一稿、本稿的正文节点（loc、text、before、kind、clause_no、page、has_revision）。
     mode：exact（本稿有“拒绝修订”文字）/ flag（旧版本解析，按节点修订标记）/ none（非 Word，不判断留痕）。
     with_map：另返回 map {上一稿位置: 本稿位置}（未变、修改、位置调整的段落），供增量复审换算位置（D-03）。
+    非临时对比另列 ambiguous_locs：重复段落数量变化且配对不确定的旧位置，不能视为删除。
     literal：一次性合同对比按原始字符高亮。
     compact_numbering：对比栏合并顺延。增量复审仍逐处取变化位置。"""
     started = time.perf_counter()
-    changes, loc_map = [], {}
+    changes, loc_map, ambiguous_locs = [], {}, []
     parts = COMPARE_PARTS if include_regions else ('body',)
     for part in parts:
         a, b = ([n for n in nodes if getattr(n, 'part', 'body') == part] for nodes in (old, new))
         # 会话历史只存了正文的拒绝修订文字；即时比两份 Word 可以判断所有分区。
-        c, mapping = _compare_part(a, b, mode=mode if part == 'body' or literal else 'none', literal=literal,
-                                   compact_numbering=compact_numbering)
+        c, mapping, uncertain = _compare_part(
+            a, b, mode=mode if part == 'body' or literal else 'none', literal=literal,
+            compact_numbering=compact_numbering, check_repeats=with_map and not literal and part == 'body',
+        )
+        ambiguous_locs.extend(uncertain)
         if c and not any(n.text for n in b):
             next_nodes = [n for n in new if n.text and getattr(n, 'part', 'body') in parts[parts.index(part) + 1:]]
             prev_nodes = [n for n in new if n.text and getattr(n, 'part', 'body') in parts[:parts.index(part)]]
@@ -561,6 +582,8 @@ def compare(old: list, new: list, *, mode: str = 'exact', with_map: bool = False
     out = {'changes': changes, 'summary': summary, 'elapsed_ms': round((time.perf_counter() - started) * 1000)}
     if with_map:
         out['map'] = loc_map
+        if not literal:
+            out['ambiguous_locs'] = ambiguous_locs
     return out
 
 

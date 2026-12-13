@@ -151,6 +151,9 @@ def test_v395_b01_alignment_boundaries():
     assert repeated["summary"]["del"] == 1
     print("B01-D02 ambiguous=1 mapped_deleted=", int(repeated["map"].get("F1-P1") == "F2-P1"))
 
+    assert not repeated["map"]
+    assert set(repeated["ambiguous_locs"]) == {"F1-P1", "F1-P2"}
+
     # D03、05：改写和转表应至少保留两侧变更，不把“看见增删”当作“找到了原条款”。
     for case, revised, target in [
         ("D03", _word_nodes(2, ["所有费用改为分批预付，交接手续均以签收记录为准。"]), "F2-P1"),
@@ -159,6 +162,7 @@ def test_v395_b01_alignment_boundaries():
         diff = compare(_word_nodes(1, [payment]), revised, with_map=True)
         assert {c["prev_loc"] for c in diff["changes"] if c["prev_loc"]} == {"F1-P1"}
         assert {c["loc"] for c in diff["changes"] if c["loc"]} == {target}
+        assert not diff["map"] and not diff["ambiguous_locs"]
         print("B01-" + case, "paired=", int(diff["map"].get("F1-P1") == target))
 
     # D04 编号顺延两处已有独立样本。D06 原句虽在，新加例外不能漏报。
@@ -166,3 +170,18 @@ def test_v395_b01_alignment_boundaries():
     result = compare(_word_nodes(1, [payment]), _word_nodes(2, [payment, exception]), with_map=True)
     assert result["map"]["F1-P1"] == "F2-P1"
     assert [(c["type"], c["loc"]) for c in result["changes"]] == [("add", "F2-P2")]
+
+
+def test_v395_b02_repeat_count_is_not_a_position():
+    p = "验收合格后支付尾款。"
+    old = _word_nodes(1, [p, p, "保密期为三年。", "质保期为十年。", "签订后30天内交货。"])
+    new = _word_nodes(2, [p, "保密期为三年。", "签订后60天内交货。"])
+    result = compare(old, new, with_map=True)
+    assert result["map"] == {"F1-P3": "F2-P2", "F1-P5": "F2-P3"}
+    assert set(result["ambiguous_locs"]) == {"F1-P1", "F1-P2"}
+    assert any(c["type"] == "del" and c["prev_loc"] == "F1-P4" for c in result["changes"])
+    # 反向从一句变两句同样不能认定旧句对应哪一句；完全相同的两稿不受影响。
+    reverse = compare(new, old, with_map=True)
+    assert "F2-P1" not in reverse["map"] and reverse["ambiguous_locs"] == ["F2-P1"]
+    same = compare(old, old, with_map=True)
+    assert not same["ambiguous_locs"] and len(same["map"]) == 5

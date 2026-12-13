@@ -159,6 +159,9 @@ def plan(db: Session, task: Task, file: TaskFile, *, stance: str | None = None,
     if old is None or new is None:
         return _unavailable("原文已按保留期清理，不能对比")
     result = drafts.compare(old, new, mode=drafts._mode(file), with_map=True)
+    if result["ambiguous_locs"]:
+        # 显示用的对齐不能决定哪一段被删；既不能沿用上轮定位，也不能给模型发送推测的删除条款。
+        return _unavailable("重复段落数量有变化，无法确定对应位置，请核对原文并全文审核")
     chains = drafts.chain_info(files)
     out = DeltaPlan(available=True, base_run=base, file=file, prev=prev, no=chains.get(file.id, (2,))[0],
                     prev_no=chains.get(prev.id, (1,))[0], summary=result["summary"])

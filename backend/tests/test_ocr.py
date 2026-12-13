@@ -95,3 +95,10 @@ def test_v395_b01_ocr_contract_fields():
     text = key("".join(line.text for line in lines))
     missed = [i for i, value in enumerate(fields, 1) if key(value) not in text]
     print("B01-O01 fields=12 unmatched=", missed)
+    # 仅观察原始 OCR 的比例单位类别，不打印字段或推断正确单位；原有 11 项不得回退。
+    rate = key(fields[9])
+    assert rate.endswith("‰")
+    unit = ("per_mille" if rate in text else "percent" if rate[:-1] + "%" in text
+            else "number_only_or_other" if rate[:-1] in text else "not_located")
+    print("B02-O01 unit_candidate=", unit)
+    assert set(missed) <= {10}

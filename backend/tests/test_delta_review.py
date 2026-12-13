@@ -229,3 +229,42 @@ def test_delta_review_three_drafts(files_dir, session_client, db_sessionmaker, m
         assert db.scalar(select(ReviewRun.scope).where(ReviewRun.id == uuid.UUID(second))) == "delta"
         assert db.scalar(select(Finding.prev_finding_id).where(Finding.run_id == uuid.UUID(second),
                                                                Finding.carry == "unchanged")) is not None
+
+
+def test_v395_b02_ambiguous_prior_does_not_become_deleted_or_unchanged(
+        files_dir, session_client, db_sessionmaker, model, monkeypatch, tmp_path):
+    """D02：上一轮意见对应两段同文之一，删掉一段不代表原意见的位置已确定。"""
+    from tests import test_drafts
+
+    c, h, _ = session_client
+    sid = create(c, h)["id"]
+    original = test_drafts.DRAFTS / NAMES[0]
+    doc = Document(io.BytesIO(original.read_bytes()))
+    payment = next(p for p in doc.paragraphs if p.text.startswith("付款方式"))
+    payment.insert_paragraph_before(payment.text, style=payment.style)
+    doc.save(tmp_path / NAMES[0])
+    (tmp_path / NAMES[1]).write_bytes(original.read_bytes())
+    monkeypatch.setattr(test_drafts, "DRAFTS", tmp_path)
+    _upload(c, h, sid, NAMES[0])
+    parse(db_sessionmaker, sid)
+    _confirm(c, h, sid)
+    first, _ = _run(c, h, db_sessionmaker, sid)
+    before = c.get(f"{API_PREFIX}/runs/{first}").json()["findings"]
+    assert any(f["title"] == "付款期限过长" and f["locs"] for f in before)
+    one = c.get(f"{BASE}/{sid}").json()["files"][0]
+    _upload(c, h, sid, NAMES[1], draft_of=one["id"])
+    parse(db_sessionmaker, sid)
+    _confirm(c, h, sid, our=False)
+    fid = c.get(f"{BASE}/{sid}").json()["files"][-1]["id"]
+    q = {"stance": "purchase", "file_ids": [fid], "main_file_id": fid}
+    calls = len(model)
+    preview = c.get(f"{BASE}/{sid}/outbound", params={**q, "mode": "review", "scope": "delta"}).json()
+    assert not preview["delta"]["available"] and "重复" in preview["delta"]["reason"]
+    assert preview["chars"] == 0 and not preview["text"]
+    refused = c.post(f"{BASE}/{sid}/runs", headers=h, json={**q, "source": "incoming", "scope": "delta"})
+    assert refused.status_code == 409 and refused.json()["code"] == "DELTA_UNAVAILABLE"
+    assert len(model) == calls
+    assert c.get(f"{API_PREFIX}/runs/{first}/report").status_code == 200
+    assert c.get(f"{API_PREFIX}/runs/{first}").json()["findings"] == before
+    second, calls_full = _run(c, h, db_sessionmaker, sid, **{k: q[k] for k in ("file_ids", "main_file_id")})
+    assert calls_full and c.get(f"{API_PREFIX}/runs/{second}").json()["scope"] == "full"
