@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, shallowRef, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
 import type { InvoicePrint } from './useInvoicePrint'
 import type { InvoiceFace } from './faces'
@@ -11,9 +11,43 @@ const props = defineProps<{
   sheet?: PrintSheet<InvoiceFace>
   face?: InvoiceFace
   activeFaceKey?: string
+  editable?: boolean
   index: number
   reading: boolean
 }>()
+
+const emit = defineEmits<{
+  move: [key: string, dx: number, dy: number]
+  select: [key: string]
+}>()
+
+const root = ref<HTMLElement>()
+const visible = ref(false)
+let observer: IntersectionObserver | undefined
+onMounted(() => {
+  observer = new IntersectionObserver(entries => {
+    visible.value = entries.some(entry => entry.isIntersecting)
+  }, { rootMargin: '150px' })
+  observer.observe(root.value!)
+})
+onUnmounted(() => observer?.disconnect())
+
+let drag: { x: number; y: number; key: string; pointer: number } | undefined
+function start(event: PointerEvent, key: string) {
+  if (!props.editable || event.button !== 0) return
+  const target = event.currentTarget as HTMLElement
+  target.setPointerCapture(event.pointerId)
+  drag = { x: event.clientX, y: event.clientY, key, pointer: event.pointerId }
+  emit('select', key)
+}
+function end(event: PointerEvent) {
+  if (!drag || drag.pointer !== event.pointerId || !props.sheet || !props.editable) return
+  const box = (event.currentTarget as HTMLElement).parentElement!.getBoundingClientRect()
+  const { paperWidthMm, paperHeightMm } = props.sheet.layout
+  emit('move', drag.key, (event.clientX - drag.x) / box.width * paperWidthMm,
+    (event.clientY - drag.y) / box.height * paperHeightMm)
+  drag = undefined
+}
 
 const url = shallowRef<string | null>(null)
 const pending = shallowRef(false)
@@ -25,7 +59,7 @@ const paperRatio = computed(() => {
 })
 const slots = computed(() => {
   const sheet = props.sheet
-  if (!sheet || sheet.placements.length < 2) return []
+  if (!sheet || !props.editable) return []
   const { paperWidthMm, paperHeightMm } = sheet.layout
   return sheet.placements.map((face, index) => {
     const slot = sheet.slots[index]
@@ -41,7 +75,7 @@ const slots = computed(() => {
   })
 })
 
-watch(() => [props.sheet, props.face] as const,
+watch(() => [props.sheet, props.face, visible.value] as const,
   async ([sheet, face], _previous, onCleanup) => {
     const engine = props.engine
     const controller = new AbortController()
@@ -54,7 +88,7 @@ watch(() => [props.sheet, props.face] as const,
     pending.value = false
     error.value = ''
     const item = sheet ? { sheet } : face ? { face } : null
-    if (!item) return
+    if (!item || !visible.value) return
     pending.value = true
     try {
       const preview = await engine.preview(item, controller.signal)
@@ -75,7 +109,7 @@ watch(() => [props.sheet, props.face] as const,
 </script>
 
 <template>
-  <div class="invoice-print-preview" :style="{ '--paper-ratio': paperRatio }">
+  <div ref="root" class="invoice-print-preview" :style="{ '--paper-ratio': paperRatio }">
     <div class="sheet" :class="{ ready: url }" :aria-busy="reading || pending">
       <img v-if="url" :src="url" :alt="`${face ? '原页预览' : '排版预览'}，第 ${index + 1} 页`" />
       <SiNotice v-else-if="error" type="error" title="无法显示排版预览" :description="error" />
@@ -83,6 +117,7 @@ watch(() => [props.sheet, props.face] as const,
       <p v-else>暂无可预览的页面。</p>
       <template v-if="url">
         <span v-for="(slot, position) in slots" :key="position" aria-hidden="true" class="slot-marker"
+          @pointerdown="start($event, slot.key)" @pointerup="end" @pointercancel="drag = undefined"
           :class="{ active: slot.key === activeFaceKey }" :style="slot.style" />
       </template>
     </div>
@@ -93,9 +128,8 @@ watch(() => [props.sheet, props.face] as const,
 .invoice-print-preview {
   display: grid;
   place-items: center;
-  height: var(--preview-height, auto);
+  width: 100%;
   box-sizing: content-box;
-  padding: 12px;
   color: var(--si-ink-2);
   background: var(--si-stage);
 }
@@ -114,7 +148,7 @@ watch(() => [props.sheet, props.face] as const,
 }
 .slot-marker {
   position: absolute;
-  pointer-events: none;
+  touch-action: none; cursor: move;
   border: 1px dashed var(--si-ink-3);
   box-sizing: border-box;
 }
@@ -133,7 +167,7 @@ watch(() => [props.sheet, props.face] as const,
   width: 100%;
   height: 100%;
   aspect-ratio: var(--paper-ratio);
-  object-fit: contain;
+  object-fit: contain; pointer-events: none;
   border-radius: inherit;
 }
 </style>

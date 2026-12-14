@@ -30,6 +30,7 @@ const fx = useFx()
 const windowsVersion = ref('')
 const engine = useInvoicePrint()
 const originals = shallowRef<File[]>([])
+const printSources = shallowRef(new Map<string, File>())
 const names = shallowRef(new Map<string, string>())
 const needsExtract = ref(0)
 const readingFiles = ref(false)
@@ -39,6 +40,8 @@ const viewOptions: { value: 'layout' | 'list'; label: string }[] = [
   { value: 'list', label: '发票清单' },
 ]
 const printLocked = ref(false)
+const removed = ref(new Set<string>())
+const printable = computed(() => engine.faces.value.filter(f => !removed.value.has(faceKey(f))))
 const overrides = ref(new Map<string, boolean>())
 const manual = ref(new Map<number, string>())
 const resumed = ref(false)
@@ -52,12 +55,14 @@ function releaseLocal() {
   localSession = new AbortController()
   engine.clear()
   originals.value = []
+  printSources.value = new Map()
   names.value = new Map()
   needsExtract.value = 0
   readingFiles.value = false
   drops.value = []
   dropMore.value = 0
   overrides.value.clear()
+  removed.value.clear()
   manual.value.clear()
   printLocked.value = false
   if (picker.value) picker.value.value = ''
@@ -194,6 +199,7 @@ async function start(list: File[]) {
     if (owner.aborted) return
     replacing.value = hadBatch
     originals.value = list
+    printSources.value = new Map(sources.map(source => [source.id, source.file]))
     names.value = new Map(sources.map(source => [source.id, source.file.name]))
     needsExtract.value = count
     if (!hadBatch) view.value = 'layout'
@@ -274,7 +280,7 @@ function onPaste(e: ClipboardEvent) {
 /* ================= 结果 ================= */
 const rows = computed<InvoiceRow[]>(() => batch.value?.rows ?? [])
 const candidates = computed(() => new Map(rows.value.map(row => [
-  row.seq, resumed.value ? [] : rowCandidates(row, engine.faces.value),
+  row.seq, resumed.value ? [] : rowCandidates(row, printable.value),
 ])))
 const selected = computed(() => {
   const suppressed = new Set<string>()
@@ -285,7 +291,7 @@ const selected = computed(() => {
       for (const face of group) (group === first ? preferred : suppressed).add(faceKey(face))
     }
   }
-  return engine.faces.value.filter(face => {
+  return printable.value.filter(face => {
     const key = faceKey(face)
     return overrides.value.get(key) ?? (replacing.value || preferred.has(key) || !suppressed.has(key))
   })
@@ -314,7 +320,7 @@ function pickOptions(row: InvoiceRow) {
     label: faceLabel(group),
   }))
   const hints = new Set(row.files)
-  return engine.faces.value.map(face => ({
+  return printable.value.map(face => ({
     key: faceKey(face), group: [face], label: faceLabel([face]), hinted: hints.has(names.value.get(face.sourceId) ?? ''),
   })).sort((a, b) => Number(b.hinted) - Number(a.hinted))
 }
@@ -486,8 +492,8 @@ const folder = ref<HTMLElement>()
         <template #actions><el-button :loading="readingFiles" :disabled="clearing" @click="picker?.click()">重新选择原件</el-button></template>
       </SiNotice>
       <InvoiceLayout v-if="originals.length" v-show="view === 'layout'" :visible="view === 'layout'"
-        :engine="engine" :selected="selected" :names="sourceLabels"
-        v-model:locked="printLocked" @select="(face, checked) => overrides.set(faceKey(face), checked)" />
+        :engine="engine" :selected="selected" :names="sourceLabels" :sources="printSources" :rows="resumed || !finished ? [] : rows"
+        v-model:locked="printLocked" @remove="face => removed.add(faceKey(face))" @select="(face, checked) => overrides.set(faceKey(face), checked)" />
       <template v-if="view === 'list'">
         <SiNotice v-if="upload == null && batch?.status === 'failed'" class="note" type="error"
           :title="batch.error || '清单识别失败。可重新生成清单。'" />
