@@ -4,7 +4,7 @@
 
 An AI-assisted first-pass reviewer for business documents (contracts, quotations, orders, inquiries and letters), designed to run inside a company LAN.
 
-**V3.9.5 source candidate, not a release.** [Plan](docs/v395/PLAN.md) · [Verification by task](docs/v395/TASKS.md)
+**V3.9.6 source candidate, not a release.** [Version notes](backend/app/auth/release_notes.json)
 
 The company’s intranet server parses, checks and **redacts documents**. When an external model is used, the gateway rechecks and sends redacted text, not the original files. The server restores names in the results before display. Local retention on Windows determines where originals are kept, not where processing runs.
 
@@ -41,7 +41,16 @@ The sidebar is grouped by task (V3.4: one entry per job):
 | Invoice Organizer | Recognize domestic invoices locally, build the list and lay out printing: jobs are grouped by paper (A4 / voucher) and each group waits for confirmation before continuing; save to PDF or export an Excel list. A Windows desktop client, “Shangheng Invoice”, is also available. Batch contents are held in memory and cleared automatically. |
 | History | All past review tasks and sessions (called "Review history" before V3.2) |
 
-### What’s changing in the V3.9.5 candidate
+### What’s changing in the V3.9.6 candidate
+
+- **Enterprise invoice folder**: Check one invoice without adding it to the list. Checks use synced OA records only. No match does not rule out reimbursement. Windows users with a linked folder can see collection status in My invoices, with risk alerts separate from collection records. The web app shows personal history and does not monitor local folders.
+- **OA settings**: See sync progress, queue status and retries by company. Administrators can select a sample by reimbursement number to check details and attachments without importing data or starting a sync.
+- **Legal texts**: See separate full-text counts for the entire catalogue, laws in force and the current page. Administrators can sync eligible texts in batches and review them before confirming import. Upgrading does not fill gaps automatically.
+- **Windows client**: Enterprise builds can include a default server address for PCs without a custom address. Saved addresses and certificate settings take precedence. The standalone invoice printing tool is unchanged.
+
+### V3.9.5 changes
+
+[Plan](docs/v395/PLAN.md) · [Verification by task](docs/v395/TASKS.md)
 
 - **Review and save**: Check which parts were reviewed, which findings you addressed and which edits can go into a copy. Expand grouped findings without losing their original numbers when filtering. If you export only the edits that can be applied, the rest still need review. Starting a browser download does not confirm a local save.
 - **Returned drafts**: Choose a reference draft and the edits to check. Compare only passages that can be reliably located in the returned draft. Review additions and exceptions separately. Matching text does not establish compliance or mean the whole document was checked.
@@ -186,7 +195,7 @@ The acceptance branch adds a Windows client sharing the Web UI, server-generated
 
 Host operations are optional; signed server upgrades require a separately enabled executor, explicit approval and a Caddy review gate. [O-03](docs/v39/reports/V39-O-03.md) includes a real, disposable Ubuntu VM rehearsal using fictional workloads.
 
-The running server reports its `APP_VERSION` under Settings → Personal → Version updates. Source versions for the [Windows client](desktop/src-tauri/tauri.conf.json) and [standalone invoice printing tool](fapiao-print-master/src-tauri/tauri.conf.json) are 3.9.5 and 3.7.1 respectively. These numbers do not establish which packages are installed. Windows upgrades and file writes on real PCs, live OA integration, extended use on low-memory PCs and user acceptance require separate checks.
+The running server reports its `APP_VERSION` under Settings → Personal → Version updates. Source versions for the [Windows client](desktop/src-tauri/tauri.conf.json) and [standalone invoice printing tool](fapiao-print-master/src-tauri/tauri.conf.json) are 3.9.6 and 3.7.1 respectively. These numbers do not establish which packages are installed. Windows upgrades and file writes on real PCs, live OA integration, extended use on low-memory PCs and user acceptance require separate checks.
 
 ## Documentation
 
