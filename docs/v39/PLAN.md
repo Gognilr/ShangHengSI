@@ -320,3 +320,26 @@ V39-Z 补修：V39Q-26/27 两项代码停点在联调候选 `684992c8` 修复并
 | OPS-U1～U4（后续版本） | 已批准服务器构建的签发暂存、同包公告、预检与一次执行确认 | 2026-12-12 独立云端开发候选，见[工作卡及隔离验收](reports/OPS-U-oneclick.md)。正式启用、Windows 现场及生产恢复验证单列。 |
 | V393-I-QUICK | 企业发票夹 · 单票核验（仅查已同步的 OA 索引，不收录） | 2026-12-13 云端候选通过 Docker、Vue 和 Chromium [专项验收](reports/V393-I-QUICK.md)，Windows 实机、现场数据另验。 |
 | V393-OA | 设置 · 后台同步启停、同址 HTTP 确认与撤回 | 已完成云端候选（2026-12-13，Astra，[隔离回执](reports/V393-OA-SYNC-SETTINGS.md)）；V39Q-11 真实现场另验。 |
+| V396-P01 | 发票打印单机版收尾（单票改纸型/首帧预览/全部混纸型Tab）、OCR 唯一发行版收敛及商衡客户端发票排版打印模块对齐 | 进行中（2026-12-14，单机版核心融合/XLSX导出/样式1汇总/版权与赞赏码已落盘并通过31项回归；余项交云端继续完成） |
+
+---
+
+#### V396-P01 · 发票打印单机版收尾、OCR 唯一发行版收敛与商衡客户端排版打印对齐
+
+* **前置已完成（已提交至当前任务分支 `work/v396-invoice-print-parity`）**：
+  * 单机版 `fapiao-print-master/` 已完成左侧完整列表与自动分组融合（全选、批量份数、一键 OCR、排序、列表/缩略图视图切换、当前组隔离批量删除与查重去重、同组上移/下移、单张旋转 90°/删除、双击详情弹窗）、主预览区融合（槽位拖拽/缩放/浮动微调工具条、单页/全部多列网格平铺切换、全部模式缩放联动与单击选中/双击切单页）、各分组独立布局记忆（多拼默认开启裁切线）、组级自定义纸张、样式 1 品牌青绿金额汇总、右下角「版权归李芮所有」、关于页作者赞赏二维码（`src/donate-qr.png`）、票据汇总标准 `.xlsx` 导出（Rust `write_binary_file`），31 项无头 Chromium 回归通过。
+* **待完成工作（范围与文件）**：
+  1. **单机版收尾修复（`fapiao-print-master/src/{app.js,group-print.js,layout.js,styles.css}`、`fapiao-print-master/scripts/test-regressions.js`）**：
+     * 修复分组模式下列表单张发票纸张下拉框点不开的 Bug：`app.js` 中 `onListMouseDown` 放行 `select` 和 `.file-group-row`，避免 `e.preventDefault()` 拦截原生下拉菜单（补充真实鼠标 `mousedown` 回归测试）。
+     * 排查并修复自动分组导入或切换分组后首帧右侧预览区偶发空白的问题（检查首帧尺寸/渲染时机与图片加载后重绘）。
+     * 顶部纸型分组栏最前面新增 **「全部」** Tab（如 `全部 35 | A4 纵向 4 | 凭证纸 31`）：选中「全部」时左侧显示本批全部票据，右侧预览区（单页与全部平铺模式）按每张票各自所属纸型的真实宽高比例逐页渲染并在每页标注页码与纸型名称；顶部输出区提示切换到具体纸型组分别打印或另存 PDF，避免混纸型错打纸盒。
+  2. **发行版收敛为仅维护 OCR 版（`frontend/src/views/{Login.vue,Invoice.vue}`、`fapiao-print-master/scripts/build-all.js`）**：
+     * 后续不再出包和维护标准版，统一只提供 **OCR 安装版（`ShanghengInvoice-x64-ocr-setup.exe`）** 与 **OCR 免安装便携版（`ShanghengInvoice-x64-ocr-portable.zip`）**。
+     * Web 登录页（`Login.vue`）下载入口固定挂 **OCR 安装版**；发票管家页（`Invoice.vue`）移除标准安装版与标准便携版入口，主下载按钮改为 **OCR 安装版**，次级下载只保留 **OCR 便携版**。
+     * 同步调整 `fapiao-print-master/scripts/build-all.js`（默认仅构建 OCR 安装版与 OCR 便携版，或明确标记标准版停维）。
+  3. **商衡客户端 / Web 端发票排版打印模块对齐单机版（`frontend/src/views/Invoice.vue`、`frontend/src/components/invoice/` 及配套样式/测试）**：
+     * 参照单机版已定型交互，补齐商衡主系统「发票管家 → 排版打印」中被精简的能力：纸型自动分组（含「全部」混纸型总览 Tab、组级纸张修改含自定义、单票改组）、各分组独立记忆版面布局且底部快捷布局栏常驻可见、多拼默认开启裁切线、列表单张旋转 90°/删除/上移下移/全选/批量份数/当前组隔离批量删除与查重、预览「单页 / 全部（多列网格平铺，单击高亮、双击切单页、缩放联动）」与槽位微调交互、左下角样式 1 品牌青绿金额汇总，以及统一使用当前系统图标与《澄明二版·衡线》CSS 变量（严禁硬编码颜色）。
+* **验收**：
+  * `node fapiao-print-master/scripts/test-regressions.js --groups`、`--papers`、`--workspace` 全部通过；
+  * `npm --prefix frontend run build` 退出码 0，并补充前端浏览器专项回归；
+  * 输出简短报告 `docs/v39/reports/V396-P01-invoice-print-parity.md`，推送到分支 `work/v396-invoice-print-parity` 待用户验收，不直接合并 `main`。

@@ -132,6 +132,10 @@
         </select>
         <button class="btn btn-sm btn-icon" onclick="changeZoom(5)" title="放大 (Ctrl++)" aria-label="放大 (Ctrl++)"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-plus"></use></svg></button>
       </div>
+      <div class="toolbar-group preview-mode-switch" role="group" aria-label="预览模式">
+        <button type="button" class="btn btn-sm active" id="previewModeSingleBtn" aria-pressed="true" onclick="setPreviewViewMode('single')" title="单页预览"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-file-text"></use></svg> 单页</button>
+        <button type="button" class="btn btn-sm" id="previewModeAllBtn" aria-pressed="false" onclick="setPreviewViewMode('all')" title="平铺预览全部页面"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-layout-grid"></use></svg> 全部</button>
+      </div>
     </div>
 
     <div class="preview-wrap" id="previewWrap">
@@ -187,7 +191,7 @@
       <div id="stPages">0 页</div>
       <div id="stLayout">1×1</div>
       <div id="stPaper">A4</div>
-      <div style="margin-left:auto" id="stVersion"></div>
+      <div style="margin-left:auto" class="st-version-wrap"><span class="st-copyright">版权归李芮所有</span><span class="st-sep">·</span><span id="stVersion"></span></div>
     </div>
 
   </footer>
@@ -470,6 +474,11 @@
           <div class="about-row"><span>发行类型</span><span id="prefsEdition">—</span></div>
           <p class="hint">企业版由管理员离线分发。</p>
           <p class="hint">基于发票酱（TicketChan），MIT 许可。<br>Copyright © 2026 TicketChan</p>
+          <div class="about-donate">
+            <div class="about-donate-title">作者赞赏</div>
+            <img class="about-donate-qr" src="donate-qr.png" alt="作者赞赏二维码" loading="lazy">
+            <div class="about-donate-desc">如果觉得好用，欢迎微信扫码赞赏支持</div>
+          </div>
           <p class="hint">PDFium 和 SumatraPDF 的许可及 SumatraPDF 对应源码随包放在 tools 文件夹。</p>
           <details class="license-details"><summary>第三方许可</summary><pre id="upstreamLicense"></pre></details>
           <button class="btn btn-sm" style="margin-top:10px" onclick="exportFileDiagnostics(S.files[_activeFileIdx])"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-file-down"></use></svg> 导出所选票据的诊断</button>
@@ -550,7 +559,7 @@
     <div class="modal-actions">
       <button class="btn" onclick="closeSummaryModal()">取消</button>
       <button class="btn" id="summaryRenameBtn" onclick="toggleSummaryRename()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-pencil"></use></svg> 重命名文件</button>
-      <button class="btn btn-primary" onclick="exportSummaryCsv()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-download"></use></svg> 导出 CSV</button>
+      <button class="btn btn-primary" onclick="exportSummaryExcel()"><svg class="ui-icon" aria-hidden="true" focusable="false"><use href="#ui-download"></use></svg> 导出 Excel</button>
     </div>
   </div>
 </div>

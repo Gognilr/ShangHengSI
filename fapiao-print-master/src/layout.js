@@ -301,22 +301,19 @@ function getRotation(fileObj, slot, settings) {
 // Preview Rendering (HTML/CSS)
 // =====================================================
 
-function renderPage(pageFiles, pi, total, s) {
-  var layout = calculateLayout(s);
-  var wrap = document.getElementById('previewWrap');
-  var scale;
-  if (S.viewZoom === 0) {
-    scale = Math.min((wrap.clientWidth - 40) / layout.pw, (wrap.clientHeight - 40) / layout.ph, 1.2);
-  } else {
-    scale = S.viewZoom / 100;
-  }
+function buildPagePreviewHtml(pageFiles, pi, total, s, options) {
+  options = options || {};
+  var layout = options.layout || calculateLayout(s);
+  var scale = options.scale;
+  var readonly = Boolean(options.readonly);
+  var highlightFile = options.highlightFile || null;
   var dw = Math.round(layout.pw * scale);
   var dh = Math.round(layout.ph * scale);
 
   var html = '';
   // 副本标记：按全局展开序列预计算 每槽位第几份 / 总份数（仅预览显示，不进打印/PDF）
   var copySeq = null, copyTotal = null;
-  if (s.copyBadge) {
+  if (s.copyBadge && !readonly) {
     copySeq = [];
     copyTotal = {};
     getActiveFiles().forEach(function(af) {
@@ -336,8 +333,10 @@ function renderPage(pageFiles, pi, total, s) {
     var perScale = f ? (f.slotScale || 1) : 1;
     var perOffX = f ? (f.slotOffsetX || 0) : 0;
     var perOffY = f ? (f.slotOffsetY || 0) : 0;
-    var isSelected = isSlotSelected(i);
-    var selClass = isSelected ? ' selected' : '';
+    var isSelected = readonly
+      ? Boolean(highlightFile && f && (f === highlightFile || f._sourceFile === highlightFile))
+      : isSlotSelected(i);
+    var selClass = isSelected ? (readonly ? ' group-selected' : ' selected') : '';
 
     if (f && f.previewUrl) {
       // 用 settings.trimWhite 而非 S.feat.trimWhite：相纸模式在 getSettings 里强制关闭裁剪，
@@ -382,10 +381,25 @@ function renderPage(pageFiles, pi, total, s) {
         visW = isRot90 ? containedH : containedW;
         visH = isRot90 ? containedW : containedH;
       } else {
-        // contain / custom: 旋转后视觉宽高 contain-fit 槽位，wrapper 转置
+        // contain / custom / shrink: 旋转后视觉宽高适配槽位，shrink 模式下只缩不放
         var fitScale = Math.min(imgW / fitW, imgH / fitH);
-        visW = fitW * fitScale;
-        visH = fitH * fitScale;
+        if (s.fitMode === 'shrink' && f.renderDpi > 0 && f.ow > 0 && f.oh > 0) {
+          var srcWpx = (f.ow * 25.4 / f.renderDpi) * MM2PX * scale;
+          var srcHpx = (f.oh * 25.4 / f.renderDpi) * MM2PX * scale;
+          var natW = isRot90 ? srcHpx : srcWpx;
+          var natH = isRot90 ? srcWpx : srcHpx;
+          if (natW > 0 && natH > 0) {
+            var shrinkScale = Math.min(1, imgW / natW, imgH / natH);
+            visW = natW * shrinkScale;
+            visH = natH * shrinkScale;
+          } else {
+            visW = fitW * fitScale;
+            visH = fitH * fitScale;
+          }
+        } else {
+          visW = fitW * fitScale;
+          visH = fitH * fitScale;
+        }
         containedW = isRot90 ? visH : visW;
         containedH = isRot90 ? visW : visH;
       }
@@ -417,7 +431,7 @@ function renderPage(pageFiles, pi, total, s) {
       var imgStyle = 'width:100%;height:100%;object-fit:' + fit + ';' + filt;
       inner = '<div style="' + wrapperStyle + '"><img src="' + src + '" style="' + imgStyle + '"></div>';
       if (s.number) inner += '<div class="slot-num">' + (pi * getPerPage(s) + i + 1) + '</div>';
-      if (s.copyBadge && f.copies > 1 && copySeq && copyTotal[f.id]) {
+      if (s.copyBadge && !readonly && f.copies > 1 && copySeq && copyTotal[f.id]) {
         var gIdx = pi * getPerPage(s) + i;
         inner += '<div class="slot-copy-badge">' + copySeq[gIdx] + '/' + copyTotal[f.id] + '</div>';
       }
@@ -425,20 +439,22 @@ function renderPage(pageFiles, pi, total, s) {
         var ws = s.watermarkSize * MM2PX * scale;
         inner += '<div class="watermark" style="color:' + s.watermarkColor + ';opacity:' + s.watermarkOpacity + ';font-size:' + ws + 'px;transform:translate(-50%,-50%) rotate(' + s.watermarkAngle + 'deg);top:50%;left:50%">' + s.watermarkText + '</div>';
       }
-      // Resize handles (visible only when selected)
-      inner += '<div class="slot-handle slot-handle-tl" data-handle="tl"></div>';
-      inner += '<div class="slot-handle slot-handle-tr" data-handle="tr"></div>';
-      inner += '<div class="slot-handle slot-handle-bl" data-handle="bl"></div>';
-      inner += '<div class="slot-handle slot-handle-br" data-handle="br"></div>';
+      if (!readonly) {
+        // Resize handles (visible only when selected)
+        inner += '<div class="slot-handle slot-handle-tl" data-handle="tl"></div>';
+        inner += '<div class="slot-handle slot-handle-tr" data-handle="tr"></div>';
+        inner += '<div class="slot-handle slot-handle-bl" data-handle="bl"></div>';
+        inner += '<div class="slot-handle slot-handle-br" data-handle="br"></div>';
+      }
       html += '<div class="invoice-slot' + selClass + '" data-slot-idx="' + i + '" style="position:absolute;left:' + imgX + 'px;top:' + imgY + 'px;width:' + imgW + 'px;height:' + imgH + 'px;">' + inner + '</div>';
     } else if (f && f._loading) {
       inner = '<div class="slot-empty"><span class="plus-icon" style="font-size:14px;color:var(--text-muted)">加载中…</span></div>';
       html += '<div class="invoice-slot' + selClass + '" data-slot-idx="' + i + '" style="position:absolute;left:' + imgX + 'px;top:' + imgY + 'px;width:' + imgW + 'px;height:' + imgH + 'px">' + inner + '</div>';
-    } else if (f && f._placeholder) {
+    } else if (!readonly && f && f._placeholder) {
       // 空白占位：点击上传可替换该占位（保留其他留白）
       inner = '<div class="slot-empty slot-blank" onclick="addFileToSlot(' + i + ')"><span class="plus-icon">＋</span><span>空白</span></div>';
       html += '<div class="invoice-slot' + selClass + '" data-slot-idx="' + i + '" style="position:absolute;left:' + imgX + 'px;top:' + imgY + 'px;width:' + imgW + 'px;height:' + imgH + 'px">' + inner + '</div>';
-    } else {
+    } else if (!readonly) {
       inner = '<div class="slot-empty" onclick="addFileToSlot(' + i + ')"><span class="plus-icon">＋</span><span>点击添加发票</span></div>';
       html += '<div class="invoice-slot' + selClass + '" data-slot-idx="' + i + '" style="position:absolute;left:' + imgX + 'px;top:' + imgY + 'px;width:' + imgW + 'px;height:' + imgH + 'px">' + inner + '</div>';
     }
@@ -485,9 +501,63 @@ function renderPage(pageFiles, pi, total, s) {
   // 粘贴单：装订线 + 右下角签字栏（页面级 overlay，与 slot 同坐标系）
   html += buildPasteSheetHtml(s, MM2PX * scale, 'px');
 
+  return '<div class="preview-container" style="width:' + dw + 'px;height:' + dh + 'px"><div style="width:' + dw + 'px;height:' + dh + 'px;background:white;position:relative">' + html + '</div></div>';
+}
+
+function buildAllPagesGridHtml(pages, s, currentPage, containerWidth, onSelectFnName, highlightFile) {
+  var layout = calculateLayout(s);
+  var availW = Math.max(260, (containerWidth || 720) - 32);
+  var scale;
+  var gridColumnsCss;
+  if (typeof S !== 'undefined' && S.viewZoom > 0) {
+    scale = S.viewZoom / 100;
+    var cardMinW = Math.max(160, Math.round(layout.pw * scale) + 24);
+    gridColumnsCss = 'repeat(auto-fill,minmax(min(100%,' + cardMinW + 'px),1fr))';
+  } else {
+    var cols = availW >= 820 ? 3 : availW >= 480 ? 2 : 1;
+    var gap = 16;
+    var cardInnerW = Math.max(150, Math.floor((availW - gap * (cols - 1)) / cols) - 20);
+    var maxCardH = 260;
+    scale = Math.min(cardInnerW / layout.pw, maxCardH / layout.ph, 0.72);
+    gridColumnsCss = 'repeat(' + cols + ',minmax(0,1fr))';
+  }
+  var total = pages.length;
+  var cards = pages.map(function(pageFiles, pi) {
+    var active = pi === currentPage;
+    var sheetHtml = buildPagePreviewHtml(pageFiles, pi, total, s, {
+      layout: layout,
+      scale: scale,
+      readonly: true,
+      highlightFile: highlightFile
+    });
+    return '<button type="button" class="preview-grid-card' + (active ? ' active-page' : '') +
+      '" data-preview-page="' + pi +
+      '" onclick="focusAllPreviewPage(' + pi + ')" ondblclick="' + onSelectFnName + '(' + pi + ')"' +
+      ' title="单击选中第 ' + (pi + 1) + ' 页，双击切回单页精看">' +
+      '<div class="preview-grid-sheet">' + sheetHtml + '</div>' +
+      '<span class="preview-grid-label">第 ' + (pi + 1) + ' / ' + total + ' 页</span>' +
+      '</button>';
+  }).join('');
+  return '<div class="preview-grid-all" style="grid-template-columns:' + gridColumnsCss + '">' + cards + '</div>';
+}
+
+function renderPage(pageFiles, pi, total, s) {
+  var layout = calculateLayout(s);
+  var wrap = document.getElementById('previewWrap');
+  var scale;
+  if (S.viewZoom === 0) {
+    scale = Math.min((wrap.clientWidth - 40) / layout.pw, (wrap.clientHeight - 40) / layout.ph, 1.2);
+  } else {
+    scale = S.viewZoom / 100;
+  }
+
   document.getElementById('previewPages').style.display = 'block';
   document.getElementById('emptyState').style.display = 'none';
-  document.getElementById('previewPages').innerHTML = '<div class="preview-container" style="width:' + dw + 'px;height:' + dh + 'px"><div style="width:' + dw + 'px;height:' + dh + 'px;background:white;position:relative">' + html + '</div></div>';
+  document.getElementById('previewPages').innerHTML = buildPagePreviewHtml(pageFiles, pi, total, s, {
+    layout: layout,
+    scale: scale,
+    readonly: false
+  });
   document.getElementById('pageInfo').textContent = (pi + 1) + ' / ' + total;
   document.getElementById('prevBtn').disabled = pi === 0;
   document.getElementById('nextBtn').disabled = pi === total - 1;
@@ -661,6 +731,7 @@ function onSlotMouseDown(e) {
   if (e.button !== 0) return;
   var slotEl = e.target.closest('.invoice-slot');
   if (!slotEl) return;
+  if (typeof isActiveGroupLocked === 'function' && isActiveGroupLocked('微调票面')) return;
 
   var idx = parseInt(slotEl.dataset.slotIdx);
   if (isNaN(idx)) return;
