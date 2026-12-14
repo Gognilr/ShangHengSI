@@ -504,14 +504,17 @@ function buildPagePreviewHtml(pageFiles, pi, total, s, options) {
   return '<div class="preview-container" style="width:' + dw + 'px;height:' + dh + 'px"><div style="width:' + dw + 'px;height:' + dh + 'px;background:white;position:relative">' + html + '</div></div>';
 }
 
-function buildAllPagesGridHtml(pages, s, currentPage, containerWidth, onSelectFnName, highlightFile) {
+function buildAllPagesGridHtml(pages, s, currentPage, containerWidth, onSelectFnName, highlightFile, overview) {
   var layout = calculateLayout(s);
   var availW = Math.max(260, (containerWidth || 720) - 32);
   var scale;
   var gridColumnsCss;
   if (typeof S !== 'undefined' && S.viewZoom > 0) {
     scale = S.viewZoom / 100;
-    var cardMinW = Math.max(160, Math.round(layout.pw * scale) + 24);
+    var widest = overview ? overview.reduce(function(w, sheet) {
+      return Math.max(w, calculateLayout(sheet.settings).pw);
+    }, 0) : layout.pw;
+    var cardMinW = Math.max(160, Math.round(widest * scale) + 24);
     gridColumnsCss = 'repeat(auto-fill,minmax(min(100%,' + cardMinW + 'px),1fr))';
   } else {
     var cols = availW >= 820 ? 3 : availW >= 480 ? 2 : 1;
@@ -524,9 +527,11 @@ function buildAllPagesGridHtml(pages, s, currentPage, containerWidth, onSelectFn
   var total = pages.length;
   var cards = pages.map(function(pageFiles, pi) {
     var active = pi === currentPage;
-    var sheetHtml = buildPagePreviewHtml(pageFiles, pi, total, s, {
-      layout: layout,
-      scale: scale,
+    var item = overview && overview[pi];
+    var paper = item ? calculateLayout(item.settings) : layout;
+    var sheetHtml = buildPagePreviewHtml(pageFiles, pi, total, item ? item.settings : s, {
+      layout: paper,
+      scale: item && !S.viewZoom ? Math.min(cardInnerW / paper.pw, maxCardH / paper.ph, 0.72) : scale,
       readonly: true,
       highlightFile: highlightFile
     });
@@ -535,30 +540,38 @@ function buildAllPagesGridHtml(pages, s, currentPage, containerWidth, onSelectFn
       '" onclick="focusAllPreviewPage(' + pi + ')" ondblclick="' + onSelectFnName + '(' + pi + ')"' +
       ' title="单击选中第 ' + (pi + 1) + ' 页，双击切回单页精看">' +
       '<div class="preview-grid-sheet">' + sheetHtml + '</div>' +
-      '<span class="preview-grid-label">第 ' + (pi + 1) + ' / ' + total + ' 页</span>' +
+      '<span class="preview-grid-label">第 ' + (pi + 1) + ' / ' + total + ' 页' + (item ? ' · ' + item.label : '') + '</span>' +
       '</button>';
   }).join('');
   return '<div class="preview-grid-all" style="grid-template-columns:' + gridColumnsCss + '">' + cards + '</div>';
 }
 
-function renderPage(pageFiles, pi, total, s) {
+function renderPage(pageFiles, pi, total, s, overviewLabel) {
   var layout = calculateLayout(s);
   var wrap = document.getElementById('previewWrap');
+  document.getElementById('emptyState').style.display = 'none';
+  var pages = document.getElementById('previewPages');
+  pages.style.display = 'block';
   var scale;
   if (S.viewZoom === 0) {
-    scale = Math.min((wrap.clientWidth - 40) / layout.pw, (wrap.clientHeight - 40) / layout.ph, 1.2);
+    scale = Math.min(Math.max(1, wrap.clientWidth - 40) / layout.pw,
+      Math.max(1, wrap.clientHeight - 40) / layout.ph, 1.2);
   } else {
     scale = S.viewZoom / 100;
   }
 
-  document.getElementById('previewPages').style.display = 'block';
-  document.getElementById('emptyState').style.display = 'none';
-  document.getElementById('previewPages').innerHTML = buildPagePreviewHtml(pageFiles, pi, total, s, {
+  pages.innerHTML = buildPagePreviewHtml(pageFiles, pi, total, s, {
     layout: layout,
     scale: scale,
-    readonly: false
+    readonly: Boolean(overviewLabel)
   });
-  document.getElementById('pageInfo').textContent = (pi + 1) + ' / ' + total;
+  document.getElementById('pageInfo').textContent = (pi + 1) + ' / ' + total + (overviewLabel ? ' · ' + overviewLabel : '');
+  // 只在本帧图像加载后仍无尺寸时重绘一次；已切换的旧页不触发。
+  pages.querySelectorAll('img').forEach(function(img) {
+    if (!img.complete) img.addEventListener('load', function() {
+      if (img.isConnected && !img.offsetWidth && wrap.clientWidth > 40 && wrap.clientHeight > 40) updatePreview();
+    }, { once: true });
+  });
   document.getElementById('prevBtn').disabled = pi === 0;
   document.getElementById('nextBtn').disabled = pi === total - 1;
   document.getElementById('pageNav').style.display = 'flex';
@@ -605,7 +618,7 @@ function initSlotInteraction() {
   }, true);
   // Click on empty area deselects; drag on empty area starts a marquee multi-select (issue #64)
   document.getElementById('previewWrap').addEventListener('mousedown', function(e) {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || isGroupOverview() || S.previewViewMode === 'all') return;
     if (e.target.closest('.invoice-slot') || e.target.closest('.slot-handle') ||
         e.target.closest('#slotCopyMenu') || e.target.closest('.empty-state') ||
         e.target.closest('button') || e.target.closest('input') || e.target.closest('select') ||
@@ -728,6 +741,7 @@ function insertTempPlaceholder() {
 }
 
 function onSlotMouseDown(e) {
+  if (isGroupOverview() || S.previewViewMode === 'all') return;
   if (e.button !== 0) return;
   var slotEl = e.target.closest('.invoice-slot');
   if (!slotEl) return;

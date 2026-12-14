@@ -133,6 +133,36 @@ async function run() {
       const automatic = !host.hidden && !el('groupPrintDialog').open && submitted.length === 0;
       const tabs = () => [...host.querySelectorAll('nav button')].map(b => b.textContent);
       const initialTabs = tabs();
+      const hasImage = () => {
+        const image = el('previewPages').querySelector('.invoice-slot img');
+        return !!image && image.complete && image.naturalWidth > 0 && image.offsetWidth > 60 && image.offsetHeight > 60;
+      };
+      const importedImage = hasImage();
+      el('previewWrap').style.display = 'none';
+      call('group-a4-landscape');
+      await nextFrame(); await nextFrame();
+      el('previewWrap').style.display = '';
+      await nextFrame(); await nextFrame();
+      const recovered = hasImage();
+      call('group-all');
+      const overview = rows().length === 8 && !control('print') && !control('pdf') &&
+        host.textContent.includes('分别打印') && el('pageInfo').textContent.includes('A4 纵向');
+      await openGroupOutput('save');
+      await openGroupOutput('print');
+      const blocked = !groupView && !submitted.length && !exports.length;
+      el('previewModeAllBtn').click();
+      const cards = [...el('previewPages').querySelectorAll('.preview-grid-card')];
+      const ratio = i => {
+        const box = cards[i].querySelector('.preview-container').getBoundingClientRect();
+        return box.width / box.height;
+      };
+      const mixedGrid = cards.length === 8 && Math.abs(ratio(0) - 210/297) < .01 &&
+        Math.abs(ratio(3) - 297/210) < .01 && Math.abs(ratio(4) - 240/140) < .01 &&
+        cards[4].textContent.includes('凭证纸') && cards[7].textContent.includes('待确认');
+      cards[4].dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+      const mixedSingle = el('pageInfo').textContent.includes('5 / 8 · 凭证纸') && S.previewViewMode === 'single';
+      call('group-a4');
+      await nextFrame();
       const sidebarBounds = el('panel-files').getBoundingClientRect();
       const previewBounds = el('previewWrap').getBoundingClientRect();
       const headerBounds = host.querySelector('header').getBoundingClientRect();
@@ -309,14 +339,33 @@ async function run() {
       const specialKept = host.hidden && !el('printBtn').hidden;
       S.feat.reimburse = false; updatePreview(); await nextFrame();
       const boundary = suggestedGroupPaper(createFileObj({type: 'pdf', ow: 2120, oh: 2970, renderDpi: 254})) === '';
-      return {automatic, initialTabs, singleList, previewDominates, alignedPaperActions, unknown, identifiable, previewExact, independent, beforeSubmit, rejected,
+      return {automatic, importedImage, recovered, overview, blocked, mixedGrid, mixedSingle, initialTabs, singleList, previewDominates, alignedPaperActions, unknown, identifiable, previewExact, independent, beforeSubmit, rejected,
         cancelledSave, queuedOnly, trackingSeen, noDoubleSubmit, markedOnlyGroup, overrideIsolated, changePrompt, landscapeRotation, resolved, manual,
         specialKept, manualPreview, footerLayout, amountCenter, autoFooterVisible, groupMultiLayout, voucherLayoutIsolated, a4LayoutRemembered,
         allGridCards, singleClickStaysAll, allZoomWorks, backToSinglePage, copyrightOk, donateQrOk, xlsxValidZip, slotToolbarVisible, slotCopiesApplied, groupDeselectOnly, batchCopiesGroupOnly, movedWithinGroup, gridViewWorks, detailModalWorks,
         rotatedInSameGroup, customPaperApplied, movedBetweenGroups, deletedSingleInvoice, batchDeleteIsolated, boundary, submitted, exports};
     });
     equal(result.automatic, true, '导入成功后自动展示分组，不提交打印');
-    equal(result.initialTabs, ['A4 纵向 3', 'A4 横向 1', '凭证纸 3', '待确认 1'], '页面识别五种尺寸并单列未知图片');
+    equal([result.importedImage, result.recovered], [true, true], '导入和零尺寸切组后恢复可见票面');
+    equal([result.overview, result.blocked, result.mixedGrid, result.mixedSingle], [true,true,true,true],
+      '总览混纸幅单页和网格均标纸型，禁止总览打印或另存');
+    const point = await evaluate(async () => {
+      selectInvoiceGroup('voucher');
+      await nextFrame();
+      const select = [...document.querySelectorAll('.auto-invoice-group-select')].find(node => node.offsetWidth);
+      select.scrollIntoView({block:'center'});
+      const box = select.getBoundingClientRect();
+      document.addEventListener('mousedown', e => {
+        window.downResult = [e.isTrusted, e.target === select, !e.defaultPrevented, !_listDrag];
+      }, {once:true});
+      return { x: box.left + 12, y: box.top + box.height / 2 };
+    });
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      await cdp('Input.dispatchMouseEvent', {type, ...point, button:'left', clickCount:1});
+    }
+    await cdp('Input.dispatchKeyEvent', {type:'keyDown', key:'Escape', windowsVirtualKeyCode:27});
+    equal(await evaluate(() => window.downResult), [true,true,true,true], '真实鼠标按下单票纸型下拉，不拦截或启动排序');
+    equal(result.initialTabs, ['全部 8', 'A4 纵向 3', 'A4 横向 1', '凭证纸 3', '待确认 1'], '页面识别五种尺寸并单列未知图片');
     equal([result.singleList, result.previewDominates], [true, true], '整页仅一份可见票据清单、分组头与打印同排且预览占主区域');
     equal(result.alignedPaperActions, true, '输出纸型标签在下拉左侧，与另存和打印按钮垂直居中对齐');
     equal([result.unknown, result.identifiable, result.previewExact], [true, true, true], '待确认未猜纸型、同名多页按票定位及最小显示');

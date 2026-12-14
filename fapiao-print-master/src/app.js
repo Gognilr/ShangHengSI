@@ -2025,7 +2025,7 @@ function isFormatMatch(f) {
 function isFileHidden(f) {
   if (typeof isAutoGroupsActive === 'function' && isAutoGroupsActive()) {
     if (typeof ensureActiveGroupValid === 'function') ensureActiveGroupValid();
-    if (getFileGroupKey(f) !== activeInvoiceGroup) return true;
+    if (!inCurrentGroup(f)) return true;
   }
   if (!isTypeMatch(f) || !isFormatMatch(f)) return true;
   if (S.fileFilter === 'duplicates') return !f._dup;
@@ -2050,7 +2050,7 @@ function selectDuplicateExtras() {
   updateDuplicateMarks();
   var inAutoGroup = typeof isAutoGroupsActive === 'function' && isAutoGroupsActive();
   var scopeFiles = inAutoGroup
-    ? S.files.filter(function(f) { return getFileGroupKey(f) === activeInvoiceGroup; })
+    ? S.files.filter(inCurrentGroup)
     : S.files;
   if (!scopeFiles.some(function(f) { return f._dup; })) {
     toast(inAutoGroup ? '本组未发现重复项' : '未发现重复项');
@@ -2092,7 +2092,7 @@ function getFilteredFiles() {
   var files = S.files;
   if (typeof isAutoGroupsActive === 'function' && isAutoGroupsActive()) {
     if (typeof ensureActiveGroupValid === 'function') ensureActiveGroupValid();
-    files = files.filter(function(f) { return getFileGroupKey(f) === activeInvoiceGroup; });
+    files = files.filter(inCurrentGroup);
   }
   if (S.typeFilter !== 'all') files = files.filter(isTypeMatch);
   if (S.formatFilter !== 'all') files = files.filter(isFormatMatch);
@@ -2897,6 +2897,13 @@ function clickFileItem(idx, event) {
     return;
   }
 
+  if (isGroupOverview()) {
+    var pi = currentOverview.findIndex(function(sheet) { return sheet.files.includes(f); });
+    if (pi >= 0) gotoPage(pi);
+    updateActiveFileHighlight();
+    return;
+  }
+
   // Find which page this file is on
   var activeFiles = getActiveFiles();
   var perPage = getPerPage(getSettings());
@@ -2932,6 +2939,14 @@ function updateActiveFileHighlight() {
 
 // Sync _activeFileIdx with current preview page (called from updatePreview)
 function syncActiveFileFromPage() {
+  if (isGroupOverview()) {
+    var sheet = currentOverview[S.currentPage];
+    if (sheet && !sheet.files.includes(S.files[_activeFileIdx])) {
+      _activeFileIdx = S.files.indexOf(sheet.files[0]);
+      updateActiveFileHighlight();
+    }
+    return;
+  }
   var activeFiles = getActiveFiles();
   var perPage = getPerPage(getSettings());
   var pageStart = S.currentPage * perPage;
@@ -3027,7 +3042,7 @@ function onListMouseDown(e) {
   var itemEl = e.target.closest ? e.target.closest('#fileList .file-item') : null;
   if (!itemEl) return;
   // 勾选框/操作按钮区域保持原有点击行为，不启动拖拽
-  if (e.target.closest('.file-check') || e.target.closest('button')) return;
+  if (e.target.closest('.file-check, button, select, .file-group-row')) return;
   var idx = parseInt(itemEl.dataset.idx);
   if (isNaN(idx)) return;
   var f = S.files[idx];
@@ -4666,20 +4681,34 @@ function saveSettings() {
   if (_restoringSettings || _restoringFileList) { _restoreSavePending = true; return; }
   try { localStorage.setItem('ticketchan-settings', JSON.stringify(collectSettings())); } catch(e) {}
 }
+var currentOverview = [];
+var previewObserver;
 function updatePreview() {
   scheduleInvoiceGroups();
   if (_saveTimer) clearTimeout(_saveTimer);
   _saveTimer = setTimeout(saveSettings, 500);
   var inAutoGroup = typeof isAutoGroupsActive === 'function' && isAutoGroupsActive();
-  var inPendingGroup = typeof isActiveGroupPending === 'function' && isActiveGroupPending();
-  var files = getActiveFiles();
+  var files = getActiveFiles(); // 先确定有效组，再判断待确认/总览，避免用上一个组的状态绘制。
+  var inPendingGroup = inAutoGroup && isActiveGroupPending();
+  var overview = inAutoGroup && isGroupOverview();
+  currentOverview = overview ? overviewSheets(files, getBaseSettings()) : [];
+  // 分组栏在下一帧才展开；舞台从隐藏恢复、尺寸变化时按最终可用高度重算。
+  if (!previewObserver && typeof ResizeObserver !== 'undefined') {
+    var stage = document.getElementById('previewWrap');
+    previewObserver = new ResizeObserver(function() {
+      if (stage.clientWidth > 40 && stage.clientHeight > 40 && S.viewZoom === 0 && isAutoGroupsActive()) {
+        updatePreview();
+      }
+    });
+    previewObserver.observe(stage);
+  }
   var checkedList = S.files.filter(function(f) { return f.checked; });
   var totalCopies = checkedList.reduce(function(sum, f) { return sum + Math.max(1, f.copies || 1); }, 0);
   document.getElementById('stFiles').textContent = checkedList.length + ' 张' + (totalCopies > checkedList.length ? '（共 ' + totalCopies + ' 份）' : '');
   var settings = getSettings();
   var stLayoutText;
   if (inAutoGroup) {
-    stLayoutText = inPendingGroup ? '待确认' : (settings.rows + '\u00D7' + settings.cols);
+    stLayoutText = overview ? '按组排版' : inPendingGroup ? '待确认' : (settings.rows + '\u00D7' + settings.cols);
   } else if (S.feat.photoMode) {
     syncPhotoModeUI();
     var _pg = getPhotoGrid(settings);
@@ -4694,7 +4723,12 @@ function updatePreview() {
   syncPrintFailure();
   var paperDirection, paperType, dimensions;
   if (inAutoGroup) {
-    if (inPendingGroup) {
+    if (overview) {
+      paperType = '全部纸型';
+      dimensions = '分组预览';
+      paperDirection = '';
+      document.getElementById('stPaper').textContent = paperType;
+    } else if (inPendingGroup) {
       paperType = '待确认';
       dimensions = '请在左侧分配纸型';
       paperDirection = '';
@@ -4775,7 +4809,8 @@ function updatePreview() {
   } else {
     S.extraSlots = S.extraSlots.filter(function(i) { return i >= 0 && i < _perPageNow; });
   }
-  var pages = buildPages(files, settings);
+  if (overview) setSlotSelection(-1, []);
+  var pages = overview ? currentOverview.map(function(item) { return item.files; }) : buildPages(files, settings);
   S.totalPages = pages.length;
   var _prevPage = S.currentPage;
   S.currentPage = Math.max(0, Math.min(S.currentPage, pages.length - 1));
@@ -4787,7 +4822,7 @@ function updatePreview() {
     document.getElementById('previewPages').style.display = 'block';
     document.getElementById('emptyState').style.display = 'none';
     document.getElementById('previewPages').innerHTML = buildAllPagesGridHtml(
-      pages, settings, S.currentPage, wrap ? wrap.clientWidth : 720, 'selectAllPreviewPage', null
+      pages, settings, S.currentPage, wrap ? wrap.clientWidth : 720, 'selectAllPreviewPage', null, overview ? currentOverview : null
     );
     document.getElementById('pageInfo').textContent = '共 ' + pages.length + ' 页';
     document.getElementById('prevBtn').disabled = true;
@@ -4797,7 +4832,8 @@ function updatePreview() {
     setSlotSelection(-1, []);
   } else {
     document.getElementById('pageNav').style.display = 'flex';
-    renderPage(pages[S.currentPage], S.currentPage, pages.length, settings);
+    var entry = currentOverview[S.currentPage];
+    renderPage(pages[S.currentPage], S.currentPage, pages.length, entry ? entry.settings : settings, entry && entry.label);
     updatePageDots(pages.length);
   }
   syncPreviewModeButtons();

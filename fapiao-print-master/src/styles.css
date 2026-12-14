@@ -929,6 +929,8 @@ input[type="range"] { flex: 1; height: 5px; accent-color: var(--accent); cursor:
   gap: 8px 12px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--surface);
 }
 .auto-group-tabs, .auto-group-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.auto-group-tabs { flex: 1 1 240px; flex-wrap: nowrap; overflow-x: auto; padding-block: 2px; }
+.auto-group-tabs .btn { flex: none; padding-inline: 6px; }
 .auto-group-controls { margin-inline-start: auto; }
 .auto-group-tabs .btn span {
   color: var(--text-secondary); background: var(--surface2); border: 1px solid var(--border);

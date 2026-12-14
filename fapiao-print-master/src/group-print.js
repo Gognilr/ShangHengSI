@@ -134,12 +134,45 @@ function isAutoGroupsActive() {
   return allGroupableFiles().length > 0 && mayUseAutoGroups();
 }
 
+function isGroupOverview() {
+  return activeInvoiceGroup === 'all' && isAutoGroupsActive();
+}
+
+function inCurrentGroup(file) {
+  return activeInvoiceGroup === 'all' ? isGroupableFile(file) : getFileGroupKey(file) === activeInvoiceGroup;
+}
+
+// 只供预览，绝不把「全部」当作实际纸组交给打印桥。每组按自己的版式独立分页。
+function overviewSheets(files, base) {
+  var sheets = [];
+  preparePaperGroups(files).forEach(function(group) {
+    if (!group.paper) {
+      group.files.forEach(function(file) {
+        var size = groupSourceSize(file);
+        var settings = groupLayout('a4', base, 'pending');
+        settings.paperW = size ? size[0] : 210;
+        settings.paperH = size ? size[1] : 210 * (file.oh || 1) / (file.ow || 1);
+        settings.fitMode = 'fit';
+        sheets.push({ files: [file], settings: settings, label: '待确认 · 原页' });
+      });
+      return;
+    }
+    var spec = resolveGroupPaperSpec(group.key, group.paper);
+    var settings = groupLayout(group.paper, base, group.key);
+    buildPages(group.files, settings).forEach(function(page) {
+      sheets.push({ files: page, settings: settings,
+        label: spec.label + ' · ' + spec.width + ' × ' + spec.height + ' mm' });
+    });
+  });
+  return sheets;
+}
+
 function isActiveGroupPending() {
   return isAutoGroupsActive() && activeInvoiceGroup === 'pending';
 }
 
 function isActiveGroupLocked(actionLabel) {
-  if (!isAutoGroupsActive() || !submittedGroupViews.has(activeInvoiceGroup)) return false;
+  if (!isAutoGroupsActive() || !(isGroupOverview() ? submittedGroupViews.size : submittedGroupViews.has(activeInvoiceGroup))) return false;
   if (actionLabel) toast('本组已提交打印队列，暂不可' + actionLabel + '（请先确认出纸或结束跟踪）');
   return true;
 }
@@ -189,7 +222,7 @@ function ensureActiveGroupValid() {
     activeGroupInvoice = null;
     return null;
   }
-  var selected = groups.find(function(group) { return group.key === activeInvoiceGroup; }) || groups[0];
+  var selected = activeInvoiceGroup === 'all' ? { key: 'all', paper: '', files: allGroupableFiles() } : groups.find(function(group) { return group.key === activeInvoiceGroup; }) || groups[0];
   activeInvoiceGroup = selected.key;
   if (!selected.files.includes(activeGroupInvoice)) activeGroupInvoice = selected.files[0] || null;
   return { groups: groups, selected: selected };
@@ -241,7 +274,7 @@ function renderFileGroupSelectorHtml(file, index) {
   if (!isAutoGroupsActive() || !isGroupableFile(file)) return '';
   var key = getFileGroupKey(file);
   var isPending = key === 'pending';
-  var queued = submittedGroupViews.has(activeInvoiceGroup);
+  var queued = submittedGroupViews.has(key);
   var size = groupSourceSize(file);
   var hint = isPending
     ? '<div class="file-group-hint">' + (size
@@ -258,7 +291,7 @@ function renderFileGroupSelectorHtml(file, index) {
 }
 
 function groupTitle(key) {
-  return key === 'pending' ? '待确认' : groupPapers[key].label;
+  return key === 'all' ? '全部' : key === 'pending' ? '待确认' : groupPapers[key].label;
 }
 
 function groupThumb(file) {
@@ -314,7 +347,7 @@ function toggleInvoiceLayout() {
 }
 
 function setActiveGroupLayout(cols, rows) {
-  if (!activeInvoiceGroup || activeInvoiceGroup === 'pending') {
+  if (!detectedPaperOrder.includes(activeInvoiceGroup)) {
     toast('请先为待确认票面分配纸型，或切换到已确认纸型的分组');
     return;
   }
@@ -333,7 +366,7 @@ function setActiveGroupLayout(cols, rows) {
 }
 
 function onGroupCutlineToggled(isOn) {
-  if (!activeInvoiceGroup || activeInvoiceGroup === 'pending') return;
+  if (!detectedPaperOrder.includes(activeInvoiceGroup)) return;
   groupCutlineOverrides.set(activeInvoiceGroup, Boolean(isOn));
   renderInvoiceGroups();
   updatePreview();
@@ -421,9 +454,9 @@ function renderInvoiceGroups() {
   var focused = document.activeElement;
   var cssFocus = host.contains(focused) && focused.dataset.focus;
 
-  var tabs = groups.map(function(group) {
+  var tabs = [{ key: 'all', files: files }].concat(groups).map(function(group) {
     return '<button class="btn btn-sm" data-focus="group-' + group.key + '" type="button" aria-pressed="' +
-      (group === selected) + '" onclick="selectInvoiceGroup(\'' + group.key + '\')">' + groupTitle(group.key) +
+      (group.key === selected.key) + '" onclick="selectInvoiceGroup(\'' + group.key + '\')">' + groupTitle(group.key) +
       ' <span>' + group.files.length + '</span></button>';
   }).join('');
 
@@ -446,7 +479,8 @@ function renderInvoiceGroups() {
       '>' + uiIcon('file-down') + ' 另存 PDF</button>' +
       '<button type="button" class="btn btn-primary btn-sm" data-focus="print" onclick="openGroupOutput(\'print\')"' +
       locked + '>' + uiIcon('printer') + (queued ? ' 查看提交状态' : ' 打印本组') + '</button></div>' :
-      '<p class="auto-group-caption">请在左侧为待确认票面选纸型</p>') + '</header>' +
+      '<p class="auto-group-caption">' + (selected.key === 'all'
+        ? '切换到具体纸型组，分别打印或另存 PDF' : '请在左侧为待确认票面选纸型') + '</p>') + '</header>' +
     (queued ? '<p class="auto-group-queued" role="status">本组已有作业提交到打印队列，尚未确认出纸。</p>' : '');
 
   if (cssFocus) {
@@ -478,11 +512,10 @@ function assignPendingInvoice(index, paper) {
     renderFileList();
     return;
   }
-  var wasPending = currentKey === 'pending';
   invoicePaperOverrides.set(file, paper);
   var updatedGroups = preparePaperGroups(allGroupableFiles());
   var stillHasCurrent = updatedGroups.some(function(group) { return group.key === currentKey; });
-  if (!stillHasCurrent || (wasPending && !updatedGroups.some(function(group) { return group.key === 'pending'; }))) {
+  if (!isGroupOverview() && !stillHasCurrent) {
     activeInvoiceGroup = paper;
     activeGroupInvoice = file;
     S.currentPage = groupCurrentPages.get(paper) || 0;
