@@ -28,13 +28,6 @@ import { invoiceTrip } from '@/utils/trip'
 const auth = useAuthStore()
 const fx = useFx()
 const windowsVersion = ref('')
-const windowsSetup = '/downloads/windows/ShanghengInvoice-x64-setup.exe'
-const otherWindowsPackages = [
-  { label: '标准便携版', file: 'ShanghengInvoice-x64-portable.zip' },
-  { label: 'OCR 安装版', file: 'ShanghengInvoice-x64-ocr-setup.exe' },
-  { label: 'OCR 便携版', file: 'ShanghengInvoice-x64-ocr-portable.zip' },
-]
-
 const engine = useInvoicePrint()
 const originals = shallowRef<File[]>([])
 const names = shallowRef(new Map<string, string>())
@@ -458,19 +451,12 @@ const folder = ref<HTMLElement>()
     <p class="foot">PDF、OFD、XML、JPG、PNG 或 ZIP · 解开后每批最多 100 个文件 · 点击生成清单时才上传</p>
     <section v-if="windowsVersion" class="windows-download" aria-label="Windows 客户端">
       <div class="windows-actions">
-        <a class="el-button" :href="windowsSetup" download>
-          <Download :size="16" aria-hidden="true" />下载 Windows 客户端
+        <a class="el-button" href="/downloads/windows/ShanghengInvoice-x64-ocr-setup.exe" download>
+          <Download :size="16" aria-hidden="true" />下载 OCR 安装版
         </a>
-        <span class="windows-meta">标准安装版 · Windows x64 · {{ windowsVersion }}</span>
+        <span class="windows-meta">Windows x64 · {{ windowsVersion }}</span>
       </div>
-      <details class="windows-other">
-        <summary>其他版本</summary>
-        <ul>
-          <li v-for="item in otherWindowsPackages" :key="item.file">
-            <a :href="'/downloads/windows/' + item.file" download>{{ item.label }}</a>
-          </li>
-        </ul>
-      </details>
+      <a class="windows-other" href="/downloads/windows/ShanghengInvoice-x64-ocr-portable.zip" download>OCR 便携版（免安装）</a>
     </section>
   </section>
 
@@ -608,10 +594,8 @@ const folder = ref<HTMLElement>()
 .windows-actions { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px 12px; }
 .windows-actions a { gap: 6px; text-decoration: none; }
 .windows-meta, .windows-other { color: var(--si-ink-3); font: var(--si-font-meta); }
-.windows-other summary { cursor: pointer; text-align: center; }
-.windows-other ul { display: flex; justify-content: center; flex-wrap: wrap; gap: 4px 16px; margin: 8px 0 0; padding: 0; list-style: none; }
-.windows-other a { color: var(--si-blue-ink); }
-.windows-download :is(a, summary):focus-visible { outline: 2px solid var(--si-focus); outline-offset: 2px; }
+.windows-other { color: var(--si-blue-ink); }
+.windows-download a:focus-visible { outline: 2px solid var(--si-focus); outline-offset: 2px; }
 /* 落入：小票卡从上方依次落进夹口 */
 .drop { position: absolute; left: 50%; top: 40%; width: 46px; height: 32px; margin: -16px 0 0 -23px; box-sizing: border-box; padding: 8px 7px; border: 1.5px solid var(--si-m-inv); border-radius: 4px; background: var(--si-paper); box-shadow: var(--si-shadow-1); opacity: 0; animation: inv-drop 520ms var(--si-ease-out) both; animation-delay: calc(var(--i) * 45ms); }
 .drop i { display: block; height: 3px; margin-bottom: 5px; border-radius: 2px; background: color-mix(in srgb, var(--si-m-inv) 38%, var(--si-surface-1)); }

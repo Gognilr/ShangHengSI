@@ -251,7 +251,7 @@ const tripAria = STOPS.map((s, i) => `第 ${i + 1} 站 ${s.title}`).join('，')
               </el-form>
               <nav class="login-downloads" aria-label="下载">
                 <a v-if="desktopDownloadUrl" :href="desktopDownloadUrl" download><MonitorDown :size="16" :stroke-width="1.75" /><span>下载桌面客户端</span></a>
-                <a v-if="!platform.isDesktop" href="/downloads/windows/ShanghengInvoice-x64-ocr-setup.exe" download><ReceiptText :size="16" :stroke-width="1.75" /><span>下载发票管家</span></a>
+                <a v-if="!platform.isDesktop" href="/downloads/windows/ShanghengInvoice-x64-ocr-setup.exe" download><ReceiptText :size="16" :stroke-width="1.75" /><span>下载发票管家 OCR 安装版</span></a>
                 <a href="/manual.pdf" download="系统使用说明书.pdf"><BookOpen :size="16" :stroke-width="1.75" /><span>下载使用说明</span></a>
                 <a v-if="!platform.isDesktop" :href="certUrl" target="_blank" rel="noopener"><ShieldCheck :size="16" :stroke-width="1.75" /><span>下载根证书</span></a>
               </nav>
