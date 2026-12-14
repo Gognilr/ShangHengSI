@@ -199,6 +199,24 @@ class LawImportFile(Base):
 
 
 # ---- 18.3 users ----
+class AccountCompany(Base):
+    __tablename__ = "account_companies"
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    name: Mapped[str] = mapped_column(String(128), unique=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+
+
+class AccountDepartment(Base):
+    __tablename__ = "account_departments"
+    __table_args__ = (UniqueConstraint("company_id", "name"),)
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    company_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("account_companies.id"))
+    name: Mapped[str] = mapped_column(String(128))
+    enabled: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+
+
 class User(Base):
     __tablename__ = "users"
     __table_args__ = (
@@ -210,6 +228,7 @@ class User(Base):
     id: Mapped[uuid.UUID] = uuid_pk()
     username: Mapped[str] = mapped_column(String(50), nullable=False, unique=True)
     display_name: Mapped[str] = mapped_column(String(50), nullable=False)
+    department_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("account_departments.id"))
     password_hash: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(10), nullable=False, server_default="active")
     must_change_password: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))

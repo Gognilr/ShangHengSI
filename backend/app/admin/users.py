@@ -6,7 +6,7 @@
 - “系统管理员”角色至少保留一个启用中的账号；内置角色不能删除，“系统管理员”不能去掉“账号与角色”权限。
   涉及这条的改动先锁定该角色行，防止并发各降一个。
 - 不能停用自己或改自己的角色。
-- 审计 detail 只放字段名、角色 id、状态，不放密码和显示名。
+- 审计 detail 只放字段名、角色及归属 id、状态，不放密码和显示名。
 """
 import re
 import uuid
@@ -19,6 +19,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DbSession
 
+from app.admin import organization as org
 from app.audit import service as audit
 from app.db.base import utcnow
 from app.db.models import Role, User, UserRole
@@ -31,6 +32,7 @@ from app.security.sessions import client_ip, delete_user_sessions
 
 _perm = P.require("sys.accounts")
 router = APIRouter(prefix="/admin", dependencies=[Depends(_perm)])
+router.include_router(org.router)
 
 # Q-99：用户名只允许字母、数字和 _ . @ -
 _USERNAME = re.compile(r"[A-Za-z0-9_.@-]{1,50}")
@@ -45,6 +47,7 @@ class UserRow(BaseModel):
     username: str
     display_name: str
     role_ids: list[int]
+    organization: org.Assignment | None
     status: str
     must_change_password: bool
     last_login_at: Optional[datetime]
@@ -59,6 +62,7 @@ class UserList(BaseModel):
 
 def _rows(db: DbSession, users: list[User]) -> list[UserRow]:
     ids = [u.id for u in users]
+    by_department = org.assignments(db, {u.department_id for u in users if u.department_id})
     links: dict = {}
     for uid, rid in db.execute(select(UserRole.user_id, UserRole.role_id).where(UserRole.user_id.in_(ids))
                                .order_by(UserRole.role_id)):
@@ -66,6 +70,7 @@ def _rows(db: DbSession, users: list[User]) -> list[UserRow]:
     online = dict(db.execute(select(UserSession.user_id, func.count()).where(
         UserSession.user_id.in_(ids), UserSession.expires_at > utcnow()).group_by(UserSession.user_id)).all())
     return [UserRow(id=u.id, username=u.username, display_name=u.display_name, role_ids=links.get(u.id, []),
+                    organization=by_department.get(u.department_id),
                     status=u.status, must_change_password=u.must_change_password, last_login_at=u.last_login_at,
                     last_login_ip=str(u.last_login_ip) if u.last_login_ip else None, online=online.get(u.id, 0),
                     created_at=u.created_at) for u in users]
@@ -79,6 +84,7 @@ class UserCreateIn(BaseModel):
     # 长度和字符规则由 validate_password_strength 检查，以便返回 PASSWORD_TOO_WEAK
     password: str = Field(max_length=MAX_LENGTH * 2)
     role_ids: RoleIds
+    organization: org.Choice
 
     @field_validator("username")
     @classmethod
@@ -94,6 +100,14 @@ class UserPatchIn(BaseModel):
     display_name: Optional[Text50] = None
     role_ids: Optional[RoleIds] = None
     status: Optional[Literal["active", "disabled"]] = None
+    organization: org.Transfer | None = None
+
+    @field_validator("organization")
+    @classmethod
+    def _no_clear(cls, v: org.Transfer | None) -> org.Transfer:
+        if v is None:
+            raise ValueError("organization cannot be cleared")
+        return v
 
 
 class ResetPasswordIn(BaseModel):
@@ -158,6 +172,7 @@ def create_user(
         username=body.username,
         display_name=body.display_name,
         password_hash=hash_password(body.password),
+        department_id=org.checked_department(db, body.organization),
         status="active",
         must_change_password=True,
         created_at=now,
@@ -171,7 +186,8 @@ def create_user(
         raise AppError(409, "USERNAME_EXISTS", "用户名已存在") from None
     db.add_all(UserRole(user_id=user.id, role_id=rid) for rid in sorted(role_ids))
     audit.record(db, "user_create", user_id=admin.id, target_type="user", target_id=str(user.id),
-                 detail={"role_ids": sorted(role_ids)}, ip=client_ip(request))
+                 detail={"role_ids": sorted(role_ids), "organization": body.organization.model_dump(mode="json")},
+                 ip=client_ip(request))
     db.commit()
     return _rows(db, [user])[0]
 
@@ -204,6 +220,18 @@ def update_user(
 
     fields: list[str] = []
     detail: dict = {}
+    if body.organization is not None:
+        change = body.organization
+        if change.previous_department_id != user.department_id:
+            raise AppError(409, "ORG_CHANGED", "人员归属已发生变化，请刷新后再编辑")
+        new_department = org.checked_department(db, change)
+        if new_department != user.department_id:
+            previous = org.for_user(db, user)
+            fields.append("organization")
+            detail["previous_organization"] = ({"company_id": str(previous.company_id),
+                                               "department_id": str(previous.department_id)} if previous else None)
+            detail["organization"] = {"company_id": str(change.company_id), "department_id": str(new_department)}
+            user.department_id = new_department
     if body.display_name is not None and body.display_name != user.display_name:
         user.display_name = body.display_name
         fields.append("display_name")

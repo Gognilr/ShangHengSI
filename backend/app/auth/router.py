@@ -9,6 +9,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session as DbSession
 
 from app.admin.alerts import admin_alerts
+from app.admin.organization import for_user
 from app.audit import service as audit
 from app.auth import release_notes
 from app.auth.schemas import (
@@ -117,7 +118,9 @@ def me(ctx: AuthContext = Depends(auth_context), db: DbSession = Depends(get_db)
     # 提醒按权限点给，且须已改密（须改密时先去改密，不查询系统状态）
     perms = user_permissions(db, ctx.user.id)
     alerts = admin_alerts(db, perms) if not ctx.user.must_change_password else []
-    return MeOut(user=UserOut.of(db, ctx.user), csrf_token=ctx.session.csrf_token, alerts=alerts, version=get_settings().app_version)
+    return MeOut(user=UserOut.of(db, ctx.user), csrf_token=ctx.session.csrf_token,
+                 organization=None if ctx.user.must_change_password else for_user(db, ctx.user),
+                 alerts=alerts, version=get_settings().app_version)
 
 
 @router.get("/release-notes", response_model=release_notes.ReleaseNotesOut)
