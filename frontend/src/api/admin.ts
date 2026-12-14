@@ -1,5 +1,6 @@
 /** 管理接口（SPEC 19.7）：设置页各标签页的函数按页面分段追加，互不改动。 */
 import { http } from './http'
+import type { AccountAssignment } from './auth'
 import type { Perm } from '@/utils/permissions'
 
 export interface LawsyncSettings {
@@ -16,7 +17,21 @@ export const lawsyncApi = {
 // ---- 账号（设置 - 账号） ----
 export type UserStatus = 'active' | 'disabled'
 
+export interface DirectoryEntry { id: string; name: string; enabled: boolean }
+export interface AccountCompany extends DirectoryEntry { departments: DirectoryEntry[] }
+export type AssignmentChoice = Pick<AccountAssignment, 'company_id' | 'department_id'>
+
+const org = '/admin/organization'
+export const accountDirectoryApi = {
+  list: () => http.get<AccountCompany[]>(org),
+  addCompany: (name: string) => http.post<DirectoryEntry>(`${org}/companies`, { name }),
+  addDepartment: (id: string, name: string) => http.post<DirectoryEntry>(`${org}/companies/${id}/departments`, { name }),
+  edit: (kind: 'companies' | 'departments', id: string, body: { name: string } | { enabled: boolean }) =>
+    http.patch<DirectoryEntry>(`${org}/${kind}/${id}`, body),
+}
+
 export interface UserRow {
+  organization: AccountAssignment | null
   id: string
   username: string
   display_name: string
@@ -31,6 +46,7 @@ export interface UserRow {
 }
 
 export interface UserCreateBody {
+  organization: AssignmentChoice
   username: string
   display_name: string
   password: string
@@ -38,6 +54,7 @@ export interface UserCreateBody {
 }
 
 export interface UserPatchBody {
+  organization?: AssignmentChoice & { previous_department_id: string | null }
   display_name?: string
   role_ids?: number[]
   status?: UserStatus

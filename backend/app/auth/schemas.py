@@ -6,6 +6,7 @@ from typing import Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session as DbSession
 
+from app.admin.organization import Assignment
 from app.db.models import User
 from app.security.passwords import MAX_LENGTH
 
@@ -115,6 +116,7 @@ class AlertOut(BaseModel):
 
 class MeOut(BaseModel):
     user: UserOut
+    organization: Assignment | None = None
     csrf_token: str
     # 管理员提醒（SPEC 6.7）；普通用户始终为空
     alerts: list[AlertOut] = []

@@ -66,14 +66,15 @@ def test_list_sorted_by_created_and_has_fields(admin, make_user):
     assert [i["username"] for i in items] == ["boss", "zed"]
     assert set(items[0]) == {
         "id", "username", "display_name", "role_ids", "status", "must_change_password", "last_login_at",
-        "last_login_ip", "online", "created_at",
+        "last_login_ip", "online", "created_at", "organization",
     }
     assert "password_hash" not in items[0]
+    assert items[0]["organization"] is None
 
 
-def test_create_user_must_change_password_and_audit(admin, db_sessionmaker, login):
+def test_create_user_must_change_password_and_audit(admin, account_organization, db_sessionmaker, login):
     c, csrf = admin
-    r = _create(c, csrf)
+    r = _create(c, csrf, organization=account_organization)
     assert r.status_code == 201
     body = r.json()
     assert body["must_change_password"] is True
@@ -82,7 +83,7 @@ def test_create_user_must_change_password_and_audit(admin, db_sessionmaker, logi
     c2, csrf2 = login("carol", NEW_PASSWORD)
     assert c2.get(f"{API_PREFIX}/tasks").json()["code"] == "PASSWORD_CHANGE_REQUIRED"
     details = _audits(db_sessionmaker, "user_create")
-    assert details == [{"role_ids": U}]
+    assert details == [{"role_ids": U, "organization": account_organization}]
     assert NEW_PASSWORD not in str(_audits(db_sessionmaker, "user_create"))
 
 
@@ -102,48 +103,49 @@ def test_create_user_must_change_password_and_audit(admin, db_sessionmaker, logi
         {"extra": 1},
     ],
 )
-def test_create_validation(admin, over):
+def test_create_validation(admin, account_organization, over):
     c, csrf = admin
-    r = _create(c, csrf, **over)
+    r = _create(c, csrf, organization=account_organization, **over)
     assert r.status_code == 422
     assert r.json()["code"] in ("VALIDATION_ERROR", "ROLE_NOT_FOUND")
 
 
 @pytest.mark.parametrize("username", ["a", "a" * 50, "Bob_1.x@corp-2"])
-def test_create_username_boundaries_ok(admin, username):
+def test_create_username_boundaries_ok(admin, account_organization, username):
     c, csrf = admin
-    assert _create(c, csrf, username=username).status_code == 201
+    assert _create(c, csrf, organization=account_organization, username=username).status_code == 201
 
 
-def test_create_strips_whitespace(admin):
+def test_create_strips_whitespace(admin, account_organization):
     c, csrf = admin
-    r = _create(c, csrf, username="  dave  ", display_name="  戴夫 ")
+    r = _create(c, csrf, organization=account_organization, username="  dave  ", display_name="  戴夫 ")
     assert r.status_code == 201
     assert r.json()["username"] == "dave" and r.json()["display_name"] == "戴夫"
 
 
 @pytest.mark.parametrize("pw", ["short1", "onlyletters", "12345678", "a" * 300])
-def test_create_weak_password(admin, pw):
+def test_create_weak_password(admin, account_organization, pw):
     c, csrf = admin
-    r = _create(c, csrf, password=pw)
+    r = _create(c, csrf, organization=account_organization, password=pw)
     assert r.status_code == 422
     assert r.json()["code"] in {"PASSWORD_TOO_WEAK", "VALIDATION_ERROR"}
     if len(pw) < 200:
         assert r.json()["code"] == "PASSWORD_TOO_WEAK"
 
 
-def test_create_duplicate_username(admin):
+def test_create_duplicate_username(admin, account_organization):
     c, csrf = admin
-    assert _create(c, csrf).status_code == 201
-    r = _create(c, csrf)
+    assert _create(c, csrf, organization=account_organization).status_code == 201
+    r = _create(c, csrf, organization=account_organization)
     assert r.status_code == 409
     assert r.json()["code"] == "USERNAME_EXISTS"
-    assert _create(c, csrf, username="boss").json()["code"] == "USERNAME_EXISTS"
+    assert _create(c, csrf, organization=account_organization, username="boss").json()["code"] == "USERNAME_EXISTS"
 
 
-def test_create_requires_csrf(admin):
+def test_create_requires_csrf(admin, account_organization):
     c, _ = admin
-    r = c.post(USERS, json={"username": "x", "display_name": "x", "password": NEW_PASSWORD, "role_ids": U})
+    r = c.post(USERS, json={"username": "x", "display_name": "x", "password": NEW_PASSWORD,
+                             "role_ids": U, "organization": account_organization})
     assert r.status_code == 403
 
 
@@ -317,10 +319,10 @@ def test_reset_password_weak_and_old_password_invalid(admin, make_user, new_clie
     assert r.status_code == 401
 
 
-def test_audit_never_contains_passwords(admin, make_user, db_sessionmaker):
+def test_audit_never_contains_passwords(admin, make_user, db_sessionmaker, account_organization):
     c, csrf = admin
     u = make_user("alice")
-    _create(c, csrf)
+    assert _create(c, csrf, organization=account_organization).status_code == 201
     c.post(f"{USERS}/{u.id}/reset-password", json={"new_password": NEW_PASSWORD}, headers=_hdr(csrf))
     c.patch(f"{USERS}/{u.id}", json={"display_name": "艾丽丝"}, headers=_hdr(csrf))
     with db_sessionmaker() as s:
@@ -361,3 +363,66 @@ def test_devices_new_ip_notice_and_force_logout(admin, make_user, login, new_cli
     assert a.post(f"{API_PREFIX}/auth/password", json={"old_password": DEFAULT_PASSWORD, "new_password": NEW_PASSWORD},
                   headers=_hdr(a_csrf)).status_code == 204
     assert b.get(ME).status_code == 401 and a.get(ME).status_code == 200
+
+
+ORG = f"{API_PREFIX}/admin/organization"
+
+
+def test_directory_and_transfer_keep_roles_sessions_and_audit_private(admin, make_user, login, db_sessionmaker):
+    c, csrf = admin
+    h = _hdr(csrf)
+    staff = make_user("worker")
+    worker, token = login(staff.username)
+    url = f"{USERS}/{staff.id}"
+    before = worker.get(ME).json()
+    assert before["organization"] is None
+    assert worker.get(ORG).status_code == 403
+    assert worker.post(f"{ORG}/companies", json={"name": "越权"}, headers=_hdr(token)).status_code == 403
+
+    def add(name):
+        company = c.post(f"{ORG}/companies", json={"name": name}, headers=h).json()["id"]
+        path = f"{ORG}/companies/{company}/departments"
+        dept = c.post(path, json={"name": "财务部"}, headers=h).json()["id"]
+        assert c.post(path, json={"name": " 财务部 "}, headers=h).status_code == 409
+        return {"company_id": company, "department_id": dept}
+
+    first, second = add("虚构甲公司"), add("虚构乙公司")
+    assert len(c.get(ORG).json()) == 2
+    assert _create(c, csrf).status_code == 422
+    assert _create(c, csrf, organization={**first, "department_id": second["department_id"]}).status_code == 422
+    original = {"organization": {**first, "previous_department_id": None}}
+    assert worker.patch(url, json=original, headers=_hdr(token)).status_code == 403
+    assert c.patch(url, json=original, headers=h).status_code == 200
+    change = {"organization": {**second, "previous_department_id": first["department_id"]}}
+    assert c.patch(url, json=change, headers=h).status_code == 200
+    assert c.patch(url, json=change, headers=h).json()["code"] == "ORG_CHANGED"
+    assert c.patch(url, json={"organization": None}, headers=h).status_code == 422
+    after = worker.get(ME).json()
+    assert after["user"] == before["user"] and after["csrf_token"] == before["csrf_token"]
+    assert after["organization"] == {**second, "company_name": "虚构乙公司", "department_name": "财务部", "enabled": True}
+    assert _audits(db_sessionmaker)[-1] == {"fields": ["organization"], "previous_organization": first,
+                                          "organization": second}
+    with db_sessionmaker() as db:
+        changes = list(db.scalars(select(AuditLog).where(AuditLog.action == "user_update")))
+        assert len(changes) == 2 and all(r.user_id and r.target_id == str(staff.id) for r in changes)
+        details = str(list(db.scalars(select(AuditLog.detail))))
+        assert "虚构" not in details and "财务部" not in details
+
+
+def test_disabled_organization_keeps_existing_members_without_new_assignments(admin, account_organization):
+    c, csrf = admin
+    h, org = _hdr(csrf), account_organization
+    me = c.get(ME).json()["user"]
+    target = f"{USERS}/{me['id']}"
+    assert c.patch(target, headers=h, json={"organization": {**org, "previous_department_id": None}}).status_code == 200
+    company = f"{ORG}/companies/{org['company_id']}"
+    dept = f"{ORG}/departments/{org['department_id']}"
+    assert c.patch(dept, json={"name": "财务处"}, headers=h).status_code == 200
+    for path in (dept, company):
+        assert c.patch(path, json={"enabled": False}, headers=h).status_code == 200
+        assert _create(c, csrf, organization=org).json()["code"] == "ORG_DISABLED"
+        assert c.patch(target, json={"display_name": "虚构管理员"}, headers=h).status_code == 200
+        own = c.get(ME).json()["organization"]
+        assert own["department_name"] == "财务处" and own["enabled"] is False
+        assert c.patch(path, json={"enabled": True}, headers=h).status_code == 200
+    assert _create(c, csrf, organization=org).status_code == 201

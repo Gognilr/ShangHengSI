@@ -5,7 +5,7 @@ import SiNotice from '@/components/ui/SiNotice.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { authApi, type Device } from '@/api/auth'
+import { authApi, type AccountAssignment, type Device } from '@/api/auth'
 import { ApiError } from '@/api/http'
 import { platform } from '@/platform'
 import { useAuthStore } from '@/stores/auth'
@@ -18,6 +18,19 @@ import SettingSection from '@/components/SettingSection.vue'
 const auth = useAuthStore()
 const router = useRouter()
 const pwdOpen = ref(false)
+const organization = ref<AccountAssignment | null>()
+const orgError = ref('')
+async function loadAssignment() {
+  orgError.value = ''
+  organization.value = undefined
+  try {
+    const me = await authApi.me()
+    if (me.user.id === auth.user?.id) organization.value = me.organization ?? null
+  } catch {
+    orgError.value = '暂时无法读取所属公司和部门'
+  }
+}
+onMounted(loadAssignment)
 const devices = ref<Device[]>([])
 const devicesError = ref('')
 const busy = ref(false)
@@ -79,6 +92,19 @@ async function endOthers() {
         <div class="si-rows narrow">
           <div class="si-row"><span class="si-row-label">显示名</span><span class="si-row-value">{{ auth.user?.display_name }}</span></div>
           <div class="si-row"><span class="si-row-label">用户名</span><span class="si-row-value">{{ auth.user?.username }}</span></div>
+          <div v-if="orgError" class="si-row">
+            <span class="si-row-label">组织归属</span><span>{{ orgError }}</span>
+            <el-button link type="primary" @click="loadAssignment">重试</el-button>
+          </div>
+          <div v-else-if="!organization" class="si-row">
+            <span class="si-row-label">组织归属</span>
+            <span class="si-row-value">{{ organization === undefined ? '正在读取…' : '待分配，请联系账号管理员' }}</span>
+          </div>
+          <template v-else>
+            <div class="si-row"><span class="si-row-label">所属公司</span><span class="si-row-value org">{{ organization.company_name }}</span></div>
+            <div class="si-row"><span class="si-row-label">所属部门</span><span class="si-row-value org">{{ organization.department_name }}</span></div>
+            <div class="si-row"><span class="si-row-value meta">{{ organization.enabled ? '如需更正归属，请联系账号管理员。' : '当前公司或部门已停用，请联系账号管理员调整归属。' }}</span></div>
+          </template>
           <div class="si-row"><span class="si-row-label">角色</span><span class="si-row-value tags"><SiBadge v-for="r in auth.user?.roles ?? []" :key="r" tone="info">{{ r }}</SiBadge><template v-if="!auth.user?.roles.length">无</template></span></div>
           <div class="si-row"><span class="si-row-label">密码</span><span class="si-row-value dots" aria-hidden="true">••••••••</span><el-button link type="primary" @click="pwdOpen = true">修改密码</el-button></div>
         </div>
@@ -107,6 +133,7 @@ async function endOthers() {
 </template>
 
 <style scoped>
+.org { overflow-wrap: anywhere; min-width: 0; }
 .narrow { max-width: 560px; }
 .tags { display: flex; flex-wrap: wrap; gap: 4px; }
 .dots { color: var(--si-ink-3); letter-spacing: 2px; }

@@ -40,7 +40,16 @@ export interface LoginResult {
   csrf_token: string
 }
 
+export interface AccountAssignment {
+  company_id: string
+  company_name: string
+  department_id: string
+  department_name: string
+  enabled: boolean
+}
+
 export interface MeResult extends LoginResult {
+  organization: AccountAssignment | null
   alerts: AdminAlert[]
   version: string
 }

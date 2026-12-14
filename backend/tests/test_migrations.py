@@ -442,3 +442,37 @@ def test_0069_existing_originals_remain_permanent_and_keep_deletion_history():
     finally:
         with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
             admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+def test_0074_keeps_existing_account_and_task_on_upgrade_and_rollback():
+    """仅操作自行生成的临时库。旧账号不猜测归属，回退不删除用户或任务。"""
+    name = "aireview_test_" + uuid.uuid4().hex[:10]
+    with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE "{name}"')
+    url = _url_for(name)
+    cfg = _alembic(url)
+    try:
+        command.upgrade(cfg, "0073")
+        with psycopg.connect(url, autocommit=True) as db:
+            owner = _insert_user(db)
+            task = _insert_task(db, owner)
+            role = db.execute("SELECT id FROM roles WHERE builtin='user'").fetchone()[0]
+            db.execute("INSERT INTO user_roles(user_id,role_id) VALUES (%s,%s)", (owner, role))
+        command.upgrade(cfg, "0074")
+        with psycopg.connect(url, autocommit=True) as db:
+            assert db.execute("SELECT department_id FROM users WHERE id=%s", (owner,)).fetchone() == (None,)
+            company = db.execute("INSERT INTO account_companies(name) VALUES ('虚构公司') RETURNING id").fetchone()[0]
+            dept = db.execute("INSERT INTO account_departments(company_id,name) VALUES (%s,'财务部') RETURNING id",
+                              (company,)).fetchone()[0]
+            db.execute("UPDATE users SET department_id=%s WHERE id=%s", (dept, owner))
+        command.downgrade(cfg, "0073")
+        with psycopg.connect(url, autocommit=True) as db:
+            assert db.execute("SELECT owner_id FROM tasks WHERE id=%s", (task,)).fetchone() == (owner,)
+            assert db.execute("SELECT role_id FROM user_roles WHERE user_id=%s", (owner,)).fetchone() == (role,)
+            assert db.execute("SELECT to_regclass('account_departments')").fetchone() == (None,)
+        command.upgrade(cfg, "head")
+        with psycopg.connect(url, autocommit=True) as db:
+            assert db.execute("SELECT department_id FROM users WHERE id=%s", (owner,)).fetchone() == (None,)
+    finally:
+        with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')

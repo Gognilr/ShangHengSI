@@ -70,12 +70,17 @@ def test_login_and_login_failed_are_audited(make_user, new_client, db_sessionmak
     assert "ghost-user" not in dump and "wrong-pass" not in dump
 
 
-def test_setting_and_account_changes_are_audited(admin, make_user, db_sessionmaker, monkeypatch):
+def test_setting_and_account_changes_are_audited(admin, make_user, db_sessionmaker, monkeypatch, account_organization):
+    _exercise_account_settings(admin, make_user, db_sessionmaker, monkeypatch, account_organization)
+
+
+def _exercise_account_settings(admin, make_user, db_sessionmaker, monkeypatch, account_organization):
     c, csrf = admin
     u = make_user("alice")
     # 账号变更
     assert c.post(f"{API_PREFIX}/admin/users", headers=_hdr(csrf), json={
-        "username": "carol", "display_name": DISPLAY, "password": NEW_PASSWORD, "role_ids": [1]}).status_code == 201
+        "username": "carol", "display_name": DISPLAY, "password": NEW_PASSWORD,
+        "organization": account_organization, "role_ids": [1]}).status_code == 201
     assert c.patch(f"{API_PREFIX}/admin/users/{u.id}", headers=_hdr(csrf), json={"display_name": DISPLAY}).status_code == 200
     assert c.post(f"{API_PREFIX}/admin/users/{u.id}/reset-password", headers=_hdr(csrf),
                   json={"new_password": NEW_PASSWORD}).status_code == 204
@@ -137,10 +142,10 @@ def test_backup_run_is_audited_on_failure(tmp_path, monkeypatch, db_sessionmaker
     assert r[0].detail == {"trigger": "manual", "status": "failed"}
 
 
-def test_audit_details_never_contain_secrets(admin, make_user, login, db_sessionmaker, monkeypatch):
+def test_audit_details_never_contain_secrets(admin, make_user, db_sessionmaker, monkeypatch, account_organization):
     """走一遍带敏感输入的操作后，扫描全部审计行：密码、API 密钥（含末 4 位）、词条、补充要求、公司说明、显示名、原文都不出现。"""
-    test_setting_and_account_changes_are_audited(admin, make_user, db_sessionmaker, monkeypatch)
-    c, csrf = login("alice") if False else admin
+    _exercise_account_settings(admin, make_user, db_sessionmaker, monkeypatch, account_organization)
+    c, csrf = admin
     c.post(f"{API_PREFIX}/tasks", data=form(), headers=_hdr(csrf),
            files=[("files", ("a.docx", docx_bytes(), "application/octet-stream"))])
     with db_sessionmaker() as s:
@@ -149,7 +154,7 @@ def test_audit_details_never_contain_secrets(admin, make_user, login, db_session
             for r in s.scalars(select(AuditLog)))
     assert dump
     for secret in (PASSWORD, NEW_PASSWORD, API_KEY, API_KEY[-4:], TERM, REQ_TEXT, PROFILE_TEXT, DISPLAY, SECRET,
-                   "a.docx", "审计专用"):
+                   "a.docx", "审计专用", "虚构甲公司", "财务部"):
         assert secret not in dump, secret
 
 

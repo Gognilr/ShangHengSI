@@ -77,6 +77,21 @@ def db_sessionmaker(db_engine):
 
 
 @pytest.fixture
+def account_organization(db_sessionmaker):
+    """用于已有创建人员用例的虚构归属，不为其他测试预填组织。"""
+    from app.db.models import AccountCompany, AccountDepartment
+
+    with db_sessionmaker() as db:
+        company = AccountCompany(name="虚构甲公司")
+        db.add(company)
+        db.flush()
+        dept = AccountDepartment(company_id=company.id, name="财务部")
+        db.add(dept)
+        db.commit()
+        return {"company_id": str(company.id), "department_id": str(dept.id)}
+
+
+@pytest.fixture
 def db_app(db_sessionmaker):
     """接入测试库的 app：get_db 改为使用测试库。"""
     from app.db.session import get_db
