@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ApiError } from '@/api/http'
-import { invoiceOa, type FieldKey, type OaAddressStatus, type OaConnectionDraft, type OaDiagnosis, type OaState, type OaTemplate, type StepKey } from '@/api/invoiceOa'
+import { invoiceOa, type FieldKey, type OaAddressStatus, type OaConnectionDraft, type OaDiagnosis, type OaPicker, type OaSamplePage, type OaState, type OaTemplate, type StepKey } from '@/api/invoiceOa'
+import { useAuthStore } from '@/stores/auth'
+import InvoiceOaSamples from '@/components/invoice/InvoiceOaSamples.vue'
 import InvoiceSyncPanel from '@/components/invoice/InvoiceSyncPanel.vue'
 import SettingSection from '@/components/SettingSection.vue'
 import SiBadge from '@/components/ui/SiBadge.vue'
@@ -44,12 +46,17 @@ interface TemplateDraft extends OaTemplate { row: number; existing: boolean; pai
 const templates = ref<TemplateDraft[]>([])
 let sequence = 0, alive = true
 const sample = reactive({ row: null as number | null, start: '', end: '', flow: '' })
+const auth = useAuthStore()
+const manual = ref(false)
+const samples = ref<OaSamplePage | null>(null)
+const reading = ref(false)
+let diagnosticRequest = 0
 const selectedSource = computed(() => templates.value.find(t => t.row === sample.row))
 const invalidFlowId = computed(() => !!sample.flow.trim() && !/^-?\d{1,32}$/.test(sample.flow.trim()))
 const addressCheck = ref<OaAddressStatus | 'checking' | 'error' | ''>('')
 const addressMessages: Record<OaAddressStatus | 'checking' | 'error', string> = {
   checking: '正在核对商衡服务器是否允许此地址…',
-  allowed: '当前商衡应用已放行此地址；尚未连接 OA。',
+  allowed: '地址已放行。此处仅核对访问许可，不代表连接测试结果。',
   not_configured: '商衡服务器尚未配置 OA 允许地址，请联系部署管理员。',
   not_allowed: '此地址未放行，请核对协议、主机、端口与 /seeyon，或联系部署管理员。',
   invalid_address: '仅接受有效的内网 OA 基础地址，请核对地址格式。',
@@ -79,7 +86,45 @@ function add(t?: OaTemplate) {
   templates.value.push({ ...row, field_map: { ...row.field_map }, row: ++sequence, existing: !!t,
     paidText: row.paid_values.join('、'), unconfirmedText: row.unconfirmed_values.join('、') })
 }
-const syncRevision = ref(0)
+const syncRevision = ref(0), sourceRevision = ref('')
+type Area = 'connection' | 'sources' | 'diagnose' | 'sync'
+const area = ref<Area>('connection')
+const panel = ref<InstanceType<typeof InvoiceSyncPanel>>()
+async function showPolicy() {
+  const company = selectedSource.value?.company
+  openArea('sync')
+  await nextTick()
+  if (company) panel.value?.showPolicy(company)
+}
+const navigation = [
+  { key: 'connection', label: '服务器连接' }, { key: 'sources', label: '公司来源' },
+  { key: 'diagnose', label: '选单验证' }, { key: 'sync', label: '同步进度' },
+] as const
+function openArea(key: Area, company?: string) {
+  if (busy.value) return
+  if (key === 'diagnose' && company) {
+    clearReceipt(); samples.value = null; sample.flow = ''
+    const code = state.value?.templates.find(t => t.company === company)?.template_code
+    const row = templates.value.find(t => t.existing && t.template_code === code && t.company === company)
+    sample.row = row?.row ?? null
+    manual.value = false
+  }
+  if (area.value === 'diagnose' && key !== 'diagnose') {
+    diagnosticRequest++; samples.value = null; clearReceipt(); sample.flow = ''
+  }
+  area.value = key
+  void nextTick(() => root.value?.querySelector('.area-nav')?.scrollIntoView({ block: 'nearest' }))
+}
+const draftSources = ref(false)
+function summary(key: Area) {
+  if (key === 'connection') return needsReadback.connection ? '待回读' : !state.value?.connection ? '待设置' :
+    connectionDirty.value || revokePending.value || (isHttp.value && !hasGrant.value && form.allow_http) ? '待保存' :
+    !form.enabled ? '未启用' : isHttp.value && !hasGrant.value ? '待确认 HTTP' : '已保存'
+  if (key === 'sources') return needsReadback.sources ? '待回读' : draftSources.value ? '待保存' :
+    state.value?.templates.length ? state.value.templates.length + ' 家' : '待设置'
+  if (key === 'diagnose') return diagnosis.value?.status === 'passed' ? '本次通过' : '只读'
+  return '按公司'
+}
 function applyConnection(s: OaState) {
   const c = s.connection
   // 以服务器验连后保存的规范地址为准。用户输入的尾斜杠、缺省 /seeyon 不作授权依据。
@@ -95,6 +140,8 @@ function applySources(s: OaState) {
   const previous = selectedSource.value?.template_code.trim()
   templates.value = []
   s.templates.forEach(add)
+  sourceRevision.value = s.sources_revision
+  draftSources.value = false
   sample.row = (templates.value.find(t => t.template_code === previous) ?? templates.value[0])?.row ?? null
   state.value = s
   syncRevision.value++
@@ -104,7 +151,7 @@ const revokePending = computed(() => hasGrant.value && !form.allow_http)
 const revoked = ref(false)
 const connectionDirty = computed(() => {
   const c = state.value?.connection
-  return !c || !!password.value || !reuse.value
+  return !c || !!password.value || !reuse.value || form.enabled !== c.enabled
 })
 // 仅显示本地错误文案；OA 原始错误、URL 和凭据不进入界面。
 const reasons: Record<string, string> = {
@@ -119,7 +166,11 @@ const reasons: Record<string, string> = {
   permission_2248: '接口权限不足（2248），请核对表单流程、文档中心授权。',
   redirect: 'OA 返回了重定向，已停止请求。请配置直接访问地址。', binding: 'OA 未确认专用人员绑定，请核对人员账号。',
   tls: '服务器未能验证 HTTPS 证书，请核对信任链。', length: '下载长度超限或与附件记录不符。',
-  NO_FLOWS: '指定来源及日期没有返回已结束流程。', SAMPLE_NOT_IN_RANGE: '本次来源和日期范围的已结束流程中未找到该数字 ID。请核对日期、流程权限和 ID，未读取样本详情。',
+  NO_FLOWS: '指定来源及日期没有返回已结束流程。', SAMPLE_NOT_IN_RANGE: '本次返回的已结束流程中未匹配该 ID。请核对来源、流程权限或按报销单号选取。',
+  SAMPLE_LIST_CHANGED: 'OA 列表或本次查询条件已变化，请重新查询并选单。',
+  SAMPLE_NUMBER_CHANGED: '所选流程的报销单号已变化或无法确认，请重新查询并选单。',
+  OA_SAMPLE_SOURCE_CHANGED: '请先核对并保存所选来源流程，再查询报销单。',
+  OA_SAMPLE_LABEL: '当前单号字段不支持预览。请核对申报编号映射，或改用数字流程 ID 诊断。',
   SAMPLE_NOT_SELECTED: '未选择获授权的样本。', PAYMENT_STATUS_UNKNOWN: '支付状态未匹配，请核对模板的支付标记。',
   NO_MATCHING_ATTACHMENT: '找不到与电子发票控件匹配的附件。', NO_SAMPLE_PDF: '此样本没有可验证的 PDF 附件。',
   OA_ORIGIN_NOT_ALLOWED: '服务器未放行此 OA 地址，尚未连接 OA。请核对协议、主机和端口；若填写无误，请部署管理员按运维说明 6.1 配置允许的地址并使配置生效，再重试。不需要更换密码或开启同步。',
@@ -127,9 +178,9 @@ const reasons: Record<string, string> = {
   OA_FIELD_MAP_AMBIGUOUS: '不同业务字段不能对应同一显示名，请调整模板字段。',
   OA_PAYMENT_VALUES_INVALID: '请核对已支付与未确认支付标记，两组不能重叠。',
   OA_CONFIG_AMBIGUOUS: '服务器上存在多个 OA 连接，请部署管理员核对配置。',
-  OA_APPROVAL_CHANGED: '地址或传输授权已变更，请刷新页面并核对当前连接。',
+  OA_APPROVAL_CHANGED: '配置或授权已变更。请保留草稿内容，重新打开页面并核对后保存。',
   OA_HTTP_NOT_CONFIRMED: '请在连接区勾选并保存此地址的内网 HTTP 传输确认。',
-  OA_CONNECTION_REQUIRED: '请先在上方保存 OA 服务器连接。',
+  OA_CONNECTION_REQUIRED: '请先保存 OA 服务器连接。',
   OA_CONNECTION_CHANGED: '服务器上已保存的 OA 地址有变化，请重新读取配置后再操作。',
   OA_SAMPLE_RANGE_INVALID: '请选择配置内的模板；区间含首尾最多 93 天。', OA_TEMPLATE_IN_USE: '已同步模板不能删除、更换来源或改属公司；可先停用。',
 }
@@ -147,7 +198,10 @@ async function load() {
   loading.value = true; loadError.value = ''
   try {
     const s = await invoiceOa.get()
-    if (alive) { applyConnection(s); applySources(s); void checkAddress() }
+    if (alive) {
+      applyConnection(s); applySources(s); void checkAddress()
+      area.value = !s.connection ? 'connection' : !s.templates.length ? 'sources' : 'sync'
+    }
   } catch (e) { if (alive) loadError.value = message(e) }
   finally { if (alive) loading.value = false }
 }
@@ -163,9 +217,26 @@ watch([form, password], () => {
   if (!needsReadback.connection) { errors.connection = ''; saved.connection = false }
 }, { deep: true, flush: 'sync' })
 watch(templates, () => {
+  draftSources.value = true
   if (!needsReadback.sources) { errors.sources = ''; saved.sources = false }
 }, { deep: true, flush: 'sync' })
-watch([form, password, selectedSource, sample], () => { diagnosis.value = null; errors.diagnose = '' }, { deep: true, flush: 'sync' })
+function clearReceipt() {
+  diagnosis.value = null
+  errors.diagnose = ''
+}
+function clearSelectionReceipt() {
+  // 筛选/换单只使样本明细和附件结果失效；列表阶段的真实回执仍然适用。
+  const previous = diagnosis.value
+  if (!previous) return
+  diagnosis.value = { ...previous, status: 'unverified',
+    steps: previous.steps.filter(s => ['network', 'rest_login', 'flow_list'].includes(s.key)) }
+  errors.diagnose = ''
+}
+watch([form, password, selectedSource, sample, manual, state, () => auth.user?.id, () => auth.can('sys.invoice_oa')], () => {
+  diagnosticRequest++
+  clearReceipt()
+  samples.value = null
+}, { deep: true, flush: 'sync' })
 function markers(value: string) { return [...new Set(value.split(/[,，、;；\n]/).map(v => v.trim()).filter(Boolean))] }
 function connectionDraft(action: Action): OaConnectionDraft | null {
   const fail = (why: string) => showError(action, why)
@@ -247,6 +318,7 @@ async function saveSources() {
   errors.sources = ''; saved.sources = false
   const c = state.value.connection
   if (!c) return showError('sources', '请先保存 OA 服务器连接。')
+  if (connectionDirty.value || needsReadback.connection) return showError('sources', '请先核对并保存服务器连接，再维护公司来源。')
   if (!templates.value.length) return showError('sources', '请先添加一个 OA 来源流程。')
   const drafts: OaTemplate[] = []
   for (const draft of templates.value) {
@@ -259,18 +331,20 @@ async function saveSources() {
   }
   busy.value = 'sources'
   try {
-    const result = await invoiceOa.saveSources(c.base_url, drafts)
+    const result = await invoiceOa.saveSources(c.base_url, drafts, sourceRevision.value)
     if (!alive) return
     applySources(result)
     await readback('sources')
   } catch (e) { if (alive) showError('sources', message(e)) }
   finally { if (alive) busy.value = '' }
 }
-async function diagnose() {
+async function diagnose(picker?: OaPicker) {
   if (busy.value || !state.value) return
-  errors.diagnose = ''; diagnosis.value = null
+  clearReceipt()
+  const querying = picker && 'offset' in picker
+  if (querying && !picker.offset) samples.value = null
   const c = state.value.connection
-  if (!c || connectionDirty.value) return showError('diagnose', '请先保存上方的 OA 服务器连接，再诊断所选来源。')
+  if (!c || connectionDirty.value) return showError('diagnose', '请先保存 OA 服务器连接，再诊断所选来源。')
   if (isHttp.value && (!hasGrant.value || !form.allow_http)) return showError('diagnose', '请先在连接区保存此地址的内网 HTTP 传输确认。')
   if (!selectedSource.value) return showError('diagnose', '请选择要诊断的 OA 来源流程。')
   const source = sourceDraft(selectedSource.value, 'diagnose')
@@ -278,15 +352,36 @@ async function diagnose() {
   if (!sample.start || !sample.end || sample.end < sample.start || Date.parse(sample.end) - Date.parse(sample.start) > 92 * 86400000) {
     return showError('diagnose', '请选择样本日期；含首尾最多 93 天。')
   }
-  const id = sample.flow.trim()
-  if (invalidFlowId.value) return showError('diagnose', '请填写 OA 数字流程 ID，而不是报销单号；没有 ID 可留空，只检查列表。')
+  if (picker && (needsReadback.connection || needsReadback.sources)) return showError('diagnose', '请先完成连接和来源的保存回读，再查询报销单。')
+  const id = manual.value ? sample.flow.trim() : ''
+  if (manual.value && invalidFlowId.value) return showError('diagnose', '请填写 OA 数字流程 ID，而不是报销单号；没有 ID 可留空，只检查列表。')
+  const seq = ++diagnosticRequest
   busy.value = 'diagnose'
+  reading.value = !!querying
   try {
     const d = await invoiceOa.diagnoseWorkflow(c.base_url, isHttp.value && form.allow_http, source,
-      { start: sample.start, end: sample.end, ...(id ? { sample_flow_id: id } : {}) })
-    if (alive) diagnosis.value = d
-  } catch (e) { if (alive) showError('diagnose', message(e)) }
-  finally { if (alive) busy.value = '' }
+      { start: sample.start, end: sample.end, ...(id ? { sample_flow_id: id } : {}), ...(picker ? { picker } : {}) })
+    if (!alive || seq !== diagnosticRequest) return
+    diagnosis.value = d
+    if (querying && d.samples) {
+      const page = d.samples, previous = samples.value
+      samples.value = previous && page.revision === previous.revision
+        ? { ...page, items: [...previous.items, ...page.items], skipped: previous.skipped + page.skipped }
+        : page
+    } else if (picker) {
+      const issue = d.steps.find(step => ['NO_FLOWS', 'SAMPLE_LIST_CHANGED', 'SAMPLE_NUMBER_CHANGED'].includes(step.code))
+      if (issue || d.status === 'failed') samples.value = null
+      if (issue) showError('diagnose', reasons[issue.code])
+      else if (querying && d.status !== 'failed') showError('diagnose', '未收到可选单据，请核对服务器版本并重试。')
+    }
+    if (d.status === 'failed') {
+      const step = d.steps.find(item => item.status === 'failed')
+      const stage = stages.find(item => item.key === step?.key)
+      if (stage && step) showError('diagnose', stage.title + '：' + (reasons[step.code] || stage.tip))
+    }
+  } catch (e) {
+    if (alive && seq === diagnosticRequest) { samples.value = null; showError('diagnose', message(e)) }
+  } finally { if (alive) { busy.value = ''; reading.value = false } }
 }
 const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.steps.find(r => r.key === s.key) })))
 </script>
@@ -294,14 +389,21 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
 <template>
   <div ref="root" class="oa">
     <h1 class="entry-title">发票与 OA</h1>
-    <p class="entry-lede">分别维护 OA 服务器连接、发票查重来源和后台同步。</p>
+    <p class="entry-lede">先保存连接和公司来源，选单核验后再按公司恢复同步。</p>
     <SiCardSkeleton v-if="loading" :count="2" />
     <SiNotice v-else-if="loadError" type="error" title="未能读取配置" :description="loadError">
       <template #actions><el-button @click="load">重新读取</el-button></template>
     </SiNotice>
     <template v-else-if="state">
-      <el-form :disabled="!!busy" label-position="left" label-width="140px" @submit.prevent>
-        <SettingSection title="OA 服务器连接" description="致远 OA 只读通道。不必先填写来源流程即可保存连接。">
+      <nav aria-label="OA 设置步骤" class="area-nav">
+        <button v-for="(item, index) in navigation" :key="item.key" type="button"
+          :aria-pressed="area === item.key" :aria-label="item.label" :disabled="!!busy" @click="openArea(item.key)">
+          <span class="nav-index">{{ index + 1 }}</span>
+          <span>{{ item.label }}<small>{{ summary(item.key) }}</small></span>
+        </button>
+      </nav>
+      <el-form v-if="area !== 'sync'" :disabled="!!busy" label-position="left" label-width="116px" @submit.prevent>
+        <SettingSection v-if="area === 'connection'" title="OA 服务器连接" description="致远 OA 只读通道。不必先填写来源流程即可保存连接。">
           <el-form-item label="OA 基础地址">
             <el-input v-model="form.base_url" maxlength="500" placeholder="含协议、端口和 /seeyon" autocomplete="off" @blur="checkAddress" />
             <p v-if="addressCheck" class="hint" role="status" data-oa-address>{{ addressMessages[addressCheck] }}</p>
@@ -314,10 +416,13 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
             <p v-if="revokePending" class="hint">当前仍有已保存的确认。撤回会暂停所有来源，不发起连接。</p>
             <p v-if="revoked" class="hint" role="status">已撤回 HTTP 确认并暂停后台同步。</p>
           </el-form-item>
+          <div class="pair">
           <el-form-item label="REST 账号"><el-input v-model="form.rest_username" maxlength="128" autocomplete="off" /></el-form-item>
           <el-form-item label="REST 密码"><el-input v-model="password" type="password" autocomplete="new-password" :placeholder="reuse ? '已设置；留空沿用现有密码' : '输入专用 REST 账号密码'" /></el-form-item>
           <el-form-item label="绑定人员"><el-input v-model="form.login_name" maxlength="128" autocomplete="off" /><p class="hint">填写专用只读 OA 人员登录名，不是人员密码。</p></el-form-item>
           <el-form-item label="启用连接"><el-switch v-model="form.enabled" aria-label="启用连接" /></el-form-item>
+          </div>
+          <p v-if="state.connection && connectionDirty" class="hint">更改凭据或恢复连接后，需要重新按公司确认同步。</p>
           <div class="oa-action">
             <div class="oa-action-controls">
               <el-button :loading="busy === 'test'" @click="testConnection">测试只读连接</el-button>
@@ -325,6 +430,7 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
                 <template #reference><el-button :loading="busy === 'connection'">撤回并暂停同步</el-button></template>
               </el-popconfirm>
               <el-button v-else class="pilot-primary" type="primary" :loading="busy === 'connection'" :disabled="needsReadback.connection" @click="saveConnection">保存并验证连接</el-button>
+              <el-button v-if="state.connection && !connectionDirty && !needsReadback.connection && !revokePending" text @click="openArea('sources')">下一步：设置来源</el-button>
             </div>
             <SiNotice v-if="errors.test" data-oa-feedback="test" type="error" title="只读连接测试未通过" :description="errors.test" />
             <SiNotice v-else-if="tested" type="success" title="只读连接已验证"
@@ -335,9 +441,11 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
             </SiNotice>
           </div>
         </SettingSection>
-        <SettingSection title="发票查重 · OA 来源流程" description="当前接入费用报销的电子发票。每家公司一个来源流程，不拆分查重范围。">
+        <SettingSection v-else-if="area === 'sources'" title="发票查重 · OA 来源流程" description="当前接入费用报销的电子发票。每家公司一个来源流程，不拆分查重范围。">
+          <el-button v-if="!state.connection || connectionDirty || needsReadback.connection" text @click="openArea('connection')">先核对服务器连接</el-button>
           <p v-if="!templates.length" class="empty-line">还未配置来源流程。请使用现场确认的费用报销流程模板编号。</p>
-          <div v-for="(t, index) in templates" :key="t.row" class="tpl">
+          <div class="pair">
+          <div v-for="(t, index) in templates" :key="t.row" class="tpl" @focusin="sample.row = t.row">
             <header><h3>费用报销来源 {{ index + 1 }}</h3><el-button v-if="!t.existing" text @click="templates.splice(index, 1)">移除此草稿</el-button></header>
             <el-form-item label="公司显示名"><el-input v-model="t.company" maxlength="128" /></el-form-item>
             <el-form-item label="OA 模板编号"><el-input v-model="t.template_code" maxlength="20" autocomplete="off" /></el-form-item>
@@ -349,10 +457,13 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
               <el-form-item label="未确认支付标记"><el-input v-model="t.unconfirmedText" /><p class="hint">多项用顿号分隔。未识别的状态不算已支付。</p></el-form-item>
             </details>
           </div>
+          </div>
+          <p v-if="draftSources && state.templates.length" class="hint">本次一并保存所有公司。调整字段或支付标记会重置对应来源的覆盖并暂停同步。</p>
           <el-button v-if="templates.length < 2" @click="add()">添加来源流程</el-button>
           <div class="oa-action">
             <div class="oa-action-controls">
               <el-button class="pilot-primary" type="primary" :loading="busy === 'sources'" :disabled="needsReadback.sources" @click="saveSources">保存来源流程</el-button>
+              <el-button v-if="state.templates.length && !needsReadback.sources" text @click="openArea('diagnose')">下一步：选单验证</el-button>
             </div>
             <SiNotice v-if="saved.sources" type="success" title="来源流程已保存" description="没有更改 OA 凭据或启动后台同步。" />
             <SiNotice v-if="errors.sources" data-oa-feedback="sources" :type="needsReadback.sources ? 'warning' : 'error'" :title="needsReadback.sources ? '已保存，待核对' : '来源流程未保存'" :description="errors.sources">
@@ -360,46 +471,78 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
             </SiNotice>
           </div>
         </SettingSection>
-        <SettingSection title="所选来源诊断" description="使用已保存的 OA 连接，只检查选中的来源流程。不保存草稿，不触发后台同步。">
+        <SettingSection v-else title="所选来源诊断" description="使用已保存的 OA 连接，只检查选中的来源流程。不保存草稿，不触发后台同步。">
+          <el-button v-if="!state.connection || connectionDirty || revokePending || (isHttp && !hasGrant)" text @click="openArea('connection')">先核对服务器连接</el-button>
+          <el-button v-else-if="!state.templates.length || !selectedSource" text @click="openArea('sources')">先核对公司来源</el-button>
           <el-form-item label="待验来源"><el-select v-model="sample.row" placeholder="选择要诊断的来源流程"><el-option v-for="t in templates.filter(t => t.template_code.trim())" :key="t.row" :label="t.company || t.template_code" :value="t.row" /></el-select></el-form-item>
+          <div class="pair">
           <el-form-item label="样本起始日"><el-date-picker v-model="sample.start" type="date" value-format="YYYY-MM-DD" placeholder="选择起始日" /></el-form-item>
           <el-form-item label="样本结束日"><el-date-picker v-model="sample.end" type="date" value-format="YYYY-MM-DD" placeholder="选择结束日" /></el-form-item>
-          <el-form-item label="OA 数字流程 ID" :error="invalidFlowId ? '仅支持 1 至 32 位数字，可带负号；不是报销单号。' : undefined">
-            <el-input v-model="sample.flow" type="text" maxlength="33" autocomplete="off" placeholder="选填，仅限获授权样本" />
-            <p class="hint">没有 OA 数字 ID 可留空，只检查已结束流程列表；详情和附件标为未验证。</p>
-          </el-form-item>
+          </div>
           <div class="oa-action">
             <div class="oa-action-controls">
-              <el-button :disabled="!!busy" @click="diagnose">{{ busy === 'diagnose' ? '正在从服务器诊断…' : '诊断所选来源' }}</el-button>
+              <el-button v-if="!manual" :type="samples ? 'default' : 'primary'" @click="diagnose({ offset: 0 })">{{ reading ? '正在读取报销单…' : samples ? '重新查询' : '查询已结束报销单' }}</el-button>
+              <el-button text @click="manual = !manual; sample.flow = ''">{{ manual ? '返回按报销单号选取' : '仅查列表或手填流程 ID' }}</el-button>
             </div>
+            <template v-if="manual">
+              <el-form-item label="OA 数字流程 ID" :error="invalidFlowId ? '仅支持 1 至 32 位数字，可带负号；不是报销单号。' : undefined">
+                <el-input v-model="sample.flow" type="text" maxlength="33" autocomplete="off" placeholder="选填，仅限获授权样本" />
+                <p class="hint">留空只检查已结束流程列表，不读取单号、详情或附件。</p>
+              </el-form-item>
+              <div class="oa-action-controls">
+                <el-button :disabled="!!busy" @click="diagnose()">{{ busy === 'diagnose' ? '正在从服务器诊断…' : '诊断所选来源' }}</el-button>
+              </div>
+            </template>
+            <InvoiceOaSamples v-else-if="samples" :page="samples" :busy="!!busy" :checking="busy === 'diagnose' && !reading"
+              @request="diagnose" @change="clearSelectionReceipt" />
+            <p v-else class="hint">从已保存的来源按日期读取报销单号，每次最多 10 条。选单后再验证详情和附件。</p>
             <SiNotice v-if="errors.diagnose" data-oa-feedback="diagnose" type="error" title="来源诊断未完成" :description="errors.diagnose" />
           </div>
-          <ol class="steps" aria-label="八步诊断结果" aria-live="polite">
+          <ol v-if="diagnosis" class="steps" aria-label="八步诊断结果" aria-live="polite">
             <li v-for="(r,i) in rows" :key="r.key">
-              <span class="number">{{ i + 1 }}</span><span class="step-name">{{ r.title }}<small v-if="r.result && reasons[r.result.code]">{{ reasons[r.result.code] }}</small><small v-else-if="r.result?.status === 'failed'">{{ r.tip }}</small></span>
+              <span class="number">{{ i + 1 }}</span><span class="step-name">{{ r.title }}<small v-if="samples && r.result?.code === 'SAMPLE_NOT_SELECTED'">请在上方选择一张报销单后验证。</small><small v-else-if="r.result && reasons[r.result.code]">{{ reasons[r.result.code] }}</small><small v-else-if="r.result?.status === 'failed'">{{ r.tip }}</small></span>
               <span v-if="r.result?.count != null" class="count">{{ r.result.count }} 项</span>
               <SiBadge :tone="r.result?.status === 'passed' ? 'ok' : r.result?.status === 'failed' ? 'danger' : 'neutral'">{{ r.result ? stepLabel[r.result.status] : diagnosis ? '未验证' : '未检测' }}</SiBadge>
             </li>
           </ol>
+          <el-button v-if="diagnosis?.status === 'passed'" @click="showPolicy">下一步：查看同步策略</el-button>
           <p class="hint">诊断只验证本次所选样本，不代表历史同步已覆盖，也不替代服务器实际出口的现场验收。</p>
         </SettingSection>
       </el-form>
-      <InvoiceSyncPanel :key="syncRevision" class="sync-panel" :connection-pending="!!busy || connectionDirty || revokePending || needsReadback.connection || needsReadback.sources" />
+      <InvoiceSyncPanel ref="panel" :revision="syncRevision" class="sync-panel" @setup="openArea" @verify="openArea('diagnose', $event)"
+        :connection-pending="!!busy || connectionDirty || draftSources || revokePending || needsReadback.connection || needsReadback.sources" />
     </template>
   </div>
 </template>
 
 <style scoped>
-.sync-panel { margin-top: 16px; }
-.oa { color: var(--si-ink-1); }
+.sync-panel { margin-top: 12px; }
+.oa .entry-lede { margin-bottom: 12px; }
+.oa :deep(.setting-section) { padding: 16px 20px; }
+.oa :deep(.setting-section > .grid) { gap: 12px; }
+.oa { color: var(--si-ink-1); container-type: inline-size; }
+.area-nav, .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 16px; }
+.area-nav { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; padding: 4px; margin-bottom: 16px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-surface-2); }
+.area-nav button { display: flex; text-align: left; align-items: center; gap: 10px; padding: 8px 12px; border-radius: var(--si-radius-control); border: 1px solid transparent; color: var(--si-ink-2); background: transparent; cursor: pointer; font: var(--si-font-h4); }
+.area-nav button:not(:disabled):hover { background: var(--si-surface-1); }
+.area-nav button:focus-visible { outline: 2px solid var(--si-focus); }
+.area-nav button[aria-pressed=true] { color: var(--si-brand); background: var(--si-surface-1); border-color: var(--si-hair); box-shadow: var(--si-shadow-1); }
+.area-nav small { display: block; font: var(--si-font-meta); color: var(--si-ink-3); }
+.nav-index { font: var(--si-font-meta); font-variant-numeric: tabular-nums; }
+.pair { align-items: start; }
+.pair + .el-button { margin-top: 12px; }
+@container (max-width: 760px) {
+  .pair { grid-template-columns: 1fr; }
+  .area-nav { grid-template-columns: 1fr 1fr; }
+}
 .oa :deep(.el-form-item) { margin-bottom: 12px; }
 .oa :deep(.el-form-item__content) { min-width: 0; }
+.oa :deep(.el-date-editor.el-input) { max-width: 100%; }
 .oa :deep(.el-input), .oa :deep(.el-select) { max-width: min(360px, 100%); }
 .hint, .empty-line { font: var(--si-font-body); color: var(--si-ink-3); overflow-wrap: anywhere; }
 p.hint { flex-basis: 100%; margin: 4px 0; }
 .tpl { padding: 16px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-card-2); }
-.tpl + .tpl { margin-top: 12px; }
-.tpl + .el-button { margin-top: 12px; }
+@container (max-width: 760px) { .tpl + .tpl { margin-top: 12px; } }
 .tpl header, .oa-action-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .tpl header { justify-content: space-between; margin-bottom: 12px; }
 .tpl h3 { margin: 0; font: var(--si-font-body); font-weight: 600; }
@@ -413,12 +556,13 @@ details > p.hint { margin: 12px 0; }
   box-shadow: inset 0 1px color-mix(in srgb, currentColor 32%, transparent), var(--si-btn-shadow);
 }
 .oa :deep(.el-button:focus-visible), summary:focus-visible { outline: 2px solid var(--si-focus); outline-offset: 2px; }
-.steps { list-style: none; padding: 0; margin: 16px 0 8px; }
+.steps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 24px; list-style: none; padding: 0; margin: 16px 0 8px; }
 .steps li { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto auto; align-items: start; gap: 8px; padding: 8px 0; border-top: 1px solid var(--si-hair-faint); }
 .number, .count { font: var(--si-font-meta); font-variant-numeric: tabular-nums; color: var(--si-ink-3); }
 .steps :deep(.si-badge) { grid-column: 4; justify-self: end; }
 .step-name { min-width: 0; font: var(--si-font-body); overflow-wrap: anywhere; }
 .step-name small { display: block; font: var(--si-font-body); color: var(--si-warn-ink); }
+@container (max-width: 760px) { .steps { grid-template-columns: 1fr; } }
 @container (max-width: 440px) {
   .oa :deep(.el-form-item) { display: block; }
   .oa :deep(.el-form-item__label) { justify-content: start; height: auto; margin-bottom: 4px; line-height: 1.5; }

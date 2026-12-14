@@ -1,6 +1,7 @@
-"""OA 配置与分步验连；响应、审计绝不包含凭据、财务字段或原文件。"""
+"""OA 配置与分步验连；仅主动选单返回报销单号，审计只记步骤与状态。"""
 import os
 from datetime import date
+from time import monotonic
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
@@ -59,9 +60,26 @@ class AddressDraft(BaseModel):
 
 
 class SourceConfig(BaseModel):
+    sources_revision: str | None = Field(default=None, min_length=64, max_length=64)
     model_config = ConfigDict(extra="forbid")
     expected_base_url: str = Field(min_length=1, max_length=512)
     templates: list[TemplateConfig] = Field(min_length=1, max_length=2)
+
+
+Revision = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
+
+
+class SamplePage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    offset: int = Field(ge=0, strict=True)
+    revision: Revision | None = None
+
+
+class SampleChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    index: int = Field(ge=0, strict=True)
+    revision: Revision
+    proof: Revision
 
 
 class WorkflowDiagnosticInput(BaseModel):
@@ -69,6 +87,7 @@ class WorkflowDiagnosticInput(BaseModel):
     expected_base_url: str = Field(min_length=1, max_length=512)
     allow_http: bool = Field(default=False, strict=True)
     template: TemplateConfig
+    picker: SamplePage | SampleChoice | None = None
     start: date
     end: date
     sample_flow_id: str | None = Field(default=None, pattern=r"^-?[0-9]{1,32}$")
@@ -146,16 +165,21 @@ def _templates(db, conn):
                       .order_by(InvoiceOATemplate.template_code)).all()
 
 
+def _sources_revision(rows):
+    return approval.digest([(t.id, t.template_code, t.company, t.enabled, t.field_map) for t in rows])
+
+
 def config_view(db: Session):
     db.execute(text("SELECT pg_advisory_xact_lock_shared(1936289908, 3902)"))
     conn = _connection(db)
     templates = []
-    for t in _templates(db, conn):
+    rows = _templates(db, conn)
+    for t in rows:
         fields, paid, unconfirmed = template_rules(t)
         templates.append({"template_code": t.template_code, "company": t.company, "enabled": t.enabled,
                           "field_map": fields, "paid_values": paid, "unconfirmed_values": unconfirmed})
     approved, revision = approval.http_grant(db, conn)
-    return {"http_revision": revision, "http_confirmed": approved,
+    return {"sources_revision": _sources_revision(rows), "http_revision": revision, "http_confirmed": approved,
             "connection": {"base_url": conn.base_url, "rest_username": conn.rest_username,
                            "login_name": conn.login_name, "password_set": bool(conn.rest_password_enc),
                            "enabled": conn.enabled} if conn else None,
@@ -330,6 +354,8 @@ def save_templates(db, user_id, cfg: SourceConfig):
     """不读取密码、不发 OA 请求；不自动开启或恢复同步。"""
     _config_lock(db)
     conn = _saved_connection(db, cfg.expected_base_url)
+    if cfg.sources_revision is not None:
+        approval.check_revision(cfg.sources_revision, _sources_revision(_templates(db, conn)))
     _validate_templates(cfg.templates)
     old = {t.template_code: t for t in _templates(db, conn)}
     requested = {t.template_code: t for t in cfg.templates}
@@ -358,11 +384,43 @@ def diagnose_workflow(db, user_id, body: WorkflowDiagnosticInput):
     base = controlled_base(conn.base_url, body.allow_http)
     if base.startswith("http://") and not approval.http_grant(db, conn)[0]:
         raise AppError(409, "OA_HTTP_NOT_CONFIRMED", "请在连接区保存当前地址的明文传输确认")
+    scope = None
+    if body.picker is not None:
+        if body.sample_flow_id is not None:
+            raise AppError(422, "OA_SAMPLE_CONFLICT", "不能同时指定手填流程和选单")
+        t = body.template
+        saved = next((row for row in _templates(db, conn) if row.template_code == t.template_code), None)
+        if (not saved or saved.company != t.company or saved.enabled != t.enabled
+                or template_rules(saved) != (_labels(t), t.paid_values, t.unconfirmed_values)):
+            raise AppError(409, "OA_SAMPLE_SOURCE_CHANGED", "请先保存并核对当前来源，再查询报销单")
+        # 不能把可编辑字段映射当作任意表单字段预览。其余自定义字段仍可通过原有诊断验证。
+        if _labels(t)["order_number"] not in mapper.SAMPLE_NUMBER_LABELS:
+            raise AppError(422, "OA_SAMPLE_LABEL", "选单需使用明确的报销编号字段")
+        scope = approval.digest(user_id, conn.id, base, conn.rest_username, conn.login_name, conn.rest_password_enc.hex(),
+                                approval.http_grant(db, conn)[1], saved.id, saved.field_map,
+                                saved.company, saved.enabled, body.start, body.end)
     password = crypto.decrypt_text(conn.rest_password_enc)
-    return _diagnose(db, user_id, body, body.template, conn, base, password, body.allow_http)
+    return _diagnose(db, user_id, body, body.template, conn, base, password, body.allow_http, scope)
 
 
-def _diagnose(db, user_id, body, t, cfg, base, password, allow_http):
+def _sample_page(client, flows, revision, offset, field_map):
+    # FromFinish 只有流程 ID。每次主动查询至多读十份表单，首条后计时限流，不拉附件。
+    items, skipped = [], 0
+    deadline = monotonic() + 8
+    for index in range(offset, min(offset + 10, len(flows))):
+        if index > offset and monotonic() >= deadline:
+            break
+        try:
+            number = mapper.sample_number(client.detail(flows[index]), field_map)
+        except mapper.MappingError:
+            skipped += 1
+            continue
+        items.append({"index": index, "order_number": number, "proof": approval.digest(revision, index, number)})
+    return {"items": items, "revision": revision, "total": len(flows), "skipped": skipped,
+            "next_offset": offset + len(items) + skipped}
+
+
+def _diagnose(db, user_id, body, t, cfg, base, password, allow_http, scope=None):
     if not 0 <= (body.end - body.start).days <= 92:
         raise AppError(422, "OA_SAMPLE_RANGE_INVALID", "请选择不超过 93 天的诊断区间")
     steps = {key: {"key": key, "status": "unverified", "code": "NOT_RUN"} for key in STEPS}
@@ -372,7 +430,11 @@ def _diagnose(db, user_id, body, t, cfg, base, password, allow_http):
         if count is not None:
             steps[key]["count"] = count
 
+    samples = None
+    picker = body.picker if scope is not None else None
+
     def run():
+        nonlocal samples
         at = "network"
         try:
             with OAClient(base, allow_http=allow_http) as client:
@@ -383,15 +445,39 @@ def _diagnose(db, user_id, body, t, cfg, base, password, allow_http):
                 report(at)
                 at = "flow_list"
                 flows = client.finished(t.template_code, body.start, body.end)
+                if picker is not None:
+                    flows = sorted(set(flows))
                 if not flows:
                     report(at, "unverified", "NO_FLOWS", 0)
                     return
                 report(at, count=len(flows))
                 at = "flow_detail"
-                if not body.sample_flow_id or body.sample_flow_id not in flows:
-                    report(at, "unverified", "SAMPLE_NOT_SELECTED" if not body.sample_flow_id else "SAMPLE_NOT_IN_RANGE")
+                flow_id = body.sample_flow_id
+                if picker is not None:
+                    # 每次翻页和选中后重新读取列表；列表顺序无关，成员变化必须重查。
+                    revision = approval.digest(scope, flows)
+                    position = picker.offset if isinstance(picker, SamplePage) else picker.index
+                    initial = isinstance(picker, SamplePage) and position == 0 and picker.revision is None
+                    if position >= len(flows) or (not initial and picker.revision != revision):
+                        report(at, "unverified", "SAMPLE_LIST_CHANGED")
+                        return
+                    if isinstance(picker, SamplePage):
+                        samples = _sample_page(client, flows, revision, picker.offset, t.field_map)
+                        report(at, "unverified", "SAMPLE_NOT_SELECTED")
+                        return
+                    flow_id = flows[picker.index]
+                if not flow_id or flow_id not in flows:
+                    report(at, "unverified", "SAMPLE_NOT_SELECTED" if not flow_id else "SAMPLE_NOT_IN_RANGE")
                     return
-                detail = client.detail(body.sample_flow_id)
+                detail = client.detail(flow_id)
+                if isinstance(picker, SampleChoice):
+                    try:
+                        number = mapper.sample_number(detail, t.field_map)
+                    except mapper.MappingError:
+                        number = None
+                    if number is None or picker.proof != approval.digest(picker.revision, picker.index, number):
+                        report(at, "unverified", "SAMPLE_NUMBER_CHANGED")
+                        return
                 report(at)
                 at = "mapping"
                 form = mapper.map_form(detail, t.field_map, paid_values=t.paid_values,
@@ -401,7 +487,7 @@ def _diagnose(db, user_id, body, t, cfg, base, password, allow_http):
                     return
                 report(at)
                 at = "attachments"
-                refs = mapper.match_attachments(client.attachments(body.sample_flow_id), body.sample_flow_id,
+                refs = mapper.match_attachments(client.attachments(flow_id), flow_id,
                                                 form.attachment_ref)
                 if not refs:
                     report(at, "unverified", "NO_MATCHING_ATTACHMENT", 0)
@@ -431,4 +517,7 @@ def _diagnose(db, user_id, body, t, cfg, base, password, allow_http):
                                                      for s in steps.values()]})
     db.commit()
     # 自动探测或 Mock 成功均不代签现场验收。
-    return {"status": status, "steps": list(steps.values()), "field_verified": False}
+    receipt = {"status": status, "steps": list(steps.values()), "field_verified": False}
+    if samples is not None:
+        receipt["samples"] = samples
+    return receipt

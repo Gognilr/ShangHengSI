@@ -121,6 +121,27 @@ def _payment(row, paid_values, unconfirmed_values):
     return states.pop() if len(states) == 1 else "unknown"
 
 
+# 管理页查询只投影明确的报销编号；不允许借自定义字段名读取任意表单内容。
+SAMPLE_NUMBER_LABELS = frozenset(("申报编号", "申报单号", "报销单号", "报销编号", "报销单编号",
+                                  "费用报销单号", "费用报销单编号", "申请单号", "申请编号", "单据编号",
+                                  "单据号", "凭证号", "流水号", "单号", "编号"))
+
+
+def sample_number(detail: dict, field_map: dict | None) -> str:
+    label = validate_mapping(field_map)["order_number"]
+    form = detail.get("formContent") if isinstance(detail, dict) else None
+    values = form.get("values") if isinstance(form, dict) else None
+    if label not in SAMPLE_NUMBER_LABELS or not isinstance(values, list):
+        raise MappingError("OA_FIELD_MISSING")
+    matches = [row for row in values if isinstance(row, dict) and row.get("displayName") == label]
+    if len(matches) != 1:
+        raise MappingError("OA_FIELD_AMBIGUOUS" if matches else "OA_FIELD_MISSING")
+    value = _value(matches[0])
+    if type(value) not in (str, int) or not str(value).strip() or len(str(value)) > 128 or not str(value).isprintable():
+        raise MappingError("OA_ORDER_NUMBER_INVALID")
+    return str(value).strip()
+
+
 def map_form(detail: dict, field_map: dict | None = None, *, paid_values=DEFAULT_PAID,
              unconfirmed_values=DEFAULT_UNCONFIRMED) -> MappedForm:
     validate_payment_values(paid_values, unconfirmed_values)

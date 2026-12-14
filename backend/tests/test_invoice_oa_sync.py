@@ -478,3 +478,68 @@ def test_saved_mapping_changes_mock_sync_order(world, actor, monkeypatch, db_ses
     with db_sessionmaker() as db:
         order = db.scalar(select(InvoiceOAOrder).where(InvoiceOAOrder.template_id == ids[0]))
         assert decrypt_text(order.order_number_enc) == "虚构映射结果-009"
+
+
+def test_admin_progress_is_per_company_local_and_not_coverage(world, actor, db_sessionmaker, monkeypatch):
+    from app.db.models import Job
+
+    (a, b), mock, now, today = world
+    monkeypatch.setenv("INVOICE_OA_SYNC_APPROVED", "1")
+    admin, csrf = actor("progress-admin", "sys.invoice_oa")
+    url = "/api/v1/admin/invoice-oa/sync"
+    mock.fail_file = ATT_COPY
+    assert _tick(db_sessionmaker, a, now, mock, kind="history")["status"] == "failed"
+    assert _tick(db_sessionmaker, b, now, mock, kind="history")["status"] == "done"
+    assert _tick(db_sessionmaker, b, now, mock, kind="incremental")["status"] == "done"
+    with db_sessionmaker.begin() as db:
+        for tid, mode, status, heartbeat in (
+            (a, "paid", "running", now - timedelta(hours=1)),
+            (b, "history", "running", now),
+            (b, "unpaid", "queued", None),
+            (b, "incremental", "done", None),
+            (a, "private-test", "queued", None),
+        ):
+            db.add(Job(type="invoice_oa_sync", status=status, heartbeat_at=heartbeat,
+                       payload={"template_id": str(tid), "mode": mode, "extra": "private-test"}))
+    before = len(mock.windows)
+    result = admin.get(url)
+    assert result.is_success
+    assert not any(v in result.text for v in (BASE, "mock-rest", "private-test", FLOW_A, FLOW_B, ATT_COPY))
+    by_id = {t["template_id"]: t for t in result.json()["templates"]}
+    failed, reading = by_id[str(a)], by_id[str(b)]
+    assert failed["history_receipt"] is None and failed["next_retry_at"]
+    assert failed["order_count"] == failed["invoice_count"] == 0
+    assert failed["tasks"] == [{"mode": "paid", "status": "stale"}]
+    assert reading["tasks"] == [{"mode": "history", "status": "running"}, {"mode": "unpaid", "status": "queued"}]
+    assert reading["history_receipt"]["returned"] == reading["order_count"] == reading["invoice_count"] == 1
+    assert reading["history_receipt"]["end"] == reading["covered_to"] < today.isoformat()
+    assert reading["incremental_receipt"]["end"] == today.isoformat()
+    assert reading["incremental_receipt"]["returned"] == 0
+    assert reading["last_incremental_at"] and reading["history_locked"]
+    assert len(mock.windows) == before
+    headers = {"X-CSRF-Token": csrf}
+    change = {"revision": result.json()["revision"], "ocr_start_hour": 20, "ocr_end_hour": 6}
+    assert admin.put(f"{url}/{b}", headers=headers, json=change).is_success
+    assert admin.put(f"{url}/{b}", headers=headers, json=change).status_code == 409
+
+
+def test_partial_history_does_not_expose_cursor_or_claim_finished(world, actor, db_sessionmaker, monkeypatch):
+    (a, b), mock, now, _ = world
+    monkeypatch.setenv("INVOICE_OA_SYNC_APPROVED", "1")
+    monkeypatch.setattr(sync, "DOWNLOADS_PER_JOB", 1)
+    assert _tick(db_sessionmaker, a, now, mock, kind="history")["code"] == "bounded_slice"
+    with db_sessionmaker.begin() as db:
+        raw = db.get(InvoiceSyncState, a).window_cursor
+        db.get(InvoiceSyncState, b).window_cursor = "unreadable-legacy"
+    admin, _ = actor("slice-reader", "sys.invoice_oa")
+    url = "/api/v1/admin/invoice-oa/sync"
+    result = admin.get(url)
+    assert result.is_success and "signature" not in result.text and "unreadable-legacy" not in result.text
+    items = {t["template_id"]: t for t in result.json()["templates"]}
+    part = items[str(a)]
+    assert part["history_slice"]["processed"] == 0 and part["history_slice"]["total"] == 1
+    assert part["history_receipt"] is part["covered_to"] is None
+    assert items[str(b)]["history_locked"] and items[str(b)]["history_receipt"] is None
+    with db_sessionmaker() as db:
+        assert db.get(InvoiceSyncState, a).window_cursor == raw
+        assert db.get(InvoiceSyncState, b).window_cursor == "unreadable-legacy"

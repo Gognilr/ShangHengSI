@@ -400,3 +400,100 @@ def test_selected_source_empty_and_unmatched_samples_are_not_full_passes(replay,
     _no_sensitive(r.text)
     with db_sessionmaker() as db:
         assert not db.scalars(select(InvoiceOATemplate)).all()  # 诊断所选草稿不保存。
+
+
+def test_pick_by_order_number_rechecks_scope_and_detail_without_exposing_flow_or_importing(
+        replay, actor, files_dir, db_sessionmaker, caplog, monkeypatch):
+    caplog.set_level(logging.INFO)
+    admin = actor("oa_pick_admin", "sys.invoice_oa")
+    other = actor("oa_pick_other", "content.invoice_audit")
+    conf = _config()
+    body = {"expected_base_url": BASE, "template": conf["templates"][0],
+            "start": "2026-01-01", "end": "2026-01-07"}
+    lookup = {**body, "picker": {"offset": 0}}
+    route = "/diagnose-workflow"
+    assert _request(other, "POST", route, lookup).status_code == 403
+    assert _request(admin, "PUT", "/config", conf).is_success
+    replay.calls.clear()
+    draft = {**body["template"], "field_map": {"order_number": "经办人"}}
+    assert _request(admin, "POST", route, {**lookup, "template": draft}).status_code == 409
+    assert _request(admin, "POST", route, {**lookup, "sample_flow_id": FLOW}).status_code == 422
+    assert not replay.calls
+    r = _request(admin, "POST", route, lookup)
+    assert r.is_success and r.headers["Cache-Control"] == "no-store"
+    assert r.json()["status"] == "unverified" and r.json()["steps"][3]["code"] == "SAMPLE_NOT_SELECTED"
+    page = r.json()["samples"]
+    assert page["total"] == page["next_offset"] == 1 and page["skipped"] == 0
+    item, = page["items"]
+    assert set(item) == {"order_number", "index", "proof"} and item["order_number"] == PRIVATE_FORM
+    _no_sensitive(r.text.replace(PRIVATE_FORM, ""))
+    assert replay.calls == [("POST", "token"), ("GET", "flow/FromFinish/MOCK_A/2026-01-01/2026-01-07"),
+                            ("GET", f"flow/data/{FLOW}")]
+    chosen = {**body, "picker": {"revision": page["revision"], "index": item["index"], "proof": item["proof"]}}
+    replay.calls.clear()
+    for change in ({"template": conf["templates"][1]}, {"end": "2026-01-08"}):
+        result = _request(admin, "POST", route, {**chosen, **change})
+        assert result.json()["steps"][3]["code"] == "SAMPLE_LIST_CHANGED"
+    assert not any(path.startswith("flow/data/") for _, path in replay.calls)
+    replay.mode = "empty"
+    assert _request(admin, "POST", route, chosen).json()["steps"][2]["code"] == "NO_FLOWS"
+    replay.mode = "ok"
+    with monkeypatch.context() as m:
+        m.setattr(oa_client.OAClient, "detail", lambda *args: {"formContent": {"values": [
+            {"displayName": "申报编号", "value": "MOCK-CHANGED"},
+        ]}})
+        assert _request(admin, "POST", route, chosen).json()["steps"][3]["code"] == "SAMPLE_NUMBER_CHANGED"
+    assert not any("attachment" in path for _, path in replay.calls)
+    result = _request(admin, "POST", route, chosen)
+    assert result.json()["status"] == "passed" and "samples" not in result.json()
+    assert replay.calls[-3:] == [("GET", f"coll/attachments/{FLOW}/0"), ("POST", "token"),
+                                ("GET", f"attachment/file/{FILE}")]
+    with db_sessionmaker() as db:
+        for table in (InvoiceOAOrder, InvoiceOAAttachment, InvoiceIdentity, InvoiceSyncState):
+            assert db.scalar(select(func.count()).select_from(table)) == 0
+        _no_sensitive(result.text + caplog.text + str(list(db.scalars(select(AuditLog.detail)))))
+    assert not any(p.is_file() for p in files_dir.rglob("*"))
+
+
+def test_picker_pages_only_returned_ids_and_skips_missing_numbers(replay, actor, files_dir, monkeypatch):
+    admin = actor("oa_page_admin", "sys.invoice_oa")
+    conf = _config()
+    assert _request(admin, "PUT", "/config", conf).is_success
+    body = {"expected_base_url": BASE, "template": conf["templates"][0],
+            "start": "2026-01-01", "end": "2026-01-07"}
+    calls = []
+    flows = [f"-{n:06}" for n in range(1, 12)]
+
+    def detail(_, flow):
+        calls.append(flow)
+        return {"formContent": {"values": [] if flow == flows[1] else [
+            {"displayName": "申报编号", "displayValue": "MOCK" + flow, "value": None},
+        ]}}
+
+    monkeypatch.setattr(oa_client.OAClient, "finished", lambda *args: [*reversed(flows), flows[0]])
+    monkeypatch.setattr(oa_client.OAClient, "detail", detail)
+    route = "/diagnose-workflow"
+    page = _request(admin, "POST", route, {**body, "picker": {"offset": 0}}).json()["samples"]
+    assert page["total"] == 11 and page["next_offset"] == 10 and page["skipped"] == 1
+    assert len(page["items"]) == 9 and calls == flows[:10]
+    more = {"offset": 10, "revision": page["revision"]}
+    second = _request(admin, "POST", route, {**body, "picker": more}).json()["samples"]
+    assert second["items"][0]["order_number"] == "MOCK-000011" and calls == flows
+    flows.pop(0)
+    stale = _request(admin, "POST", route, {**body, "picker": more}).json()
+    assert stale["steps"][3]["code"] == "SAMPLE_LIST_CHANGED" and "samples" not in stale
+
+
+def test_stale_source_bundle_cannot_replace_other_company(replay, actor, files_dir):
+    admin = actor("oa-source-conflict", "sys.invoice_oa")
+    draft = _config()
+    templates = draft.pop("templates")
+    old = _request(admin, "PUT", "/connection", draft).json()
+    replay.calls.clear()
+    body = {"expected_base_url": BASE, "templates": templates, "sources_revision": old["sources_revision"]}
+    current = _request(admin, "PUT", "/sources", body)
+    assert current.is_success and current.json()["sources_revision"] != old["sources_revision"]
+    failed = _request(admin, "PUT", "/sources", {**body, "templates": templates[:1]})
+    assert failed.status_code == 409 and failed.json()["code"] == "OA_APPROVAL_CHANGED"
+    assert admin[0].get(URL + "/config").json()["templates"] == current.json()["templates"]
+    assert not replay.calls

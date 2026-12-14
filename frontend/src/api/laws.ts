@@ -13,15 +13,16 @@ export interface ImportDiff {
   added?: LawDiffItem[]; changed?: LawDiffItem[]; matched?: LawDiffItem[]; fulltext?: LawDiffItem[]
   skipped?: { file: number; row: number; reason: string }[]
   unmatched?: { file: string; reason: string }[]
-  fulltext_failed?: { title: string; reason: string }[]; duplicates?: number
+  fulltext_failed?: { title: string; published_on?: string; reason: string }[]; duplicates?: number
 }
 export interface LawImport {
+  batch?: { matched: number; failed: number; eligible: number | null }
   id: string; kind: string; status: string; added: number; changed: number; unchanged: number; skipped: number
   error: string | null; created_at: string; file_names: string[]; diff?: ImportDiff | null
 }
 export const lawsApi = {
-  list: (query: { q?: string; category?: string; status?: string; page?: number; page_size?: number }) =>
-    http.get<{ items: LawRow[]; total: number; counts: Record<string, number> }>('/admin/laws', query),
+  list: (query: { q?: string; category?: string; status?: string; fulltext?: string; page?: number; page_size?: number }) =>
+    http.get<{ items: LawRow[]; total: number; counts: Record<string, number>; readable?: Record<string, number> }>('/admin/laws', query),
   fulltext: (id: number) =>
     http.get<{ articles: { seq: number; text: string }[] }>(`/admin/laws/${id}/fulltext`),
   update: (id: number, replaced_by: string) => http.patch<LawRow>(`/admin/laws/${id}`, { replaced_by }),

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SiStack from '@/components/ui/SiStack.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
 import SiBadge from '@/components/ui/SiBadge.vue'
 import { nextTick, computed, watch, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
@@ -22,6 +23,22 @@ const canSync = computed(() => auth.can('sys.lawsync'))
 const rows = ref<LawRow[]>([])
 const records = ref<LawImport[]>([])
 const counts = ref<Record<string, number>>({})
+const readable = ref<Record<string, number>>()
+const coverage = computed(() => {
+  const data = readable.value
+  if (!data || error.value) return []
+  return (['total', 'valid'] as const).map(key => {
+    const all = counts.value[key]
+    const found = data[key]
+    return {
+      label: key === 'total' ? '全库' : '现行有效', all, found,
+      segments: [
+        { key: 'available', label: '可阅读', value: found, color: 'var(--si-brand-2)' },
+        { key: 'missing', label: '仅目录', value: all - found, color: 'var(--si-hair-strong)' },
+      ],
+    }
+  })
+})
 const total = ref(0)
 const reading = ref<LawRow | null>(null)
 const readerOpen = ref(false)
@@ -81,7 +98,7 @@ async function jumpMatch(position: number) {
 }
 watch(markedArticles, () => void jumpMatch(1))
 
-const filter = reactive({ q: '', category: '', status: '', page: 1, page_size: 20 })
+const filter = reactive({ q: '', category: '', status: '', fulltext: '', page: 1, page_size: 20 })
 const enabled = ref(false)
 const settingsLoaded = ref(false)
 const loading = ref(false)
@@ -108,16 +125,16 @@ let reloadQueued = false
 async function load(silent = false) {
   if (loading.value) { reloadQueued = true; return }
   loading.value = true
-  if (!silent) error.value = ''
+  if (!silent && !loaded.value) error.value = ''
   try {
     if (canLaws.value) {
       const [list, imports, settings] = await Promise.all([lawsApi.list(filter), lawsApi.imports(), lawsApi.settings()])
       if (!active) return
-      rows.value = list.items; total.value = list.total; counts.value = list.counts
+      rows.value = list.items; total.value = list.total; counts.value = list.counts; readable.value = list.readable
       records.value = imports.items; enabled.value = settings.refs_enabled; settingsLoaded.value = true; error.value = ''
       if (detailOpen.value && detail.value?.status === 'parsing') await loadDetail(detail.value.id)
     }
-  } catch (e) { if (!silent) error.value = `加载失败：${err(e)}。请刷新页面后重试。` }
+  } catch (e) { error.value = `未能刷新法规库，当前列表可能已过期：${err(e)}。请刷新后重试。` }
   finally {
     loading.value = false
     loaded.value = true
@@ -154,20 +171,31 @@ async function upload() {
   } catch (e) { uploadError.value = err(e) }
   finally { saving.value = false }
 }
+let detailRequest = 0
 async function loadDetail(id: string) {
+  const request = ++detailRequest
+  detail.value = null
   detailOpen.value = true; detailLoading.value = true; detailError.value = ''
-  try { detail.value = await lawsApi.detail(id) }
-  catch (e) { detailError.value = err(e) }
-  finally { detailLoading.value = false }
+  try {
+    const result = await lawsApi.detail(id)
+    if (request === detailRequest && result.id === id) detail.value = result
+  } catch (e) { if (request === detailRequest) detailError.value = err(e) }
+  finally { if (request === detailRequest) detailLoading.value = false }
 }
 async function decide(action: 'apply' | 'discard') {
-  if (!detail.value) return
+  const selected = detail.value
+  if (!selected || detailLoading.value || saving.value) return
   try {
     await ElMessageBox.confirm(action === 'apply' ? '确认将所列法规目录和全文差异写入法规库？' : '放弃本次更新及暂存全文？此操作无法恢复。',
       action === 'apply' ? '确认生效' : '放弃更新', { type: 'warning', confirmButtonText: action === 'apply' ? '确认生效' : '放弃', cancelButtonText: '取消' })
   } catch { return }
   saving.value = true
-  try { detail.value = await lawsApi[action](detail.value.id); ElMessage.success(action === 'apply' ? '更新已生效' : '已放弃更新'); await load() }
+  try {
+    if (detail.value?.id !== selected.id || !detailOpen.value) return
+    detail.value = await lawsApi[action](selected.id)
+    ElMessage.success(action === 'apply' ? '更新已生效' : '已放弃更新')
+    await load()
+  }
   catch (e) { detailError.value = err(e) }
   finally { saving.value = false }
 }
@@ -194,6 +222,10 @@ const sync = ref<LawsyncSettings | null>(null)
 const syncForm = reactive({ enabled: false, interval: 'monthly' as 'monthly' | 'weekly' })
 const syncError = ref('')
 const syncRunning = ref(false)
+const syncSubmitting = ref(false)
+const syncBusy = computed(() => syncRunning.value || syncSubmitting.value)
+const syncUnknown = ref(false)
+const queued = computed(() => syncRunning.value && sync.value?.queue_state === 'queued')
 let syncTimer: ReturnType<typeof setInterval> | null = null
 // 同一时间只有一个未完成的导入（解析中或待确认），任何来源都会挡住“立即同步”，须给出直达入口
 const openImport = computed(() => records.value.find(r => ['parsing', 'pending'].includes(r.status)) ?? null)
@@ -204,30 +236,43 @@ const SYNC_FAIL: Record<string, string> = {
   INTERNAL: '系统内部错误，可改用手动导入',
 }
 const syncResult = computed(() => {
-  if (syncRunning.value) return '正在同步：从国家法律法规数据库拉取目录与全文，通常需要几分钟，可离开本页'
+  if (syncUnknown.value) return '未能确认同步状态，请刷新查看，勿重复提交'
+  if (syncSubmitting.value) return '正在提交本批同步请求'
+  if (queued.value) return '已排队，等待后台开始同步，可离开本页'
+  if (syncRunning.value) return '正在读取官方目录与全文，可离开本页'
+  if (!sync.value) return '正在读取状态'
   const s = sync.value?.last_status
   if (!s) return '尚未运行'
   if (!s.ok) return `同步失败：${SYNC_FAIL[s.reason ?? ''] ?? SYNC_FAIL.INTERNAL}`
-  return openImport.value?.kind === 'sync' ? '已生成更新，等待确认' : '同步成功'
+  return openImport.value?.kind === 'sync' ? '已生成差异，等待确认' : '已生成过差异，请在同步时间线核对确认状态'
 })
 // 以后端的 running 为准：定时检查触发的同步也能在页面上看到进行中，并在结束时自动刷新
 function watchSync() {
-  if (!syncTimer) syncTimer = setInterval(() => { void loadSync(true) }, 3000)
+  if (active && !syncTimer) syncTimer = setInterval(() => { void loadSync(true) }, 3000)
 }
+let checkingSync = false
 async function loadSync(silent = false) {
+  if (checkingSync) return
+  checkingSync = true
   try {
     const result = await lawsyncApi.get()
+    if (!active) return
+    syncUnknown.value = false; syncError.value = ''
     const wasRunning = syncRunning.value
     sync.value = result; syncRunning.value = result.running
     if (!silent) { Object.assign(syncForm, { enabled: result.enabled, interval: result.interval }); syncError.value = '' }
     if (result.running) { watchSync(); return }
     if (syncTimer) { clearInterval(syncTimer); syncTimer = null }
     if (wasRunning) {
-      await auth.refresh(); await load(true)
+      await load(true)
+      void auth.refresh().catch(() => {})
       // 同步成功直接打开差异，免得到下方时间线里找
-      if (result.last_status?.ok && openImport.value?.kind === 'sync' && canLaws.value) void loadDetail(openImport.value.id)
+      if (!error.value && result.last_status?.ok && openImport.value?.kind === 'sync' && canLaws.value) void loadDetail(openImport.value.id)
     }
-  } catch (e) { if (!silent) syncError.value = `加载自动更新设置失败：${err(e)}。请刷新页面后重试。` }
+  } catch (e) {
+    syncUnknown.value = true
+    syncError.value = `读取同步状态失败：${err(e)}。请刷新页面后重试。`
+  } finally { checkingSync = false }
 }
 async function saveSync() {
   if (!sync.value || (syncForm.enabled === sync.value.enabled && syncForm.interval === sync.value.interval)) return
@@ -246,17 +291,23 @@ async function changeSyncEnabled(value: string | number | boolean) {
   syncSave.schedule(0)
 }
 async function runSync() {
-  syncRunning.value = true; syncError.value = ''
+  if (syncBusy.value || syncUnknown.value || !sync.value?.enabled || pending.value) return
+  syncSubmitting.value = true; syncError.value = ''
   try {
-    await lawsyncApi.run(); ElMessage.success('已开始同步，完成后会自动打开差异供确认')
+    const result = await lawsyncApi.run()
+    if (!result.queued) { syncUnknown.value = true; return }
+    sync.value.queue_state = 'queued'
+    syncRunning.value = true
     watchSync()
   } catch (e) {
-    syncRunning.value = false
     if (e instanceof ApiError && e.code === 'LAWSYNC_RUNNING') { syncRunning.value = true; watchSync(); return }
     // 已有未处理的更新：刷新记录让“待处理”入口出现，不再只给一句提示
     if (e instanceof ApiError && e.code === 'LAW_IMPORT_PENDING' && canLaws.value) { await load(true); if (openImport.value) void loadDetail(openImport.value.id) }
-    else syncError.value = err(e)
-  }
+    else {
+      syncError.value = err(e)
+      if (!(e instanceof ApiError) || !e.status || e.status >= 500) syncUnknown.value = true
+    }
+  } finally { syncSubmitting.value = false }
 }
 onMounted(() => {
   void load()
@@ -269,11 +320,23 @@ onBeforeUnmount(() => { active = false; if (timer) clearInterval(timer); if (syn
 <template>
   <div>
     <div class="panel setting-panel">
+      <SiNotice v-if="error" :title="error" type="error" :closable="false" class="gap" />
+      <SettingSection v-if="canLaws" title="全文收录" description="按法规版本统计已入库正文，不含待确认批次。">
+        <div v-if="coverage.length" class="coverage">
+          <div v-for="item in coverage" :key="item.label">
+            <div class="scope"><span>{{ item.label }}可读</span><strong class="num">{{ item.found }} / {{ item.all }}</strong>
+              <span>仅目录 <b class="num">{{ item.all - item.found }}</b></span></div>
+            <SiStack v-if="item.all" :segments="item.segments" :pickable="false" :legend="false" />
+          </div>
+        </div>
+        <span v-else>{{ loaded ? '未取得收录统计，请刷新后重试。' : '正在读取收录统计…' }}</span>
+        <p class="scope-note">自动补全文只覆盖符合条件的现行有效版本。其他版本可手动导入官方全文。</p>
+      </SettingSection>
       <SettingSection v-if="canSync" title="自动更新" description="定期从国家法律法规数据库拉取公开法规；变更经业务管理员确认后才生效。默认关闭。">
         <SiNotice v-if="syncError" :title="syncError" type="error" :closable="false" class="gap" />
         <el-form label-position="left" label-width="140px" @submit.prevent>
-          <el-form-item label="自动更新"><el-switch v-model="syncForm.enabled" :disabled="!sync || syncRunning" aria-label="法规库自动更新" @change="changeSyncEnabled" /></el-form-item>
-          <el-form-item label="更新频率"><el-select v-model="syncForm.interval" :disabled="!sync || syncRunning" aria-label="法规更新频率" @change="syncSave.schedule(0)"><el-option v-for="(label, value) in LAWSYNC_INTERVAL" :key="value" :value="value" :label="label" /></el-select><SaveState :status="syncSave.status.value" :message="syncSave.message.value" @retry="syncSave.retry()" /></el-form-item>
+          <el-form-item label="自动更新"><el-switch v-model="syncForm.enabled" :disabled="!sync || syncBusy || syncUnknown" aria-label="法规库自动更新" @change="changeSyncEnabled" /></el-form-item>
+          <el-form-item label="更新频率"><el-select v-model="syncForm.interval" :disabled="!sync || syncBusy || syncUnknown" aria-label="法规更新频率" @change="syncSave.schedule(0)"><el-option v-for="(label, value) in LAWSYNC_INTERVAL" :key="value" :value="value" :label="label" /></el-select><SaveState :status="syncSave.status.value" :message="syncSave.message.value" @retry="syncSave.retry()" /></el-form-item>
           <el-form-item label="上次运行">{{ formatDateTime(sync?.last_run_at) }}</el-form-item>
           <el-form-item label="运行结果"><span :class="{ bad: sync?.last_status && !sync.last_status.ok && !syncRunning }">{{ syncResult }}</span></el-form-item>
           <el-form-item v-if="canLaws && openImport" label="待处理">
@@ -281,7 +344,8 @@ onBeforeUnmount(() => { active = false; if (timer) clearInterval(timer); if (syn
             <el-button type="primary" @click="loadDetail(openImport.id)">{{ openImport.status === 'pending' ? '查看并确认' : '查看进度' }}</el-button>
           </el-form-item>
           <el-form-item label=" ">
-            <el-button :disabled="!sync?.enabled || syncSave.status.value === 'saving' || (canLaws && !!openImport)" :loading="syncRunning" @click="runSync">{{ syncRunning ? '同步中' : '立即同步' }}</el-button>
+            <el-button :disabled="!sync?.enabled || syncBusy || syncUnknown || syncSave.status.value === 'saving' || !!openImport || (canLaws && (!loaded || !!error))" @click="runSync">{{ syncUnknown ? '状态待核实' : syncSubmitting ? '提交中' : queued ? '排队中' : syncRunning ? '同步中' : '立即同步一批' }}</el-button>
+            <p class="scope-note">每批更新目录，最多尝试补入 200 部全文。确认生效后可继续同步下一批；仍符合条件的失败项会轮转重试。</p>
             <p v-if="!sync?.enabled" class="hint">先开启自动更新才能同步。</p>
             <p v-else-if="canLaws && openImport && !syncRunning" class="hint">上面的更新确认生效或放弃后才能再次同步。</p>
             <p v-if="!canLaws" class="hint">变更需由有“法规库内容”权限的管理员确认。</p>
@@ -292,7 +356,6 @@ onBeforeUnmount(() => { active = false; if (timer) clearInterval(timer); if (syn
         <el-switch :model-value="enabled" :disabled="saving || loading || !settingsLoaded" aria-label="审核时附带相关法条" @change="saveSetting" />
         <p class="hint">开启后每次审核约多 5 千个 token，默认关闭，评测确认效果后再开启。</p>
       </SettingSection>
-      <SiNotice v-if="error" :title="error" type="error" :closable="false" class="gap" />
       <SettingSection v-if="canLaws" title="导入目录与全文" description="导入官方导出的法规目录与全文，预览差异后确认生效。">
         <el-button :disabled="pending || saving" @click="openUpload('catalog')">导入目录</el-button><el-button :disabled="pending || saving" @click="openUpload('fulltext')">导入全文</el-button>
         <p v-if="pending" class="hint">有一项更新正在解析或等待确认，请处理后再导入。</p>
@@ -305,6 +368,11 @@ onBeforeUnmount(() => { active = false; if (timer) clearInterval(timer); if (syn
               <div class="lmain">
                 <b>{{ formatDateTime(r.created_at) }} · {{ LAW_IMPORT_KIND[r.kind] }} · {{ LAW_IMPORT_STATUS[r.status] }}</b>
                 <div class="cnt3"><span>新增<b class="num">{{ r.added }}</b></span><span>变化<b class="num">{{ r.changed }}</b></span><span>跳过<b class="num">{{ r.skipped }}</b></span></div>
+                <div v-if="r.batch" class="cnt3">
+                  <span>尝试全文<b class="num">{{ r.batch.matched + r.batch.failed }}</b></span>
+                  <span>{{ r.status === 'applied' ? '当时入库' : '匹配' }}<b class="num">{{ r.batch.matched }}</b></span>
+                  <span :class="{ failure: r.batch.failed }">失败<b class="num">{{ r.batch.failed }}</b></span>
+                </div>
               </div>
               <el-button size="small" text @click="loadDetail(r.id)">查看明细</el-button>
               <template v-if="r.status === 'pending'">
@@ -318,12 +386,15 @@ onBeforeUnmount(() => { active = false; if (timer) clearInterval(timer); if (syn
       <SettingSection v-if="canLaws" v-loading="loading" title="法规列表" description="按标题、分类、时效性查找法规。" stacked>
       <div class="counts">
         <span v-for="o in toOptions(LAW_STATUS)" :key="o.value">{{ o.label }} <b class="num">{{ counts[o.value] ?? 0 }}</b></span>
-        <span>总数 <b class="num">{{ counts.total ?? 0 }}</b></span><span>本页有全文 <b class="num">{{ fulltextCount }}</b></span>
+        <span>全库总数 <b class="num">{{ counts.total ?? '—' }}</b></span>
       </div>
       <div class="filters">
         <el-input v-model="filter.q" clearable placeholder="搜索法规标题" aria-label="搜索法规标题" class="search" @keyup.enter="search" />
         <el-input v-model="filter.category" clearable placeholder="全部分类" aria-label="法规分类" class="category" @keyup.enter="search" />
         <el-select v-model="filter.status" clearable placeholder="全部时效性" aria-label="法规时效性" class="category" @change="search"><el-option v-for="o in toOptions(LAW_STATUS)" :key="o.value" :value="o.value" :label="o.label" /></el-select>
+        <el-select v-model="filter.fulltext" clearable placeholder="全部收录状态" aria-label="收录状态" class="category" @change="search">
+          <el-option label="可阅读" value="available" /><el-option label="仅目录" value="missing" />
+        </el-select>
         <el-button @click="search">查询</el-button>
       </div>
       <TableSkeleton v-if="!loaded" :columns="['1fr', '80px', '80px', '100px', '100px', '60px', '120px', '80px', '90px']" />
@@ -339,7 +410,7 @@ onBeforeUnmount(() => { active = false; if (timer) clearInterval(timer); if (syn
         <el-table-column label="来源" width="80"><template #default="{ row }">{{ LAW_SOURCE[row.source] }}</template></el-table-column>
         <el-table-column label="操作" width="90" fixed="right"><template #default="{ row }"><el-button link type="primary" @click="editReplacement(row)">编辑替代</el-button></template></el-table-column>
       </el-table>
-      <div class="pagination"><span>共 {{ total }} 条</span><el-pagination v-model:current-page="filter.page" :page-size="20" :total="total" layout="prev, pager, next" @current-change="load()" /></div>
+      <div class="pagination"><span>查询结果 {{ total }} 条 · 本页可读 {{ fulltextCount }} / {{ rows.length }}</span><el-pagination v-model:current-page="filter.page" :page-size="20" :total="total" layout="prev, pager, next" @current-change="load()" /></div>
     </SettingSection>
     </div>
     <el-drawer v-model="readerOpen" :title="reading?.title" size="min(760px, 100vw)">
@@ -382,13 +453,18 @@ onBeforeUnmount(() => { active = false; if (timer) clearInterval(timer); if (syn
           <p>{{ LAW_IMPORT_KIND[detail.kind] }} · {{ LAW_IMPORT_STATUS[detail.status] }} · {{ formatDateTime(detail.created_at) }}</p>
           <SiNotice v-if="detail.status === 'parsing'" title="正在解析，请稍候；可关闭窗口，稍后查看。" type="info" :closable="false" />
           <p>新增 {{ detail.added }}，变化 {{ detail.changed }}，未变 {{ detail.unchanged }}，跳过 {{ detail.skipped }}</p>
+          <template v-if="detail.batch">
+            <p>本批尝试 {{ detail.batch.matched + detail.batch.failed }} 部全文，匹配 {{ detail.batch.matched }} 部，失败 {{ detail.batch.failed }} 部。</p>
+            <p v-if="detail.batch.eligible != null">本轮同步前符合条件 {{ detail.batch.eligible }} 部，其中 {{ detail.batch.eligible - detail.batch.matched - detail.batch.failed }} 部未在本批尝试。</p>
+            <p v-if="detail.batch.failed" class="failure">失败项未写入。后续同步会轮转重试仍符合条件的版本，也可手动导入同版本官方全文。</p>
+            <p v-for="(item, i) in detail.diff?.fulltext_failed" :key="i">{{ item.title }} {{ formatDate(item.published_on ?? null) }}：{{ item.reason }}</p>
+          </template>
           <template v-if="detail.diff">
             <h3>新增法规</h3><p v-for="(item, i) in detail.diff.added" :key="i">{{ item.title }} · {{ formatDate(item.published_on) }} · {{ LAW_STATUS[item.status ?? ''] }}</p>
             <h3>变化</h3><div v-for="(item, i) in detail.diff.changed" :key="i"><b>{{ item.title }}</b><p v-for="(values, key) in item.changes" :key="key">{{ LAW_FIELD[key] ?? key }}：{{ changeValue(key, values[0]) }} → {{ changeValue(key, values[1]) }}</p></div>
             <h3>匹配的全文</h3><p v-for="(item, i) in [...(detail.diff.matched ?? []), ...(detail.diff.fulltext ?? [])]" :key="i">{{ item.title }} · {{ item.articles }} 条{{ item.replace ? '（替换已有全文）' : '' }}</p>
             <h3>跳过与未匹配</h3><p v-for="(item, i) in detail.diff.skipped" :key="`s${i}`">第 {{ item.file }} 个文件，第 {{ item.row }} 行：{{ item.reason }}</p>
             <p v-for="(item, i) in detail.diff.unmatched" :key="`u${i}`">{{ item.file }}：{{ item.reason }}</p>
-            <p v-for="(item, i) in detail.diff.fulltext_failed" :key="`f${i}`">{{ item.title }}：{{ item.reason }}</p>
             <p v-if="detail.diff.duplicates" class="hint">重复条目 {{ detail.diff.duplicates }} 条，仅取首条。</p>
           </template>
         </template>
@@ -422,12 +498,18 @@ p { overflow-wrap: anywhere; white-space: pre-wrap; }
 .lawn { position: relative; margin-bottom: 10px; }
 .lawn::before { content: ''; position: absolute; left: -24px; top: 18px; width: 12px; height: 12px; box-sizing: border-box; border: 3px solid var(--si-brand-2); border-radius: 50%; background: var(--si-surface-1); }
 .lawn.pend::before { border-color: var(--si-warn); }
-.lcard { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-card); background: var(--si-surface-1); }
+.lcard { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 12px 16px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-card); background: var(--si-surface-1); }
 .lawn.pend .lcard { background: var(--si-warn-soft); border-color: var(--si-warn-line); }
-.lmain { flex: 1; min-width: 0; }
+.lmain { flex: 1 1 240px; min-width: 0; }
 .lmain > b { color: var(--si-ink-1); font: var(--si-font-label); font-weight: 600; }
-.cnt3 { display: flex; gap: 14px; margin-top: 4px; color: var(--si-ink-3); font: var(--si-font-meta); }
+.cnt3 { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 4px; color: var(--si-ink-3); font: var(--si-font-meta); }
 .cnt3 b { margin-left: 3px; color: var(--si-ink-1); }
-.bad { color: var(--si-danger); }
+.bad { color: var(--si-danger-ink); }
+.coverage { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 248px), 1fr)); gap: 24px; }
+.scope { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-bottom: 8px; }
+.scope strong { color: var(--si-ink-1); font: var(--si-font-h3); font-family: var(--si-font-mono); }
+.scope span:last-child { margin-left: auto; color: var(--si-ink-3); }
+.scope-note { flex-basis: 100%; margin: 8px 0 0; color: var(--si-ink-3); font: var(--si-font-body); }
+.failure, .failure b { color: var(--si-warn-ink); }
 .pend-line { margin-right: 12px; color: var(--si-ink-2); }
 </style>

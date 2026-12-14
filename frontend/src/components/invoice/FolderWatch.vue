@@ -2,11 +2,12 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useAuthStore } from '@/stores/auth'
 import { platform, type InvoiceWatchState } from '@/platform'
-import SettingSection from '@/components/SettingSection.vue'
+import IllusFolder from '@/components/brand/illus/IllusFolder.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
 const emit = defineEmits<{ status: [state: InvoiceWatchState | null, reset: boolean] }>()
 const auth = useAuthStore()
-const states: Record<string,string> = { unbound:'尚未绑定', paused:'监听已暂停', watching:'正在监听', baseline:'正在建立历史基线', offline:'离线，等待连接', restricted:'会话或权限受限', queue_full:'队列已满', scan_error:'扫描未完成', stale_binding:'目录绑定待修复', retrying:'等待重试' }
+const states: Record<string,string> = { unbound:'尚未绑定', paused:'监听已暂停', watching:'自动收票中', baseline:'正在整理已有发票', offline:'离线，等待连接', restricted:'会话或权限受限', queue_full:'队列已满', scan_error:'扫描未完成，请检查文件大小和目录访问权限', stale_binding:'目录绑定待修复', retrying:'等待重试' }
+const manage = ref(false)
 const state = ref<InvoiceWatchState | null>(null), recursive = ref(true), busy = ref(false), error = ref('')
 let active = true, poll: ReturnType<typeof setInterval> | null = null
 async function act(kind: 'status' | 'bind' | 'pause') {
@@ -19,7 +20,8 @@ async function act(kind: 'status' | 'bind' | 'pause') {
       platform.invoiceFolder.bind(owner, recursive.value) : platform.invoiceFolder.pause(owner, !state.value?.paused))
     if (!active || owner !== auth.user?.id) return
     state.value = next
-    if (next?.bound && kind !== 'status') recursive.value = next.recursive
+    if (next?.bound && (kind !== 'status' || !manage.value)) recursive.value = next.recursive
+    if (kind === 'bind' && next?.bound) manage.value = false
     if (!next) error.value = '未能确认监听状态。请确认使用支持发票夹的正式桌面端。'
   } catch { if (active) { state.value = null; error.value = '未能读取或更改本机目录。请核对设备会话，使用本机固定磁盘并重试。' } }
   finally {
@@ -31,23 +33,43 @@ onMounted(() => { if (platform.isDesktop) { void act('status'); poll = setInterv
 onBeforeUnmount(() => { active = false; if (poll) clearInterval(poll) })
 </script>
 <template>
-  <SettingSection title="本机收票目录" description="企业发票夹与批量打印相互独立；首次绑定先建立历史基线。">
-    <SiNotice v-if="!platform.isDesktop" type="info" title="本地目录监听仅在正式桌面端可用" description="Web 端可以查看已收录记录、覆盖范围与获授权的风险证据。" />
-    <template v-else>
-      <p v-if="state" class="status" role="status">{{ states[state.state] ?? '状态待核实' }} · 待提交 {{ state.pending }} 项</p>
-      <p class="hint">仅选择本人获授权的本机固定磁盘目录。原件不会进入浏览器；离线暂存不会计作服务端已收录。</p>
-      <el-checkbox v-model="recursive" :disabled="busy">新选目录包含子目录</el-checkbox>
-      <div class="actions">
-        <el-button v-if="state" :type="state.bound ? 'default' : 'primary'" :disabled="busy || (state.bound && state.pending > 0)" @click="act('bind')">{{ state.bound ? '更换本机目录' : '选择本机目录' }}</el-button>
-        <el-button v-if="state?.bound" :disabled="busy" @click="act('pause')">{{ state.paused ? '恢复监听' : '暂停监听' }}</el-button>
-        <el-button :disabled="busy" @click="act('status')">刷新本机状态</el-button>
+  <section aria-label="本机收票目录" class="watch">
+    <div v-if="state?.bound" class="status">
+      <span role="status"><b>{{ states[state.state] ?? '状态待核实' }}</b> · 待提交 {{ state.pending }} 个文件</span>
+      <el-button text :aria-expanded="manage" @click="manage = !manage">{{ manage ? '收起管理' : '管理目录' }}</el-button>
+    </div>
+    <div v-if="state && (!state.bound || manage)" class="setup">
+      <div v-if="!state.bound" class="si-illus m-inv"><IllusFolder /></div>
+      <div class="body">
+        <strong v-if="!state.bound">在这台电脑自动收票</strong>
+        <p>在本机固定磁盘选择获授权的文件夹，已有和新增的发票文件将送公司服务器核对。</p>
+        <p v-if="state.bound">当前{{ state.recursive ? '包含' : '不含' }}子文件夹。离线待提交不代表已收录。</p>
+        <div class="actions">
+          <el-button :disabled="busy || (state.bound && state.pending > 0)" @click="act('bind')">{{ state.bound ? '更换本机目录' : '选择收票文件夹' }}</el-button>
+          <el-checkbox v-model="recursive" :disabled="busy">{{ state.bound ? '新目录包含子文件夹' : '包含子文件夹' }}</el-checkbox>
+        </div>
+        <p v-if="state.bound && state.pending">有文件待提交，提交后才能更换目录。</p>
+        <div v-if="state.bound" class="actions">
+          <el-button :disabled="busy" @click="act('pause')">{{ state.paused ? '恢复监听' : '暂停监听' }}</el-button>
+          <el-button text :disabled="busy" @click="act('status')">刷新本机状态</el-button>
+        </div>
       </div>
-      <SiNotice v-if="error" type="warning" :title="error" />
-    </template>
-  </SettingSection>
+    </div>
+    <p v-if="!state && busy" role="status">正在读取本机收票状态</p>
+    <SiNotice v-if="error" type="warning" :title="error">
+      <template #actions><el-button :disabled="busy" @click="act('status')">刷新本机状态</el-button></template>
+    </SiNotice>
+  </section>
 </template>
 <style scoped>
-.status { font: var(--si-font-body); color: var(--si-ink-1); }
-.hint { font: var(--si-font-meta); color: var(--si-ink-3); }
-.actions { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0; }
+.watch { font: var(--si-font-body); color: var(--si-ink-2); }
+.status, .setup, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.status { justify-content: space-between; border-block: 1px solid var(--si-hair-faint); padding-block: 4px; }
+.setup { padding: 16px; background: var(--si-card-2); border-radius: 12px; }
+.si-illus { width: 128px; }
+.body { flex: 1 1 320px; }
+strong { font: var(--si-font-h3); color: var(--si-ink-1); }
+.actions { margin-top: 12px; }
+.actions :deep(.el-button) { margin-left: 0; }
+p { margin: 4px 0 0; }
 </style>

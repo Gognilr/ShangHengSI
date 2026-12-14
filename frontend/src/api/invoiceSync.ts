@@ -11,7 +11,24 @@ export interface FolderCoverage extends Coverage {
   live_allowed: boolean
   ready: boolean
 }
+type SyncMode = 'history' | 'incremental' | 'paid' | 'unpaid'
+interface WindowRange { start: string; end: string }
+interface WindowReceipt extends WindowRange { returned: number; at: string; review: boolean }
+interface WindowSlice extends WindowRange { processed: number; total: number }
 export interface SyncTemplate extends Coverage {
+  history_locked: boolean
+  history_receipt: WindowReceipt | null
+  incremental_receipt: WindowReceipt | null
+  history_slice: WindowSlice | null
+  incremental_slice: WindowSlice | null
+  last_incremental_at: string | null
+  gap_from: string | null
+  discovered_to: string | null
+  order_count: number
+  invoice_count: number
+  unresolved_attachments: number
+  tasks: { mode: SyncMode; status: 'running' | 'queued' | 'stale' }[]
+  issues: { mode: SyncMode; reason: 'authorization' | 'ocr' | 'mapping' | 'retry' }[]
   template_id: string
   company: string
   enabled: boolean
@@ -21,7 +38,7 @@ export interface SyncTemplate extends Coverage {
   ocr_start_hour: number | null
   ocr_end_hour: number | null
 }
-export interface SyncView { live_allowed: boolean; revision: string; blocked_reason: string | null; templates: SyncTemplate[] }
+export interface SyncView { today: string; live_allowed: boolean; revision: string; blocked_reason: string | null; templates: SyncTemplate[] }
 export interface SyncPolicy {
   revision?: string
   history_start?: string

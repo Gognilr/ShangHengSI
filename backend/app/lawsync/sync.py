@@ -86,6 +86,8 @@ def run(db):
         start = (next((i for i, row in enumerate(ordered)
                        if [row['published_on'], row['flk_id']] < cursor), 0)
                  if isinstance(cursor, list) and len(cursor) == 2 and all(isinstance(v, str) for v in cursor) else 0)
+        # 只记录本轮官网目录中实际符合条件的版本数，不用全库缺口预估。
+        diff['fulltext_eligible'] = len(eligible)
         candidates = (ordered[start:] + ordered[:start])[:_FULLTEXT_LIMIT]
         if candidates:
             last = candidates[-1]
@@ -94,10 +96,13 @@ def run(db):
             try:
                 # 一次只取一部的地址，避免官方漏返时将其他法规全文错误绑定。
                 requests+=1
+                reason = '未能取得下载地址'
                 urls=client.download_urls([row['flk_id']])
                 if len(urls)!=1: raise client.SyncError('BAD_RESPONSE')
                 requests+=1
+                reason = '全文下载失败'
                 value=client.download_file(urls[0])
+                reason = '全文格式无法读取或未识别出条文'
                 if value.startswith(filecheck.OLE_MAGIC):
                     filecheck.check_ole(io.BytesIO(value),'doc','法规全文')
                     value=legacy.convert(value,'doc')
@@ -110,7 +115,7 @@ def run(db):
                 diff['fulltext'].append(dict(title=row['title'],published_on=row['published_on'],articles=len(articles)))
             except Exception:
                 # 单个公开全文失败不影响目录；不保存异常、地址或文件内容。
-                diff['fulltext_failed'].append(dict(title=row['title'],published_on=row['published_on'],reason='全文获取或解析失败'))
+                diff['fulltext_failed'].append(dict(title=row['title'], published_on=row['published_on'], reason=reason))
         record.diff=diff
         record.status='pending'
         now=utcnow().isoformat()

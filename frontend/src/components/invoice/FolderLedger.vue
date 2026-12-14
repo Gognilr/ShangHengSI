@@ -5,13 +5,13 @@ import { platform, type InvoiceWatchState } from '@/platform'
 import { folderApi, PAGE_SIZE, type LedgerPage, type LedgerRow } from '@/api/invoiceFolder'
 import { useAuthStore } from '@/stores/auth'
 import { formatDateTimeMinute } from '@/utils/time'
-import InvoiceQuickCheck from './InvoiceQuickCheck.vue'
-import SettingSection from '@/components/SettingSection.vue'
+import IllusFolder from '@/components/brand/illus/IllusFolder.vue'
 import SiCardSkeleton from '@/components/ui/SiCardSkeleton.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
 import SiBadge from '@/components/ui/SiBadge.vue'
 
-const props = defineProps<{ state: InvoiceWatchState | null; generation: number }>()
+const props = defineProps<{ state: InvoiceWatchState | null; generation: number; active: boolean; refreshId: number }>()
+const emit = defineEmits<{ scope: [LedgerPage['coverage'] | null] }>()
 const auth = useAuthStore()
 const current = ref(platform.isDesktop)
 const ledger = ref<LedgerPage | null>(null)
@@ -21,12 +21,12 @@ const range = ref<string[] | null>(null)
 const historyStatus = computed(() => current.value || filter.value === 'all' ? undefined : filter.value)
 const labels = {
   paid: { title: '已报销', tone: 'ok' }, closed: { title: '支付待确认', tone: 'low' },
-  not_found: { title: '覆盖内未查到', tone: 'neutral' }, unknown: { title: '待核验', tone: 'warn' },
+  not_found: { title: '已同步范围内未查到', tone: 'neutral' }, unknown: { title: '待核验', tone: 'warn' },
 } as const
 const reasons: Record<string, string> = {
-  disabled: '尚未开放 OA 同步', coverage: '两家公司的同步范围不完整', outside: '开票日期超出覆盖范围',
+  disabled: '未开放 OA 同步，请联系管理员', coverage: '两家公司同步不完整，请核对 OA', outside: '开票日不在已同步范围，请另查对应时段的 OA',
   no_date: '缺少本次收录的开票日期', parse: '未能确认票号，请查看识别异常',
-  pending: '文件未稳定或还在排队', unlinked: '回执未匹配，请核对本人历史',
+  pending: '文件正在写入或排队，稍后刷新', unlinked: '回执未匹配，请核对本人历史',
 }
 const controls = ['all', 'paid', 'closed', 'not_found', 'unknown'] as const
 const rows = computed(() => (ledger.value?.items ?? []).map((r, i) => ({ ...r, index: i })))
@@ -41,12 +41,10 @@ function count(k: typeof controls[number]) {
 function clearFilters() {
   offset.value = 0; filter.value = 'all'; range.value = null
 }
-const scope = computed(() => ledger.value?.coverage)
 const blocked = computed(() => {
   if (!current.value) return ''
   const s = props.state
-  if (!s) return '尚未取得本机状态，请在下方核对目录，或切换至本人历史。'
-  if (!s.bound) return '请在下方选择本机收票目录。'
+  if (!s?.bound) return 'unbound'
   if (s.state === 'baseline') return '正在建立目录基线，请稍后刷新。'
   if (['restricted', 'stale_binding', 'offline'].includes(s.state)) return '请先恢复连接并核对本机目录授权。'
   return ''
@@ -54,8 +52,11 @@ const blocked = computed(() => {
 let seq = 0
 async function read() {
   const request = ++seq, owner = auth.user?.id
-  ledger.value = null; busy.value = false; error.value = false
-  if (!owner || !auth.can('use.invoice_folder') || blocked.value) return
+  busy.value = false
+  if (!props.active) return
+  ledger.value = null; error.value = false
+  if (!owner || !auth.can('use.invoice_folder')) return
+  if (blocked.value) { emit('scope', null); return }
   busy.value = true
   try {
     const page = current.value ? await platform.invoiceFolder.ledger(owner, offset.value)
@@ -66,11 +67,16 @@ async function read() {
     else if (!current.value && offset.value && !page.items.length) offset.value = 0
     else ledger.value = page
   } catch { if (request === seq) error.value = true }
-  finally { if (request === seq) busy.value = false }
+  finally {
+    if (request === seq) {
+      busy.value = false
+      emit('scope', ledger.value?.coverage ?? null)
+    }
+  }
 }
 watch([current, () => props.generation, () => auth.user?.id], clearFilters)
 watch([historyStatus, range], () => { if (!current.value) offset.value = 0 })
-watch([current, offset, historyStatus, range, () => props.generation, () => auth.user?.id,
+watch([current, offset, historyStatus, range, () => props.active, () => props.refreshId, () => props.generation, () => auth.user?.id,
   () => current.value ? props.state?.state : undefined, () => current.value ? props.state?.pending : undefined,
   blocked], () => void read(), { immediate: true })
 onBeforeUnmount(() => { seq++ })
@@ -78,52 +84,53 @@ onBeforeUnmount(() => { seq++ })
 function evidence(row: LedgerRow) {
   const multiple = (row.orders ?? 0) > 1 ? row.orders + ' 张报销单 · ' : ''
   if (row.reimbursement === 'paid') return multiple + 'OA 已登记支付' + (row.paid_date ? ' · ' + row.paid_date : '')
-  if (row.reimbursement === 'closed') return multiple + 'OA 流程已结束'
-  if (row.reimbursement === 'not_found') return '未匹配已结束的报销单'
+  if (row.reimbursement === 'closed') return multiple + '已有结束的报销单，请向经办人核对'
+  if (row.reimbursement === 'not_found') return '未匹配已结束单据，提交前请再核对 OA'
   return reasons[row.reason ?? ''] ?? '请核对票据及同步状态'
 }
 </script>
 
 <template>
-  <SettingSection title="发票清单" :description="current ? '当前目录最近一次扫描，按文件分组，一张发票一行。' : '本人历史收录，包含已移出目录的记录，不代表本机现状。'">
-    <template #actions>
-      <div class="ledger-actions">
-        <InvoiceQuickCheck />
-        <el-button :disabled="busy || !!blocked" @click="read"><RefreshCw :size="15" aria-hidden="true" /><span>刷新清单</span></el-button>
+  <div class="ledger">
+    <div class="toolbar">
+      <div v-if="platform.isDesktop" class="switch" role="group" aria-label="清单范围">
+        <button type="button" :aria-pressed="current" @click="current = true">本机目录</button>
+        <button type="button" :aria-pressed="!current" @click="current = false">本人历史</button>
       </div>
-    </template>
-    <div v-if="platform.isDesktop" class="switch" role="group" aria-label="清单范围">
-      <button type="button" :aria-pressed="current" @click="current = true">当前目录</button>
-      <button type="button" :aria-pressed="!current" @click="current = false">本人历史</button>
+      <strong v-else>本人历史</strong>
+      <el-button v-if="!blocked" text :disabled="busy" @click="read"><RefreshCw :size="15" aria-hidden="true" />刷新清单</el-button>
     </div>
+    <div v-show="current"><slot /></div>
+    <p v-if="!current" class="hint">按收录日期查看，也包含已移出目录的记录。单票核验不会加入清单。</p>
     <div v-if="!current" class="dates" role="group" aria-label="按收录日期筛选">
       <span>收录日期</span>
       <el-date-picker v-model="range" type="daterange" value-format="YYYY-MM-DD" range-separator="至"
         start-placeholder="收录开始日期" end-placeholder="收录结束日期" />
       <el-button text :disabled="!range?.length && filter === 'all'" @click="clearFilters">清空筛选</el-button>
     </div>
-    <div v-if="ledger && scope" class="scope" role="status">
+    <div v-if="ledger" class="scope" role="status">
       <strong v-if="!current">共匹配 {{ ledger.total }} 条</strong>
-      <span v-if="current && state?.paused">监听暂停 · 仅显示上次扫描</span>
-      <span v-else-if="current && state?.state !== 'watching'">本机扫描或提交尚未完成</span>
-      <span v-if="!scope.live_allowed">尚未开放 OA 同步</span>
-      <span v-else-if="!scope.ready || scope.failure_count">两家公司未完整覆盖，未命中仍需核验</span>
-      <span v-else>共同覆盖 {{ scope.covered_from }} 至 {{ scope.covered_to }}</span>
-      <span v-if="scope.last_success_at">最近同步 {{ formatDateTimeMinute(scope.last_success_at) }}</span>
+      <span v-else-if="state?.paused">已暂停，只显示上次扫描结果</span>
+      <span v-else-if="state?.state !== 'watching'">本机扫描或提交尚未完成</span>
     </div>
-    <div v-if="!current || rows.length" class="filters" role="group"
+    <div v-if="(!current && (ledger?.total || range?.length || filter !== 'all')) || rows.length" class="filters" role="group"
       :aria-label="current ? '筛选本页报销状态' : '筛选历史报销状态'">
       <button v-for="k in controls" :key="k" type="button" :aria-pressed="filter === k" @click="filter = k">
         {{ k === 'all' ? (current ? '本页全部' : '全部') : labels[k].title }}
         <b>{{ count(k) }}</b>
       </button>
     </div>
-    <SiNotice v-if="blocked" type="info" :title="blocked" />
+    <template v-if="blocked">
+      <SiNotice v-if="blocked !== 'unbound'" type="info" :title="blocked" />
+    </template>
     <SiCardSkeleton v-else-if="busy" :count="1" />
     <SiNotice v-else-if="error" type="error" title="未能读取发票清单"
       :description="current ? '请核对网络、设备授权和客户端版本。旧版请切换至本人历史。' : '请检查网络与账号权限，再刷新清单。'" />
-    <template v-else-if="ledger && scope">
+    <template v-else-if="ledger">
       <div v-if="visible.length" class="entries" role="list" aria-label="逐票核对结果">
+        <div class="entry headings" aria-hidden="true">
+          <span>发票尾号 · 收录时间</span><span class="facts">价税合计 · 开票日期</span><span>报销状态 · 核对依据</span>
+        </div>
         <div v-for="r in visible" :key="r.source_id || 'waiting-' + r.index" class="entry" role="listitem">
           <div class="name">
             <b>{{ r.number_hint ? '票号 ' + r.number_hint : r.source_id ? '识别异常' : '文件待确认' }}</b>
@@ -143,8 +150,13 @@ function evidence(row: LedgerRow) {
           </div>
         </div>
       </div>
-      <p v-else class="hint">{{ !current ? '没有符合条件的收录记录。' : rows.length ? '本页没有符合筛选的记录。' : '本页尚无可核对的文件，请检查目录或刷新。' }}</p>
-      <footer>
+      <div v-else-if="!current && filter === 'all' && !range?.length && !offset" class="empty">
+        <div class="si-illus m-inv"><IllusFolder /></div>
+        <strong>还没有收录的发票</strong>
+        <p>只查一张？点击上方「核验一张发票」。{{ platform.isDesktop ? '需要自动收票，请切换到本机目录。' : '自动收票请使用 Windows 客户端。' }}</p>
+      </div>
+      <p v-else class="hint">{{ !current ? '没有符合条件的收录记录。' : rows.length ? '本页没有符合筛选的记录。' : '本页尚无可核对的文件，请将发票放入收票文件夹后刷新。' }}</p>
+      <footer v-if="visible.length || offset || ledger.more">
         <p class="hint">已报销以 OA 支付登记为准，不代表银行到账。未查到不等于未报销。</p>
         <nav v-if="offset || ledger.more" aria-label="发票清单翻页">
           <el-button :disabled="!offset" @click="offset -= PAGE_SIZE">上一页</el-button>
@@ -153,22 +165,23 @@ function evidence(row: LedgerRow) {
         </nav>
       </footer>
     </template>
-  </SettingSection>
+  </div>
 </template>
 
 <style scoped>
-.ledger-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
-.ledger-actions :deep(.el-button) { margin: 0; }
-@container (max-width: 600px) {
-  .ledger-actions { flex-direction: column; }
-}
+.ledger { padding: 16px 20px 20px; }
+.toolbar, .empty { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; justify-content: space-between; color: var(--si-ink-1); font: var(--si-font-body); }
+.toolbar { margin-bottom: 12px; }
+.empty { flex-direction: column; padding: 24px 0; text-align: center; }
+.empty p { color: var(--si-ink-2); margin: 0; }
+.si-illus { width: 132px; }
 .el-button svg { margin-right: 6px; }
 .switch, .dates, .filters, .scope, footer, nav { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.switch { width: fit-content; padding: 4px; background: var(--si-hover-bg); border-radius: 12px; margin-bottom: 12px; }
+.switch { width: fit-content; padding: 4px; background: var(--si-hover-bg); border-radius: 12px; }
 button:not(.el-button) { cursor: pointer; border: 0; background: transparent; padding: 6px 12px; border-radius: 8px; font: var(--si-font-body); color: var(--si-ink-2); }
 .switch [aria-pressed="true"] { background: var(--si-surface-1); box-shadow: var(--si-shadow-1); }
 .switch button[aria-pressed="true"], .filters button[aria-pressed="true"] { color: var(--si-blue-ink); font-weight: 600; }
-.dates { font: var(--si-font-body); color: var(--si-ink-2); }
+.dates { margin-top: 12px; font: var(--si-font-body); color: var(--si-ink-2); }
 .dates :deep(.el-date-editor) { flex: 0 1 300px; max-width: 100%; }
 .filters { margin: 12px 0; gap: 4px; }
 .filters button[aria-pressed="true"] { background: var(--si-blue-tint); }
@@ -180,6 +193,7 @@ button:focus-visible { outline: 2px solid var(--si-blue-ink); outline-offset: 2p
 .scope strong { color: var(--si-ink-2); font-variant-numeric: tabular-nums; }
 .entries { max-height: 48vh; overflow-y: auto; }
 .entry { display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) minmax(132px, 0.62fr) minmax(0, 1fr); gap: 24px; padding: 12px 4px; border-top: 1px solid var(--si-hair-faint); font: var(--si-font-body); }
+.headings { position: sticky; top: 0; background: var(--si-surface-2); color: var(--si-ink-3); font: var(--si-font-meta); padding-block: 8px; border-top: 0; }
 .entry > div { min-width: 0; overflow-wrap: anywhere; }
 .entry b { font-weight: 600; color: var(--si-ink-1); }
 small { display: block; margin-top: 4px; }
@@ -188,6 +202,7 @@ small { display: block; margin-top: 4px; }
 footer { justify-content: space-between; margin-top: 12px; }
 .hint { margin: 0; }
 @container (max-width: 660px) {
+  .headings { display: none; }
   .entry { grid-template-columns: minmax(0, 1fr) minmax(108px, auto); gap: 8px; }
   .result { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .result small { margin: 0; }

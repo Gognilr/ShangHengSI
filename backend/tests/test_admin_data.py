@@ -32,7 +32,8 @@ def test_t43_lawsync_settings_and_manual_run(admin, db_sessionmaker):
     with db_sessionmaker() as db:
         db.query(LawImport).delete(); db.commit()
     assert c.post(A+'/lawsync/run',headers=_hdr(csrf)).status_code==202
-    assert c.get(A+'/settings/lawsync').json()['running'] is True
+    queued = c.get(A+'/settings/lawsync').json()
+    assert queued['running'] is True and queued['queue_state'] == 'queued'
     assert c.post(A+'/lawsync/run',headers=_hdr(csrf)).status_code==409
     with db_sessionmaker() as db:
         assert db.scalar(select(AuditLog).where(AuditLog.action=='lawsync_settings'))

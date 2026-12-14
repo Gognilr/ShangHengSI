@@ -48,3 +48,78 @@ test('法规名称按本机实际条目读取，区分已收录、仅目录和�
     assert.deepEqual(calls, rows.map(r=>'/admin/laws/'+r.id+'/fulltext'))
   } finally {await browser.close()}
 })
+
+test('全库与本页分开统计，补全文排队、失败、确认与下一批不混淆', { timeout: 60000 }, async () => {
+  const dist = path.resolve(__dirname, '../dist')
+  const browser = await chromium.launch({executablePath:process.env.CHROME_BIN, args:['--no-sandbox']})
+  try {
+    const page = await browser.newPage({ viewport: { width: 1366, height: 768 } })
+    page.setDefaultTimeout(12000)
+    const origin = 'https://batch-fixture.invalid'
+    const errors = [], writes = [], filters = []
+    let state = 'idle'
+    const batch = { id: 'sample', kind: 'sync', status: 'pending', created_at: '2026-01-01T01:00:00Z',
+      added: 0, changed: 0, skipped: 0, unchanged: 40, batch: { matched: 1, failed: 1, eligible: 3 } }
+    const row = { id: 1, title: '虚构目录甲', status: 'valid', category: '法律', source: 'sync', has_fulltext: false }
+    page.on('pageerror', e => errors.push(e.message))
+    await page.route('**/*', async r => {
+      const u = new URL(r.request().url())
+      if (u.origin !== origin) return r.abort()
+      if (!u.pathname.startsWith('/api/v1/')) {
+        const f = path.resolve(dist, r.request().resourceType()==='document'?'index.html':'.'+u.pathname)
+        return f.startsWith(dist+path.sep)&&fs.existsSync(f)?r.fulfill({path:f}):r.fulfill({status:404})
+      }
+      const p = u.pathname.slice(7)
+      if (r.request().method() !== 'GET') writes.push(p)
+      let json = { items: [] }
+      if (p === '/auth/me') json = { user: {id:'sample', username:'sample', permissions:['content.laws','sys.lawsync'], must_change_password:false}, alerts:[], csrf_token:'test', version:'3.9.5' }
+      else if (p === '/auth/notice') json = {ip:null,at:null}
+      else if (p === '/auth/announcements/next') return r.fulfill({contentType:'application/json',body:'null'})
+      else if (p === '/admin/laws') {
+        const filter = u.searchParams.get('fulltext')
+        filters.push(filter)
+        const n = state === 'applied' ? 10 : 9
+        json = {items:[row], counts:{total:40, valid:30, amended:10}, readable:{total:n,valid:n-1}, total:filter==='missing'?40-n:40}
+      } else if (p === '/admin/settings/laws') json = {refs_enabled:false}
+      else if (p === '/admin/settings/lawsync') {
+        json = { enabled:true, interval:'weekly', running:state==='running', queue_state:state,
+          last_status: state === 'idle' ? null : {ok:true, at:batch.created_at}, last_run_at:batch.created_at }
+        if (state === 'running') state = 'pending'
+      } else if (p === '/admin/lawsync/run') {
+        state = 'running'; json = {queued:true}
+      } else if (p === '/admin/law-imports') json = {items:['pending','applied'].includes(state)?[batch]:[]}
+      else if (p === '/admin/law-imports/sample') json = {...batch, diff: {fulltext_failed:[{title:'虚构目录乙', reason:'全文下载失败'}]}}
+      else if (p === '/admin/law-imports/sample/apply') {
+        state = batch.status = 'applied'; json = batch
+      }
+      return r.fulfill({json})
+    })
+    await page.goto(origin+'/settings/laws')
+    await page.getByText('9 / 40',{exact:true}).waitFor()
+    await page.getByText('8 / 30',{exact:true}).waitFor()
+    await page.getByText('查询结果 40 条 · 本页可读 0 / 1').waitFor()
+    await page.getByText('全部收录状态',{exact:true}).click()
+    await page.getByRole('option',{name:'仅目录'}).click()
+    await page.getByText('查询结果 31 条 · 本页可读 0 / 1').waitFor()
+    assert.equal(filters.at(-1),'missing')
+    assert.deepEqual(writes,[])
+    const run = page.getByRole('button',{name:'立即同步一批'})
+    await run.click()
+    await page.getByText('已排队，等待后台开始同步，可离开本页').waitFor()
+    await page.getByText('正在读取官方目录与全文，可离开本页').waitFor()
+    const dialog = page.getByRole('dialog',{name:'法规库更新差异'})
+    await dialog.getByText('本批尝试 2 部全文，匹配 1 部，失败 1 部。').waitFor()
+    await dialog.getByText(/虚构目录乙.*全文下载失败/).waitFor()
+    assert.equal(await run.isDisabled(),true)
+    assert.deepEqual(writes,['/admin/lawsync/run'])
+    assert.equal(await page.getByText('9 / 40',{exact:true}).count(),1)
+    await dialog.getByRole('button',{name:'确认生效'}).click()
+    await page.locator('.el-message-box').getByRole('button',{name:'确认生效'}).click()
+    await page.getByText('10 / 40',{exact:true}).waitFor()
+    await dialog.getByRole('button',{name:'关闭',exact:true}).last().click()
+    await dialog.waitFor({state:'hidden'})
+    assert.equal(await run.isEnabled(),true)
+    assert.deepEqual(writes,['/admin/lawsync/run','/admin/law-imports/sample/apply'])
+    assert.deepEqual(errors,[])
+  } finally { await browser.close() }
+})

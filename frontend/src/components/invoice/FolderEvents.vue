@@ -4,15 +4,16 @@ import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import { folderApi, PAGE_SIZE, riskLabels, sourceReasons, type FolderRisk, type FolderSource } from '@/api/invoiceFolder'
 import { formatDateTimeMinute } from '@/utils/time'
-import SettingSection from '@/components/SettingSection.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
 import SiBadge from '@/components/ui/SiBadge.vue'
 import SiCardSkeleton from '@/components/ui/SiCardSkeleton.vue'
+const props = defineProps<{ view: 'ledger' | 'risks' | 'sources' }>()
+const emit = defineEmits<{ changed: [] }>()
 const auth = useAuthStore(), route = useRoute(), router = useRouter()
 const audit = computed(() => auth.can('content.invoice_audit')), own = computed(() => auth.can('use.invoice_folder'))
 type Tab = 'open' | 'verified' | 'sources' | 'failed'
 const tabs: { id: Tab; label: string }[] = [{id:'open',label:'待处理风险'},{id:'verified',label:'已核实历史'},{id:'sources',label:'本人全部收录'},{id:'failed',label:'识别异常'}]
-const tab = ref<Tab>('open'), offset = ref(0), loading = ref(false), error = ref(''), more = ref(false)
+const tab = ref<Tab>(props.view === 'sources' ? 'sources' : 'open'), offset = ref(0), loading = ref(false), error = ref(''), more = ref(false)
 const risks = ref<FolderRisk[]>([]), sources = ref<FolderSource[]>([])
 const riskTab = computed(() => tab.value === 'open' || tab.value === 'verified')
 let seq = 0, detailSeq = 0, active = true
@@ -30,7 +31,11 @@ async function load() {
   } catch { if (active && key === seq) error.value = '未能读取记录，请核对网络和当前权限。' }
   finally { if (active && key === seq) loading.value = false }
 }
-watch([tab,offset,() => auth.user?.id,audit,own], () => void load(), { immediate:true })
+watch(() => props.view, next => {
+  if (next === 'sources') select('sources')
+  if (next === 'risks') select('open')
+})
+watch([tab, offset, () => auth.user?.id, audit, own, () => props.view], () => void load(), { immediate: true })
 function select(value: Tab) { offset.value = 0; tab.value = value }
 const id = computed(() => typeof route.query.risk === 'string' ? route.query.risk : '')
 const detail = ref<FolderRisk | null>(null), detailBusy = ref(false), detailError = ref(''), verifying = ref(false), note = ref('')
@@ -53,7 +58,7 @@ async function verify() {
   verifying.value = true; detailError.value = ''
   try {
     const v = await folderApi.verify(target,note.value.trim())
-    if (active && key === detailSeq) { detail.value = v; note.value = ''; await load() }
+    if (active && key === detailSeq) { detail.value = v; note.value = ''; emit('changed'); await load() }
   } catch { if (active && key === detailSeq) detailError.value = '未确认核实成功，请重新读取事件后再操作。' }
   finally { if (active && key === detailSeq) verifying.value = false }
 }
@@ -61,9 +66,13 @@ onBeforeUnmount(() => { active = false; seq++; detailSeq++ })
 function paid(v: string) { return v === 'paid' ? 'OA 已登记支付' : v === 'unconfirmed' ? '尚未确认支付' : '支付状态待核实' }
 </script>
 <template>
-  <SettingSection title="风险与收录" :description="audit ? '审计视图包含两家授权公司的风险；全部收录与识别异常只列本人文件。' : '只显示本人收录和命中的最少证据；核实事件由发票审计人员操作。'">
-    <template #actions><el-button :disabled="loading" @click="load">刷新记录</el-button></template>
-    <div class="modes" aria-label="选择记录类型"><el-button v-for="t in tabs.filter(t => own || t.id === 'open' || t.id === 'verified')" :key="t.id" :type="tab === t.id ? 'primary' : 'default'" :aria-pressed="tab === t.id" @click="select(t.id)">{{ t.label }}</el-button></div>
+  <section class="events">
+    <div class="modes" role="group" aria-label="选择记录类型">
+      <button v-for="t in tabs.filter(t => (view === 'sources') === (t.id === 'sources' || t.id === 'failed'))"
+        :key="t.id" type="button" :aria-pressed="tab === t.id" @click="select(t.id)">{{ t.label }}</button>
+      <el-button text :disabled="loading" @click="load(); emit('changed')">刷新记录</el-button>
+    </div>
+    <p class="hint">{{ view === 'sources' ? '查看本人收票和识别情况。报销状态请看「我的发票」。' : audit ? '两家公司的风险。核实仅确认本次事件，不修改报销记录。' : '仅显示与你有关的风险，由发票审计人员核实。' }}</p>
     <SiCardSkeleton v-if="loading" :count="1" />
     <SiNotice v-else-if="error" type="error" :title="error" />
     <template v-else>
@@ -74,7 +83,7 @@ function paid(v: string) { return v === 'paid' ? 'OA 已登记支付' : v === 'u
       <div v-for="s in sources" :key="s.source_id" class="row"><div><b>{{ s.number_hint || '未识别票号' }}</b><p>{{ formatDateTimeMinute(s.observed_at) }} · {{ s.is_baseline ? '首次基线' : '日常收录' }}</p></div><span>{{ sourceReasons[s.reason] ?? (s.status === 'risk' ? '有命中事件' : '待核验') }}</span></div>
       <div v-if="more || offset" class="modes"><el-button :disabled="!offset" @click="offset = Math.max(0, offset - PAGE_SIZE)">上一页</el-button><el-button :disabled="!more" @click="offset += PAGE_SIZE">下一页</el-button></div>
     </template>
-  </SettingSection>
+  </section>
   <el-drawer title="发票风险证据" :model-value="!!id" size="min(520px, 95vw)" destroy-on-close @close="close">
     <SiCardSkeleton v-if="detailBusy" :count="1" />
     <SiNotice v-if="detailError" type="warning" :title="detailError"><template #actions><el-button @click="readDetail">重新读取</el-button></template></SiNotice>
@@ -94,7 +103,11 @@ function paid(v: string) { return v === 'paid' ? 'OA 已登记支付' : v === 'u
 <style scoped>
 .modes, .row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .modes { margin: 10px 0; }
-.modes :deep(.el-button) { margin-left: 0; }
+.events { padding: 8px 20px 20px; }
+.modes :deep(.el-button) { margin-left: auto; }
+.modes button:not(.el-button) { cursor: pointer; color: var(--si-ink-2); background: transparent; border: 0; border-radius: 8px; padding: 6px 12px; font: var(--si-font-body); }
+.modes button[aria-pressed="true"] { color: var(--si-blue-ink); background: var(--si-blue-tint); font-weight: 600; }
+.modes button:focus-visible { outline: 2px solid var(--si-focus); }
 .row, .order { padding: 12px 0; border-top: 1px solid var(--si-hair-faint); }
 .row > div { flex: 1; }
 .row p,.order p,.hint { margin: 5px 0; font: var(--si-font-meta); color: var(--si-ink-3); }

@@ -1,3 +1,4 @@
+mod enterprise_url;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -56,6 +57,14 @@ fn main() {
         .trim()
         .to_string();
 
+    let enterprise = env::var_os("CARGO_FEATURE_ENTERPRISE_INSTALL").is_some();
+    let default_url = if enterprise {
+        enterprise_url::enterprise_origin(&default_url)
+            .expect("企业安装包必须明确设置合法的 SHANGHENG_DEFAULT_SERVER_URL（HTTPS 根地址）")
+    } else {
+        default_url
+    };
+
     let default_ca_pem = match env::var("SHANGHENG_SITE_CA_PATH") {
         Ok(path) if !path.trim().is_empty() => {
             println!("cargo:rerun-if-changed={}", path.trim());
@@ -65,6 +74,10 @@ fn main() {
         }
         _ => String::new(),
     };
+
+    if enterprise && default_ca_pem.contains("PRIVATE KEY") {
+        panic!("企业根仅允许公开证书");
+    }
 
     let updater_pubkey_pem = match env::var("SHANGHENG_UPDATER_PUBKEY_PATH") {
         Ok(path) if !path.trim().is_empty() => {
@@ -78,6 +91,9 @@ fn main() {
             .trim()
             .to_string(),
     };
+    if enterprise && !updater_pubkey_pem.contains("-----BEGIN PUBLIC KEY-----") {
+        panic!("企业安装包必须保留原更新验签公钥");
+    }
     if updater_pubkey_pem.contains("PRIVATE KEY") {
         panic!("禁止将更新签名私钥打入客户端，请仅通过 SHANGHENG_UPDATER_PUBKEY_PATH 注入公开公钥");
     }

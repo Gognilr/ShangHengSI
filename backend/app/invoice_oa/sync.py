@@ -206,7 +206,7 @@ def _window(db, client, t, s, mode, now):
             stop = i
             break
     if stop < len(flows):
-        progress[mode] = {"signature": signature, "next": stop, "review": review}
+        progress[mode] = {"signature": signature, "next": stop, "total": len(flows), "review": review}
         s.window_cursor = json.dumps(progress, separators=(",", ":"))
         return _result("partial", "bounded_slice", mode)
     progress.pop(mode, None)
@@ -235,7 +235,10 @@ def _window(db, client, t, s, mode, now):
                                    hi if mode == "history" else None) if day is not None]
         if fronts:
             progress["discovered_to"] = max(fronts).isoformat()
-    s.window_cursor = json.dumps(progress, separators=(",", ":")) if progress else None
+    # 同一事务只保留两类最近完整扫描窗的匿名回执；返回数不等于新增、识别或核验数。
+    progress[mode + "_receipt"] = {"start": signature[0], "end": signature[1],
+                                   "returned": len(flows), "at": now.isoformat(), "review": review}
+    s.window_cursor = json.dumps(progress, separators=(",", ":"))
     if mode == "incremental" or hi == today:
         s.last_incremental_at = now
     if verified_hi < hi:

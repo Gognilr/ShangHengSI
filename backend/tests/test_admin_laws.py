@@ -206,6 +206,14 @@ def test_fulltext_is_ordered_and_respects_law_permissions(admin, db_sessionmaker
         db.add_all([LawArticle(law_id=full, seq=2, text='第二条 交付验收'),
                     LawArticle(law_id=full, seq=1, text='第一条 交付范围')])
         db.commit()
+    response = admin[0].get(ROOT+'/laws', params={'fulltext': 'missing', 'status': 'valid', 'page_size': 1})
+    filtered = response.json()
+    assert filtered['total'] == 1 and filtered['items'][0]['id'] == empty
+    assert filtered['counts']['total'] == 3 and filtered['counts']['valid'] == 2
+    assert filtered['readable'] == dict(total=1, valid=1, amended=0, repealed=0, not_yet=0)
+    available = admin[0].get(ROOT+'/laws', params={'fulltext': 'available'})
+    assert available.json()['total'] == 1 and available.json()['items'][0]['id'] == full
+    assert '交付范围' not in available.text and '交付验收' not in available.text
     listed = {row['id']: row['has_fulltext'] for row in admin[0].get(ROOT+'/laws').json()['items']}
     assert listed[full] and not listed[empty]  # 旧库有条文、没有 fulltext_at 时仍须可读。
     path = f'{ROOT}/laws/{full}/fulltext'
@@ -215,3 +223,16 @@ def test_fulltext_is_ordered_and_respects_law_permissions(admin, db_sessionmaker
         {'seq': 1, 'text': '第一条 交付范围'}, {'seq': 2, 'text': '第二条 交付验收'}]
     assert admin[0].get(f'{ROOT}/laws/{empty}/fulltext').json() == {'articles': []}
     assert admin[0].get(f'{ROOT}/laws/0/fulltext').status_code == 404
+
+
+def test_sync_timeline_counts_preview_without_publishing_text(admin, db_sessionmaker):
+    with db_sessionmaker() as db:
+        db.add(LawImport(kind='sync', status='pending', file_names=[], diff={
+            'fulltext': [{'title': '示例匹配标题'}], 'fulltext_failed': [{'title': '示例失败标题'}],
+        }))
+        db.commit()
+    response = admin[0].get(ROOT+'/law-imports')
+    item = response.json()['items'][0]
+    assert item['batch'] == dict(matched=1, failed=1, eligible=None)  # 老记录不猜候选数
+    assert 'diff' not in item and '示例匹配标题' not in response.text and '示例失败标题' not in response.text
+    assert admin[0].get(ROOT+'/laws').json()['readable']['total'] == 0

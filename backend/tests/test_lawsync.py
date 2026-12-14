@@ -129,6 +129,8 @@ def test_t43_fulltext_isolation(db_sessionmaker,monkeypatch,legacy,failed):
         r=db.scalar(select(LawImport))
         assert len(r.diff['fulltext']) == (1 if failed else 2)
         assert len(r.diff['fulltext_failed']) == (1 if failed else 0)
+        if failed:
+            assert r.diff['fulltext_failed'][0]['reason'] == '全文下载失败'
         assert r.status=='pending'
 
 
@@ -247,6 +249,7 @@ def test_v2q109_subcategory_fulltext_candidate(db_sessionmaker,monkeypatch):
         r=db.scalar(select(LawImport))
         assert r.status=='pending' and r.added==2
         assert seen==[item()['bbbs']]
+        assert r.diff['fulltext_eligible'] == 1  # 目录中的 210 不计入补全文范围。
         assert len(r.diff['fulltext'])==1 and r.diff['added'][0]['category']=='民法商法'
         assert db.scalar(select(func.count()).select_from(Law))==0
 
@@ -273,6 +276,7 @@ def test_sync_backfills_existing_catalog_fairly_and_only_on_approval(db_sessionm
             sync.run(db)
             rec=db.scalar(select(LawImport).where(LawImport.status=='pending'))
             assert rec.added == 0 and attempted[-1] == item(n)['bbbs']
+            assert rec.diff['fulltext_eligible'] == 2  # 每批只尝试一部，前批失败仍然符合。
             assert db.scalar(select(func.count()).select_from(LawArticle)) == 0
             imports.apply(db, rec.id, None); db.commit()
         stored = db.scalar(select(LawArticle))

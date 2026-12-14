@@ -46,15 +46,15 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, headless: true,
     args: ['--no-sandbox','--disable-dev-shm-usage','--disable-background-networking'] })
   try {
-    for (const desktop of [false, true]) {
+    for (const desktop of [false, true]) for (const role of ['neither','print','audit','owner']) {
       const ctx = await browser.newContext({ serviceWorkers: 'block' })
       const page = await ctx.newPage(), req = [], pageErrors = [], otherOrigins = []
       const checks = []
-      let offline = false
+      let offline = false, outside = true
       page.setDefaultTimeout(15_000)
       page.on('pageerror', error => pageErrors.push(error.message))
       if (desktop) await page.addInitScript(ledger => {
-        let paused = false
+        let paused = false, bound = false
         window.__calls = []
         window.__TAURI_INTERNALS__ = {invoke: async (cmd, args) => {
           window.__calls.push({cmd,args})
@@ -63,6 +63,12 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
             return {...ledger, items:[...ledger.items.map((r,i)=>({...r, file_index:Math.floor(i/2)})),
               {source_id:null,file_index:2,reason:'pending',reimbursement:'unknown'}]}
           }
+          if (cmd === 'desktop_invoice_bind') {
+            bound = true
+            return {state:'baseline', paused:false, bound:true, recursive:args.recursive, pending:1}
+          }
+          if (cmd === 'desktop_invoice_status' && !bound)
+            return {state:'unbound', paused:false, bound:false, recursive:false, pending:0}
           if (cmd === 'desktop_invoice_pause') paused = args.paused
           if (cmd === 'desktop_invoice_status' || cmd === 'desktop_invoice_pause')
             return {state: paused ? 'paused' : 'watching', paused, bound:true, recursive:true, pending:1}
@@ -81,7 +87,7 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
         const path = u.pathname.slice('/api/v1'.length)
         req.push(path + u.search)
         let body = {items:[],total:0,page:1,pages:1}
-        if (path === '/auth/me') body = { user:{id:owner,username:'fixture',display_name:'虚构经办',roles:[],permissions:['use.assistant','use.invoice_folder'],must_change_password:false},csrf_token:'fixture-only',alerts:[],version:'3.9-fixture'}
+        if (path === '/auth/me') body = { user:{id:owner,username:'fixture',display_name:'虚构经办',roles:[],permissions:role==='neither'?[]:role==='print'?['use.export']:role==='audit'?['content.invoice_audit']:['use.assistant','use.invoice_folder'],must_change_password:false},csrf_token:'fixture-only',alerts:[],version:'3.9-fixture'}
         else if (path === '/auth/notice') body = {ip:null,at:null}
         else if (path === '/auth/announcements/next') body = null
         else if (path === '/auth/release-notes') body = {user_id:owner,server_version:'3.9.1',items:[],pending_version:null}
@@ -94,9 +100,9 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
         else if (path === '/invoice-folder/quick-check') {
           const r = route.request()
           checks.push([r.method(), r.headers()['x-csrf-token'], u.search, r.headers()['content-type']?.split(';')[0]])
-          const reimbursement = ['paid','closed','not_found','unknown'][checks.length - 1]
-          body = {reimbursement, number_hint: reimbursement === 'unknown' ? null : '••••2101',
-            reason: reimbursement === 'unknown' ? 'multiple' : null,
+          const reimbursement = outside ? 'unknown' : ['paid','closed','not_found','unknown'][checks.length - 1]
+          body = {reimbursement, number_hint: !outside && reimbursement === 'unknown' ? null : '••••2101',
+            reason: outside ? 'outside' : reimbursement === 'unknown' ? 'multiple' : null,
             covered_from: coverage.covered_from, covered_to: coverage.covered_to}
         }
         else if (path === '/invoice-folder/risks/' + eventId) body = risk
@@ -105,6 +111,29 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
         return route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(body)})
       })
       try {
+        // 每种角色一个全新上下文，不得继承上一轮页面的异步请求或桌面状态。
+        if (role !== 'owner') {
+          await page.goto(origin + '/invoice/folder?risk=' + eventId)
+          await page.locator('aside[aria-label="主导航"]').waitFor()
+          await page.waitForLoadState('networkidle')
+          for (const name of ['核验一张发票','选择收票文件夹','我的发票','收录记录']) {
+            assert.equal(await page.getByRole('button',{name,exact:true}).count(),0)
+          }
+          const invoiceCalls = req.filter(r => r.startsWith('/invoice-folder/'))
+          if (role === 'audit') {
+            assert.ok(invoiceCalls.some(r => r.startsWith('/invoice-folder/audit/risks')))
+            assert.ok(invoiceCalls.includes('/invoice-folder/risks/' + eventId))
+            assert.ok(!invoiceCalls.some(r => /ledger|quick-check|sources|ingest/.test(r)))
+            await page.getByRole('button',{name:'核实本次事件'}).waitFor()
+          } else {
+            assert.deepEqual(invoiceCalls,[])
+            assert.equal(await page.getByRole('dialog',{name:'发票风险证据'}).count(),0)
+          }
+          if (desktop) assert.ok(await page.evaluate(() => !window.__calls.some(x => /desktop_invoice_(bind|ledger|status|pause)/.test(x.cmd))))
+          assert.deepEqual(otherOrigins,[])
+          assert.deepEqual(pageErrors,[])
+          continue
+        }
         await page.goto(origin + '/assistant')
         await page.getByText('去核实',{exact:true}).click()
         await page.waitForURL('**/invoice/folder?risk=' + eventId)
@@ -114,22 +143,11 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
         assert.equal(await drawer.getByRole('button',{name:'核实本次事件'}).count(), 0)
         await page.goto(origin + '/invoice') // 只有发票夹权限时不得初始化批量识别。
         await page.waitForURL('**/invoice/folder')
-        const list = page.getByRole('list', {name:'逐票核对结果'})
-        await list.getByText('票号 ••••2101', {exact:true}).waitFor()
-        assert.equal(await list.getByRole('listitem').count(), desktop ? 5 : 20)
-        const content = await list.innerText()
-        for (const label of ['已报销','支付待确认','覆盖内未查到','待核验']) assert.ok(content.includes(label))
-        assert.ok(!content.includes('未报销'))
-        for (const [width, shell] of [[1366,'light'],[1440,'dark'],[1366,'dark'],[1440,'light']]) {
-          await page.setViewportSize({width,height:900})
-          await page.evaluate(t => { document.documentElement.dataset.shell = t === 'dark' ? 'night' : 'light' }, shell)
-          assert.ok(await list.evaluate(el => el.scrollWidth <= el.clientWidth))
-          if (process.env.LEDGER_SHOTS) {
-            await page.screenshot({path:process.env.LEDGER_SHOTS + '/' + (desktop?'desktop':'web') + '-' + shell + '-' + width + '.png'})
-          }
+        const bind = page.getByRole('button',{name:'选择收票文件夹',exact:true})
+        if (desktop) {
+          await bind.waitFor()
+          if (process.env.LEDGER_SHOTS) await page.screenshot({path:process.env.LEDGER_SHOTS + '/desktop-first.png'})
         }
-        await page.setViewportSize({width:720,height:760})
-        assert.ok(await list.evaluate(el => el.scrollWidth <= el.clientWidth))
         const openCheck = page.getByRole('button',{name:'核验一张发票',exact:true})
         await openCheck.click()
         const dialog = page.getByRole('dialog',{name:'单票核验'})
@@ -142,10 +160,44 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
           assert.equal(picker.isMultiple(),false)
           await picker.setFiles({name, mimeType:'application/xml', buffer:Buffer.from('<EInvoice/>')})
         }
+        await choose('outside.xml')
+        await dialog.getByText(/开票日不在已同步范围/).waitFor()
+        assert.doesNotMatch(await dialog.innerText(), /已同步范围内未查到|已报销|未报销/)
+        assert.deepEqual(checks.splice(0), [['POST','fixture-only','','multipart/form-data']])
+        outside = false
+        await dialog.getByRole('button',{name:'完成', exact:true}).click()
+        await dialog.waitFor({state:'hidden'})
+        if (desktop) {
+          assert.ok(await page.evaluate(()=>!window.__calls.some(x=>['desktop_invoice_bind','desktop_invoice_ledger'].includes(x.cmd))))
+          await bind.click()
+          await page.getByText('正在建立目录基线，请稍后刷新。',{exact:true}).waitFor()
+          assert.ok(await page.evaluate(o=>window.__calls.some(x=>x.cmd==='desktop_invoice_bind' && x.args.ownerId===o && x.args.recursive===true), owner))
+          await page.getByRole('button',{name:'管理目录'}).click()
+          await page.getByRole('button',{name:'刷新本机状态'}).click()
+          await page.getByRole('button',{name:'收起管理'}).click()
+        }
+        const list = page.getByRole('list', {name:'逐票核对结果'})
+        await list.getByText('票号 ••••2101', {exact:true}).waitFor()
+        assert.equal(await list.getByRole('listitem').count(), desktop ? 5 : 20)
+        const content = await list.innerText()
+        for (const label of ['已报销','支付待确认','已同步范围内未查到','待核验']) assert.ok(content.includes(label))
+        assert.ok(!content.includes('未报销'))
+        for (const [width, shell] of [[1366,'light'],[1440,'dark'],[1366,'dark'],[1440,'light']]) {
+          await page.setViewportSize({width,height:900})
+          await page.evaluate(t => { document.documentElement.dataset.shell = t === 'dark' ? 'night' : 'light' }, shell)
+          assert.ok(await list.evaluate(el => el.scrollWidth <= el.clientWidth))
+          if (process.env.LEDGER_SHOTS) {
+            await page.screenshot({path:process.env.LEDGER_SHOTS + '/' + (desktop?'desktop':'web') + '-' + shell + '-' + width + '.png'})
+          }
+        }
+        await page.setViewportSize({width:720,height:760})
+        assert.ok(await list.evaluate(el => el.scrollWidth <= el.clientWidth))
+        await openCheck.click()
+        await dialog.getByText(/只查已同步的 OA 记录/).waitFor()
         await choose('rejected.zip')
         await dialog.getByText('未完成核验',{exact:true}).waitFor()
         assert.equal(checks.length,0)
-        for (const [index, title] of ['已报销 · OA 已确认付款','已申请报销 · 付款待确认','同步范围内未查到','待核验'].entries()) {
+        for (const [index, title] of ['已报销 · OA 已登记支付','已有报销申请，支付待确认','已同步范围内未查到','待核验'].entries()) {
           await choose('private.xml')
           await dialog.getByText(title,{exact:true}).waitFor()
           assert.equal(checks.length,index+1)
@@ -180,6 +232,7 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
           await page.getByRole('button',{name:/^本页全部/}).click()
           assert.equal(await list.getByText(/^文件 1 ·/).count(), 2)
           assert.ok(await page.evaluate(o=>window.__calls.some(x=>x.cmd==='desktop_invoice_ledger' && x.args.ownerId===o && x.args.offset===0),owner))
+          await page.getByRole('button',{name:'管理目录'}).click()
           await page.getByRole('button',{name:'暂停监听'}).click()
           await page.getByRole('button',{name:'恢复监听'}).waitFor()
           assert.ok(await page.evaluate(o=>window.__calls.some(x=>x.cmd==='desktop_invoice_pause' && x.args.ownerId===o && x.args.paused===true),owner))
@@ -192,8 +245,8 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
           await list.getByText('票号 ••••2101',{exact:true}).waitFor()
           assert.equal(await list.getByRole('listitem').count(),20)
         } else {
-          await page.getByText('本地目录监听仅在正式桌面端可用',{exact:true}).waitFor()
-          assert.equal(await page.getByRole('button',{name:'选择本机目录'}).count(),0)
+          assert.equal(await page.getByRole('button',{name:'本机目录',exact:true}).count(),0)
+          assert.equal(await page.getByRole('button',{name:'选择收票文件夹'}).count(),0)
         }
         const filters = page.getByRole('group',{name:'筛选历史报销状态'})
         const nav = page.getByRole('navigation',{name:'发票清单翻页'})
@@ -238,6 +291,7 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
         await page.getByRole('button',{name:'刷新清单'}).click()
         await page.getByText('共匹配 6 条',{exact:true}).waitFor()
         assert.equal(await list.getByRole('listitem').count(),6)
+        await page.getByRole('button',{name:'收录记录',exact:true}).click()
         await Promise.all([
           page.waitForResponse(resp => resp.url().includes('/invoice-folder/sources?') && resp.url().includes('parse_failed=true')),
           page.getByRole('button',{name:'识别异常',exact:true}).click(),

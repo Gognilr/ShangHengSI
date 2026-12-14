@@ -1,4 +1,5 @@
 """后台调度由授权人员明确控制，部署侧独立限制目标地址，每家公司单独恢复。"""
+import json
 from datetime import date, datetime
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -10,7 +11,11 @@ from sqlalchemy.orm import Session
 
 from app.audit import service as audit
 from app.db.base import utcnow
-from app.db.models import InvoiceOAConnection, InvoiceOATemplate, InvoiceOAOrder, InvoiceOAAttachment, InvoiceSyncState
+from app.db.jobs import STALE_AFTER
+from app.db.models import (
+    InvoiceOAConnection, InvoiceOATemplate, InvoiceOAOrder, InvoiceOAAttachment, InvoiceSyncState,
+    InvoiceOrderLink, Job,
+)
 from app.invoice_oa import approval, config_service
 from app.invoice_oa.approval import live_allowed
 from app.security.errors import AppError, NotFoundError
@@ -98,7 +103,8 @@ def _switch_view(db, rows):
                                (conn.id, conn.base_url, conn.enabled, conn.rest_username, conn.login_name,
                                 conn.rest_password_enc.hex()) if conn else None,
                                [(t.id, t.company, t.template_code, t.field_map, t.enabled,
-                                 s.history_start if s else None, s.paused if s else True)
+                                 s.history_start if s else None, s.paused if s else True,
+                                 s.ocr_start_hour if s else None, s.ocr_end_hour if s else None)
                                 for t, _, s in rows])
     return {"live_allowed": allowed, "revision": revision, "blocked_reason": block}
 
@@ -118,13 +124,113 @@ def switch_sync(db, body: SyncSwitch, user_id: UUID):
     return admin_view(db)
 
 
+_MODES = ("history", "incremental", "unpaid", "paid")
+
+
+def _metrics(db, ids, now):
+    # 管理页只读本地汇总与未结束的任务；不读取 OA，不把 jobs 的完成状态当作业务成功。
+    if not ids:
+        return {}, {}
+    totals = {tid: (orders, invoices) for tid, orders, invoices in db.execute(
+        select(InvoiceOAOrder.template_id, func.count(InvoiceOAOrder.id.distinct()),
+               func.count(InvoiceOrderLink.identity_id.distinct()))
+        .outerjoin(InvoiceOrderLink, InvoiceOrderLink.order_id == InvoiceOAOrder.id)
+        .where(InvoiceOAOrder.template_id.in_(ids)).group_by(InvoiceOAOrder.template_id)
+    )}
+    tasks = {str(tid): [] for tid in ids}
+    template, mode = Job.payload["template_id"].astext, Job.payload["mode"].astext
+    for tid, kind, status, heartbeat in db.execute(
+        select(template, mode, Job.status, Job.heartbeat_at)
+        .where(Job.type == "invoice_oa_sync", Job.status.in_(("running", "queued")),
+               template.in_(list(tasks)), mode.in_(_MODES)).order_by(Job.status.desc(), Job.id)
+    ):
+        if status == "running" and (not heartbeat or heartbeat <= now - STALE_AFTER):
+            status = "stale"
+        tasks[tid].append({"mode": kind, "status": status})
+    return totals, tasks
+
+
+def _cursor(state):
+    if not state or not state.window_cursor:
+        return {}
+    try:
+        progress = json.loads(state.window_cursor)
+        if isinstance(progress, dict):
+            return progress
+    except (TypeError, ValueError):
+        pass
+    return {"invalid": True}
+
+
+def _locked(state, progress):
+    # 不因新增匿名回执锁住原本可编辑的起始日；已有分片、缺口或未知旧游标则仍锁定。
+    return bool(state and (state.covered_from or state.next_retry_at or state.failures or
+                           set(progress) - {"history_receipt", "incremental_receipt"}))
+
+
+def _window_facts(progress):
+    # 白名单投影，绝不返回内部指纹、原文、异常消息、凭据、单号或完整游标。
+    result = {}
+    for key in ("gap_from", "discovered_to"):
+        try:
+            result[key] = date.fromisoformat(progress[key])
+        except (KeyError, ValueError, TypeError):
+            result[key] = None
+    for mode in ("history", "incremental"):
+        key = mode + "_receipt"
+        result[key] = result[mode + "_slice"] = None
+        row = progress.get(key)
+        if isinstance(row, dict) and type(row.get("returned")) is int and row["returned"] >= 0:
+            try:
+                start, end = date.fromisoformat(row["start"]), date.fromisoformat(row["end"])
+                at = datetime.fromisoformat(row["at"])
+                if start <= end and at.tzinfo is not None and type(row.get("review")) is bool:
+                    result[key] = {"start": start, "end": end, "at": at, "returned": row["returned"],
+                                   "review": row["review"]}
+            except (KeyError, ValueError, TypeError):
+                pass
+        row = progress.get(mode)
+        if not isinstance(row, dict) or not isinstance(row.get("signature"), list):
+            continue
+        try:
+            lo, hi, _ = row["signature"]
+            start, end = date.fromisoformat(lo), date.fromisoformat(hi)
+            done, total = row["next"], row["total"]
+            if start <= end and type(done) is int and type(total) is int and 0 <= done < total:
+                result[mode + "_slice"] = {"start": start, "end": end, "processed": done, "total": total}
+        except (KeyError, ValueError, TypeError):
+            pass
+    return result
+
+
+def _issues(state):
+    issues = []
+    for f in (state.failures or ()) if state else ():
+        if not isinstance(f, dict) or f.get("mode") not in _MODES:
+            continue
+        code = f.get("code")
+        reason = ("ocr" if code == "ocr_deferred" else "authorization" if f.get("blocked")
+                  else "mapping" if code == "payment_unknown" else "retry")
+        issues.append({"mode": f["mode"], "reason": reason})
+    return issues
+
+
 def admin_view(db: Session) -> dict:
     db.execute(text("SELECT pg_advisory_xact_lock_shared(1936289908, 3902)"))
     rows = _rows(db)
-    counts = _open_attachment_counts(db, [template.id for template, _, _ in rows])
+    ids = [template.id for template, _, _ in rows]
+    now = utcnow()
+    counts = _open_attachment_counts(db, ids)
+    totals, tasks = _metrics(db, ids, now)
     items = []
     for template, connection_enabled, state in rows:
+        orders, invoices = totals.get(template.id, (0, 0))
+        progress = _cursor(state)
         items.append({
+            **_window_facts(progress), "history_locked": _locked(state, progress),
+            "last_incremental_at": state.last_incremental_at if state else None,
+            "order_count": orders, "invoice_count": invoices, "tasks": tasks[str(template.id)],
+            "issues": _issues(state), "unresolved_attachments": counts.get(template.id, 0),
             "template_id": str(template.id), "company": template.company,
             "enabled": bool(template.enabled and connection_enabled),
             "paused": state.paused if state else True, "history_start": state.history_start if state else None,
@@ -133,7 +239,7 @@ def admin_view(db: Session) -> dict:
             "failure_count": len(state.failures or []) + counts.get(template.id, 0) if state else counts.get(template.id, 0),
             "ocr_start_hour": state.ocr_start_hour if state else None, "ocr_end_hour": state.ocr_end_hour if state else None,
         })
-    return {**_switch_view(db, rows), "templates": items}
+    return {**_switch_view(db, rows), "today": now.astimezone(_SHANGHAI).date(), "templates": items}
 
 
 def control(db: Session, template_id: UUID, changes: SyncControl, user_id: UUID):
@@ -153,10 +259,11 @@ def control(db: Session, template_id: UUID, changes: SyncControl, user_id: UUID)
             raise AppError(409, "OA_SYNC_NOT_READY", view["blocked_reason"])
     state = get_state(db, template_id, lock=True)
     if "history_start" in fields and state.history_start != changes.history_start:
-        if state.covered_from or state.window_cursor or state.next_retry_at or state.failures:
+        if _locked(state, _cursor(state)):
             raise AppError(409, "OA_SYNC_HISTORY_LOCKED", "同步已有进度，不能改写历史起始日期")
         if changes.history_start and changes.history_start > datetime.now(_SHANGHAI).date():
             raise AppError(422, "OA_SYNC_FUTURE_START", "历史起始日期不能晚于今天")
+        state.window_cursor = None
         state.history_start = changes.history_start
     hours = {"ocr_start_hour", "ocr_end_hour"}
     if fields & hours:

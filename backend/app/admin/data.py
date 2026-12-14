@@ -50,8 +50,11 @@ def get_lawsync(db: DbSession = Depends(get_db)):
     result = {name: get_setting(db, 'lawsync.'+name) for name in
               ('enabled', 'interval', 'last_run_at', 'last_status')}
     # 定时检查或他人触发的同步也要在页面上看得到“正在同步”
-    result['running'] = db.scalar(select(Job.id).where(
-        Job.type == 'law_sync', Job.status.in_(['queued', 'running'])).limit(1)) is not None
+    state = db.scalar(select(Job.status).where(
+        Job.type == 'law_sync', Job.status.in_(['queued', 'running'])).limit(1))
+    result['running'] = state is not None
+    if state:
+        result['queue_state'] = state
     return result
 
 

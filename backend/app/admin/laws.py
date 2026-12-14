@@ -56,7 +56,15 @@ def import_dict(row, *, detail=False):
               'skipped', 'error', 'created_by', 'created_at', 'applied_by', 'applied_at']
     if detail:
         fields.append('diff')
-    return {k: getattr(row, k) for k in fields}
+    result = {k: getattr(row, k) for k in fields}
+    # 历史预览也可统计。列表只附数量，不下发差异明细或暂存条文。
+    if row.kind == 'sync' and row.diff:
+        matched = row.diff.get('fulltext')
+        failed = row.diff.get('fulltext_failed')
+        if isinstance(matched, list) and isinstance(failed, list):
+            result['batch'] = dict(matched=len(matched), failed=len(failed),
+                                   eligible=row.diff.get('fulltext_eligible'))
+    return result
 
 
 def record_audit(db, request, user, action, target, detail):
@@ -137,7 +145,8 @@ def discard_import(iid: uuid.UUID, request: Request, admin: User = Depends(_perm
 
 @router.get('/laws')
 def list_laws(q: str = Query('', max_length=300), category: str = Query('', max_length=60),
-              status: LawStatus | None = None, page: int = Query(1, ge=1),
+              status: LawStatus | None = None, fulltext: Literal['available', 'missing'] | None = None,
+              page: int = Query(1, ge=1),
               page_size: int = Query(20, ge=1, le=100), db: Session = Depends(get_db)):
     stmt = select(Law)
     if q:
@@ -146,15 +155,23 @@ def list_laws(q: str = Query('', max_length=300), category: str = Query('', max_
         stmt = stmt.where(Law.category == category)
     if status:
         stmt = stmt.where(Law.status == status)
+    # 与单行可读性使用同一条文存在判定；按法规版本计，不按条文数或向量数计。
+    available = select(LawArticle.id).where(LawArticle.law_id == Law.id).exists()
+    if fulltext:
+        stmt = stmt.where(available if fulltext == 'available' else ~available)
     total = db.scalar(select(func.count()).select_from(stmt.subquery()))
     counts = dict.fromkeys(LAW_STATUSES, 0)
-    counts.update(dict(db.execute(select(Law.status, func.count()).group_by(Law.status)).all()))
+    readable = dict.fromkeys(LAW_STATUSES, 0)
+    for state, n, found in db.execute(select(
+            Law.status, func.count(), func.count().filter(available)).group_by(Law.status)):
+        counts[state] = n
+        readable[state] = found
     counts['total'] = sum(counts.values())
-    available = select(LawArticle.id).where(LawArticle.law_id == Law.id).exists()
+    readable['total'] = sum(readable.values())
     page_rows = db.execute(stmt.add_columns(available).order_by(Law.title, Law.published_on.desc(), Law.id)
                            .offset((page-1)*page_size).limit(page_size))
     return {'items': [law_dict(row, has_text) for row, has_text in page_rows],
-            'page': page, 'page_size': page_size, 'total': total, 'counts': counts}
+            'page': page, 'page_size': page_size, 'total': total, 'counts': counts, 'readable': readable}
 
 
 @router.get('/laws/{law_id}/fulltext')

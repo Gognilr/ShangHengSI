@@ -19,7 +19,7 @@ pub struct StoredConfig {
 /// 当前生效的单一锁定商衡服务器配置。
 #[derive(Debug, Clone)]
 pub struct EffectiveConfig {
-    /// 规范化后的 HTTPS 根地址（不含末尾斜杠，如 `https://172.16.11.252` 或 `https://localhost:8443`）
+    /// 规范化后的 HTTPS 根地址（不含末尾斜杠，如 `https://192.0.2.10` 或 `https://localhost:8443`）
     pub server_url: String,
     /// 锁定的单一来源（与 server_url 等价）
     pub origin: String,
@@ -169,6 +169,48 @@ pub fn resolve_effective_config(stored: &StoredConfig) -> Option<EffectiveConfig
         cert_sha256,
         is_default: is_default_url && is_default_ca,
     })
+}
+
+#[cfg(test)]
+#[path = "../enterprise_url.rs"]
+mod enterprise_url;
+
+/// Exercise startup resolution on two disposable profiles without entering the
+/// real user's data directory or accepting any path from the caller.
+#[cfg(feature = "enterprise-install")]
+pub fn verify_enterprise_default() -> bool {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let Ok(expected) = std::env::var("SHANGHENG_VERIFY_ORIGIN") else { return false };
+    if crate::update::parse_p256_spki_pem(EMBEDDED_UPDATER_PUBKEY_PEM).is_err() {
+        return false;
+    }
+    let Ok(timestamp) = SystemTime::now().duration_since(UNIX_EPOCH) else { return false };
+    let dir = std::env::temp_dir().join(format!("shsi-{}-{}", std::process::id(), timestamp.as_nanos()));
+    if fs::create_dir(&dir).is_err() {
+        return false;
+    }
+    let file = config_file_path(&dir);
+    let check = || -> Option<bool> {
+        let clean = resolve_effective_config(&load_stored_config(&dir))?;
+        if !clean.is_default || clean.origin != expected
+            || clean.login_url().ok()?.as_str() != format!("{expected}/")
+            || (!clean.ca_pem.is_empty() && clean.cert_sha256.is_empty())
+            || file.exists()
+        {
+            return None;
+        }
+        let custom = "https://previous.invalid:9443";
+        let old = StoredConfig {
+            server_url: Some(custom.to_owned()), tray_hint_shown: true, ..Default::default()
+        };
+        save_stored_config(&dir, &old).ok()?;
+        let before = fs::read(&file).ok()?;
+        let existing = resolve_effective_config(&load_stored_config(&dir))?;
+        Some(!existing.is_default && existing.origin == custom && fs::read(&file).ok()? == before)
+    };
+    let valid = check() == Some(true);
+    let _ = fs::remove_file(file);
+    fs::remove_dir(dir).is_ok() && valid
 }
 
 #[cfg(test)]
