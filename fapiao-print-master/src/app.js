@@ -4650,7 +4650,8 @@ function markFilesAsPrinted(files) {
 
 function getActiveFiles() {
   if (typeof isAutoGroupsActive === 'function' && isAutoGroupsActive()) {
-    return getActiveGroupCheckedFiles();
+    // 通用保存、打印重试和槽位编辑只读取单一纸组；混纸页只供下面的预览器使用。
+    return isGroupOverview() ? [] : getActiveGroupCheckedFiles();
   }
   // 占位对象（_placeholder）虽未勾选，也参与排版占槽位（版面留白）
   var files = S.files.filter(function(f) { return (f.checked || f._placeholder) && !f._loading && !f._xmlInvoice; });
@@ -4688,7 +4689,7 @@ function updatePreview() {
   if (_saveTimer) clearTimeout(_saveTimer);
   _saveTimer = setTimeout(saveSettings, 500);
   var inAutoGroup = typeof isAutoGroupsActive === 'function' && isAutoGroupsActive();
-  var files = getActiveFiles(); // 先确定有效组，再判断待确认/总览，避免用上一个组的状态绘制。
+  var files = inAutoGroup ? getActiveGroupCheckedFiles() : getActiveFiles(); // 先确定有效组，再判断待确认/总览，避免用上一个组的状态绘制。
   var inPendingGroup = inAutoGroup && isActiveGroupPending();
   var overview = inAutoGroup && isGroupOverview();
   currentOverview = overview ? overviewSheets(files, getBaseSettings()) : [];

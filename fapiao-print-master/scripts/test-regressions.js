@@ -49,6 +49,11 @@ async function run() {
       socket.send(JSON.stringify({ id, method, params }));
     });
   }
+  // Chromium 可以在回复 Browser.close 之前关闭调试连接，不能因此吞掉通过计数。
+  function closeBrowser() {
+    const closed = new Promise(resolve => socket.addEventListener('close', resolve, { once: true }));
+    return Promise.race([cdp('Browser.close'), closed]);
+  }
   async function evaluate(fn, ...args) {
     const result = await cdp('Runtime.evaluate', {
       expression: '(' + fn.toString() + ')(...' + JSON.stringify(args) + ')',
@@ -149,7 +154,8 @@ async function run() {
         host.textContent.includes('分别打印') && el('pageInfo').textContent.includes('A4 纵向');
       await openGroupOutput('save');
       await openGroupOutput('print');
-      const blocked = !groupView && !submitted.length && !exports.length;
+      savePdf();
+      const blocked = !groupView && !submitted.length && !exports.length && !getActiveFiles().length;
       el('previewModeAllBtn').click();
       const cards = [...el('previewPages').querySelectorAll('.preview-grid-card')];
       const ratio = i => {
@@ -548,7 +554,7 @@ async function run() {
           Buffer.from(shot.data, 'base64'));
       }
     }
-    await cdp('Browser.close');
+    await closeBrowser();
     console.log('PASS: ' + checks + ' custom paper and icon checks');
     return;
   }
@@ -709,7 +715,7 @@ async function run() {
       S.quickLayouts.length, localStorage.getItem('ticketchan-update-channel'),
       document.getElementById('previewPaper').textContent
     ]), ['A5', 'portrait', 'confirm', true, 0, null, '148 × 210 mm'], '重载旧设置');
-    await cdp('Browser.close');
+    await closeBrowser();
     console.log('PASS: ' + checks + ' workspace checks (960x600 / 1280x800)');
     return;
   }
@@ -1320,7 +1326,7 @@ async function run() {
   });
   equal(migrateFallback, true, 'printMode 迁移写入失败时保留旧键');
 
-  await cdp('Browser.close');
+  await closeBrowser();
   console.log('PASS: ' + checks + ' regression checks');
 }
 
