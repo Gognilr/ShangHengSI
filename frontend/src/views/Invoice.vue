@@ -28,15 +28,9 @@ import { invoiceTrip } from '@/utils/trip'
 const auth = useAuthStore()
 const fx = useFx()
 const windowsVersion = ref('')
-const windowsSetup = '/downloads/windows/ShanghengInvoice-x64-setup.exe'
-const otherWindowsPackages = [
-  { label: '标准便携版', file: 'ShanghengInvoice-x64-portable.zip' },
-  { label: 'OCR 安装版', file: 'ShanghengInvoice-x64-ocr-setup.exe' },
-  { label: 'OCR 便携版', file: 'ShanghengInvoice-x64-ocr-portable.zip' },
-]
-
 const engine = useInvoicePrint()
 const originals = shallowRef<File[]>([])
+const printSources = shallowRef(new Map<string, File>())
 const names = shallowRef(new Map<string, string>())
 const needsExtract = ref(0)
 const readingFiles = ref(false)
@@ -46,6 +40,8 @@ const viewOptions: { value: 'layout' | 'list'; label: string }[] = [
   { value: 'list', label: '发票清单' },
 ]
 const printLocked = ref(false)
+const removed = ref(new Set<string>())
+const printable = computed(() => engine.faces.value.filter(f => !removed.value.has(faceKey(f))))
 const overrides = ref(new Map<string, boolean>())
 const manual = ref(new Map<number, string>())
 const resumed = ref(false)
@@ -59,12 +55,14 @@ function releaseLocal() {
   localSession = new AbortController()
   engine.clear()
   originals.value = []
+  printSources.value = new Map()
   names.value = new Map()
   needsExtract.value = 0
   readingFiles.value = false
   drops.value = []
   dropMore.value = 0
   overrides.value.clear()
+  removed.value.clear()
   manual.value.clear()
   printLocked.value = false
   if (picker.value) picker.value.value = ''
@@ -201,6 +199,7 @@ async function start(list: File[]) {
     if (owner.aborted) return
     replacing.value = hadBatch
     originals.value = list
+    printSources.value = new Map(sources.map(source => [source.id, source.file]))
     names.value = new Map(sources.map(source => [source.id, source.file.name]))
     needsExtract.value = count
     if (!hadBatch) view.value = 'layout'
@@ -281,7 +280,7 @@ function onPaste(e: ClipboardEvent) {
 /* ================= 结果 ================= */
 const rows = computed<InvoiceRow[]>(() => batch.value?.rows ?? [])
 const candidates = computed(() => new Map(rows.value.map(row => [
-  row.seq, resumed.value ? [] : rowCandidates(row, engine.faces.value),
+  row.seq, resumed.value ? [] : rowCandidates(row, printable.value),
 ])))
 const selected = computed(() => {
   const suppressed = new Set<string>()
@@ -292,7 +291,7 @@ const selected = computed(() => {
       for (const face of group) (group === first ? preferred : suppressed).add(faceKey(face))
     }
   }
-  return engine.faces.value.filter(face => {
+  return printable.value.filter(face => {
     const key = faceKey(face)
     return overrides.value.get(key) ?? (replacing.value || preferred.has(key) || !suppressed.has(key))
   })
@@ -321,7 +320,7 @@ function pickOptions(row: InvoiceRow) {
     label: faceLabel(group),
   }))
   const hints = new Set(row.files)
-  return engine.faces.value.map(face => ({
+  return printable.value.map(face => ({
     key: faceKey(face), group: [face], label: faceLabel([face]), hinted: hints.has(names.value.get(face.sourceId) ?? ''),
   })).sort((a, b) => Number(b.hinted) - Number(a.hinted))
 }
@@ -458,19 +457,12 @@ const folder = ref<HTMLElement>()
     <p class="foot">PDF、OFD、XML、JPG、PNG 或 ZIP · 解开后每批最多 100 个文件 · 点击生成清单时才上传</p>
     <section v-if="windowsVersion" class="windows-download" aria-label="Windows 客户端">
       <div class="windows-actions">
-        <a class="el-button" :href="windowsSetup" download>
-          <Download :size="16" aria-hidden="true" />下载 Windows 客户端
+        <a class="el-button" href="/downloads/windows/ShanghengInvoice-x64-ocr-setup.exe" download>
+          <Download :size="16" aria-hidden="true" />下载 OCR 安装版
         </a>
-        <span class="windows-meta">标准安装版 · Windows x64 · {{ windowsVersion }}</span>
+        <span class="windows-meta">Windows x64 · {{ windowsVersion }}</span>
       </div>
-      <details class="windows-other">
-        <summary>其他版本</summary>
-        <ul>
-          <li v-for="item in otherWindowsPackages" :key="item.file">
-            <a :href="'/downloads/windows/' + item.file" download>{{ item.label }}</a>
-          </li>
-        </ul>
-      </details>
+      <a class="windows-other" href="/downloads/windows/ShanghengInvoice-x64-ocr-portable.zip" download>OCR 便携版（免安装）</a>
     </section>
   </section>
 
@@ -500,8 +492,8 @@ const folder = ref<HTMLElement>()
         <template #actions><el-button :loading="readingFiles" :disabled="clearing" @click="picker?.click()">重新选择原件</el-button></template>
       </SiNotice>
       <InvoiceLayout v-if="originals.length" v-show="view === 'layout'" :visible="view === 'layout'"
-        :engine="engine" :selected="selected" :names="sourceLabels"
-        v-model:locked="printLocked" @select="(face, checked) => overrides.set(faceKey(face), checked)" />
+        :engine="engine" :selected="selected" :names="sourceLabels" :sources="printSources" :rows="resumed || !finished ? [] : rows"
+        v-model:locked="printLocked" @remove="face => removed.add(faceKey(face))" @select="(face, checked) => overrides.set(faceKey(face), checked)" />
       <template v-if="view === 'list'">
         <SiNotice v-if="upload == null && batch?.status === 'failed'" class="note" type="error"
           :title="batch.error || '清单识别失败。可重新生成清单。'" />
@@ -608,10 +600,8 @@ const folder = ref<HTMLElement>()
 .windows-actions { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px 12px; }
 .windows-actions a { gap: 6px; text-decoration: none; }
 .windows-meta, .windows-other { color: var(--si-ink-3); font: var(--si-font-meta); }
-.windows-other summary { cursor: pointer; text-align: center; }
-.windows-other ul { display: flex; justify-content: center; flex-wrap: wrap; gap: 4px 16px; margin: 8px 0 0; padding: 0; list-style: none; }
-.windows-other a { color: var(--si-blue-ink); }
-.windows-download :is(a, summary):focus-visible { outline: 2px solid var(--si-focus); outline-offset: 2px; }
+.windows-other { color: var(--si-blue-ink); }
+.windows-download a:focus-visible { outline: 2px solid var(--si-focus); outline-offset: 2px; }
 /* 落入：小票卡从上方依次落进夹口 */
 .drop { position: absolute; left: 50%; top: 40%; width: 46px; height: 32px; margin: -16px 0 0 -23px; box-sizing: border-box; padding: 8px 7px; border: 1.5px solid var(--si-m-inv); border-radius: 4px; background: var(--si-paper); box-shadow: var(--si-shadow-1); opacity: 0; animation: inv-drop 520ms var(--si-ease-out) both; animation-delay: calc(var(--i) * 45ms); }
 .drop i { display: block; height: 3px; margin-bottom: 5px; border-radius: 2px; background: color-mix(in srgb, var(--si-m-inv) 38%, var(--si-surface-1)); }

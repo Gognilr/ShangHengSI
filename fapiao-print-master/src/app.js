@@ -76,6 +76,7 @@ var S = {
   currentPage: 0,
   totalPages: 0,
   viewZoom: 0,
+  previewViewMode: 'single',
   layout: { cols: 1, rows: 1, orient: 'landscape' },
   // 顶部工具栏快捷排版按钮（可插拔）：内置 7 个，可增删改、排序
   quickLayouts: defaultQuickLayouts(),
@@ -2022,6 +2023,10 @@ function isFormatMatch(f) {
 // 文件在列表中是否隐藏（类型/格式/状态三维筛选合并判定）：
 // renderFileList 全量渲染与 updateFileItem 单项更新共用，识别完成改写类型标记后可见性即时重算
 function isFileHidden(f) {
+  if (typeof isAutoGroupsActive === 'function' && isAutoGroupsActive()) {
+    if (typeof ensureActiveGroupValid === 'function') ensureActiveGroupValid();
+    if (!inCurrentGroup(f)) return true;
+  }
   if (!isTypeMatch(f) || !isFormatMatch(f)) return true;
   if (S.fileFilter === 'duplicates') return !f._dup;
   if (S.printedFilter === 'printed') return !f._printed;
@@ -2043,14 +2048,18 @@ function syncFilterButtons() {
 // 注意：此操作会覆盖用户原有勾选，toast 中明确提示。
 function selectDuplicateExtras() {
   updateDuplicateMarks();
-  if (!S.files.some(function(f) { return f._dup; })) {
-    toast('未发现重复项');
+  var inAutoGroup = typeof isAutoGroupsActive === 'function' && isAutoGroupsActive();
+  var scopeFiles = inAutoGroup
+    ? S.files.filter(inCurrentGroup)
+    : S.files;
+  if (!scopeFiles.some(function(f) { return f._dup; })) {
+    toast(inAutoGroup ? '本组未发现重复项' : '未发现重复项');
     return 0;
   }
   var seen = {};
   var selected = 0;
   var suspected = 0;
-  S.files.forEach(function(f) {
+  scopeFiles.forEach(function(f) {
     if (f._placeholder || f._loading || !f._dup) {
       f.checked = false;
       return;
@@ -2069,8 +2078,9 @@ function selectDuplicateExtras() {
   syncFilterButtons();
   updateFilterSummary();
   renderFileList();
+  updatePreview();
   if (selected) {
-    toast('已覆盖原有勾选：选中 ' + selected + ' 个重复项（每组保留第一份），点击删除按钮即可去重' +
+    toast('已覆盖' + (inAutoGroup ? '本组' : '原有') + '勾选：选中 ' + selected + ' 个重复项（每组保留第一份），点击删除按钮即可去重' +
       (suspected ? '；另有 ' + suspected + ' 个疑似重复仅标记 ⚠，请人工核对' : ''));
   } else {
     toast('未发现可靠重复' + (suspected ? '；' + suspected + ' 个疑似重复（同销售方+金额+日期）仅标记 ⚠，请人工核对' : ''));
@@ -2080,6 +2090,10 @@ function selectDuplicateExtras() {
 
 function getFilteredFiles() {
   var files = S.files;
+  if (typeof isAutoGroupsActive === 'function' && isAutoGroupsActive()) {
+    if (typeof ensureActiveGroupValid === 'function') ensureActiveGroupValid();
+    files = files.filter(inCurrentGroup);
+  }
   if (S.typeFilter !== 'all') files = files.filter(isTypeMatch);
   if (S.formatFilter !== 'all') files = files.filter(isFormatMatch);
   if (S.fileFilter === 'duplicates') return files.filter(function(f) { return f._dup; });
@@ -2364,9 +2378,12 @@ function renderFileList() {
       var gthumb = f._loading ? '' : (f.previewUrl ? '<img src="' + escHtml(f.previewUrl) + '">' : (f._xmlInvoice ? '<div class="xml-placeholder"><span class="xml-icon">XML</span>' + (f.invoiceNo ? '<span class="xml-no">' + escHtml(f.invoiceNo.slice(-4)) + '</span>' : '') + '</div>' : '\uD83D\uDCC4'));
       var gtype = f.type === 'jpeg' ? 'jpg' : escHtml(f.type);
       var gacts = '';
+      var gVisPos = filtered.indexOf(f);
+      var gCanUp = gVisPos > 0;
+      var gCanDown = gVisPos >= 0 && gVisPos < filtered.length - 1;
       if (!f._loading) {
-        gacts = '<button class="ib card-ib' + (i === 0 ? ' disabled' : '') + '" onclick="moveFile(' + i + ',-1)" title="上移">' + uiIcon('arrow-up') + '</button>' +
-          '<button class="ib card-ib' + (i === S.files.length - 1 ? ' disabled' : '') + '" onclick="moveFile(' + i + ',1)" title="下移">' + uiIcon('arrow-down') + '</button>' +
+        gacts = '<button class="ib card-ib' + (!gCanUp ? ' disabled' : '') + '" onclick="moveFile(' + i + ',-1)" title="上移">' + uiIcon('arrow-up') + '</button>' +
+          '<button class="ib card-ib' + (!gCanDown ? ' disabled' : '') + '" onclick="moveFile(' + i + ',1)" title="下移">' + uiIcon('arrow-down') + '</button>' +
           (hasOcr && canOcrFile(f) ? (f._ocrPending
             ? '<button class="ib card-ib ocr-btn" disabled title="识别中"><span class="ocr-spinner"></span></button>'
             : '<button class="ib card-ib ocr-btn" onclick="ocrFile(' + i + ')" title="OCR识别">' + uiIcon('scan-text') + '</button>') : '') +
@@ -2375,13 +2392,14 @@ function renderFileList() {
       } else {
         gacts = '<button class="ib card-ib danger" onclick="rmFile(' + i + ')" title="删除">' + uiIcon('trash') + '</button>';
       }
+      var gGroupSel = typeof renderFileGroupSelectorHtml === 'function' ? renderFileGroupSelectorHtml(f, i) : '';
       return '<div class="' + cls + ' file-card" data-idx="' + i + '"' + hideStyle + ' onclick="clickFileItem(' + i + ',event)" ondblclick="openInvModal(' + i + ')">' +
         '<div class="file-thumb">' + gthumb + '<div class="type-badge">' + gtype + '</div>' +
         check +
         '<div class="card-actions">' + gacts + '</div></div>' +
         '<div class="card-name" title="' + escHtml(f.name) + '">' + escHtml(f.name) + buildClarityBadge(f) + '</div>' +
         gseller +
-        '<div class="card-meta">' + gpd + gab + gcb + gmpb + grb + gdupb + gsize + '</div></div>';
+        '<div class="card-meta">' + gpd + gab + gcb + gmpb + grb + gdupb + gsize + '</div>' + gGroupSel + '</div>';
     }
     if (f._placeholder) {
       var pMeta = '<div class="file-meta-left"><span class="blank-badge">空白</span></div>' +
@@ -2414,18 +2432,22 @@ function renderFileList() {
       : '';
     var pd = f._printed ? '<span class="printed-dot" title="已打印">✓</span>' : '';
     // 元徽章按金额、份数、续页、旋转、重复和文件大小排列，空间不足时换行。
+    var visPos = filtered.indexOf(f);
+    var canUp = visPos > 0;
+    var canDown = visPos >= 0 && visPos < filtered.length - 1;
     var metaActions = f._loading
       ? '<button class="ib danger" onclick="rmFile(' + i + ')">' + uiIcon('trash') + '</button>'
       : '<div class="file-meta-left">' + pd + ab + cb + mpb + rb + dupb + '<span class="file-size">' + fmtSize(f.size) + '</span></div>' +
         '<div class="file-meta-sep"></div>' +
         '<div class="file-meta-right">' +
-        '<button class="ib sort-btn' + (i === 0 ? ' disabled' : '') + '" onclick="moveFile(' + i + ',-1)" title="上移">' + uiIcon('arrow-up') + '</button>' +
-        '<button class="ib sort-btn' + (i === S.files.length - 1 ? ' disabled' : '') + '" onclick="moveFile(' + i + ',1)" title="下移">' + uiIcon('arrow-down') + '</button>' +
-        ocrBtnHtml + '<button class="ib" onclick="rotFile(' + i + ')" title="旋转90°">' + uiIcon('rotate-cw') + '</button><button class="ib danger" onclick="rmFile(' + i + ')">' + uiIcon('trash') + '</button></div>';
+        '<button class="ib sort-btn' + (!canUp ? ' disabled' : '') + '" onclick="moveFile(' + i + ',-1)" title="上移">' + uiIcon('arrow-up') + '</button>' +
+        '<button class="ib sort-btn' + (!canDown ? ' disabled' : '') + '" onclick="moveFile(' + i + ',1)" title="下移">' + uiIcon('arrow-down') + '</button>' +
+        ocrBtnHtml + '<button class="ib" onclick="rotFile(' + i + ')" title="旋转90°">' + uiIcon('rotate-cw') + '</button><button class="ib danger" onclick="rmFile(' + i + ')" title="删除">' + uiIcon('trash') + '</button></div>';
+    var groupSelHtml = typeof renderFileGroupSelectorHtml === 'function' ? renderFileGroupSelectorHtml(f, i) : '';
     return '<div class="' + cls + '" data-idx="' + i + '"' + hideStyle + ' onclick="clickFileItem(' + i + ',event)" ondblclick="openInvModal(' + i + ')">' +
       check +
       '<div class="file-thumb">' + thumbContent + '<div class="type-badge">' + typeBadgeText + '</div></div>' +
-      '<div class="file-info"><div class="file-name" title="' + escHtml(f.name) + '">' + escHtml(f.name) + buildClarityBadge(f) + '</div>' + sellerRow + '<div class="file-meta">' + metaActions + '</div></div>' +
+      '<div class="file-info"><div class="file-name" title="' + escHtml(f.name) + '">' + escHtml(f.name) + buildClarityBadge(f) + '</div>' + sellerRow + '<div class="file-meta">' + metaActions + '</div>' + groupSelHtml + '</div>' +
     '</div>';
   }).join('');
 
@@ -2520,8 +2542,10 @@ function _parseDate(s) {
 }
 function setAllCopies(e, n) {
   e.stopPropagation();
-  var sel = S.files.filter(function(f) { return f.checked; });
   setListMenuOpen('copyMenu', false);
+  if (typeof isActiveGroupLocked === 'function' && isActiveGroupLocked('修改份数')) return;
+  var scope = (typeof isAutoGroupsActive === 'function' && isAutoGroupsActive()) ? getFilteredFiles() : S.files;
+  var sel = scope.filter(function(f) { return f.checked; });
   if (!sel.length) { toast('请先选择发票'); return; }
   var selection = captureSlotSelection();
   sel.forEach(function(f) { f.copies = n; });
@@ -2746,14 +2770,18 @@ function syncSelectAllBtn() {
 function syncDeleteBtn() {
   var btn = document.getElementById('deleteBtn');
   if (!btn) return;
-  var n = S.files.filter(function(f) { return f.checked; }).length;
+  var scope = (typeof isAutoGroupsActive === 'function' && isAutoGroupsActive()) ? getFilteredFiles() : S.files;
+  var n = scope.filter(function(f) { return f.checked; }).length;
   btn.disabled = n === 0;
   btn.title = n > 0 ? '删除选中 ' + n + ' 张' : '未勾选发票';
 }
 function deleteSelected() {
-  if (!S.files.some(function(f) { return f.checked; })) return;
+  if (typeof isActiveGroupLocked === 'function' && isActiveGroupLocked('删除票据')) return;
+  var inAutoGroup = typeof isAutoGroupsActive === 'function' && isAutoGroupsActive();
+  var toDelete = new Set((inAutoGroup ? getFilteredFiles() : S.files).filter(function(f) { return f.checked; }));
+  if (!toDelete.size) return;
   var active = _activeFileIdx >= 0 ? S.files[_activeFileIdx] : null;
-  S.files = S.files.filter(function(f) { return !f.checked; });
+  S.files = S.files.filter(function(f) { return !toDelete.has(f); });
   _activeFileIdx = active ? S.files.indexOf(active) : -1;
   // 预览里能选中的票必然是勾选状态（getActiveFiles 只收 checked / 占位），批量删除一定连带删掉它
   reflowAfterListChange(null);
@@ -2768,6 +2796,7 @@ function reflowAfterListChange(keep) {
   updatePrintBtn(); updateSummaryBtn();
 }
 function rmFile(i) {
+  if (typeof isActiveGroupLocked === 'function' && isActiveGroupLocked('删除票据')) return;
   var removed = S.files[i];
   var sel = getSelectedFileObj();
   var keep = (sel && sel !== removed) ? captureSlotSelection() : null;
@@ -2806,8 +2835,14 @@ function finalizeMedicalDetailPages(results) {
     toast((mainName ? '“' + mainName + '”的' : '') + detailCount + ' 页收费明细已自动排除，仅保留汇总页', 4000);
   }
 }
-function rotFile(i) { S.files[i].rotation = (S.files[i].rotation + 90) % 360; renderFileList(); updatePreview(); }
+function rotFile(i) {
+  if (typeof isActiveGroupLocked === 'function' && isActiveGroupLocked('旋转票据')) return;
+  S.files[i].rotation = (S.files[i].rotation + 90) % 360;
+  renderFileList();
+  updatePreview();
+}
 function rotateSelected() {
+  if (typeof isActiveGroupLocked === 'function' && isActiveGroupLocked('旋转票据')) return;
   var targets = getSelectedSlotFileObjs();
   if (!targets.length) { toast('请先选中版面中的发票'); return; }
   targets.forEach(function(f) { f.rotation = (f.rotation + 90) % 360; });
@@ -2836,7 +2871,8 @@ function ocrAll() {
   if (!isTauri || !invoke) { toast('OCR 识别需要桌面版'); return; }
   var running = _ocrQueue.length + _ocrRunning;
   if (running > 0) { toast('正在识别中，请稍候'); return; }
-  var targets = S.files.filter(function(f) {
+  var scope = (typeof isAutoGroupsActive === 'function' && isAutoGroupsActive()) ? getFilteredFiles() : S.files;
+  var targets = scope.filter(function(f) {
     return canOcrFile(f) && !f._ocrPending && !(f.amountTax > 0 || f.amountNoTax > 0);
   });
   if (targets.length === 0) { toast('没有需要识别的发票'); return; }
@@ -2847,12 +2883,26 @@ function ocrAll() {
 }
 // Click file item → navigate preview to the page containing this invoice
 function clickFileItem(idx, event) {
-  // Ignore clicks on checkbox, sort buttons, and action buttons
-  if (event && (event.target.closest('.file-check') || event.target.closest('.sort-btn') || event.target.closest('button'))) return;
+  // Ignore clicks on checkbox, sort buttons, action buttons, and group selector
+  if (event && (event.target.closest('.file-check') || event.target.closest('.sort-btn') || event.target.closest('button') || event.target.closest('select') || event.target.closest('.file-group-row'))) return;
   var f = S.files[idx];
   if (!f || f._loading || f._placeholder) return;
 
   _activeFileIdx = idx;
+  if (typeof isActiveGroupPending === 'function' && isActiveGroupPending()) {
+    activeGroupInvoice = f;
+    setSelectedSlot(-1);
+    updatePreview();
+    updateActiveFileHighlight();
+    return;
+  }
+
+  if (isGroupOverview()) {
+    var pi = currentOverview.findIndex(function(sheet) { return sheet.files.includes(f); });
+    if (pi >= 0) gotoPage(pi);
+    updateActiveFileHighlight();
+    return;
+  }
 
   // Find which page this file is on
   var activeFiles = getActiveFiles();
@@ -2889,6 +2939,14 @@ function updateActiveFileHighlight() {
 
 // Sync _activeFileIdx with current preview page (called from updatePreview)
 function syncActiveFileFromPage() {
+  if (isGroupOverview()) {
+    var sheet = currentOverview[S.currentPage];
+    if (sheet && !sheet.files.includes(S.files[_activeFileIdx])) {
+      _activeFileIdx = S.files.indexOf(sheet.files[0]);
+      updateActiveFileHighlight();
+    }
+    return;
+  }
   var activeFiles = getActiveFiles();
   var perPage = getPerPage(getSettings());
   var pageStart = S.currentPage * perPage;
@@ -2913,6 +2971,12 @@ function syncActiveFileFromPage() {
 // File list sorting — move up / move down + drag reorder (#26)
 // =====================================================
 function moveFile(i, dir) {
+  if (typeof isActiveGroupLocked === 'function' && isActiveGroupLocked('调整顺序')) return;
+  if (typeof isAutoGroupsActive === 'function' && isAutoGroupsActive()) {
+    var targetIdx = getGroupMoveTargetIndex(i, dir);
+    if (targetIdx >= 0) swapFiles(i, targetIdx);
+    return;
+  }
   swapFiles(i, i + dir);
 }
 
@@ -2978,7 +3042,7 @@ function onListMouseDown(e) {
   var itemEl = e.target.closest ? e.target.closest('#fileList .file-item') : null;
   if (!itemEl) return;
   // 勾选框/操作按钮区域保持原有点击行为，不启动拖拽
-  if (e.target.closest('.file-check') || e.target.closest('button')) return;
+  if (e.target.closest('.file-check, button, select, .file-group-row')) return;
   var idx = parseInt(itemEl.dataset.idx);
   if (isNaN(idx)) return;
   var f = S.files[idx];
@@ -3120,19 +3184,12 @@ function updateAmountSummary() {
     countHtml += '<span class="amt-warn-count" title="' + warnAmt + ' 张发票金额校验失败（含税≠不含税+税额）">' + warnAmt + ' 张校验异常</span>';
   }
   var mode = S.amtMode || 'tax';
-  var amtHtml = '';
-  if (mode === 'tax') {
-    amtHtml = '<span class="amt-total"><span class="amt-title">价税合计</span> <span class="amt-amount">\u00A5' + taxTotal.toFixed(2) + '</span></span>';
-  } else if (mode === 'notax') {
-    amtHtml = '<span class="amt-total"><span class="amt-title">不含税</span> <span class="amt-amount">\u00A5' + noTaxTotal.toFixed(2) + '</span></span>';
-  } else {
-    var detailLines = '<span>含税 \u00A5' + taxTotal.toFixed(2) + '</span>';
-    if (taxAmtTotal > 0) {
-      detailLines += '<span style="font-size:11px;color:var(--text-muted);font-weight:400">不含税 \u00A5' + noTaxTotal.toFixed(2) + ' | 税额 \u00A5' + taxAmtTotal.toFixed(2) + '</span>';
-    } else {
-      detailLines += '<span style="font-size:11px;color:var(--text-muted);font-weight:400">不含税 \u00A5' + noTaxTotal.toFixed(2) + '</span>';
-    }
-    amtHtml = '<span class="amt-total" style="font-size:12px;display:flex;flex-direction:column;align-items:flex-start;gap:1px">' + detailLines + '</span>';
+  var titleText = mode === 'notax' ? '不含税合计' : (mode === 'detail' ? '含税合计' : '价税合计');
+  var mainVal = mode === 'notax' ? noTaxTotal : taxTotal;
+  var subDetailHtml = '';
+  if (mode === 'detail') {
+    subDetailHtml = '<span class="amt-subdetail">不含税 \u00A5' + noTaxTotal.toFixed(2) +
+      (taxAmtTotal > 0 ? ' · 税额 \u00A5' + taxAmtTotal.toFixed(2) : '') + '</span>';
   }
   var sellerNames = [];
   checked.forEach(function(f) {
@@ -3141,7 +3198,12 @@ function updateAmountSummary() {
   var sellerHtml = sellerNames.length > 0
     ? '<span class="amt-sellers">' + sellerNames.length + ' 个销售方</span>'
     : '';
-  textEl.innerHTML = amtHtml + countHtml + sellerHtml;
+  var leftHtml = '<div class="amt-left">' +
+    '<div class="amt-meta">' + countHtml + sellerHtml + '</div>' +
+    '<div class="amt-title">' + titleText + (subDetailHtml ? ' ' + subDetailHtml : '') + '</div>' +
+  '</div>';
+  var rightHtml = '<div class="amt-total"><span class="amt-currency">\u00A5</span><span class="amt-amount">' + mainVal.toFixed(2) + '</span></div>';
+  textEl.innerHTML = leftHtml + rightHtml;
 }
 
 // Invoice modal
@@ -3478,6 +3540,7 @@ function refreshAfterCopiesChange(selection) {
 }
 function setSlotCopies(n) {
   closeSlotCopyMenu();
+  if (typeof isActiveGroupLocked === 'function' && isActiveGroupLocked('修改份数')) return;
   var targets = getSelectedSlotFileObjs();
   if (!targets.length) return;
   var selection = captureSlotSelection();
@@ -3496,6 +3559,7 @@ function openSlotInvModal() {
 
 // 浮动工具条「✕ 删除」（issue #43②）：删除选中槽位对应的发票（多选时批量删除）
 function deleteSlotInvoice() {
+  if (typeof isActiveGroupLocked === 'function' && isActiveGroupLocked('删除票据')) return;
   var targets = getSelectedSlotFileObjs(true);
   if (!targets.length) return;
   var idxs = [];
@@ -3576,6 +3640,7 @@ function onAdjOffsetChange() {
 }
 
 function resetSlotAdj() {
+  if (typeof isActiveGroupLocked === 'function' && isActiveGroupLocked('重置微调')) return;
   var targets = getSelectedSlotFileObjs();
   if (!targets.length) return;
   targets.forEach(function(f) {
@@ -3601,16 +3666,19 @@ function resetAllSlotAdj() {
 }
 
 function applySlotAdjToAll() {
+  if (typeof isActiveGroupLocked === 'function' && isActiveGroupLocked('修改单票微调')) return;
   var f = getSelectedFileObj();
   if (!f) return;
   var scale = f.slotScale, ox = f.slotOffsetX, oy = f.slotOffsetY;
-  S.files.forEach(function(file) {
+  var inAutoGroup = typeof isAutoGroupsActive === 'function' && isAutoGroupsActive();
+  var targets = inAutoGroup ? getFilteredFiles() : S.files;
+  targets.forEach(function(file) {
     file.slotScale = scale;
     file.slotOffsetX = ox;
     file.slotOffsetY = oy;
   });
   updatePreview();
-  toast('已应用到全部 ' + S.files.length + ' 张发票');
+  toast('已应用到' + (inAutoGroup ? '本组 ' : '全部 ') + targets.length + ' 张发票');
 }
 
 // =====================================================
@@ -3805,6 +3873,7 @@ function alignFileInSlot(f, slot, settings, alignH, alignV) {
  * @param {string} alignV - 'top' | 'center' | 'bottom'
  */
 function setSlotAlignment(alignH, alignV) {
+  if (typeof isActiveGroupLocked === 'function' && isActiveGroupLocked('调整对齐')) return;
   var files = getActiveFiles();
   var settings = getSettings();
   var perPage = getPerPage(settings);
@@ -3842,6 +3911,10 @@ function setLayout(c, r, el) {
   updatePreview();
 }
 function quickLayout(c, r) {
+  if (typeof isAutoGroupsActive === 'function' && isAutoGroupsActive()) {
+    setActiveGroupLayout(c, r);
+    return;
+  }
   var orient = r > c ? 'portrait' : 'landscape';
   document.getElementById('orientation').value = orient;
   var goEl = null;
@@ -3930,10 +4003,17 @@ function toggleFeature(k, btn) {
   if (k === 'footer') {
     document.getElementById('footerOpts').style.display = S.feat[k] ? 'block' : 'none';
   }
+  if (k === 'cutline' && typeof onGroupCutlineToggled === 'function' && isAutoGroupsActive()) {
+    onGroupCutlineToggled(isOn);
+  }
   saveSettings();
   updatePreview();
 }
 function setLayoutPreset(c, r, orient, el) {
+  if (typeof isAutoGroupsActive === 'function' && isAutoGroupsActive()) {
+    setActiveGroupLayout(c, r);
+    return;
+  }
   if (!orient) orient = r > c ? 'portrait' : 'landscape';
   document.getElementById('orientation').value = orient;
   S.layout = { cols: c, rows: r };
@@ -3950,6 +4030,10 @@ function applyCustomLayout() {
   var c = Math.max(1, Math.min(10, parseInt(document.getElementById('customCols').value) || 1));
   document.getElementById('customRows').value = r;
   document.getElementById('customCols').value = c;
+  if (typeof isAutoGroupsActive === 'function' && isAutoGroupsActive()) {
+    setActiveGroupLayout(c, r);
+    return;
+  }
   var orient = r > c ? 'portrait' : 'landscape';
   document.getElementById('orientation').value = orient;
   S.layout = { cols: c, rows: r };
@@ -4464,7 +4548,7 @@ function _autoFooterMargin() {
 // =====================================================
 // Get settings
 // =====================================================
-function getSettings() {
+function getBaseSettings() {
   var ps = document.getElementById('paperSize').value;
   var paper = getPaperDimensions();
   var pw = paper.w, ph = paper.h;
@@ -4539,6 +4623,15 @@ function getSettings() {
   };
 }
 
+function getSettings() {
+  var base = getBaseSettings();
+  if (typeof getActiveGroupSettings === 'function') {
+    var groupSettings = getActiveGroupSettings(base);
+    if (groupSettings) return groupSettings;
+  }
+  return base;
+}
+
 // Get checked files WITHOUT copies expansion (for summary table, etc.)
 function getCheckedFiles() {
   return S.files.filter(function(f) { return f.checked && !f._loading; });
@@ -4556,6 +4649,10 @@ function markFilesAsPrinted(files) {
 }
 
 function getActiveFiles() {
+  if (typeof isAutoGroupsActive === 'function' && isAutoGroupsActive()) {
+    // 通用保存、打印重试和槽位编辑只读取单一纸组；混纸页只供下面的预览器使用。
+    return isGroupOverview() ? [] : getActiveGroupCheckedFiles();
+  }
   // 占位对象（_placeholder）虽未勾选，也参与排版占槽位（版面留白）
   var files = S.files.filter(function(f) { return (f.checked || f._placeholder) && !f._loading && !f._xmlInvoice; });
   if (document.getElementById('pageOrder').value === 'reverse') files = files.slice().reverse();
@@ -4585,16 +4682,37 @@ function saveSettings() {
   if (_restoringSettings || _restoringFileList) { _restoreSavePending = true; return; }
   try { localStorage.setItem('ticketchan-settings', JSON.stringify(collectSettings())); } catch(e) {}
 }
+var currentOverview = [];
+var previewObserver;
 function updatePreview() {
   scheduleInvoiceGroups();
   if (_saveTimer) clearTimeout(_saveTimer);
   _saveTimer = setTimeout(saveSettings, 500);
-  var files = getActiveFiles();
-  document.getElementById('stFiles').textContent = S.files.filter(function(f) { return f.checked; }).length + ' 张';
+  var inAutoGroup = typeof isAutoGroupsActive === 'function' && isAutoGroupsActive();
+  var files = inAutoGroup ? getActiveGroupCheckedFiles() : getActiveFiles(); // 先确定有效组，再判断待确认/总览，避免用上一个组的状态绘制。
+  var inPendingGroup = inAutoGroup && isActiveGroupPending();
+  var overview = inAutoGroup && isGroupOverview();
+  currentOverview = overview ? overviewSheets(files, getBaseSettings()) : [];
+  // 分组栏在下一帧才展开；舞台从隐藏恢复、尺寸变化时按最终可用高度重算。
+  if (!previewObserver && typeof ResizeObserver !== 'undefined') {
+    var stage = document.getElementById('previewWrap');
+    previewObserver = new ResizeObserver(function() {
+      if (stage.clientWidth > 40 && stage.clientHeight > 40 && S.viewZoom === 0 && isAutoGroupsActive()) {
+        updatePreview();
+      }
+    });
+    previewObserver.observe(stage);
+  }
+  var checkedList = S.files.filter(function(f) { return f.checked; });
+  var totalCopies = checkedList.reduce(function(sum, f) { return sum + Math.max(1, f.copies || 1); }, 0);
+  document.getElementById('stFiles').textContent = checkedList.length + ' 张' + (totalCopies > checkedList.length ? '（共 ' + totalCopies + ' 份）' : '');
+  var settings = getSettings();
   var stLayoutText;
-  if (S.feat.photoMode) {
+  if (inAutoGroup) {
+    stLayoutText = overview ? '按组排版' : inPendingGroup ? '待确认' : (settings.rows + '\u00D7' + settings.cols);
+  } else if (S.feat.photoMode) {
     syncPhotoModeUI();
-    var _pg = getPhotoGrid(getSettings());
+    var _pg = getPhotoGrid(settings);
     stLayoutText = '\u76f8\u7eb8 ' + _pg.cols + '\u00D7' + _pg.rows;
   } else {
     stLayoutText = S.feat.reimburse ? '\u62a5\u9500\u5355' : (S.layout.rows + '\u00D7' + S.layout.cols);
@@ -4602,18 +4720,41 @@ function updatePreview() {
   document.getElementById('stLayout').textContent = stLayoutText;
   var ps = document.getElementById('paperSize').value;
   if (ps === 'custom') syncCustomPaperFields();
-  var invalidPaper = ps === 'custom' && !hasValidCustomPaper();
+  var invalidPaper = !inAutoGroup && ps === 'custom' && !hasValidCustomPaper();
   syncPrintFailure();
-  var paperDirection = document.getElementById('orientation').value === 'landscape' ? '横向' : '纵向';
-  document.getElementById('stPaper').textContent = (invalidPaper ? '纸张尺寸无效' : paperDisplayLabel(ps)) + ' ' + paperDirection.charAt(0);
-  var settings = getSettings();
-  var paperType = PAPER_STANDARD_NAMES[ps] || (ps === 'custom' ? '自定义' : (PAPER[ps] && PAPER[ps].name) || ps);
-  var dimensions = invalidPaper ? '请检查纸张宽高' :
-    [settings.paperW, settings.paperH].map(function(mm) { return Number(mm.toFixed(1)); }).join(' × ') + ' mm';
+  var paperDirection, paperType, dimensions;
+  if (inAutoGroup) {
+    if (overview) {
+      paperType = '全部纸型';
+      dimensions = '分组预览';
+      paperDirection = '';
+      document.getElementById('stPaper').textContent = paperType;
+    } else if (inPendingGroup) {
+      paperType = '待确认';
+      dimensions = '请在左侧分配纸型';
+      paperDirection = '';
+      document.getElementById('stPaper').textContent = '待确认';
+    } else {
+      var groupPaperKey = outputPaperOverrides.get(activeInvoiceGroup) || activeInvoiceGroup;
+      var groupPaperSpec = resolveGroupPaperSpec(activeInvoiceGroup, groupPaperKey);
+      paperType = groupPaperSpec ? groupPaperSpec.label : 'A4';
+      dimensions = [settings.paperW, settings.paperH].map(function(mm) { return Number(mm.toFixed(1)); }).join(' × ') + ' mm';
+      paperDirection = settings.paperW > settings.paperH ? '横向' : '纵向';
+      document.getElementById('stPaper').textContent = groupPaperKey === 'custom'
+        ? ('自定义 ' + settings.paperW + '\u00D7' + settings.paperH)
+        : paperType;
+    }
+  } else {
+    paperDirection = document.getElementById('orientation').value === 'landscape' ? '横向' : '纵向';
+    document.getElementById('stPaper').textContent = (invalidPaper ? '纸张尺寸无效' : paperDisplayLabel(ps)) + ' ' + paperDirection.charAt(0);
+    paperType = PAPER_STANDARD_NAMES[ps] || (ps === 'custom' ? '自定义' : (PAPER[ps] && PAPER[ps].name) || ps);
+    dimensions = invalidPaper ? '请检查纸张宽高' :
+      [settings.paperW, settings.paperH].map(function(mm) { return Number(mm.toFixed(1)); }).join(' × ') + ' mm';
+  }
   document.getElementById('previewPaperType').textContent = paperType;
   document.getElementById('previewPaper').textContent = dimensions;
   document.getElementById('previewPaperDirection').textContent = paperDirection;
-  document.getElementById('paperSettingsValue').textContent = [paperType, dimensions, paperDirection].join(' · ');
+  document.getElementById('paperSettingsValue').textContent = [paperType, dimensions, paperDirection].filter(Boolean).join(' · ');
   document.getElementById('pageLayoutValue').textContent = settings.pasteMode ? '粘贴单 · ' + stLayoutText : stLayoutText;
   document.getElementById('spacingValue').textContent = settings.photoMode ? '随相纸布局' : settings.pasteMode ? '随粘贴单布局' :
     '边距 ' + [settings.marginTop, settings.marginBottom, settings.marginLeft, settings.marginRight].join('/') +
@@ -4635,6 +4776,21 @@ function updatePreview() {
   var offerImportInPreview = !files.length && !hasFiles && !invalidPaper;
   document.getElementById('emptyAddBtn').hidden = !offerImportInPreview;
   document.getElementById('addBtn').hidden = offerImportInPreview;
+
+  if (inPendingGroup) {
+    setSlotSelection(-1, []);
+    document.getElementById('emptyState').style.display = 'none';
+    document.getElementById('previewPages').style.display = 'block';
+    document.getElementById('previewPages').innerHTML = renderPendingPreviewHtml();
+    document.getElementById('pageNav').style.display = 'none';
+    document.getElementById('pageInfo').textContent = '\u2014 / \u2014';
+    document.getElementById('prevBtn').disabled = true;
+    document.getElementById('nextBtn').disabled = true;
+    document.getElementById('stPages').textContent = '0 页';
+    syncPreviewModeButtons();
+    return;
+  }
+
   if (!files.length || invalidPaper) {
     document.getElementById('emptyTitle').textContent = invalidPaper ? '纸张尺寸无效' : hasFiles ? '暂无可排版票面' : '添加本批票据';
     document.getElementById('emptyHint').textContent = invalidPaper ? '请输入该单位允许范围内的宽度和高度。' : hasFiles
@@ -4654,17 +4810,80 @@ function updatePreview() {
   } else {
     S.extraSlots = S.extraSlots.filter(function(i) { return i >= 0 && i < _perPageNow; });
   }
-  var pages = buildPages(files, settings);
+  if (overview) setSlotSelection(-1, []);
+  var pages = overview ? currentOverview.map(function(item) { return item.files; }) : buildPages(files, settings);
   S.totalPages = pages.length;
   var _prevPage = S.currentPage;
   S.currentPage = Math.max(0, Math.min(S.currentPage, pages.length - 1));
+  if (inAutoGroup && activeInvoiceGroup) groupCurrentPages.set(activeInvoiceGroup, S.currentPage);
   if (S.currentPage !== _prevPage) setSlotSelection(-1, []);
   document.getElementById('stPages').textContent = pages.length + ' 页';
-  document.getElementById('pageNav').style.display = 'flex';
-  renderPage(pages[S.currentPage], S.currentPage, pages.length, settings);
-  updatePageDots(pages.length);
+  if (S.previewViewMode === 'all') {
+    var wrap = document.getElementById('previewWrap');
+    document.getElementById('previewPages').style.display = 'block';
+    document.getElementById('emptyState').style.display = 'none';
+    document.getElementById('previewPages').innerHTML = buildAllPagesGridHtml(
+      pages, settings, S.currentPage, wrap ? wrap.clientWidth : 720, 'selectAllPreviewPage', null, overview ? currentOverview : null
+    );
+    document.getElementById('pageInfo').textContent = '共 ' + pages.length + ' 页';
+    document.getElementById('prevBtn').disabled = true;
+    document.getElementById('nextBtn').disabled = true;
+    document.getElementById('pageNav').style.display = 'flex';
+    document.getElementById('pageDots').innerHTML = '';
+    setSlotSelection(-1, []);
+  } else {
+    document.getElementById('pageNav').style.display = 'flex';
+    var entry = currentOverview[S.currentPage];
+    renderPage(pages[S.currentPage], S.currentPage, pages.length, entry ? entry.settings : settings, entry && entry.label);
+    updatePageDots(pages.length);
+  }
+  syncPreviewModeButtons();
   syncActiveFileFromPage();
   if (typeof updateAdjPanel === 'function') updateAdjPanel();
+}
+
+function syncPreviewModeButtons() {
+  var isAll = S.previewViewMode === 'all';
+  var singleBtn = document.getElementById('previewModeSingleBtn');
+  var allBtn = document.getElementById('previewModeAllBtn');
+  if (singleBtn) {
+    singleBtn.classList.toggle('active', !isAll);
+    singleBtn.setAttribute('aria-pressed', String(!isAll));
+  }
+  if (allBtn) {
+    allBtn.classList.toggle('active', isAll);
+    allBtn.setAttribute('aria-pressed', String(isAll));
+  }
+}
+
+function setPreviewViewMode(mode) {
+  var next = mode === 'all' ? 'all' : 'single';
+  if (S.previewViewMode === next) return;
+  S.previewViewMode = next;
+  syncPreviewModeButtons();
+  updatePreview();
+}
+
+function focusAllPreviewPage(pi) {
+  S.currentPage = Math.max(0, Math.min(pi, Math.max(0, S.totalPages - 1)));
+  if (typeof isAutoGroupsActive === 'function' && isAutoGroupsActive() && activeInvoiceGroup) {
+    groupCurrentPages.set(activeInvoiceGroup, S.currentPage);
+  }
+  document.querySelectorAll('#previewPages .preview-grid-card').forEach(function(card) {
+    card.classList.toggle('active-page', Number(card.dataset.previewPage) === S.currentPage);
+  });
+  syncActiveFileFromPage();
+}
+
+function selectAllPreviewPage(pi) {
+  S.currentPage = Math.max(0, Math.min(pi, Math.max(0, S.totalPages - 1)));
+  if (typeof isAutoGroupsActive === 'function' && isAutoGroupsActive() && activeInvoiceGroup) {
+    groupCurrentPages.set(activeInvoiceGroup, S.currentPage);
+  }
+  S.previewViewMode = 'single';
+  setSelectedSlot(-1);
+  syncPreviewModeButtons();
+  updatePreview();
 }
 
 function updatePageDots(t) {
@@ -4693,14 +4912,39 @@ function updatePageDots(t) {
     d.innerHTML = html;
   }
 }
-function prevPage() { if (S.currentPage > 0) { S.currentPage--; setSelectedSlot(-1); updatePreview(); } }
-function nextPage() { if (S.currentPage < S.totalPages - 1) { S.currentPage++; setSelectedSlot(-1); updatePreview(); } }
-function gotoPage(i) { S.currentPage = i; setSelectedSlot(-1); updatePreview(); }
+function prevPage() {
+  if (S.currentPage > 0) {
+    S.currentPage--;
+    if (typeof isAutoGroupsActive === 'function' && isAutoGroupsActive() && activeInvoiceGroup) {
+      groupCurrentPages.set(activeInvoiceGroup, S.currentPage);
+    }
+    setSelectedSlot(-1);
+    updatePreview();
+  }
+}
+function nextPage() {
+  if (S.currentPage < S.totalPages - 1) {
+    S.currentPage++;
+    if (typeof isAutoGroupsActive === 'function' && isAutoGroupsActive() && activeInvoiceGroup) {
+      groupCurrentPages.set(activeInvoiceGroup, S.currentPage);
+    }
+    setSelectedSlot(-1);
+    updatePreview();
+  }
+}
+function gotoPage(i) {
+  S.currentPage = i;
+  if (typeof isAutoGroupsActive === 'function' && isAutoGroupsActive() && activeInvoiceGroup) {
+    groupCurrentPages.set(activeInvoiceGroup, S.currentPage);
+  }
+  setSelectedSlot(-1);
+  updatePreview();
+}
 function getFitZoom() {
   var wrap = document.getElementById('previewWrap');
   if (!wrap) return 100;
-  var paper = getPaperDimensions();
-  var pw = paper.w, ph = paper.h;
+  var settings = getSettings();
+  var pw = settings.paperW, ph = settings.paperH;
   var fitScale = Math.min((wrap.clientWidth - 40) / (pw * MM2PX), (wrap.clientHeight - 40) / (ph * MM2PX), 1.2);
   return Math.round(fitScale * 100);
 }
@@ -6074,38 +6318,251 @@ function onSummaryCellEdit(input) {
   }
 }
 
-// Export to CSV (UTF-8 BOM for Excel compatibility)
-async function exportSummaryCsv() {
+// =====================================================
+// Standard Excel (.xlsx / OOXML) Builder — zero external dependencies
+// =====================================================
+function _xlsxXmlEsc(str) {
+  return String(str == null ? '' : str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function _xlsxColName(colIdx) {
+  var name = '';
+  var n = colIdx + 1;
+  while (n > 0) {
+    var rem = (n - 1) % 26;
+    name = String.fromCharCode(65 + rem) + name;
+    n = Math.floor((n - 1) / 26);
+  }
+  return name;
+}
+
+function _xlsxCrc32(bytes) {
+  var crc = 0xFFFFFFFF;
+  for (var i = 0; i < bytes.length; i++) {
+    crc ^= bytes[i];
+    for (var j = 0; j < 8; j++) {
+      crc = (crc >>> 1) ^ (0xEDB88320 & (-(crc & 1)));
+    }
+  }
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+
+function _xlsxBuildZip(entries) {
+  var enc = new TextEncoder();
+  var localParts = [];
+  var centralParts = [];
+  var offset = 0;
+
+  entries.forEach(function(entry) {
+    var nameBytes = enc.encode(entry.name);
+    var dataBytes = typeof entry.data === 'string' ? enc.encode(entry.data) : entry.data;
+    var crc = _xlsxCrc32(dataBytes);
+
+    var localHeader = new Uint8Array(30 + nameBytes.length);
+    var lv = new DataView(localHeader.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0x0800, true); // UTF-8 filename
+    lv.setUint16(8, 0, true);      // STORE
+    lv.setUint16(10, 0, true);
+    lv.setUint16(12, 0, true);
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, dataBytes.length, true);
+    lv.setUint32(22, dataBytes.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lv.setUint16(28, 0, true);
+    localHeader.set(nameBytes, 30);
+
+    localParts.push(localHeader, dataBytes);
+
+    var centralHeader = new Uint8Array(46 + nameBytes.length);
+    var cv = new DataView(centralHeader.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint16(12, 0, true);
+    cv.setUint16(14, 0, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, dataBytes.length, true);
+    cv.setUint32(24, dataBytes.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint16(30, 0, true);
+    cv.setUint16(32, 0, true);
+    cv.setUint16(34, 0, true);
+    cv.setUint16(36, 0, true);
+    cv.setUint32(38, 0, true);
+    cv.setUint32(42, offset, true);
+    centralHeader.set(nameBytes, 46);
+
+    centralParts.push(centralHeader);
+    offset += localHeader.length + dataBytes.length;
+  });
+
+  var centralSize = centralParts.reduce(function(sum, p) { return sum + p.length; }, 0);
+  var eocd = new Uint8Array(22);
+  var ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(4, 0, true);
+  ev.setUint16(6, 0, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, centralSize, true);
+  ev.setUint32(16, offset, true);
+  ev.setUint16(20, 0, true);
+
+  var totalLen = offset + centralSize + eocd.length;
+  var out = new Uint8Array(totalLen);
+  var pos = 0;
+  localParts.forEach(function(p) { out.set(p, pos); pos += p.length; });
+  centralParts.forEach(function(p) { out.set(p, pos); pos += p.length; });
+  out.set(eocd, pos);
+  return out;
+}
+
+function _xlsxBytesToBase64(bytes) {
+  var chunks = [];
+  var step = 0x8000;
+  for (var i = 0; i < bytes.length; i += step) {
+    chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + step)));
+  }
+  return btoa(chunks.join(''));
+}
+
+function buildSummaryXlsxBytes(visibleFields, files) {
+  var numericKeys = { amountTax: true, amountNoTax: true, taxAmount: true };
+  var colWidths = visibleFields.map(function(f) { return Math.max(10, f.label.length * 2 + 4); });
+  function trackWidth(ci, text) {
+    var s = String(text == null ? '' : text);
+    var w = 0;
+    for (var k = 0; k < s.length; k++) w += s.charCodeAt(k) > 255 ? 2 : 1.1;
+    colWidths[ci] = Math.min(48, Math.max(colWidths[ci], Math.ceil(w) + 3));
+  }
+
+  var rowXmlList = [];
+  // 第 1 行：表头（样式 1：加粗浅青绿底色）
+  var headerCells = visibleFields.map(function(f, ci) {
+    var ref = _xlsxColName(ci) + '1';
+    return '<c r="' + ref + '" s="1" t="inlineStr"><is><t>' + _xlsxXmlEsc(f.label) + '</t></is></c>';
+  }).join('');
+  rowXmlList.push('<row r="1" ht="22" customHeight="1">' + headerCells + '</row>');
+
+  // 数据行（样式 0：文本；样式 2：0.00 金额数字）
+  files.forEach(function(fileObj, idx) {
+    var rowNo = idx + 2;
+    var cells = visibleFields.map(function(f, ci) {
+      var ref = _xlsxColName(ci) + rowNo;
+      var val = getSummaryCellValue(fileObj, f, idx);
+      trackWidth(ci, val);
+      if (numericKeys[f.key] && val !== '' && !isNaN(Number(val))) {
+        return '<c r="' + ref + '" s="2"><v>' + Number(val) + '</v></c>';
+      }
+      return '<c r="' + ref + '" s="0" t="inlineStr"><is><t>' + _xlsxXmlEsc(val) + '</t></is></c>';
+    }).join('');
+    rowXmlList.push('<row r="' + rowNo + '">' + cells + '</row>');
+  });
+
+  // 合计行（样式 3：加粗文本；样式 4：加粗 0.00 金额数字）
+  var sumFiles = files.filter(function(f) { return !isMultiPageDetail(f); });
+  var totalAmountTax = sumFiles.reduce(function(s, f) { return s + (f.amountTax || 0); }, 0);
+  var totalAmountNoTax = sumFiles.reduce(function(s, f) { return s + (f.amountNoTax || 0); }, 0);
+  var totalTaxAmount = sumFiles.reduce(function(s, f) { return s + (f.taxAmount || 0); }, 0);
+  var totalRowNo = files.length + 2;
+  var totalCells = visibleFields.map(function(f, ci) {
+    var ref = _xlsxColName(ci) + totalRowNo;
+    if (f.key === 'amountTax') { trackWidth(ci, totalAmountTax.toFixed(2)); return '<c r="' + ref + '" s="4"><v>' + Number(totalAmountTax.toFixed(2)) + '</v></c>'; }
+    if (f.key === 'amountNoTax') { trackWidth(ci, totalAmountNoTax.toFixed(2)); return '<c r="' + ref + '" s="4"><v>' + Number(totalAmountNoTax.toFixed(2)) + '</v></c>'; }
+    if (f.key === 'taxAmount') { trackWidth(ci, totalTaxAmount.toFixed(2)); return '<c r="' + ref + '" s="4"><v>' + Number(totalTaxAmount.toFixed(2)) + '</v></c>'; }
+    if (ci === 0) return '<c r="' + ref + '" s="3" t="inlineStr"><is><t>合计</t></is></c>';
+    return '<c r="' + ref + '" s="3" t="inlineStr"><is><t></t></is></c>';
+  }).join('');
+  rowXmlList.push('<row r="' + totalRowNo + '" ht="21" customHeight="1">' + totalCells + '</row>');
+
+  var colsXml = '<cols>' + colWidths.map(function(w, ci) {
+    return '<col min="' + (ci + 1) + '" max="' + (ci + 1) + '" width="' + w + '" customWidth="1"/>';
+  }).join('') + '</cols>';
+
+  var sheetXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+    colsXml +
+    '<sheetData>' + rowXmlList.join('') + '</sheetData>' +
+    '</worksheet>';
+
+  var stylesXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+    '<fonts count="2">' +
+      '<font><sz val="11"/><name val="Microsoft YaHei"/></font>' +
+      '<font><b/><sz val="11"/><name val="Microsoft YaHei"/></font>' +
+    '</fonts>' +
+    '<fills count="3">' +
+      '<fill><patternFill patternType="none"/></fill>' +
+      '<fill><patternFill patternType="gray125"/></fill>' +
+      '<fill><patternFill patternType="solid"><fgColor rgb="FFE6F7F2"/><bgColor indexed="64"/></patternFill></fill>' +
+    '</fills>' +
+    '<borders count="2">' +
+      '<border><left/><right/><top/><bottom/><diagonal/></border>' +
+      '<border><left/><right/><top style="thin"><color rgb="FF066F60"/></top><bottom/><diagonal/></border>' +
+    '</borders>' +
+    '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+    '<cellXfs count="5">' +
+      '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' +
+      '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment vertical="center"/></xf>' +
+      '<xf numFmtId="2" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>' +
+      '<xf numFmtId="0" fontId="1" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1"/>' +
+      '<xf numFmtId="2" fontId="1" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyNumberFormat="1"/>' +
+    '</cellXfs>' +
+    '</styleSheet>';
+
+  var workbookXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+    '<sheets><sheet name="票据汇总" sheetId="1" r:id="rId1"/></sheets>' +
+    '</workbook>';
+
+  var workbookRelsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+    '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>' +
+    '</Relationships>';
+
+  var rootRelsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+    '</Relationships>';
+
+  var contentTypesXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+    '<Default Extension="xml" ContentType="application/xml"/>' +
+    '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+    '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+    '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
+    '</Types>';
+
+  return _xlsxBuildZip([
+    { name: '[Content_Types].xml', data: contentTypesXml },
+    { name: '_rels/.rels', data: rootRelsXml },
+    { name: 'xl/workbook.xml', data: workbookXml },
+    { name: 'xl/_rels/workbook.xml.rels', data: workbookRelsXml },
+    { name: 'xl/styles.xml', data: stylesXml },
+    { name: 'xl/worksheets/sheet1.xml', data: sheetXml }
+  ]);
+}
+
+// Export to standard Excel (.xlsx)
+async function exportSummaryExcel() {
   var files = getCheckedFiles();
   if (!files.length) { toast('没有发票数据可导出'); return; }
 
   var visibleFields = SUMMARY_FIELDS.filter(function(f) { return _summaryActiveCols.indexOf(f.key) >= 0; });
   if (visibleFields.length === 0) return;
 
-  // Build CSV content
-  var rows = [];
-  // Header
-  rows.push(visibleFields.map(function(f) { return csvEscape(f.label); }).join(','));
-  // Data rows（跨页发票非合计页金额自动留空，issue #40，见 getSummaryCellValue）
-  files.forEach(function(fileObj, idx) {
-    rows.push(visibleFields.map(function(f) {
-      return csvEscape(getSummaryCellValue(fileObj, f, idx));
-    }).join(','));
-  });
-  // Total row（跨页发票只计合计页，issue #40）
-  var sumFiles = files.filter(function(f) { return !isMultiPageDetail(f); });
-  var totalAmountTax = sumFiles.reduce(function(s, f) { return s + (f.amountTax || 0); }, 0);
-  var totalAmountNoTax = sumFiles.reduce(function(s, f) { return s + (f.amountNoTax || 0); }, 0);
-  var totalTaxAmount = sumFiles.reduce(function(s, f) { return s + (f.taxAmount || 0); }, 0);
-  rows.push(visibleFields.map(function(f, ci) {
-    if (f.key === 'amountTax') return csvEscape(totalAmountTax.toFixed(2));
-    if (f.key === 'amountNoTax') return csvEscape(totalAmountNoTax.toFixed(2));
-    if (f.key === 'taxAmount') return csvEscape(totalTaxAmount.toFixed(2));
-    if (ci === 0) return csvEscape('合计');
-    return '';
-  }).join(','));
-
-  var csvContent = '\uFEFF' + rows.join('\r\n'); // UTF-8 BOM + CRLF for Excel
+  var xlsxBytes = buildSummaryXlsxBytes(visibleFields, files);
 
   if (isTauri && invoke) {
     try {
@@ -6113,37 +6570,35 @@ async function exportSummaryCsv() {
       try { defaultDir = await invoke('get_downloads_dir'); } catch(e) {}
       var ts = new Date();
       var tsStr = ts.getFullYear() + String(ts.getMonth()+1).padStart(2,'0') + String(ts.getDate()).padStart(2,'0') + '_' + String(ts.getHours()).padStart(2,'0') + String(ts.getMinutes()).padStart(2,'0');
-      var defaultName = '发票汇总表_' + tsStr + '.csv';
+      var defaultName = '发票汇总表_' + tsStr + '.xlsx';
       var savePath = await invoke('plugin:dialog|save', {
         options: {
           title: '保存汇总表',
           defaultPath: defaultDir ? (defaultDir + (defaultDir.endsWith('\\')||defaultDir.endsWith('/')?'':'\\') + defaultName) : defaultName,
-          filters: [{ name: 'CSV 文件', extensions: ['csv'] }]
+          filters: [{ name: 'Excel 工作簿', extensions: ['xlsx'] }]
         }
       });
       if (!savePath) return;
-      await invoke('write_text_file', { path: savePath, content: csvContent });
+      await invoke('write_binary_file', { path: savePath, base64Content: _xlsxBytesToBase64(xlsxBytes) });
       closeSummaryModal();
-      // Open containing folder so user can find the file
       var dirPath = savePath.substring(0, Math.max(savePath.lastIndexOf('\\'), savePath.lastIndexOf('/')));
       try { await invoke('open_file', { path: dirPath }); } catch(e) {}
-      toast('已保存: ' + savePath);
-      // Update saveDir for future use
+      toast('已保存 Excel: ' + savePath);
       if (dirPath) localStorage.setItem('ticketchan-save-dir', dirPath);
     } catch(e) {
       toast('导出失败: ' + e);
     }
   } else {
-    // Browser fallback: download via Blob
-    var blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8' });
+    var blob = new Blob([xlsxBytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
     var url = URL.createObjectURL(blob);
-    var a = document.createElement('a'); a.href = url; a.download = '发票汇总表.csv';
+    var a = document.createElement('a'); a.href = url; a.download = '发票汇总表.xlsx';
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
     URL.revokeObjectURL(url);
     closeSummaryModal();
-    toast('汇总表已导出');
+    toast('Excel 汇总表已导出');
   }
 }
+var exportSummaryCsv = exportSummaryExcel;
 
 function csvEscape(val) {
   var s = String(val || '');

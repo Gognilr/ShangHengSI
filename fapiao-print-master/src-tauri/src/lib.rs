@@ -303,6 +303,28 @@ async fn write_text_file(path: String, content: String) -> Result<serde_json::Va
     }).await.map_err(|e| format!("任务执行失败: {}", e))?
 }
 
+/// Write base64-encoded binary content to a file (creates parent dirs if needed).
+/// Used by the Excel (.xlsx) summary export feature.
+#[command]
+async fn write_binary_file(path: String, base64_content: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(base64_content.trim())
+            .map_err(|e| format!("二进制编码无效: {}", e))?;
+        let dest = std::path::Path::new(&path);
+        if let Some(parent) = dest.parent() {
+            if !parent.exists() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("无法创建目录 '{}': {}", parent.display(), e))?;
+            }
+        }
+        std::fs::write(dest, &bytes)
+            .map_err(|e| format!("写入文件失败: {}", e))?;
+        Ok(serde_json::json!({ "success": true, "path": path }))
+    }).await.map_err(|e| format!("任务执行失败: {}", e))?
+}
+
 /// Read a UTF-8 text file. Used by the settings import feature.
 #[command]
 async fn read_text_file(path: String) -> Result<String, String> {
@@ -1220,6 +1242,7 @@ pub fn run() {
         copy_file,
         rename_file,
         write_text_file,
+        write_binary_file,
         read_text_file,
         check_path_exists,
         get_downloads_dir,
@@ -1261,6 +1284,7 @@ pub fn run() {
         copy_file,
         rename_file,
         write_text_file,
+        write_binary_file,
         read_text_file,
         check_path_exists,
         get_downloads_dir,

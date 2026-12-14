@@ -1,15 +1,6 @@
 #!/usr/bin/env node
 /**
- * 一键全量构建脚本 — 产出 4 个产物:
- *   1. ShanghengInvoice_<version>_x64-setup.exe          轻量版安装包 (NSIS)
- *   2. ShanghengInvoice_<version>_x64_portable.zip       轻量版绿色便携 (exe + tools/)
- *   3. ShanghengInvoice_<version>_x64_ocr-setup.exe      OCR 版安装包 (NSIS)
- *   4. ShanghengInvoice_<version>_x64_ocr-portable.zip   OCR 版绿色便携 (exe + tools/ + models/)
- *
- * 产物文件名一律使用 ASCII：GitHub Release 上传时会剥掉文件名里的非 ASCII
- * 字符（中文变下划线），导致下载得到的文件名残缺。因此发布产物用英文名，
- * 中文仅保留在程序自身的 productName 与 Release 页面的 label 中。
- *
+ * 标准版停维。仅构建 OCR 安装包与免安装包，文件名对应内网下载入口。
  * 用法: node scripts/build-all.js
  *        npm run build:all
  */
@@ -36,10 +27,8 @@ const DIST = path.join(ROOT, 'dist');
 
 // 最终产物文件名（统一放在 dist/ 根目录，全 ASCII）
 const FINAL_FILES = {
-  lwInstaller:  `${ARTIFACT_PREFIX}_${VERSION}_${ARCH}-setup.exe`,
-  lwPortable:   `${ARTIFACT_PREFIX}_${VERSION}_${ARCH}_portable.zip`,
-  ocrInstaller: `${ARTIFACT_PREFIX}_${VERSION}_${ARCH}_ocr-setup.exe`,
-  ocrPortable:  `${ARTIFACT_PREFIX}_${VERSION}_${ARCH}_ocr-portable.zip`,
+  ocrInstaller: `${ARTIFACT_PREFIX}-${ARCH}-ocr-setup.exe`,
+  ocrPortable:  `${ARTIFACT_PREFIX}-${ARCH}-ocr-portable.zip`,
 };
 
 // ─── 工具函数 ───────────────────────────────────────
@@ -180,83 +169,19 @@ async function main() {
   console.log(`  ${PRODUCT_NAME} v${VERSION} — 全量构建`);
   console.log(`${'═'.repeat(60)}`);
 
-  // 清理 dist
+  verifyModels();
   fs.rmSync(DIST, { recursive: true, force: true });
   fs.mkdirSync(DIST, { recursive: true });
-
-  // 两个版本的 exe 同名，分别保存在临时目录。
-  const staging = path.join(DIST, '_staging');
-
-  // ─── Step 1: 轻量版编译 ─────────────────────────
-  console.log(`\n${'─'.repeat(60)}`);
-  console.log('  [1/4] 编译轻量版 (无 OCR)...');
-  console.log(`${'─'.repeat(60)}`);
-  cleanNsisBundle();
-  run('npm run build');
-
-  // 发现 NSIS 安装包，复制到 dist/ 根目录并重命名为正确中文名
-  console.log('\n📦 保存轻量版产物...');
-  const lwInstallerSrc = findNsisInstaller('lwInstaller');
-  copyFile(lwInstallerSrc, path.join(DIST, FINAL_FILES.lwInstaller));
-
-  // 保存 exe 副本到 staging（供绿色版打包用）
-  const lwExe = path.join(TARGET_RELEASE, EXE_NAME);
-  const lwExeCopy = path.join(staging, 'lightweight', EXE_NAME);
-  fs.mkdirSync(path.dirname(lwExeCopy), { recursive: true });
-  fs.copyFileSync(lwExe, lwExeCopy);
-  console.log(`  ✓ 轻量版 exe (${sizeMB(lwExe)} MB)`);
-
-  // ─── Step 2: OCR 版编译 ─────────────────────────
-  console.log(`\n${'─'.repeat(60)}`);
-  console.log('  [2/4] 编译 OCR 版 (含 PP-OCRv6)...');
-  console.log(`${'─'.repeat(60)}`);
   cleanNsisBundle();
   run('npm run build:ocr');
-
-  // 发现 NSIS 安装包，复制到 dist/ 根目录
-  console.log('\n📦 保存 OCR 版产物...');
-  const ocrInstallerSrc = findNsisInstaller('ocrInstaller');
-  copyFile(ocrInstallerSrc, path.join(DIST, FINAL_FILES.ocrInstaller));
-
-  // 保存 exe 副本到 staging
-  const ocrExe = path.join(TARGET_RELEASE, EXE_NAME);
-  const ocrExeCopy = path.join(staging, 'ocr', EXE_NAME);
-  fs.mkdirSync(path.dirname(ocrExeCopy), { recursive: true });
-  fs.copyFileSync(ocrExe, ocrExeCopy);
-  console.log(`  ✓ OCR 版 exe (${sizeMB(ocrExe)} MB)`);
-
-  // ─── Step 3: 绿色便携版打包 ─────────────────────
-  console.log(`\n${'─'.repeat(60)}`);
-  console.log('  [3/4] 打包绿色便携版...');
-  console.log(`${'─'.repeat(60)}`);
-
-  console.log('\n📦 轻量版绿色便携...');
-  createZip(
-    path.join(DIST, FINAL_FILES.lwPortable),
-    [lwExeCopy, TOOLS_SRC, APP_LICENSE],
-    `${ARTIFACT_PREFIX}_${VERSION}`
-  );
-
-  // OCR 版绿色便携: exe + models/ (先验证模型)
-  console.log('\n📦 OCR 版绿色便携 (exe + models/)...');
-  verifyModels();
+  copyFile(findNsisInstaller('OCR'), path.join(DIST, FINAL_FILES.ocrInstaller));
   createZip(
     path.join(DIST, FINAL_FILES.ocrPortable),
-    [ocrExeCopy, TOOLS_SRC, MODELS_SRC, APP_LICENSE],
+    [path.join(TARGET_RELEASE, EXE_NAME), TOOLS_SRC, MODELS_SRC, APP_LICENSE],
     `${ARTIFACT_PREFIX}_${VERSION}_OCR`
   );
 
-  // 清理 staging
-  fs.rmSync(staging, { recursive: true, force: true });
-
-  // ─── Step 4: 汇总 ────────────────────────────────
-  console.log(`\n${'─'.repeat(60)}`);
-  console.log('  [4/4] 产物汇总');
-  console.log(`${'─'.repeat(60)}\n`);
-
   const artifacts = [
-    { name: '轻量版安装包',   file: FINAL_FILES.lwInstaller },
-    { name: '轻量版绿色便携', file: FINAL_FILES.lwPortable },
     { name: 'OCR 版安装包',   file: FINAL_FILES.ocrInstaller },
     { name: 'OCR 版绿色便携', file: FINAL_FILES.ocrPortable },
   ];
