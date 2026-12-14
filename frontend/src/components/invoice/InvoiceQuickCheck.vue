@@ -22,8 +22,8 @@ const labels = {
   unknown: '待核验',
 }
 const guidance: Record<string, string> = {
-  disabled: '尚未开放 OA 同步，请联系管理员确认。',
-  coverage: '两家公司的同步记录不完整，请让管理员核对同步状态。',
+  disabled: '尚未开启 OA 同步，请联系管理员确认。',
+  coverage: 'OA 历史同步记录不完整，请让管理员核对同步状态。',
   outside: '开票日不在已同步范围，请另查对应时段的 OA 记录。',
   no_date: '未读到有效开票日期，请换用原始电子发票。',
   parse: '未能完整识别单张发票，请换用清晰的单票原件。',

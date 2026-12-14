@@ -51,9 +51,10 @@ def test_folder_silent_baseline_and_later_payment_by_own_receipt(api, actor, tem
     assert response.headers["cache-control"] == "no-store"
     assert len(rows) == 4 and len({r["source_id"] for r in rows}) == 4
     assert {r["file_index"] for r in rows} == {0}
-    assert not any(v in response.text for v in (NUMBER, "one.zip", "a.xml", "unreadable", "00007001",
+    assert not any(v in response.text for v in ("one.zip", "a.xml", "unreadable", "00007001",
                                                 "owner_id", "order_id", "identity_id", "digest", "file_sha256"))
     by_tail = {r["number_hint"][-4:]: r for r in rows if r["number_hint"]}
+    assert by_tail["0001"]["number"] == NUMBER
     assert by_tail["0001"]["reimbursement"] == "paid" and by_tail["0001"]["orders"] == 1
     assert by_tail["0002"]["reimbursement"] == "not_found"
     assert by_tail["0003"]["total"] == "1060.00"

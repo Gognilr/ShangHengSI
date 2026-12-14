@@ -9,7 +9,7 @@ from io import BytesIO
 from zipfile import BadZipFile, ZipFile
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import exists, or_, select, text
+from sqlalchemy import exists, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.db.models import (
@@ -140,34 +140,112 @@ def _source(db, obs, identity, slot, parse_status):
     return obj, True
 
 
-def coverage(db: Session) -> dict:
-    """只有两家公司所有启用模板的连续成功区间交集可作覆盖证明。"""
+_RESOLVED_OA_ATT = ("recognized", "ignored", "manual_ignored")
+
+
+def _merge_intervals(intervals: list[tuple[date, date]]) -> list[tuple[date, date]]:
+    if not intervals:
+        return []
+    ordered = sorted(intervals, key=lambda pair: (pair[0], pair[1]))
+    merged: list[tuple[date, date]] = [ordered[0]]
+    for lo, hi in ordered[1:]:
+        cur_lo, cur_hi = merged[-1]
+        if lo <= cur_hi + timedelta(days=1):
+            merged[-1] = (cur_lo, max(cur_hi, hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def company_coverages(db: Session) -> dict:
+    """按公司合并同公司新旧流程的连续覆盖区间，再取全部已启用公司的共同交集（支持 1/2/3/N 家）。"""
     from app.invoice_oa.state import live_allowed
 
     if not live_allowed(db):
-        return {"covered_from": None, "covered_to": None, "complete": False}
+        return {"covered_from": None, "covered_to": None, "complete": False, "companies": []}
     rows = db.execute(select(InvoiceOATemplate.id, InvoiceOATemplate.company, InvoiceSyncState)
                       .join(InvoiceOAConnection, InvoiceOAConnection.id == InvoiceOATemplate.connection_id)
                       .outerjoin(InvoiceSyncState, InvoiceSyncState.template_id == InvoiceOATemplate.id)
-                      .where(InvoiceOATemplate.enabled, InvoiceOAConnection.enabled)).all()
-    ready = len({company for _, company, _ in rows}) >= 2
-    states = [state for _, _, state in rows if state and state.covered_from and state.covered_to]
-    complete = bool(states) and len(states) == len(rows)
-    start = max(s.covered_from for s in states) if complete else None
-    end = min(s.covered_to for s in states) if complete else None
-    ready = bool(ready and complete and start <= end and end >= datetime.now(_SHANGHAI).date()
-                 and all(s.history_start and not s.paused and s.last_success_at
-                         and not s.failures and not s.next_retry_at for s in states))
-    if ready:
-        # 模板游标成功不能掩盖附件级解析缺口。确认是非发票的附件由同步器显式标记 ignored。
-        # 未知申报日按可能在范围内处理；日期统一按业务时区切分，不能按数据库会话时区隐式截断。
-        boundary = datetime.combine(start, datetime.min.time(), _SHANGHAI)
-        gap = select(InvoiceOAAttachment.id).join(InvoiceOAOrder, InvoiceOAOrder.id == InvoiceOAAttachment.order_id).where(
-            InvoiceOAOrder.template_id.in_([tid for tid, _, _ in rows]),
-            or_(InvoiceOAOrder.declared_at.is_(None), InvoiceOAOrder.declared_at >= boundary),
-            InvoiceOAAttachment.parse_status.notin_(("recognized", "ignored")))
-        ready = not db.scalar(select(gap.exists()))
-    return {"covered_from": start, "covered_to": end, "complete": ready}
+                      .where(InvoiceOATemplate.enabled, InvoiceOAConnection.enabled)
+                      .order_by(InvoiceOATemplate.company, InvoiceOATemplate.template_code)).all()
+    if not rows:
+        return {"covered_from": None, "covered_to": None, "complete": False, "companies": []}
+    today = datetime.now(_SHANGHAI).date()
+    all_tids = [tid for tid, _, _ in rows]
+    att_counts = dict(db.execute(
+        select(InvoiceOAOrder.template_id, func.count(InvoiceOAAttachment.id))
+        .join(InvoiceOAAttachment, InvoiceOAAttachment.order_id == InvoiceOAOrder.id)
+        .where(InvoiceOAOrder.template_id.in_(all_tids),
+               InvoiceOAAttachment.parse_status.notin_(_RESOLVED_OA_ATT))
+        .group_by(InvoiceOAOrder.template_id)
+    ).all())
+
+    by_company: dict[str, list[tuple[uuid.UUID, InvoiceSyncState | None]]] = {}
+    for tid, company, st in rows:
+        by_company.setdefault(company, []).append((tid, st))
+
+    companies = []
+    for company, entries in by_company.items():
+        states = [st for _, st in entries if st is not None]
+        intervals = [(st.covered_from, st.covered_to) for st in states if st.covered_from and st.covered_to]
+        merged = _merge_intervals(intervals)
+        # 仅保留最新一段连续区间，绝不把存在断档的多段拼成连续覆盖。
+        c_from, c_to = merged[-1] if merged else (None, None)
+        gap_between_flows = len(merged) > 1
+        fail_count = sum(len(st.failures or []) for st in states)
+        att_open = sum(att_counts.get(tid, 0) for tid, _ in entries)
+        archived_count = 0
+        all_flows_ready = len(states) == len(entries) and len(merged) == 1 and c_to is not None and c_to >= today
+        for tid, st in entries:
+            if st is None or not st.history_start or st.paused or not st.last_success_at:
+                all_flows_ready = False
+                continue
+            if st.failures or st.next_retry_at or att_counts.get(tid, 0) > 0:
+                all_flows_ready = False
+            target = min(st.history_end, today) if st.history_end else today
+            if not st.covered_from or not st.covered_to or st.covered_to < target:
+                all_flows_ready = False
+            elif st.history_end is not None and not st.failures and att_counts.get(tid, 0) == 0:
+                archived_count += 1
+        if all_flows_ready and c_from is not None:
+            boundary = datetime.combine(c_from, datetime.min.time(), _SHANGHAI)
+            gap = select(InvoiceOAAttachment.id).join(
+                InvoiceOAOrder, InvoiceOAOrder.id == InvoiceOAAttachment.order_id
+            ).where(
+                InvoiceOAOrder.template_id.in_([tid for tid, _ in entries]),
+                or_(InvoiceOAOrder.declared_at.is_(None), InvoiceOAOrder.declared_at >= boundary),
+                InvoiceOAAttachment.parse_status.notin_(_RESOLVED_OA_ATT),
+            )
+            if db.scalar(select(gap.exists())):
+                all_flows_ready = False
+        last_ok = (min(st.last_success_at for st in states)
+                   if len(states) == len(entries) and all(st.last_success_at for st in states) else None)
+        companies.append({
+            "company": company,
+            "covered_from": c_from,
+            "covered_to": c_to,
+            "complete": bool(all_flows_ready),
+            "failure_count": fail_count + att_open,
+            "unresolved_attachments": att_open,
+            "flow_count": len(entries),
+            "archived_count": archived_count,
+            "gap_between_flows": gap_between_flows,
+            "last_success_at": last_ok,
+        })
+
+    all_have_range = all(c["covered_from"] and c["covered_to"] for c in companies)
+    start = max(c["covered_from"] for c in companies) if all_have_range else None
+    end = min(c["covered_to"] for c in companies) if all_have_range else None
+    if start is not None and end is not None and start > end:
+        start = end = None
+    ready = bool(companies and start and end and end >= today and all(c["complete"] for c in companies))
+    return {"covered_from": start, "covered_to": end, "complete": ready, "companies": companies}
+
+
+def coverage(db: Session) -> dict:
+    """全部已启用公司（合并同公司新旧流程后）的连续成功区间交集。"""
+    summary = company_coverages(db)
+    return {"covered_from": summary["covered_from"], "covered_to": summary["covered_to"], "complete": summary["complete"]}
 
 
 def _covered(scope, invoice_date):
@@ -298,10 +376,17 @@ def _record(db, obs, classified, scope):
         identity = _identity(db, norm, inv)
         src, fresh = _source(db, obs, identity, "", "recognized")
         if obs.meta is not None and src.local_facts_enc is None:
-            # 全域首录票面可能来自其他人；列表只读此观察自身的开票日期和十进制合计。
+            # 全域首录票面可能来自其他人；列表只读此观察自身的关键摘要供本人辨识。
             src.local_facts_enc = crypto.encrypt_text(json.dumps({
-                "date": inv.date, "total": str(norm.total) if norm.total is not None else None,
-            }))
+                "number": norm.number,
+                "date": inv.date,
+                "total": str(norm.total) if norm.total is not None else None,
+                "amount": str(norm.amount) if norm.amount is not None else None,
+                "tax": str(norm.tax) if norm.tax is not None else None,
+                "seller_name": inv.seller_name or None,
+                "kind": inv.kind or None,
+                "item_text": inv.item_text or None,
+            }, ensure_ascii=False))
         status, reason, events, new_ids = _analyze(db, identity, src, obs, fresh, _covered(scope, inv.date))
         out.append({"source_id": str(src.id), "status": status, "reason": reason, "recognized": True,
                     "new_event_ids": new_ids,
@@ -369,6 +454,18 @@ def ingest_local(db: Session, user, manifest: Manifest, files: list[tuple[str, b
         items.extend({"file_index": i, **row} for row in rows)
     db.commit()
     return {"items": items, "files": file_results, "coverage": scope}
+
+
+def record_oa_attachment_failure(db: Session, attachment: InvoiceOAAttachment, reason_code: str, *,
+                                 digest: str | None = None) -> None:
+    """记录 OA 附件格式不支持、超限或压缩包损坏等明确原因，供管理员在异常抽屉核对。"""
+    _write_lock(db)
+    db.flush()
+    if digest is not None:
+        attachment.file_sha256 = digest
+    attachment.parse_status = "unrecognized"
+    obs = _Observation(digest or ("0" * 64), attachment=attachment)
+    _source(db, obs, None, f"att:{reason_code}", reason_code)
 
 
 def ingest_oa_attachment(db: Session, attachment: InvoiceOAAttachment, extension: str, data: bytes, *,

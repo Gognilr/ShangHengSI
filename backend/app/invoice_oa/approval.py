@@ -46,19 +46,34 @@ def live_allowed(db):
 
 
 def switch(db, enabled_now, user_id):
-    was_enabled = live_allowed(db)
     # 不重置任何游标/水位。旧库可能有在等待放行的未暂停模板，绝不能随总开关一起启动。
     count = db.execute(update(InvoiceSyncState).where(InvoiceSyncState.paused.is_(False))
                        .values(paused=True)).rowcount
     _write(db, _SYNC, {"enabled": enabled_now}, user_id)
     audit.record(db, "invoice_oa_sync_switch", user_id=user_id,
-                 detail={"before": was_enabled, "enabled": enabled_now, "paused_count": count})
+                 detail={"before": live_allowed(db), "enabled": enabled_now, "paused_count": count})
+
+
+def _http_scopes(record: dict) -> dict[str, str]:
+    raw = record.get("scopes")
+    if isinstance(raw, dict):
+        return {str(k): str(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+    return {}
 
 
 def http_grant(db, conn):
+    """按连接 ID 独立核对内网 HTTP 明文传输确认；兼容早期单连接顶层 scope。"""
     record = _read(db, _HTTP) or {}
-    approved = bool(conn and conn.base_url.startswith("http://") and record.get("revision")
-                    and record.get("scope") == digest(conn.id, conn.base_url))
+    rev = record.get("revision")
+    if not conn:
+        return False, digest(record)
+    expected = digest(conn.id, conn.base_url)
+    scopes = _http_scopes(record)
+    stored = scopes.get(str(conn.id))
+    if stored is None and not scopes:
+        # 兼容早期单连接存储格式
+        stored = record.get("scope")
+    approved = bool(conn.base_url.startswith("http://") and rev and stored == expected)
     return approved, digest(record)
 
 
@@ -68,6 +83,15 @@ def check_revision(expected, actual):
 
 
 def set_http(db, conn, approved, user_id):
-    _write(db, _HTTP, {"scope": digest(conn.id, conn.base_url) if approved else None}, user_id)
+    record = _read(db, _HTTP) or {}
+    scopes = _http_scopes(record)
+    key = str(conn.id)
+    if approved:
+        scopes[key] = digest(conn.id, conn.base_url)
+    else:
+        scopes.pop(key, None)
+    # 兼容既有单连接读取方式，同时以 scopes 映射支持多台 OA 服务器独立授权。
+    top_scope = next(iter(scopes.values())) if len(scopes) == 1 else None
+    _write(db, _HTTP, {"scope": top_scope, "scopes": scopes}, user_id)
     audit.record(db, "invoice_oa_http_grant", user_id=user_id, target_type="invoice_oa_connection",
-                 target_id=str(conn.id), detail={"approved": approved})
+                 target_id=key, detail={"approved": approved})

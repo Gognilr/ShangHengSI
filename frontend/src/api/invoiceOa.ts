@@ -2,28 +2,54 @@ import { http } from './http'
 
 export type FieldKey = 'order_number' | 'declared_at' | 'payment_status' | 'paid_at' | 'attachment_ref'
 export interface OaTemplate {
+  id?: string
+  connection_id?: string
   template_code: string
   company: string
+  flow_name?: string
   enabled: boolean
+  in_use?: boolean
   field_map: Partial<Record<FieldKey, string>>
   paid_values: string[]
   unconfirmed_values: string[]
 }
-interface Connection {
+export interface OaConnection {
+  id: string
+  name: string
   base_url: string
   rest_username: string
   login_name: string
+  password_set: boolean
   enabled: boolean
+  http_confirmed: boolean
+  http_revision: string
+  in_use: boolean
+  template_count: number
 }
 export interface OaState {
   sources_revision: string
   http_confirmed: boolean
   http_revision: string
-  connection: (Connection & { password_set: boolean }) | null
+  connection: {
+    id?: string
+    name?: string
+    base_url: string
+    rest_username: string
+    login_name: string
+    password_set: boolean
+    enabled: boolean
+  } | null
+  connections: OaConnection[]
   templates: OaTemplate[]
   field_defaults: Record<FieldKey, string>
 }
-export interface OaConnectionDraft extends Connection {
+export interface OaConnectionDraft {
+  connection_id?: string
+  name?: string
+  base_url: string
+  rest_username: string
+  login_name: string
+  enabled: boolean
   password?: string
   allow_http: boolean
   save_http_revision?: string
@@ -65,11 +91,24 @@ export const invoiceOa = {
   get: () => http.get<OaState>(base + '/config'),
   testConnection: (body: OaConnectionDraft) => http.post<{ ok: boolean }>(base + '/test-connection', body),
   addressStatus: (base_url: string) => http.post<OaAddressReceipt>(base + '/address-status', { base_url }),
+  createConnection: (body: OaConnectionDraft) => http.post<OaState>(base + '/connections', body),
+  updateConnection: (connectionId: string, body: OaConnectionDraft) =>
+    http.put<OaState>(base + '/connections/' + encodeURIComponent(connectionId), body),
+  deleteConnection: (connectionId: string) =>
+    http.delete<OaState>(base + '/connections/' + encodeURIComponent(connectionId)),
   saveConnection: (body: OaConnectionDraft) => http.put<OaState>(base + '/connection', body),
-  revokeHttp: (expected_base_url: string, http_revision: string) =>
-    http.put<OaState>(base + '/revoke-http', { expected_base_url, http_revision }),
-  saveSources: (expected_base_url: string, templates: OaTemplate[], sources_revision: string) =>
-    http.put<OaState>(base + '/sources', { expected_base_url, templates, sources_revision }),
-  diagnoseWorkflow: (expected_base_url: string, allow_http: boolean, template: OaTemplate, sample: OaSample) =>
-    http.post<OaDiagnosis>(base + '/diagnose-workflow', { expected_base_url, allow_http, template, ...sample }),
+  revokeHttp: (expected_base_url: string, http_revision: string, connectionId?: string) =>
+    connectionId
+      ? http.put<OaState>(base + '/connections/' + encodeURIComponent(connectionId) + '/revoke-http', { expected_base_url, http_revision })
+      : http.put<OaState>(base + '/revoke-http', { expected_base_url, http_revision }),
+  saveSources: (templates: OaTemplate[], sources_revision: string, expected_base_url?: string) =>
+    http.put<OaState>(base + '/sources', { templates, sources_revision, ...(expected_base_url ? { expected_base_url } : {}) }),
+  diagnoseWorkflow: (connection_id: string | undefined, expected_base_url: string | undefined, allow_http: boolean, template: OaTemplate, sample: OaSample) =>
+    http.post<OaDiagnosis>(base + '/diagnose-workflow', {
+      ...(connection_id ? { connection_id } : {}),
+      ...(expected_base_url ? { expected_base_url } : {}),
+      allow_http,
+      template,
+      ...sample,
+    }),
 }

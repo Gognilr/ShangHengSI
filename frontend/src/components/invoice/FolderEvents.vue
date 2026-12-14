@@ -72,7 +72,7 @@ function paid(v: string) { return v === 'paid' ? 'OA 已登记支付' : v === 'u
         :key="t.id" type="button" :aria-pressed="tab === t.id" @click="select(t.id)">{{ t.label }}</button>
       <el-button text :disabled="loading" @click="load(); emit('changed')">刷新记录</el-button>
     </div>
-    <p class="hint">{{ view === 'sources' ? '查看本人收票和识别情况。报销状态请看「我的发票」。' : audit ? '两家公司的风险。核实仅确认本次事件，不修改报销记录。' : '仅显示与你有关的风险，由发票审计人员核实。' }}</p>
+    <p class="hint">{{ view === 'sources' ? '查看本人收票和识别情况。报销状态请看「我的发票」。' : audit ? '涵盖全部已启用公司的发票风险。核实仅确认本次事件，不修改报销记录。' : '仅显示与本人有关的风险，由发票审计人员核实。' }}</p>
     <SiCardSkeleton v-if="loading" :count="1" />
     <SiNotice v-else-if="error" type="error" :title="error" />
     <template v-else>

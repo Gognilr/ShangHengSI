@@ -229,12 +229,13 @@ class OAClient:
 
     def download(self, file_id, extension, *, expected_size=None):
         ext = intake.EXTS.get(extension.lower()) if isinstance(extension, str) else None
-        if not ext or ext == "zip":
+        if not ext:
             raise OAError("format")
-        if expected_size is not None and (type(expected_size) is not int or not 0 < expected_size <= intake.MAX_FILE_BYTES):
+        max_bytes = 32 * 1024 * 1024 if ext == "zip" else intake.MAX_FILE_BYTES
+        if expected_size is not None and (type(expected_size) is not int or not 0 < expected_size <= max_bytes):
             raise OAError("length")
         data = self._get(f"/rest/attachment/file/{_id(file_id)}", query={"fileName": f"invoice.{ext}"},
-                         bound=True, limit=expected_size or intake.MAX_FILE_BYTES)
+                         bound=True, limit=expected_size or max_bytes)
         if data.lstrip().startswith(b"{"):
             _json(data)  # 即使 HTTP 200，也要识别 JSON 业务拒绝。
         if expected_size is not None and len(data) != expected_size:

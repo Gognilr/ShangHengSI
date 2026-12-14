@@ -1,0 +1,328 @@
+"""代表性用例：多 OA 服务器、同公司新旧流程拼接、空附件/特殊文件名放行、ZIP 解压及异常附件闭环。"""
+import io
+import json
+from datetime import UTC, date, datetime, timedelta
+from zipfile import ZipFile
+
+import httpx
+import pytest
+from sqlalchemy import select
+
+from app.db.models import (
+    InvoiceOAAttachment, InvoiceOAConnection, InvoiceOAOrder, InvoiceOATemplate,
+    InvoiceOrderLink, InvoiceRiskEvent, InvoiceSource, InvoiceSyncState,
+)
+from app.invoice_folder import ledger, service as folder_service
+from app.invoice_oa import config_service, mapper, state, sync
+from app.invoice_oa.client import OAClient
+from app.security import crypto
+
+BASE_1 = "https://10.10.20.30/seeyon"
+BASE_2 = "http://10.10.20.31:8080/seeyon"
+TOKEN_REST = "rest-tok"
+TOKEN_BOUND = "bound-tok"
+
+
+@pytest.fixture(autouse=True)
+def _master_key(tmp_path, monkeypatch):
+    from app.config import get_settings
+
+    key_file = tmp_path / "master_key"
+    key_file.write_bytes(b"K" * 32)
+    monkeypatch.setenv("APP_MASTER_KEY_FILE", str(key_file))
+    get_settings.cache_clear()
+    crypto.get_master_key.cache_clear()
+    yield
+    get_settings.cache_clear()
+    crypto.get_master_key.cache_clear()
+
+
+@pytest.fixture()
+def actor(make_user, db_sessionmaker, login):
+    from app.db.models import Role, UserRole
+
+    def make(name: str, *permissions: str):
+        user = make_user(name)
+        if permissions:
+            with db_sessionmaker.begin() as db:
+                role = Role(name=f"test-{name}", permissions=list(permissions))
+                db.add(role)
+                db.flush()
+                db.add(UserRole(user_id=user.id, role_id=role.id))
+        return login(name)
+    return make
+
+
+def _xml(number: str, total: str = "100.00", issued: str = "2026-01-10") -> bytes:
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f"<EInvoice><Header><EIid>{number}</EIid></Header>"
+        f"<EInvoiceData><BasicInformation><IssueTime>{issued}</IssueTime></BasicInformation>"
+        "<SellerInformation><SellerName>示范销方有限公司</SellerName></SellerInformation>"
+        f"<BasicInformation><TotalAmWithoutTax>94.34</TotalAmWithoutTax>"
+        f"<TotalTaxAm>5.66</TotalTaxAm><TotalTax-includedAmount>{total}</TotalTax-includedAmount>"
+        "</BasicInformation></EInvoiceData></EInvoice>"
+    ).encode("utf-8")
+
+
+def _make_zip(entries: list[tuple[str, bytes]]) -> bytes:
+    buf = io.BytesIO()
+    with ZipFile(buf, "w") as zf:
+        for name, body in entries:
+            zf.writestr(name, body)
+    return buf.getvalue()
+
+
+class _FakeOA:
+    def __init__(self, *, flows: dict[str, dict], files: dict[str, bytes]):
+        self.flows = flows
+        self.files = files
+
+    def respond(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/rest/token"):
+            body = json.loads(request.content)
+            if body.get("loginName"):
+                return httpx.Response(200, json={"id": TOKEN_BOUND, "bindingUser": {"loginName": body["loginName"]}})
+            return httpx.Response(200, json={"id": TOKEN_REST})
+        if "/rest/flow/FromFinish/" in path:
+            return httpx.Response(200, json=list(self.flows.keys()))
+        if "/rest/flow/data/" in path:
+            fid = path.rsplit("/", 1)[-1]
+            return httpx.Response(200, json=self.flows[fid]["detail"])
+        if "/rest/coll/attachments/" in path:
+            fid = path.split("/rest/coll/attachments/")[1].split("/")[0]
+            return httpx.Response(200, json=self.flows[fid]["attachments"])
+        if "/rest/attachment/file/" in path:
+            file_id = path.rsplit("/", 1)[-1]
+            return httpx.Response(200, content=self.files[file_id])
+        return httpx.Response(404)
+
+    def factory(self, base_url, **kwargs):
+        return OAClient(base_url, transport=httpx.MockTransport(self.respond), **kwargs)
+
+
+def _detail(order_no: str, declared: str, ref: str | None) -> dict:
+    return {
+        "formContent": {
+            "values": [
+                {"displayName": "申报编号", "value": order_no},
+                {"displayName": "申报日期", "value": declared},
+                {"displayName": "支付情况", "value": "已支付"},
+                {"displayName": "支付时间", "value": declared},
+                {"displayName": "电子发票附件", "value": ref if ref is not None else ""},
+            ]
+        }
+    }
+
+
+def test_mapper_allows_empty_ref_and_sanitizes_filename():
+    form = mapper.map_form(_detail("BX-001", "2026-01-23", None))
+    assert form.attachment_ref is None
+    assert mapper.match_attachments([], "1001", form.attachment_ref) == ()
+
+    refs = mapper.match_attachments(
+        [{"subReference": "99", "fileUrl": "8801", "filename": "发票\n2025/09\\a\x00.pdf", "extension": "", "size": 120}],
+        "1001",
+        "99",
+    )
+    assert len(refs) == 1
+    assert refs[0].extension == "pdf"
+    assert "/" not in refs[0].filename and "\\" not in refs[0].filename and refs[0].filename.isprintable()
+
+
+def test_multi_server_and_company_merged_legacy_new_flows(actor, monkeypatch, db_sessionmaker):
+    monkeypatch.setenv("INVOICE_OA_ALLOWED_BASE_URLS", f"{BASE_1},{BASE_2}")
+    fake = _FakeOA(flows={}, files={})
+    monkeypatch.setattr(config_service, "OAClient", fake.factory)
+    admin, csrf = actor("oa-multi", "sys.invoice_oa")
+    headers = {"X-CSRF-Token": csrf}
+
+    # 1. 保存两台 OA 服务器（第二台为 HTTP 并独立确认）
+    r1 = admin.post("/api/v1/admin/invoice-oa/connections", headers=headers, json={
+        "name": "总部 OA", "base_url": BASE_1, "rest_username": "r1", "login_name": "u1",
+        "password": "p1", "enabled": True, "allow_http": False,
+    })
+    assert r1.is_success, r1.text
+    c1 = r1.json()["connections"][0]["id"]
+
+    cfg = admin.get("/api/v1/admin/invoice-oa/config").json()
+    r2 = admin.post("/api/v1/admin/invoice-oa/connections", headers=headers, json={
+        "name": "子公司 OA", "base_url": BASE_2, "rest_username": "r2", "login_name": "u2",
+        "password": "p2", "enabled": True, "allow_http": True, "save_http_revision": cfg["http_revision"],
+    })
+    assert r2.is_success, r2.text
+    conns = {c["name"]: c for c in r2.json()["connections"]}
+    assert len(conns) == 2 and conns["子公司 OA"]["http_confirmed"] is True
+    c2 = conns["子公司 OA"]["id"]
+
+    # 2. 同一公司挂接新/旧两个流程，外加第三家公司连第二台 OA
+    cfg = admin.get("/api/v1/admin/invoice-oa/config").json()
+    rs = admin.put("/api/v1/admin/invoice-oa/sources", headers=headers, json={
+        "sources_revision": cfg["sources_revision"],
+        "templates": [
+            {"connection_id": c1, "company": "甲公司", "flow_name": "费用报销（旧版）", "template_code": "A_OLD", "enabled": True},
+            {"connection_id": c1, "company": "甲公司", "flow_name": "费用报销（新版）", "template_code": "A_NEW", "enabled": True},
+            {"connection_id": c2, "company": "乙公司", "flow_name": "通用报销", "template_code": "B_MAIN", "enabled": True},
+        ],
+    })
+    assert rs.is_success, rs.text
+    from uuid import UUID
+    tpls = {t["template_code"]: UUID(t["id"]) for t in rs.json()["templates"]}
+    assert len(tpls) == 3
+
+    # 3. 模拟旧流程归档到 2024-06-30、新流程从 2024-07-01 覆盖至今，验证无缝拼接与断档判定
+    today = datetime.now(sync._ZONE).date()
+    now = datetime.now(UTC)
+    monkeypatch.setenv("INVOICE_OA_SYNC_APPROVED", "1")
+    with db_sessionmaker.begin() as db:
+        db.add_all([
+            InvoiceSyncState(
+                template_id=tpls["A_OLD"], paused=False,
+                history_start=date(2021, 5, 1), history_end=date(2024, 6, 30),
+                covered_from=date(2021, 5, 1), covered_to=date(2024, 6, 30), last_success_at=now,
+            ),
+            InvoiceSyncState(
+                template_id=tpls["A_NEW"], paused=False,
+                history_start=date(2024, 7, 1), history_end=None,
+                covered_from=date(2024, 7, 1), covered_to=today, last_success_at=now,
+            ),
+            InvoiceSyncState(
+                template_id=tpls["B_MAIN"], paused=False,
+                history_start=date(2023, 1, 1), history_end=None,
+                covered_from=date(2023, 1, 1), covered_to=today, last_success_at=now,
+            ),
+        ])
+    with db_sessionmaker() as db:
+        cov = state.folder_coverage(db)
+        assert cov["ready"] is True
+        assert cov["company_count"] == 2
+        assert cov["covered_from"] == date(2023, 1, 1) and cov["covered_to"] == today
+        by_co = {c["company"]: c for c in cov["companies"]}
+        assert by_co["甲公司"]["covered_from"] == date(2021, 5, 1)
+        assert by_co["甲公司"]["complete"] is True and by_co["甲公司"]["archived_count"] == 1
+        # 旧流程已归档后不再调度 incremental 或 history
+        old_state = db.get(InvoiceSyncState, tpls["A_OLD"])
+        assert "incremental" not in sync.due_modes(old_state, now)
+        assert "history" not in sync.due_modes(old_state, now)
+
+        # 若旧流程与新流程间存在日期断档，不能判为完整
+        old_state.covered_to = date(2024, 5, 31)
+        db.flush()
+        gap_cov = state.folder_coverage(db)
+        assert gap_cov["ready"] is False
+        gap_a = next(c for c in gap_cov["companies"] if c["company"] == "甲公司")
+        assert gap_a["gap_between_flows"] is True and gap_a["complete"] is False
+
+
+def test_sync_empty_ref_zip_extraction_and_attachment_closure(actor, monkeypatch, db_sessionmaker):
+    monkeypatch.setenv("INVOICE_OA_ALLOWED_BASE_URLS", BASE_1)
+    monkeypatch.setenv("INVOICE_OA_SYNC_APPROVED", "1")
+    admin, csrf = actor("oa-zip", "sys.invoice_oa")
+    headers = {"X-CSRF-Token": csrf}
+
+    today = datetime.now(sync._ZONE).date()
+    day = today.isoformat()
+    num1, num2 = "26370000000000000101", "26370000000000000102"
+    good_zip = _make_zip([
+        ("__MACOSX/._junk.xml", b"junk"),
+        ("a.xml", _xml(num1, "100.00", day)),
+        ("a_copy.xml", _xml(num1, "100.00", day)),  # 同票自动去重
+        ("b.xml", _xml(num2, "200.00", day)),
+    ])
+    bad_docx = b"not-an-invoice-word-doc"
+    fake = _FakeOA(
+        flows={
+            "9001": {"detail": _detail("BX-EMPTY", day, None), "attachments": []},
+            "9002": {
+                "detail": _detail("BX-ZIP", day, "77"),
+                "attachments": [
+                    {"subReference": "77", "fileUrl": "501", "filename": "合并/发票包\n.zip", "extension": "zip", "size": len(good_zip)},
+                    {"subReference": "77", "fileUrl": "502", "filename": "行程单.docx", "extension": "docx", "size": len(bad_docx)},
+                ],
+            },
+        },
+        files={"501": good_zip, "502": bad_docx},
+    )
+
+    with db_sessionmaker.begin() as db:
+        conn = InvoiceOAConnection(
+            name="总部 OA", base_url=BASE_1, rest_username="r", login_name="u",
+            rest_password_enc=crypto.encrypt_text("pw"), enabled=True,
+        )
+        db.add(conn)
+        db.flush()
+        tpl = InvoiceOATemplate(connection_id=conn.id, template_code="T_ZIP", company="示范公司", flow_name="费用报销", enabled=True)
+        db.add(tpl)
+        db.flush()
+        db.add(InvoiceSyncState(template_id=tpl.id, paused=False, history_start=today))
+        tid = tpl.id
+
+    with db_sessionmaker() as db:
+        res = sync.run_template(db, tid, now=datetime.now(UTC), client_factory=fake.factory, kind="history")
+        assert res["status"] == "partial" and res["code"] == "attachment_review_required"
+
+    # 空附件报销单与 ZIP 内的 2 张去重发票均已入库；docx 记为待核对附件并保留净化文件名
+    att_resp = admin.get(f"/api/v1/admin/invoice-oa/sync/{tid}/attachments").json()
+    assert att_resp["total"] == 1
+    bad_item = att_resp["items"][0]
+    assert bad_item["order_number"] == "BX-ZIP"
+    assert bad_item["file_name"] == "行程单.docx"
+    assert bad_item["reason_code"] == "UNSUPPORTED_FORMAT"
+
+    with db_sessionmaker() as db:
+        assert db.scalar(select(InvoiceOAOrder).where(InvoiceOAOrder.flow_id == "9001")) is not None
+        links = db.scalars(select(InvoiceOrderLink)).all()
+        assert len(links) == 2  # num1 去重 + num2
+
+    # 人工确认忽略后，缺口自动解除
+    ign = admin.post(
+        f"/api/v1/admin/invoice-oa/sync/attachments/{bad_item['attachment_id']}/ignore",
+        headers=headers, json={"reason": "non_invoice"},
+    )
+    assert ign.is_success, ign.text
+    assert ign.json()["gap_cleared"] is True
+    assert ign.json()["sync"]["templates"][0]["unresolved_attachments"] == 0
+
+    # 立即重试接口可清除退避并入队
+    retry_resp = admin.post(f"/api/v1/admin/invoice-oa/sync/{tid}/retry", headers=headers)
+    assert retry_resp.is_success, retry_resp.text
+
+
+def test_ledger_detail_owner_isolation_and_delete_protection(actor, db_sessionmaker):
+    owner_client, owner_csrf = actor("inv-owner", "use.invoice_folder")
+    other_client, other_csrf = actor("inv-other", "use.invoice_folder")
+
+    with db_sessionmaker.begin() as db:
+        from app.db.models import User
+        owner = db.scalar(select(User).where(User.username == "inv-owner"))
+        s_free = InvoiceSource(
+            source_kind="local", owner_id=owner.id, file_sha256="a" * 64,
+            occurrence_key="1" * 64, parse_status="PARSE_UNVERIFIED",
+        )
+        s_risk = InvoiceSource(
+            source_kind="local", owner_id=owner.id, file_sha256="b" * 64,
+            occurrence_key="2" * 64, parse_status="PARSE_UNVERIFIED",
+        )
+        db.add_all([s_free, s_risk])
+        db.flush()
+        db.add(InvoiceRiskEvent(
+            event_key="3" * 64, risk_type="local_duplicate", severity="medium",
+            source_id=s_risk.id, source_ids=[str(s_risk.id)], order_ids=[], status="open",
+        ))
+        free_id, risk_id = str(s_free.id), str(s_risk.id)
+
+    # 非本人访问单票详情与删除均返回 404
+    assert other_client.get(f"/api/v1/invoice-folder/ledger/{free_id}").status_code == 404
+    assert other_client.delete(f"/api/v1/invoice-folder/ledger/{free_id}", headers={"X-CSRF-Token": other_csrf}).status_code == 404
+
+    # 本人查看单票详情
+    d_free = owner_client.get(f"/api/v1/invoice-folder/ledger/{free_id}")
+    assert d_free.is_success and d_free.json()["removable"] is True
+    d_risk = owner_client.get(f"/api/v1/invoice-folder/ledger/{risk_id}")
+    assert d_risk.is_success and d_risk.json()["removable"] is False
+
+    # 有风险关联的记录禁止移除（409），无风险关联的可移除
+    assert owner_client.delete(f"/api/v1/invoice-folder/ledger/{risk_id}", headers={"X-CSRF-Token": owner_csrf}).status_code == 409
+    assert owner_client.delete(f"/api/v1/invoice-folder/ledger/{free_id}", headers={"X-CSRF-Token": owner_csrf}).is_success
+    assert owner_client.get(f"/api/v1/invoice-folder/ledger/{free_id}").status_code == 404

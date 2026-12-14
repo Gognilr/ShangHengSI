@@ -147,11 +147,25 @@ async def ingest(request: Request, response: Response, user: User = Depends(_fol
 def ledger_history(response: Response, offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=50),
                    date_from: date | None = Query(None, alias="from"), date_to: date | None = Query(None, alias="to"),
                    reimbursement: Literal["paid", "closed", "not_found", "unknown"] | None = None,
+                   parse_failed: bool = False,
                    user: User = Depends(_folder), db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
     if date_from and date_to and date_from > date_to:
         raise AppError(422, "LEDGER_DATE_RANGE", "收录开始日期不能晚于结束日期")
-    return ledger.history(db, user.id, offset, limit, date_from, date_to, reimbursement)
+    return ledger.history(db, user.id, offset, limit, date_from, date_to, reimbursement, parse_failed=parse_failed)
+
+
+@router.get("/ledger/{source_id}")
+def ledger_detail(source_id: UUID, response: Response, user: User = Depends(_folder), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    audit = "content.invoice_audit" in user_permissions(db, user.id)
+    return ledger.detail(db, user.id, source_id, audit=audit)
+
+
+@router.delete("/ledger/{source_id}")
+def ledger_delete(source_id: UUID, response: Response, user: User = Depends(_folder), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return ledger.delete_source(db, user.id, source_id)
 
 
 @router.get("/sources")

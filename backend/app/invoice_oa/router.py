@@ -1,7 +1,8 @@
 """OA 管理与诊断只授予 sys.invoice_oa，不开放代理、任意路径或文件下载接口。"""
+from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.orm import Session
 
 from app.db.models import User
@@ -38,6 +39,34 @@ def save_connection(body: service.ConnectionDraft, response: Response, user: Use
                     db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
     return service.save_connection(db, user.id, body)
+
+
+@router.post("/connections")
+def create_connection(body: service.ConnectionDraft, response: Response, user: User = Depends(_oa),
+                      db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return service.save_connection(db, user.id, body, create_new=True)
+
+
+@router.put("/connections/{connection_id}")
+def update_connection(connection_id: UUID, body: service.ConnectionDraft, response: Response,
+                      user: User = Depends(_oa), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return service.save_connection(db, user.id, body.model_copy(update={"connection_id": connection_id}))
+
+
+@router.delete("/connections/{connection_id}")
+def delete_connection(connection_id: UUID, response: Response, user: User = Depends(_oa),
+                      db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return service.delete_connection(db, user.id, connection_id)
+
+
+@router.put("/connections/{connection_id}/revoke-http")
+def revoke_connection_http(connection_id: UUID, body: service.RevokeHttp, response: Response,
+                           user: User = Depends(_oa), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return service.revoke_http(db, user.id, body, connection_id=connection_id)
 
 
 @router.put("/revoke-http")
@@ -91,3 +120,32 @@ def sync_control(template_id: UUID, body: state.SyncControl, response: Response,
                  user: User = Depends(_oa), db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
     return state.control(db, template_id, body, user.id)
+
+
+@router.post("/sync/{template_id}/retry")
+def sync_retry(template_id: UUID, response: Response, user: User = Depends(_oa), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return state.retry_now(db, template_id, user.id)
+
+
+@router.get("/sync/{template_id}/attachments")
+def sync_attachments(template_id: UUID, response: Response,
+                     status: Literal["open", "resolved"] = "open",
+                     offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
+                     user: User = Depends(_oa), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return state.list_attachments(db, template_id, status_filter=status, offset=offset, limit=limit)
+
+
+@router.post("/sync/attachments/{attachment_id}/reparse")
+def sync_reparse_attachment(attachment_id: UUID, response: Response,
+                            user: User = Depends(_oa), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return state.reparse_attachment_action(db, attachment_id, user.id)
+
+
+@router.post("/sync/attachments/{attachment_id}/ignore")
+def sync_ignore_attachment(attachment_id: UUID, body: state.AttachmentIgnoreRequest, response: Response,
+                           user: User = Depends(_oa), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return state.ignore_attachment(db, attachment_id, user.id, body.reason)

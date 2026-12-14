@@ -1,6 +1,7 @@
-"""后台调度由授权人员明确控制，部署侧独立限制目标地址，每家公司单独恢复。"""
+"""后台调度由授权人员明确控制，支持多 OA 服务器、多公司与同公司新旧多流程及异常处理闭环。"""
 import json
 from datetime import date, datetime
+from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -10,17 +11,21 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app.audit import service as audit
+from app.db import jobs
 from app.db.base import utcnow
 from app.db.jobs import STALE_AFTER
 from app.db.models import (
-    InvoiceOAConnection, InvoiceOATemplate, InvoiceOAOrder, InvoiceOAAttachment, InvoiceSyncState,
-    InvoiceOrderLink, Job,
+    InvoiceOAConnection, InvoiceOATemplate, InvoiceOAOrder, InvoiceOAAttachment,
+    InvoiceSource, InvoiceSyncState, InvoiceOrderLink, Job,
 )
 from app.invoice_oa import approval, config_service
 from app.invoice_oa.approval import live_allowed
+from app.security import crypto
 from app.security.errors import AppError, NotFoundError
 
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
+_RESOLVED_ATT = ("recognized", "ignored", "manual_ignored")
+_MODES = ("history", "incremental", "unpaid", "paid")
 
 
 def ocr_allowed(state: InvoiceSyncState, now: datetime) -> bool:
@@ -48,30 +53,35 @@ class SyncControl(BaseModel):
     model_config = ConfigDict(extra="forbid")
     revision: str | None = Field(default=None, min_length=64, max_length=64)
     history_start: date | None = None
+    history_end: date | None = None
     paused: bool | None = Field(default=None, strict=True)
     ocr_start_hour: int | None = Field(default=None, ge=0, le=23, strict=True)
     ocr_end_hour: int | None = Field(default=None, ge=0, le=23, strict=True)
 
 
+class AttachmentIgnoreRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: Literal["non_invoice", "verified_manually", "unreadable"] = "non_invoice"
+
+
 def _rows(db, *, enabled_only=False):
-    query = (select(InvoiceOATemplate, InvoiceOAConnection.enabled, InvoiceSyncState)
+    query = (select(InvoiceOATemplate, InvoiceOAConnection, InvoiceSyncState)
              .join(InvoiceOAConnection, InvoiceOAConnection.id == InvoiceOATemplate.connection_id)
              .outerjoin(InvoiceSyncState, InvoiceSyncState.template_id == InvoiceOATemplate.id)
-             .order_by(InvoiceOATemplate.company, InvoiceOATemplate.template_code))
+             .order_by(InvoiceOATemplate.company, InvoiceOATemplate.template_code, InvoiceOATemplate.id))
     if enabled_only:
         query = query.where(InvoiceOAConnection.enabled, InvoiceOATemplate.enabled)
     return db.execute(query).all()
 
 
 def _open_attachment_counts(db, ids):
-    # 不向经办人泄露单号、下载引用、姓名或服务器错误。未支持的附件不会因为分窗结束而消失。
     if not ids:
         return {}
     return dict(db.execute(
         select(InvoiceOAOrder.template_id, func.count(InvoiceOAAttachment.id))
         .join(InvoiceOAAttachment, InvoiceOAAttachment.order_id == InvoiceOAOrder.id)
         .where(InvoiceOAOrder.template_id.in_(ids),
-               InvoiceOAAttachment.parse_status.in_(("unrecognized", "partial", "unsupported")))
+               InvoiceOAAttachment.parse_status.notin_(_RESOLVED_ATT))
         .group_by(InvoiceOAOrder.template_id)
     ).all())
 
@@ -84,28 +94,38 @@ class SyncSwitch(BaseModel):
 
 
 def _switch_view(db, rows):
-    conn = config_service._connection(db)
-    grant, http_revision = approval.http_grant(db, conn)
+    conns = config_service._connections(db)
     record = approval.sync_record(db)
     allowed = approval.enabled(record)
+    enabled_conns = [c for c in conns if c.enabled and c.rest_password_enc]
     block = None
-    if not conn or not conn.enabled or not conn.rest_password_enc:
-        block = "请先保存并启用上方的 OA 服务器连接。"
-    elif config_service.address_status(conn.base_url)["status"] != "allowed":
-        block = "已保存的 OA 地址未在服务器放行，请核对连接区的地址许可。"
-    elif conn.base_url.startswith("http://") and not grant:
-        block = ("旧版已批准的任务仍按原策略调度。恢复前请在连接区保存 HTTP 确认。"
-                 if record is None and allowed else "请在连接区勾选并保存此地址的内网 HTTP 传输确认。")
-    elif not any(t.enabled for t, _, _ in rows):
-        block = "请先启用并保存至少一个 OA 来源流程。"
-    # 确认针对这一次看到的连接、映射和起始日期。旧页面不能恢复新一轮已暂停的调度。
-    revision = approval.digest(record, allowed, http_revision,
-                               (conn.id, conn.base_url, conn.enabled, conn.rest_username, conn.login_name,
-                                conn.rest_password_enc.hex()) if conn else None,
-                               [(t.id, t.company, t.template_code, t.field_map, t.enabled,
-                                 s.history_start if s else None, s.paused if s else True,
-                                 s.ocr_start_hour if s else None, s.ocr_end_hour if s else None)
-                                for t, _, s in rows])
+    if not enabled_conns:
+        block = "请先保存并启用至少一台 OA 服务器连接。"
+    else:
+        for c in enabled_conns:
+            if config_service.address_status(c.base_url)["status"] != "allowed":
+                block = f"已保存的 OA 地址（{c.name or c.base_url}）未在服务器放行，请核对连接区的地址许可。"
+                break
+            grant, _ = approval.http_grant(db, c)
+            if c.base_url.startswith("http://") and not grant:
+                block = ("旧版已批准的任务仍按原策略调度。恢复前请在连接区保存 HTTP 确认。"
+                         if record is None and allowed
+                         else f"请在连接区勾选并保存「{c.name or c.base_url}」的内网 HTTP 传输确认。")
+                break
+        if block is None and not any(t.enabled and c.enabled for t, c, _ in rows):
+            block = "请先启用并保存至少一条公司报销流程来源。"
+    conn_sig = [
+        (c.id, c.name, c.base_url, c.enabled, c.rest_username, c.login_name,
+         c.rest_password_enc.hex() if c.rest_password_enc else "", approval.http_grant(db, c)[1])
+        for c in conns
+    ]
+    tpl_sig = [
+        (t.id, t.connection_id, t.company, t.flow_name, t.template_code, t.field_map, t.enabled,
+         s.history_start if s else None, s.history_end if s else None, s.paused if s else True,
+         s.ocr_start_hour if s else None, s.ocr_end_hour if s else None)
+        for t, _, s in rows
+    ]
+    revision = approval.digest(record, allowed, conn_sig, tpl_sig)
     return {"live_allowed": allowed, "revision": revision, "blocked_reason": block}
 
 
@@ -124,11 +144,7 @@ def switch_sync(db, body: SyncSwitch, user_id: UUID):
     return admin_view(db)
 
 
-_MODES = ("history", "incremental", "unpaid", "paid")
-
-
 def _metrics(db, ids, now):
-    # 管理页只读本地汇总与未结束的任务；不读取 OA，不把 jobs 的完成状态当作业务成功。
     if not ids:
         return {}, {}
     totals = {tid: (orders, invoices) for tid, orders, invoices in db.execute(
@@ -163,13 +179,11 @@ def _cursor(state):
 
 
 def _locked(state, progress):
-    # 不因新增匿名回执锁住原本可编辑的起始日；已有分片、缺口或未知旧游标则仍锁定。
     return bool(state and (state.covered_from or state.next_retry_at or state.failures or
                            set(progress) - {"history_receipt", "incremental_receipt"}))
 
 
 def _window_facts(progress):
-    # 白名单投影，绝不返回内部指纹、原文、异常消息、凭据、单号或完整游标。
     result = {}
     for key in ("gap_from", "discovered_to"):
         try:
@@ -203,47 +217,90 @@ def _window_facts(progress):
     return result
 
 
+def _issue_reason(failure: dict) -> str:
+    code = str(failure.get("code") or "")
+    if code == "ocr_deferred":
+        return "ocr"
+    if failure.get("blocked"):
+        return "authorization"
+    if code == "payment_unknown" or code.startswith("OA_FIELD_") or code.startswith("OA_FORM_") or code.startswith("OA_ORDER_") or code.startswith("OA_DATE_") or code.startswith("OA_ATTACHMENT_"):
+        return "mapping"
+    if code in ("timeout", "network", "transport"):
+        return "network"
+    if code in ("download_failed", "length", "attachment_set_changed"):
+        return "download"
+    if code in ("parse_failed", "cursor_invalid"):
+        return "parse"
+    return "retry"
+
+
 def _issues(state):
     issues = []
     for f in (state.failures or ()) if state else ():
         if not isinstance(f, dict) or f.get("mode") not in _MODES:
             continue
-        code = f.get("code")
-        reason = ("ocr" if code == "ocr_deferred" else "authorization" if f.get("blocked")
-                  else "mapping" if code == "payment_unknown" else "retry")
-        issues.append({"mode": f["mode"], "reason": reason})
+        issues.append({
+            "mode": f["mode"],
+            "reason": _issue_reason(f),
+            "attempts": int(f.get("attempts", 1)) if isinstance(f.get("attempts"), int) else 1,
+        })
     return issues
 
 
 def admin_view(db: Session) -> dict:
+    from app.invoice_folder.service import company_coverages
+    from app.invoice_oa.sync import is_archived
+
     db.execute(text("SELECT pg_advisory_xact_lock_shared(1936289908, 3902)"))
     rows = _rows(db)
     ids = [template.id for template, _, _ in rows]
     now = utcnow()
+    today = now.astimezone(_SHANGHAI).date()
     counts = _open_attachment_counts(db, ids)
     totals, tasks = _metrics(db, ids, now)
     items = []
-    for template, connection_enabled, state in rows:
+    for template, conn, state in rows:
         orders, invoices = totals.get(template.id, (0, 0))
         progress = _cursor(state)
+        unresolved = counts.get(template.id, 0)
         items.append({
-            **_window_facts(progress), "history_locked": _locked(state, progress),
+            **_window_facts(progress),
+            "history_locked": _locked(state, progress),
             "last_incremental_at": state.last_incremental_at if state else None,
-            "order_count": orders, "invoice_count": invoices, "tasks": tasks[str(template.id)],
-            "issues": _issues(state), "unresolved_attachments": counts.get(template.id, 0),
-            "template_id": str(template.id), "company": template.company,
-            "enabled": bool(template.enabled and connection_enabled),
-            "paused": state.paused if state else True, "history_start": state.history_start if state else None,
-            "covered_from": state.covered_from if state else None, "covered_to": state.covered_to if state else None,
-            "last_success_at": state.last_success_at if state else None, "next_retry_at": state.next_retry_at if state else None,
-            "failure_count": len(state.failures or []) + counts.get(template.id, 0) if state else counts.get(template.id, 0),
-            "ocr_start_hour": state.ocr_start_hour if state else None, "ocr_end_hour": state.ocr_end_hour if state else None,
+            "order_count": orders,
+            "invoice_count": invoices,
+            "tasks": tasks[str(template.id)],
+            "issues": _issues(state),
+            "unresolved_attachments": unresolved,
+            "template_id": str(template.id),
+            "connection_id": str(conn.id),
+            "connection_name": conn.name or None,
+            "template_code": template.template_code,
+            "company": template.company,
+            "flow_name": template.flow_name or "",
+            "enabled": bool(template.enabled and conn.enabled),
+            "paused": state.paused if state else True,
+            "history_start": state.history_start if state else None,
+            "history_end": state.history_end if state else None,
+            "archived": is_archived(state, today, unresolved_attachments=unresolved),
+            "covered_from": state.covered_from if state else None,
+            "covered_to": state.covered_to if state else None,
+            "last_success_at": state.last_success_at if state else None,
+            "next_retry_at": state.next_retry_at if state else None,
+            "failure_count": len(state.failures or []) + unresolved if state else unresolved,
+            "ocr_start_hour": state.ocr_start_hour if state else None,
+            "ocr_end_hour": state.ocr_end_hour if state else None,
         })
-    return {**_switch_view(db, rows), "today": now.astimezone(_SHANGHAI).date(), "templates": items}
+    cov = company_coverages(db)
+    return {
+        **_switch_view(db, rows),
+        "today": today,
+        "templates": items,
+        "companies": cov["companies"],
+    }
 
 
 def control(db: Session, template_id: UUID, changes: SyncControl, user_id: UUID):
-    # 与更改 OA 配置串行；读取/写入同一模板的任务与控制操作再以状态行锁同步。
     db.execute(text("SELECT pg_advisory_xact_lock(1936289908, 3902)"))
     template = db.get(InvoiceOATemplate, template_id)
     if template is None:
@@ -258,13 +315,22 @@ def control(db: Session, template_id: UUID, changes: SyncControl, user_id: UUID)
         if changes.paused is False and view["blocked_reason"]:
             raise AppError(409, "OA_SYNC_NOT_READY", view["blocked_reason"])
     state = get_state(db, template_id, lock=True)
+    today = datetime.now(_SHANGHAI).date()
     if "history_start" in fields and state.history_start != changes.history_start:
         if _locked(state, _cursor(state)):
             raise AppError(409, "OA_SYNC_HISTORY_LOCKED", "同步已有进度，不能改写历史起始日期")
-        if changes.history_start and changes.history_start > datetime.now(_SHANGHAI).date():
+        if changes.history_start and changes.history_start > today:
             raise AppError(422, "OA_SYNC_FUTURE_START", "历史起始日期不能晚于今天")
         state.window_cursor = None
         state.history_start = changes.history_start
+    if "history_end" in fields:
+        if changes.history_end is not None:
+            if changes.history_end > today:
+                raise AppError(422, "OA_SYNC_FUTURE_END", "历史截止日期不能晚于今天")
+            effective_start = state.history_start
+            if effective_start is not None and changes.history_end < effective_start:
+                raise AppError(422, "OA_SYNC_END_BEFORE_START", "历史截止日期不能早于历史起始日期")
+        state.history_end = changes.history_end
     hours = {"ocr_start_hour", "ocr_end_hour"}
     if fields & hours:
         start, end = changes.ocr_start_hour, changes.ocr_end_hour
@@ -279,7 +345,6 @@ def control(db: Session, template_id: UUID, changes: SyncControl, user_id: UUID)
         if not changes.paused and (not template.enabled or not db.get(InvoiceOAConnection, template.connection_id).enabled):
             raise AppError(409, "OA_SYNC_TEMPLATE_DISABLED", "请先启用连接和模板")
         if not changes.paused and any(f.get("blocked") for f in state.failures):
-            # 明确继续仅解开权限/部署阻塞。不清空普通瞬时故障、原定退避或窗口进度。
             state.failures = [f for f in state.failures if not f.get("blocked")]
             retries = [datetime.fromisoformat(f["retry_at"]) for f in state.failures if f.get("retry_at")]
             state.next_retry_at = min(retries) if retries else None
@@ -292,21 +357,142 @@ def control(db: Session, template_id: UUID, changes: SyncControl, user_id: UUID)
     return admin_view(db)
 
 
+def retry_now(db: Session, template_id: UUID, user_id: UUID) -> dict:
+    """清除非阻塞故障的退避等待并立即入队执行一次同步。"""
+    from app.invoice_oa import job as oa_job
+    from app.invoice_oa import sync as oa_sync
+
+    db.execute(text("SELECT pg_advisory_xact_lock(1936289908, 3902)"))
+    template = db.get(InvoiceOATemplate, template_id)
+    if template is None:
+        raise NotFoundError("OA_TEMPLATE_NOT_FOUND", "流程来源不存在")
+    conn = db.get(InvoiceOAConnection, template.connection_id)
+    if not live_allowed(db) or not conn or not conn.enabled or not template.enabled:
+        raise AppError(409, "OA_SYNC_NOT_READY", "请先启用后台同步、服务器连接及该流程来源")
+    st = get_state(db, template_id, lock=True)
+    if st.paused or not st.history_start:
+        raise AppError(409, "OA_SYNC_PAUSED", "该流程已暂停或未设起始日，请先恢复后再重试")
+    if any(isinstance(f, dict) and f.get("blocked") for f in (st.failures or [])):
+        raise AppError(409, "OA_SYNC_BLOCKED", "当前为授权或配置拦截，请核对连接后恢复同步")
+    now = utcnow()
+    updated = []
+    for f in (st.failures or []):
+        if isinstance(f, dict):
+            updated.append({**f, "retry_at": now.isoformat()})
+    st.failures = updated
+    st.next_retry_at = now if updated else None
+    tid = str(template_id)
+    for mode in oa_sync.due_modes(st, now):
+        active = db.scalar(select(Job.id).where(
+            Job.type == oa_job.JOB, Job.status.in_(("queued", "running")),
+            Job.payload["template_id"].astext == tid, Job.payload["mode"].astext == mode,
+        ).limit(1))
+        if active is None:
+            jobs.enqueue(db, oa_job.JOB, {"template_id": tid, "mode": mode})
+    audit.record(db, "invoice_oa_sync_retry", user_id=user_id, target_type="invoice_oa_template", target_id=tid)
+    db.commit()
+    return admin_view(db)
+
+
+def _attachment_item(db: Session, att: InvoiceOAAttachment, order: InvoiceOAOrder) -> dict:
+    sources = db.scalars(select(InvoiceSource).where(InvoiceSource.attachment_id == att.id)).all()
+    recognized_count = sum(1 for s in sources if s.identity_id is not None)
+    failed_codes = [s.parse_status for s in sources if s.identity_id is None and s.parse_status]
+    if failed_codes:
+        reason_code = failed_codes[0]
+    elif att.parse_status == "unrecognized":
+        reason_code = "UNSUPPORTED_FORMAT"
+    elif att.parse_status == "partial":
+        reason_code = "PARTIAL_UNVERIFIED"
+    else:
+        reason_code = att.parse_status.upper()
+    return {
+        "attachment_id": str(att.id),
+        "order_id": str(order.id),
+        "order_number": crypto.decrypt_text(order.order_number_enc) if order.order_number_enc else None,
+        "declared_date": order.declared_at.astimezone(_SHANGHAI).date() if order.declared_at else None,
+        "payment_status": order.payment_status,
+        "file_name": crypto.decrypt_text(att.file_name_enc) if att.file_name_enc else None,
+        "parse_status": att.parse_status,
+        "reason_code": reason_code,
+        "recognized_count": recognized_count,
+    }
+
+
+def list_attachments(db: Session, template_id: UUID, *, status_filter: str = "open", offset: int = 0, limit: int = 50) -> dict:
+    template = db.get(InvoiceOATemplate, template_id)
+    if template is None:
+        raise NotFoundError("OA_TEMPLATE_NOT_FOUND", "流程来源不存在")
+    q = (select(InvoiceOAAttachment, InvoiceOAOrder)
+         .join(InvoiceOAOrder, InvoiceOAOrder.id == InvoiceOAAttachment.order_id)
+         .where(InvoiceOAOrder.template_id == template_id))
+    if status_filter == "resolved":
+        q = q.where(InvoiceOAAttachment.parse_status == "manual_ignored")
+    else:
+        q = q.where(InvoiceOAAttachment.parse_status.notin_(_RESOLVED_ATT))
+    total = db.scalar(select(func.count()).select_from(q.subquery())) or 0
+    rows = db.execute(q.order_by(InvoiceOAOrder.declared_at.desc().nullslast(), InvoiceOAAttachment.id)
+                      .offset(offset).limit(limit)).all()
+    return {
+        "total": total,
+        "items": [_attachment_item(db, att, order) for att, order in rows],
+    }
+
+
+def ignore_attachment(db: Session, attachment_id: UUID, user_id: UUID, reason: str) -> dict:
+    from app.invoice_oa.sync import clear_resolved_gap
+
+    db.execute(text("SELECT pg_advisory_xact_lock(1936289908, 3902)"))
+    att = db.scalar(select(InvoiceOAAttachment).where(InvoiceOAAttachment.id == attachment_id).with_for_update())
+    if att is None:
+        raise NotFoundError("OA_ATTACHMENT_NOT_FOUND", "附件记录不存在")
+    order = db.get(InvoiceOAOrder, att.order_id)
+    if order is None:
+        raise NotFoundError("OA_ATTACHMENT_NOT_FOUND", "附件对应报销单不存在")
+    att.parse_status = "manual_ignored"
+    db.flush()
+    gap_cleared = clear_resolved_gap(db, order.template_id)
+    audit.record(db, "invoice_oa_attachment_ignored", user_id=user_id, target_type="invoice_oa_attachment",
+                 target_id=str(att.id), detail={"reason": reason, "gap_cleared": gap_cleared})
+    item = _attachment_item(db, att, order)
+    db.commit()
+    return {"item": item, "gap_cleared": gap_cleared, "sync": admin_view(db)}
+
+
+def reparse_attachment_action(db: Session, attachment_id: UUID, user_id: UUID, *, client_factory=None) -> dict:
+    from app.invoice_oa.sync import reparse_attachment
+
+    att, gap_cleared = reparse_attachment(db, attachment_id, client_factory=client_factory)
+    order = db.get(InvoiceOAOrder, att.order_id)
+    audit.record(db, "invoice_oa_attachment_reparse", user_id=user_id, target_type="invoice_oa_attachment",
+                 target_id=str(att.id), detail={"parse_status": att.parse_status, "gap_cleared": gap_cleared})
+    item = _attachment_item(db, att, order)
+    db.commit()
+    return {"item": item, "gap_cleared": gap_cleared, "sync": admin_view(db)}
+
+
 def folder_coverage(db: Session) -> dict:
-    from app.invoice_folder.service import coverage
+    from app.invoice_folder.service import company_coverages
 
     rows = _rows(db, enabled_only=True)
     counts = _open_attachment_counts(db, [t.id for t, _, _ in rows])
     states = [s for _, _, s in rows if s]
-    summary = coverage(db)
-    full = len({template.company for template, _, _ in rows}) >= 2 and len(states) == len(rows)
+    summary = company_coverages(db)
+    companies = summary["companies"]
+    full = bool(companies) and len(states) == len(rows)
     start, end = summary["covered_from"], summary["covered_to"]
     if not full or start is None or end is None or start > end:
         start = end = None
-    # 对两家共同覆盖而言应取较早的最近成功值，而不是某个模板的最新重试时间。
     last = min(s.last_success_at for s in states) if full and all(s.last_success_at for s in states) else None
     allowed = live_allowed(db)
-    return {"live_allowed": allowed, "ready": bool(allowed and full and start and last and summary["complete"]
-                                                  and all(not s.paused and s.history_start for s in states)),
-            "covered_from": start, "covered_to": end, "last_success_at": last,
-            "failure_count": sum(len(s.failures or []) for s in states) + sum(counts.values())}
+    return {
+        "live_allowed": allowed,
+        "ready": bool(allowed and full and start and last and summary["complete"]
+                      and all(not s.paused and s.history_start for s in states)),
+        "covered_from": start,
+        "covered_to": end,
+        "last_success_at": last,
+        "failure_count": sum(len(s.failures or []) for s in states) + sum(counts.values()),
+        "company_count": len(companies),
+        "companies": companies,
+    }

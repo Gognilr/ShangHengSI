@@ -1191,6 +1191,7 @@ class InvoiceOAConnection(Base):
     __tablename__ = "invoice_oa_connections"
 
     id: Mapped[uuid.UUID] = uuid_pk()
+    name: Mapped[Optional[str]] = mapped_column(String(128))
     base_url: Mapped[str] = mapped_column(Text)
     adapter: Mapped[str] = mapped_column(String(40), server_default="seeyon")
     rest_username: Mapped[str] = mapped_column(String(128))
@@ -1211,6 +1212,7 @@ class InvoiceOATemplate(Base):
     connection_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("invoice_oa_connections.id"))
     template_code: Mapped[str] = mapped_column(Text)
     company: Mapped[str] = mapped_column(String(128))
+    flow_name: Mapped[Optional[str]] = mapped_column(String(128))
     field_map: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
     enabled: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
 
@@ -1323,6 +1325,10 @@ class InvoiceSyncState(Base):
             "AND ocr_start_hour <> ocr_end_hour)",
             name="ocr_window_valid",
         ),
+        CheckConstraint(
+            "history_end IS NULL OR history_start IS NULL OR history_end >= history_start",
+            name="history_range_valid",
+        ),
     )
 
     template_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("invoice_oa_templates.id"), primary_key=True)
@@ -1333,6 +1339,7 @@ class InvoiceSyncState(Base):
     next_retry_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
     unpaid_cursor: Mapped[Optional[str]] = mapped_column(Text)
     history_start: Mapped[Optional[date]] = mapped_column(Date)
+    history_end: Mapped[Optional[date]] = mapped_column(Date)
     paused: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
     last_success_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
     last_incremental_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)

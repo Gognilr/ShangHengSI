@@ -7,11 +7,26 @@ export interface Coverage {
   last_success_at: string | null
   failure_count: number
 }
+export interface CompanyCoverageItem {
+  company: string
+  covered_from: string | null
+  covered_to: string | null
+  complete: boolean
+  failure_count: number
+  unresolved_attachments: number
+  flow_count: number
+  archived_count: number
+  gap_between_flows: boolean
+  last_success_at: string | null
+}
 export interface FolderCoverage extends Coverage {
   live_allowed: boolean
   ready: boolean
+  company_count?: number
+  companies?: CompanyCoverageItem[]
 }
-type SyncMode = 'history' | 'incremental' | 'paid' | 'unpaid'
+export type SyncMode = 'history' | 'incremental' | 'paid' | 'unpaid'
+export type SyncIssueReason = 'authorization' | 'ocr' | 'mapping' | 'network' | 'download' | 'parse' | 'retry'
 interface WindowRange { start: string; end: string }
 interface WindowReceipt extends WindowRange { returned: number; at: string; review: boolean }
 interface WindowSlice extends WindowRange { processed: number; total: number }
@@ -28,28 +43,69 @@ export interface SyncTemplate extends Coverage {
   invoice_count: number
   unresolved_attachments: number
   tasks: { mode: SyncMode; status: 'running' | 'queued' | 'stale' }[]
-  issues: { mode: SyncMode; reason: 'authorization' | 'ocr' | 'mapping' | 'retry' }[]
+  issues: { mode: SyncMode; reason: SyncIssueReason; attempts?: number }[]
   template_id: string
+  connection_id?: string
+  connection_name?: string
+  template_code?: string
   company: string
+  flow_name?: string
   enabled: boolean
   paused: boolean
   history_start: string | null
+  history_end: string | null
+  archived?: boolean
   next_retry_at: string | null
   ocr_start_hour: number | null
   ocr_end_hour: number | null
 }
-export interface SyncView { today: string; live_allowed: boolean; revision: string; blocked_reason: string | null; templates: SyncTemplate[] }
+export interface SyncView {
+  today: string
+  live_allowed: boolean
+  revision: string
+  blocked_reason: string | null
+  templates: SyncTemplate[]
+  companies?: CompanyCoverageItem[]
+}
 export interface SyncPolicy {
   revision?: string
   history_start?: string
+  history_end?: string | null
   paused?: boolean
   ocr_start_hour?: number | null
   ocr_end_hour?: number | null
+}
+export interface OaAttachmentIssue {
+  attachment_id: string
+  order_id: string
+  order_number: string | null
+  declared_date: string | null
+  payment_status: string
+  file_name: string | null
+  parse_status: string
+  reason_code: string
+  recognized_count: number
+}
+export interface OaAttachmentPage {
+  total: number
+  items: OaAttachmentIssue[]
+}
+export interface OaAttachmentActionResult {
+  item: OaAttachmentIssue
+  gap_cleared: boolean
+  sync: SyncView
 }
 const admin = '/admin/invoice-oa/sync'
 export const invoiceSync = {
   status: () => http.get<SyncView>(admin),
   switchSync: (enabled: boolean, revision: string) => http.put<SyncView>(admin + '/switch', { enabled, revision, confirmed: true }),
   update: (templateId: string, changes: SyncPolicy) => http.put<SyncView>(admin + '/' + encodeURIComponent(templateId), changes),
+  retry: (templateId: string) => http.post<SyncView>(admin + '/' + encodeURIComponent(templateId) + '/retry'),
+  attachments: (templateId: string, status: 'open' | 'resolved' = 'open', offset = 0, limit = 50) =>
+    http.get<OaAttachmentPage>(admin + '/' + encodeURIComponent(templateId) + '/attachments', { status, offset, limit }),
+  reparseAttachment: (attachmentId: string) =>
+    http.post<OaAttachmentActionResult>(admin + '/attachments/' + encodeURIComponent(attachmentId) + '/reparse'),
+  ignoreAttachment: (attachmentId: string, reason: 'non_invoice' | 'verified_manually' | 'unreadable' = 'non_invoice') =>
+    http.post<OaAttachmentActionResult>(admin + '/attachments/' + encodeURIComponent(attachmentId) + '/ignore', { reason }),
   coverage: () => http.get<FolderCoverage>('/invoice-folder/coverage'),
 }

@@ -61,7 +61,7 @@ class MappedForm:
     declared_at: datetime | None
     payment_status: Literal["paid", "unconfirmed", "unknown"]
     paid_at: datetime | None
-    attachment_ref: str
+    attachment_ref: str | None
     declared_day_only: bool = False
     paid_day_only: bool = False
 
@@ -166,19 +166,33 @@ def map_form(detail: dict, field_map: dict | None = None, *, paid_values=DEFAULT
     if type(number) not in (str, int) or not str(number).strip() or len(str(number)) > 128:
         raise MappingError("OA_ORDER_NUMBER_INVALID")
     ref = picked["attachment_ref"].get("value")  # 绝不以显示文件名、附件公共数组或 displayValue 猜关联 ID
-    if ref is None or ref == "":
-        raise MappingError("OA_ATTACHMENT_REF_EMPTY")
+    attachment_ref = None if (ref is None or ref == "") else _id(ref)
     declared, declared_day = _date(_value(picked.get("declared_at", {})))
     paid, paid_day = _date(_value(picked.get("paid_at", {})))
     return MappedForm(
         str(number).strip(), declared,
         _payment(picked["payment_status"], paid_values, unconfirmed_values),
-        paid, _id(ref), declared_day, paid_day,
+        paid, attachment_ref, declared_day, paid_day,
     )
 
 
-def match_attachments(rows: list, flow_id: str, attachment_ref: str) -> tuple[AttachmentRef, ...]:
-    """空集合表示“未验证”；只取指定控件，若附带流程归属还须与请求的流程一致。"""
+def _sanitize_filename(raw, file_id: str) -> str:
+    """净化 OA 原始文件名仅用于提取扩展名与管理员展示；下载只用 file_id，绝不落盘。"""
+    if not isinstance(raw, str):
+        return f"file_{file_id}"
+    cleaned = "".join(" " if ch in "\r\n\t" else ch for ch in raw)
+    cleaned = "".join(ch for ch in cleaned if ch.isprintable())
+    cleaned = cleaned.replace("/", "_").replace("\\", "_").strip()
+    if len(cleaned) > 200:
+        stem, dot, tail = cleaned.rpartition(".")
+        cleaned = (stem[: 199 - len(tail)] + "." + tail) if dot and 0 < len(tail) <= 16 else cleaned[:200]
+    return cleaned or f"file_{file_id}"
+
+
+def match_attachments(rows: list, flow_id: str, attachment_ref: str | None) -> tuple[AttachmentRef, ...]:
+    """空集合表示无匹配附件；只取指定控件，若附带流程归属还须与请求的流程一致。"""
+    if not attachment_ref:
+        return ()
     flow, ref = _id(flow_id), _id(attachment_ref)
     if not isinstance(rows, list):
         raise MappingError("OA_ATTACHMENTS_INVALID")
@@ -194,19 +208,19 @@ def match_attachments(rows: list, flow_id: str, attachment_ref: str) -> tuple[At
         if row.get("reference") not in (None, "") and _id(row["reference"]) != flow:
             raise MappingError("OA_ATTACHMENT_FLOW_MISMATCH")
         file_id = _id(row.get("fileUrl"))  # id 是附件记录 ID，不能作为下载 ID
-        name = row.get("filename")
-        if (not isinstance(name, str) or not name or not name.isprintable() or len(name) > 255
-                or "/" in name or "\\" in name):
-            raise MappingError("OA_ATTACHMENT_NAME_INVALID")
-        ext = row.get("extension") or name.rpartition(".")[2]
-        if not isinstance(ext, str) or not re.fullmatch(r"[A-Za-z0-9]{1,16}", ext.lstrip(".")):
-            raise MappingError("OA_ATTACHMENT_EXTENSION_INVALID")
+        name = _sanitize_filename(row.get("filename"), file_id)
+        raw_ext = row.get("extension")
+        ext_candidate = raw_ext if isinstance(raw_ext, str) and raw_ext.strip() else (
+            name.rpartition(".")[2] if "." in name else ""
+        )
+        ext_clean = ext_candidate.strip().lstrip(".").lower()
+        ext = ext_clean if re.fullmatch(r"[a-z0-9]{1,16}", ext_clean) else ""
         size = row.get("size")
         if size is not None:
             if type(size) not in (int, str) or not re.fullmatch(r"[0-9]{1,20}", str(size)):
                 raise MappingError("OA_ATTACHMENT_SIZE_INVALID")
             size = int(size)
-        item = AttachmentRef(file_id, name, ext.lstrip(".").lower(), size)
+        item = AttachmentRef(file_id, name, ext, size)
         if file_id in matched and matched[file_id] != item:
             raise MappingError("OA_ATTACHMENT_CONFLICT")
         matched[file_id] = item

@@ -1,4 +1,4 @@
-"""只收已匹配电子发票控件的引用；原件只经内存。同步器负责游标、事务与退避。"""
+"""只收已匹配电子发票控件的引用；原件只经内存（含 ZIP 内存展开）。同步器负责游标、事务与退避。"""
 import hashlib
 import logging
 import multiprocessing
@@ -8,8 +8,13 @@ from sqlalchemy import select
 
 from app.db.models import InvoiceOAAttachment
 from app.invoice import intake, recognize
-from app.invoice_folder import service
+from app.invoice_folder import archives, service
+from app.invoice_folder.schemas import MAX_BYTES
 from app.invoice_oa.client import OAError
+from app.security import crypto
+from app.security.errors import AppError
+
+_TERMINAL = {"recognized", "ignored", "manual_ignored", "unrecognized", "partial"}
 
 
 class AttachmentRetry(Exception):
@@ -61,7 +66,7 @@ def _text_pdf(data):
         child.close()
 
 
-def _recognize(db, ext, data, allow_ocr):
+def _recognize(db, ext, data, allow_ocr, ocr_budget=service.MAX_OCR_PAGES):
     if ext in ("xml", "ofd"):
         return service._parse(ext, data, 0, oa_direct=True)
     if ext == "pdf":
@@ -74,11 +79,51 @@ def _recognize(db, ext, data, allow_ocr):
     with worker.low_priority_ocr_slot(db) as acquired:
         if not acquired:
             raise AttachmentRetry("ocr_deferred")
-        result = service._parse(ext, data, service.MAX_OCR_PAGES, oa_direct=True,
+        result = service._parse(ext, data, ocr_budget, oa_direct=True,
                                 continue_ocr=lambda: not worker.primary_ocr_pending(db))
     if any(reason == recognize.MSG_OCR_DEFERRED for _, reason in result.failures):
         raise AttachmentRetry("ocr_deferred")
     return result
+
+
+def _strip_multi_invoice_pages(result: recognize.FileResult) -> recognize.FileResult:
+    # 一页多票即使能够分组也不当作已确认；同文件的其他完整页仍可收录。
+    counts = Counter(ref.page for inv in result.invoices for ref in inv.sources if ref.page is not None)
+    multiple = {p for p, n in counts.items() if n > 1}
+    if multiple:
+        result.invoices = [inv for inv in result.invoices if not any(ref.page in multiple for ref in inv.sources)]
+        result.failures.extend((p, recognize.MSG_MULTI) for p in sorted(multiple))
+    return result
+
+
+def _recognize_zip(db, data: bytes, allow_ocr: bool) -> tuple[recognize.FileResult | None, str | None]:
+    """安全在内存展开 OA ZIP 附件并逐项识别，合并去重；无法解压时返回明确失败原因。"""
+    try:
+        members = archives.expand_oa_zip(data)
+    except AppError:
+        return None, "ARCHIVE_INVALID"
+    combined_invoices = []
+    combined_failures = []
+    budget = service.MAX_OCR_PAGES
+    saw_non_invoice = False
+    for idx, (member_ext, body) in enumerate(members, start=1):
+        sub_ext = intake.EXTS.get(member_ext.lower().lstrip("."))
+        if not sub_ext or sub_ext == "zip":
+            combined_failures.append((idx, "UNSUPPORTED_FORMAT"))
+            continue
+        res = _recognize(db, sub_ext, body, allow_ocr, ocr_budget=budget)
+        budget = max(0, budget - res.ocr_pages)
+        if any(reason == "PARSE_ERROR" for _, reason in res.failures):
+            raise AttachmentRetry("parse_failed")
+        res = _strip_multi_invoice_pages(res)
+        if not res.invoices and res.failures and all(reason == recognize.MSG_NON_INVOICE for _, reason in res.failures):
+            saw_non_invoice = True
+            continue
+        combined_invoices.extend(res.invoices)
+        combined_failures.extend((idx, reason) for _, reason in res.failures)
+    if not combined_invoices and not combined_failures and saw_non_invoice:
+        return recognize.FileResult(failures=[(None, recognize.MSG_NON_INVOICE)]), None
+    return recognize.FileResult(invoices=combined_invoices, failures=combined_failures), None
 
 
 def process_attachment(db, client, order, matched_ref, *, allow_ocr=True):
@@ -89,11 +134,17 @@ def process_attachment(db, client, order, matched_ref, *, allow_ocr=True):
         attachment = InvoiceOAAttachment(order_id=order.id, file_id=matched_ref.file_id, parse_status="pending")
         db.add(attachment)
         db.flush()
-    if attachment.parse_status in {"recognized", "ignored", "unrecognized", "partial"}:
+    if matched_ref.filename and attachment.file_name_enc is None:
+        attachment.file_name_enc = crypto.encrypt_text(matched_ref.filename)
+    if attachment.parse_status in _TERMINAL:
         return attachment.parse_status
-    ext = intake.EXTS.get(matched_ref.extension.lower().lstrip("."))
-    if ext is None or ext == "zip" or (matched_ref.size is not None and matched_ref.size > intake.MAX_FILE_BYTES):
-        attachment.parse_status = "unrecognized"
+    ext = intake.EXTS.get(matched_ref.extension.lower().lstrip(".")) if matched_ref.extension else None
+    max_bytes = MAX_BYTES if ext == "zip" else intake.MAX_FILE_BYTES
+    if ext is None:
+        service.record_oa_attachment_failure(db, attachment, "UNSUPPORTED_FORMAT")
+        return attachment.parse_status
+    if matched_ref.size is not None and matched_ref.size > max_bytes:
+        service.record_oa_attachment_failure(db, attachment, "FILE_TOO_LARGE")
         return attachment.parse_status
     try:
         data = client.download(matched_ref.file_id, ext, expected_size=matched_ref.size)
@@ -101,18 +152,23 @@ def process_attachment(db, client, order, matched_ref, *, allow_ocr=True):
         # 凭据/授权拒绝需管理员处理，不伪装成下载故障进入自动退避。
         if exc.code in {"unauthorized", "forbidden", "permission_2248", "binding", "credentials"}:
             raise
+        if exc.code == "format":
+            service.record_oa_attachment_failure(db, attachment, "ARCHIVE_INVALID" if ext == "zip" else "UNSUPPORTED_FORMAT")
+            return attachment.parse_status
         raise AttachmentRetry("download_failed") from None
-    result = _recognize(db, ext, data, allow_ocr)
-    if any(reason == "PARSE_ERROR" for _, reason in result.failures):
-        raise AttachmentRetry("parse_failed")
-    # 一页多票即使能够分组也不当作已确认；同文件的其他完整页仍可收录。
-    counts = Counter(ref.page for inv in result.invoices for ref in inv.sources if ref.page is not None)
-    multiple = {p for p, n in counts.items() if n > 1}
-    if multiple:
-        result.invoices = [inv for inv in result.invoices if not any(ref.page in multiple for ref in inv.sources)]
-        result.failures.extend((p, recognize.MSG_MULTI) for p in sorted(multiple))
+    digest = hashlib.sha256(data).hexdigest()
+    if ext == "zip":
+        result, zip_err = _recognize_zip(db, data, allow_ocr)
+        if zip_err is not None or result is None:
+            service.record_oa_attachment_failure(db, attachment, zip_err or "ARCHIVE_INVALID", digest=digest)
+            return attachment.parse_status
+    else:
+        result = _recognize(db, ext, data, allow_ocr)
+        if any(reason == "PARSE_ERROR" for _, reason in result.failures):
+            raise AttachmentRetry("parse_failed")
+        result = _strip_multi_invoice_pages(result)
     if not result.invoices and result.failures and all(reason == recognize.MSG_NON_INVOICE for _, reason in result.failures):
-        attachment.file_sha256 = hashlib.sha256(data).hexdigest()
+        attachment.file_sha256 = digest
         attachment.parse_status = "ignored"
     else:
         service.ingest_oa_attachment(db, attachment, ext, data, result=result)
