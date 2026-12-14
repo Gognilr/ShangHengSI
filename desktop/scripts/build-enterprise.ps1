@@ -35,6 +35,21 @@ if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'Desktop source must match HEAD' }
 $version = (Get-Content -Raw -Encoding UTF8 -LiteralPath "$desktop\src-tauri\tauri.conf.json" | ConvertFrom-Json).version
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a three-part release version' }
 function Digest([string]$file) { (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() }
+function NsisPatchedDigest([string]$file) {
+  $bytes = [System.IO.File]::ReadAllBytes($file)
+  $latin1 = [System.Text.Encoding]::GetEncoding('iso-8859-1')
+  $text = $latin1.GetString($bytes)
+  $from = '__TAURI_BUNDLE_TYPE_VAR_UNK'
+  $to = '__TAURI_BUNDLE_TYPE_VAR_NSS'
+  $idx = $text.IndexOf($from, [System.StringComparison]::Ordinal)
+  if ($idx -lt 0 -or $text.IndexOf($from, $idx + $from.Length, [System.StringComparison]::Ordinal) -ge 0) {
+    return $null
+  }
+  $patch = [System.Text.Encoding]::ASCII.GetBytes($to)
+  [Array]::Copy($patch, 0, $bytes, $idx, $patch.Length)
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try { ([BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '').ToLowerInvariant() } finally { $sha.Dispose() }
+}
 function Probe([string]$file, [string]$expected, [int]$code) {
   $env:SHANGHENG_VERIFY_ORIGIN = $expected
   $start = [System.Diagnostics.ProcessStartInfo]::new()
@@ -68,12 +83,16 @@ try {
   $setup = @(Get-ChildItem -LiteralPath "$release\bundle\nsis" -Filter '*setup.exe' -File)
   if ($setup.Count -ne 1) { throw 'Expected one fresh NSIS installer' }
   $digest = Digest $setup[0].FullName
-  $payload = Digest "$release\shangheng-si-desktop.exe"
+  $releaseExe = "$release\shangheng-si-desktop.exe"
+  $expectedDigests = @((Digest $releaseExe))
+  $patchedDigest = NsisPatchedDigest $releaseExe
+  if ($patchedDigest) { $expectedDigests += $patchedDigest }
   $extract = Join-Path $out 'verify'
   & $zip x $setup[0].FullName '-r' '*.exe' "-o$extract" '-y' | Out-Null
   if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect NSIS payload' }
-  $found = @(Get-ChildItem -Recurse -LiteralPath $extract -Filter '*.exe' -File | Where-Object { (Digest $_.FullName) -eq $payload })
+  $found = @(Get-ChildItem -Recurse -LiteralPath $extract -Filter '*.exe' -File | Where-Object { $expectedDigests -contains (Digest $_.FullName) })
   if ($found.Count -ne 1) { throw 'NSIS executable does not match the release build' }
+  $payload = Digest $found[0].FullName
   Probe $found[0].FullName 'http://invalid.invalid' 42
   Probe $found[0].FullName $origin 0
   $name = "ShanghengSI-$version-x64-setup.exe"
