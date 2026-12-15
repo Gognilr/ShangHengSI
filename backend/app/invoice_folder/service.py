@@ -394,7 +394,6 @@ def _record(db, obs, classified, scope, saved_keys: list[str] | None = None):
     for norm, inv in valid:
         identity = _identity(db, norm, inv)
         src, fresh = _source(db, obs, identity, "", "recognized")
-        _attach_local_original(src, obs, saved_keys)
         if obs.meta is not None and src.local_facts_enc is None:
             # 全域首录票面可能来自其他人；列表只读此观察自身的关键摘要供本人辨识。
             src.local_facts_enc = crypto.encrypt_text(json.dumps({
@@ -408,6 +407,9 @@ def _record(db, obs, classified, scope, saved_keys: list[str] | None = None):
                 "item_text": inv.item_text or None,
             }, ensure_ascii=False))
         status, reason, events, new_ids = _analyze(db, identity, src, obs, fresh, _covered(scope, inv.date))
+        # 仅在命中风险时留存本地原件，普通已识别记录不占磁盘（已关联 OA 时自动回源预览）
+        if status == "risk" or events:
+            _attach_local_original(src, obs, saved_keys)
         out.append({"source_id": str(src.id), "status": status, "reason": reason, "recognized": True,
                     "new_event_ids": new_ids,
                     "events": [_event_view(db, e, audit=False) for e in events]})

@@ -170,9 +170,7 @@ def test_native_formats_multi_invoice_and_fail_closed(actor, db_sessionmaker, fi
         assert db.scalar(select(func.count()).select_from(InvoiceSource).where(InvoiceSource.identity_id.is_(None))) == 1
         assert db.scalar(select(func.count()).select_from(LlmCall)) == 0
     assert [p.name for p in old_mem.iterdir()] == ["legacy"] and (old_mem / "legacy").read_bytes() == b"unchanged"
-    # 3.2612.4 热修复起：可预览的本地 PDF/图片原件以主密钥加密留存，XML/OFD 不落盘
-    stored = [p for p in files_dir.rglob("*") if p.is_file()]
-    assert len(stored) == 1 and stored[0].read_bytes()[:4] != b"%PDF"
+    assert not any(p.is_file() for p in files_dir.rglob("*"))
     # 声明哈希不符和批数超限都是整次拒绝，不能留下部分收录结果。
     assert 400 <= _post(clerk, files[:1], claimed_hash="0" * 64).status_code < 500
     assert 400 <= _post(clerk, [("small.xml", red)] * 9).status_code < 500

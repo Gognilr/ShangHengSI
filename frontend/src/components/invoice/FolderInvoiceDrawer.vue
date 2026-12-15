@@ -168,7 +168,11 @@ async function remove() {
             </div>
             <el-button size="small" type="primary" plain @click="previewOpen = true">预览原件</el-button>
           </div>
-          <p v-else class="meta">历史旧记录未留存原件，新收录的 PDF / 图片文件均支持在线预览。</p>
+          <p v-else class="meta">
+            {{ isParseFailed
+              ? '历史旧记录未留存原件，新收录的识别异常 PDF / 图片文件均支持在线预览。'
+              : '普通已识别记录不占用服务器存储；命中风险或识别异常时自动加密留存原件，已关联 OA 报销单时自动回源预览 OA 附件。' }}
+          </p>
         </section>
 
         <section class="block">

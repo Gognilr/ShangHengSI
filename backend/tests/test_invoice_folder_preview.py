@@ -64,6 +64,13 @@ def test_local_source_encrypted_preview_and_delete_cleanup(actor, files_dir, db_
     assert deleted.status_code == 200 and deleted.json()["deleted"] is True
     assert not Path(enc_path).exists()
 
+    # 普通已识别且无风险的 PDF 不落盘占用磁盘空间
+    clean_rows = _items(_post(clerk, [("clean.pdf", _two_invoices_pdf())]))
+    assert len(clean_rows) == 2 and all(r["recognized"] and not r["events"] for r in clean_rows)
+    assert not any(p.is_file() for p in files_dir.rglob("*"))
+    clean_detail = clerk[0].get(f"{URL}/ledger/{clean_rows[0]['source_id']}").json()
+    assert clean_detail["preview_available"] is False and clean_detail["preview_source"] is None
+
 
 def test_risk_event_chronological_orders_local_sources_and_preview(actor, templates, files_dir, db_sessionmaker):
     clerk = actor("risk_owner", "use.invoice_folder")
