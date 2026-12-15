@@ -23,6 +23,13 @@ http://{$SITE_ADDRESS:localhost} {
 	handle /cert/* {
 		respond "页面不存在" 404
 	}
+	# 致远 OA 内网 CIP 回调直通（不走自签 HTTPS 跳转，由服务端独立密钥校验）
+	handle /api/v1/invoice-oa/webhook/flow {
+		request_body {
+			max_size 64KB
+		}
+		reverse_proxy app:8000
+	}
 	handle {
 		redir https://{$SITE_ADDRESS:localhost}:{$HTTPS_PORT:443}{uri} 308
 	}

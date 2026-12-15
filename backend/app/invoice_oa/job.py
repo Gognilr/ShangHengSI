@@ -38,6 +38,9 @@ def enqueue_due(db):
 @job_handler(JOB)
 def handle(db, payload):
     tid = uuid.UUID(str(payload["template_id"]))
+    if payload.get("mode") == "webhook":
+        sync.sync_single_flow(db, tid, str(payload["flow_id"]), action=str(payload.get("action", "start")))
+        return
     sync.run_template(db, tid, kind=payload.get("mode", "auto"))
 
 

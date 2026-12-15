@@ -8,8 +8,10 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import delete, or_, select, text
 
 from app.db.models import (
-    InvoiceOAConnection, InvoiceOATemplate, InvoiceOAOrder, InvoiceOAAttachment, InvoiceSource, InvoiceSyncState,
+    InvoiceOAConnection, InvoiceOATemplate, InvoiceOAOrder, InvoiceOAAttachment,
+    InvoiceOrderLink, InvoiceRiskEvent, InvoiceSource, InvoiceSyncState,
 )
+from app.audit import service as audit
 from app.invoice_folder.service import refresh_oa_order
 from app.invoice_oa import approval, mapper, state
 from app.invoice_oa.attachments import AttachmentRetry, process_attachment
@@ -180,11 +182,16 @@ def clear_resolved_gap(db, template_id: uuid.UUID) -> bool:
     return True
 
 
-def _apply_order(db, client, template, flow_id, budget, allow_ocr, *, recheck=False):
+def _apply_order(db, client, template, flow_id, budget, allow_ocr, *, recheck=False, allow_in_progress=False):
     labels, paid, unpaid = template_rules(template)
     form = mapper.map_form(client.detail(flow_id), labels, paid_values=paid, unconfirmed_values=unpaid)
-    if form.payment_status == "unknown":
-        raise OAError("payment_unknown")
+    payment_status = form.payment_status
+    if payment_status == "unknown":
+        if allow_in_progress:
+            # 刚发起/审批中的在途报销单尚未填写支付情况，统一记为待支付参与查重。
+            payment_status = "unconfirmed"
+        else:
+            raise OAError("payment_unknown")
     row = db.scalar(select(InvoiceOAOrder).where(InvoiceOAOrder.template_id == template.id,
                                                  InvoiceOAOrder.flow_id == flow_id))
     if row is None:
@@ -192,7 +199,7 @@ def _apply_order(db, client, template, flow_id, budget, allow_ocr, *, recheck=Fa
         db.add(row)
     if not row.order_number_enc or crypto.decrypt_text(row.order_number_enc) != form.order_number:
         row.order_number_enc = crypto.encrypt_text(form.order_number)
-    row.payment_status = form.payment_status
+    row.payment_status = payment_status
     row.declared_at, row.declared_day_only = form.declared_at, form.declared_day_only
     row.paid_at, row.paid_day_only = form.paid_at, form.paid_day_only
     db.flush()
@@ -463,3 +470,64 @@ def reparse_attachment(db, attachment_id: uuid.UUID, *, client_factory=None) -> 
         raise AppError(502, "OA_REPARSE_" + str(exc.code).upper(), "重新读取或识别 OA 附件未完成，请稍后重试") from None
     gap_cleared = clear_resolved_gap(db, template.id)
     return attachment, gap_cleared
+
+
+def sync_single_flow(db, template_id: uuid.UUID, flow_id: str, *, action: str = "start",
+                     client_factory=None) -> dict:
+    """响应致远 CIP Webhook：单条在途报销单即时拉取入库，或撤销/终止时释放发票占用。"""
+    if not db.scalar(text("SELECT pg_try_advisory_xact_lock(1936289908, 3903)")) or not db.scalar(
+            text("SELECT pg_try_advisory_xact_lock_shared(1936289908, 3902)")):
+        db.rollback()
+        return _result("deferred", "busy", "webhook")
+    if not approval.live_allowed(db):
+        db.rollback()
+        return _result("skipped", "disabled", "webhook")
+    template = db.get(InvoiceOATemplate, template_id)
+    conn = db.get(InvoiceOAConnection, template.connection_id) if template else None
+    if not (template and conn and template.enabled and conn.enabled and conn.rest_password_enc):
+        db.rollback()
+        return _result("skipped", "template_disabled", "webhook")
+
+    if action == "cancel":
+        order = db.scalar(select(InvoiceOAOrder).where(
+            InvoiceOAOrder.template_id == template.id, InvoiceOAOrder.flow_id == flow_id))
+        if order is None:
+            db.commit()
+            return _result("done", "not_found", "webhook")
+        oid_str = str(order.id)
+        att_ids = db.scalars(select(InvoiceOAAttachment.id).where(InvoiceOAAttachment.order_id == order.id)).all()
+        db.execute(delete(InvoiceOrderLink).where(InvoiceOrderLink.order_id == order.id))
+        if att_ids:
+            db.execute(delete(InvoiceSource).where(InvoiceSource.attachment_id.in_(att_ids)))
+            db.execute(delete(InvoiceOAAttachment).where(InvoiceOAAttachment.id.in_(att_ids)))
+        # 清理仅涉及该作废单据的未核销告警；涉及其他有效报销单的告警保留。
+        for ev in db.scalars(select(InvoiceRiskEvent).where(InvoiceRiskEvent.status == "open")).all():
+            if oid_str in (ev.order_ids or []):
+                remaining = [x for x in ev.order_ids if x != oid_str]
+                if not remaining:
+                    db.delete(ev)
+                else:
+                    ev.order_ids = remaining
+        db.delete(order)
+        audit.record(db, "invoice_oa_flow_cancelled", target_type="invoice_oa_order", target_id=oid_str)
+        db.commit()
+        return _result("done", "cancelled", "webhook")
+
+    base = controlled_base(conn.base_url, allow_http=conn.base_url.startswith("http://"))
+    if base.startswith("http://") and not approval.http_grant(db, conn)[0]:
+        db.rollback()
+        return _result("skipped", "http_not_confirmed", "webhook")
+    password = crypto.decrypt_text(conn.rest_password_enc)
+    try:
+        factory = client_factory or OAClient
+        with factory(base, allow_http=base.startswith("http://")) as raw:
+            client = _ReadSession(raw, conn, password)
+            budget = [32]
+            outcome = _apply_order(db, client, template, flow_id, budget, allow_ocr=True, allow_in_progress=True)
+    except (OAError, mapper.MappingError, AttachmentRetry) as exc:
+        db.rollback()
+        return _result("error", str(getattr(exc, "code", "failed")), "webhook")
+    audit.record(db, "invoice_oa_flow_synced", target_type="invoice_oa_template",
+                 target_id=str(template.id), detail={"outcome": outcome})
+    db.commit()
+    return _result("done", outcome, "webhook")

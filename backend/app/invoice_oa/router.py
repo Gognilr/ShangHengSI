@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.db.models import User
 from app.db.session import get_db
 from app.invoice_oa import config_service as service
-from app.invoice_oa import state
+from app.invoice_oa import state, webhook
 from app.security.permissions import require
 
 router = APIRouter(prefix="/admin/invoice-oa")
@@ -187,3 +187,21 @@ def sync_manual_entries(attachment_id: UUID, body: state.ManualEntriesRequest, r
                         user: User = Depends(_oa), db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
     return state.manual_record_attachment(db, attachment_id, user.id, body)
+
+
+@router.get("/webhook")
+def webhook_info(response: Response, user: User = Depends(_oa), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "path": "/api/v1/invoice-oa/webhook/flow",
+        "token": webhook.get_or_create_secret(db, user.id),
+    }
+
+
+@router.post("/webhook/rotate")
+def webhook_rotate(response: Response, user: User = Depends(_oa), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "path": "/api/v1/invoice-oa/webhook/flow",
+        "token": webhook.rotate_secret(db, user.id),
+    }

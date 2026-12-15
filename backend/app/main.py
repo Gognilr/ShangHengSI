@@ -32,6 +32,7 @@ from app.bid.router import router as bid_router
 from app.invoice.router import router as invoice_router
 from app.invoice_folder.router import router as invoice_folder_router
 from app.invoice_oa.router import router as invoice_oa_router
+from app.invoice_oa.webhook import webhook_router as invoice_oa_webhook_router
 
 API_PREFIX = "/api/v1"
 
@@ -111,6 +112,7 @@ def create_app() -> FastAPI:
     )
     register_error_handlers(app)
     app.include_router(build_api_router())
+    app.include_router(invoice_oa_webhook_router)
     return app
 
 

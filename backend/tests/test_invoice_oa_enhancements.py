@@ -664,3 +664,103 @@ def test_ocr_auto_rotates_sideways_scanned_invoice(monkeypatch):
     assert inv.number == "1411602117"
     assert inv.total == Decimal("60.00")
     assert inv.date == "2026-09-16"
+
+
+def test_foreign_hotel_receipt_auto_recognition():
+    """境外酒店住宿收据（如马来西亚 Hotel Receipt）可自动提取收据号、日期与外币金额。"""
+    from decimal import Decimal
+    from app.invoice import layout
+    from app.invoice.layout import Seg
+    from app.invoice_folder import identity
+
+    segs = [
+        Seg("Example Guest Hotel & Spa Sdn. Bhd.", 40, 20, 320, 40, 0.98),
+        Seg("Receipt", 140, 60, 220, 80, 0.98),
+        Seg("Room : 315", 20, 90, 120, 108, 0.98),
+        Seg("No. : RPT 131330", 220, 90, 360, 108, 0.98),
+        Seg("Folio No. : FN 147043", 20, 115, 160, 132, 0.98),
+        Seg("Date : 23/10/2026 8:57:47 PM", 220, 115, 380, 132, 0.98),
+        Seg("Amount : 645.00 RM", 180, 150, 340, 168, 0.98),
+    ]
+    inv = layout.read_invoice(layout.build_rows(segs), source="photo", low_conf=0.8)
+    assert inv.code == "HOTEL"
+    assert inv.number == "RPT131330"
+    assert inv.date == "2026-10-23"
+    assert inv.total == Decimal("645.00")
+    norm = identity.normalize_invoice(inv)
+    assert norm.kind == "other" and norm.canonical == "other:HOTEL:RPT131330"
+
+
+def test_oa_webhook_sync_in_progress_and_cancel_releases_invoices(actor, db_sessionmaker, monkeypatch):
+    """致远 CIP Webhook 收到在途流程发起后立即拉取入库（空支付状态记为待支付），撤销后释放发票占用。"""
+    from app.db.models import InvoiceOAConnection, InvoiceOAOrder, InvoiceOATemplate, InvoiceOrderLink
+    from app.invoice_oa import approval, sync
+    from app.security import crypto
+
+    monkeypatch.setenv("INVOICE_OA_ALLOWED_BASE_URLS", BASE_1)
+    admin, csrf = actor("oa-webhook-admin", "sys.invoice_oa")
+    headers = {"X-CSRF-Token": csrf}
+
+    # 1. 管理员获取回调密钥，未携带或错误密钥直接 401
+    wh = admin.get("/api/v1/admin/invoice-oa/webhook")
+    assert wh.is_success, wh.text
+    secret = wh.json()["token"]
+    assert admin.post("/api/v1/invoice-oa/webhook/flow", json={"templateCode": "T_WH", "summaryId": "5001"}).status_code == 401
+
+    # 2. 准备已启用连接、模板与同步总开关
+    with db_sessionmaker.begin() as db:
+        approval.switch(db, True, None)
+        conn = InvoiceOAConnection(
+            name="总部OA", base_url=BASE_1, rest_username="r", login_name="u",
+            rest_password_enc=crypto.encrypt_text("pw"), enabled=True,
+        )
+        db.add(conn)
+        db.flush()
+        tpl = InvoiceOATemplate(connection_id=conn.id, template_code="T_WH", company="示例公司", flow_name="费用报销", enabled=True)
+        db.add(tpl)
+        db.flush()
+        tid = tpl.id
+
+    # 3. 推送在途发起事件成功入队
+    resp = admin.post(
+        "/api/v1/invoice-oa/webhook/flow",
+        headers={"X-Webhook-Token": secret},
+        json={"templateCode": "T_WH", "summaryId": "5001", "action": "start"},
+    )
+    assert resp.is_success and resp.json()["queued"] is True
+
+    # 4. 模拟拉取在途单据（支付情况字段为空），应降级为 unconfirmed 并入库关联发票
+    xml_bytes = _xml("26370000000000005001", "188.00")
+    fake = _FakeOA(
+        flows={
+            "5001": {
+                "detail": {
+                    "formContent": {
+                        "values": [
+                            {"displayName": "申报编号", "value": "BX-INPROG-1"},
+                            {"displayName": "申报日期", "value": "2026-12-15"},
+                            {"displayName": "支付情况", "value": ""},
+                            {"displayName": "电子发票附件", "value": "7001"},
+                        ]
+                    }
+                },
+                "attachments": [
+                    {"subReference": "7001", "fileUrl": "8001", "filename": "f1.xml", "extension": "xml", "size": len(xml_bytes)}
+                ],
+            }
+        },
+        files={"8001": xml_bytes},
+    )
+    with db_sessionmaker() as db:
+        res = sync.sync_single_flow(db, tid, "5001", action="start", client_factory=fake.factory)
+        assert res["status"] == "done" and res["code"] == "ok"
+        order = db.scalar(select(InvoiceOAOrder).where(InvoiceOAOrder.flow_id == "5001"))
+        assert order is not None and order.payment_status == "unconfirmed"
+        assert len(db.scalars(select(InvoiceOrderLink).where(InvoiceOrderLink.order_id == order.id)).all()) == 1
+
+    # 5. 模拟撤销事件，自动清理该作废单据并释放发票关联
+    with db_sessionmaker() as db:
+        res2 = sync.sync_single_flow(db, tid, "5001", action="cancel")
+        assert res2["status"] == "done" and res2["code"] == "cancelled"
+        assert db.scalar(select(InvoiceOAOrder).where(InvoiceOAOrder.flow_id == "5001")) is None
+        assert len(db.scalars(select(InvoiceOrderLink)).all()) == 0

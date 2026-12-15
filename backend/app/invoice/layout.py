@@ -377,6 +377,54 @@ def _read_grab_receipt(rows: list[Row], inv: Invoice, confs: dict[str, float]) -
     return True
 
 
+def _read_foreign_hotel_receipt(rows: list[Row], inv: Invoice, confs: dict[str, float]) -> bool:
+    """境外酒店住宿收据/账单（含 Hotel/Folio/Room/Receipt/Tax Invoice，按 Receipt No./No./Folio No. 建档查重）。"""
+    joined = "\n".join(r.norm for r in rows)
+    compact = re.sub(r"\s+", "", joined).upper()
+    has_receipt = any(k in compact for k in ("RECEIPT", "TAXINVOICE", "FOLIO"))
+    has_hotel = any(k in compact for k in ("HOTEL", "RESORT", "INN", "FOLIONO", "ROOM:", "GUEST:"))
+    if not (has_receipt and has_hotel):
+        return False
+    # 优先匹配 Receipt No. / Invoice No. / No. : RPT 131330（支持前缀字母+空格+数字），兜底 Folio No.
+    m_id = (
+        re.search(r"(?:Receipt|Invoice)\s*No\.?\s*:?\s*([A-Za-z]{0,6}\s*[-/]?\s*[A-Za-z0-9]{4,24})", joined, re.IGNORECASE)
+        or re.search(r"(?<![A-Za-z])No\.?\s*:\s*([A-Za-z]{1,6}\s*[-/]?\s*\d{4,16}|\d{5,16})", joined, re.IGNORECASE)
+        or re.search(r"Folio\s*No\.?\s*:?\s*([A-Za-z]{0,6}\s*[-/]?\s*\d{4,16})", joined, re.IGNORECASE)
+    )
+    if not m_id:
+        return False
+    num = re.sub(r"\s+", "", m_id.group(1)).upper()
+    if len(num) < 4:
+        return False
+    inv.kind = "境外住宿收据（Hotel）"
+    inv.code = "HOTEL"
+    inv.number = num
+    confs["code"] = confs["number"] = 1.0
+    m_date = re.search(r"Date\s*:?\s*(\d{1,2})[/-](\d{1,2})[/-](\d{4})", joined, re.IGNORECASE)
+    if m_date:
+        d, m, y = m_date.groups()
+        inv.date = norm_date(y, m, d) or ""
+    elif not inv.date:
+        m_iso = re.search(r"Date\s*:?\s*(\d{4})[/-](\d{1,2})[/-](\d{1,2})", joined, re.IGNORECASE)
+        if m_iso:
+            inv.date = norm_date(*m_iso.groups()) or ""
+    m_amt = (
+        re.search(r"Amount\s*:?\s*(?:RM|MYR|USD|SGD|EUR|GBP|THB)?\s*(\d[\d,]*\.\d{2})\s*(?:RM|MYR|USD|SGD|EUR|GBP|THB)?", joined, re.IGNORECASE)
+        or re.search(r"(?:RM|MYR|USD|SGD|EUR|GBP|THB)\s*(\d[\d,]*\.\d{2})", joined, re.IGNORECASE)
+        or re.search(r"(\d[\d,]*\.\d{2})\s*(?:RM|MYR|USD|SGD|EUR|GBP|THB)", joined, re.IGNORECASE)
+    )
+    if m_amt:
+        val = parse_money(m_amt.group(1))
+        if val is not None:
+            inv.total = inv.amount = val
+            inv.tax = parse_money("0.00")
+    for r in rows[:6]:
+        if re.search(r"(?:hotel|resort|inn|sdn\.?\s*bhd\.?)", r.disp, re.IGNORECASE):
+            inv.seller_name = r.disp.strip()[:80]
+            break
+    return True
+
+
 # ---------------------------------------------------------------- 一张票
 
 def _conf_ok(conf: float, low_conf: float) -> bool:
@@ -499,7 +547,8 @@ def read_invoice(rows: list[Row], *, source: str, low_conf: float) -> Invoice:
     if not inv.number:
         if not _read_fiscal_receipt(rows, inv, confs):
             if not _read_my_evisa_receipt(rows, inv, confs):
-                _read_grab_receipt(rows, inv, confs)
+                if not _read_grab_receipt(rows, inv, confs):
+                    _read_foreign_hotel_receipt(rows, inv, confs)
 
     if source in ("scan", "photo"):
         inv.low = [k for k, c in confs.items() if not _conf_ok(c, low_conf)]
