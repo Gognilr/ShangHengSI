@@ -458,7 +458,7 @@ const folder = ref<HTMLElement>()
     <section v-if="windowsVersion" class="windows-download" aria-label="Windows 客户端">
       <div class="windows-actions">
         <a class="el-button" href="/downloads/windows/ShanghengInvoice-x64-ocr-setup.exe" download>
-          <Download :size="16" aria-hidden="true" />下载 OCR 安装版
+          <Download :size="16" aria-hidden="true" />下载发票管家
         </a>
         <span class="windows-meta">Windows x64 · {{ windowsVersion }}</span>
       </div>

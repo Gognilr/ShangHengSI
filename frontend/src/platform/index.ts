@@ -9,6 +9,8 @@ export type {
   DesktopNotifyPayload,
   DesktopSaveResult,
   DesktopServerInfo,
+  PdfPrintOptions,
+  PdfPrintResult,
   PlatformAdapter,
   PlatformApp,
   PlatformDeviceSession,
@@ -16,6 +18,8 @@ export type {
   PlatformNotify,
   PlatformPrint,
   PlatformWindow,
+  PrinterInfo,
+  PrintersState,
 } from './contracts'
 
 /** 全局唯一平台适配入口（业务页一律由此导入，禁止散落环境判断）。 */

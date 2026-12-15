@@ -47,6 +47,45 @@ export const webPlatform: PlatformAdapter = {
     async printCurrentPage() {
       window.print()
     },
+    async listPrinters() {
+      return { printers: [], defaultPrinter: null, pdfiumAvailable: false }
+    },
+    async printPdf(blob: Blob) {
+      const url = URL.createObjectURL(blob)
+      await new Promise<void>((resolve, reject) => {
+        const iframe = document.createElement('iframe')
+        iframe.style.position = 'fixed'
+        iframe.style.right = '-9999px'
+        iframe.style.bottom = '0'
+        iframe.style.width = '1px'
+        iframe.style.height = '1px'
+        iframe.style.border = '0'
+        iframe.src = url
+        const cleanup = () => {
+          iframe.remove()
+          URL.revokeObjectURL(url)
+        }
+        iframe.onload = () => {
+          setTimeout(() => {
+            try {
+              iframe.contentWindow?.focus()
+              iframe.contentWindow?.print()
+              resolve()
+            } catch (e) {
+              cleanup()
+              reject(e instanceof Error ? e : new Error('未能调起浏览器 PDF 打印'))
+            }
+          }, 200)
+        }
+        iframe.onerror = () => {
+          cleanup()
+          reject(new Error('无法加载待打印 PDF'))
+        }
+        document.body.appendChild(iframe)
+        setTimeout(cleanup, 120_000)
+      })
+      return { success: true, message: '已调起浏览器 PDF 打印' }
+    },
   },
   window: {
     async openUrl(url: string) {

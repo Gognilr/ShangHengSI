@@ -17,6 +17,11 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "resources": [
+      "tools/pdfium.dll",
+      "tools/PDFium-LICENSE.txt",
+      "tools/PDFium-VERSION.txt"
+    ],
     "icon": [
       "icons/icon.ico",
       "icons/128x128.png",

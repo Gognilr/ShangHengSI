@@ -10,7 +10,11 @@ export interface PrintLayout {
   margins: { top: number; right: number; bottom: number; left: number }
   columnGapMm: number
   rowGapMm: number
-  fit: 'shrink' | 'contain' | 'fill' | 'original'
+  fit: 'shrink' | 'contain' | 'fill' | 'original' | 'custom'
+  customScale?: number
+  colorMode?: 'color' | 'grayscale' | 'bw'
+  globalRotation?: 0 | 90 | 180 | 270 | 'auto'
+  pageOrder?: 'normal' | 'reverse'
   autoRotate: boolean
   cutLines: boolean
   border: boolean
@@ -24,7 +28,8 @@ export interface PrintLayout {
 export const defaultPrintLayout: PrintLayout = {
   paperWidthMm: 210, paperHeightMm: 297, columns: 1, rows: 2,
   margins: { top: 5, right: 5, bottom: 5, left: 5 },
-  columnGapMm: 0, rowGapMm: 0, fit: 'contain', autoRotate: false,
+  columnGapMm: 0, rowGapMm: 0, fit: 'contain', customScale: 1,
+  colorMode: 'color', globalRotation: 0, pageOrder: 'normal', autoRotate: false,
   cutLines: false, border: false, numberTickets: false, pageNumbers: false,
   printDate: false, footer: '', watermark: '',
 }
@@ -79,20 +84,28 @@ export function arrangeInvoiceSheets<Placement extends PrintPlacement>(
     return Array.from({ length: copies }, () => ({ ...item }))
   })
   const total = Math.ceil(items.length / slots.length)
-  return Array.from({ length: total }, (_, index) => ({
+  const sheets = Array.from({ length: total }, (_, index) => ({
     layout, slots, placements: items.slice(index * slots.length, (index + 1) * slots.length), index, total,
   }))
+  return layout.pageOrder === 'reverse' ? sheets.reverse() : sheets
 }
 
 export function placementGeometry(
   face: Pick<InvoiceFace, 'widthMm' | 'heightMm'>, slot: SheetSlot, layout: PrintLayout, item: PrintPlacement,
 ) {
   let rotation = item.rotation ?? 0
-  if (layout.autoRotate && (slot.width > slot.height) !== (face.widthMm > face.heightMm)) rotation += 90
+  const globalRot = layout.globalRotation
+  if (globalRot === 'auto' || (!globalRot && layout.autoRotate)) {
+    if ((slot.width > slot.height) !== (face.widthMm > face.heightMm)) rotation = (rotation + 90) % 360
+  } else if (typeof globalRot === 'number' && globalRot) {
+    rotation = (rotation + globalRot) % 360
+  }
   const sideways = rotation % 180 !== 0
   const ratios = [slot.width / (sideways ? face.heightMm : face.widthMm),
     slot.height / (sideways ? face.widthMm : face.heightMm)]
-  const fit = layout.fit === 'original' ? 1 : layout.fit === 'fill' ? Math.max(...ratios)
+  const fit = layout.fit === 'original' ? 1
+    : layout.fit === 'custom' ? Math.min(3, Math.max(0.1, layout.customScale ?? 1))
+    : layout.fit === 'fill' ? Math.max(...ratios)
     : layout.fit === 'shrink' ? Math.min(1, ...ratios) : Math.min(...ratios)
   return { rotation, scale: fit * (item.scale ?? 1) }
 }
@@ -198,6 +211,17 @@ export async function renderSheet(
       drawText(ctx, date, width - margins.right, y, contentWidth / 2)
     } else {
       drawText(ctx, pageLabel || date, center, y, contentWidth)
+    }
+    if (layout.colorMode === 'grayscale' || layout.colorMode === 'bw') {
+      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height)
+      const data = imgData.data
+      const bw = layout.colorMode === 'bw'
+      for (let idx = 0; idx < data.length; idx += 4) {
+        let gray = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2]
+        if (bw) gray = gray > 160 ? 255 : 0
+        data[idx] = data[idx + 1] = data[idx + 2] = gray
+      }
+      ctx.putImageData(imgData, 0, 0)
     }
     return canvas
   } catch (error) {

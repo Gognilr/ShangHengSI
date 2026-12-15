@@ -15,6 +15,7 @@ mod queue;
 #[cfg(all(test, windows))]
 mod invoice_folder_e2e;
 pub mod notify;
+pub mod pdfium_print;
 pub mod print;
 pub mod session;
 pub mod single_instance;
@@ -114,6 +115,8 @@ fn register_remote_capability(app: &AppHandle, origin: &str) -> Result<(), Strin
         .permission("allow-desktop-save-new-file")
         .permission("allow-desktop-save-beside-original")
         .permission("allow-desktop-print-window")
+        .permission("allow-desktop-list-printers")
+        .permission("allow-desktop-print-pdf")
         .permission("allow-desktop-open-url")
         .permission("allow-desktop-notify")
         .permission("allow-desktop-check-update")
@@ -756,6 +759,31 @@ fn desktop_print_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn desktop_list_printers() -> Result<pdfium_print::PrintersState, String> {
+    tauri::async_runtime::spawn_blocking(pdfium_print::get_printers_state)
+        .await
+        .map_err(|_| "获取打印机列表任务异常".to_string())?
+}
+
+#[tauri::command]
+async fn desktop_print_pdf(
+    pdf_base64: String,
+    options: pdfium_print::PdfPrintOptions,
+) -> Result<pdfium_print::PdfPrintResult, String> {
+    use base64::Engine as _;
+    const MAX_PDF_BASE64: usize = 128 * 1024 * 1024;
+    if pdf_base64.len() > MAX_PDF_BASE64 {
+        return Err("待打印 PDF 超过体积限制".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(pdf_base64.trim())
+        .map_err(|_| "待打印 PDF 数据格式无效".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || pdfium_print::print_pdf_bytes(&bytes, &options))
+        .await
+        .map_err(|_| "打印任务未能正常完成".to_string())?
+}
+
+#[tauri::command]
 fn desktop_open_url(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1004,6 +1032,8 @@ pub fn run() {
             desktop_save_new_file,
             desktop_save_beside_original,
             desktop_print_window,
+            desktop_list_printers,
+            desktop_print_pdf,
             desktop_open_url,
             desktop_notify,
             desktop_check_update,

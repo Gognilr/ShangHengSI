@@ -78,9 +78,43 @@ export interface PlatformFile {
   saveBlob(blob: Blob, filename: string, newOnly?: boolean, beside?: OriginalSaveTarget): Promise<DesktopSaveResult>
 }
 
+export interface PrinterInfo {
+  name: string
+  isDefault: boolean
+}
+
+export interface PrintersState {
+  printers: PrinterInfo[]
+  defaultPrinter: string | null
+  pdfiumAvailable: boolean
+}
+
+export interface PdfPrintOptions {
+  printerName?: string | null
+  copies: number
+  duplex?: boolean
+  collate?: boolean
+  colorMode?: 'color' | 'grayscale' | 'bw'
+  paperWidthMm: number
+  paperHeightMm: number
+  strictPaper?: boolean
+  forceCustom?: boolean
+  compatFlat?: boolean
+}
+
+export interface PdfPrintResult {
+  success: boolean
+  message: string
+  warnings?: string | null
+}
+
 export interface PlatformPrint {
   /** 调起当前页面打印（桌面端走 WebView2 原生打印桥接，Web 端走 window.print）。 */
   printCurrentPage(): Promise<void>
+  /** 获取本机可用打印机与 PDFium 原生打印引擎状态（Web 端返回空列表）。 */
+  listPrinters(): Promise<PrintersState>
+  /** 直接打印排好版的 PDF（桌面端走 PDFium 原生打印，Web 端走隐藏 iframe 内置 PDF 打印）。 */
+  printPdf(blob: Blob, options: PdfPrintOptions): Promise<PdfPrintResult>
 }
 
 export interface PlatformWindow {

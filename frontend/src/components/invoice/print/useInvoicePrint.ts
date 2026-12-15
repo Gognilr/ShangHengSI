@@ -1,11 +1,23 @@
 import { onScopeDispose, readonly, shallowRef } from 'vue'
-import { platform } from '@/platform'
+import { platform, type PdfPrintResult } from '@/platform'
 import { saveBlob } from '@/utils/save'
 import { canvasBlob, loadPdfLib } from './assets'
 import { readInvoiceSource, type InvoiceFace, type InvoicePrintSource, type RenderableFace } from './faces'
 import { renderSheet, type PrintPlacement, type PrintSheet } from './layout'
 
 type SourceError = { sourceId: string; message: string }
+
+export interface InvoicePrintJobOptions {
+  copies?: number
+  printerName?: string | null
+  duplex?: boolean
+  collate?: boolean
+  colorMode?: 'color' | 'grayscale' | 'bw'
+  compatFlat?: boolean
+  strictPaper?: boolean
+  forceCustom?: boolean
+  printMode?: 'pdfium' | 'system'
+}
 
 /** 放在发票工作页的 setup 中，清单与排版切换时复用同一实例。 */
 export function useInvoicePrint() {
@@ -124,18 +136,38 @@ export function useInvoicePrint() {
     }, caller)
   }
 
-  async function composePdf(sheets: readonly PrintSheet[], signal: AbortSignal) {
+  async function composePdf(
+    sheets: readonly PrintSheet[],
+    signal: AbortSignal,
+    repeatCopies = 1,
+    collate = true,
+  ) {
     if (!sheets.length) throw new Error('请先选择要导出的票面')
     const { default: pdfLib } = await loadPdfLib()
     signal.throwIfAborted()
     const pdf = await pdfLib.PDFDocument.create()
+    const embedded: Array<{ image: Awaited<ReturnType<typeof pdf.embedPng>>; width: number; height: number }> = []
     for (const sheet of sheets) {
       const width = sheet.layout.paperWidthMm * 72 / 25.4
       const height = sheet.layout.paperHeightMm * 72 / 25.4
       const blob = await imageBlob(await renderSheet(sheet, getFace, 300, signal), signal)
       const image = await pdf.embedPng(await blob.arrayBuffer())
       signal.throwIfAborted()
-      pdf.addPage([width, height]).drawImage(image, { x: 0, y: 0, width, height })
+      embedded.push({ image, width, height })
+    }
+    const copies = Math.max(1, Math.min(100, Math.round(repeatCopies)))
+    if (collate) {
+      for (let c = 0; c < copies; c++) {
+        for (const item of embedded) {
+          pdf.addPage([item.width, item.height]).drawImage(item.image, { x: 0, y: 0, width: item.width, height: item.height })
+        }
+      }
+    } else {
+      for (const item of embedded) {
+        for (let c = 0; c < copies; c++) {
+          pdf.addPage([item.width, item.height]).drawImage(item.image, { x: 0, y: 0, width: item.width, height: item.height })
+        }
+      }
     }
     const bytes = await pdf.save()
     signal.throwIfAborted()
@@ -154,61 +186,90 @@ export function useInvoicePrint() {
     })
   }
 
-  function print(sheets: readonly PrintSheet[], copies = 1) {
+  async function printPdfInIframe(blob: Blob, signal: AbortSignal) {
+    const url = holdUrl(blob)
+    const iframe = document.createElement('iframe')
+    iframe.style.cssText = 'position:fixed;right:-9999px;bottom:0;width:1px;height:1px;border:0;'
+    const cleanup = () => {
+      iframe.remove()
+      releaseUrl(url)
+      if (disposePrint === cleanup) disposePrint = undefined
+    }
+    disposePrint = cleanup
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          cleanup()
+          reject(new DOMException('打印已取消', 'AbortError'))
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+        iframe.onload = () => {
+          setTimeout(() => {
+            signal.removeEventListener('abort', onAbort)
+            if (signal.aborted) { cleanup(); reject(new DOMException('打印已取消', 'AbortError')); return }
+            try {
+              iframe.contentWindow?.focus()
+              iframe.contentWindow?.print()
+              resolve()
+            } catch (err) {
+              cleanup()
+              reject(err instanceof Error ? err : new Error('未能调起 PDF 打印对话框'))
+            }
+          }, 200)
+        }
+        iframe.onerror = () => {
+          signal.removeEventListener('abort', onAbort)
+          cleanup()
+          reject(new Error('无法加载待打印 PDF'))
+        }
+        iframe.src = url
+        document.body.appendChild(iframe)
+      })
+      setTimeout(cleanup, 120_000)
+    } catch (err) {
+      cleanup()
+      throw err
+    }
+  }
+
+  function print(sheets: readonly PrintSheet[], copiesOrOptions: number | InvoicePrintJobOptions = 1): Promise<PdfPrintResult> {
     return run(async signal => {
       if (disposePrint) throw new Error('请先关闭当前打印窗口')
+      const opts: InvoicePrintJobOptions = typeof copiesOrOptions === 'number'
+        ? { copies: copiesOrOptions }
+        : copiesOrOptions
+      const copies = opts.copies ?? 1
       if (!Number.isInteger(copies) || copies < 1 || copies > 100) throw new Error('打印份数必须在 1 到 100 之间')
       if (!sheets.length) throw new Error('请先选择要打印的票面')
       const { paperWidthMm: width, paperHeightMm: height } = sheets[0].layout
       if (sheets.some(({ layout }) => layout.paperWidthMm !== width || layout.paperHeightMm !== height)) {
         throw new Error('请分组打印不同纸幅或方向的纸页')
       }
-      const area = document.createElement('div')
-      area.dataset.siInvoicePrint = ''
-      const style = document.createElement('style')
-      style.textContent = `
-        @media screen { [data-si-invoice-print] { display: none; } }
-        @media print {
-          @page { size: ${width}mm ${height}mm; margin: 0; }
-          html, body { margin: 0 !important; padding: 0 !important; height: auto !important; min-width: 0 !important; overflow: visible !important; color-scheme: light; }
-          body > :not([data-si-invoice-print]) { display: none !important; }
-          [data-si-invoice-print] img { display: block; width: ${width}mm; height: ${height}mm; break-inside: avoid; }
-          [data-si-invoice-print] img + img { break-before: page; }
-        }
-      `
-      const printUrls: string[] = []
-      const cleanup = () => {
-        area.remove()
-        printUrls.forEach(releaseUrl)
-        window.removeEventListener('afterprint', cleanup)
-        if (disposePrint === cleanup) disposePrint = undefined
+
+      const useNativePdfium = platform.isDesktop && opts.printMode !== 'system'
+      if (useNativePdfium) {
+        // 桌面端 PDFium 原生打印：份数与逐份直接下发给 Windows 驱动，无需膨胀 PDF 页数
+        const blob = await composePdf(sheets, signal, 1, true)
+        signal.throwIfAborted()
+        return await platform.print.printPdf(blob, {
+          printerName: opts.printerName ?? null,
+          copies,
+          duplex: opts.duplex ?? false,
+          collate: opts.collate ?? true,
+          colorMode: opts.colorMode ?? sheets[0].layout.colorMode ?? 'color',
+          paperWidthMm: width,
+          paperHeightMm: height,
+          strictPaper: opts.strictPaper ?? false,
+          forceCustom: opts.forceCustom ?? false,
+          compatFlat: opts.compatFlat ?? false,
+        })
       }
-      disposePrint = cleanup
-      try {
-        area.appendChild(style)
-        document.body.appendChild(area)
-        for (const sheet of sheets) {
-          const blob = await imageBlob(await renderSheet(sheet, getFace, 300, signal), signal)
-          signal.throwIfAborted()
-          const url = holdUrl(blob)
-          printUrls.push(url)
-          const img = new Image()
-          area.appendChild(img)
-          img.src = url
-          await img.decode()
-          signal.throwIfAborted()
-        }
-        // 逐份重复整组页序。通过复用已解码的票面避免重复渲染。
-        const images = [...area.querySelectorAll('img')]
-        for (let copy = 1; copy < copies; copy++) {
-          for (const img of images) area.appendChild(img.cloneNode())
-        }
-        window.addEventListener('afterprint', cleanup, { once: true })
-        await platform.print.printCurrentPage()
-      } catch (error) {
-        cleanup()
-        throw error
-      }
+
+      // Web 端与系统打印框模式：合成真实 PDF Blob 通过隐藏 iframe 调起内置 PDF 打印，消除 HTML <img> 硬裁切
+      const blob = await composePdf(sheets, signal, copies, opts.collate ?? true)
+      signal.throwIfAborted()
+      await printPdfInIframe(blob, signal)
+      return { success: true, message: '已调起打印对话框' }
     })
   }
 

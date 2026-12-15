@@ -2,21 +2,27 @@ import type { InvoiceFace } from './faces'
 import { arrangeInvoiceSheets, defaultPrintLayout, type PrintLayout, type PrintPlacement, type PrintSheet } from './layout'
 import { faceKey } from './selection'
 
-export const papers = {
+export const presetPapers = {
   a4: { label: 'A4 纵向', width: 210, height: 297 },
   landscape: { label: 'A4 横向', width: 297, height: 210 },
-  voucher: { label: '凭证纸', width: 240, height: 140 },
-} as const
-export const outputs = {
-  ...papers,
+  voucher210: { label: '凭证纸 (210×140)', width: 210, height: 140 },
+  voucher: { label: '凭证纸 (240×140)', width: 240, height: 140 },
   a5: { label: 'A5 纵向', width: 148, height: 210 },
   b5: { label: 'B5 纵向', width: 176, height: 250 },
   letter: { label: 'Letter 纵向', width: 216, height: 279 },
   legal: { label: 'Legal 纵向', width: 216, height: 356 },
-}
+} as const
 
+export const papers = {
+  ...presetPapers,
+  custom: { label: '自定义', width: 210, height: 297 },
+} as const
+
+export const outputs = presetPapers
+
+export type PresetPaper = keyof typeof presetPapers
 export type Paper = keyof typeof papers
-export type Output = keyof typeof outputs | 'custom'
+export type Output = Paper
 export type PreviewPaper = Paper | 'pending'
 export type Ticket = InvoiceFace & PrintPlacement
 export const paperOptions = Object.keys(papers) as Paper[]
@@ -30,19 +36,31 @@ export function fullSheetLayout(width: number, height: number): PrintLayout {
   }
 }
 
-export function defaultVoucherLayout(): PrintLayout {
+export function defaultVoucherLayout(width: number = papers.voucher.width, height: number = papers.voucher.height): PrintLayout {
   return {
-    ...fullSheetLayout(papers.voucher.width, papers.voucher.height),
-    margins: { top: 3, right: 5, bottom: 3, left: 15 },
+    ...fullSheetLayout(width, height),
+    margins: width >= 230
+      ? { top: 3, right: 5, bottom: 3, left: 15 }
+      : { top: 3, right: 3, bottom: 3, left: 3 },
   }
 }
 
 export function groupSettings(paper: Paper) {
   const { width, height } = papers[paper]
   return {
-    output: paper as Output, copies: 1, cutLines: true,
-    layout: paper === 'voucher' ? defaultVoucherLayout() : fullSheetLayout(width, height),
+    output: paper as Output,
+    copies: 1,
+    cutLines: true,
+    layout: paper === 'voucher' || paper === 'voucher210'
+      ? defaultVoucherLayout(width, height)
+      : fullSheetLayout(width, height),
   }
+}
+
+export function createAllGroupSettings(): Record<Paper, ReturnType<typeof groupSettings>> {
+  const result = {} as Record<Paper, ReturnType<typeof groupSettings>>
+  for (const paper of paperOptions) result[paper] = groupSettings(paper)
+  return result
 }
 
 export function suggestedPaper(face: InvoiceFace): Paper | undefined {
@@ -51,7 +69,21 @@ export function suggestedPaper(face: InvoiceFace): Paper | undefined {
   const matches = (w: number, h: number) => Math.abs(face.widthMm - w) <= 1 && Math.abs(face.heightMm - h) <= 1
   if (matches(210, 297)) return 'a4'
   if (matches(297, 210)) return 'landscape'
-  if (matches(210, 140) || matches(215, 139) || matches(240, 140)) return 'voucher'
+  if (matches(210, 140) || matches(215, 139)) return 'voucher210'
+  if (matches(240, 140)) return 'voucher'
+  if (matches(148, 210)) return 'a5'
+  if (matches(176, 250)) return 'b5'
+  if (matches(216, 279)) return 'letter'
+  if (matches(216, 356)) return 'legal'
+}
+
+/** 识别后默认落到第一个非空具体纸型分组，避免停在“全部”导致无法直接操作。 */
+export function preferredPaperTab(counts: Record<PreviewPaper | 'all', number>): PreviewPaper | 'all' {
+  for (const paper of paperOptions) {
+    if (counts[paper] > 0) return paper
+  }
+  if (counts.pending > 0) return 'pending'
+  return 'all'
 }
 
 export interface PaperGroup {

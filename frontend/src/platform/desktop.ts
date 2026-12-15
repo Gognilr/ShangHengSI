@@ -7,7 +7,10 @@ import type {
   DesktopSaveResult,
   DesktopServerInfo,
   DesktopUpdateCheckResult,
+  PdfPrintOptions,
+  PdfPrintResult,
   PlatformAdapter, OriginalSaveTarget,
+  PrintersState,
 } from './contracts'
 
 interface TauriInvokeOptions {
@@ -238,6 +241,28 @@ export const desktopPlatform: PlatformAdapter = {
         await invokeDesktop<void>('desktop_print_window')
       } catch {
         window.print()
+      }
+    },
+    async listPrinters(): Promise<PrintersState> {
+      try {
+        return await invokeDesktop<PrintersState>('desktop_list_printers')
+      } catch {
+        return { printers: [], defaultPrinter: null, pdfiumAvailable: false }
+      }
+    },
+    async printPdf(blob: Blob, options: PdfPrintOptions): Promise<PdfPrintResult> {
+      const release = acquireDesktopBusyGuard('download')
+      try {
+        const bytes = new Uint8Array(await blob.arrayBuffer())
+        let binary = ''
+        const chunk = 0x8000
+        for (let i = 0; i < bytes.length; i += chunk) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + chunk))
+        }
+        const pdfBase64 = btoa(binary)
+        return await invokeDesktop<PdfPrintResult>('desktop_print_pdf', { pdfBase64, options })
+      } finally {
+        release()
       }
     },
   },

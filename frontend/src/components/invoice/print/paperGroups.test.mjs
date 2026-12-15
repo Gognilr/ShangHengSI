@@ -14,12 +14,12 @@ after(async () => {
   await server.close()
   delete globalThis.location
 })
-const { groupSettings, groupInvoicePages, invoicePreviewPages, suggestedPaper } =
+const { createAllGroupSettings, groupInvoicePages, invoicePreviewPages, preferredPaperTab, suggestedPaper } =
   await server.ssrLoadModule('/src/components/invoice/print/paperGroups.ts')
 const { placementGeometry } = await server.ssrLoadModule('/src/components/invoice/print/layout.ts')
 
 const face = (page, widthMm, heightMm, kind = 'pdf') => ({ sourceId: 'fixture', page, widthMm, heightMm, kind })
-const settings = () => ({ a4: groupSettings('a4'), landscape: groupSettings('landscape'), voucher: groupSettings('voucher') })
+const settings = () => createAllGroupSettings()
 const paperOf = (overrides = new Map()) => face => overrides.get('fixture/' + face.page) ?? suggestedPaper(face) ?? 'pending'
 
 test('混合预览以纸页首票的导入位置排序，未勾与待选票面各看原页', () => {
@@ -41,15 +41,23 @@ test('混合预览以纸页首票的导入位置排序，未勾与待选票面�
   assert.deepEqual(groups.flatMap(group => group.sheets.flatMap(sheet => sheet.placements.map(item => item.page))), [1, 3, 5, 6])
 })
 
-test('自动纸型按两个轴各 1 mm，图片待选，手动纸型优先', () => {
+test('自动纸型按两个轴各 1 mm，区分 210×140 与 240×140 凭证纸，手动纸型优先', () => {
   assert.equal(suggestedPaper(face(1, 298, 209)), 'landscape')
-  assert.equal(suggestedPaper(face(2, 216, 138)), 'voucher')
-  assert.equal(suggestedPaper(face(3, 216.01, 139)), undefined)
-  assert.equal(suggestedPaper(face(4, 210, 140, 'image')), undefined)
-  const selected = [face(1, 297, 210), face(4, 210, 140, 'image')]
-  const overrides = new Map([['fixture/1', 'voucher'], ['fixture/4', 'a4']])
+  assert.equal(suggestedPaper(face(2, 216, 138)), 'voucher210')
+  assert.equal(suggestedPaper(face(3, 240, 140)), 'voucher')
+  assert.equal(suggestedPaper(face(4, 216.01, 139)), undefined)
+  assert.equal(suggestedPaper(face(5, 210, 140, 'image')), undefined)
+  assert.equal(suggestedPaper(face(6, 148, 210)), 'a5')
+  const selected = [face(1, 297, 210), face(5, 210, 140, 'image')]
+  const overrides = new Map([['fixture/1', 'a5'], ['fixture/5', 'a4']])
   const groups = groupInvoicePages(selected, paperOf(overrides), settings())
-  assert.deepEqual(groups.map(group => [group.paper, group.sheets[0].placements[0].page]), [['a4', 4], ['voucher', 1]])
+  assert.deepEqual(groups.map(group => [group.paper, group.sheets[0].placements[0].page]), [['a4', 5], ['a5', 1]])
+})
+
+test('默认分组自动定位到第一种有票纸型，不再停在全部', () => {
+  assert.equal(preferredPaperTab({ a4: 0, landscape: 0, voucher210: 2, voucher: 1, a5: 0, b5: 0, letter: 0, legal: 0, custom: 0, pending: 0, all: 3 }), 'voucher210')
+  assert.equal(preferredPaperTab({ a4: 0, landscape: 0, voucher210: 0, voucher: 0, a5: 0, b5: 0, letter: 0, legal: 0, custom: 0, pending: 2, all: 2 }), 'pending')
+  assert.equal(preferredPaperTab({ a4: 0, landscape: 0, voucher210: 0, voucher: 0, a5: 0, b5: 0, letter: 0, legal: 0, custom: 0, pending: 0, all: 0 }), 'all')
 })
 
 test('横竖分组独立拼版、裁切与份数；改为同一纸幅仍分组，跨页副本不丢失', () => {
@@ -68,16 +76,12 @@ test('横竖分组独立拼版、裁切与份数；改为同一纸幅仍分组�
   assert.equal(groupInvoicePages(selected, paperOf(), config).length, 2)
 })
 
-test('凭证纸先扣装订边，再居中等比缩小', () => {
-  const item = face(1, 215, 139)
+test('240×140 凭证纸先扣装订边，再居中等比缩小', () => {
+  const item = face(1, 240, 140)
   const [group] = groupInvoicePages([item], paperOf(), settings())
   const sheet = group.sheets[0]
   const [slot] = sheet.slots
   assert.deepEqual(slot, { x: 15, y: 3, width: 220, height: 134 })
   const { scale } = placementGeometry(item, slot, sheet.layout, item)
-  assert.equal(scale, 134 / 139)
-  const left = slot.x + (slot.width - item.widthMm * scale) / 2
-  const right = 240 - left - item.widthMm * scale
-  assert.ok(Math.abs(left - 21.367) < .001)
-  assert.ok(Math.abs(right - 11.367) < .001)
+  assert.equal(scale, 220 / 240)
 })

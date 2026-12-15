@@ -21,6 +21,8 @@ const ALLOWED_COMMANDS: &[&str] = &[
     "desktop_save_new_file",
     "desktop_save_beside_original",
     "desktop_print_window",
+    "desktop_list_printers",
+    "desktop_print_pdf",
     "desktop_open_url",
     "desktop_notify",
     "desktop_check_update",
@@ -105,6 +107,14 @@ fn main() {
     );
     fs::write(out_dir.join("embedded_defaults.rs"), generated)
         .expect("write embedded_defaults.rs");
+
+    #[cfg(target_os = "windows")]
+    {
+        println!("cargo:rerun-if-changed=src/seh_wrapper.c");
+        cc::Build::new()
+            .file("src/seh_wrapper.c")
+            .compile("seh_wrapper");
+    }
 
     let attrs = tauri_build::Attributes::new()
         .app_manifest(tauri_build::AppManifest::new().commands(ALLOWED_COMMANDS));
