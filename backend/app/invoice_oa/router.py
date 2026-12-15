@@ -156,10 +156,10 @@ def sync_preview_attachment_page(attachment_id: UUID,
                                  page: int = Query(1, ge=1, le=50),
                                  member: int | None = Query(None, ge=1, le=100),
                                  user: User = Depends(_oa), db: Session = Depends(get_db)):
-    png = state.preview_attachment_page(db, attachment_id, user.id, page=page, member=member)
+    jpeg = state.preview_attachment_page(db, attachment_id, user.id, page=page, member=member)
     return Response(
-        content=png,
-        media_type="image/png",
+        content=jpeg,
+        media_type="image/jpeg",
         headers={
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",

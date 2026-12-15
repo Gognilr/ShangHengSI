@@ -513,9 +513,9 @@ def test_partial_zip_display_ignore_preserves_invoices_and_online_preview(actor,
 
     ppage = admin.get(f"/api/v1/admin/invoice-oa/sync/attachments/{att_id}/preview-page", params={"page": 1, "member": png_member["index"]})
     assert ppage.is_success
-    assert ppage.headers["content-type"].startswith("image/png")
+    assert ppage.headers["content-type"].startswith("image/jpeg")
     assert ppage.headers["cache-control"] == "no-store"
-    assert ppage.content.startswith(b"\x89PNG\r\n\x1a\n")
+    assert ppage.content.startswith(b"\xff\xd8\xff")
 
     # 确认忽略后缺口解除，且已提取的那 1 张发票保留在 InvoiceOrderLink 中
     ign = admin.post(f"/api/v1/admin/invoice-oa/sync/attachments/{att_id}/ignore", headers=headers, json={"reason": "non_invoice"})

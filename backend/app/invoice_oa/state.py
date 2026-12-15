@@ -3,6 +3,8 @@ import io
 import json
 import math
 import threading
+import time
+from collections import OrderedDict
 from datetime import date, datetime
 from typing import Literal
 from uuid import UUID
@@ -30,6 +32,10 @@ _SHANGHAI = ZoneInfo("Asia/Shanghai")
 _RESOLVED_ATT = ("recognized", "ignored", "manual_ignored")
 _MODES = ("history", "incremental", "unpaid", "paid")
 _PREVIEW_LOCK = threading.Lock()
+_PREVIEW_CACHE_LOCK = threading.Lock()
+_PREVIEW_CACHE: OrderedDict[str, tuple[float, str, str, bytes]] = OrderedDict()
+_PREVIEW_CACHE_TTL = 60.0
+_PREVIEW_CACHE_MAX = 4
 _PREVIEW_MAX_SIDE = 1600
 _PREVIEW_PDF_DPI = 150
 _PREVIEW_MAX_PAGES = 50
@@ -483,6 +489,31 @@ def ignore_attachment(db: Session, attachment_id: UUID, user_id: UUID, reason: s
     return {"item": item, "gap_cleared": gap_cleared, "sync": admin_view(db)}
 
 
+def _cached_attachment_content(db: Session, attachment_id: UUID, *, client_factory=None) -> tuple[str, str, bytes]:
+    """短时内存复用（60 秒、最多 4 份、不落盘），避免预览信息与翻页/切成员重复拉取 OA 原件。"""
+    from app.invoice_oa.sync import fetch_attachment_content
+
+    if client_factory is not None:
+        _, ext, fname, data = fetch_attachment_content(db, attachment_id, client_factory=client_factory)
+        return ext, fname, data
+    key = str(attachment_id)
+    now = time.monotonic()
+    with _PREVIEW_CACHE_LOCK:
+        for k in [k for k, (exp, *_rest) in _PREVIEW_CACHE.items() if exp <= now]:
+            _PREVIEW_CACHE.pop(k, None)
+        hit = _PREVIEW_CACHE.get(key)
+        if hit is not None:
+            _PREVIEW_CACHE.move_to_end(key)
+            return hit[1], hit[2], hit[3]
+    _, ext, fname, data = fetch_attachment_content(db, attachment_id)
+    with _PREVIEW_CACHE_LOCK:
+        _PREVIEW_CACHE[key] = (time.monotonic() + _PREVIEW_CACHE_TTL, ext, fname, data)
+        _PREVIEW_CACHE.move_to_end(key)
+        while len(_PREVIEW_CACHE) > _PREVIEW_CACHE_MAX:
+            _PREVIEW_CACHE.popitem(last=False)
+    return ext, fname, data
+
+
 def _pdf_page_count(data: bytes) -> int:
     import pypdfium2
 
@@ -497,7 +528,7 @@ def _pdf_page_count(data: bytes) -> int:
             doc.close()
 
 
-def _render_pdf_png(data: bytes, page_no: int) -> bytes:
+def _render_pdf_jpeg(data: bytes, page_no: int) -> bytes:
     import pypdfium2
     from PIL import Image
 
@@ -523,11 +554,11 @@ def _render_pdf_png(data: bytes, page_no: int) -> bytes:
         k = _PREVIEW_MAX_SIDE / max(img.size)
         img = img.resize((max(1, math.floor(img.width * k)), max(1, math.floor(img.height * k))), Image.LANCZOS)
     buf = io.BytesIO()
-    img.save(buf, format="PNG", optimize=True)
+    img.save(buf, format="JPEG", quality=85)
     return buf.getvalue()
 
 
-def _render_image_png(data: bytes) -> bytes:
+def _render_image_jpeg(data: bytes) -> bytes:
     from PIL import Image
 
     from app.parsing.image import _open
@@ -541,16 +572,15 @@ def _render_image_png(data: bytes) -> bytes:
         k = _PREVIEW_MAX_SIDE / max(img.size)
         img = img.resize((max(1, math.floor(img.width * k)), max(1, math.floor(img.height * k))), Image.LANCZOS)
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, format="PNG", optimize=True)
+    img.convert("RGB").save(buf, format="JPEG", quality=85)
     return buf.getvalue()
 
 
 def preview_attachment_info(db: Session, attachment_id: UUID, user_id: UUID, *, client_factory=None) -> dict:
     """读取待核对附件的在线预览元信息（页数或压缩包成员清单），原件仅在内存中短时驻留。"""
     from app.invoice_folder import archives
-    from app.invoice_oa.sync import fetch_attachment_content
 
-    att, ext, fname, data = fetch_attachment_content(db, attachment_id, client_factory=client_factory)
+    ext, fname, data = _cached_attachment_content(db, attachment_id, client_factory=client_factory)
     if ext in ("jpg", "png"):
         result = {"kind": "image", "file_name": fname, "page_count": 1, "members": []}
     elif ext == "pdf":
@@ -585,18 +615,17 @@ def preview_attachment_info(db: Session, attachment_id: UUID, user_id: UUID, *, 
     else:
         raise AppError(422, "OA_PREVIEW_UNSUPPORTED", "该附件格式不支持在线预览")
     audit.record(db, "invoice_oa_attachment_preview", user_id=user_id, target_type="invoice_oa_attachment",
-                 target_id=str(att.id), detail={"kind": result["kind"], "members": len(result["members"])})
+                 target_id=str(attachment_id), detail={"kind": result["kind"], "members": len(result["members"])})
     db.commit()
     return result
 
 
 def preview_attachment_page(db: Session, attachment_id: UUID, user_id: UUID, *,
                             page: int = 1, member: int | None = None, client_factory=None) -> bytes:
-    """在内存中将待核对附件（或压缩包指定成员）渲染为 PNG 预览图返回。"""
+    """在内存中将待核对附件（或压缩包指定成员）渲染为 JPEG 预览图返回。"""
     from app.invoice_folder import archives
-    from app.invoice_oa.sync import fetch_attachment_content
 
-    att, ext, _fname, data = fetch_attachment_content(db, attachment_id, client_factory=client_factory)
+    ext, _fname, data = _cached_attachment_content(db, attachment_id, client_factory=client_factory)
     target_ext, target_bytes = ext, data
     if ext in archives.ARCHIVE_EXTS:
         if member is None:
@@ -614,15 +643,15 @@ def preview_attachment_page(db: Session, attachment_id: UUID, user_id: UUID, *,
         raise AppError(422, "OA_PREVIEW_UNSUPPORTED", "非压缩包附件不支持指定成员序号")
 
     if target_ext in ("jpg", "jpeg", "png"):
-        png = _render_image_png(target_bytes)
+        jpeg = _render_image_jpeg(target_bytes)
     elif target_ext == "pdf":
-        png = _render_pdf_png(target_bytes, page)
+        jpeg = _render_pdf_jpeg(target_bytes, page)
     else:
         raise AppError(422, "OA_PREVIEW_UNSUPPORTED", "该文件格式不支持在线预览")
     audit.record(db, "invoice_oa_attachment_preview", user_id=user_id, target_type="invoice_oa_attachment",
-                 target_id=str(att.id), detail={"page": page, "member": member})
+                 target_id=str(attachment_id), detail={"page": page, "member": member})
     db.commit()
-    return png
+    return jpeg
 
 
 def reparse_attachment_action(db: Session, attachment_id: UUID, user_id: UUID, *, client_factory=None) -> dict:
