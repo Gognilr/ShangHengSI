@@ -12,11 +12,12 @@ from app.audit import service as audit_service
 from app.db.models import (
     InvoiceIdentity, InvoiceOAOrder, InvoiceOrderLink, InvoiceRiskEvent, InvoiceSource,
 )
-from app.invoice_folder import service
+from app.invoice_folder import preview, service
 from app.invoice_folder.schemas import Digest
 from app.invoice_oa.state import folder_coverage
 from app.security import crypto
 from app.security.errors import AppError, NotFoundError
+from app.tasks import storage
 
 
 class Entry(BaseModel):
@@ -273,6 +274,11 @@ def detail(db: Session, owner_id: UUID, source_id: UUID, *, audit: bool = False)
     events = _risk_events_for_source(db, s)
     # 仅直接指向或引用此 source_id 的风险事件阻止删除（保护证据链）
     direct_risk = any(e.source_id == s.id or str(s.id) in (e.source_ids or []) for e in events)
+    preview_source = None
+    if preview.local_preview_available(s):
+        preview_source = "local"
+    elif s.identity_id and scope["live_allowed"] and preview.find_oa_attachment_id(db, s.identity_id) is not None:
+        preview_source = "oa"
     return {
         "source_id": str(s.id),
         "observed_at": s.observed_at,
@@ -302,6 +308,8 @@ def detail(db: Session, owner_id: UUID, source_id: UUID, *, audit: bool = False)
             for e in events
         ],
         "removable": not direct_risk,
+        "preview_available": preview_source is not None,
+        "preview_source": preview_source,
         "coverage": scope,
     }
 
@@ -321,10 +329,19 @@ def delete_source(db: Session, owner_id: UUID, source_id: UUID) -> dict:
     )
     if has_risk is not None:
         raise AppError(409, "INVOICE_SOURCE_HAS_RISK", "此记录已关联风险核实证据，为保留审计完整不可移除")
+    storage_key = s.storage_key
     db.delete(s)
+    db.flush()
+    still_used = bool(
+        storage_key and db.scalar(
+            select(InvoiceSource.id).where(InvoiceSource.storage_key == storage_key).limit(1)
+        )
+    )
     audit_service.record(db, "invoice_folder_source_deleted", user_id=owner_id,
                          target_type="invoice_source", target_id=str(source_id))
     db.commit()
+    if storage_key and not still_used:
+        storage.delete_original(storage_key)
     return {"deleted": True, "source_id": str(source_id)}
 
 

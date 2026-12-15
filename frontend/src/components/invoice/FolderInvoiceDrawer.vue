@@ -6,6 +6,7 @@ import { formatDateTimeMinute } from '@/utils/time'
 import SiBadge from '@/components/ui/SiBadge.vue'
 import SiCardSkeleton from '@/components/ui/SiCardSkeleton.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
+import InvoicePreviewDialog from '@/components/invoice/InvoicePreviewDialog.vue'
 
 const props = defineProps<{ modelValue: boolean; sourceId: string | null }>()
 const emit = defineEmits<{
@@ -18,6 +19,24 @@ const detail = ref<LedgerDetail | null>(null)
 const loading = ref(false)
 const deleting = ref(false)
 const error = ref('')
+const previewOpen = ref(false)
+
+const riskShortExplain: Record<string, string> = {
+  oa_paid: 'OA 已登记支付的旧票再次作为日常新票收录，存在重复报销风险。',
+  oa_closed: 'OA 已有已结束报销单的票据再次作为日常新票收录，请确认原单付款状态。',
+  cross_order: '同一张发票出现在多张 OA 报销单中，存在重复报销付款风险。',
+  local_duplicate: '同一张发票在本地被重复收录多次，请核对是否存在重复提交隐患。',
+}
+
+function fetchPreviewInfo() {
+  if (!detail.value) return Promise.reject(new Error('缺少收录记录'))
+  return folderApi.ledgerPreviewInfo(detail.value.source_id)
+}
+
+function fetchPreviewPage(page: number, member?: number) {
+  if (!detail.value) return Promise.reject(new Error('缺少收录记录'))
+  return folderApi.ledgerPreviewPage(detail.value.source_id, page, member)
+}
 
 const statusLabels = {
   paid: { title: '已报销', tone: 'ok' },
@@ -82,6 +101,7 @@ async function load() {
 }
 
 watch(() => [props.modelValue, props.sourceId], ([open]) => {
+  if (!open) previewOpen.value = false
   if (open) void load()
 })
 
@@ -136,6 +156,22 @@ async function remove() {
         </section>
 
         <section class="block">
+          <h4>原件预览</h4>
+          <div v-if="detail.preview_available" class="preview-card">
+            <div class="preview-copy">
+              <strong>{{ detail.preview_source === 'local' ? '本地加密留存原件' : '关联 OA 报销单附件' }}</strong>
+              <p class="meta">
+                {{ detail.preview_source === 'local'
+                  ? '仅本人可在线查看，支持翻页与 90° 旋转，移除记录时同步清除。'
+                  : '本地未留存旧原件，可在线回源预览关联 OA 报销单中对应的票据附件。' }}
+              </p>
+            </div>
+            <el-button size="small" type="primary" plain @click="previewOpen = true">预览原件</el-button>
+          </div>
+          <p v-else class="meta">历史旧记录未留存原件，新收录的 PDF / 图片文件均支持在线预览。</p>
+        </section>
+
+        <section class="block">
           <h4>关联 OA 报销单</h4>
           <div v-if="detail.orders.length" class="order-list">
             <div v-for="(o, idx) in detail.orders" :key="idx" class="order-card">
@@ -158,8 +194,9 @@ async function remove() {
         <section v-if="detail.risks.length" class="block">
           <h4>关联风险事件</h4>
           <div v-for="r in detail.risks" :key="r.id" class="risk-row">
-            <div>
+            <div class="risk-copy">
               <strong>{{ riskLabels[r.risk_type] ?? '发票风险待核实' }}</strong>
+              <p v-if="riskShortExplain[r.risk_type]" class="risk-desc">{{ riskShortExplain[r.risk_type] }}</p>
               <p class="meta">{{ formatDateTimeMinute(r.created_at) }} · {{ r.status === 'verified' ? '已核实' : '待核实' }}</p>
             </div>
             <el-button size="small" @click="emit('openRisk', r.id)">查看证据</el-button>
@@ -180,6 +217,14 @@ async function remove() {
         </footer>
       </template>
     </div>
+    <InvoicePreviewDialog
+      v-if="detail"
+      v-model="previewOpen"
+      :title="detail.number ? `原件预览 · ${detail.number}` : '原件预览 · 识别异常记录'"
+      :subtitle="detail.issued_on ? `开票日期 ${detail.issued_on}${detail.total != null ? ` · 价税合计 ¥ ${detail.total}` : ''}` : undefined"
+      :fetch-info="fetchPreviewInfo"
+      :fetch-page="fetchPreviewPage"
+    />
   </el-drawer>
 </template>
 
@@ -196,8 +241,12 @@ h4 { margin: 0; font: var(--si-font-meta); font-weight: 600; color: var(--si-ink
 .order-list { display: grid; gap: 8px; }
 .order-card { border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); padding: 12px; background: var(--si-card-2); display: grid; gap: 4px; }
 .order-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.preview-card { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-card-2); }
+.preview-copy { display: grid; gap: 3px; }
 .risk-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--si-danger-line); border-radius: var(--si-radius-md); background: var(--si-danger-soft); }
+.risk-copy { display: grid; gap: 3px; }
 .risk-row strong { color: var(--si-danger-ink); }
+.risk-desc { margin: 0; font: var(--si-font-meta); color: var(--si-ink-2); }
 .meta { margin: 0; font: var(--si-font-meta); color: var(--si-ink-3); }
 .drawer-foot { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; padding-top: 12px; border-top: 1px solid var(--si-hair); }
 </style>

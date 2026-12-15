@@ -1311,6 +1311,8 @@ class InvoiceSource(Base):
     is_baseline: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     recognition_version: Mapped[str] = mapped_column(String(40), server_default="1")
     parse_status: Mapped[str] = mapped_column(String(32), server_default="pending")
+    storage_key: Mapped[Optional[str]] = mapped_column(String(64))
+    file_ext: Mapped[Optional[str]] = mapped_column(String(16))
 
 
 class InvoiceOrderLink(Base):

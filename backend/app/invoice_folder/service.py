@@ -14,15 +14,16 @@ from sqlalchemy.orm import Session
 
 from app.db.models import (
     InvoiceIdentity, InvoiceOAConnection, InvoiceOATemplate, InvoiceOAOrder, InvoiceOAAttachment,
-    InvoiceOrderLink, InvoiceRiskEvent, InvoiceSource, InvoiceSyncState,
+    InvoiceOrderLink, InvoiceRiskEvent, InvoiceSource, InvoiceSyncState, User,
 )
 from app.invoice import intake, recognize
 from app.invoice.model import Invoice
-from app.invoice_folder import archives, matcher
+from app.invoice_folder import archives, matcher, preview
 from app.invoice_folder.identity import IdentityError, NormalizedIdentity, normalize_invoice
 from app.invoice_folder.schemas import MAX_BYTES, FileObservation, Manifest
 from app.security import crypto
 from app.security.errors import AppError, NotFoundError
+from app.tasks import storage
 
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 MAX_OCR_PAGES = 20
@@ -97,6 +98,9 @@ class _Observation:
     binding_key: str | None = None
     receipt_key: str | None = None
     receipt_count: int = 0
+    file_ext: str | None = None
+    file_bytes: bytes | None = None
+    storage_key: str | None = None
 
 
 def folder_receipt(owner_id, binding_key, root_digest, instance_id, file_sha256):
@@ -369,12 +373,28 @@ def _classify(result):
     return valid, failures
 
 
-def _record(db, obs, classified, scope):
+def _attach_local_original(src: InvoiceSource, obs: _Observation, saved_keys: list[str] | None) -> None:
+    if obs.attachment is not None or src.storage_key is not None:
+        return
+    ext = (obs.file_ext or "").lower().lstrip(".")
+    if not obs.file_bytes or ext not in preview.PREVIEWABLE_LOCAL_EXTS:
+        return
+    if obs.storage_key is None:
+        key, _ = storage.save_original(obs.file_bytes)
+        obs.storage_key = key
+        if saved_keys is not None:
+            saved_keys.append(key)
+    src.storage_key = obs.storage_key
+    src.file_ext = "jpg" if ext == "jpeg" else ext
+
+
+def _record(db, obs, classified, scope, saved_keys: list[str] | None = None):
     out = []
     valid, failures = classified
     for norm, inv in valid:
         identity = _identity(db, norm, inv)
         src, fresh = _source(db, obs, identity, "", "recognized")
+        _attach_local_original(src, obs, saved_keys)
         if obs.meta is not None and src.local_facts_enc is None:
             # 全域首录票面可能来自其他人；列表只读此观察自身的关键摘要供本人辨识。
             src.local_facts_enc = crypto.encrypt_text(json.dumps({
@@ -393,6 +413,7 @@ def _record(db, obs, classified, scope):
                     "events": [_event_view(db, e, audit=False) for e in events]})
     for slot, reason in failures:
         src, _ = _source(db, obs, None, slot, reason)
+        _attach_local_original(src, obs, saved_keys)
         out.append({"source_id": str(src.id), "status": "pending", "reason": reason, "recognized": False,
                     "events": [], "new_event_ids": []})
     return out
@@ -433,8 +454,11 @@ def ingest_local(db: Session, user, manifest: Manifest, files: list[tuple[str, b
                 raise AppError(422, "UPLOAD_TOO_LARGE", "展开后的文件数量或大小超出收票限制")
             result = _parse(subext, body, budget)
             budget = max(0, budget - result.ocr_pages)
+            norm_subext = subext.lower().lstrip(".")
+            keep_bytes = body if norm_subext in preview.PREVIEWABLE_LOCAL_EXTS else None
             group.append((_Observation(observation.file_sha256, user.id, manifest.device_id, observation,
-                                       received_at=receipt, binding_key=binding_key), _classify(result)))
+                                       received_at=receipt, binding_key=binding_key,
+                                       file_ext=norm_subext, file_bytes=keep_bytes), _classify(result)))
         if binding_key:
             receipt_key = folder_receipt(user.id, binding_key, meta.directory_digest, meta.instance_id, digest)
             total = sum(len(valid) + len(failed) for _, (valid, failed) in group)
@@ -442,19 +466,29 @@ def ingest_local(db: Session, user, manifest: Manifest, files: list[tuple[str, b
                 obs.receipt_key, obs.receipt_count = receipt_key, total
         parsed.append(group)
     files.clear()
-    _write_lock(db)
-    scope = coverage(db)
-    items, file_results = [], []
-    for i, group in enumerate(parsed):
-        rows = [row for obs, res in group for row in _record(db, obs, res, scope)]
-        states = {r["status"] for r in rows}
-        # 一文件多票允许部分命中；其余页未识别时，整份文件决不能判通过。
-        file_results.append({"file_index": i, "status": "risk" if "risk" in states else
-                             "pending" if "pending" in states else "clear",
-                             "parse_complete": all(row["recognized"] for row in rows)})
-        items.extend({"file_index": i, **row} for row in rows)
-    db.commit()
-    return {"items": items, "files": file_results, "coverage": scope}
+    saved_keys: list[str] = []
+    try:
+        _write_lock(db)
+        scope = coverage(db)
+        items, file_results = [], []
+        for i, group in enumerate(parsed):
+            rows = [row for obs, res in group for row in _record(db, obs, res, scope, saved_keys=saved_keys)]
+            states = {r["status"] for r in rows}
+            # 一文件多票允许部分命中；其余页未识别时，整份文件决不能判通过。
+            file_results.append({"file_index": i, "status": "risk" if "risk" in states else
+                                 "pending" if "pending" in states else "clear",
+                                 "parse_complete": all(row["recognized"] for row in rows)})
+            items.extend({"file_index": i, **row} for row in rows)
+        db.commit()
+        return {"items": items, "files": file_results, "coverage": scope}
+    except BaseException:
+        for key in saved_keys:
+            storage.delete_original(key)
+        raise
+    finally:
+        for group in parsed:
+            for obs, _ in group:
+                obs.file_bytes = None
 
 
 def record_oa_attachment_failure(db: Session, attachment: InvoiceOAAttachment, reason_code: str, *,
@@ -525,21 +559,59 @@ def _business_date(value):
 
 
 def _event_view(db, event, *, audit):
+    from app.invoice_oa.state import live_allowed
+
     ids = [uuid.UUID(x) for x in event.order_ids]
-    orders = db.scalars(select(InvoiceOAOrder).where(InvoiceOAOrder.id.in_(ids))
-                        .order_by(InvoiceOAOrder.id)).all() if ids else []
+    orders = db.scalars(
+        select(InvoiceOAOrder).where(InvoiceOAOrder.id.in_(ids))
+        .order_by(InvoiceOAOrder.declared_at.asc().nullslast(),
+                  InvoiceOAOrder.paid_at.asc().nullslast(),
+                  InvoiceOAOrder.id.asc())
+    ).all() if ids else []
+    oa_enabled = live_allowed(db) if orders else False
     evidence = []
     for order in orders:
         number = crypto.decrypt_text(order.order_number_enc) if order.order_number_enc else None
-        item = {"company": order.company, "order_number": number if audit else _short(number),
-                "payment_status": order.payment_status, "paid_date": _business_date(order.paid_at),
+        att_id = (preview.find_oa_attachment_id(db, event.identity_id, order_id=order.id)
+                  if oa_enabled and event.identity_id else None)
+        item = {"order_id": str(order.id), "company": order.company,
+                "order_number": number if audit else _short(number),
+                "payment_status": order.payment_status,
+                "declared_date": _business_date(order.declared_at),
+                "paid_date": _business_date(order.paid_at),
+                "preview_available": att_id is not None,
                 "source": "OA"}
         if audit:
-            item.update(order_id=str(order.id), flow_id=order.flow_id, declared_date=_business_date(order.declared_at))
+            item.update(flow_id=order.flow_id)
         evidence.append(item)
+    src_ids = {uuid.UUID(x) for x in (event.source_ids or [])}
+    if event.source_id is not None:
+        src_ids.add(event.source_id)
+    local_rows = db.scalars(
+        select(InvoiceSource)
+        .where(InvoiceSource.id.in_(src_ids), InvoiceSource.source_kind == "local")
+        .order_by(InvoiceSource.observed_at.asc(), InvoiceSource.id.asc())
+    ).all() if src_ids else []
+    owner_names: dict[uuid.UUID, str] = {}
+    if audit and local_rows:
+        owner_ids = {s.owner_id for s in local_rows if s.owner_id is not None}
+        if owner_ids:
+            for u in db.scalars(select(User).where(User.id.in_(owner_ids))):
+                owner_names[u.id] = u.display_name or u.username
+    local_sources = [
+        {
+            "source_id": str(s.id),
+            "observed_at": s.observed_at,
+            "is_baseline": s.is_baseline,
+            "preview_available": preview.local_preview_available(s),
+            **({"owner_name": owner_names.get(s.owner_id)} if audit and s.owner_id in owner_names else {}),
+        }
+        for s in local_rows
+    ]
     view = {"id": str(event.id), "risk_type": event.risk_type, "severity": event.severity,
             "status": event.status, "is_late": event.is_late, "created_at": event.created_at,
-            "cross_company": len({o.company for o in orders}) > 1, "orders": evidence}
+            "cross_company": len({o.company for o in orders}) > 1, "orders": evidence,
+            "local_sources": local_sources}
     if audit:
         view.update(identity_id=str(event.identity_id), source_ids=event.source_ids,
                     verified_by=event.verified_by, verified_at=event.verified_at,

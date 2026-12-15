@@ -17,7 +17,7 @@ from app.db.base import utcnow
 from app.db.models import DeviceSession, InvoiceRiskEvent, User
 from app.db.session import get_db
 from app.invoice import intake
-from app.invoice_folder import device, ledger, service
+from app.invoice_folder import device, ledger, preview, service
 from app.invoice_folder.schemas import MAX_BYTES, MAX_FILES, Manifest, VerifyRequest
 from app.invoice_oa.state import folder_coverage
 from app.security.sessions import AuthContext, require_auth
@@ -168,6 +168,29 @@ def ledger_delete(source_id: UUID, response: Response, user: User = Depends(_fol
     return ledger.delete_source(db, user.id, source_id)
 
 
+@router.get("/ledger/{source_id}/preview-info")
+def ledger_preview_info(source_id: UUID, response: Response, user: User = Depends(_folder), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return preview.ledger_preview_info(db, user.id, source_id)
+
+
+@router.get("/ledger/{source_id}/preview-page")
+def ledger_preview_page(source_id: UUID,
+                        page: int = Query(1, ge=1, le=50),
+                        member: int | None = Query(None, ge=1, le=100),
+                        user: User = Depends(_folder), db: Session = Depends(get_db)):
+    jpeg = preview.ledger_preview_page(db, user.id, source_id, page=page, member=member)
+    return Response(
+        content=jpeg,
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": "inline",
+        },
+    )
+
+
 @router.get("/sources")
 def sources(response: Response, parse_failed: bool = False, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
             user: User = Depends(_folder), db: Session = Depends(get_db)):
@@ -225,6 +248,38 @@ def risk(event_id: UUID, response: Response, user: User = Depends(_either), db: 
     if event is None:
         raise NotFoundError("EVENT_NOT_FOUND", "风险事件不存在")
     return service._event_view(db, event, audit=audit)
+
+
+@router.get("/risks/{event_id}/preview-info")
+def risk_preview_info(event_id: UUID,
+                      response: Response,
+                      target: Literal["order", "local"] = Query(...),
+                      target_id: UUID = Query(...),
+                      user: User = Depends(_either), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    audit = "content.invoice_audit" in user_permissions(db, user.id)
+    return preview.risk_preview_info(db, user.id, event_id, audit=audit, target=target, target_id=target_id)
+
+
+@router.get("/risks/{event_id}/preview-page")
+def risk_preview_page(event_id: UUID,
+                      target: Literal["order", "local"] = Query(...),
+                      target_id: UUID = Query(...),
+                      page: int = Query(1, ge=1, le=50),
+                      member: int | None = Query(None, ge=1, le=100),
+                      user: User = Depends(_either), db: Session = Depends(get_db)):
+    audit = "content.invoice_audit" in user_permissions(db, user.id)
+    jpeg = preview.risk_preview_page(db, user.id, event_id, audit=audit, target=target, target_id=target_id,
+                                     page=page, member=member)
+    return Response(
+        content=jpeg,
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": "inline",
+        },
+    )
 
 
 device.register(router, _read, _slots)

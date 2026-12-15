@@ -1,12 +1,29 @@
 import { http } from './http'
+import type { OaAttachmentPreviewMember } from './invoiceSync'
 
 export interface OrderEvidence {
+  order_id?: string
   company: string; order_number: string | null; payment_status: string; paid_date: string | null
-  source: string; flow_id?: string; declared_date?: string | null
+  source: string; flow_id?: string; declared_date?: string | null; preview_available?: boolean
+}
+export interface RiskLocalSource {
+  source_id: string
+  observed_at: string
+  is_baseline: boolean
+  preview_available: boolean
+  owner_name?: string | null
+}
+export interface InvoicePreviewInfo {
+  source: 'local' | 'oa'
+  kind: 'image' | 'pdf' | 'archive'
+  file_name: string | null
+  page_count: number
+  members: OaAttachmentPreviewMember[]
 }
 export interface FolderRisk {
   id: string; risk_type: string; severity: string; status: 'open' | 'verified'; is_late: boolean
   created_at: string; cross_company: boolean; orders: OrderEvidence[]
+  local_sources?: RiskLocalSource[]
   verified_at?: string | null; note?: string | null
   invoice?: { number?: string; code?: string; date?: string; total?: string | null } | null
 }
@@ -66,6 +83,8 @@ export interface LedgerDetail {
   orders: LedgerDetailOrder[]
   risks: LedgerDetailRisk[]
   removable: boolean
+  preview_available?: boolean
+  preview_source?: 'local' | 'oa' | null
   coverage: import('./invoiceSync').FolderCoverage
 }
 export interface QuickCheckResult {
@@ -113,11 +132,28 @@ export const folderApi = {
     http.get<LedgerDetail>(base + '/ledger/' + encodeURIComponent(sourceId)),
   deleteSource: (sourceId: string) =>
     http.delete<{ deleted: boolean; source_id: string }>(base + '/ledger/' + encodeURIComponent(sourceId)),
+  ledgerPreviewInfo: (sourceId: string) =>
+    http.get<InvoicePreviewInfo>(base + '/ledger/' + encodeURIComponent(sourceId) + '/preview-info'),
+  ledgerPreviewPage: (sourceId: string, page = 1, member?: number) => {
+    const qs = new URLSearchParams({ page: String(page) })
+    if (member !== undefined) qs.set('member', String(member))
+    return http.getBlob(base + '/ledger/' + encodeURIComponent(sourceId) + '/preview-page?' + qs.toString())
+  },
   risks: (audit: boolean, status: 'open' | 'verified', offset: number) =>
     http.get<{ items: FolderRisk[] }>(base + (audit ? '/audit/risks' : '/risks'), { status, offset, limit: PAGE_SIZE + 1 }),
   sources: (exceptions: boolean, offset: number) =>
     http.get<{ items: FolderSource[] }>(base + '/sources', { parse_failed: exceptions ? 'true' : undefined, offset, limit: PAGE_SIZE + 1 }),
   pending: () => http.get<PendingCount>(base + '/pending'),
   detail: (id: string) => http.get<FolderRisk>(base + '/risks/' + encodeURIComponent(id)),
+  riskPreviewInfo: (eventId: string, target: 'order' | 'local', targetId: string) =>
+    http.get<InvoicePreviewInfo>(base + '/risks/' + encodeURIComponent(eventId) + '/preview-info', {
+      target,
+      target_id: targetId,
+    }),
+  riskPreviewPage: (eventId: string, target: 'order' | 'local', targetId: string, page = 1, member?: number) => {
+    const qs = new URLSearchParams({ target, target_id: targetId, page: String(page) })
+    if (member !== undefined) qs.set('member', String(member))
+    return http.getBlob(base + '/risks/' + encodeURIComponent(eventId) + '/preview-page?' + qs.toString())
+  },
   verify: (id: string, note: string) => http.post<FolderRisk>(base + '/audit/risks/' + encodeURIComponent(id) + '/verify', { note }),
 }
