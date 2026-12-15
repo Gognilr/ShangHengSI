@@ -88,14 +88,26 @@ async def receive_flow_event(
     token: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
-    """接收致远 CIP 表单流程集成推送：校验密钥与模板后立即异步入队，不阻塞 OA 发起。"""
+    """接收致远 CIP 表单流程集成推送：兼容 JSON、表单键值对与 Query 参数，校验密钥后立即异步入队。"""
     response.headers["Cache-Control"] = "no-store"
-    try:
-        payload = await request.json()
-        if not isinstance(payload, dict):
+    payload: dict = {}
+    ctype = (request.headers.get("content-type") or "").lower()
+    if "application/x-www-form-urlencoded" in ctype or "multipart/form-data" in ctype:
+        try:
+            form = await request.form()
+            payload = {str(k): v for k, v in form.items()}
+        except Exception:
             payload = {}
-    except Exception:
-        payload = {}
+    else:
+        try:
+            raw = await request.json()
+            if isinstance(raw, dict):
+                payload = raw
+        except Exception:
+            payload = {}
+    for k, v in request.query_params.items():
+        if k not in payload and v:
+            payload[k] = v
 
     bearer = None
     if authorization and authorization.lower().startswith("bearer "):
