@@ -198,6 +198,34 @@ def _page_invoices(name: str, segs: list[Seg], qrs, width: float, source: str,
         res.invoices.append(inv)
 
 
+def _ocr_with_rotation(name: str, img, qrs, source: str, page: int, source_id: str | None,
+                       res: FileResult, *, single: bool = False) -> None:
+    """对扫描页/照片执行 OCR；若正向 0° 未读出发票，自动按 90°/270°/180° 转正重试。"""
+    base_segs = _ocr_segs(img)
+    base = FileResult()
+    _page_invoices(name, base_segs, qrs, float(img.width), source, page, source_id, base, single=single)
+    if base.invoices or any(reason in (MSG_MULTI, MSG_NON_INVOICE) for _, reason in base.failures):
+        res.invoices.extend(base.invoices)
+        res.failures.extend(base.failures)
+        return
+
+    # 竖条文本框较多时优先尝试 ±90° 转正，否则优先尝试 180° 倒置。
+    tall = sum(1 for s in base_segs if (s.bottom - s.top) > (s.x1 - s.x0) * 1.15)
+    angles = (90, 270, 180) if base_segs and tall >= max(2, int(len(base_segs) * 0.35)) else (180, 90, 270)
+    for angle in angles:
+        rot = img.rotate(angle, expand=True)
+        rot_segs = _ocr_segs(rot)
+        rot_qrs = qr.decode(rot)
+        cand = FileResult()
+        _page_invoices(name, rot_segs, rot_qrs, float(rot.width), source, page, source_id, cand, single=single)
+        if cand.invoices:
+            res.invoices.extend(cand.invoices)
+            res.failures.extend(cand.failures)
+            return
+    res.invoices.extend(base.invoices)
+    res.failures.extend(base.failures)
+
+
 def _render(pdfium_doc, i: int, dpi: int):
     page = pdfium_doc[i]
     try:
@@ -258,7 +286,7 @@ def _read_pdf(name: str, data: bytes, budget: int, source_id: str | None, *, con
                 if not qrs:
                     big, k = _render(doc, i, QR_DPI[1])
                     qrs = qr.decode(big, k / scale)
-                _page_invoices(name, _ocr_segs(img), qrs, float(img.width), "scan", i + 1, source_id, res, single=single)
+                _ocr_with_rotation(name, img, qrs, "scan", i + 1, source_id, res, single=single)
         finally:
             doc.close()
     finally:
@@ -285,7 +313,7 @@ def _read_photo(name: str, data: bytes, budget: int, source_id: str | None, *, s
         img = img.resize((max(1, math.floor(img.width * k)), max(1, math.floor(img.height * k))), Image.LANCZOS)
     img = straighten(img)
     res = FileResult(ocr_pages=1)
-    _page_invoices(name, _ocr_segs(img), qr.decode(img), float(img.width), "photo", 1, source_id, res, single=single)
+    _ocr_with_rotation(name, img, qr.decode(img), "photo", 1, source_id, res, single=single)
     if not res.invoices and not res.failures:
         res.failures.append((1, MSG_NOT_INVOICE))
     return res

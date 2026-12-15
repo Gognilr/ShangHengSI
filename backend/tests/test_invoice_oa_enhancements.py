@@ -565,3 +565,102 @@ def test_partial_zip_display_ignore_preserves_invoices_and_online_preview(actor,
     assert man.json()["item"]["recognized_count"] == 2
     with db_sessionmaker() as db:
         assert len(db.scalars(select(InvoiceOrderLink)).all()) == 2
+
+
+def test_read_ofd_layout_fallback_without_einvoice_or_custom_tag():
+    """纯版面 OFD（无 EInvoice XML、无 CustomTag，且动态值 TextObject 使用整页 Boundary + TextCode X/Y）可准确识别。"""
+    from decimal import Decimal
+    from app.invoice import structured
+
+    content_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Content>
+    <ofd:Layer ID="1">
+      <ofd:TextObject ID="1" Boundary="62 7 64 6" Font="1" Size="6">
+        <ofd:TextCode X="0" Y="5">电子发票（普通发票）</ofd:TextCode>
+      </ofd:TextObject>
+      <ofd:TextObject ID="2" Boundary="140 12 20 4" Font="1" Size="3.5">
+        <ofd:TextCode X="0" Y="3">发票号码：</ofd:TextCode>
+      </ofd:TextObject>
+      <ofd:TextObject ID="3" Boundary="0 0 210 297" Font="1" Size="3.5">
+        <ofd:TextCode X="160" Y="15">26370000000000009876</ofd:TextCode>
+      </ofd:TextObject>
+      <ofd:TextObject ID="4" Boundary="140 18 20 4" Font="1" Size="3.5">
+        <ofd:TextCode X="0" Y="3">开票日期：</ofd:TextCode>
+      </ofd:TextObject>
+      <ofd:TextObject ID="5" Boundary="0 0 210 297" Font="1" Size="3.5">
+        <ofd:TextCode X="160" Y="21">2026年06月18日</ofd:TextCode>
+      </ofd:TextObject>
+      <ofd:TextObject ID="6" Boundary="15 32 14 4" Font="1" Size="3.5">
+        <ofd:TextCode X="0" Y="3">名称：</ofd:TextCode>
+      </ofd:TextObject>
+      <ofd:TextObject ID="7" Boundary="0 0 210 297" Font="1" Size="3.5">
+        <ofd:TextCode X="30" Y="35">示例购买方有限公司</ofd:TextCode>
+      </ofd:TextObject>
+      <ofd:TextObject ID="8" Boundary="115 32 14 4" Font="1" Size="3.5">
+        <ofd:TextCode X="0" Y="3">名称：</ofd:TextCode>
+      </ofd:TextObject>
+      <ofd:TextObject ID="9" Boundary="0 0 210 297" Font="1" Size="3.5">
+        <ofd:TextCode X="130" Y="35">示例销售方有限公司</ofd:TextCode>
+      </ofd:TextObject>
+      <ofd:TextObject ID="10" Boundary="15 92 26 4" Font="1" Size="3.5">
+        <ofd:TextCode X="0" Y="3">价税合计（大写）</ofd:TextCode>
+      </ofd:TextObject>
+      <ofd:TextObject ID="11" Boundary="130 92 16 4" Font="1" Size="3.5">
+        <ofd:TextCode X="0" Y="3">（小写）</ofd:TextCode>
+      </ofd:TextObject>
+      <ofd:TextObject ID="12" Boundary="0 0 210 297" Font="1" Size="3.5">
+        <ofd:TextCode X="148" Y="95">¥128.50</ofd:TextCode>
+      </ofd:TextObject>
+    </ofd:Layer>
+  </ofd:Content>
+</ofd:Page>""".encode("utf-8")
+    ofd_bytes = _make_zip([
+        ("OFD.xml", b"<ofd:OFD xmlns:ofd='http://www.ofdspec.org/2016'/>"),
+        ("Doc_0/Pages/Page_0/Content.xml", content_xml),
+    ])
+    inv = structured.read_ofd(ofd_bytes, single=True)
+    assert not isinstance(inv, str), inv
+    assert inv.number == "26370000000000009876"
+    assert inv.date == "2026-06-18"
+    assert inv.total == Decimal("128.50")
+    assert inv.kind == "数电票（普通发票）"
+    assert inv.buyer_name == "示例购买方有限公司"
+    assert inv.seller_name == "示例销售方有限公司"
+
+
+def test_ocr_auto_rotates_sideways_scanned_invoice(monkeypatch):
+    """扫描件旋转 90° 躺倒时，正向 OCR 未读出票号会自动按 90°/270°/180° 转正重试并识别。"""
+    from decimal import Decimal
+    from PIL import Image
+    from app.invoice import recognize
+    from app.invoice.layout import Seg
+
+    # 原始横图宽 400 高 200（顺时针旋转后）；转 90° CCW 变为宽 200 高 400
+    sideways = Image.new("RGB", (400, 200), "white")
+
+    def fake_ocr(img):
+        if img.size == (400, 200):
+            # 躺倒时的竖条框（h > w）
+            return [Seg("票", 10, 10, 25, 90, 0.9), Seg("据", 40, 10, 55, 90, 0.9)]
+        if img.size == (200, 400):
+            return [
+                Seg("医疗门诊收费票据（电子）", 20, 20, 180, 40, 0.98),
+                Seg("票据代码：37010126", 20, 60, 180, 78, 0.98),
+                Seg("票据号码：1411602117", 20, 82, 180, 100, 0.98),
+                Seg("开票日期：2026-09-16", 20, 104, 180, 122, 0.98),
+                Seg("金额合计（大写）陆拾元整", 20, 180, 160, 198, 0.98),
+                Seg("（小写）¥60.00", 20, 200, 140, 218, 0.98),
+            ]
+        return []
+
+    monkeypatch.setattr(recognize, "_ocr_segs", fake_ocr)
+    monkeypatch.setattr(recognize.qr, "decode", lambda _img, scale=1.0: [])
+    res = recognize.FileResult()
+    recognize._ocr_with_rotation("体检单.pdf", sideways, [], "scan", 1, "oa", res, single=True)
+    assert len(res.invoices) == 1 and not res.failures
+    inv = res.invoices[0]
+    assert inv.code == "37010126"
+    assert inv.number == "1411602117"
+    assert inv.total == Decimal("60.00")
+    assert inv.date == "2026-09-16"

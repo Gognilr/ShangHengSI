@@ -10,12 +10,16 @@ import zipfile
 
 from lxml import etree
 
-from app.invoice.layout import KINDS, QR_KINDS
-from app.invoice.model import Invoice, norm_date, parse_money
+from app.invoice import layout, qr
+from app.invoice.layout import KINDS, QR_KINDS, Seg
+from app.invoice.model import Invoice, Qr, norm_date, parse_money
+from app.parsing.model import LOW_OCR_CONF
 
 MSG_NOT_INVOICE_XML = "不是发票 XML"
 MSG_OFD = "OFD 中读不出结构化数据，请改传 PDF"
 MAX_XML_BYTES = 20 * 1024 * 1024
+_MM_TO_PT = 72.0 / 25.4
+_MAX_OFD_QR_IMAGE_BYTES = 512 * 1024
 
 
 def _parser() -> etree.XMLParser:
@@ -214,11 +218,143 @@ def read_ofd(data: bytes, *, single=False) -> Invoice | str:
                for k in ("number", "code", "date")):
             return MSG_OFD
         return embedded
-    if not values:
-        return MSG_OFD
-    inv = _fill(Invoice(source="ofd"), values)
-    title = " ".join(texts.values())
-    inv.kind = _kind(title, False)
+    if values:
+        inv = _fill(Invoice(source="ofd"), values)
+        title = " ".join(texts.values())
+        inv.kind = _kind(title, False)
+        if inv.number and (inv.total is not None or inv.amount is not None):
+            return inv
+    # 无内嵌 EInvoice XML 且无 CustomTag 的纯版面 OFD：按 GB/T 33190 还原页面文字坐标与内嵌二维码。
+    fallback = _read_ofd_layout(zf, docs, single=single)
+    return fallback if fallback is not None else MSG_OFD
+
+
+def _parse_ofd_delta(attr: str | None) -> float:
+    if not attr:
+        return 0.0
+    parts = attr.split()
+    total = 0.0
+    i = 0
+    while i < len(parts):
+        if parts[i] == "g" and i + 2 < len(parts):
+            try:
+                total += int(parts[i + 1]) * float(parts[i + 2])
+            except ValueError:
+                pass
+            i += 3
+        else:
+            try:
+                total += float(parts[i])
+            except ValueError:
+                pass
+            i += 1
+    return total
+
+
+def _ofd_page_segs(root) -> list[Seg]:
+    segs: list[Seg] = []
+    for el in root.iter():
+        if _local(el) != "TextObject":
+            continue
+        b = (el.get("Boundary") or "").split()
+        if len(b) != 4:
+            continue
+        try:
+            bx, by, bw, bh = map(float, b)
+        except ValueError:
+            continue
+        ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        if el.get("CTM"):
+            try:
+                vals = list(map(float, el.get("CTM").split()))
+                if len(vals) == 6:
+                    ctm = vals
+            except ValueError:
+                pass
+        try:
+            size = float(el.get("Size") or 3.5)
+        except ValueError:
+            size = 3.5
+        scale_y = max(abs(ctm[3]), abs(ctm[0]), 0.1)
+        h_mm = max(size * scale_y, 1.5)
+        tcs = [t for t in el.iter() if _local(t) == "TextCode"]
+        if not tcs:
+            continue
+        # 部分开票软件把 TextObject 的 Boundary 设为整页（如 0 0 210 297），实际坐标写在 TextCode 的 X/Y 上。
+        if bw < 180.0 or bh < 120.0:
+            txt = "".join(t.text or "" for t in tcs).strip()
+            if txt:
+                segs.append(Seg(txt, bx * _MM_TO_PT, by * _MM_TO_PT, (bx + bw) * _MM_TO_PT, (by + bh) * _MM_TO_PT))
+            continue
+        for tc in tcs:
+            txt = (tc.text or "").strip()
+            if not txt:
+                continue
+            try:
+                tx = float(tc.get("X") or 0.0)
+                ty = float(tc.get("Y") or 0.0)
+            except ValueError:
+                tx, ty = 0.0, 0.0
+            px = bx + ctm[0] * tx + ctm[2] * ty + ctm[4]
+            py = by + ctm[1] * tx + ctm[3] * ty + ctm[5]
+            dx = _parse_ofd_delta(tc.get("DeltaX")) * max(abs(ctm[0]), 0.1)
+            w_mm = dx + h_mm if dx > 0 else max(len(txt) * h_mm * 0.6, h_mm)
+            y0 = max(0.0, py - h_mm * 0.85)
+            y1 = py + h_mm * 0.15
+            segs.append(Seg(txt, px * _MM_TO_PT, y0 * _MM_TO_PT, (px + w_mm) * _MM_TO_PT, y1 * _MM_TO_PT))
+    return segs
+
+
+def _decode_ofd_qr(zf: zipfile.ZipFile) -> Qr | None:
+    try:
+        import cv2
+        import numpy as np
+        from PIL import Image
+    except ImportError:
+        return None
+    det = cv2.QRCodeDetector()
+    candidates = [
+        i for i in zf.infolist()
+        if not i.is_dir() and i.file_size <= _MAX_OFD_QR_IMAGE_BYTES
+        and i.filename.lower().endswith((".png", ".jpg", ".jpeg"))
+        and ("qr" in i.filename.lower() or "code" in i.filename.lower())
+    ]
+    for info in candidates[:4]:
+        try:
+            arr = np.asarray(Image.open(io.BytesIO(zf.read(info))).convert("L"))
+        except Exception:
+            continue
+        for border in (0, 24):
+            src = cv2.copyMakeBorder(arr, border, border, border, border, cv2.BORDER_CONSTANT, value=255) if border else arr
+            try:
+                val, _, _ = det.detectAndDecode(src)
+            except cv2.error:
+                val = ""
+            if val:
+                parsed = qr.parse(val)
+                if parsed is not None:
+                    return parsed
+    return None
+
+
+def _read_ofd_layout(zf: zipfile.ZipFile, docs: dict, *, single: bool) -> Invoice | None:
+    pages = [root for root in docs.values() if _local(root) == "Page"]
+    if not pages or (single and len(pages) > 1):
+        return None
+    segs: list[Seg] = []
+    for root in pages:
+        segs.extend(_ofd_page_segs(root))
+    if not segs:
+        return None
+    rows = layout.build_rows(segs)
+    inv = layout.read_invoice(rows, source="ofd", low_conf=LOW_OCR_CONF)
     if not inv.number or (inv.total is None and inv.amount is None):
-        return MSG_OFD
+        return None
+    code = _decode_ofd_qr(zf)
+    if code is not None:
+        if single and code.number and code.number != inv.number:
+            return None
+        if not inv.kind:
+            inv.kind = QR_KINDS.get(code.kind_code, "")
+        inv.qr = code
     return inv
