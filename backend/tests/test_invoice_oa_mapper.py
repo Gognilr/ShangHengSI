@@ -43,6 +43,29 @@ def test_template_projection_keeps_only_confirmed_fields_and_payment_meaning():
         map_form(model, cfg)
 
 
+def test_payment_free_text_fallback_and_negation_guard():
+    # 手填支付备注支持受控已支付语义；否定词与冲突绝不判已支付。
+    for text, paid_at, expected in (
+        ("已支付（补）", "2026-01-02", "paid"),
+        ("已支付(补流程）", "2026-01-02", "paid"),
+        ("建行已支付", "2026-01-02", "paid"),
+        ("已电汇", None, "paid"),
+        ("2026.1.6某行支付2万元，2026.2.14支付500元。", "2026-02-14", "paid"),
+        ("2026.1.6某行支付2万元，2026.2.14支付500元。", None, "unknown"),
+        ("暂未支付，待财务确认", "2026-01-02", "unconfirmed"),
+        ("待支付（补流程）", "2026-01-02", "unconfirmed"),
+        ("已结束", "2026-01-02", "unknown"),
+    ):
+        form = map_form(_detail(("申报编号", "BX-901", None), ("支付情况", text, None),
+                                ("电子发票附件", "", None), ("支付时间", paid_at, None)))
+        assert form.payment_status == expected, (text, paid_at)
+
+    # 原值与显示值在受控语义上冲突时仍保持 unknown
+    conflict = _detail(("申报编号", "BX-902", None), ("支付情况", "暂未支付", "已支付（补流程）"),
+                       ("电子发票附件", "", None), ("支付时间", "2026-01-02", None))
+    assert map_form(conflict).payment_status == "unknown"
+
+
 def test_control_and_optional_flow_select_all_real_download_ids_without_guessing():
     flow = "-9007199254740911111"
     ref = "0009007199254740912222"

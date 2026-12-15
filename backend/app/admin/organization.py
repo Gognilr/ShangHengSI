@@ -3,7 +3,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
-from sqlalchemy import select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -87,6 +87,7 @@ class Entry(BaseModel):
     id: UUID
     name: str
     enabled: bool
+    user_count: int = 0
 
 
 class CompanyEntry(Entry):
@@ -95,11 +96,18 @@ class CompanyEntry(Entry):
 
 @router.get("", dependencies=[Depends(_accounts)])
 def directory(db: Session = Depends(get_db)) -> list[CompanyEntry]:
-    groups = {c.id: CompanyEntry(id=c.id, name=c.name, enabled=c.enabled, departments=[])
+    counts = dict(db.execute(
+        select(User.department_id, func.count(User.id))
+        .where(User.department_id.is_not(None))
+        .group_by(User.department_id)
+    ).all())
+    groups = {c.id: CompanyEntry(id=c.id, name=c.name, enabled=c.enabled, user_count=0, departments=[])
               for c in db.scalars(select(Company).order_by(Company.name))}
     for d in db.scalars(select(Department).order_by(Department.name)):
         if d.company_id in groups:
-            groups[d.company_id].departments.append(Entry.model_validate(d))
+            n = int(counts.get(d.id, 0))
+            groups[d.company_id].departments.append(Entry(id=d.id, name=d.name, enabled=d.enabled, user_count=n))
+            groups[d.company_id].user_count += n
     return list(groups.values())
 
 
@@ -166,3 +174,36 @@ def edit_company(company_id: UUID, body: NameIn | SwitchIn, request: Request, ad
 def edit_department(department_id: UUID, body: NameIn | SwitchIn, request: Request, admin: User = Depends(_accounts),
                     db: Session = Depends(get_db)) -> Entry:
     return _save(db, request, admin, _lock(db, Department, department_id), body)
+
+
+@router.delete("/departments/{department_id}", status_code=204)
+def delete_department(department_id: UUID, request: Request, admin: User = Depends(_accounts),
+                      db: Session = Depends(get_db)) -> None:
+    row = _lock(db, Department, department_id)
+    in_use = db.scalar(select(func.count(User.id)).where(User.department_id == row.id)) or 0
+    if in_use:
+        raise AppError(409, "ORG_IN_USE", f"该部门下仍有 {in_use} 个账号，请先调岗后再删除")
+    company_id = str(row.company_id)
+    db.delete(row)
+    db.flush()
+    audit.record(db, "org_delete", user_id=admin.id, target_type="department", target_id=str(department_id),
+                 detail={"company_id": company_id}, ip=client_ip(request))
+    db.commit()
+
+
+@router.delete("/companies/{company_id}", status_code=204)
+def delete_company(company_id: UUID, request: Request, admin: User = Depends(_accounts),
+                   db: Session = Depends(get_db)) -> None:
+    row = _lock(db, Company, company_id)
+    depts = list(db.scalars(select(Department).where(Department.company_id == row.id).with_for_update()))
+    dept_ids = [d.id for d in depts]
+    if dept_ids:
+        in_use = db.scalar(select(func.count(User.id)).where(User.department_id.in_(dept_ids))) or 0
+        if in_use:
+            raise AppError(409, "ORG_IN_USE", f"该公司下仍有 {in_use} 个账号，请先调岗后再删除")
+        db.execute(delete(Department).where(Department.id.in_(dept_ids)))
+    db.delete(row)
+    db.flush()
+    audit.record(db, "org_delete", user_id=admin.id, target_type="company", target_id=str(company_id),
+                 detail={"deleted_departments": len(dept_ids)}, ip=client_ip(request))
+    db.commit()

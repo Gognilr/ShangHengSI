@@ -37,6 +37,12 @@ function resetFilters(onlyUnassigned = false) {
   query.value = companyFilter.value = deptFilter.value = ''
   pendingOnly.value = onlyUnassigned
 }
+function filterByOrganization(target: { companyId: string; departmentId?: string }) {
+  query.value = ''
+  pendingOnly.value = false
+  companyFilter.value = target.companyId
+  deptFilter.value = target.departmentId ?? ''
+}
 function assignmentLabel(row: UserRow) {
   const org = row.organization
   return org ? `${org.company_name} / ${org.department_name}${org.enabled ? '' : '（已停用）'}` : '待分配'
@@ -57,6 +63,14 @@ async function load() {
     companies.value = directory
     items.value = users.items
     roles.value = roleList.items
+    // 若当前筛选的公司或部门已被删除，自动清空失效筛选
+    const activeCompany = directory.find(c => c.id === companyFilter.value)
+    if (companyFilter.value && !activeCompany) {
+      companyFilter.value = ''
+      deptFilter.value = ''
+    } else if (deptFilter.value && !activeCompany?.departments.some(d => d.id === deptFilter.value)) {
+      deptFilter.value = ''
+    }
   } catch (e) {
     error.value = e instanceof ApiError ? `加载失败：${e.message}` : '加载失败，请刷新页面'
   } finally {
@@ -254,7 +268,7 @@ const dialogTitle = computed(() => (dialog.value === 'create' ? '新增账号' :
         <el-button type="primary" :disabled="loading || !!error || !canAssign" @click="openCreate"><template #icon><Plus :size="16" :stroke-width="1.75" /></template>新增账号</el-button>
       </div>
     </div>
-    <AccountDirectory v-model="directoryOpen" :companies="companies" :refresh="load" :error="error" />
+    <AccountDirectory v-model="directoryOpen" :companies="companies" :refresh="load" :error="error" @filter="filterByOrganization" />
     <div v-if="error">
       <SiNotice type="error" :closable="false" :title="error" class="gap" />
       <el-button @click="load">重新加载</el-button>

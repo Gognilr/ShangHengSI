@@ -468,7 +468,10 @@ const blocks = computed<Block[]>(() => {
   let stash: DiffChange[] = []  // 表格中间的整段删除：等表格结束再单列，不把表格拆开
   const flush = () => { if (stash.length) { flat.push({ t: 'gone', changes: stash }); stash = [] } }
   for (const node of nodes) {
-    const segs = buildSegs(node.loc, node.text ?? '', counter)
+    // 非正文区域（页眉、页脚、文本框、批注、隐藏工作表）不参与脱敏与外发，仅本机原文展示
+    const segs = node.part === 'body'
+      ? buildSegs(node.loc, node.text ?? '', counter)
+      : [{ text: node.text ?? '', k: 'plain' as const, i: 0 }]
     const base: NodeView = { node, segs, changed: segs.some(s => s.k !== 'plain') }
     const nv = diffing ? { ...base, changed: false, diff: byLoc.get(node.loc) } : isResult.value ? annotate(base) : base
     const root = rootByCell.get(node.loc)
@@ -812,6 +815,12 @@ function onPaperMouseUp() {
   const outer = wrap.value.getBoundingClientRect()
   if (result.notice) { pickNotice.value = result.notice; pickPos.value = { left: 12, top: 8 }; return }
   const s = result.selection!
+  const pickedNode = active.value?.nodes.find(n => n.loc === s.loc)
+  if (pickedNode && pickedNode.part !== 'body') {
+    pickNotice.value = `${PART_LABELS[pickedNode.part] ?? '该区域'}不外发，无需脱敏`
+    pickPos.value = { left: 12, top: 8 }
+    return
+  }
   pick.value = s
   pickPos.value = { left: Math.max(8, Math.min(s.rect.left - outer.left, outer.width - 380)), top: Math.max(4, s.rect.top - outer.top - 50) }
 }
@@ -1088,7 +1097,10 @@ defineExpose({ locate, switchFile, toggleView, cancel, showDiff, reloadActive })
             <FindingTags v-if="b.nv.tags" :tags="b.nv.tags" />
             <span v-if="b.nv.diff && (b.nv.diff.untracked || diffTag(b.nv.diff))" class="d-tag" :class="{ 'd-tag-u': b.nv.diff.untracked && b.nv.diff.type !== 'format' }">{{ b.nv.diff.untracked && b.nv.diff.type !== 'format' ? (b.nv.diff.mixed ? '部分未留痕' : '未留痕') : diffTag(b.nv.diff) }}</span>
             <div v-if="b.nv.node.loc === 'NOTE'" class="side-label">本次补充说明</div>
-            <span v-else-if="b.nv.node.part !== 'body'" class="side-label">{{ PART_LABELS[b.nv.node.part] ?? b.nv.node.part }}</span>
+            <div v-else-if="b.nv.node.part !== 'body'" class="side-head">
+              <span class="side-label">{{ PART_LABELS[b.nv.node.part] ?? b.nv.node.part }}</span>
+              <span class="side-local-tag">不外发</span>
+            </div>
             <span v-if="b.nv.node.clause_no && b.nv.node.part === 'body' && !(b.nv.node.text ?? '').trimStart().startsWith(b.nv.node.clause_no)" class="clause">{{ b.nv.node.clause_no }}</span>
             <DiffText v-if="b.nv.diff" :c="b.nv.diff" />
             <NodeText v-else :nv="b.nv" :ai="view === 'ai'" :sel-id="selectedSuspectId" :sel-ph="selectedPlaceholder" :sel-fid="selectedFindingId" :layer="lyr(layer)" :kf="kindFilter" />
@@ -1246,8 +1258,12 @@ defineExpose({ locate, switchFile, toggleView, cancel, showDiff, reloadActive })
 .node.head { font-weight: 600; margin-top: 18px; }
 .clause { margin-right: 8px; color: var(--si-ink-3); font-size: calc(13px * var(--si-fs)); }
 .side { padding-left: 12px; border-left: 2px solid var(--si-hair-strong); color: var(--si-ink-3); font-size: calc(13px * var(--si-fs)); }
+.paper.ai .side, .ly-c .side { opacity: .42; }
 .note { margin-top: 28px; padding-top: 16px; border-top: 1px dashed var(--si-hair-strong); }
-.side-label { margin-bottom: 4px; color: var(--si-ink-3); font-size: calc(13px * var(--si-fs)); }
+.side-head { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+.side-label { color: var(--si-ink-3); font-size: calc(13px * var(--si-fs)); }
+.note > .side-label { margin-bottom: 4px; }
+.side-local-tag { display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: var(--si-radius-tag); background: var(--si-blue-tint); color: var(--si-blue-ink); font: var(--si-font-badge); font-weight: 500; }
 .tbl { width: 100%; margin: 10px 0; border-collapse: collapse; font-size: calc(14px * var(--si-fs)); }
 .tbl td, .word-grid :deep(td) { padding: 6px 8px; border: 1px solid var(--si-hair-strong); vertical-align: top; overflow-wrap: anywhere; white-space: pre-wrap; }
 .word-grid :deep(table) { width: 100%; border-collapse: collapse; font-size: calc(14px * var(--si-fs)); }

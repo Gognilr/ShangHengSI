@@ -107,17 +107,39 @@ def _date(value) -> tuple[datetime | None, bool]:
         raise MappingError("OA_DATE_INVALID") from None
 
 
-def _payment(row, paid_values, unconfirmed_values):
-    # 同时支持字段原值与显示值；有一个是模板配置的业务值即可，两者相互矛盾则绝不判已支付。
+_UNCONFIRMED_TEXT = re.compile(
+    r"(?:未支付|未付|待支付|待付|未确认|暂缓|取消|退回|作废|不付|未转|待转|未打款|未汇|未到账|部分未付)"
+)
+_PAID_TEXT = re.compile(r"(?:已支付|已付款|已付讫|已电汇|已转账|已打款|已汇款|已结清|已付清|已网银)")
+_PAYMENT_ACTION = re.compile(r"(?:支付|付款|电汇|转账|打款|汇款)")
+
+
+def _payment_candidate(value: str, paid_values, unconfirmed_values, *, has_paid_at: bool) -> str | None:
+    if value in paid_values:
+        return "paid"
+    if value in unconfirmed_values:
+        return "unconfirmed"
+    # OA 支付情况为手填文本框时，先拦截否定词，绝不将未付/暂缓等文本判为已支付。
+    if _UNCONFIRMED_TEXT.search(value):
+        return "unconfirmed"
+    if _PAID_TEXT.search(value) or (has_paid_at and _PAYMENT_ACTION.search(value)):
+        return "paid"
+    return None
+
+
+def _payment(row, paid_values, unconfirmed_values, *, paid_at: datetime | None = None):
+    # 同时支持字段原值与显示值；精准配置优先，受控语义兜底，两者相互矛盾则绝不判已支付。
     states = set()
+    has_paid_at = paid_at is not None
     for raw in (row.get("value"), row.get("displayValue")):
         if type(raw) not in (int, str):
             continue
         value = str(raw).strip()
-        if value in paid_values:
-            states.add("paid")
-        if value in unconfirmed_values:
-            states.add("unconfirmed")
+        if not value:
+            continue
+        matched = _payment_candidate(value, paid_values, unconfirmed_values, has_paid_at=has_paid_at)
+        if matched is not None:
+            states.add(matched)
     return states.pop() if len(states) == 1 else "unknown"
 
 
@@ -171,7 +193,7 @@ def map_form(detail: dict, field_map: dict | None = None, *, paid_values=DEFAULT
     paid, paid_day = _date(_value(picked.get("paid_at", {})))
     return MappedForm(
         str(number).strip(), declared,
-        _payment(picked["payment_status"], paid_values, unconfirmed_values),
+        _payment(picked["payment_status"], paid_values, unconfirmed_values, paid_at=paid),
         paid, attachment_ref, declared_day, paid_day,
     )
 

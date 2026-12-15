@@ -426,3 +426,49 @@ def test_disabled_organization_keeps_existing_members_without_new_assignments(ad
         assert own["department_name"] == "财务处" and own["enabled"] is False
         assert c.patch(path, json={"enabled": True}, headers=h).status_code == 200
     assert _create(c, csrf, organization=org).status_code == 201
+
+
+def test_organization_counts_and_delete_protection(admin, make_user, db_sessionmaker):
+    c, csrf = admin
+    h = _hdr(csrf)
+    co_a = c.post(f"{ORG}/companies", json={"name": "虚构删除公司甲"}, headers=h).json()["id"]
+    d_a1 = c.post(f"{ORG}/companies/{co_a}/departments", json={"name": "综合部"}, headers=h).json()["id"]
+    d_a2 = c.post(f"{ORG}/companies/{co_a}/departments", json={"name": "法务部"}, headers=h).json()["id"]
+    co_b = c.post(f"{ORG}/companies", json={"name": "虚构删除公司乙"}, headers=h).json()["id"]
+    d_b1 = c.post(f"{ORG}/companies/{co_b}/departments", json={"name": "业务部"}, headers=h).json()["id"]
+
+    staff = make_user("org_member")
+    assert c.patch(f"{USERS}/{staff.id}", headers=h, json={
+        "organization": {"company_id": co_a, "department_id": d_a1, "previous_department_id": None},
+    }).status_code == 200
+
+    listed = {item["id"]: item for item in c.get(ORG).json()}
+    assert listed[co_a]["user_count"] == 1
+    assert {d["id"]: d["user_count"] for d in listed[co_a]["departments"]} == {d_a1: 1, d_a2: 0}
+    assert listed[co_b]["user_count"] == 0
+
+    # 有账号归属的部门与公司均不允许删除
+    r_dept = c.delete(f"{ORG}/departments/{d_a1}", headers=h)
+    assert r_dept.status_code == 409 and r_dept.json()["code"] == "ORG_IN_USE"
+    r_co = c.delete(f"{ORG}/companies/{co_a}", headers=h)
+    assert r_co.status_code == 409 and r_co.json()["code"] == "ORG_IN_USE"
+
+    # 无账号的空部门可删除
+    assert c.delete(f"{ORG}/departments/{d_a2}", headers=h).status_code == 204
+    assert c.delete(f"{ORG}/departments/{d_a2}", headers=h).status_code == 404
+
+    # 调岗离开后，无账号公司连同其下空部门一并删除
+    assert c.patch(f"{USERS}/{staff.id}", headers=h, json={
+        "organization": {"company_id": co_b, "department_id": d_b1, "previous_department_id": d_a1},
+    }).status_code == 200
+    assert c.delete(f"{ORG}/companies/{co_a}", headers=h).status_code == 204
+    remaining = {item["id"] for item in c.get(ORG).json()}
+    assert co_a not in remaining and co_b in remaining
+
+    # 审计记录只记 ID 与数量，不泄露公司与部门名称
+    with db_sessionmaker() as db:
+        deletes = list(db.scalars(select(AuditLog).where(AuditLog.action == "org_delete")))
+        assert len(deletes) == 2
+        dump = " ".join(f"{r.target_type} {r.target_id} {r.detail}" for r in deletes)
+        for secret in ("虚构删除公司甲", "综合部", "法务部"):
+            assert secret not in dump

@@ -67,7 +67,7 @@ const SECTIONS: { title: string; items: Menu[] }[] = [
   { title: '工具', items: [
     { key: 'meeting', to: '/meeting', label: '会议纪要', icon: Mic, mc: 'meet', perms: ['use.meeting'] },
     { key: 'translate', to: '/translate', label: '翻译', icon: Languages, mc: 'trans' },
-    { key: 'invoice', get to() { return auth.can(...folderPage.perms) ? folderPage.path : batchPage.path },
+    { key: 'invoice', get to() { return auth.can(...batchPage.perms) ? batchPage.path : folderPage.path },
       label: batchPage.label, icon: ReceiptText, mc: 'inv', perms: invoicePerms },
   ] },
   { title: '', items: [{ key: 'history', to: '/history', label: '历史记录', icon: ClockFading }] },

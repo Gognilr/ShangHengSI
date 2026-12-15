@@ -289,6 +289,29 @@ def test_sync_empty_ref_zip_extraction_and_attachment_closure(actor, monkeypatch
     assert retry_resp.is_success, retry_resp.text
 
 
+def test_oa_zip_supports_toll_nested_archive_and_legacy_filename_bytes():
+    from app.invoice_folder import archives
+    from app.security.errors import AppError
+
+    xml_a, xml_b = _xml("26370000000000000201", "88.00"), _xml("26370000000000000202", "99.00")
+    # 1. 票根网两层嵌套包：invoice.zip + invoiceDetail.zip（附属明细包跳过，真实发票展开）
+    toll_zip = _make_zip([
+        ("invoice.zip", _make_zip([("toll_1.xml", xml_a), ("toll_2.xml", xml_b)])),
+        ("invoiceDetail.zip", _make_zip([("summary.pdf", b"%PDF-1.4 detail")])),
+    ])
+    members = archives.expand_oa_zip(toll_zip)
+    assert members == [("xml", xml_a), ("xml", xml_b)]
+
+    # 2. 超过两层的嵌套 ZIP 仍被拒绝，防止深度递归
+    deep_zip = _make_zip([("l1.zip", _make_zip([("l2.zip", _make_zip([("a.xml", xml_a)]))]))])
+    with pytest.raises(AppError):
+        archives.expand_oa_zip(deep_zip)
+
+    # 3. 非 UTF-8 乱码导致的 C1 字符（如 \x8e）文件名不再被 OA ZIP 误杀
+    c1_zip = _make_zip([("dzfp_\u008e_demo.xml", xml_a)])
+    assert archives.expand_oa_zip(c1_zip) == [("xml", xml_a)]
+
+
 def test_ledger_detail_owner_isolation_and_delete_protection(actor, db_sessionmaker):
     owner_client, owner_csrf = actor("inv-owner", "use.invoice_folder")
     other_client, other_csrf = actor("inv-other", "use.invoice_folder")

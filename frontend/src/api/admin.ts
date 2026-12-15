@@ -17,7 +17,7 @@ export const lawsyncApi = {
 // ---- 账号（设置 - 账号） ----
 export type UserStatus = 'active' | 'disabled'
 
-export interface DirectoryEntry { id: string; name: string; enabled: boolean }
+export interface DirectoryEntry { id: string; name: string; enabled: boolean; user_count: number }
 export interface AccountCompany extends DirectoryEntry { departments: DirectoryEntry[] }
 export type AssignmentChoice = Pick<AccountAssignment, 'company_id' | 'department_id'>
 
@@ -28,6 +28,8 @@ export const accountDirectoryApi = {
   addDepartment: (id: string, name: string) => http.post<DirectoryEntry>(`${org}/companies/${id}/departments`, { name }),
   edit: (kind: 'companies' | 'departments', id: string, body: { name: string } | { enabled: boolean }) =>
     http.patch<DirectoryEntry>(`${org}/${kind}/${id}`, body),
+  remove: (kind: 'companies' | 'departments', id: string) =>
+    http.delete<void>(`${org}/${kind}/${id}`),
 }
 
 export interface UserRow {
