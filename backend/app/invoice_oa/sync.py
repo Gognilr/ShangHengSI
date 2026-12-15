@@ -409,7 +409,7 @@ def fetch_attachment_content(db, attachment_id: uuid.UUID, *, client_factory=Non
                 raise AppError(409, "OA_ATTACHMENT_MISSING", "OA 报销单中已找不到该附件，请核对后选择忽略")
             from app.invoice import intake
             ext = intake.EXTS.get((target_ref.extension or "").lower().lstrip("."))
-            if ext not in ("pdf", "jpg", "png", "zip", "rar"):
+            if ext not in ("pdf", "jpg", "png", "zip", "rar", "7z"):
                 raise AppError(422, "OA_PREVIEW_UNSUPPORTED", "该附件格式不支持在线预览，请核对 OA 原单")
             data = client.download(target_ref.file_id, ext, expected_size=target_ref.size)
             fname = target_ref.filename or (crypto.decrypt_text(attachment.file_name_enc) if attachment.file_name_enc else f"attachment.{ext}")

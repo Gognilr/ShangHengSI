@@ -88,9 +88,11 @@ def decode(image, scale: float = 1.0) -> list[Qr]:
     if h < 40 or w < 40:
         return []
 
-    # 发票二维码默认位于左上角，次选整图（旋转/裁剪图）与右上角；仅在原图未命中时执行。
+    # 发票二维码常见位置：左上角（数电/增值税）、右侧中部（铁路电子客票）、整图、右上角。
     candidates: list[tuple[float, float, int, object]] = [
         (0.0, 0.0, _ROI_PAD, arr[:max(40, int(h * 0.48)), :max(40, int(w * 0.38))]),
+        (float(int(w * 0.62)), float(int(h * 0.24)), _ROI_PAD,
+         arr[int(h * 0.24):max(int(h * 0.24) + 40, int(h * 0.82)), int(w * 0.62):]),
     ]
     if max(h, w) <= 2400:
         candidates.append((0.0, 0.0, 0, arr))
@@ -107,6 +109,7 @@ def decode(image, scale: float = 1.0) -> list[Qr]:
             for variant in (
                 up,
                 cv2.adaptiveThreshold(up, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 7),
+                cv2.adaptiveThreshold(up, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 21, 5),
                 cv2.threshold(up, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1],
                 cv2.addWeighted(up, 1.8, cv2.GaussianBlur(up, (0, 0), 1.5), -0.8, 0),
             ):

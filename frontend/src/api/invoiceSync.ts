@@ -110,6 +110,14 @@ export interface OaAttachmentActionResult {
   item: OaAttachmentIssue
   gap_cleared: boolean
   sync: SyncView
+  added?: number
+}
+export interface ManualInvoiceEntryInput {
+  kind: 'digital' | 'traditional' | 'fiscal' | 'other'
+  number: string
+  code?: string
+  issue_date?: string | null
+  total?: string | null
 }
 const admin = '/admin/invoice-oa/sync'
 export const invoiceSync = {
@@ -130,5 +138,12 @@ export const invoiceSync = {
   },
   ignoreAttachment: (attachmentId: string, reason: 'non_invoice' | 'verified_manually' | 'unreadable' = 'non_invoice') =>
     http.post<OaAttachmentActionResult>(admin + '/attachments/' + encodeURIComponent(attachmentId) + '/ignore', { reason }),
+  unignoreAttachment: (attachmentId: string) =>
+    http.post<OaAttachmentActionResult>(admin + '/attachments/' + encodeURIComponent(attachmentId) + '/unignore'),
+  manualRecordAttachment: (attachmentId: string, entries: ManualInvoiceEntryInput[], markResolved = true) =>
+    http.post<OaAttachmentActionResult>(admin + '/attachments/' + encodeURIComponent(attachmentId) + '/manual-entries', {
+      entries,
+      mark_resolved: markResolved,
+    }),
   coverage: () => http.get<FolderCoverage>('/invoice-folder/coverage'),
 }

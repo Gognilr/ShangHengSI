@@ -28,17 +28,17 @@ MSG_NO_NUMBER = "未读到发票号码"
 MSG_MULTI = "这一页像有多张发票，请分开后再传"
 MSG_OCR_FULL = "本批扫描件与照片已满 100 页，其余未识别"
 
-# 税务发票硬保护词：出现任一词时绝不自动判为非发票，宁留待人工预览核对。
-_TAX_INVOICE_HARD_GUARD = (
-    "发票代码", "发票号码", "增值税", "数电票", "电子发票", "电子客票", "报销凭证",
-)
+# 票据硬保护词：出现任一词时绝不自动判为非发票，宁留待识别或人工预览核对。
 _GENERAL_INVOICE_GUARD = (
     "发票", "电子客票", "报销凭证", "价税合计", "税额", "税率", "纳税人",
     "购买方", "销售方", "车票", "票价", "航班", "机票", "开票人", "机器编号", "校验码",
+    "票据代码", "票据号码", "非税收入", "财政部监制", "财政电子票据", "财政票据",
+    "医疗门诊收费票据", "医疗住院收费票据",
 )
 _TEXT_PDF_INVOICE_GUARD = (
     "发票", "客票", "报销凭证", "价税合计", "税额", "税率", "纳税人", "开票",
     "购买方", "销售方", "车票", "乘车", "航班", "机票", "通行费", "收据", "票据",
+    "非税收入", "财政",
 )
 _NON_INVOICE_TITLES = (
     "出差行程计划单", "网约车行程单", "出行行程单", "行程报销单", "乘车明细",
@@ -53,27 +53,22 @@ _NON_INVOICE_TITLES = (
 
 
 def is_certain_non_invoice(body: str, *, source: str, has_qr: bool) -> bool:
-    """高置信度非发票判定（仅用于 OA 同步自动过滤）：无二维码、无税务发票特征，且有明确非票据证据。"""
+    """高置信度非发票判定（仅用于 OA 同步自动过滤）：无二维码、无税务/财政票据特征，且有明确非票据证据。"""
     if has_qr or not body:
+        return False
+    upper = body.upper()
+    if "OFFICIALRECEIPT" in upper or "IMMIGRATION" in upper:
         return False
     cjk_count = sum(1 for ch in body if "\u4e00" <= ch <= "\u9fff")
 
-    # 1. 财政非税收入电子票据 / 财政票据明细（不是税务发票，不含发票代码/发票号码）
-    is_fiscal = (
-        any(t in body for t in ("非税收入", "财政电子票据", "财政票据"))
-        or ("票据代码" in body and "票据号码" in body)
-    )
-    if is_fiscal and not any(t in body for t in _TAX_INVOICE_HARD_GUARD):
-        return True
-
-    # 2. 明确的非发票辅助单据或手机支付/订单截图（要求可读汉字足够多，防止模糊票面误杀）
+    # 1. 明确的非发票辅助单据或手机支付/订单截图（要求可读汉字足够多，防止模糊票面误杀）
     if cjk_count >= 15 and not any(t in body for t in _GENERAL_INVOICE_GUARD):
         if any(t in body for t in _NON_INVOICE_TITLES):
             return True
         if ("付款" in body and "实付" in body) or ("订单编号" in body and ("实付" in body or "支付方式" in body)):
             return True
 
-    # 3. 原生文字层 PDF（非 OCR 扫描）且有大量正常汉字（排除乱码字体），但完全不含任何票据相关词汇
+    # 2. 原生文字层 PDF（非 OCR 扫描）且有大量正常汉字（排除乱码字体），但完全不含任何票据相关词汇
     if source == "text" and cjk_count >= 40 and not any(t in body for t in _TEXT_PDF_INVOICE_GUARD):
         return True
 

@@ -61,7 +61,7 @@ def _parse(extension: str, data: bytes, budget: int, *, oa_direct=False, continu
     from app.worker import ocr_slot
 
     ext = intake.EXTS.get(extension.lower().lstrip("."))
-    if not ext or ext in ("zip", "rar") or len(data) > intake.MAX_FILE_BYTES:
+    if not ext or ext in ("zip", "rar", "7z") or len(data) > intake.MAX_FILE_BYTES:
         return recognize.FileResult(failures=[(None, "UNSUPPORTED_OR_TOO_LARGE")])
     try:
         if ext == "ofd":
@@ -425,7 +425,7 @@ def ingest_local(db: Session, user, manifest: Manifest, files: list[tuple[str, b
             raise AppError(409, "FILE_SHA256_MISMATCH", "文件已改变，请重新送检")
         group = []
         members = (archives.expand(data, meta, remaining_bytes, remaining_entries, ext=ext)
-                   if ext in ("zip", "rar") else [(ext, data, meta)])
+                   if ext in ("zip", "rar", "7z") else [(ext, data, meta)])
         for subext, body, observation in members:
             remaining_entries -= 1
             remaining_bytes -= len(body)
@@ -467,6 +467,24 @@ def record_oa_attachment_failure(db: Session, attachment: InvoiceOAAttachment, r
     attachment.parse_status = "unrecognized"
     obs = _Observation(digest or ("0" * 64), attachment=attachment)
     _source(db, obs, None, f"att:{reason_code}", reason_code)
+
+
+def record_manual_oa_invoices(db: Session, attachment: InvoiceOAAttachment,
+                              entries: list[tuple[NormalizedIdentity, Invoice]], *,
+                              mark_resolved: bool = True) -> list[dict]:
+    """管理员对照预览图人工补录有效票据：复用同一查重与风险告警管线，保留已有自动识别关联。"""
+    from sqlalchemy import delete
+
+    _write_lock(db)
+    db.flush()
+    digest = attachment.file_sha256 or ("0" * 64)
+    if mark_resolved:
+        db.execute(delete(InvoiceSource).where(
+            InvoiceSource.attachment_id == attachment.id,
+            InvoiceSource.identity_id.is_(None),
+        ))
+        attachment.parse_status = "recognized"
+    return _record(db, _Observation(digest, attachment=attachment), (entries, []), coverage(db))
 
 
 def ingest_oa_attachment(db: Session, attachment: InvoiceOAAttachment, extension: str, data: bytes, *,

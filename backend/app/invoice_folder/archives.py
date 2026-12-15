@@ -15,7 +15,7 @@ from app.invoice_folder.schemas import MAX_BYTES
 from app.security.errors import AppError
 
 MAX_MEMBERS = 100
-ARCHIVE_EXTS = ("zip", "rar")
+ARCHIVE_EXTS = ("zip", "rar", "7z")
 _ARCHIVE_OK = 0
 _ARCHIVE_EOF = 1
 _ARCHIVE_WARN = -20
@@ -65,6 +65,8 @@ def _libarchive():
     lib.archive_read_support_format_rar.restype = ctypes.c_int
     lib.archive_read_support_format_rar5.argtypes = [ctypes.c_void_p]
     lib.archive_read_support_format_rar5.restype = ctypes.c_int
+    lib.archive_read_support_format_7zip.argtypes = [ctypes.c_void_p]
+    lib.archive_read_support_format_7zip.restype = ctypes.c_int
     lib.archive_read_open_memory.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
     lib.archive_read_open_memory.restype = ctypes.c_int
     lib.archive_read_next_header.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
@@ -109,12 +111,14 @@ def _is_archive_body(ext: str, body: bytes) -> bool:
         return body.startswith(b"PK\x03\x04")
     if ext == "rar":
         return body.startswith(b"Rar!\x1a\x07\x00") or body.startswith(b"Rar!\x1a\x07\x01\x00")
+    if ext == "7z":
+        return body.startswith(b"7z\xbc\xaf\x27\x1c")
     return False
 
 
-def _iter_rar_entries(data: bytes, remaining_bytes: int, remaining_entries: int, *, skip_junk: bool = False,
-                      max_depth: int = 1, _budget: list[int] | None = None):
-    if not _is_archive_body("rar", data):
+def _iter_libarchive_entries(arc_ext: str, data: bytes, remaining_bytes: int, remaining_entries: int, *,
+                             skip_junk: bool = False, max_depth: int = 1, _budget: list[int] | None = None):
+    if not _is_archive_body(arc_ext, data):
         raise _bad()
     lib = _libarchive()
     if lib is None:
@@ -128,9 +132,12 @@ def _iter_rar_entries(data: bytes, remaining_bytes: int, remaining_entries: int,
     yielded = False
     total_headers = 0
     try:
-        if (lib.archive_read_support_format_rar(arc) != _ARCHIVE_OK
-                or lib.archive_read_support_format_rar5(arc) != _ARCHIVE_OK
-                or lib.archive_read_open_memory(arc, buf, len(data)) != _ARCHIVE_OK):
+        if arc_ext == "7z":
+            fmt_ok = lib.archive_read_support_format_7zip(arc) == _ARCHIVE_OK
+        else:
+            fmt_ok = (lib.archive_read_support_format_rar(arc) == _ARCHIVE_OK
+                      and lib.archive_read_support_format_rar5(arc) == _ARCHIVE_OK)
+        if not fmt_ok or lib.archive_read_open_memory(arc, buf, len(data)) != _ARCHIVE_OK:
             raise _bad()
         entry = ctypes.c_void_p()
         read_buf = ctypes.create_string_buffer(_RAR_READ_CHUNK)
@@ -194,7 +201,8 @@ def _iter_rar_entries(data: bytes, remaining_bytes: int, remaining_entries: int,
                     yielded = True
                     yield f"{key}/{sub_key}", sub_name, sub_ext, sub_body
                 continue
-            if (body.startswith(b"PK\x03\x04") and ext != "ofd") or _is_archive_body("rar", body):
+            if ((body.startswith(b"PK\x03\x04") and ext != "ofd")
+                    or _is_archive_body("rar", body) or _is_archive_body("7z", body)):
                 raise _bad()
             yielded = True
             display = posixpath.basename(path) or "未命名"
@@ -278,9 +286,9 @@ def _iter_entries(data: bytes, remaining_bytes: int, remaining_entries: int, *, 
 
 def _iter_archive_entries(ext: str, data: bytes, remaining_bytes: int, remaining_entries: int, *,
                           skip_junk: bool = False, max_depth: int = 1, _budget: list[int] | None = None):
-    if ext == "rar":
-        return _iter_rar_entries(data, remaining_bytes, remaining_entries, skip_junk=skip_junk,
-                                 max_depth=max_depth, _budget=_budget)
+    if ext in ("rar", "7z"):
+        return _iter_libarchive_entries(ext, data, remaining_bytes, remaining_entries, skip_junk=skip_junk,
+                                        max_depth=max_depth, _budget=_budget)
     return _iter_entries(data, remaining_bytes, remaining_entries, skip_junk=skip_junk,
                          max_depth=max_depth, _budget=_budget)
 

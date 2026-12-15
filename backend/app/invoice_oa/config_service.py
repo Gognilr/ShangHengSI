@@ -654,7 +654,7 @@ def _diagnose(db, user_id, body, t, cfg, base, password, allow_http, scope=None)
                 client.login(cfg.rest_username, password, login_name=cfg.login_name)
                 report(at)
                 at = "download"
-                sample_ref = next((ref for ref in refs if ref.extension in ("pdf", "zip", "rar", "ofd", "xml")), None)
+                sample_ref = next((ref for ref in refs if ref.extension in ("pdf", "zip", "rar", "7z", "ofd", "xml")), None)
                 if sample_ref is None:
                     report(at, "unverified", "NO_SAMPLE_PDF")
                     return

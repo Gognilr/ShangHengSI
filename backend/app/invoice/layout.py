@@ -133,6 +133,11 @@ def _sp(word: str) -> str:
 _CJK = r"一-鿿"
 NUMBER_LABEL = re.compile(rf"(?<![{_CJK}]){_sp('发票号码')}\s*:?")
 CODE_LABEL = re.compile(rf"(?<![{_CJK}]){_sp('发票代码')}\s*:?")
+FISCAL_NUMBER_LABEL = re.compile(rf"(?<![{_CJK}]){_sp('票据号码')}\s*:?")
+FISCAL_CODE_LABEL = re.compile(rf"(?<![{_CJK}]){_sp('票据代码')}\s*:?")
+FISCAL_TOTAL_LABEL = re.compile(rf"{_sp('金额合计')}")
+FISCAL_PAYER_LABEL = re.compile(rf"(?:{_sp('交款人')}|{_sp('缴款人')})\s*:?")
+FISCAL_PAYEE_LABEL = re.compile(rf"(?:{_sp('收款单位')}|{_sp('执收单位')})\s*:?")
 DATE_LABEL = re.compile(rf"(?:{_sp('开票日期')}|{_sp('填开日期')})\s*:?")
 NAME_LABEL = re.compile(rf"(?<![目务物品行程票]){_sp('名称')}\s*:?")
 TAX_LABEL = re.compile(rf"(?:{_sp('统一社会信用代码')}\s*/?\s*)?{_sp('纳税人识别号')}\s*:?|{_sp('统一社会信用代码')}\s*:?")
@@ -266,7 +271,110 @@ def detect_kind(rows: list[Row]) -> str:
 
 def looks_like_invoice(rows: list[Row]) -> bool:
     text = re.sub(r"\s+", "", "".join(r.norm for r in rows))
+    if re.search(r"票据代码", text) and re.search(r"票据号码", text):
+        return True
     return bool(re.search(r"发票|客票|行程单", text)) and bool(re.search(r"号码|合计|票价", text))
+
+
+def _read_fiscal_receipt(rows: list[Row], inv: Invoice, confs: dict[str, float]) -> bool:
+    """财政部监制电子票据（医疗收费票据、非税收入通用票据等）：8 位票据代码 + 10 位票据号码。"""
+    code_got = None
+    for hit in _hits(rows, FISCAL_CODE_LABEL)[:1]:
+        code_got = _value_after(rows, hit, re.compile(r"\d{8}"))
+    num_got = None
+    for hit in _hits(rows, FISCAL_NUMBER_LABEL)[:1]:
+        num_got = _value_after(rows, hit, re.compile(r"\d{10}"))
+    if not code_got or not num_got:
+        return False
+
+    inv.code, confs["code"] = code_got[0], code_got[1]
+    inv.number, confs["number"] = num_got[0], num_got[1]
+    full = re.sub(r"\s+", "", "".join(r.norm for r in rows))
+    if "医疗门诊收费票据" in full:
+        inv.kind = "财政电子票据（医疗门诊）"
+    elif "医疗住院收费票据" in full:
+        inv.kind = "财政电子票据（医疗住院）"
+    elif "非税收入" in full:
+        inv.kind = "财政电子票据（非税收入）"
+    else:
+        inv.kind = "财政电子票据"
+
+    for hit in _hits(rows, FISCAL_PAYER_LABEL)[:1]:
+        got = _text_after(rows, hit)
+        if got:
+            val = got[0].strip(" :\t")
+            if val and not re.match(r"统一社会信用代码", val):
+                inv.buyer_name, confs["buyer_name"] = val, got[1]
+    for hit in _hits(rows, FISCAL_PAYEE_LABEL)[:1]:
+        got = _text_after(rows, hit)
+        if got:
+            val = got[0].strip(" :\t")
+            if val:
+                inv.seller_name, confs["seller_name"] = val, got[1]
+    for hit in _hits(rows, FISCAL_TOTAL_LABEL)[:1]:
+        row = rows[hit.row]
+        small = row.norm.find("小写", hit.end)
+        money = _money_in(row, small if small >= 0 else hit.end)
+        if not money and hit.row + 1 < len(rows):
+            money = _money_in(rows[hit.row + 1])
+        if money:
+            val = parse_money(money[0][1])
+            if val is not None:
+                inv.total = inv.amount = val
+                inv.tax = parse_money("0.00")
+                confs["total"] = confs["amount"] = confs["tax"] = money[0][2]
+    return True
+
+
+def _read_my_evisa_receipt(rows: list[Row], inv: Invoice, confs: dict[str, float]) -> bool:
+    """马来西亚移民局电子签证官方收据（IMMIGRATION DEPARTMENT OFFICIAL RECEIPT / VLN System）。"""
+    joined = "\n".join(r.norm for r in rows)
+    compact = re.sub(r"\s+", "", joined).upper()
+    if not ("OFFICIALRECEIPT" in compact and ("IMMIGRATION" in compact or "VLNSYSTEM" in compact or "VISAFEE" in compact)):
+        return False
+    m_rec = re.search(r"Receipt\s*No\.?\s*:?\s*([A-Za-z0-9_-]{6,32})", joined, re.IGNORECASE)
+    m_ref = re.search(r"Reference\s*No\.?\s*:?\s*([A-Za-z0-9/_-]{6,48})", joined, re.IGNORECASE)
+    number = m_rec.group(1).strip() if m_rec else (m_ref.group(1).strip() if m_ref else "")
+    if not number:
+        return False
+    inv.kind = "境外电子签证收据（MYR）"
+    inv.code = "MY-EVISA"
+    inv.number = number.upper()
+    confs["code"] = confs["number"] = 1.0
+    m_date = re.search(r"Date\s*:?\s*(\d{2})/(\d{2})/(\d{4})", joined, re.IGNORECASE)
+    if m_date:
+        inv.date = norm_date(m_date.group(3), m_date.group(2), m_date.group(1)) or ""
+    m_total = re.search(r"Total\s*\**\s*(\d+(?:\.\d{2})?)", joined, re.IGNORECASE)
+    if m_total:
+        val = parse_money(m_total.group(1))
+        if val is not None:
+            inv.total = inv.amount = val
+            inv.tax = parse_money("0.00")
+    inv.seller_name = "Immigration Department of Malaysia"
+    return True
+
+
+def _read_grab_receipt(rows: list[Row], inv: Invoice, confs: dict[str, float]) -> bool:
+    """Grab 电子收据（Your Grab E-Receipt / 预订号 / Booking ID）。"""
+    joined = "\n".join(r.norm for r in rows)
+    compact = re.sub(r"\s+", "", joined).upper()
+    if "GRAB" not in compact or not any(k in compact for k in ("E-RECEIPT", "JUSTGRAB", "BOOKINGID", "预订号")):
+        return False
+    m_id = re.search(r"(?:预订号|Booking\s*ID)\s*:?\s*([A-Za-z0-9-]{8,32})", joined, re.IGNORECASE)
+    if not m_id:
+        return False
+    inv.kind = "境外网约车收据（Grab）"
+    inv.code = "GRAB"
+    inv.number = m_id.group(1).strip().upper()
+    confs["code"] = confs["number"] = 1.0
+    m_total = re.search(r"(?:RM|MYR|SGD|THB|VND|PHP|IDR)\s*(\d+(?:\.\d{2})?)", joined, re.IGNORECASE)
+    if m_total:
+        val = parse_money(m_total.group(1))
+        if val is not None:
+            inv.total = inv.amount = val
+            inv.tax = parse_money("0.00")
+    inv.seller_name = "Grab"
+    return True
 
 
 # ---------------------------------------------------------------- 一张票
@@ -387,6 +495,11 @@ def read_invoice(rows: list[Row], *, source: str, low_conf: float) -> Invoice:
 
     _read_items(rows, inv, sum_hits[0].row if sum_hits else (total_rows[0].row if total_rows else len(rows)))
     _read_remark(rows, inv, total_rows[0].row if total_rows else -1)
+
+    if not inv.number:
+        if not _read_fiscal_receipt(rows, inv, confs):
+            if not _read_my_evisa_receipt(rows, inv, confs):
+                _read_grab_receipt(rows, inv, confs)
 
     if source in ("scan", "photo"):
         inv.low = [k for k, c in confs.items() if not _conf_ok(c, low_conf)]

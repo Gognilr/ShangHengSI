@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ApiError } from '@/api/http'
 import {
   invoiceSync,
+  type ManualInvoiceEntryInput,
   type OaAttachmentIssue,
   type OaAttachmentPreviewInfo,
   type OaAttachmentPreviewMember,
@@ -35,9 +36,84 @@ const previewPageLoading = ref(false)
 const previewError = ref('')
 const previewUrl = ref('')
 const previewPage = ref(1)
+const previewRotation = ref(0)
 const previewMemberIndex = ref<number | null>(null)
 let previewInfoSeq = 0
 let previewPageSeq = 0
+
+function rotatePreview() {
+  previewRotation.value = (previewRotation.value + 90) % 360
+}
+
+// 人工补录入账表单（对照预览图手动补录有效票据并纳入查重）
+interface ManualRow {
+  kind: 'digital' | 'traditional' | 'fiscal' | 'other'
+  code: string
+  number: string
+  issue_date: string
+  total: string
+}
+const manualOpen = ref(false)
+const manualSaving = ref(false)
+const manualError = ref('')
+const manualRows = ref<ManualRow[]>([])
+
+function newManualRow(): ManualRow {
+  return { kind: 'digital', code: '', number: '', issue_date: '', total: '' }
+}
+
+function toggleManualPanel() {
+  manualError.value = ''
+  manualOpen.value = !manualOpen.value
+  if (manualOpen.value && !manualRows.value.length) {
+    manualRows.value = [newManualRow()]
+  }
+}
+
+function addManualRow() {
+  if (manualRows.value.length < 20) manualRows.value.push(newManualRow())
+}
+
+function removeManualRow(idx: number) {
+  manualRows.value.splice(idx, 1)
+  if (!manualRows.value.length) manualRows.value.push(newManualRow())
+}
+
+async function submitManualEntries() {
+  if (!previewItem.value || manualSaving.value) return
+  manualError.value = ''
+  const payload: ManualInvoiceEntryInput[] = []
+  for (let i = 0; i < manualRows.value.length; i++) {
+    const r = manualRows.value[i]
+    const num = r.number.trim()
+    const code = r.code.trim()
+    if (!num) {
+      manualError.value = `请填写第 ${i + 1} 条票据号码。`
+      return
+    }
+    payload.push({
+      kind: r.kind,
+      number: num,
+      code: r.kind === 'digital' ? '' : code,
+      issue_date: r.issue_date.trim() || null,
+      total: r.total.trim() || null,
+    })
+  }
+  manualSaving.value = true
+  try {
+    const res = await invoiceSync.manualRecordAttachment(previewItem.value.attachment_id, payload, true)
+    emit('updated', res.sync)
+    closePreview()
+    notice.value = res.gap_cleared
+      ? `已人工补录 ${res.added ?? payload.length} 张票据并纳入查重；全部待核对附件已清零，历史覆盖缺口已自动解除。`
+      : `已人工补录 ${res.added ?? payload.length} 张票据并纳入查重。`
+    await load()
+  } catch (e) {
+    manualError.value = e instanceof ApiError ? e.message : '人工补录未完成，请核对格式后重试。'
+  } finally {
+    manualSaving.value = false
+  }
+}
 
 function revokePreviewUrl() {
   if (previewUrl.value) {
@@ -62,11 +138,11 @@ const previewTotalPages = computed(() => {
 const reasonMap: Record<string, { label: string; tip: string }> = {
   UNSUPPORTED_FORMAT: {
     label: '格式不支持或非发票文件',
-    tip: '该附件不是单张电子发票或可解压的 ZIP / RAR 压缩包（如 Word 等），核对后可直接确认忽略。',
+    tip: '该附件不是单张电子发票或可解压的 ZIP / RAR / 7Z 压缩包（如 Word 等），核对后可直接确认忽略。',
   },
   FILE_TOO_LARGE: {
     label: '附件体积超限',
-    tip: '单张发票上限 20 MB、ZIP / RAR 压缩包上限 32 MB。核对原单后可确认忽略。',
+    tip: '单张发票上限 20 MB、ZIP / RAR / 7Z 压缩包上限 32 MB。核对原单后可确认忽略。',
   },
   ARCHIVE_INVALID: {
     label: '压缩包损坏、加密或超限',
@@ -183,6 +259,7 @@ async function openPreview(item: OaAttachmentIssue) {
   previewInfo.value = null
   previewError.value = ''
   previewPage.value = 1
+  previewRotation.value = 0
   previewMemberIndex.value = null
   previewOpen.value = true
   previewLoading.value = true
@@ -213,6 +290,7 @@ function selectMember(m: OaAttachmentPreviewMember) {
   if (!previewItem.value || !m.preview_kind) return
   previewMemberIndex.value = m.index
   previewPage.value = 1
+  previewRotation.value = 0
   void loadPreviewPage(previewItem.value.attachment_id, 1, m.index)
 }
 
@@ -227,6 +305,9 @@ function closePreview() {
   previewInfoSeq++
   previewPageSeq++
   previewOpen.value = false
+  manualOpen.value = false
+  manualError.value = ''
+  manualRows.value = []
   revokePreviewUrl()
 }
 
@@ -278,6 +359,23 @@ async function ignore(item: OaAttachmentIssue) {
   }
 }
 
+async function unignore(item: OaAttachmentIssue) {
+  if (busyId.value || batchBusy.value) return
+  busyId.value = item.attachment_id
+  error.value = ''
+  notice.value = ''
+  try {
+    const res = await invoiceSync.unignoreAttachment(item.attachment_id)
+    emit('updated', res.sync)
+    notice.value = '已撤销忽略，该附件已退回「待处理」清单，可重新识别或人工补录入账。'
+    await load()
+  } catch (e) {
+    error.value = formatError(e, '撤销忽略未完成，请稍后重试。')
+  } finally {
+    busyId.value = ''
+  }
+}
+
 async function reparseAll() {
   if (batchBusy.value || busyId.value || !items.value.length) return
   batchBusy.value = true
@@ -315,7 +413,7 @@ async function reparseAll() {
     @update:model-value="emit('update:modelValue', $event)">
     <div class="att-drawer">
       <p class="intro">
-        核对以下未能自动识别的 OA 报销单附件（支持 ZIP / RAR 重新解压识别，以及 PDF、图片与压缩包成员在线预览）。全部处理完成后，该流程的历史连续覆盖缺口将自动解除。
+        核对以下未能自动识别的 OA 报销单附件（支持 ZIP / RAR / 7Z 重新解压识别，以及 PDF、图片与压缩包成员在线预览和人工补录入账）。全部处理完成后，该流程的历史连续覆盖缺口将自动解除。
       </p>
       <div class="toolbar">
         <div class="tabs" role="group" aria-label="附件状态筛选">
@@ -373,6 +471,12 @@ async function reparseAll() {
                 </template>
               </el-popconfirm>
             </template>
+            <template v-else>
+              <el-button size="small" :loading="busyId === item.attachment_id"
+                :disabled="batchBusy || (!!busyId && busyId !== item.attachment_id)" @click="unignore(item)">
+                撤销忽略
+              </el-button>
+            </template>
           </div>
         </article>
       </div>
@@ -399,22 +503,55 @@ async function reparseAll() {
           </aside>
 
           <section class="preview-stage">
-            <div v-if="previewTotalPages > 1" class="pager">
-              <el-button size="small" :disabled="previewPage <= 1 || previewPageLoading"
-                @click="goPage(previewPage - 1)">上一页</el-button>
-              <span class="meta">第 {{ previewPage }} / {{ previewTotalPages }} 页</span>
-              <el-button size="small" :disabled="previewPage >= previewTotalPages || previewPageLoading"
-                @click="goPage(previewPage + 1)">下一页</el-button>
+            <div class="pager">
+              <template v-if="previewTotalPages > 1">
+                <el-button size="small" :disabled="previewPage <= 1 || previewPageLoading"
+                  @click="goPage(previewPage - 1)">上一页</el-button>
+                <span class="meta">第 {{ previewPage }} / {{ previewTotalPages }} 页</span>
+                <el-button size="small" :disabled="previewPage >= previewTotalPages || previewPageLoading"
+                  @click="goPage(previewPage + 1)">下一页</el-button>
+              </template>
+              <el-button v-if="previewUrl" size="small" @click="rotatePreview">旋转 90°</el-button>
             </div>
             <div class="stage-canvas">
               <p v-if="previewPageLoading" class="empty">正在从 OA 加载预览…</p>
-              <img v-else-if="previewUrl" :src="previewUrl" :alt="previewItem?.file_name || '附件预览'" class="stage-img" />
+              <img v-else-if="previewUrl" :src="previewUrl" :alt="previewItem?.file_name || '附件预览'"
+                class="stage-img" :style="previewRotation ? { transform: `rotate(${previewRotation}deg)` } : undefined" />
               <p v-else class="empty">
                 {{ previewInfo.kind === 'archive' ? '压缩包内没有可直接预览的 PDF 或图片文件。' : '暂无可显示画面。' }}
               </p>
             </div>
           </section>
         </div>
+
+        <section v-if="manualOpen && previewItem && tab === 'open'" class="manual-box" aria-label="人工补录入账">
+          <header class="manual-head">
+            <strong>人工补录入账（入库后立即参与全公司查重，并保留已自动识别的发票）</strong>
+            <el-button size="small" text @click="addManualRow">+ 再加一张</el-button>
+          </header>
+          <SiNotice v-if="manualError" type="error" title="请核对填写内容" :description="manualError" />
+          <div v-for="(row, idx) in manualRows" :key="idx" class="manual-row">
+            <select v-model="row.kind" class="manual-input kind-select" aria-label="票据类型">
+              <option value="digital">数电/客票（20位号码）</option>
+              <option value="fiscal">财政票据（8位代码+10位号码）</option>
+              <option value="traditional">传统发票（代码+8位号码）</option>
+              <option value="other">国际/其他票据（编号）</option>
+            </select>
+            <input v-if="row.kind !== 'digital'" v-model="row.code" class="manual-input code-input"
+              :placeholder="row.kind === 'fiscal' ? '8位票据代码' : row.kind === 'traditional' ? '10/12位发票代码' : '分类(选填,如MY-EVISA)'" />
+            <input v-model="row.number" class="manual-input num-input"
+              :placeholder="row.kind === 'digital' ? '20位发票号码' : row.kind === 'fiscal' ? '10位票据号码' : row.kind === 'traditional' ? '8位发票号码' : '票据/收据编号'" />
+            <input v-model="row.issue_date" type="date" class="manual-input date-input" aria-label="开票日期（选填）" />
+            <input v-model="row.total" class="manual-input amt-input" placeholder="金额(选填)" />
+            <el-button v-if="manualRows.length > 1" size="small" text @click="removeManualRow(idx)">删</el-button>
+          </div>
+          <div class="manual-actions">
+            <el-button size="small" @click="manualOpen = false">收起</el-button>
+            <el-button type="primary" size="small" :loading="manualSaving" @click="submitManualEntries">
+              保存入账并完成核验
+            </el-button>
+          </div>
+        </section>
       </div>
 
       <template v-if="previewItem && tab === 'open'" #footer>
@@ -422,18 +559,20 @@ async function reparseAll() {
           <span class="meta">
             报销单 {{ previewItem.order_number || '未记录单号' }}
             <template v-if="previewItem.recognized_count > 0">
-              · 已提取 {{ previewItem.recognized_count }} 张发票（忽略时自动保留）
+              · 已提取 {{ previewItem.recognized_count }} 张发票（保留入库）
             </template>
           </span>
           <div class="actions">
             <el-button size="small" @click="closePreview">关闭</el-button>
+            <el-button size="small" :disabled="batchBusy || !!busyId || manualSaving"
+              @click="toggleManualPanel">{{ manualOpen ? '收起补录' : '人工补录入账' }}</el-button>
             <el-button type="primary" size="small" :loading="busyId === previewItem.attachment_id"
-              :disabled="batchBusy || (!!busyId && busyId !== previewItem.attachment_id)"
+              :disabled="batchBusy || (!!busyId && busyId !== previewItem.attachment_id) || manualSaving"
               @click="reparse(previewItem)">重新识别</el-button>
             <el-popconfirm :title="ignoreConfirmTitle(previewItem)"
               confirm-button-text="确认忽略" cancel-button-text="取消" width="300" @confirm="ignore(previewItem)">
               <template #reference>
-                <el-button size="small" :disabled="batchBusy || !!busyId">
+                <el-button size="small" :disabled="batchBusy || !!busyId || manualSaving">
                   {{ previewItem.recognized_count > 0 ? '忽略未识别项' : '确认忽略' }}
                 </el-button>
               </template>
@@ -477,9 +616,20 @@ async function reparseAll() {
 
 .preview-stage { display: grid; gap: 10px; align-content: start; }
 .pager { display: flex; align-items: center; justify-content: center; gap: 12px; font-variant-numeric: tabular-nums; }
-.stage-canvas { border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-surface-2); min-height: 360px; max-height: 62vh; overflow: auto; display: flex; align-items: center; justify-content: center; padding: 12px; }
-.stage-img { max-width: 100%; height: auto; display: block; border-radius: var(--si-radius-control); box-shadow: var(--si-shadow-1); background: var(--si-surface-1); }
+.stage-canvas { border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-surface-2); min-height: 360px; max-height: 58vh; overflow: auto; display: flex; align-items: flex-start; justify-content: center; padding: 12px; }
+.stage-img { max-width: 100%; height: auto; display: block; margin: auto; border-radius: var(--si-radius-control); box-shadow: var(--si-shadow-1); background: var(--si-surface-1); }
 .preview-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+
+.manual-box { border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-surface-1); padding: 12px; display: grid; gap: 10px; }
+.manual-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font: var(--si-font-meta); color: var(--si-ink-2); }
+.manual-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.manual-input { height: 32px; padding: 0 10px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-control); background: var(--si-surface-1); color: var(--si-ink-1); font: var(--si-font-body); font-variant-numeric: tabular-nums; }
+.kind-select { min-width: 190px; }
+.code-input { width: 150px; }
+.num-input { flex: 1; min-width: 180px; }
+.date-input { width: 140px; }
+.amt-input { width: 108px; }
+.manual-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
 @media (max-width: 720px) {
   .preview-layout.has-sidebar { grid-template-columns: 1fr; }

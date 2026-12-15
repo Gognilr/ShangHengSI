@@ -17,8 +17,8 @@ MAX_FILE_BYTES = 20 * 1024 * 1024
 MAX_TOTAL_BYTES = 200 * 1024 * 1024
 MAX_ZIP_ENTRIES = 200
 MAX_OCR_PAGES = 100
-EXTS = {"pdf": "pdf", "jpg": "jpg", "jpeg": "jpg", "png": "png", "xml": "xml", "ofd": "ofd", "zip": "zip", "rar": "rar"}
-SUPPORTED_TEXT = "PDF、JPG、PNG、XML、OFD、ZIP、RAR"
+EXTS = {"pdf": "pdf", "jpg": "jpg", "jpeg": "jpg", "png": "png", "xml": "xml", "ofd": "ofd", "zip": "zip", "rar": "rar", "7z": "7z"}
+SUPPORTED_TEXT = "PDF、JPG、PNG、XML、OFD、ZIP、RAR、7Z"
 
 
 @dataclass
@@ -47,6 +47,8 @@ def _sniff(ext: str, data: bytes) -> bool:
         return head.startswith(b"PK\x03\x04")
     if ext == "rar":
         return head.startswith(b"Rar!\x1a\x07\x00") or head.startswith(b"Rar!\x1a\x07\x01\x00")
+    if ext == "7z":
+        return head.startswith(b"7z\xbc\xaf\x27\x1c")
     return False
 
 
@@ -97,14 +99,14 @@ def collect(raw: list[tuple[str | None, bytes]]) -> tuple[list[Item], list[Unrec
             raise _bad("FILE_CONTENT_MISMATCH", f"文件内容与扩展名不符：{name}")
         if ext == "ofd":
             _check_ofd(data, name)
-        if ext not in ("zip", "rar"):
+        if ext not in ("zip", "rar", "7z"):
             items.append(Item(name, ext, data, str(upload_no)))
             continue
-        if ext == "rar":
+        if ext in ("rar", "7z"):
             from app.invoice_folder import archives
 
             try:
-                rar_members = archives.expand_oa_archive(data, "rar")
+                rar_members = archives.expand_oa_archive(data, ext)
             except AppError:
                 raise _bad("FILE_CONTENT_MISMATCH", f"压缩包无法读取或已加密：{name}") from None
             for entry_no, (inner_raw, _raw_ext, body) in enumerate(rar_members, start=1):
@@ -112,7 +114,7 @@ def collect(raw: list[tuple[str | None, bytes]]) -> tuple[list[Item], list[Unrec
                 source_id = f"{upload_no}:{entry_no}"
                 source = SourceRef(source_id)
                 inner_ext = EXTS.get(inner.rsplit(".", 1)[-1].lower() if "." in inner else "")
-                if inner_ext in ("zip", "rar"):
+                if inner_ext in ("zip", "rar", "7z"):
                     skipped.append(Unrecognized(inner, "压缩包里的压缩包未打开", source))
                     continue
                 if inner_ext is None:
@@ -145,7 +147,7 @@ def collect(raw: list[tuple[str | None, bytes]]) -> tuple[list[Item], list[Unrec
             if info.file_size > MAX_FILE_BYTES:
                 raise _bad("FILE_TOO_LARGE", f"单个文件不超过 20 MB：{inner}")
             inner_ext = EXTS.get(inner.rsplit(".", 1)[-1].lower() if "." in inner else "")
-            if inner_ext in ("zip", "rar"):
+            if inner_ext in ("zip", "rar", "7z"):
                 skipped.append(Unrecognized(inner, "压缩包里的压缩包未打开", source))
                 continue
             if inner_ext is None:

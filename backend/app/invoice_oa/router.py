@@ -173,3 +173,17 @@ def sync_ignore_attachment(attachment_id: UUID, body: state.AttachmentIgnoreRequ
                            user: User = Depends(_oa), db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
     return state.ignore_attachment(db, attachment_id, user.id, body.reason)
+
+
+@router.post("/sync/attachments/{attachment_id}/unignore")
+def sync_unignore_attachment(attachment_id: UUID, response: Response,
+                             user: User = Depends(_oa), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return state.unignore_attachment(db, attachment_id, user.id)
+
+
+@router.post("/sync/attachments/{attachment_id}/manual-entries")
+def sync_manual_entries(attachment_id: UUID, body: state.ManualEntriesRequest, response: Response,
+                        user: User = Depends(_oa), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return state.manual_record_attachment(db, attachment_id, user.id, body)

@@ -77,6 +77,21 @@ class AttachmentIgnoreRequest(BaseModel):
     reason: Literal["non_invoice", "verified_manually", "unreadable"] = "non_invoice"
 
 
+class ManualInvoiceEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["digital", "traditional", "fiscal", "other"] = "digital"
+    number: str = Field(min_length=4, max_length=64)
+    code: str = Field(default="", max_length=24)
+    issue_date: date | None = None
+    total: str | None = Field(default=None, max_length=32)
+
+
+class ManualEntriesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    entries: list[ManualInvoiceEntry] = Field(min_length=1, max_length=20)
+    mark_resolved: bool = True
+
+
 def _rows(db, *, enabled_only=False):
     query = (select(InvoiceOATemplate, InvoiceOAConnection, InvoiceSyncState)
              .join(InvoiceOAConnection, InvoiceOAConnection.id == InvoiceOATemplate.connection_id)
@@ -415,7 +430,7 @@ def _preview_kind(file_name: str | None) -> str | None:
         return "image"
     if ext == "pdf":
         return "pdf"
-    if ext in ("zip", "rar"):
+    if ext in ("zip", "rar", "7z"):
         return "archive"
     return None
 
@@ -487,6 +502,29 @@ def ignore_attachment(db: Session, attachment_id: UUID, user_id: UUID, reason: s
     item = _attachment_item(db, att, order)
     db.commit()
     return {"item": item, "gap_cleared": gap_cleared, "sync": admin_view(db)}
+
+
+def unignore_attachment(db: Session, attachment_id: UUID, user_id: UUID) -> dict:
+    """撤销人工忽略：将附件放回待处理清单，以便重新识别或人工补录入账。"""
+    db.execute(text("SELECT pg_advisory_xact_lock(1936289908, 3902)"))
+    att = db.scalar(select(InvoiceOAAttachment).where(InvoiceOAAttachment.id == attachment_id).with_for_update())
+    if att is None:
+        raise NotFoundError("OA_ATTACHMENT_NOT_FOUND", "附件记录不存在")
+    order = db.get(InvoiceOAOrder, att.order_id)
+    if order is None:
+        raise NotFoundError("OA_ATTACHMENT_NOT_FOUND", "附件对应报销单不存在")
+    if att.parse_status != "manual_ignored":
+        raise AppError(409, "OA_ATTACHMENT_NOT_IGNORED", "该附件当前不是已人工忽略状态")
+    has_recognized = db.scalar(select(InvoiceSource.id).where(
+        InvoiceSource.attachment_id == att.id, InvoiceSource.identity_id.is_not(None)
+    ).limit(1)) is not None
+    att.parse_status = "partial" if has_recognized else "unrecognized"
+    db.flush()
+    audit.record(db, "invoice_oa_att_unignore", user_id=user_id, target_type="invoice_oa_attachment",
+                 target_id=str(att.id), detail={"restored_status": att.parse_status})
+    item = _attachment_item(db, att, order)
+    db.commit()
+    return {"item": item, "gap_cleared": False, "sync": admin_view(db)}
 
 
 def _cached_attachment_content(db: Session, attachment_id: UUID, *, client_factory=None) -> tuple[str, str, bytes]:
@@ -652,6 +690,70 @@ def preview_attachment_page(db: Session, attachment_id: UUID, user_id: UUID, *,
                  target_id=str(attachment_id), detail={"page": page, "member": member})
     db.commit()
     return jpeg
+
+
+def manual_record_attachment(db: Session, attachment_id: UUID, user_id: UUID,
+                             body: ManualEntriesRequest) -> dict:
+    """管理员对照预览图人工补录 1～20 张有效票据入库并触发查重，默认清除该附件待核对状态与覆盖缺口。"""
+    from decimal import Decimal, InvalidOperation
+
+    from app.invoice.model import Invoice
+    from app.invoice_folder import service as folder_service
+    from app.invoice_folder.identity import IdentityError, normalize_manual_entry
+    from app.invoice_oa.sync import clear_resolved_gap
+
+    parsed_entries = []
+    seen_canonical: set[str] = set()
+    err_tips = {
+        "INVALID_DIGITAL_NUMBER": "数电票/客票号码须为 20 位数字",
+        "INVALID_TRADITIONAL_IDENTITY": "传统发票须填写 10 或 12 位发票代码与 8 位发票号码",
+        "INVALID_FISCAL_IDENTITY": "财政电子票据须填写 8 位票据代码与 10 位票据号码",
+        "INVALID_OTHER_IDENTITY": "国际/其他票据编号须为 4～64 位字母、数字、/、- 或 _",
+        "INVALID_AMOUNT": "金额格式不正确",
+    }
+    for idx, entry in enumerate(body.entries, start=1):
+        amt: Decimal | None = None
+        if entry.total is not None and entry.total.strip():
+            raw_amt = entry.total.strip().replace(",", "").replace("¥", "").replace("￥", "")
+            try:
+                amt = Decimal(raw_amt)
+            except InvalidOperation:
+                raise AppError(422, "MANUAL_ENTRY_INVALID", f"第 {idx} 条金额格式不正确") from None
+        try:
+            norm = normalize_manual_entry(entry.kind, entry.number, entry.code, total=amt)
+        except IdentityError as exc:
+            tip = err_tips.get(exc.reason, "票据编号格式不正确")
+            raise AppError(422, "MANUAL_ENTRY_INVALID", f"第 {idx} 条：{tip}") from None
+        if norm.canonical in seen_canonical:
+            continue
+        seen_canonical.add(norm.canonical)
+        inv = Invoice(
+            source="manual",
+            kind=entry.kind,
+            number=norm.number,
+            code=norm.code,
+            date=entry.issue_date.isoformat() if entry.issue_date else "",
+            amount=norm.amount,
+            total=norm.total,
+        )
+        parsed_entries.append((norm, inv))
+
+    db.execute(text("SELECT pg_advisory_xact_lock(1936289908, 3902)"))
+    att = db.scalar(select(InvoiceOAAttachment).where(InvoiceOAAttachment.id == attachment_id).with_for_update())
+    if att is None:
+        raise NotFoundError("OA_ATTACHMENT_NOT_FOUND", "附件记录不存在")
+    order = db.get(InvoiceOAOrder, att.order_id)
+    if order is None:
+        raise NotFoundError("OA_ATTACHMENT_NOT_FOUND", "附件对应报销单不存在")
+    folder_service.record_manual_oa_invoices(db, att, parsed_entries, mark_resolved=body.mark_resolved)
+    folder_service.refresh_oa_order(db, order)
+    db.flush()
+    gap_cleared = clear_resolved_gap(db, order.template_id) if body.mark_resolved else False
+    audit.record(db, "invoice_oa_manual_entry", user_id=user_id, target_type="invoice_oa_attachment",
+                 target_id=str(att.id), detail={"count": len(parsed_entries), "gap_cleared": gap_cleared})
+    item = _attachment_item(db, att, order)
+    db.commit()
+    return {"item": item, "added": len(parsed_entries), "gap_cleared": gap_cleared, "sync": admin_view(db)}
 
 
 def reparse_attachment_action(db: Session, attachment_id: UUID, user_id: UUID, *, client_factory=None) -> dict:

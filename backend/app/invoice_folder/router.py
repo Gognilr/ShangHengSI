@@ -109,7 +109,7 @@ async def quick_check(request: Request, response: Response, user: User = Depends
             if not isinstance(upload, UploadFile) or not upload.size:
                 raise AppError(422, "INVALID_UPLOAD", "请选择一张发票")
             ext = intake.EXTS.get((upload.filename or "").rpartition(".")[2].lower())
-            if not ext or ext in ("zip", "rar"):
+            if not ext or ext in ("zip", "rar", "7z"):
                 raise AppError(422, "UNSUPPORTED_FILE", "请选择单张 PDF、XML、OFD、JPG 或 PNG 发票")
             if upload.size > intake.MAX_FILE_BYTES:
                 raise AppError(413, "UPLOAD_TOO_LARGE", "单张发票不能超过 20 MB")
