@@ -149,6 +149,26 @@ function selectConnection(conn: OaConnection | null) {
   void checkAddress()
 }
 
+const connEditing = ref<'new' | string | null>(null)
+const expandedTplRow = ref<number | null>(null)
+
+function editConnection(conn: OaConnection) {
+  connEditing.value = conn.id
+  selectConnection(conn)
+}
+
+function startNewConnection() {
+  connEditing.value = 'new'
+  selectConnection(null)
+}
+
+function collapseConnection() {
+  connEditing.value = null
+  if (connections.value.length) {
+    selectConnection(connections.value[0])
+  }
+}
+
 function add(t?: OaTemplate, presetCompany?: string) {
   const defaultConnId = connections.value[0]?.id ?? ''
   const row: OaTemplate = t ?? {
@@ -161,19 +181,36 @@ function add(t?: OaTemplate, presetCompany?: string) {
     paid_values: ['已支付'],
     unconfirmed_values: ['未支付', '未确认支付', '待支付'],
   }
+  const nextRow = ++sequence
   templates.value.push({
     ...row,
     connection_id: row.connection_id || defaultConnId,
     flow_name: row.flow_name ?? '',
     field_map: { ...row.field_map },
-    row: ++sequence,
+    row: nextRow,
     existing: !!t,
     paidText: row.paid_values.join('、'),
     unconfirmedText: row.unconfirmed_values.join('、'),
   })
+  if (!t) {
+    expandedTplRow.value = nextRow
+    draftSources.value = true
+  }
 }
 
-const existingCompanies = computed(() => [...new Set(templates.value.map(t => t.company.trim()).filter(Boolean))])
+function removeTemplate(index: number) {
+  const removed = templates.value[index]
+  templates.value.splice(index, 1)
+  if (removed && expandedTplRow.value === removed.row) {
+    expandedTplRow.value = null
+  }
+  draftSources.value = true
+}
+
+function hasCustomFields(t: { field_map: Record<string, string | undefined> }) {
+  return Object.values(t.field_map).some(v => typeof v === 'string' && !!v.trim())
+}
+
 const syncRevision = ref(0)
 const sourceRevision = ref('')
 type Area = 'connection' | 'sources' | 'diagnose' | 'sync'
@@ -254,6 +291,7 @@ function applyConnection(s: OaState, preferId?: string | null) {
     allow_http: keepHttp,
   })
   password.value = ''
+  if (!list.length) connEditing.value = 'new'
   syncRevision.value++
 }
 
@@ -265,6 +303,7 @@ function applySources(s: OaState) {
   s.templates.forEach(t => add(t))
   sourceRevision.value = s.sources_revision
   draftSources.value = false
+  expandedTplRow.value = null
   const found = templates.value.find(t => (previousId && t.id === previousId) || (previousCode && t.template_code === previousCode))
     ?? templates.value[0]
   sample.row = found?.row ?? null
@@ -550,6 +589,7 @@ async function saveConnection() {
       ?? result.connections[result.connections.length - 1]?.id
     applyConnection(result, targetId)
     await readback('connection', targetId)
+    if (alive && !needsReadback.connection) connEditing.value = null
   } catch (e) {
     if (alive) showError('connection', message(e))
   } finally {
@@ -564,6 +604,7 @@ async function removeConnection(conn: OaConnection) {
   try {
     const result = await invoiceOa.deleteConnection(conn.id)
     if (alive) {
+      if (connEditing.value === conn.id) connEditing.value = null
       applyConnection(result)
       applySources(result)
     }
@@ -694,79 +735,140 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
       </nav>
 
       <el-form v-if="area !== 'sync'" :disabled="!!busy" label-position="left" label-width="124px" @submit.prevent>
-        <!-- 步骤 1：多 OA 服务器连接 -->
+        <!-- 步骤 1：多 OA 服务器连接（统一折叠摘要卡片） -->
         <SettingSection v-if="area === 'connection'" title="OA 服务器连接"
-          description="致远 OA 只读通道。可配置多台内网 OA 服务器，每台独立保存凭据与放行确认。">
+          description="致远 OA 只读通道。已保存的服务器自动收起为摘要卡片，点击「编辑」即可展开调整。">
           <template #actions>
-            <el-button v-if="connections.length" type="primary" plain @click="selectConnection(null)">添加 OA 服务器</el-button>
+            <el-button type="primary" plain @click="startNewConnection">+ 添加 OA 服务器</el-button>
           </template>
 
-          <div v-if="connections.length" class="conn-list" role="list">
-            <div v-for="c in connections" :key="c.id" class="conn-card"
-              :class="{ active: selectedConnId === c.id }" role="listitem" @click="selectConnection(c)">
-              <div class="conn-meta">
-                <strong>{{ c.name || c.base_url }}</strong>
-                <SiBadge :tone="c.enabled ? 'ok' : 'neutral'">{{ c.enabled ? '已启用' : '已停用' }}</SiBadge>
-                <SiBadge v-if="c.base_url.startsWith('http://')" :tone="c.http_confirmed ? 'warn' : 'danger'">
-                  {{ c.http_confirmed ? 'HTTP 已确认' : '待确认 HTTP' }}
-                </SiBadge>
-                <span class="sub">{{ c.base_url }} · 账号 {{ c.rest_username }} · {{ c.template_count }} 条流程</span>
+          <div class="oa-cards" role="list">
+            <article v-for="c in connections" :key="c.id" class="oa-card"
+              :class="{ expanded: connEditing === c.id }" role="listitem">
+              <div class="oa-card-stripe" :class="c.enabled ? 'is-enabled' : 'is-disabled'" />
+              <div class="oa-card-body">
+                <header class="oa-card-head">
+                  <div class="oa-card-summary">
+                    <div class="oa-card-title-row">
+                      <strong>{{ c.name || c.base_url }}</strong>
+                      <SiBadge :tone="c.enabled ? 'ok' : 'neutral'">{{ c.enabled ? '已启用' : '已停用' }}</SiBadge>
+                      <SiBadge v-if="c.base_url.startsWith('http://')" :tone="c.http_confirmed ? 'warn' : 'danger'">
+                        {{ c.http_confirmed ? 'HTTP 已确认' : '待确认 HTTP' }}
+                      </SiBadge>
+                    </div>
+                    <p class="oa-card-meta">
+                      <span class="mono">{{ c.base_url }}</span> · REST {{ c.rest_username }} · 绑定 {{ c.login_name }} · {{ c.template_count }} 条流程
+                    </p>
+                  </div>
+                  <div class="oa-card-actions">
+                    <el-button v-if="connEditing === c.id" size="small" @click="collapseConnection">收起</el-button>
+                    <el-button v-else size="small" @click="editConnection(c)">编辑</el-button>
+                    <el-popconfirm v-if="!c.in_use && c.template_count === 0" title="确认删除此 OA 服务器连接？" width="280"
+                      confirm-button-text="确认删除" cancel-button-text="取消" @confirm="removeConnection(c)">
+                      <template #reference><el-button text size="small" type="danger">删除</el-button></template>
+                    </el-popconfirm>
+                  </div>
+                </header>
+
+                <div v-if="connEditing === c.id" class="oa-card-form">
+                  <div class="pair">
+                    <el-form-item label="服务器名称">
+                      <el-input v-model="form.name" maxlength="128" placeholder="如：总部致远 OA、子公司 OA（选填）" autocomplete="off" />
+                    </el-form-item>
+                    <el-form-item label="OA 基础地址">
+                      <el-input v-model="form.base_url" maxlength="500" placeholder="含协议、端口和 /seeyon" autocomplete="off" @blur="checkAddress" />
+                      <p v-if="addressCheck" class="hint" role="status" data-oa-address>{{ addressMessages[addressCheck] }}</p>
+                      <p v-else class="hint">商衡服务器部署配置需放行此地址（多台用逗号分隔）。</p>
+                    </el-form-item>
+                    <el-form-item label="REST 账号"><el-input v-model="form.rest_username" maxlength="128" autocomplete="off" /></el-form-item>
+                    <el-form-item label="REST 密码"><el-input v-model="password" type="password" autocomplete="new-password"
+                      :placeholder="reuse ? '已设置；留空沿用现有密码' : '输入专用 REST 账号密码'" /></el-form-item>
+                    <el-form-item label="绑定人员">
+                      <el-input v-model="form.login_name" maxlength="128" autocomplete="off" />
+                      <p class="hint">填写专用只读 OA 人员登录名，不是人员密码。</p>
+                    </el-form-item>
+                    <el-form-item label="启用连接"><el-switch v-model="form.enabled" aria-label="启用连接" /></el-form-item>
+                  </div>
+                  <el-form-item v-if="isHttp" label="明文传输">
+                    <el-checkbox v-model="form.allow_http">已获准在受控内网使用 HTTP</el-checkbox>
+                    <p class="hint">HTTP 不加密密码和令牌；验证保存后仅对此服务器地址保留确认。</p>
+                    <p v-if="hasGrant && form.allow_http" class="hint">已保存此地址的确认，取消勾选可撤回。</p>
+                    <p v-if="revokePending" class="hint">当前仍有已保存的确认。撤回会暂停所有来源，不发起连接。</p>
+                    <p v-if="revoked" class="hint" role="status">已撤回 HTTP 确认并暂停后台同步。</p>
+                  </el-form-item>
+                  <p v-if="connectionDirty" class="hint">更改凭据或恢复连接后，需在「同步进度」重新确认恢复。</p>
+                  <div class="oa-card-foot">
+                    <el-button size="small" @click="collapseConnection">取消</el-button>
+                    <el-button size="small" :loading="busy === 'test'" @click="testConnection">测试只读连接</el-button>
+                    <el-popconfirm v-if="revokePending" title="撤回此地址的 HTTP 确认并暂停全部后台同步？" width="300"
+                      confirm-button-text="确认撤回" cancel-button-text="取消" @confirm="revokeHttp">
+                      <template #reference><el-button size="small" :loading="busy === 'connection'">撤回并暂停同步</el-button></template>
+                    </el-popconfirm>
+                    <el-button v-else class="pilot-primary" type="primary" size="small" :loading="busy === 'connection'"
+                      :disabled="needsReadback.connection" @click="saveConnection">
+                      保存并验证连接
+                    </el-button>
+                  </div>
+                </div>
               </div>
-              <div class="conn-actions" @click.stop>
-                <el-button text size="small" @click="selectConnection(c)">{{ selectedConnId === c.id ? '编辑中' : '编辑' }}</el-button>
-                <el-popconfirm v-if="!c.in_use && c.template_count === 0" title="确认删除此 OA 服务器连接？"
-                  confirm-button-text="删除" cancel-button-text="取消" @confirm="removeConnection(c)">
-                  <template #reference><el-button text size="small" type="danger">删除</el-button></template>
-                </el-popconfirm>
+            </article>
+
+            <!-- 新建服务器卡片 -->
+            <article v-if="connEditing === 'new'" class="oa-card expanded" role="listitem">
+              <div class="oa-card-stripe is-draft" />
+              <div class="oa-card-body">
+                <header class="oa-card-head">
+                  <div class="oa-card-summary">
+                    <div class="oa-card-title-row">
+                      <strong>{{ form.name.trim() || form.base_url.trim() || '新增 OA 服务器连接' }}</strong>
+                      <SiBadge tone="warn">待保存</SiBadge>
+                    </div>
+                    <p class="oa-card-meta">填写致远 OA 只读连接信息并验证后将自动收起为摘要卡片。</p>
+                  </div>
+                  <div class="oa-card-actions">
+                    <el-button v-if="connections.length" size="small" @click="collapseConnection">取消</el-button>
+                  </div>
+                </header>
+                <div class="oa-card-form">
+                  <div class="pair">
+                    <el-form-item label="服务器名称">
+                      <el-input v-model="form.name" maxlength="128" placeholder="如：总部致远 OA、子公司 OA（选填）" autocomplete="off" />
+                    </el-form-item>
+                    <el-form-item label="OA 基础地址">
+                      <el-input v-model="form.base_url" maxlength="500" placeholder="含协议、端口和 /seeyon" autocomplete="off" @blur="checkAddress" />
+                      <p v-if="addressCheck" class="hint" role="status" data-oa-address>{{ addressMessages[addressCheck] }}</p>
+                      <p v-else class="hint">商衡服务器部署配置需放行此地址（多台用逗号分隔）。</p>
+                    </el-form-item>
+                    <el-form-item label="REST 账号"><el-input v-model="form.rest_username" maxlength="128" autocomplete="off" /></el-form-item>
+                    <el-form-item label="REST 密码"><el-input v-model="password" type="password" autocomplete="new-password" placeholder="输入专用 REST 账号密码" /></el-form-item>
+                    <el-form-item label="绑定人员">
+                      <el-input v-model="form.login_name" maxlength="128" autocomplete="off" />
+                      <p class="hint">填写专用只读 OA 人员登录名，不是人员密码。</p>
+                    </el-form-item>
+                    <el-form-item label="启用连接"><el-switch v-model="form.enabled" aria-label="启用连接" /></el-form-item>
+                  </div>
+                  <el-form-item v-if="isHttp" label="明文传输">
+                    <el-checkbox v-model="form.allow_http">已获准在受控内网使用 HTTP</el-checkbox>
+                    <p class="hint">HTTP 不加密密码和令牌；验证保存后仅对此服务器地址保留确认。</p>
+                  </el-form-item>
+                  <div class="oa-card-foot">
+                    <el-button v-if="connections.length" size="small" @click="collapseConnection">取消</el-button>
+                    <el-button size="small" :loading="busy === 'test'" @click="testConnection">测试只读连接</el-button>
+                    <el-button class="pilot-primary" type="primary" size="small" :loading="busy === 'connection'"
+                      :disabled="needsReadback.connection" @click="saveConnection">
+                      添加并验证服务器
+                    </el-button>
+                  </div>
+                </div>
               </div>
-            </div>
+            </article>
           </div>
 
-          <h3 class="sub-title">{{ currentConnection ? `编辑服务器：${currentConnection.name || currentConnection.base_url}` : '新增 OA 服务器连接' }}</h3>
-          <el-form-item label="服务器名称">
-            <el-input v-model="form.name" maxlength="128" placeholder="如：总部致远 OA、子公司 OA（选填）" autocomplete="off" />
-          </el-form-item>
-          <el-form-item label="OA 基础地址">
-            <el-input v-model="form.base_url" maxlength="500" placeholder="含协议、端口和 /seeyon" autocomplete="off" @blur="checkAddress" />
-            <p v-if="addressCheck" class="hint" role="status" data-oa-address>{{ addressMessages[addressCheck] }}</p>
-            <p v-else class="hint">商衡服务器部署配置需放行此地址（多台服务器用逗号分隔配置）。</p>
-          </el-form-item>
-          <el-form-item v-if="isHttp" label="明文传输">
-            <el-checkbox v-model="form.allow_http">已获准在受控内网使用 HTTP</el-checkbox>
-            <p class="hint">HTTP 不加密密码和令牌；验证保存后仅对此服务器地址保留确认。</p>
-            <p v-if="hasGrant && form.allow_http" class="hint">已保存此地址的确认，取消勾选可撤回。</p>
-            <p v-if="revokePending" class="hint">当前仍有已保存的确认。撤回会暂停所有来源，不发起连接。</p>
-            <p v-if="revoked" class="hint" role="status">已撤回 HTTP 确认并暂停后台同步。</p>
-          </el-form-item>
-          <div class="pair">
-            <el-form-item label="REST 账号"><el-input v-model="form.rest_username" maxlength="128" autocomplete="off" /></el-form-item>
-            <el-form-item label="REST 密码"><el-input v-model="password" type="password" autocomplete="new-password"
-              :placeholder="reuse ? '已设置；留空沿用现有密码' : '输入专用 REST 账号密码'" /></el-form-item>
-            <el-form-item label="绑定人员">
-              <el-input v-model="form.login_name" maxlength="128" autocomplete="off" />
-              <p class="hint">填写专用只读 OA 人员登录名，不是人员密码。</p>
-            </el-form-item>
-            <el-form-item label="启用连接"><el-switch v-model="form.enabled" aria-label="启用连接" /></el-form-item>
-          </div>
-          <p v-if="currentConnection && connectionDirty" class="hint">更改凭据或恢复连接后，需在「同步进度」重新确认恢复。</p>
           <div class="oa-action">
-            <div class="oa-action-controls">
-              <el-button :loading="busy === 'test'" @click="testConnection">测试只读连接</el-button>
-              <el-popconfirm v-if="revokePending" title="撤回此地址的 HTTP 确认并暂停全部后台同步？"
-                confirm-button-text="确认撤回" cancel-button-text="取消" @confirm="revokeHttp">
-                <template #reference><el-button :loading="busy === 'connection'">撤回并暂停同步</el-button></template>
-              </el-popconfirm>
-              <el-button v-else class="pilot-primary" type="primary" :loading="busy === 'connection'"
-                :disabled="needsReadback.connection" @click="saveConnection">
-                {{ currentConnection ? '保存并验证连接' : '添加并验证服务器' }}
-              </el-button>
-              <el-button v-if="connections.length && !connectionDirty && !needsReadback.connection && !revokePending"
-                text @click="openArea('sources')">下一步：公司与流程</el-button>
-            </div>
             <SiNotice v-if="errors.test" data-oa-feedback="test" type="error" title="只读连接测试未通过" :description="errors.test" />
             <SiNotice v-else-if="tested" type="success" title="只读连接已验证"
               description="REST 登录和绑定人员登录均已通过。测试不保存配置。" />
-            <SiNotice v-if="saved.connection" type="success" title="OA 连接已验证并保存" description="没有更改来源流程或启动后台同步。" />
+            <SiNotice v-if="saved.connection" type="success" title="OA 连接已验证并保存" description="已自动收起为摘要卡片，没有更改来源流程或启动后台同步。" />
             <SiNotice v-if="errors.connection" data-oa-feedback="connection"
               :type="needsReadback.connection ? 'warning' : 'error'"
               :title="needsReadback.connection ? '已保存，待核对' : '连接未保存'" :description="errors.connection">
@@ -774,70 +876,102 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
                 <el-button @click="retryReadback('connection')">重新读取连接</el-button>
               </template>
             </SiNotice>
+            <div class="oa-action-controls oa-step-bar">
+              <span class="hint">已保存的服务器默认收起，保持页面清爽；点击任意卡片的「编辑」即可展开。</span>
+              <el-button v-if="connections.length && !needsReadback.connection && !revokePending"
+                text @click="openArea('sources')">下一步：公司与流程 →</el-button>
+            </div>
           </div>
         </SettingSection>
 
-        <!-- 步骤 2：公司与流程来源（支持多公司 + 同公司新旧多流程） -->
+        <!-- 步骤 2：公司与流程来源（统一折叠摘要卡片，支持多公司 + 同公司新旧多流程） -->
         <SettingSection v-else-if="area === 'sources'" title="公司与流程来源"
-          description="不限公司数量；同一家公司可挂接新、旧多个费用报销流程，后续可在同步策略中为旧流程设截止日自动归档。">
+          description="不限公司数量，同公司可挂接新旧多个报销流程。已保存流程默认收起，点击「编辑」展开修改。">
+          <template #actions>
+            <el-button v-if="templates.length < 30" type="primary" plain @click="add()">+ 添加公司 / 流程</el-button>
+          </template>
           <el-button v-if="!connections.length || needsReadback.connection" text @click="openArea('connection')">先配置 OA 服务器连接</el-button>
-          <p v-if="!templates.length" class="empty-line">还未配置流程来源。请添加公司与费用报销流程模板编号。</p>
-          <div class="pair">
-            <div v-for="(t, index) in templates" :key="t.row" class="tpl" @focusin="sample.row = t.row">
-              <header>
-                <h3>{{ t.company ? `${t.company}${t.flow_name ? ' · ' + t.flow_name : ''}` : `流程来源 ${index + 1}` }}</h3>
-                <div class="tpl-head-actions">
-                  <el-button v-if="t.company.trim()" text size="small" @click="add(undefined, t.company.trim())">同公司加新/旧流程</el-button>
-                  <el-button v-if="!t.in_use" text size="small" type="danger" @click="templates.splice(index, 1)">移除</el-button>
+          <p v-if="!templates.length" class="empty-line">还未配置流程来源。点击右上角「+ 添加公司 / 流程」录入公司与报销模板编号。</p>
+
+          <div v-if="templates.length" class="oa-cards" role="list">
+            <article v-for="(t, index) in templates" :key="t.row" class="oa-card"
+              :class="{ expanded: expandedTplRow === t.row }" role="listitem" @focusin="sample.row = t.row">
+              <div class="oa-card-stripe" :class="!t.existing ? 'is-draft' : t.enabled ? 'is-enabled' : 'is-disabled'" />
+              <div class="oa-card-body">
+                <header class="oa-card-head">
+                  <div class="oa-card-summary">
+                    <div class="oa-card-title-row">
+                      <strong>{{ t.company.trim() || `新流程来源 ${index + 1}` }}</strong>
+                      <span v-if="(t.flow_name || '').trim()" class="flow-sub">· {{ (t.flow_name || '').trim() }}</span>
+                      <SiBadge v-if="!t.existing" tone="warn">待保存</SiBadge>
+                      <SiBadge :tone="t.enabled ? 'ok' : 'neutral'">{{ t.enabled ? '已启用' : '已停用' }}</SiBadge>
+                      <SiBadge v-if="t.in_use" tone="neutral">已同步锁定</SiBadge>
+                    </div>
+                    <p class="oa-card-meta">
+                      模板 <code class="mono">{{ t.template_code.trim() || '未填写' }}</code> · 服务器：{{ serverLabel(t.connection_id) }} · {{ hasCustomFields(t) ? '自定义表单字段' : '默认表单字段' }}
+                    </p>
+                  </div>
+                  <div class="oa-card-actions">
+                    <el-button v-if="t.company.trim() && templates.length < 30" text size="small"
+                      @click="add(undefined, t.company.trim())">+ 追加流程</el-button>
+                    <el-button v-if="expandedTplRow === t.row" size="small" @click="expandedTplRow = null">收起</el-button>
+                    <el-button v-else size="small" @click="expandedTplRow = t.row">编辑</el-button>
+                    <el-button v-if="!t.in_use" text size="small" type="danger" @click="removeTemplate(index)">移除</el-button>
+                  </div>
+                </header>
+
+                <div v-if="expandedTplRow === t.row" class="oa-card-form">
+                  <div class="pair">
+                    <el-form-item label="所属 OA 服务器">
+                      <el-select v-model="t.connection_id" :disabled="!!t.in_use" placeholder="选择 OA 服务器">
+                        <el-option v-for="c in connections" :key="c.id" :value="c.id" :label="c.name ? `${c.name}（${c.base_url}）` : c.base_url" />
+                      </el-select>
+                    </el-form-item>
+                    <el-form-item label="公司名称">
+                      <el-input v-model="t.company" :disabled="!!t.in_use" maxlength="128" placeholder="输入公司全称（同名公司可配多个流程）" />
+                    </el-form-item>
+                    <el-form-item label="流程名称">
+                      <el-input v-model="t.flow_name" maxlength="128" placeholder="如：费用报销（旧版）、费用报销（2025新版）" />
+                    </el-form-item>
+                    <el-form-item label="OA 模板编号">
+                      <el-input v-model="t.template_code" :disabled="!!t.in_use" maxlength="20" autocomplete="off" />
+                    </el-form-item>
+                  </div>
+                  <div class="tpl-switch-row">
+                    <el-form-item label="启用来源"><el-switch v-model="t.enabled" aria-label="启用来源" /></el-form-item>
+                    <p v-if="t.in_use" class="hint">已有同步记录，服务器、公司名与模板编号已锁定；可修改流程名称、字段或停用。</p>
+                  </div>
+                  <details class="adv-details">
+                    <summary>调整表单字段和支付标记（高级）</summary>
+                    <p class="hint">字段填 OA 表单显示名，留空采用默认。只匹配电子发票控件，不读取所有附件。</p>
+                    <div class="pair">
+                      <el-form-item v-for="f in fields" :key="f.key" :label="f.label">
+                        <el-input v-model="t.field_map[f.key]" :placeholder="state.field_defaults[f.key]" maxlength="128" />
+                      </el-form-item>
+                      <el-form-item label="已支付标记"><el-input v-model="t.paidText" /></el-form-item>
+                      <el-form-item label="未确认支付标记">
+                        <el-input v-model="t.unconfirmedText" />
+                        <p class="hint">多项用顿号分隔。未识别的状态不算已支付。</p>
+                      </el-form-item>
+                    </div>
+                  </details>
+                  <div class="oa-card-foot">
+                    <el-button size="small" @click="expandedTplRow = null">收起</el-button>
+                    <el-button class="pilot-primary" type="primary" size="small" :loading="busy === 'sources'"
+                      :disabled="needsReadback.sources" @click="saveSources">
+                      保存公司与流程
+                    </el-button>
+                  </div>
                 </div>
-              </header>
-              <el-form-item label="所属 OA 服务器">
-                <el-select v-model="t.connection_id" :disabled="!!t.in_use" placeholder="选择 OA 服务器">
-                  <el-option v-for="c in connections" :key="c.id" :value="c.id" :label="c.name ? `${c.name}（${c.base_url}）` : c.base_url" />
-                </el-select>
-              </el-form-item>
-              <el-form-item label="公司名称">
-                <el-input v-model="t.company" :disabled="!!t.in_use" maxlength="128" placeholder="输入公司全称（同名公司可配多个流程）" />
-              </el-form-item>
-              <el-form-item label="流程名称">
-                <el-input v-model="t.flow_name" maxlength="128" placeholder="如：费用报销（旧版）、费用报销（2025新版）" />
-              </el-form-item>
-              <el-form-item label="OA 模板编号">
-                <el-input v-model="t.template_code" :disabled="!!t.in_use" maxlength="20" autocomplete="off" />
-              </el-form-item>
-              <el-form-item label="启用来源"><el-switch v-model="t.enabled" aria-label="启用来源" /></el-form-item>
-              <p v-if="t.in_use" class="hint">已有同步记录，服务器、公司名与模板编号已锁定；可修改流程名称、字段或停用。</p>
-              <details>
-                <summary>调整表单字段和支付标记</summary>
-                <p class="hint">字段填 OA 表单显示名，留空采用默认。只匹配电子发票控件，不读取所有附件。</p>
-                <el-form-item v-for="f in fields" :key="f.key" :label="f.label">
-                  <el-input v-model="t.field_map[f.key]" :placeholder="state.field_defaults[f.key]" maxlength="128" />
-                </el-form-item>
-                <el-form-item label="已支付标记"><el-input v-model="t.paidText" /></el-form-item>
-                <el-form-item label="未确认支付标记">
-                  <el-input v-model="t.unconfirmedText" />
-                  <p class="hint">多项用顿号分隔。未识别的状态不算已支付。</p>
-                </el-form-item>
-              </details>
-            </div>
+              </div>
+            </article>
           </div>
+
           <p v-if="draftSources && state.templates.length" class="hint">
-            本次一并保存所有流程。调整字段或支付标记会重置对应流程的覆盖并暂停同步。
+            有尚未保存的更改；点击「保存公司与流程」将一并生效并自动收起卡片。调整字段或支付标记会重置对应流程的覆盖并暂停同步。
           </p>
-          <div class="add-row">
-            <el-button v-if="templates.length < 30" @click="add()">+ 添加公司 / 流程来源</el-button>
-            <el-button v-for="co in existingCompanies.slice(0, 4)" :key="co" text size="small" @click="add(undefined, co)">
-              + 为「{{ co }}」追加流程
-            </el-button>
-          </div>
           <div class="oa-action">
-            <div class="oa-action-controls">
-              <el-button class="pilot-primary" type="primary" :loading="busy === 'sources'"
-                :disabled="needsReadback.sources" @click="saveSources">保存公司与流程</el-button>
-              <el-button v-if="state.templates.length && !needsReadback.sources" text
-                @click="openArea('diagnose')">下一步：选单验证</el-button>
-            </div>
-            <SiNotice v-if="saved.sources" type="success" title="公司与流程已保存" description="没有更改 OA 凭据或启动后台同步。" />
+            <SiNotice v-if="saved.sources" type="success" title="公司与流程已保存" description="已自动收起为摘要卡片，没有更改 OA 凭据或启动后台同步。" />
             <SiNotice v-if="errors.sources" data-oa-feedback="sources"
               :type="needsReadback.sources ? 'warning' : 'error'"
               :title="needsReadback.sources ? '已保存，待核对' : '来源流程未保存'" :description="errors.sources">
@@ -845,6 +979,17 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
                 <el-button @click="retryReadback('sources')">重新读取来源</el-button>
               </template>
             </SiNotice>
+            <div class="oa-action-controls oa-step-bar">
+              <div class="oa-action-controls">
+                <el-button v-if="draftSources || expandedTplRow !== null" class="pilot-primary" type="primary"
+                  :loading="busy === 'sources'" :disabled="needsReadback.sources" @click="saveSources">
+                  保存公司与流程
+                </el-button>
+                <span v-else class="hint">所有已保存流程默认收起，点击「编辑」或「+ 追加流程」即可展开。</span>
+              </div>
+              <el-button v-if="state.templates.length && !needsReadback.sources" text
+                @click="openArea('diagnose')">下一步：选单验证 →</el-button>
+            </div>
           </div>
         </SettingSection>
 
@@ -928,17 +1073,31 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
 .area-nav button[aria-pressed=true] { color: var(--si-brand); background: var(--si-surface-1); border-color: var(--si-hair); box-shadow: var(--si-shadow-1); }
 .area-nav small { display: block; font: var(--si-font-meta); color: var(--si-ink-3); }
 .nav-index { font: var(--si-font-meta); font-variant-numeric: tabular-nums; }
-.conn-list { display: grid; gap: 8px; margin-bottom: 12px; }
-.conn-card { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; padding: 12px 14px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-card-2); cursor: pointer; transition: border-color 180ms ease, background 180ms ease; }
-.conn-card:hover { background: var(--si-hover-bg); }
-.conn-card.active { border-color: var(--si-brand); background: var(--si-blue-tint); }
-.conn-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
-.conn-meta strong { font: var(--si-font-body); font-weight: 600; color: var(--si-ink-1); }
-.conn-meta .sub { flex-basis: 100%; font: var(--si-font-meta); color: var(--si-ink-3); overflow-wrap: anywhere; }
-.conn-actions { display: flex; align-items: center; gap: 4px; }
-.sub-title { margin: 8px 0 4px; font: var(--si-font-h4); color: var(--si-ink-1); }
+.oa-cards { display: grid; gap: 10px; }
+.oa-card { display: flex; align-items: stretch; border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-surface-1); overflow: hidden; transition: border-color 180ms ease, box-shadow 180ms ease; }
+.oa-card:hover { border-color: var(--si-hair-strong); }
+.oa-card.expanded { border-color: var(--si-brand); box-shadow: var(--si-shadow-1); }
+.oa-card-stripe { width: 4px; flex: none; }
+.oa-card-stripe.is-enabled { background: var(--si-ok); }
+.oa-card-stripe.is-disabled { background: var(--si-hair-strong); }
+.oa-card-stripe.is-draft { background: var(--si-brand); }
+.oa-card-body { flex: 1; min-width: 0; padding: 14px 16px; display: grid; gap: 12px; }
+.oa-card-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 14px; }
+.oa-card-summary { min-width: 0; display: grid; gap: 4px; }
+.oa-card-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.oa-card-title-row strong { font: var(--si-font-body); font-weight: 600; color: var(--si-ink-1); }
+.flow-sub { font: var(--si-font-meta); color: var(--si-ink-2); }
+.oa-card-meta { margin: 0; font: var(--si-font-meta); color: var(--si-ink-3); overflow-wrap: anywhere; }
+.mono { font-family: var(--si-font-mono); color: var(--si-ink-2); }
+.oa-card-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; flex: none; }
+.oa-card-actions :deep(.el-button) { margin: 0; }
+.oa-card-form { padding-top: 12px; border-top: 1px solid var(--si-hair-faint); display: grid; gap: 8px; }
+.oa-card-foot { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding-top: 10px; border-top: 1px solid var(--si-hair-faint); }
+.oa-card-foot :deep(.el-button) { margin: 0; }
+.tpl-switch-row { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 16px; }
+.adv-details { border: 1px solid var(--si-hair-faint); border-radius: var(--si-radius-control); background: var(--si-card-2); padding: 10px 12px; }
+.oa-step-bar { justify-content: space-between; }
 .pair { align-items: start; }
-.add-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 @container (max-width: 760px) {
   .pair { grid-template-columns: 1fr; }
   .area-nav { grid-template-columns: 1fr 1fr; }

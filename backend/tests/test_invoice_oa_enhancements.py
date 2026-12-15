@@ -302,10 +302,12 @@ def test_oa_zip_supports_toll_nested_archive_and_legacy_filename_bytes():
     members = archives.expand_oa_zip(toll_zip)
     assert members == [("xml", xml_a), ("xml", xml_b)]
 
-    # 2. 超过两层的嵌套 ZIP 仍被拒绝，防止深度递归
-    deep_zip = _make_zip([("l1.zip", _make_zip([("l2.zip", _make_zip([("a.xml", xml_a)]))]))])
+    # 2. 三层嵌套（如外层 7z/zip 包裹票根网两层通行费 zip）受控放行，四层仍被拒绝防止深度递归
+    three_layer = _make_zip([("l1.zip", _make_zip([("l2.zip", _make_zip([("a.xml", xml_a)]))]))])
+    assert archives.expand_oa_zip(three_layer) == [("xml", xml_a)]
+    four_layer = _make_zip([("l0.zip", three_layer)])
     with pytest.raises(AppError):
-        archives.expand_oa_zip(deep_zip)
+        archives.expand_oa_zip(four_layer)
 
     # 3. 非 UTF-8 乱码导致的 C1 字符（如 \x8e）文件名不再被 OA ZIP 误杀
     c1_zip = _make_zip([("dzfp_\u008e_demo.xml", xml_a)])

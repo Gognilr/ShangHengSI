@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
 import { useAuthStore } from '@/stores/auth'
 import {
   folderApi, PAGE_SIZE, riskLabels, sourceReasons,
@@ -187,7 +188,14 @@ async function verify() {
   verifying.value = true; detailError.value = ''
   try {
     const v = await folderApi.verify(target, note.value.trim())
-    if (active && key === detailSeq) { detail.value = v; note.value = ''; emit('changed'); await load() }
+    if (active && key === detailSeq) {
+      detail.value = v
+      note.value = ''
+      emit('changed')
+      await load()
+      ElMessage.success('已标记为已核实')
+      close()
+    }
   } catch { if (active && key === detailSeq) detailError.value = '未确认核实成功，请重新读取事件后再操作。' }
   finally { if (active && key === detailSeq) verifying.value = false }
 }
@@ -293,7 +301,7 @@ function paid(v: string) { return v === 'paid' ? 'OA 已登记支付' : v === 'u
           </div>
           <el-input v-model="note" type="textarea" maxlength="500" :rows="2" aria-label="本次核实说明" placeholder="本次核实说明（选填，可点上方快捷标签填入）" />
           <div>
-            <el-popconfirm title="仅将本次事件标记为已核实？" confirm-button-text="确认核实" cancel-button-text="取消" @confirm="verify">
+            <el-popconfirm title="仅将本次事件标记为已核实？" width="280" confirm-button-text="确认核实" cancel-button-text="取消" @confirm="verify">
               <template #reference><el-button type="primary" :disabled="verifying" class="verify">核实本次事件</el-button></template>
             </el-popconfirm>
           </div>

@@ -306,9 +306,9 @@ def expand(data, outer, remaining_bytes, remaining_entries, *, ext: str = "zip")
 
 
 def expand_oa_archive(data: bytes, ext: str = "zip") -> list[tuple[str, str, bytes]]:
-    """OA 压缩包（ZIP / RAR）只读内存展开；自动跳过系统元数据，受控支持两层嵌套，返回 (文件名, 扩展名, 内容)。"""
+    """OA 压缩包（ZIP / RAR / 7Z）只读内存展开；自动跳过系统元数据，受控支持三层嵌套，返回 (文件名, 扩展名, 内容)。"""
     return [(name, sub_ext, body) for _, name, sub_ext, body in _iter_archive_entries(
-        ext, data, MAX_BYTES, MAX_MEMBERS, skip_junk=True, max_depth=2,
+        ext, data, MAX_BYTES, MAX_MEMBERS, skip_junk=True, max_depth=3,
     )]
 
 

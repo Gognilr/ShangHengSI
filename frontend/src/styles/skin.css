@@ -361,6 +361,34 @@ html[data-shell="night"] .el-button--primary {
 .el-message--warning .el-message__icon { color: var(--si-warn); }
 .el-message--error .el-message__icon { color: var(--si-danger); }
 
+/* ===== 气泡确认框（el-popconfirm）：避免默认 150px 过窄导致文案折行与按钮上下堆叠 ===== */
+.el-popover.el-popper:has(.el-popconfirm) {
+  min-width: 260px;
+  padding: 14px 16px;
+  border-radius: var(--si-radius-md);
+  border-color: var(--si-hair);
+  box-shadow: var(--si-shadow-3);
+}
+.el-popconfirm__main {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 12px;
+  font: var(--si-font-body);
+  line-height: 1.5;
+  color: var(--si-ink-1);
+}
+.el-popconfirm__icon { margin-right: 0; margin-top: 2px; flex: none; }
+.el-popconfirm__action {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: nowrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+.el-popconfirm__action .el-button { margin: 0; }
+
 /* ===== 菜单（本仓库只有 1 处） ===== */
 .el-menu { --el-menu-bg-color: transparent; --el-menu-text-color: var(--si-ink-2); --el-menu-hover-bg-color: var(--si-hover-bg); --el-menu-active-color: var(--si-ink-1); --el-menu-item-height: 36px; border-color: var(--si-hair-faint); }
 

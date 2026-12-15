@@ -211,7 +211,7 @@ async function remove() {
           <span class="meta">
             {{ detail.removable ? '误收录或废弃记录可从本人历史移除，不影响 OA 单据。' : '此记录已关联风险核实证据，为保留审计完整不可移除。' }}
           </span>
-          <el-popconfirm v-if="detail.removable" title="确认从本人历史中移除这条收录记录？"
+          <el-popconfirm v-if="detail.removable" title="确认从本人历史中移除这条收录记录？" width="280"
             confirm-button-text="确认移除" cancel-button-text="取消" @confirm="remove">
             <template #reference>
               <el-button type="danger" plain size="small" :loading="deleting">从本人历史中移除</el-button>
