@@ -36,7 +36,8 @@ const previewError = ref('')
 const previewUrl = ref('')
 const previewPage = ref(1)
 const previewMemberIndex = ref<number | null>(null)
-let previewSeq = 0
+let previewInfoSeq = 0
+let previewPageSeq = 0
 
 function revokePreviewUrl() {
   if (previewUrl.value) {
@@ -157,25 +158,26 @@ function formatError(e: unknown, fallback: string) {
 }
 
 async function loadPreviewPage(attId: string, page: number, member?: number) {
-  const token = ++previewSeq
+  const token = ++previewPageSeq
   previewPageLoading.value = true
   previewError.value = ''
   revokePreviewUrl()
   try {
     const blob = await invoiceSync.previewAttachmentPage(attId, page, member)
-    if (token !== previewSeq) return
+    if (token !== previewPageSeq) return
     previewUrl.value = URL.createObjectURL(blob)
   } catch (e) {
-    if (token !== previewSeq) return
+    if (token !== previewPageSeq) return
     previewError.value = formatError(e, '未能加载预览图像，请稍后重试。')
   } finally {
-    if (token === previewSeq) previewPageLoading.value = false
+    if (token === previewPageSeq) previewPageLoading.value = false
   }
 }
 
 async function openPreview(item: OaAttachmentIssue) {
   if (!item.preview_kind) return
-  previewSeq++
+  const token = ++previewInfoSeq
+  previewPageSeq++
   revokePreviewUrl()
   previewItem.value = item
   previewInfo.value = null
@@ -184,11 +186,11 @@ async function openPreview(item: OaAttachmentIssue) {
   previewMemberIndex.value = null
   previewOpen.value = true
   previewLoading.value = true
-  const token = previewSeq
   try {
     const info = await invoiceSync.previewAttachmentInfo(item.attachment_id)
-    if (token !== previewSeq) return
+    if (token !== previewInfoSeq) return
     previewInfo.value = info
+    previewLoading.value = false
     if (info.kind === 'archive') {
       const first = info.members.find(m => m.preview_kind !== null)
       if (first) {
@@ -200,10 +202,10 @@ async function openPreview(item: OaAttachmentIssue) {
       void loadPreviewPage(item.attachment_id, 1)
     }
   } catch (e) {
-    if (token !== previewSeq) return
+    if (token !== previewInfoSeq) return
     previewError.value = formatError(e, '未能读取附件预览信息，请稍后重试。')
   } finally {
-    if (token === previewSeq) previewLoading.value = false
+    if (token === previewInfoSeq) previewLoading.value = false
   }
 }
 
@@ -222,7 +224,8 @@ function goPage(nextPage: number) {
 }
 
 function closePreview() {
-  previewSeq++
+  previewInfoSeq++
+  previewPageSeq++
   previewOpen.value = false
   revokePreviewUrl()
 }
