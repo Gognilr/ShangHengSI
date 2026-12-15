@@ -85,6 +85,22 @@ export interface OaAttachmentIssue {
   parse_status: string
   reason_code: string
   recognized_count: number
+  failed_count?: number
+  preview_kind?: 'image' | 'pdf' | 'archive' | null
+}
+export interface OaAttachmentPreviewMember {
+  index: number
+  name: string
+  ext: string
+  size: number
+  preview_kind: 'image' | 'pdf' | null
+  page_count: number
+}
+export interface OaAttachmentPreviewInfo {
+  kind: 'image' | 'pdf' | 'archive'
+  file_name: string
+  page_count: number
+  members: OaAttachmentPreviewMember[]
 }
 export interface OaAttachmentPage {
   total: number
@@ -105,6 +121,13 @@ export const invoiceSync = {
     http.get<OaAttachmentPage>(admin + '/' + encodeURIComponent(templateId) + '/attachments', { status, offset, limit }),
   reparseAttachment: (attachmentId: string) =>
     http.post<OaAttachmentActionResult>(admin + '/attachments/' + encodeURIComponent(attachmentId) + '/reparse'),
+  previewAttachmentInfo: (attachmentId: string) =>
+    http.get<OaAttachmentPreviewInfo>(admin + '/attachments/' + encodeURIComponent(attachmentId) + '/preview-info'),
+  previewAttachmentPage: (attachmentId: string, page = 1, member?: number) => {
+    const qs = new URLSearchParams({ page: String(page) })
+    if (member !== undefined) qs.set('member', String(member))
+    return http.getBlob(admin + '/attachments/' + encodeURIComponent(attachmentId) + '/preview-page?' + qs.toString())
+  },
   ignoreAttachment: (attachmentId: string, reason: 'non_invoice' | 'verified_manually' | 'unreadable' = 'non_invoice') =>
     http.post<OaAttachmentActionResult>(admin + '/attachments/' + encodeURIComponent(attachmentId) + '/ignore', { reason }),
   coverage: () => http.get<FolderCoverage>('/invoice-folder/coverage'),

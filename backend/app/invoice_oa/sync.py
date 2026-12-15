@@ -383,6 +383,43 @@ def run_template(db, template_id, *, now=None, client_factory=None, kind="auto")
     return result
 
 
+def fetch_attachment_content(db, attachment_id: uuid.UUID, *, client_factory=None) -> tuple[InvoiceOAAttachment, str, str, bytes]:
+    """只读从 OA 拉取已登记附件原文到内存（不落盘、不改库），供管理员核对预览。"""
+    attachment = db.scalar(select(InvoiceOAAttachment).where(InvoiceOAAttachment.id == attachment_id))
+    if attachment is None:
+        raise NotFoundError("OA_ATTACHMENT_NOT_FOUND", "附件记录不存在")
+    order = db.get(InvoiceOAOrder, attachment.order_id)
+    template = db.get(InvoiceOATemplate, order.template_id) if order else None
+    conn = db.get(InvoiceOAConnection, template.connection_id) if template else None
+    if not (order and template and conn and conn.enabled and conn.rest_password_enc):
+        raise AppError(409, "OA_CONNECTION_REQUIRED", "对应 OA 服务器连接未启用或凭据不完整")
+    base = controlled_base(conn.base_url, allow_http=conn.base_url.startswith("http://"))
+    if base.startswith("http://") and not approval.http_grant(db, conn)[0]:
+        raise AppError(409, "OA_HTTP_NOT_CONFIRMED", "请先在连接区确认该服务器的内网 HTTP 传输")
+    password = crypto.decrypt_text(conn.rest_password_enc)
+    labels, paid, unpaid = template_rules(template)
+    try:
+        factory = client_factory or OAClient
+        with factory(base, allow_http=base.startswith("http://")) as raw:
+            client = _ReadSession(raw, conn, password)
+            form = mapper.map_form(client.detail(order.flow_id), labels, paid_values=paid, unconfirmed_values=unpaid)
+            refs = mapper.match_attachments(client.attachments(order.flow_id), order.flow_id, form.attachment_ref)
+            target_ref = next((r for r in refs if r.file_id == attachment.file_id), None)
+            if target_ref is None:
+                raise AppError(409, "OA_ATTACHMENT_MISSING", "OA 报销单中已找不到该附件，请核对后选择忽略")
+            from app.invoice import intake
+            ext = intake.EXTS.get((target_ref.extension or "").lower().lstrip("."))
+            if ext not in ("pdf", "jpg", "png", "zip", "rar"):
+                raise AppError(422, "OA_PREVIEW_UNSUPPORTED", "该附件格式不支持在线预览，请核对 OA 原单")
+            data = client.download(target_ref.file_id, ext, expected_size=target_ref.size)
+            fname = target_ref.filename or (crypto.decrypt_text(attachment.file_name_enc) if attachment.file_name_enc else f"attachment.{ext}")
+            return attachment, ext, fname, data
+    except AppError:
+        raise
+    except (OAError, mapper.MappingError) as exc:
+        raise AppError(502, "OA_PREVIEW_" + str(exc.code).upper(), "从 OA 读取附件预览失败，请稍后重试") from None
+
+
 def reparse_attachment(db, attachment_id: uuid.UUID, *, client_factory=None) -> tuple[InvoiceOAAttachment, bool]:
     """管理员单附件即时重新识别（如升级支持 ZIP 后重跑历史压缩包）；成功后自动检测解除缺口。"""
     if not db.scalar(text("SELECT pg_try_advisory_xact_lock(1936289908, 3903)")) or not db.scalar(

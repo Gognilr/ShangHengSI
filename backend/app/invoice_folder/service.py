@@ -61,7 +61,7 @@ def _parse(extension: str, data: bytes, budget: int, *, oa_direct=False, continu
     from app.worker import ocr_slot
 
     ext = intake.EXTS.get(extension.lower().lstrip("."))
-    if not ext or ext == "zip" or len(data) > intake.MAX_FILE_BYTES:
+    if not ext or ext in ("zip", "rar") or len(data) > intake.MAX_FILE_BYTES:
         return recognize.FileResult(failures=[(None, "UNSUPPORTED_OR_TOO_LARGE")])
     try:
         if ext == "ofd":
@@ -424,7 +424,8 @@ def ingest_local(db: Session, user, manifest: Manifest, files: list[tuple[str, b
         if digest != meta.file_sha256:
             raise AppError(409, "FILE_SHA256_MISMATCH", "文件已改变，请重新送检")
         group = []
-        members = archives.expand(data, meta, remaining_bytes, remaining_entries) if ext == "zip" else [(ext, data, meta)]
+        members = (archives.expand(data, meta, remaining_bytes, remaining_entries, ext=ext)
+                   if ext in ("zip", "rar") else [(ext, data, meta)])
         for subext, body, observation in members:
             remaining_entries -= 1
             remaining_bytes -= len(body)

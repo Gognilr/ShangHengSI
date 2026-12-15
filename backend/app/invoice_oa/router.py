@@ -144,6 +144,30 @@ def sync_reparse_attachment(attachment_id: UUID, response: Response,
     return state.reparse_attachment_action(db, attachment_id, user.id)
 
 
+@router.get("/sync/attachments/{attachment_id}/preview-info")
+def sync_preview_attachment_info(attachment_id: UUID, response: Response,
+                                 user: User = Depends(_oa), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return state.preview_attachment_info(db, attachment_id, user.id)
+
+
+@router.get("/sync/attachments/{attachment_id}/preview-page")
+def sync_preview_attachment_page(attachment_id: UUID,
+                                 page: int = Query(1, ge=1, le=50),
+                                 member: int | None = Query(None, ge=1, le=100),
+                                 user: User = Depends(_oa), db: Session = Depends(get_db)):
+    png = state.preview_attachment_page(db, attachment_id, user.id, page=page, member=member)
+    return Response(
+        content=png,
+        media_type="image/png",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": "inline",
+        },
+    )
+
+
 @router.post("/sync/attachments/{attachment_id}/ignore")
 def sync_ignore_attachment(attachment_id: UUID, body: state.AttachmentIgnoreRequest, response: Response,
                            user: User = Depends(_oa), db: Session = Depends(get_db)):

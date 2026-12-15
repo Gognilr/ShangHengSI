@@ -28,6 +28,57 @@ MSG_NO_NUMBER = "未读到发票号码"
 MSG_MULTI = "这一页像有多张发票，请分开后再传"
 MSG_OCR_FULL = "本批扫描件与照片已满 100 页，其余未识别"
 
+# 税务发票硬保护词：出现任一词时绝不自动判为非发票，宁留待人工预览核对。
+_TAX_INVOICE_HARD_GUARD = (
+    "发票代码", "发票号码", "增值税", "数电票", "电子发票", "电子客票", "报销凭证",
+)
+_GENERAL_INVOICE_GUARD = (
+    "发票", "电子客票", "报销凭证", "价税合计", "税额", "税率", "纳税人",
+    "购买方", "销售方", "车票", "票价", "航班", "机票", "开票人", "机器编号", "校验码",
+)
+_TEXT_PDF_INVOICE_GUARD = (
+    "发票", "客票", "报销凭证", "价税合计", "税额", "税率", "纳税人", "开票",
+    "购买方", "销售方", "车票", "乘车", "航班", "机票", "通行费", "收据", "票据",
+)
+_NON_INVOICE_TITLES = (
+    "出差行程计划单", "网约车行程单", "出行行程单", "行程报销单", "乘车明细",
+    "会议签到表", "聊天记录截图",
+    "电子回单", "银行回单", "回单编号", "交易流水号", "付款回单", "转账凭证", "支付凭证",
+    "账单详情", "交易单号", "商户单号", "支付成功", "微信支付", "支付宝",
+    "报销审批单", "费用报销单", "差旅费报销单", "出差申请单", "采购申请单",
+    "入库单", "出库单", "验收单", "过磅单", "检斤单", "对账单", "结算清单",
+    "销货清单", "货物或应税劳务、服务清单", "收款收据", "往来结算票据",
+    "酒店水单", "宾馆水单", "消费明细",
+)
+
+
+def is_certain_non_invoice(body: str, *, source: str, has_qr: bool) -> bool:
+    """高置信度非发票判定（仅用于 OA 同步自动过滤）：无二维码、无税务发票特征，且有明确非票据证据。"""
+    if has_qr or not body:
+        return False
+    cjk_count = sum(1 for ch in body if "\u4e00" <= ch <= "\u9fff")
+
+    # 1. 财政非税收入电子票据 / 财政票据明细（不是税务发票，不含发票代码/发票号码）
+    is_fiscal = (
+        any(t in body for t in ("非税收入", "财政电子票据", "财政票据"))
+        or ("票据代码" in body and "票据号码" in body)
+    )
+    if is_fiscal and not any(t in body for t in _TAX_INVOICE_HARD_GUARD):
+        return True
+
+    # 2. 明确的非发票辅助单据或手机支付/订单截图（要求可读汉字足够多，防止模糊票面误杀）
+    if cjk_count >= 15 and not any(t in body for t in _GENERAL_INVOICE_GUARD):
+        if any(t in body for t in _NON_INVOICE_TITLES):
+            return True
+        if ("付款" in body and "实付" in body) or ("订单编号" in body and ("实付" in body or "支付方式" in body)):
+            return True
+
+    # 3. 原生文字层 PDF（非 OCR 扫描）且有大量正常汉字（排除乱码字体），但完全不含任何票据相关词汇
+    if source == "text" and cjk_count >= 40 and not any(t in body for t in _TEXT_PDF_INVOICE_GUARD):
+        return True
+
+    return False
+
 
 @dataclass
 class FileResult:
@@ -136,12 +187,11 @@ def _page_invoices(name: str, segs: list[Seg], qrs, width: float, source: str,
             if layout.looks_like_invoice(rows):
                 res.failures.append((page, MSG_NO_NUMBER))
             elif len(groups) == 1:
-                # OA 仅在可读正文有明确的非票据标题时记“跳过”；看不清与普通的不匹配仍是待核验。
+                # OA 仅在无二维码、无税务发票特征且有明确非票据证据时记“自动忽略”；拿不准的一律留待核验。
                 certain = False
-                if source_id == "oa" and not qrs:
+                if source_id == "oa":
                     body = "".join("".join(s.text.split()) for s in group)
-                    certain = any(t in body for t in ("出差行程计划单", "会议签到表", "聊天记录截图")) and not any(
-                        t in body for t in ("发票", "电子客票", "报销凭证", "价税合计"))
+                    certain = is_certain_non_invoice(body, source=source, has_qr=bool(qrs))
                 res.failures.append((page, MSG_NON_INVOICE if certain else MSG_NOT_INVOICE))
             continue
         if not inv.kind and code is not None:

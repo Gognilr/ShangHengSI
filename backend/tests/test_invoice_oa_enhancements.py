@@ -349,3 +349,176 @@ def test_ledger_detail_owner_isolation_and_delete_protection(actor, db_sessionma
     assert owner_client.delete(f"/api/v1/invoice-folder/ledger/{risk_id}", headers={"X-CSRF-Token": owner_csrf}).status_code == 409
     assert owner_client.delete(f"/api/v1/invoice-folder/ledger/{free_id}", headers={"X-CSRF-Token": owner_csrf}).is_success
     assert owner_client.get(f"/api/v1/invoice-folder/ledger/{free_id}").status_code == 404
+
+
+def _vint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _rar5_block(btype: int, flags: int, body: bytes, data: bytes = b"") -> bytes:
+    import struct
+    import zlib
+
+    content = _vint(btype) + _vint(flags)
+    if flags & 0x0002:
+        content += _vint(len(data))
+    content += body
+    hdr = _vint(len(content)) + content
+    crc = struct.pack("<I", zlib.crc32(hdr) & 0xFFFFFFFF)
+    return crc + hdr + data
+
+
+def _make_rar5(entries: list[tuple[str, bytes]]) -> bytes:
+    """构造最小合规 RAR5（无压缩存储），用于测试 libarchive 内存展开。"""
+    import struct
+    import zlib
+
+    out = bytearray(b"Rar!\x1a\x07\x01\x00")
+    # Main archive header (type=1, flags=0, archive_flags=0)
+    out += _rar5_block(1, 0, _vint(0))
+    for name, payload in entries:
+        name_b = name.encode("utf-8")
+        # File header (type=2, flags=0x0002 data present)
+        # file_flags=0x0004 (CRC32 present), unpacked_size, attr=0x20, crc32, comp_info=0 (store), host_os=0, name_len, name
+        body = (
+            _vint(0x0004)
+            + _vint(len(payload))
+            + _vint(0x20)
+            + struct.pack("<I", zlib.crc32(payload) & 0xFFFFFFFF)
+            + _vint(0)
+            + _vint(0)
+            + _vint(len(name_b))
+            + name_b
+        )
+        out += _rar5_block(2, 0x0002, body, payload)
+    # End of archive header (type=5, flags=0, end_flags=0)
+    out += _rar5_block(5, 0, _vint(0))
+    return bytes(out)
+
+
+def test_rar5_archive_and_non_invoice_auto_filter():
+    from app.invoice import intake, recognize
+    from app.invoice_folder import archives
+
+    xml_body = _xml("26370000000000000301", "128.00")
+    rar_bytes = _make_rar5([("folder/fapiao.xml", xml_body), ("__MACOSX/._junk.xml", b"junk")])
+    assert intake._sniff("rar", rar_bytes) is True
+    members = archives.expand_oa_archive(rar_bytes, "rar")
+    assert members == [("fapiao.xml", "xml", xml_body)]
+
+    # 财政非税票据自动识别为非发票
+    assert recognize.is_certain_non_invoice(
+        "山东省非税收入通用票据票据代码37010125票据号码00001234缴款人示范公司银行付款", source="text", has_qr=False
+    ) is True
+    # 手机付款截图自动识别为非发票
+    assert recognize.is_certain_non_invoice(
+        "付款详情实付金额人民币伍拾元整商户交易已完成支付时间二零二六年三月十二日", source="photo", has_qr=False
+    ) is True
+    # 原生文字层业务报表（不含任何发票词）自动识别为非发票
+    assert recognize.is_certain_non_invoice(
+        "设备年度维护巡检记录表本次巡检覆盖厂区全部供电与循环水装置运行状态良好无异常隐患请相关班组确认归档保存",
+        source="text",
+        has_qr=False,
+    ) is True
+    # 含税务发票关键词或带二维码时绝不误判为非发票
+    assert recognize.is_certain_non_invoice(
+        "电子发票普通发票发票号码26370000000000000301非税收入备注", source="text", has_qr=False
+    ) is False
+    assert recognize.is_certain_non_invoice(
+        "付款详情实付金额人民币伍拾元整商户交易已完成", source="photo", has_qr=True
+    ) is False
+
+
+def test_partial_zip_display_ignore_preserves_invoices_and_online_preview(actor, monkeypatch, db_sessionmaker):
+    from PIL import Image
+
+    monkeypatch.setenv("INVOICE_OA_ALLOWED_BASE_URLS", BASE_1)
+    monkeypatch.setenv("INVOICE_OA_SYNC_APPROVED", "1")
+    admin, csrf = actor("oa-prev-admin", "sys.invoice_oa")
+    other, _ = actor("oa-prev-other", "use.invoice_folder")
+    headers = {"X-CSRF-Token": csrf}
+
+    today = datetime.now(sync._ZONE).date()
+    day = today.isoformat()
+    num1 = "26370000000000000401"
+    img_buf = io.BytesIO()
+    Image.new("RGB", (320, 200), (245, 245, 245)).save(img_buf, format="PNG")
+    blank_png = img_buf.getvalue()
+
+    # 含 1 张有效发票 + 1 张空白图片（无可读文字，不会误触发自动忽略，因此形成 partial）+ 1 个 xlsx（自动跳过）
+    mixed_zip = _make_zip([
+        ("inv_1.xml", _xml(num1, "88.00", day)),
+        ("photo.png", blank_png),
+        ("detail.xlsx", b"spreadsheet-bytes"),
+    ])
+    fake = _FakeOA(
+        flows={
+            "9101": {
+                "detail": _detail("BX-PARTIAL", day, "88"),
+                "attachments": [
+                    {"subReference": "88", "fileUrl": "601", "filename": "混合票据.zip", "extension": "zip", "size": len(mixed_zip)},
+                    {"subReference": "88", "fileUrl": "602", "filename": "汇总表.xlsx", "extension": "xlsx", "size": 32},
+                ],
+            }
+        },
+        files={"601": mixed_zip, "602": b"excel-bytes"},
+    )
+    monkeypatch.setattr(sync, "OAClient", fake.factory)
+
+    with db_sessionmaker.begin() as db:
+        conn = InvoiceOAConnection(
+            name="总部 OA", base_url=BASE_1, rest_username="r", login_name="u",
+            rest_password_enc=crypto.encrypt_text("pw"), enabled=True,
+        )
+        db.add(conn)
+        db.flush()
+        tpl = InvoiceOATemplate(connection_id=conn.id, template_code="T_PREV", company="示范公司", flow_name="费用报销", enabled=True)
+        db.add(tpl)
+        db.flush()
+        db.add(InvoiceSyncState(template_id=tpl.id, paused=False, history_start=today))
+        tid = tpl.id
+
+    with db_sessionmaker() as db:
+        res = sync.run_template(db, tid, now=datetime.now(UTC), client_factory=fake.factory, kind="history")
+        assert res["status"] == "partial" and res["code"] == "attachment_review_required"
+
+    # xlsx 已自动忽略，不进入待处理清单；partial ZIP 正确显示 PARTIAL_UNVERIFIED 与未识别计数
+    att_resp = admin.get(f"/api/v1/admin/invoice-oa/sync/{tid}/attachments").json()
+    assert att_resp["total"] == 1
+    item = att_resp["items"][0]
+    assert item["parse_status"] == "partial"
+    assert item["reason_code"] == "PARTIAL_UNVERIFIED"
+    assert item["recognized_count"] == 1
+    assert item["failed_count"] == 1
+    assert item["preview_kind"] == "archive"
+    att_id = item["attachment_id"]
+
+    # 无 sys.invoice_oa 权限不可预览
+    assert other.get(f"/api/v1/admin/invoice-oa/sync/attachments/{att_id}/preview-info").status_code == 403
+
+    # 管理员可在线读取压缩包成员清单并预览图片成员为 PNG
+    pinfo = admin.get(f"/api/v1/admin/invoice-oa/sync/attachments/{att_id}/preview-info")
+    assert pinfo.is_success, pinfo.text
+    members = pinfo.json()["members"]
+    png_member = next(m for m in members if m["ext"] == "png")
+    assert png_member["preview_kind"] == "image"
+
+    ppage = admin.get(f"/api/v1/admin/invoice-oa/sync/attachments/{att_id}/preview-page", params={"page": 1, "member": png_member["index"]})
+    assert ppage.is_success
+    assert ppage.headers["content-type"].startswith("image/png")
+    assert ppage.headers["cache-control"] == "no-store"
+    assert ppage.content.startswith(b"\x89PNG\r\n\x1a\n")
+
+    # 确认忽略后缺口解除，且已提取的那 1 张发票保留在 InvoiceOrderLink 中
+    ign = admin.post(f"/api/v1/admin/invoice-oa/sync/attachments/{att_id}/ignore", headers=headers, json={"reason": "non_invoice"})
+    assert ign.is_success and ign.json()["gap_cleared"] is True
+    with db_sessionmaker() as db:
+        assert len(db.scalars(select(InvoiceOrderLink)).all()) == 1

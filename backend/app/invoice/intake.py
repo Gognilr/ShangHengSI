@@ -17,8 +17,8 @@ MAX_FILE_BYTES = 20 * 1024 * 1024
 MAX_TOTAL_BYTES = 200 * 1024 * 1024
 MAX_ZIP_ENTRIES = 200
 MAX_OCR_PAGES = 100
-EXTS = {"pdf": "pdf", "jpg": "jpg", "jpeg": "jpg", "png": "png", "xml": "xml", "ofd": "ofd", "zip": "zip"}
-SUPPORTED_TEXT = "PDF、JPG、PNG、XML、OFD、ZIP"
+EXTS = {"pdf": "pdf", "jpg": "jpg", "jpeg": "jpg", "png": "png", "xml": "xml", "ofd": "ofd", "zip": "zip", "rar": "rar"}
+SUPPORTED_TEXT = "PDF、JPG、PNG、XML、OFD、ZIP、RAR"
 
 
 @dataclass
@@ -45,6 +45,8 @@ def _sniff(ext: str, data: bytes) -> bool:
         return data.lstrip(b"\xef\xbb\xbf \t\r\n")[:1] == b"<"
     if ext in ("zip", "ofd"):
         return head.startswith(b"PK\x03\x04")
+    if ext == "rar":
+        return head.startswith(b"Rar!\x1a\x07\x00") or head.startswith(b"Rar!\x1a\x07\x01\x00")
     return False
 
 
@@ -95,8 +97,39 @@ def collect(raw: list[tuple[str | None, bytes]]) -> tuple[list[Item], list[Unrec
             raise _bad("FILE_CONTENT_MISMATCH", f"文件内容与扩展名不符：{name}")
         if ext == "ofd":
             _check_ofd(data, name)
-        if ext != "zip":
+        if ext not in ("zip", "rar"):
             items.append(Item(name, ext, data, str(upload_no)))
+            continue
+        if ext == "rar":
+            from app.invoice_folder import archives
+
+            try:
+                rar_members = archives.expand_oa_archive(data, "rar")
+            except AppError:
+                raise _bad("FILE_CONTENT_MISMATCH", f"压缩包无法读取或已加密：{name}") from None
+            for entry_no, (inner_raw, _raw_ext, body) in enumerate(rar_members, start=1):
+                inner = clean_filename(inner_raw) or "未命名"
+                source_id = f"{upload_no}:{entry_no}"
+                source = SourceRef(source_id)
+                inner_ext = EXTS.get(inner.rsplit(".", 1)[-1].lower() if "." in inner else "")
+                if inner_ext in ("zip", "rar"):
+                    skipped.append(Unrecognized(inner, "压缩包里的压缩包未打开", source))
+                    continue
+                if inner_ext is None:
+                    skipped.append(Unrecognized(inner, "不支持的文件格式", source))
+                    continue
+                if not _sniff(inner_ext, body):
+                    skipped.append(Unrecognized(inner, "文件内容与扩展名不符", source))
+                    continue
+                if inner_ext == "ofd":
+                    try:
+                        _check_ofd(body, inner)
+                    except AppError:
+                        skipped.append(Unrecognized(inner, "文件内容与扩展名不符", source))
+                        continue
+                items.append(Item(inner, inner_ext, body, source_id))
+                if len(items) > MAX_FILES or sum(len(i.data) for i in items) > MAX_TOTAL_BYTES:
+                    break
             continue
         zf = _zip(data, name)
         # 中央目录原始顺序，目录和忽略项也占序号，浏览器可以独立还原。
@@ -112,7 +145,7 @@ def collect(raw: list[tuple[str | None, bytes]]) -> tuple[list[Item], list[Unrec
             if info.file_size > MAX_FILE_BYTES:
                 raise _bad("FILE_TOO_LARGE", f"单个文件不超过 20 MB：{inner}")
             inner_ext = EXTS.get(inner.rsplit(".", 1)[-1].lower() if "." in inner else "")
-            if inner_ext == "zip":
+            if inner_ext in ("zip", "rar"):
                 skipped.append(Unrecognized(inner, "压缩包里的压缩包未打开", source))
                 continue
             if inner_ext is None:

@@ -1,5 +1,8 @@
 """后台调度由授权人员明确控制，支持多 OA 服务器、多公司与同公司新旧多流程及异常处理闭环。"""
+import io
 import json
+import math
+import threading
 from datetime import date, datetime
 from typing import Literal
 from uuid import UUID
@@ -26,6 +29,10 @@ from app.security.errors import AppError, NotFoundError
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 _RESOLVED_ATT = ("recognized", "ignored", "manual_ignored")
 _MODES = ("history", "incremental", "unpaid", "paid")
+_PREVIEW_LOCK = threading.Lock()
+_PREVIEW_MAX_SIDE = 1600
+_PREVIEW_PDF_DPI = 150
+_PREVIEW_MAX_PAGES = 50
 
 
 def ocr_allowed(state: InvoiceSyncState, now: datetime) -> bool:
@@ -394,28 +401,45 @@ def retry_now(db: Session, template_id: UUID, user_id: UUID) -> dict:
     return admin_view(db)
 
 
+def _preview_kind(file_name: str | None) -> str | None:
+    if not file_name or "." not in file_name:
+        return None
+    ext = file_name.rsplit(".", 1)[-1].lower()
+    if ext in ("jpg", "jpeg", "png"):
+        return "image"
+    if ext == "pdf":
+        return "pdf"
+    if ext in ("zip", "rar"):
+        return "archive"
+    return None
+
+
 def _attachment_item(db: Session, att: InvoiceOAAttachment, order: InvoiceOAOrder) -> dict:
     sources = db.scalars(select(InvoiceSource).where(InvoiceSource.attachment_id == att.id)).all()
     recognized_count = sum(1 for s in sources if s.identity_id is not None)
     failed_codes = [s.parse_status for s in sources if s.identity_id is None and s.parse_status]
-    if failed_codes:
+    failed_count = len(failed_codes)
+    if att.parse_status == "partial":
+        reason_code = "PARTIAL_UNVERIFIED"
+    elif failed_codes:
         reason_code = failed_codes[0]
     elif att.parse_status == "unrecognized":
         reason_code = "UNSUPPORTED_FORMAT"
-    elif att.parse_status == "partial":
-        reason_code = "PARTIAL_UNVERIFIED"
     else:
         reason_code = att.parse_status.upper()
+    file_name = crypto.decrypt_text(att.file_name_enc) if att.file_name_enc else None
     return {
         "attachment_id": str(att.id),
         "order_id": str(order.id),
         "order_number": crypto.decrypt_text(order.order_number_enc) if order.order_number_enc else None,
         "declared_date": order.declared_at.astimezone(_SHANGHAI).date() if order.declared_at else None,
         "payment_status": order.payment_status,
-        "file_name": crypto.decrypt_text(att.file_name_enc) if att.file_name_enc else None,
+        "file_name": file_name,
         "parse_status": att.parse_status,
         "reason_code": reason_code,
         "recognized_count": recognized_count,
+        "failed_count": failed_count,
+        "preview_kind": _preview_kind(file_name),
     }
 
 
@@ -457,6 +481,148 @@ def ignore_attachment(db: Session, attachment_id: UUID, user_id: UUID, reason: s
     item = _attachment_item(db, att, order)
     db.commit()
     return {"item": item, "gap_cleared": gap_cleared, "sync": admin_view(db)}
+
+
+def _pdf_page_count(data: bytes) -> int:
+    import pypdfium2
+
+    with _PREVIEW_LOCK:
+        try:
+            doc = pypdfium2.PdfDocument(data)
+        except Exception:
+            return 0
+        try:
+            return min(len(doc), _PREVIEW_MAX_PAGES)
+        finally:
+            doc.close()
+
+
+def _render_pdf_png(data: bytes, page_no: int) -> bytes:
+    import pypdfium2
+    from PIL import Image
+
+    with _PREVIEW_LOCK:
+        try:
+            doc = pypdfium2.PdfDocument(data)
+        except Exception:
+            raise AppError(422, "OA_PREVIEW_UNREADABLE", "该 PDF 无法渲染预览，可能已损坏或加密") from None
+        try:
+            total = min(len(doc), _PREVIEW_MAX_PAGES)
+            if total <= 0 or page_no < 1 or page_no > total:
+                raise AppError(404, "OA_PREVIEW_PAGE_NOT_FOUND", "预览页码不存在")
+            page = doc[page_no - 1]
+            try:
+                w, h = page.get_size()
+                scale = min(_PREVIEW_PDF_DPI / 72.0, _PREVIEW_MAX_SIDE / max(w, h, 1.0))
+                img = page.render(scale=scale).to_pil().convert("RGB")
+            finally:
+                page.close()
+        finally:
+            doc.close()
+    if max(img.size) > _PREVIEW_MAX_SIDE:
+        k = _PREVIEW_MAX_SIDE / max(img.size)
+        img = img.resize((max(1, math.floor(img.width * k)), max(1, math.floor(img.height * k))), Image.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def _render_image_png(data: bytes) -> bytes:
+    from PIL import Image
+
+    from app.parsing.image import _open
+    from app.parsing.model import ParseError
+
+    try:
+        img = _open(data)
+    except ParseError:
+        raise AppError(422, "OA_PREVIEW_UNREADABLE", "该图片无法读取预览") from None
+    if max(img.size) > _PREVIEW_MAX_SIDE:
+        k = _PREVIEW_MAX_SIDE / max(img.size)
+        img = img.resize((max(1, math.floor(img.width * k)), max(1, math.floor(img.height * k))), Image.LANCZOS)
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def preview_attachment_info(db: Session, attachment_id: UUID, user_id: UUID, *, client_factory=None) -> dict:
+    """读取待核对附件的在线预览元信息（页数或压缩包成员清单），原件仅在内存中短时驻留。"""
+    from app.invoice_folder import archives
+    from app.invoice_oa.sync import fetch_attachment_content
+
+    att, ext, fname, data = fetch_attachment_content(db, attachment_id, client_factory=client_factory)
+    if ext in ("jpg", "png"):
+        result = {"kind": "image", "file_name": fname, "page_count": 1, "members": []}
+    elif ext == "pdf":
+        pages = _pdf_page_count(data)
+        if pages <= 0:
+            raise AppError(422, "OA_PREVIEW_UNREADABLE", "该 PDF 无法渲染预览，可能已损坏或加密")
+        result = {"kind": "pdf", "file_name": fname, "page_count": pages, "members": []}
+    elif ext in archives.ARCHIVE_EXTS:
+        try:
+            raw_members = archives.expand_oa_archive(data, ext)
+        except AppError:
+            raise AppError(422, "OA_PREVIEW_UNREADABLE", "压缩包无法解压预览（可能已加密、损坏或超限）") from None
+        members = []
+        for idx, (m_name, m_ext, m_body) in enumerate(raw_members, start=1):
+            norm_ext = m_ext.lower().lstrip(".")
+            if norm_ext in ("jpg", "jpeg", "png"):
+                pkind, pages = "image", 1
+            elif norm_ext == "pdf":
+                pages = _pdf_page_count(m_body)
+                pkind = "pdf" if pages > 0 else None
+            else:
+                pkind, pages = None, 0
+            members.append({
+                "index": idx,
+                "name": m_name,
+                "ext": norm_ext,
+                "size": len(m_body),
+                "preview_kind": pkind,
+                "page_count": pages,
+            })
+        result = {"kind": "archive", "file_name": fname, "page_count": 0, "members": members}
+    else:
+        raise AppError(422, "OA_PREVIEW_UNSUPPORTED", "该附件格式不支持在线预览")
+    audit.record(db, "invoice_oa_attachment_preview", user_id=user_id, target_type="invoice_oa_attachment",
+                 target_id=str(att.id), detail={"kind": result["kind"], "members": len(result["members"])})
+    db.commit()
+    return result
+
+
+def preview_attachment_page(db: Session, attachment_id: UUID, user_id: UUID, *,
+                            page: int = 1, member: int | None = None, client_factory=None) -> bytes:
+    """在内存中将待核对附件（或压缩包指定成员）渲染为 PNG 预览图返回。"""
+    from app.invoice_folder import archives
+    from app.invoice_oa.sync import fetch_attachment_content
+
+    att, ext, _fname, data = fetch_attachment_content(db, attachment_id, client_factory=client_factory)
+    target_ext, target_bytes = ext, data
+    if ext in archives.ARCHIVE_EXTS:
+        if member is None:
+            raise AppError(422, "OA_PREVIEW_MEMBER_REQUIRED", "请先选择压缩包内的文件进行预览")
+        try:
+            raw_members = archives.expand_oa_archive(data, ext)
+        except AppError:
+            raise AppError(422, "OA_PREVIEW_UNREADABLE", "压缩包无法解压预览") from None
+        if member < 1 or member > len(raw_members):
+            raise AppError(404, "OA_PREVIEW_MEMBER_NOT_FOUND", "压缩包成员不存在")
+        _, m_ext, m_body = raw_members[member - 1]
+        target_ext = m_ext.lower().lstrip(".")
+        target_bytes = m_body
+    elif member is not None:
+        raise AppError(422, "OA_PREVIEW_UNSUPPORTED", "非压缩包附件不支持指定成员序号")
+
+    if target_ext in ("jpg", "jpeg", "png"):
+        png = _render_image_png(target_bytes)
+    elif target_ext == "pdf":
+        png = _render_pdf_png(target_bytes, page)
+    else:
+        raise AppError(422, "OA_PREVIEW_UNSUPPORTED", "该文件格式不支持在线预览")
+    audit.record(db, "invoice_oa_attachment_preview", user_id=user_id, target_type="invoice_oa_attachment",
+                 target_id=str(att.id), detail={"page": page, "member": member})
+    db.commit()
+    return png
 
 
 def reparse_attachment_action(db: Session, attachment_id: UUID, user_id: UUID, *, client_factory=None) -> dict:

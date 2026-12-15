@@ -231,7 +231,7 @@ class OAClient:
         ext = intake.EXTS.get(extension.lower()) if isinstance(extension, str) else None
         if not ext:
             raise OAError("format")
-        max_bytes = 32 * 1024 * 1024 if ext == "zip" else intake.MAX_FILE_BYTES
+        max_bytes = 32 * 1024 * 1024 if ext in ("zip", "rar") else intake.MAX_FILE_BYTES
         if expected_size is not None and (type(expected_size) is not int or not 0 < expected_size <= max_bytes):
             raise OAError("length")
         data = self._get(f"/rest/attachment/file/{_id(file_id)}", query={"fileName": f"invoice.{ext}"},

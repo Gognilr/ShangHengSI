@@ -1,7 +1,14 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ApiError } from '@/api/http'
-import { invoiceSync, type OaAttachmentIssue, type SyncTemplate, type SyncView } from '@/api/invoiceSync'
+import {
+  invoiceSync,
+  type OaAttachmentIssue,
+  type OaAttachmentPreviewInfo,
+  type OaAttachmentPreviewMember,
+  type SyncTemplate,
+  type SyncView,
+} from '@/api/invoiceSync'
 import SiBadge from '@/components/ui/SiBadge.vue'
 import SiCardSkeleton from '@/components/ui/SiCardSkeleton.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
@@ -19,38 +26,83 @@ const batchProgress = ref('')
 const error = ref('')
 const notice = ref('')
 
+// 在线安全预览状态（Blob URL 仅驻留内存，切换/关闭即释放）
+const previewOpen = ref(false)
+const previewItem = ref<OaAttachmentIssue | null>(null)
+const previewInfo = ref<OaAttachmentPreviewInfo | null>(null)
+const previewLoading = ref(false)
+const previewPageLoading = ref(false)
+const previewError = ref('')
+const previewUrl = ref('')
+const previewPage = ref(1)
+const previewMemberIndex = ref<number | null>(null)
+let previewSeq = 0
+
+function revokePreviewUrl() {
+  if (previewUrl.value) {
+    URL.revokeObjectURL(previewUrl.value)
+    previewUrl.value = ''
+  }
+}
+
+onBeforeUnmount(revokePreviewUrl)
+
+const activeMember = computed<OaAttachmentPreviewMember | null>(() => {
+  if (!previewInfo.value || previewInfo.value.kind !== 'archive' || previewMemberIndex.value === null) return null
+  return previewInfo.value.members.find(m => m.index === previewMemberIndex.value) ?? null
+})
+
+const previewTotalPages = computed(() => {
+  if (!previewInfo.value) return 0
+  if (previewInfo.value.kind === 'archive') return activeMember.value?.page_count ?? 0
+  return previewInfo.value.page_count
+})
+
 const reasonMap: Record<string, { label: string; tip: string }> = {
   UNSUPPORTED_FORMAT: {
     label: '格式不支持或非发票文件',
-    tip: '该附件不是单张电子发票或可解压的 ZIP 压缩包（如 Word、Excel 等），核对后可直接确认忽略。',
+    tip: '该附件不是单张电子发票或可解压的 ZIP / RAR 压缩包（如 Word 等），核对后可直接确认忽略。',
   },
   FILE_TOO_LARGE: {
     label: '附件体积超限',
-    tip: '单张发票上限 20 MB、ZIP 压缩包上限 32 MB。核对原单后可确认忽略。',
+    tip: '单张发票上限 20 MB、ZIP / RAR 压缩包上限 32 MB。核对原单后可确认忽略。',
   },
   ARCHIVE_INVALID: {
     label: '压缩包损坏、加密或超限',
-    tip: '无法在内存中安全解压此 ZIP（可能加密、损坏、含嵌套压缩包或超 100 个文件）。',
+    tip: '无法在内存中安全解压此压缩包（可能加密、损坏、含过深嵌套压缩包或超 100 个文件）。',
   },
   UNVERIFIED_OCR_IDENTITY: {
     label: '扫描件识别置信度不足',
-    tip: '图片或扫描件未能确认完整发票校验信息，可尝试重新识别，或核对 OA 原件后确认忽略。',
+    tip: '图片或扫描件未能确认完整发票校验信息，可先预览核对，再选择重新识别或确认忽略。',
   },
   PARSE_UNVERIFIED: {
     label: '未识别出有效发票',
-    tip: '文件未提取到合规发票要素，可能是行程单、付款截图或模糊照片。',
+    tip: '文件未提取到合规发票要素，可能是行程单、付款截图、非税票据或模糊照片，建议预览后判断。',
   },
   PARTIAL_UNVERIFIED: {
-    label: '部分页或成员未识别',
-    tip: '同一附件中已提取部分发票，但仍有页面或压缩包成员未能识别。',
+    label: '部分内容未识别',
+    tip: '已提取的发票已保留在查重台账中；另有页面或压缩包成员未识别。可预览未识别文件，点击「确认忽略」仅忽略未识别部分。',
   },
 }
 
 function reasonInfo(item: OaAttachmentIssue) {
   return reasonMap[item.reason_code] ?? {
     label: '未能自动识别',
-    tip: '请对照 OA 原报销单核实附件内容，再选择重新识别或确认忽略。',
+    tip: '请预览或对照 OA 原报销单核实附件内容，再选择重新识别或确认忽略。',
   }
+}
+
+function ignoreConfirmTitle(item: OaAttachmentIssue) {
+  if (item.recognized_count > 0) {
+    return `将保留已提取的 ${item.recognized_count} 张发票，仅忽略其余未识别项并解除覆盖缺口，是否继续？`
+  }
+  return '确认此附件非有效电子发票或已人工核对？标记忽略后将不再阻塞覆盖进度。'
+}
+
+function formatSize(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
 }
 
 const title = computed(() => {
@@ -97,9 +149,82 @@ function formatError(e: unknown, fallback: string) {
     if (e.code === 'OA_SYNC_BUSY') return '后台正在执行该公司的同步任务，请几秒后重试。'
     if (e.code === 'OA_ATTACHMENT_MISSING') return 'OA 原报销单中已找不到该附件，可直接点击「确认忽略」。'
     if (e.code === 'OA_HTTP_NOT_CONFIRMED') return '请先在服务器连接中确认该地址的内网 HTTP 传输。'
+    if (e.code === 'OA_PREVIEW_UNSUPPORTED') return '该文件格式不支持在线预览，请核对 OA 原单。'
+    if (e.code === 'OA_PREVIEW_UNREADABLE') return e.message || '该文件无法渲染预览，可能已加密或损坏。'
     if (e.status === 403) return '当前账号没有执行权限。'
   }
   return fallback
+}
+
+async function loadPreviewPage(attId: string, page: number, member?: number) {
+  const token = ++previewSeq
+  previewPageLoading.value = true
+  previewError.value = ''
+  revokePreviewUrl()
+  try {
+    const blob = await invoiceSync.previewAttachmentPage(attId, page, member)
+    if (token !== previewSeq) return
+    previewUrl.value = URL.createObjectURL(blob)
+  } catch (e) {
+    if (token !== previewSeq) return
+    previewError.value = formatError(e, '未能加载预览图像，请稍后重试。')
+  } finally {
+    if (token === previewSeq) previewPageLoading.value = false
+  }
+}
+
+async function openPreview(item: OaAttachmentIssue) {
+  if (!item.preview_kind) return
+  previewSeq++
+  revokePreviewUrl()
+  previewItem.value = item
+  previewInfo.value = null
+  previewError.value = ''
+  previewPage.value = 1
+  previewMemberIndex.value = null
+  previewOpen.value = true
+  previewLoading.value = true
+  const token = previewSeq
+  try {
+    const info = await invoiceSync.previewAttachmentInfo(item.attachment_id)
+    if (token !== previewSeq) return
+    previewInfo.value = info
+    if (info.kind === 'archive') {
+      const first = info.members.find(m => m.preview_kind !== null)
+      if (first) {
+        previewMemberIndex.value = first.index
+        previewPage.value = 1
+        void loadPreviewPage(item.attachment_id, 1, first.index)
+      }
+    } else if (info.page_count > 0) {
+      void loadPreviewPage(item.attachment_id, 1)
+    }
+  } catch (e) {
+    if (token !== previewSeq) return
+    previewError.value = formatError(e, '未能读取附件预览信息，请稍后重试。')
+  } finally {
+    if (token === previewSeq) previewLoading.value = false
+  }
+}
+
+function selectMember(m: OaAttachmentPreviewMember) {
+  if (!previewItem.value || !m.preview_kind) return
+  previewMemberIndex.value = m.index
+  previewPage.value = 1
+  void loadPreviewPage(previewItem.value.attachment_id, 1, m.index)
+}
+
+function goPage(nextPage: number) {
+  if (!previewItem.value || nextPage < 1 || nextPage > previewTotalPages.value) return
+  previewPage.value = nextPage
+  const member = previewInfo.value?.kind === 'archive' ? (previewMemberIndex.value ?? undefined) : undefined
+  void loadPreviewPage(previewItem.value.attachment_id, nextPage, member)
+}
+
+function closePreview() {
+  previewSeq++
+  previewOpen.value = false
+  revokePreviewUrl()
 }
 
 async function reparse(item: OaAttachmentIssue) {
@@ -112,10 +237,13 @@ async function reparse(item: OaAttachmentIssue) {
     emit('updated', res.sync)
     if (res.item.parse_status === 'recognized' || res.item.parse_status === 'ignored') {
       notice.value = res.gap_cleared
-        ? '重新识别成功，全部待核对附件已清零，历史覆盖缺口已自动解除。'
-        : `重新识别成功（已提取 ${res.item.recognized_count} 张有效发票）。`
+        ? '重新识别完成，全部待核对附件已清零，历史覆盖缺口已自动解除。'
+        : res.item.parse_status === 'ignored'
+          ? '已自动识别为非发票辅助材料并忽略。'
+          : `重新识别成功（已提取 ${res.item.recognized_count} 张有效发票）。`
+      if (previewItem.value?.attachment_id === item.attachment_id) closePreview()
     } else {
-      notice.value = '重新识别已完成，但该附件仍无法自动识别，请核对原单后决定是否确认忽略。'
+      notice.value = '重新识别已完成，但该附件仍有部分或全部无法自动识别，请预览核对后决定是否确认忽略。'
     }
     await load()
   } catch (e) {
@@ -133,9 +261,12 @@ async function ignore(item: OaAttachmentIssue) {
   try {
     const res = await invoiceSync.ignoreAttachment(item.attachment_id, 'non_invoice')
     emit('updated', res.sync)
+    if (previewItem.value?.attachment_id === item.attachment_id) closePreview()
     notice.value = res.gap_cleared
       ? '已确认忽略；全部待核对附件已清零，历史覆盖缺口已自动解除。'
-      : '已确认忽略该附件，不再阻塞历史覆盖。'
+      : item.recognized_count > 0
+        ? `已保留提取的 ${item.recognized_count} 张发票，并忽略其余未识别项。`
+        : '已确认忽略该附件，不再阻塞历史覆盖。'
     await load()
   } catch (e) {
     error.value = formatError(e, '操作未完成，请稍后重试。')
@@ -167,7 +298,7 @@ async function reparseAll() {
       }
     }
     if (latestSync) emit('updated', latestSync)
-    notice.value = `批量重新识别结束：成功 ${ok} 份，仍待人工核对 ${remain} 份${failed ? `，读取失败 ${failed} 份` : ''}。`
+    notice.value = `批量重新识别结束：已解决 ${ok} 份，仍待人工核对 ${remain} 份${failed ? `，读取失败 ${failed} 份` : ''}。`
     await load()
   } finally {
     batchBusy.value = false
@@ -177,11 +308,11 @@ async function reparseAll() {
 </script>
 
 <template>
-  <el-drawer :model-value="modelValue" :title="title" size="min(620px, 95vw)" destroy-on-close
+  <el-drawer :model-value="modelValue" :title="title" size="min(640px, 95vw)" destroy-on-close
     @update:model-value="emit('update:modelValue', $event)">
     <div class="att-drawer">
       <p class="intro">
-        核对以下未能自动识别的 OA 报销单附件（支持对历史 ZIP 压缩包重新解压识别）。全部处理完成后，该流程的历史连续覆盖缺口将自动解除。
+        核对以下未能自动识别的 OA 报销单附件（支持 ZIP / RAR 重新解压识别，以及 PDF、图片与压缩包成员在线预览）。全部处理完成后，该流程的历史连续覆盖缺口将自动解除。
       </p>
       <div class="toolbar">
         <div class="tabs" role="group" aria-label="附件状态筛选">
@@ -215,25 +346,99 @@ async function reparseAll() {
           </header>
           <div class="file-line">
             附件：{{ item.file_name || '早期收录未记录文件名' }}
-            <span v-if="item.recognized_count > 0" class="meta">（已提取 {{ item.recognized_count }} 张发票）</span>
+            <span v-if="item.recognized_count > 0" class="meta">
+              （已提取 {{ item.recognized_count }} 张发票{{ item.failed_count ? `，另有 ${item.failed_count} 项未识别` : '' }}）
+            </span>
           </div>
           <p class="tip">{{ reasonInfo(item).tip }}</p>
-          <div v-if="tab === 'open'" class="actions">
-            <el-button type="primary" size="small" :loading="busyId === item.attachment_id"
-              :disabled="batchBusy || (!!busyId && busyId !== item.attachment_id)" @click="reparse(item)">
-              重新识别
+          <div class="actions">
+            <el-button v-if="item.preview_kind" size="small" :disabled="batchBusy || !!busyId"
+              @click="openPreview(item)">
+              {{ item.preview_kind === 'archive' ? '查看包内文件' : '在线预览' }}
             </el-button>
-            <el-popconfirm title="确认此附件非有效电子发票或已人工核对？标记忽略后将不再阻塞覆盖进度。"
-              confirm-button-text="确认忽略" cancel-button-text="取消" width="280" @confirm="ignore(item)">
-              <template #reference>
-                <el-button size="small" :disabled="batchBusy || !!busyId">确认忽略</el-button>
-              </template>
-            </el-popconfirm>
+            <template v-if="tab === 'open'">
+              <el-button type="primary" size="small" :loading="busyId === item.attachment_id"
+                :disabled="batchBusy || (!!busyId && busyId !== item.attachment_id)" @click="reparse(item)">
+                重新识别
+              </el-button>
+              <el-popconfirm :title="ignoreConfirmTitle(item)"
+                confirm-button-text="确认忽略" cancel-button-text="取消" width="300" @confirm="ignore(item)">
+                <template #reference>
+                  <el-button size="small" :disabled="batchBusy || !!busyId">
+                    {{ item.recognized_count > 0 ? '忽略未识别项' : '确认忽略' }}
+                  </el-button>
+                </template>
+              </el-popconfirm>
+            </template>
           </div>
         </article>
       </div>
       <p v-if="total > items.length" class="meta">当前显示前 {{ items.length }} 项，共 {{ total }} 项。</p>
     </div>
+
+    <el-dialog v-model="previewOpen" :title="previewItem?.file_name || '附件预览'" width="min(920px, 94vw)"
+      append-to-body destroy-on-close @closed="closePreview">
+      <div class="preview-shell">
+        <SiNotice v-if="previewError" type="error" title="无法预览" :description="previewError" />
+        <SiCardSkeleton v-else-if="previewLoading" :count="2" />
+        <div v-else-if="previewInfo" class="preview-layout" :class="{ 'has-sidebar': previewInfo.kind === 'archive' }">
+          <aside v-if="previewInfo.kind === 'archive'" class="member-list" aria-label="压缩包文件清单">
+            <div class="member-head">压缩包成员（{{ previewInfo.members.length }}）</div>
+            <button v-for="m in previewInfo.members" :key="m.index" type="button" class="member-item"
+              :class="{ active: previewMemberIndex === m.index, disabled: !m.preview_kind }"
+              :disabled="!m.preview_kind" @click="selectMember(m)">
+              <span class="member-name">{{ m.name }}</span>
+              <span class="member-meta">
+                {{ m.ext.toUpperCase() || '未知' }} · {{ formatSize(m.size) }}
+                <template v-if="!m.preview_kind"> · 不支持预览</template>
+              </span>
+            </button>
+          </aside>
+
+          <section class="preview-stage">
+            <div v-if="previewTotalPages > 1" class="pager">
+              <el-button size="small" :disabled="previewPage <= 1 || previewPageLoading"
+                @click="goPage(previewPage - 1)">上一页</el-button>
+              <span class="meta">第 {{ previewPage }} / {{ previewTotalPages }} 页</span>
+              <el-button size="small" :disabled="previewPage >= previewTotalPages || previewPageLoading"
+                @click="goPage(previewPage + 1)">下一页</el-button>
+            </div>
+            <div class="stage-canvas">
+              <p v-if="previewPageLoading" class="empty">正在从 OA 加载预览…</p>
+              <img v-else-if="previewUrl" :src="previewUrl" :alt="previewItem?.file_name || '附件预览'" class="stage-img" />
+              <p v-else class="empty">
+                {{ previewInfo.kind === 'archive' ? '压缩包内没有可直接预览的 PDF 或图片文件。' : '暂无可显示画面。' }}
+              </p>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <template v-if="previewItem && tab === 'open'" #footer>
+        <div class="preview-footer">
+          <span class="meta">
+            报销单 {{ previewItem.order_number || '未记录单号' }}
+            <template v-if="previewItem.recognized_count > 0">
+              · 已提取 {{ previewItem.recognized_count }} 张发票（忽略时自动保留）
+            </template>
+          </span>
+          <div class="actions">
+            <el-button size="small" @click="closePreview">关闭</el-button>
+            <el-button type="primary" size="small" :loading="busyId === previewItem.attachment_id"
+              :disabled="batchBusy || (!!busyId && busyId !== previewItem.attachment_id)"
+              @click="reparse(previewItem)">重新识别</el-button>
+            <el-popconfirm :title="ignoreConfirmTitle(previewItem)"
+              confirm-button-text="确认忽略" cancel-button-text="取消" width="300" @confirm="ignore(previewItem)">
+              <template #reference>
+                <el-button size="small" :disabled="batchBusy || !!busyId">
+                  {{ previewItem.recognized_count > 0 ? '忽略未识别项' : '确认忽略' }}
+                </el-button>
+              </template>
+            </el-popconfirm>
+          </div>
+        </div>
+      </template>
+    </el-dialog>
   </el-drawer>
 </template>
 
@@ -253,4 +458,28 @@ async function reparseAll() {
 .meta, .tip { font: var(--si-font-meta); color: var(--si-ink-3); margin: 0; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 4px; }
 .actions :deep(.el-button) { margin: 0; }
+
+.preview-shell { display: grid; gap: 12px; }
+.preview-layout { display: grid; gap: 12px; min-height: 360px; }
+.preview-layout.has-sidebar { grid-template-columns: minmax(210px, 260px) 1fr; }
+.member-list { border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-surface-1); display: grid; align-content: start; max-height: 62vh; overflow-y: auto; }
+.member-head { padding: 10px 12px; border-bottom: 1px solid var(--si-hair); font-weight: 600; color: var(--si-ink-2); font: var(--si-font-meta); }
+.member-item { border: 0; border-bottom: 1px solid var(--si-hair); background: transparent; text-align: left; padding: 10px 12px; cursor: pointer; display: grid; gap: 2px; color: var(--si-ink-1); }
+.member-item:last-child { border-bottom: 0; }
+.member-item:hover:not(.disabled) { background: var(--si-surface-2); }
+.member-item.active { background: var(--si-surface-2); color: var(--si-blue-ink); font-weight: 600; }
+.member-item.disabled { opacity: 0.55; cursor: not-allowed; }
+.member-name { font: var(--si-font-body); overflow-wrap: anywhere; }
+.member-meta { font: var(--si-font-meta); color: var(--si-ink-3); font-variant-numeric: tabular-nums; }
+
+.preview-stage { display: grid; gap: 10px; align-content: start; }
+.pager { display: flex; align-items: center; justify-content: center; gap: 12px; font-variant-numeric: tabular-nums; }
+.stage-canvas { border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-surface-2); min-height: 360px; max-height: 62vh; overflow: auto; display: flex; align-items: center; justify-content: center; padding: 12px; }
+.stage-img { max-width: 100%; height: auto; display: block; border-radius: var(--si-radius-control); box-shadow: var(--si-shadow-1); background: var(--si-surface-1); }
+.preview-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+
+@media (max-width: 720px) {
+  .preview-layout.has-sidebar { grid-template-columns: 1fr; }
+  .member-list { max-height: 180px; }
+}
 </style>

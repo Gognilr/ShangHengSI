@@ -13,9 +13,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     TZ=Asia/Shanghai
 
 # postgresql-client 16（备份用 pg_dump）：Debian trixie 自带的是 17，需用 PostgreSQL 官方源。
-# libglib2.0-0：opencv（headless）的运行库。
+# libglib2.0-0：opencv（headless）的运行库；libarchive13t64：内存只读展开 RAR4/RAR5 发票压缩包。
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl gnupg libglib2.0-0 \
+    && apt-get install -y --no-install-recommends ca-certificates curl gnupg libglib2.0-0 libarchive13t64 \
     && install -d /usr/share/postgresql-common/pgdg \
     && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc \
     && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt trixie-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
