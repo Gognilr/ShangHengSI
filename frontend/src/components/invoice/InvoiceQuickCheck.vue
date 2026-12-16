@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch } from 'vue'
-import { FileSearch } from '@lucide/vue'
+import { FileSearch, Upload } from '@lucide/vue'
 import { ApiError } from '@/api/http'
 import { folderApi, type QuickCheckResult } from '@/api/invoiceFolder'
 import SiNotice from '@/components/ui/SiNotice.vue'
@@ -8,9 +8,9 @@ import { useAuthStore } from '@/stores/auth'
 
 defineProps<{ scope: import('@/api/invoiceSync').FolderCoverage | null }>()
 const auth = useAuthStore()
-const open = ref(false)
 const input = ref<HTMLInputElement>()
 const busy = ref(false)
+const dragging = ref(false)
 const error = ref('')
 const result = ref<QuickCheckResult | null>(null)
 let active: AbortController | undefined
@@ -29,21 +29,29 @@ const guidance: Record<string, string> = {
   parse: '未能完整识别单张发票，请换用清晰的单票原件。',
   multiple: '文件中有多张发票，请拆分后逐张核验。',
 }
+
 function clear() {
   active?.abort()
   active = undefined
   busy.value = false
+  dragging.value = false
   error.value = ''
   result.value = null
   if (input.value) input.value.value = ''
 }
-watch(() => auth.user?.id, () => { open.value = false; clear() })
+
+watch(() => auth.user?.id, clear)
 onBeforeUnmount(clear)
 
-async function check(event: Event) {
-  const file = (event.target as HTMLInputElement).files?.[0]
+function pickFile() {
+  if (busy.value) return
+  if (input.value) input.value.value = ''
+  input.value?.click()
+}
+
+async function runFile(file: File | undefined) {
   clear()
-  if (!file || !open.value || !auth.can('use.invoice_folder')) return
+  if (!file || !auth.can('use.invoice_folder')) return
   const extension = file.name.match(/\.(pdf|ofd|xml|png|jpe?g)$/i)?.[1]?.toLowerCase()
   if (!extension || !file.size || file.size > 20 * 1024 * 1024) {
     error.value = '请选择一份非空的 PDF、XML、OFD、JPG 或 PNG 文件，大小不超过 20 MB。'
@@ -67,43 +75,162 @@ async function check(event: Event) {
     if (active === controller) { active = undefined; busy.value = false }
   }
 }
+
+function onInputChange(event: Event) {
+  void runFile((event.target as HTMLInputElement).files?.[0])
+}
+
+function onDragOver(event: DragEvent) {
+  event.preventDefault()
+  if (!busy.value) dragging.value = true
+}
+
+function onDragLeave() {
+  dragging.value = false
+}
+
+function onDrop(event: DragEvent) {
+  event.preventDefault()
+  dragging.value = false
+  if (busy.value) return
+  void runFile(event.dataTransfer?.files?.[0])
+}
 </script>
 
 <template>
-  <el-button type="primary" @click="open = true"><FileSearch :size="16" aria-hidden="true" /><span>核验一张发票</span></el-button>
-  <el-dialog v-model="open" title="单票核验" width="min(460px, 92vw)" append-to-body destroy-on-close @close="clear">
-    <div class="quick-check">
-      <p>上传至公司服务器，只查已同步的 OA 记录。不加入发票清单，不发起报销。</p>
-      <input ref="input" type="file" hidden accept=".pdf,.xml,.ofd,.jpg,.jpeg,.png" aria-label="发票文件" @change="check" />
-      <SiNotice v-if="busy" title="正在识别并核对，尚无结论" description="图片和扫描件可能需要等待识别，请稍候。" />
-      <SiNotice v-else-if="error" type="error" title="未完成核验" :description="error" />
+  <section
+    class="quick-check-card"
+    :class="{ dragging, active: busy || !!result || !!error }"
+    aria-label="单票即时核验"
+    @dragover="onDragOver"
+    @dragleave="onDragLeave"
+    @drop="onDrop"
+  >
+    <input ref="input" type="file" hidden accept=".pdf,.xml,.ofd,.jpg,.jpeg,.png" aria-label="选择单张发票文件" @change="onInputChange" />
+
+    <div class="qc-main">
+      <span class="si-mod-icon qc-icon" style="--mc: var(--si-blue-ink); --mc-soft: var(--si-blue-tint)">
+        <FileSearch :size="20" :stroke-width="1.75" aria-hidden="true" />
+      </span>
+      <div class="qc-copy">
+        <div class="qc-title-row">
+          <h2>单票即时核验</h2>
+          <span class="qc-badge">拖入或点击 · 一步直查</span>
+        </div>
+        <p class="qc-desc">
+          上传至公司服务器，直查已同步的 OA 报销状态（支持 PDF / OFD / XML / JPG / PNG，不超过 20 MB）。不加入发票清单，不发起报销。
+        </p>
+      </div>
+      <div class="qc-actions">
+        <el-button type="primary" :loading="busy" @click="pickFile">
+          <Upload v-if="!busy" :size="15" aria-hidden="true" />
+          <span>{{ result ? '再核验一张' : '选择发票核验' }}</span>
+        </el-button>
+        <el-button v-if="(result || error) && !busy" @click="clear">清空</el-button>
+      </div>
+    </div>
+
+    <div v-if="busy || error || result || (scope && !scope.live_allowed)" class="qc-feedback">
+      <SiNotice v-if="busy" title="正在识别并核对，尚无结论" description="图片和扫描件可能需要等待识别，请稍候。" :closable="false" />
+      <SiNotice v-else-if="error" type="error" title="未完成核验" :description="error" :closable="false" />
       <template v-else-if="result">
-        <SiNotice :type="result.reimbursement === 'paid' || result.reimbursement === 'unknown' ? 'warning' : 'info'"
-          :title="labels[result.reimbursement]">
+        <SiNotice
+          :type="result.reimbursement === 'paid' || result.reimbursement === 'unknown' ? 'warning' : 'info'"
+          :title="labels[result.reimbursement]"
+          :closable="false"
+        >
           <span v-if="result.reimbursement === 'paid'">请勿重复提交报销申请。支付登记不代表银行到账。</span>
           <span v-else-if="result.reimbursement === 'closed'">已有报销申请，请向经办人核实付款状态。</span>
           <span v-else-if="result.reimbursement === 'not_found'">未匹配已结束的报销单。不代表尚未报销，提交前请核对最新记录。</span>
           <span v-else>{{ guidance[result.reason ?? ''] ?? '请另行核对原件和 OA 记录。' }}</span>
         </SiNotice>
-        <p v-if="result.number_hint" class="meta">票号 {{ result.number_hint }}
-          <span v-if="result.covered_from && result.covered_to">共同覆盖 {{ result.covered_from }} 至 {{ result.covered_to }}</span>
-          <span v-else-if="result.reason !== 'disabled'">共同覆盖不完整</span>
+        <p v-if="result.number_hint" class="meta">
+          票号 {{ result.number_hint }}
+          <span v-if="result.covered_from && result.covered_to"> · 共同覆盖 {{ result.covered_from }} 至 {{ result.covered_to }}</span>
+          <span v-else-if="result.reason !== 'disabled'"> · 共同覆盖不完整</span>
         </p>
       </template>
-      <template v-else>
-        <SiNotice v-if="scope && !scope.live_allowed" type="warning" title="OA 同步未开放" description="目前无法判断是否报销，请先联系管理员。" />
-        <p class="meta">支持 PDF、XML、OFD、JPG、PNG，单张不超过 20 MB。</p>
-      </template>
+      <SiNotice v-else-if="scope && !scope.live_allowed" type="warning" title="OA 同步未开放" description="目前无法判断是否报销，请先联系管理员。" :closable="false" />
     </div>
-    <template #footer>
-      <el-button @click="open = false">{{ result ? '完成' : '关闭' }}</el-button>
-      <el-button type="primary" :loading="busy" @click="input?.click()">{{ result ? '再核验一张' : '选择发票' }}</el-button>
-    </template>
-  </el-dialog>
+  </section>
 </template>
 
 <style scoped>
-.quick-check { display: grid; gap: 16px; }
-.quick-check p { margin: 0; font: var(--si-font-body); color: var(--si-ink-2); }
-.quick-check .meta { display: flex; flex-wrap: wrap; gap: 4px 12px; font: var(--si-font-meta); color: var(--si-ink-3); }
+.quick-check-card {
+  margin-bottom: 16px;
+  padding: 16px 18px;
+  border-radius: 14px;
+  border: 1.5px dashed var(--si-blue-line, var(--si-hair-strong));
+  background: var(--si-surface-1);
+  box-shadow: var(--si-shadow-1);
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.quick-check-card.dragging {
+  border-color: var(--si-blue-ink);
+  background: var(--si-blue-tint);
+}
+.quick-check-card.active {
+  border-style: solid;
+  border-color: var(--si-hair-strong);
+}
+.qc-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px 14px;
+}
+.qc-icon {
+  flex: none;
+}
+.qc-copy {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+.qc-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.qc-title-row h2 {
+  margin: 0;
+  font: var(--si-font-h4);
+  color: var(--si-ink-1);
+}
+.qc-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font: var(--si-font-badge);
+  color: var(--si-blue-ink);
+  background: var(--si-blue-tint);
+}
+.qc-desc {
+  margin: 0;
+  font: var(--si-font-meta);
+  color: var(--si-ink-3);
+}
+.qc-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.qc-actions :deep(.el-button) {
+  margin: 0;
+  gap: 6px;
+}
+.qc-feedback {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--si-hair);
+  display: grid;
+  gap: 8px;
+}
+.meta {
+  margin: 0;
+  font: var(--si-font-meta);
+  color: var(--si-ink-3);
+  font-variant-numeric: tabular-nums;
+}
 </style>

@@ -1,4 +1,4 @@
-"""知识库管理；所有接口仅业务管理员及兼任可用。"""
+"""知识库接口：列表与片段预览需 use.kb 或 content.kb，开关与增删改需 content.kb。"""
 from fastapi import APIRouter, Depends, UploadFile, File
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 from sqlalchemy import select
@@ -10,8 +10,9 @@ from app.security.errors import AppError
 from app.admin.settings_store import get_setting, set_setting
 from app.kb import service
 
+_view = require("use.kb", "content.kb")
 _perm = require("content.kb")
-router = APIRouter(prefix='/admin/kb', dependencies=[Depends(_perm)])
+router = APIRouter(prefix='/admin/kb')
 
 
 class Patch(BaseModel):
@@ -32,7 +33,7 @@ class Switch(BaseModel):
     enabled: StrictBool
 
 
-@router.get('')
+@router.get('', dependencies=[Depends(_view)])
 def listing(db=Depends(get_db)):
     return {'items': [service.view(db, row) for row in db.scalars(select(KbDoc).order_by(KbDoc.created_at.desc(), KbDoc.id))],
             'enabled': bool(get_setting(db, 'assistant.kb_enabled'))}
@@ -61,7 +62,7 @@ def retry(id: str, file: UploadFile = File(...), db=Depends(get_db), user=Depend
     return result
 
 
-@router.get('/{id}/chunks')
+@router.get('/{id}/chunks', dependencies=[Depends(_view)])
 def chunks(id: str, db=Depends(get_db)):
     return service.chunks(db, service.load(db, id))
 

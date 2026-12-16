@@ -1,4 +1,4 @@
-"""公司范本管理，只允许业务管理员，不回传向量。"""
+"""公司范本接口：列表与条款查阅需 use.templates 或 content.templates，维护操作需 content.templates，不回传向量。"""
 import json
 import uuid
 from fastapi import APIRouter,Depends,File,Form,UploadFile
@@ -15,8 +15,9 @@ from app.security.errors import AppError
 from app.security.crypto import encrypt_text
 from app.standards import service
 
+_view = require("use.templates", "content.templates")
 _perm = require("content.templates")
-router=APIRouter(prefix='/admin/templates',dependencies=[Depends(_perm)])
+router=APIRouter(prefix='/admin/templates')
 
 
 class TemplateIn(BaseModel):
@@ -51,7 +52,7 @@ class ClausePatch(BaseModel):
     escalate:str|None=Field(None,max_length=300)
 
 
-@router.get('')
+@router.get('', dependencies=[Depends(_view)])
 def listing(db:Session=Depends(get_db)):
     return {'items':[service.view(db,r) for r in db.scalars(select(StandardTemplate).order_by(StandardTemplate.created_at.desc()))]}
 
@@ -69,7 +70,7 @@ def upload(name:str=Form(...),doc_types:str=Form(...),stances:str=Form(...),file
     return service.view(db,row,True)
 
 
-@router.get("/shared-clauses")
+@router.get("/shared-clauses", dependencies=[Depends(_perm)])
 def shared_clauses(db: Session = Depends(get_db)):
     return {"items": content_drafts.listing(db, "template")}
 
@@ -87,7 +88,7 @@ def withdraw_shared_clause(content_id: uuid.UUID, admin: User = Depends(_perm), 
     db.commit()
 
 
-@router.get('/{tid}')
+@router.get('/{tid}', dependencies=[Depends(_view)])
 def detail(tid:uuid.UUID,db:Session=Depends(get_db)):
     return service.view(db,service.load(db,tid),True)
 

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import SiNotice from '@/components/ui/SiNotice.vue'
-import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox, type UploadUserFile } from 'element-plus'
 import EmptyState from '@/components/EmptyState.vue'
 import RowMore from '@/components/RowMore.vue'
@@ -11,8 +11,12 @@ import SiBadge from '@/components/ui/SiBadge.vue'
 import SiSegmented from '@/components/ui/SiSegmented.vue'
 import { ApiError } from '@/api/http'
 import { templatesApi, type TemplateRow, type TemplateDetail, type TemplateClause } from '@/api/templates'
+import { useAuthStore } from '@/stores/auth'
 import { DOC_TYPE_OPTIONS, STANCE_OPTIONS, docTypeLabel, stanceLabel, toOptions } from '@/utils/labels'
 import { formatDateTime } from '@/utils/time'
+
+const auth = useAuthStore()
+const canManage = computed(() => auth.can('content.templates'))
 
 const rows = ref<TemplateRow[]>([])
 const filter = ref('all')
@@ -98,18 +102,18 @@ onBeforeUnmount(() => { active = false; if (timer) clearInterval(timer) })
     <SiNotice v-if="error" :title="error" type="error" :closable="false" class="gap" />
     <div class="panel setting-panel">
       <SettingSection title="范本列表" description="审核时按文件类型和立场选择合适的范本。" stacked>
-        <template #actions><el-button v-if="filter === 'all'" type="primary" :disabled="rows.length >= 50 || saving" @click="open()">上传公司范本</el-button></template>
-        <SiSegmented v-model="filter" :options="filters" ariaLabel="范本筛选" />
-        <SharedContent v-if="filter === 'shared'" kind="template" />
+        <template v-if="canManage && filter === 'all'" #actions><el-button type="primary" :disabled="rows.length >= 50 || saving" @click="open()">上传公司范本</el-button></template>
+        <SiSegmented v-if="canManage" v-model="filter" :options="filters" ariaLabel="范本筛选" />
+        <SharedContent v-if="canManage && filter === 'shared'" kind="template" />
         <div v-else v-loading="loading">
-        <p class="hint">最多 50 份，含停用范本。只有启用且向量准备完成的范本参与选择；更换文件请删除后重新上传。</p>
+        <p class="hint">{{ canManage ? '最多 50 份，含停用范本。只有启用且向量准备完成的范本参与选择；更换文件请删除后重新上传。' : '点击范本卡片可查阅标准条款内容。' }}</p>
         <div v-if="!loaded" class="thumbs" aria-busy="true"><i v-for="n in 5" :key="n" class="sk" /></div>
-        <EmptyState v-else-if="!rows.length" compact title="尚无公司范本" description="点击右上角上传按钮，可上传 DOCX 标准合同。" />
+        <EmptyState v-else-if="!rows.length" compact title="尚无公司范本" :description="canManage ? '点击右上角上传按钮，可上传 DOCX 标准合同。' : '当前暂无可查阅的公司范本。'" />
         <div v-else class="thumbs">
           <PaperThumb v-for="row in rows" :key="row.id" :name="row.name" :count="`条款 ${row.clause_count}`" :off="!row.enabled" @open="detail(row)">
             <SiBadge :tone="row.ready ? 'ok' : 'low'">{{ row.ready ? '可用' : '准备中' }}</SiBadge>
             <span class="scope" :title="`${row.doc_types.map(docTypeLabel).join('、')} · ${row.stances.map(stanceLabel).join('、')}`">{{ row.doc_types.map(docTypeLabel).join('、') }} · {{ row.stances.map(stanceLabel).join('、') }}</span>
-            <span class="ctl"><el-switch size="small" :model-value="row.enabled" :disabled="saving" :aria-label="`启用${row.name}`" @change="(value: string | number | boolean) => toggle(row, value)" />
+            <span v-if="canManage" class="ctl"><el-switch size="small" :model-value="row.enabled" :disabled="saving" :aria-label="`启用${row.name}`" @change="(value: string | number | boolean) => toggle(row, value)" />
               <RowMore><el-dropdown-item :disabled="saving" @click="detail(row)">查看条款</el-dropdown-item><el-dropdown-item :disabled="saving" @click="open(row)">编辑</el-dropdown-item><el-dropdown-item class="danger-item" :disabled="saving" @click="remove(row)">删除</el-dropdown-item></RowMore></span>
           </PaperThumb>
         </div>
@@ -133,11 +137,16 @@ onBeforeUnmount(() => { active = false; if (timer) clearInterval(timer) })
           <h2>{{ viewing.name }}</h2><p class="hint">更新时间：{{ formatDateTime(viewing.updated_at) }} · {{ viewing.clause_count }} 条</p>
           <el-collapse><el-collapse-item v-for="clause in viewing.clauses" :key="clause.id" :name="clause.id" :title="`${clause.seq}. ${clause.title}`">
             <pre class="plain">{{ clause.text }}</pre>
-            <el-form label-position="left" label-width="140px">
+            <el-form v-if="canManage" label-position="left" label-width="140px">
               <el-form-item label="标准立场"><el-input v-model="clause.stance" type="textarea" maxlength="300" show-word-limit /></el-form-item>
               <el-form-item label="可接受范围"><el-input v-model="clause.acceptable" type="textarea" maxlength="300" show-word-limit /></el-form-item>
               <el-form-item label="需上报的情形"><el-input v-model="clause.escalate" type="textarea" maxlength="300" show-word-limit /></el-form-item>
-            </el-form><div class="actions"><el-button type="primary" :loading="saving" @click="saveClause(clause)">保存条款说明</el-button></div>
+            </el-form><div v-if="canManage" class="actions"><el-button type="primary" :loading="saving" @click="saveClause(clause)">保存条款说明</el-button></div>
+            <div v-else-if="clause.stance || clause.acceptable || clause.escalate" class="readonly-notes">
+              <p v-if="clause.stance" class="hint"><strong>标准立场：</strong>{{ clause.stance }}</p>
+              <p v-if="clause.acceptable" class="hint"><strong>可接受范围：</strong>{{ clause.acceptable }}</p>
+              <p v-if="clause.escalate" class="hint"><strong>需上报的情形：</strong>{{ clause.escalate }}</p>
+            </div>
           </el-collapse-item></el-collapse>
         </template>
       </div>

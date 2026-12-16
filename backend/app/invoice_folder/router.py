@@ -25,7 +25,13 @@ from app.security.errors import AppError, NotFoundError
 from app.security.permissions import require, user_permissions
 
 router = APIRouter(prefix="/invoice-folder")
-_folder, _audit = require("use.invoice_folder"), require("content.invoice_audit")
+_folder = require("use.invoice_folder")
+_audit = require("content.invoice_audit")
+_audit_view = require("content.invoice_audit_view", "content.invoice_audit")
+
+
+def _can_audit_view(db: Session, user: User) -> bool:
+    return bool(user_permissions(db, user.id) & {"content.invoice_audit_view", "content.invoice_audit"})
 _slots = BoundedSemaphore(2)
 
 
@@ -158,7 +164,7 @@ def ledger_history(response: Response, offset: int = Query(0, ge=0), limit: int 
 @router.get("/ledger/{source_id}")
 def ledger_detail(source_id: UUID, response: Response, user: User = Depends(_folder), db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
-    audit = "content.invoice_audit" in user_permissions(db, user.id)
+    audit = _can_audit_view(db, user)
     return ledger.detail(db, user.id, source_id, audit=audit)
 
 
@@ -207,7 +213,7 @@ def risks(response: Response, status: Literal["open", "verified"] | None = None,
 
 @router.get("/audit/risks")
 def audit_risks(response: Response, status: Literal["open", "verified"] | None = None, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
-                user: User = Depends(_audit), db: Session = Depends(get_db)):
+                user: User = Depends(_audit_view), db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
     return service.list_events(db, None, offset=offset, limit=limit, status=status)
 
@@ -227,19 +233,19 @@ def unverify(event_id: UUID, response: Response,
 
 
 @router.get("/coverage")
-def coverage(response: Response, user: User = Depends(require("use.invoice_folder", "content.invoice_audit")),
+def coverage(response: Response, user: User = Depends(require("use.invoice_folder", "content.invoice_audit_view", "content.invoice_audit")),
              db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
     return folder_coverage(db)
 
 
-_either = require("use.invoice_folder", "content.invoice_audit")
+_either = require("use.invoice_folder", "content.invoice_audit_view", "content.invoice_audit")
 
 
 @router.get("/pending")
 def pending(response: Response, user: User = Depends(_either), db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
-    audit = "content.invoice_audit" in user_permissions(db, user.id)
+    audit = _can_audit_view(db, user)
     q = service.visible_events(None if audit else user.id).where(InvoiceRiskEvent.status == "open")
     first = db.scalar(q.with_only_columns(InvoiceRiskEvent.id)
                       .order_by(InvoiceRiskEvent.created_at.desc(), InvoiceRiskEvent.id).limit(1))
@@ -250,7 +256,7 @@ def pending(response: Response, user: User = Depends(_either), db: Session = Dep
 @router.get("/risks/{event_id}")
 def risk(event_id: UUID, response: Response, user: User = Depends(_either), db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
-    audit = "content.invoice_audit" in user_permissions(db, user.id)
+    audit = _can_audit_view(db, user)
     event = db.scalar(service.visible_events(None if audit else user.id).where(InvoiceRiskEvent.id == event_id))
     if event is None:
         raise NotFoundError("EVENT_NOT_FOUND", "风险事件不存在")
@@ -264,7 +270,7 @@ def risk_preview_info(event_id: UUID,
                       target_id: UUID = Query(...),
                       user: User = Depends(_either), db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
-    audit = "content.invoice_audit" in user_permissions(db, user.id)
+    audit = _can_audit_view(db, user)
     return preview.risk_preview_info(db, user.id, event_id, audit=audit, target=target, target_id=target_id)
 
 
@@ -275,7 +281,7 @@ def risk_preview_page(event_id: UUID,
                       page: int = Query(1, ge=1, le=50),
                       member: int | None = Query(None, ge=1, le=100),
                       user: User = Depends(_either), db: Session = Depends(get_db)):
-    audit = "content.invoice_audit" in user_permissions(db, user.id)
+    audit = _can_audit_view(db, user)
     jpeg = preview.risk_preview_page(db, user.id, event_id, audit=audit, target=target, target_id=target_id,
                                      page=page, member=member)
     return Response(

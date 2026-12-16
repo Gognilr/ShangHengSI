@@ -3,10 +3,10 @@ import type { Router } from 'vue-router'
 // 权限点（V31-U5F-07）：与 backend/app/security/permissions.py 一致；界面按权限点显示菜单、分页与分区。
 // 后端每个接口仍会再校验，这里只决定显示什么。
 export type Perm =
-  | 'use.review' | 'use.bid' | 'use.assistant' | 'use.meeting' | 'use.translate' | 'use.export' | 'use.invoice_folder'
-  | 'content.requirements' | 'content.templates' | 'content.kb' | 'content.terms' | 'content.laws' | 'content.bid_categories' | 'content.invoice_audit'
+  | 'use.review' | 'use.bid' | 'use.assistant' | 'use.meeting' | 'use.translate' | 'use.export' | 'use.invoice_batch' | 'use.invoice_folder' | 'use.templates' | 'use.kb'
+  | 'content.requirements' | 'content.templates' | 'content.kb' | 'content.terms' | 'content.laws' | 'content.bid_categories' | 'content.invoice_audit_view' | 'content.invoice_audit'
   | 'redaction.names' | 'redaction.words' | 'redaction.parties'
-  | 'sys.accounts' | 'sys.models' | 'sys.data' | 'sys.lawsync' | 'sys.invoice_oa' | 'sys.ops'
+  | 'sys.accounts' | 'sys.models' | 'sys.data' | 'sys.audit' | 'sys.lawsync' | 'sys.invoice_oa' | 'sys.ops'
 
 /** 设置页分页：perms 为空表示所有人可见；否则持有任一权限点即可见。顺序即导航顺序。 */
 export const SETTING_TABS: { name: string; label: string; search?: string; perms: Perm[] }[] = [
@@ -16,18 +16,18 @@ export const SETTING_TABS: { name: string; label: string; search?: string; perms
   { name: 'model', label: '模型', perms: ['sys.models'] },
   { name: 'requirements', label: '审核要求', perms: ['content.requirements'] },
   { name: 'laws', label: '法规库', perms: ['content.laws', 'sys.lawsync'] },
-  { name: 'templates', label: '公司范本', perms: ['content.templates'] },
-  { name: 'knowledge', label: '知识库', perms: ['content.kb'] },
+  { name: 'templates', label: '公司范本', perms: ['use.templates', 'content.templates'] },
+  { name: 'knowledge', label: '知识库', perms: ['use.kb', 'content.kb'] },
   { name: 'bid-categories', label: '标书分类', perms: ['content.bid_categories'] },
   { name: 'redaction', label: '脱敏', perms: ['redaction.names', 'redaction.words', 'redaction.parties', 'content.terms'] },
-  { name: 'data', label: '数据', perms: ['sys.data'] },
+  { name: 'data', label: '数据', perms: ['sys.data', 'sys.audit'] },
   { name: 'invoice-oa', label: '发票与 OA', search: '发票与 OA（只读连接、报销模板、分步诊断）', perms: ['sys.invoice_oa'] },
   { name: 'ops', label: '系统运维', search: '系统运维（公司服务器、服务状态、模型校验、缓存清理）', perms: ['sys.ops', 'sys.data'] },
 ]
 
 // 发票管家仍只有一个侧栏入口。批量与发票夹各自校验，进入夹后仍由原页面区分本人和审计。
-export const batchPage = { path: '/invoice', label: '发票管家', tab: '批量识别与打印', perms: ['use.export'] } as const
-export const folderPage = { path: '/invoice/folder', label: '企业发票夹', perms: ['use.invoice_folder', 'content.invoice_audit'] } as const
+export const batchPage = { path: '/invoice', label: '发票管家', tab: '批量识别与打印', perms: ['use.invoice_batch'] } as const
+export const folderPage = { path: '/invoice/folder', label: '企业发票夹', perms: ['use.invoice_folder', 'content.invoice_audit_view', 'content.invoice_audit'] } as const
 export const invoicePerms = [...batchPage.perms, ...folderPage.perms]
 
 export const homeLabels = {

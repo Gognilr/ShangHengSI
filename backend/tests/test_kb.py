@@ -39,11 +39,13 @@ def test_t51_1_all_routes_roles(env, make_user, login, role, expected):
     c, csrf = login(user.username)
     h = {'X-CSRF-Token': csrf}
     base = '/api/v1/admin/kb'
-    assert c.get(base).status_code == expected
+    # 含 use.kb 的角色（含普通用户）均可只读浏览列表；写操作仅允许 content.kb
+    assert c.get(base).status_code == 200
     r = c.post(base, headers=h, files={'file': ('虚构制度.docx', document())})
     assert r.status_code == (201 if expected == 200 else 403)
     kid = r.json()['id'] if expected == 200 else str(uuid.uuid4())
-    for response in (c.get(f'{base}/{kid}/chunks'), c.patch(f'{base}/{kid}', headers=h, json={'enabled': False}),
+    assert c.get(f'{base}/{kid}/chunks').status_code == (200 if expected == 200 else 404)
+    for response in (c.patch(f'{base}/{kid}', headers=h, json={'enabled': False}),
                      c.delete(f'{base}/{kid}', headers=h)):
         assert response.status_code == expected
 

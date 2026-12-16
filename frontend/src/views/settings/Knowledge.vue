@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import SiBadge from '@/components/ui/SiBadge.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox, type UploadUserFile } from 'element-plus'
 import EmptyState from '@/components/EmptyState.vue'
 import RowMore from '@/components/RowMore.vue'
@@ -9,8 +9,12 @@ import PaperThumb from '@/components/settings/PaperThumb.vue'
 import SettingSection from '@/components/SettingSection.vue'
 import { kbApi, type KbDoc, type KbChunk } from '@/api/kb'
 import { ApiError } from '@/api/http'
+import { useAuthStore } from '@/stores/auth'
 import { KB_STATUS, KB_STATUS_TAG } from '@/utils/labels'
 import { formatDateTime } from '@/utils/time'
+
+const auth = useAuthStore()
+const canManage = computed(() => auth.can('content.kb'))
 
 const loaded = ref(false)
 const rows = ref<KbDoc[]>([]), enabled = ref(false), loading = ref(false), saving = ref(false), error = ref('')
@@ -92,19 +96,19 @@ onBeforeUnmount(() => { active = false; ++previewVersion; clearTimeout(timer) })
 <template>
   <div>
     <div v-loading="loading" class="panel setting-panel">
-      <SettingSection title="知识库开关" description="关闭后工作台不检索知识库。开启时，员工勾选后相关片段经脱敏随问题发送给模型。">
+      <SettingSection v-if="canManage" title="知识库开关" description="关闭后工作台不检索知识库。开启时，员工勾选后相关片段经脱敏随问题发送给模型。">
         <div class="switch-line"><span>在工作台中启用知识库</span><el-switch :model-value="enabled" :disabled="saving || loading || uploading" aria-label="在智能助手中启用知识库" @change="switchGlobal" /></div>
         <p class="hint">关闭后不会检索知识库；只有启用且解析完成的文档参与检索。</p>
       </SettingSection>
       <SiNotice v-if="error" :title="error" type="error" :closable="false" class="gap" />
-      <SettingSection title="资料列表" description="只有启用且解析完成的文档参与检索。" stacked><template #actions><el-button type="primary" :disabled="saving || uploading" @click="openUpload()">上传文档</el-button></template>
+      <SettingSection title="资料列表" description="只有启用且解析完成的文档参与检索。" stacked><template v-if="canManage" #actions><el-button type="primary" :disabled="saving || uploading" @click="openUpload()">上传文档</el-button></template>
         <div v-if="!loaded" class="thumbs" aria-busy="true"><i v-for="n in 5" :key="n" class="sk" /></div>
-        <EmptyState v-else-if="!rows.length" compact title="尚无知识库文档" description="点击右上角“上传文档”，可上传公司制度、流程与产品资料。" />
+        <EmptyState v-else-if="!rows.length" compact title="尚无知识库文档" :description="canManage ? '点击右上角“上传文档”，可上传公司制度、流程与产品资料。' : '当前暂无可查阅的知识库文档。'" />
         <div v-else class="thumbs">
-          <PaperThumb v-for="row in rows" :key="row.id" :name="row.name" :count="row.status === 'ready' ? `片段 ${row.chunk_count}` : undefined" :fail="row.status === 'failed'" :lines="6" :off="!row.enabled" @open="row.status === 'failed' ? openUpload(row) : preview(row)">
+          <PaperThumb v-for="row in rows" :key="row.id" :name="row.name" :count="row.status === 'ready' ? `片段 ${row.chunk_count}` : undefined" :fail="row.status === 'failed'" :lines="6" :off="!row.enabled" @open="row.status === 'failed' && canManage ? openUpload(row) : preview(row)">
             <SiBadge :tone="KB_STATUS_TAG[row.status]">{{ KB_STATUS[row.status] }}</SiBadge>
             <span class="who" :title="`${row.uploaded_by} · ${formatDateTime(row.created_at)}`">{{ row.uploaded_by }} · {{ formatDateTime(row.created_at).slice(5, 10) }}</span>
-            <span class="ctl">
+            <span v-if="canManage" class="ctl">
               <el-button v-if="row.status === 'failed'" size="small" text type="primary" :disabled="saving || uploading" @click="openUpload(row)">重新上传</el-button>
               <el-switch v-else size="small" :model-value="row.enabled" :disabled="saving || uploading" :aria-label="`启用${row.name}`" @change="(value: string | number | boolean) => toggle(row, value)" />
               <RowMore><el-dropdown-item :disabled="saving" @click="preview(row)">预览片段</el-dropdown-item><el-dropdown-item :disabled="saving" @click="rename(row)">改名</el-dropdown-item><el-dropdown-item class="danger-item" :disabled="saving || uploading" @click="remove(row)">删除</el-dropdown-item></RowMore>

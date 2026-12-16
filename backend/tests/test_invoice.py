@@ -224,7 +224,7 @@ def test_batch_api_owner_export_and_clear(mem, alice, make_user, login, db_sessi
         assert audit.detail == {"count": 2}
         assert db.scalar(select(func.count()).select_from(LlmCall)) == 0
         role = db.scalar(select(Role).where(Role.builtin == "user"))
-        role.permissions = [p for p in role.permissions if p != "use.export"]
+        role.permissions = [p for p in role.permissions if p != "use.invoice_batch"]
         db.commit()
     assert client.get(f"{URL}/{bid}/excel").status_code == 403
     assert client.post(URL, headers=h, files=[("files", ("a.xml", b"<a/>", "text/xml"))]).status_code == 403

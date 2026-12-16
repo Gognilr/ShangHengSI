@@ -16,7 +16,9 @@ import InvoicePreviewDialog from '@/components/invoice/InvoicePreviewDialog.vue'
 const props = defineProps<{ view: 'ledger' | 'risks' | 'sources' }>()
 const emit = defineEmits<{ changed: [] }>()
 const auth = useAuthStore(), route = useRoute(), router = useRouter()
-const audit = computed(() => auth.can('content.invoice_audit')), own = computed(() => auth.can('use.invoice_folder'))
+const audit = computed(() => auth.can('content.invoice_audit_view', 'content.invoice_audit'))
+const auditAct = computed(() => auth.can('content.invoice_audit'))
+const own = computed(() => auth.can('use.invoice_folder'))
 type Tab = 'open' | 'verified' | 'sources' | 'failed'
 const tabs: { id: Tab; label: string }[] = [
   { id: 'open', label: '待处理风险' },
@@ -309,7 +311,7 @@ function paid(v: string) { return v === 'paid' ? 'OA 已登记支付' : v === 'u
 
         <p class="hint">OA 支付登记不是银行流水。核实只确认本次事件，不删除历史或变更 OA 单据。</p>
 
-        <template v-if="audit && detail.status === 'open'">
+        <template v-if="auditAct && detail.status === 'open'">
           <div class="quick-notes" role="group" aria-label="快捷核实结论">
             <button v-for="q in quickNotes" :key="q" type="button" class="quick-chip" @click="applyQuickNote(q)">
               + {{ q }}
@@ -324,7 +326,7 @@ function paid(v: string) { return v === 'paid' ? 'OA 已登记支付' : v === 'u
         </template>
         <p v-if="audit && detail.verified_at" class="hint">核实时间：{{ formatDateTimeMinute(detail.verified_at) }}</p>
         <p v-if="audit && detail.note" class="hint">核实说明：{{ detail.note }}</p>
-        <div v-if="audit && detail.status === 'verified'">
+        <div v-if="auditAct && detail.status === 'verified'">
           <el-popconfirm title="确定撤销核实，将该风险恢复为待处理？" width="280" confirm-button-text="确认撤销" cancel-button-text="取消" @confirm="unverify">
             <template #reference><el-button :disabled="verifying" class="verify">撤销核实</el-button></template>
           </el-popconfirm>

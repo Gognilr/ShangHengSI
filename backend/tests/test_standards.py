@@ -101,7 +101,8 @@ def test_t46_selection(template,db_sessionmaker,condition):
 def test_t46_roles(make_user,login,role,expected,env):
     make_user('templates_role',role=role)
     c,csrf=login('templates_role')
-    assert c.get('/api/v1/admin/templates').status_code==expected
+    # 含 use.templates 的角色（含普通用户）均可只读浏览列表；上传维护仅允许 content.templates
+    assert c.get('/api/v1/admin/templates').status_code==200
     assert c.post('/api/v1/admin/templates',headers={'X-CSRF-Token':csrf},
         data={'name':'虚构范本','doc_types':'["contract"]','stances':'["sales"]'},
         files={'file':('示例.docx',document(1))}).status_code==(201 if expected==200 else expected)

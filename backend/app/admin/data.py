@@ -32,6 +32,8 @@ from app.security.errors import AppError, NotFoundError
 from app.security.sessions import client_ip
 
 _data = require("sys.data")
+_audit = require("sys.audit")
+_data_or_audit = require("sys.data", "sys.audit")
 _sync = require("sys.lawsync")
 router = APIRouter(prefix="/admin")
 
@@ -306,7 +308,7 @@ def _outbound_fields(call: LlmCall, user_name: Optional[str]) -> dict:
     )
 
 
-@router.get("/outbound-logs", response_model=OutboundPage, dependencies=[Depends(_data)])
+@router.get("/outbound-logs", response_model=OutboundPage, dependencies=[Depends(_audit)])
 def list_outbound(
     purpose: Optional[Literal['review', 'chat', 'test', 'assist', 'bid']] = Query(None),
     user_id: Optional[uuid.UUID] = Query(None),
@@ -341,7 +343,7 @@ def list_outbound(
                         total=total, page=page, page_size=PAGE_SIZE)
 
 
-@router.get("/outbound-logs/{log_id}", response_model=OutboundDetail, dependencies=[Depends(_data)])
+@router.get("/outbound-logs/{log_id}", response_model=OutboundDetail, dependencies=[Depends(_audit)])
 def get_outbound(log_id: str, db: DbSession = Depends(get_db)) -> OutboundDetail:
     not_found = NotFoundError("OUTBOUND_LOG_NOT_FOUND", "外发记录不存在")
     if not log_id.isdigit() or int(log_id) > 2**63 - 1:
@@ -473,7 +475,7 @@ def _storage_snapshot(db: DbSession) -> dict:
         return dict(value)
 
 
-@router.get("/system/status", response_model=SystemStatus, dependencies=[Depends(_data)])
+@router.get("/system/status", response_model=SystemStatus, dependencies=[Depends(_data_or_audit)])
 def system_status(db: DbSession = Depends(get_db)) -> SystemStatus:
     s = get_settings()
     queued = db.scalar(select(func.count()).select_from(Job).where(Job.status == "queued")) or 0
@@ -503,7 +505,7 @@ class AuditPage(BaseModel):
     page_size: int
 
 
-@router.get("/audit-logs", response_model=AuditPage, dependencies=[Depends(_data)])
+@router.get("/audit-logs", response_model=AuditPage, dependencies=[Depends(_audit)])
 def audit_logs(
     user_id: Optional[uuid.UUID] = Query(None), action: Optional[str] = Query(None, max_length=100),
     date_from: Optional[date] = Query(None, alias="from"), date_to: Optional[date] = Query(None, alias="to"),

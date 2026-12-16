@@ -13,6 +13,7 @@ import TableSkeleton from '@/components/TableSkeleton.vue'
 import KeepTerms from '@/components/settings/KeepTerms.vue'
 import RedactionStats from '@/components/settings/RedactionStats.vue'
 import SettingSection from '@/components/SettingSection.vue'
+import RatioSetting from '@/components/settings/RatioSetting.vue'
 import { useTableMaxHeight } from '@/utils/tableHeight'
 import { useAuthStore } from '@/stores/auth'
 
@@ -248,6 +249,7 @@ onMounted(() => {
         <SiNotice v-if="maskError" type="error" :closable="false" :title="maskError" />
         <div class="switch-row"><div><h3>数量脱敏</h3><p class="hint">开启后数量也会替换为代号，只影响之后解析的文件。</p></div><el-switch :model-value="maskQuantity" :loading="maskLoading" aria-label="数量脱敏" @change="toggleMask" /></div><div class="switch-row"><div><h3>日期整体平移</h3><p class="hint">发给模型的日期整体平移同一天数，回来后在本机换回；只影响之后重新计算的任务</p></div><el-switch :model-value="dateShift" :loading="maskLoading" aria-label="日期整体平移" @change="toggleExtra('date_shift', $event)" /></div>
       </SettingSection>
+      <SettingSection v-if="auth.can('redaction.words')" title="发送本地财务比率" description="可选择把本机计算的比率用于模型分析，默认关闭。"><RatioSetting /></SettingSection>
       <SettingSection v-if="auth.can('redaction.words', 'redaction.parties')" title="七类名称" description="颜色与确认页一致。单位卡放我方主体（对所有人有效），其他卡放自定义敏感词；公司词条用于新解析和每次发送前复检，不覆盖任务自身的保护。">
         <SiNotice v-if="ourError || customError" type="error" :closable="false" :title="ourError || customError" class="gap" />
         <div v-if="auth.can('redaction.words')" class="filters">

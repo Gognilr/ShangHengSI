@@ -65,7 +65,7 @@ function source<T>(load: () => Promise<T>) {
 export const usePendingStore = defineStore('pending', () => {
   const auth = useAuthStore()
   const tasks = source(readTasks), invoices = source(readInvoices)
-  const canInvoice = computed(() => auth.can('use.invoice_folder', 'content.invoice_audit'))
+  const canInvoice = computed(() => auth.can('use.invoice_folder', 'content.invoice_audit_view', 'content.invoice_audit'))
   const scope = computed(() => auth.user && JSON.stringify([auth.user.id, [...auth.user.permissions].sort()]))
   let scheduled: number | undefined
   function clear() {

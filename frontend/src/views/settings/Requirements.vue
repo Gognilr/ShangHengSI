@@ -16,7 +16,6 @@ import EmptyState from '@/components/EmptyState.vue'
 import RowMore from '@/components/RowMore.vue'
 import SiBadge from '@/components/ui/SiBadge.vue'
 import { ChevronDown, ChevronUp, FileText, GripVertical, Plus } from '@lucide/vue'
-import RatioSetting from '@/components/settings/RatioSetting.vue'
 import SharedContent from '@/components/settings/SharedContent.vue'
 import SiSegmented from '@/components/ui/SiSegmented.vue'
 import SettingSection from '@/components/SettingSection.vue'
@@ -353,7 +352,6 @@ onMounted(() => {
       </div>
       </template>
     </SettingSection>
-      <SettingSection title="发送本地财务比率" description="可选择把本机计算的比率用于模型分析，默认关闭。"><RatioSetting /></SettingSection>
       <SettingSection title="版本历史" description="公司说明与补充要求每次修改的记录。" stacked>
       <SiNotice v-if="versionsError" type="error" :closable="false" :title="versionsError" />
       <el-table v-loading="versionsLoading" :data="versions" size="small" max-height="320" empty-text="尚无修改记录">

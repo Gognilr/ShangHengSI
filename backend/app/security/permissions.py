@@ -24,27 +24,34 @@ PERMISSIONS: list[tuple[str, str, str]] = [
     ("use.meeting", "会议纪要", "使用"),
     ("use.translate", "翻译（云端）", "使用"),
     ("use.export", "导出报告", "使用"),
+    ("use.invoice_batch", "发票批量识别与打印", "使用"),
     ("use.invoice_folder", "本机发票夹", "使用"),
-    ("content.requirements", "审核要求", "内容维护"),
-    ("content.templates", "公司范本", "内容维护"),
-    ("content.kb", "知识库（公共库）", "内容维护"),
-    ("content.terms", "术语表", "内容维护"),
+    ("use.templates", "公司范本查阅", "使用"),
+    ("use.kb", "知识库查阅", "使用"),
     ("content.laws", "法规库", "使用"),
+    ("content.requirements", "审核要求", "内容维护"),
+    ("content.templates", "公司范本维护", "内容维护"),
+    ("content.kb", "知识库维护", "内容维护"),
+    ("content.terms", "术语表", "内容维护"),
     ("content.bid_categories", "标书分类", "内容维护"),
-    ("content.invoice_audit", "企业发票风险审计", "内容维护"),
+    ("content.invoice_audit_view", "企业发票审计查阅", "内容维护"),
+    ("content.invoice_audit", "企业发票风险核销", "内容维护"),
     ("redaction.names", "已记住的名称", "脱敏维护"),
     ("redaction.words", "自定义敏感词与识别设置", "脱敏维护"),
     ("redaction.parties", "我方主体", "脱敏维护"),
     ("sys.accounts", "账号与角色", "系统"),
     ("sys.models", "模型", "系统"),
-    ("sys.data", "数据（备份、保留期、系统状态）", "系统"),
+    ("sys.data", "数据（备份、保留期）", "系统"),
+    ("sys.audit", "审计与外发记录", "系统"),
     ("sys.lawsync", "法规同步更新", "系统"),
     ("sys.invoice_oa", "发票 OA 同步配置", "系统"),
     ("sys.ops", "服务器运维", "系统"),
 ]
 CODES = [code for code, _, _ in PERMISSIONS]
-# V39Q-06：四项能力可在角色管理中单独授予，但不能因前缀而随安装或补建角色默认放权。
-EXPLICIT_ONLY = frozenset({"use.invoice_folder", "content.invoice_audit", "sys.invoice_oa", "sys.ops"})
+# V39Q-06：五项能力可在角色管理中单独授予，但不能因前缀而随安装或补建角色默认放权。
+EXPLICIT_ONLY = frozenset({
+    "use.invoice_folder", "content.invoice_audit_view", "content.invoice_audit", "sys.invoice_oa", "sys.ops",
+})
 _DEFAULT_CODES = [c for c in CODES if c not in EXPLICIT_ONLY]
 USE = [c for c in _DEFAULT_CODES if c.startswith("use.")]
 CONTENT = [c for c in _DEFAULT_CODES if c.startswith("content.") or c.startswith("redaction.")]

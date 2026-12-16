@@ -17,7 +17,7 @@ const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
 const own = computed(() => auth.can('use.invoice_folder'))
-const audit = computed(() => auth.can('content.invoice_audit'))
+const audit = computed(() => auth.can('content.invoice_audit_view', 'content.invoice_audit'))
 const canManageOa = computed(() => auth.can('sys.invoice_oa'))
 const tab = ref<'ledger' | 'risks'>('ledger')
 const watchState = ref<InvoiceWatchState | null>(null)
@@ -105,10 +105,11 @@ onBeforeUnmount(() => {
           <h1 class="entry-title">企业发票夹</h1>
           <p class="entry-lede">{{ own ? '核对本人已收录发票的报销进度，及时发现重复收票和跨单风险。' : '按授权范围核实全部已启用公司的发票风险。' }}</p>
         </div>
-        <InvoiceQuickCheck v-if="own" :key="auth.user?.id" :scope="scope" />
       </div>
       <InvoiceModeTabs />
     </header>
+
+    <InvoiceQuickCheck v-if="own" :key="auth.user?.id" :scope="scope" />
 
     <div class="coverage-line" :class="{ incomplete: !busy && !complete }">
       <div class="scope-title" role="status">

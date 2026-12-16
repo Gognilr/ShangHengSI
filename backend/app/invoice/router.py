@@ -1,6 +1,6 @@
 """发票管家接口（设计第六节，前缀 /invoice）。所有接口校验 owner_id，非本人一律 404。
 
-上传在内存中读完（不经 SpooledTemporaryFile 落盘），检查后加密写入内存盘。上传与下载需 use.export。
+上传在内存中读完（不经 SpooledTemporaryFile 落盘），检查后加密写入内存盘。上传与下载需 use.invoice_batch。
 """
 from urllib.parse import quote
 
@@ -19,7 +19,7 @@ from app.security.permissions import require
 from app.security.sessions import client_ip
 
 router = APIRouter(prefix="/invoice")
-_export = require("use.export")
+_export = require("use.invoice_batch")
 _NO_STORE = {"Cache-Control": "no-store"}
 
 

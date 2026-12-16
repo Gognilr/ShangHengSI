@@ -46,12 +46,12 @@ class ReviewSettings(BaseModel):
     send_ratios: StrictBool
 
 
-@router.get('/settings/review', response_model=ReviewSettings, dependencies=[Depends(_req)])
+@router.get('/settings/review', response_model=ReviewSettings, dependencies=[Depends(_words)])
 def get_review_settings(db: DbSession = Depends(get_db)):
     return ReviewSettings(send_ratios=bool(get_setting(db, 'review.send_ratios')))
 
 
-@router.put('/settings/review', response_model=ReviewSettings, dependencies=[Depends(_req)])
+@router.put('/settings/review', response_model=ReviewSettings, dependencies=[Depends(_words)])
 def put_review_settings(body: ReviewSettings, request: Request,
                         admin: User = Depends(current_user), db: DbSession = Depends(get_db)):
     if bool(get_setting(db, 'review.send_ratios')) != body.send_ratios:

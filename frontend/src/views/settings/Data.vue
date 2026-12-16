@@ -311,16 +311,22 @@ const sparkDays = computed(() => (forecast.value?.counts ?? []).map((v, i) => {
 const backupLow = computed(() => !!status.value && status.value.backup_free_bytes != null && !!status.value.latest_backup_bytes && status.value.backup_free_bytes < status.value.latest_backup_bytes * 3)
 const backupCopies = computed(() => status.value?.backup_free_bytes != null && status.value.latest_backup_bytes ? Math.floor(status.value.backup_free_bytes / status.value.latest_backup_bytes) : 0)
 
+const canData = computed(() => auth.can('sys.data'))
+const canAudit = computed(() => auth.can('sys.audit'))
+
 onMounted(async () => {
-  // 分区按权限点显示（V31-U5F-07）：法规同步开关与数据维护可分给不同角色
-  if (!auth.can('sys.data')) return
-  void loadBackup()
-  void loadRetention()
-  void loadLogs()
-  void loadStatus()
-  void loadForecast()
-  void loadAudit()
-  if (!auth.can('sys.accounts')) return
+  // 分区按权限点显示：备份与保留期用 sys.data，外发记录与审计日志用 sys.audit
+  if (canData.value) {
+    void loadBackup()
+    void loadRetention()
+    void loadStatus()
+    void loadForecast()
+  }
+  if (canAudit.value) {
+    void loadLogs()
+    void loadAudit()
+  }
+  if (!canAudit.value || !auth.can('sys.accounts')) return
   try {
     users.value = (await adminUsersApi.list()).items
   } catch {
@@ -434,7 +440,7 @@ onBeforeUnmount(stopPolling)
 
 
 
-      <SettingSection v-if="auth.can('sys.data')" title="外发记录" description="每次发给模型的记录，均为脱敏后的内容。" stacked>
+      <SettingSection v-if="canAudit" title="外发记录" description="每次发给模型的记录，均为脱敏后的内容。" stacked>
       <div class="filters">
         <el-select aria-label="全部用户" v-model="filters.user_id" clearable filterable placeholder="全部用户" class="user-filter" @change="search">
           <el-option v-for="u in users" :key="u.id" :label="u.display_name" :value="u.id" />
@@ -492,7 +498,7 @@ onBeforeUnmount(stopPolling)
       <div class="hint">点击一行查看外发文本和返回内容（均为脱敏后的内容）。</div>
     </SettingSection>
 
-      <SettingSection v-if="auth.can('sys.data')" title="审计日志" description="关键操作的记录，用于追溯。" stacked>
+      <SettingSection v-if="canAudit" title="审计日志" description="关键操作的记录，用于追溯。" stacked>
       <div class="filters">
         <el-select aria-label="全部用户" v-model="auditFilters.user_id" clearable filterable placeholder="全部用户" class="user-filter" @change="searchAudit">
           <el-option v-for="u in users" :key="u.id" :label="u.display_name" :value="u.id" />

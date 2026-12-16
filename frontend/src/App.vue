@@ -19,14 +19,14 @@ let stopRouteSync: (() => void) | null = null
 let stopInvoiceWake: (() => void) | null = null, stopInvoiceAuth: (() => void) | null = null
 let active = true, draining = false, wakeAgain = false
 async function takeInvoiceNotice() {
-  if (!active || !platform.isDesktop || !auth.isLoggedIn || auth.mustChangePassword || !auth.can('use.invoice_folder', 'content.invoice_audit')) return
+  if (!active || !platform.isDesktop || !auth.isLoggedIn || auth.mustChangePassword || !auth.can('use.invoice_folder', 'content.invoice_audit_view', 'content.invoice_audit')) return
   if (draining) { wakeAgain = true; return }
   const owner = auth.user?.id
   if (!owner) return
   draining = true
   try {
     const target = await platform.invoiceFolder.takeNotification(owner)
-    if (!active || !target || owner !== auth.user?.id || auth.mustChangePassword || !auth.can('use.invoice_folder', 'content.invoice_audit')) return
+    if (!active || !target || owner !== auth.user?.id || auth.mustChangePassword || !auth.can('use.invoice_folder', 'content.invoice_audit_view', 'content.invoice_audit')) return
     if (/^\/invoice\/folder\?risk=[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(target)) await router.push(target)
   } catch { /* 通知不可用不影响日常操作；页面取证时再校验会话与归属。 */ }
   finally { draining = false; if (wakeAgain) { wakeAgain = false; void takeInvoiceNotice() } }
@@ -35,11 +35,11 @@ onMounted(() => {
   if (platform.isDesktop) {
     stopUpdateGate = platform.lifecycle.watchUpdateGate()
     stopInvoiceWake = platform.invoiceFolder.onWake(() => void takeInvoiceNotice())
-    stopInvoiceAuth = watch(() => [auth.user?.id, auth.mustChangePassword, auth.can('use.invoice_folder', 'content.invoice_audit')], () => void takeInvoiceNotice(), { immediate: true })
+    stopInvoiceAuth = watch(() => [auth.user?.id, auth.mustChangePassword, auth.can('use.invoice_folder', 'content.invoice_audit_view', 'content.invoice_audit')], () => void takeInvoiceNotice(), { immediate: true })
   }
   stopNotifyNav = platform.notify.onNavigate(route => {
     if (!auth.isLoggedIn || auth.mustChangePassword) return
-    if (route.startsWith('/invoice/folder') && !auth.can('use.invoice_folder', 'content.invoice_audit')) return
+    if (route.startsWith('/invoice/folder') && !auth.can('use.invoice_folder', 'content.invoice_audit_view', 'content.invoice_audit')) return
     void router.push(route)
   })
   stopRouteSync = router.afterEach(to => {
