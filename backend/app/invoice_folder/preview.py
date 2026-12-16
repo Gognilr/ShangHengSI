@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.audit import service as audit_service
-from app.db.models import InvoiceOAAttachment, InvoiceRiskEvent, InvoiceSource
+from app.db.models import InvoiceOAAttachment, InvoiceOAOrder, InvoiceRiskEvent, InvoiceSource
 from app.invoice_oa import state as oa_state
 from app.security import crypto
 from app.security.errors import AppError, NotFoundError
@@ -32,6 +32,8 @@ def find_oa_attachment_id(db: Session, identity_id: UUID | None, *, order_id: UU
         return None
     q = (
         select(InvoiceOAAttachment)
+        .join(InvoiceOAOrder, InvoiceOAOrder.id == InvoiceOAAttachment.order_id)
+        .where(InvoiceOAOrder.flow_state.is_distinct_from(5))
         .join(InvoiceSource, InvoiceSource.attachment_id == InvoiceOAAttachment.id)
         .where(
             InvoiceSource.source_kind == "oa",

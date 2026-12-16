@@ -179,7 +179,7 @@ def company_coverages(db: Session) -> dict:
     att_counts = dict(db.execute(
         select(InvoiceOAOrder.template_id, func.count(InvoiceOAAttachment.id))
         .join(InvoiceOAAttachment, InvoiceOAAttachment.order_id == InvoiceOAOrder.id)
-        .where(InvoiceOAOrder.template_id.in_(all_tids),
+        .where(InvoiceOAOrder.template_id.in_(all_tids), InvoiceOAOrder.flow_state.is_distinct_from(5),
                InvoiceOAAttachment.parse_status.notin_(_RESOLVED_OA_ATT))
         .group_by(InvoiceOAOrder.template_id)
     ).all())
@@ -216,7 +216,7 @@ def company_coverages(db: Session) -> dict:
             gap = select(InvoiceOAAttachment.id).join(
                 InvoiceOAOrder, InvoiceOAOrder.id == InvoiceOAAttachment.order_id
             ).where(
-                InvoiceOAOrder.template_id.in_([tid for tid, _ in entries]),
+                InvoiceOAOrder.template_id.in_([tid for tid, _ in entries]), InvoiceOAOrder.flow_state.is_distinct_from(5),
                 or_(InvoiceOAOrder.declared_at.is_(None), InvoiceOAOrder.declared_at >= boundary),
                 InvoiceOAAttachment.parse_status.notin_(_RESOLVED_OA_ATT),
             )
@@ -539,17 +539,39 @@ def ingest_oa_attachment(db: Session, attachment: InvoiceOAAttachment, extension
     return _record(db, _Observation(digest, attachment=attachment), classified, coverage(db))
 
 
+def withdraw_oa_order(db: Session, order: InvoiceOAOrder) -> None:
+    """仅解除查重关系。已核实记录、原单和来源保留，剩余单据重新匹配。"""
+    from sqlalchemy import delete
+
+    _write_lock(db)
+    identities = list(db.scalars(select(InvoiceOrderLink.identity_id).where(InvoiceOrderLink.order_id == order.id)))
+    order.flow_state = 5
+    db.execute(delete(InvoiceOrderLink).where(InvoiceOrderLink.order_id == order.id))
+    db.flush()
+    for iid in identities:
+        for event in db.scalars(select(InvoiceRiskEvent).where(
+                InvoiceRiskEvent.identity_id == iid, InvoiceRiskEvent.status == "open").with_for_update()):
+            if str(order.id) in (event.order_ids or []):
+                db.delete(event)
+        db.flush()
+        _refresh_identity(db, iid)
+
+
 def refresh_oa_order(db: Session, order: InvoiceOAOrder) -> None:
     """支付复查只更新业务状态与告警，无须重新下载附件；调用者提交。"""
     _write_lock(db)
     db.flush()
     for iid in db.scalars(select(InvoiceOrderLink.identity_id).where(InvoiceOrderLink.order_id == order.id)):
-        local_sources = db.scalars(select(InvoiceSource).where(InvoiceSource.identity_id == iid,
-                                                               InvoiceSource.source_kind == "local")).all()
-        decision = matcher.evaluate(trigger="oa", orders=_evidence(db, iid), locals=map(_local, local_sources))
-        for notice in decision.notices:
-            evidence = [s for s in local_sources if str(s.id) == notice.local_key]
-            _persist(db, iid, notice, evidence)
+        _refresh_identity(db, iid)
+
+
+def _refresh_identity(db, iid):
+    local_sources = db.scalars(select(InvoiceSource).where(InvoiceSource.identity_id == iid,
+                                                           InvoiceSource.source_kind == "local")).all()
+    decision = matcher.evaluate(trigger="oa", orders=_evidence(db, iid), locals=map(_local, local_sources))
+    for notice in decision.notices:
+        evidence = [s for s in local_sources if str(s.id) == notice.local_key]
+        _persist(db, iid, notice, evidence)
 
 
 def _short(value):

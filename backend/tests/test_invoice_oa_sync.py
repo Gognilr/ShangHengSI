@@ -5,6 +5,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import io
+import json
 
 import httpx
 import pytest
@@ -13,7 +14,7 @@ from sqlalchemy import func, select
 from app import worker
 from app.db.base import utcnow
 from app.db.models import (
-    InvoiceIdentity, InvoiceOAAttachment, InvoiceOAConnection, InvoiceOAOrder,
+    InvoiceArchiveItem, InvoiceIdentity, InvoiceOAAttachment, InvoiceOAConnection, InvoiceOAOrder,
     InvoiceOATemplate, InvoiceOrderLink, InvoiceRiskEvent, InvoiceSource, InvoiceSyncState,
 )
 from app.invoice_oa import sync
@@ -40,6 +41,11 @@ class MockOA:
         self.details = []
         self.downloads = []
         self.hidden_from_increment = False
+        self.archive_rows = {}
+        self.pages = []
+        self.fail_page = None
+        self.states = {}
+        self.queries = []
 
     def factory(self, base_url, **kwargs):
         assert base_url == BASE
@@ -51,7 +57,27 @@ class MockOA:
         if path == "token":
             assert request.method == "POST"
             return httpx.Response(200, json={"id": "fake-token", "bindingUser": {"id": "mock-reader"}})
+        if path == "docs/search":
+            body = json.loads(request.content)
+            page = body["pageNo"]
+            self.pages.append(page)
+            assert request.method == "POST" and body == {"archiveID": "-17", "pageNo": page, "pageSize": 100}
+            if page == self.fail_page:
+                return httpx.Response(503)
+            rows = [{"source_id": aid, "is_folder": False} for aid in self.archive_rows]
+            return httpx.Response(200, json={"total": len(rows), "pageNo": page, "data": rows[(page-1)*100:page*100]})
         assert request.method == "GET"
+        if path == "collaboration/v1/web/new/baseInfo":
+            aid = request.url.params["affairId"]
+            self.queries.append(aid)
+            flow = self.archive_rows.get(aid)
+            if not flow:
+                return httpx.Response(412)
+            return httpx.Response(200, json={"code": 200, "data": {"businessData": {
+                "urlParam": {"affairId": aid, "summaryId": ""},
+                "summary": {"id": flow, "templateId": "19"}, "template": {"id": 19}}}})
+        if path.startswith("flow/state/"):
+            return httpx.Response(200, json=self.states[path.split("/")[-1]])
         if path.startswith("flow/FromFinish/"):
             _, _, code, start, end = path.split("/")
             start, end = date.fromisoformat(start), date.fromisoformat(end)
@@ -60,17 +86,20 @@ class MockOA:
             return httpx.Response(200, json=[flow] if start <= self.old <= end and not self.hidden_from_increment else [])
         if path.startswith("flow/data/"):
             flow = path.split("/")[-1]
-            assert flow in (FLOW_A, FLOW_B)
+            assert flow in (FLOW_A, FLOW_B) or flow in self.states
             self.details.append(flow)
             rows = {"申报编号": "虚构申请" + flow, "申报日期": self.old.isoformat(),
                     "支付情况": "已支付" if flow in self.paid else "未支付",
                     "支付时间": self.old.isoformat() if flow in self.paid else "", "电子发票附件": "00090001"}
-            return httpx.Response(200, json={"formContent": {"values": [
+            return httpx.Response(200, json={"flowId": flow, "flowState": self.states.get(flow, 0),
+                                             "formContent": {"values": [
                 {"displayName": k, "value": v} for k, v in rows.items()]}})
         if path.startswith("coll/attachments/"):
             _, _, flow, end = path.split("/")
             assert end == "0"
             ids = [ATT_A, ATT_COPY] if flow == FLOW_A else [ATT_B]
+            if flow not in (FLOW_A, FLOW_B):
+                ids = [flow + str(n) for n in range(3)]
             return httpx.Response(200, json=[{"reference": flow, "subReference": "00090001", "fileUrl": key,
                                               "filename": "虚构票.xml", "extension": "xml", "size": len(XML)} for key in ids])
         if path.startswith("attachment/file/"):
@@ -78,7 +107,9 @@ class MockOA:
             self.downloads.append(key)
             if key == self.fail_file:
                 return httpx.Response(503)
-            return httpx.Response(200, content=XML)
+            data = XML if key in (ATT_A, ATT_B, ATT_COPY) else XML.replace(
+                b"26999000000000000001", f"26999{int(key):015d}".encode())
+            return httpx.Response(200, content=data)
         pytest.fail("意外的 OA 路径")
 
 
@@ -132,6 +163,184 @@ def test_access_and_live_activation_are_separate(world, actor, monkeypatch, db_s
 def _tick(factory, template_id, clock, mock, **kwargs):
     with factory() as db:
         return sync.run_template(db, template_id, now=clock, client_factory=mock.factory, **kwargs)
+
+
+def _monitor(db_sessionmaker, tid, monkeypatch):
+    from app.invoice_oa.config_service import template_rules
+    monkeypatch.setenv("INVOICE_OA_SYNC_APPROVED", "1")
+    with db_sessionmaker.begin() as db:
+        t = db.get(InvoiceOATemplate, tid)
+        labels, paid, unpaid = template_rules(t)
+        t.field_map = dict(labels=labels, paid_values=paid, unconfirmed_values=unpaid,
+                           archive_id="-17", oa_template_id="19")
+
+
+def test_archive_burst_resume_overlap_and_backfill(world, monkeypatch, db_sessionmaker):
+    from app.invoice_oa import state
+
+    (a, _), mock, now, _ = world
+    _monitor(db_sessionmaker, a, monkeypatch)
+
+    def scan(minutes, kind="archive"):
+        return _tick(db_sessionmaker, a, now + timedelta(minutes=minutes), mock, kind=kind)
+
+    def entries(n):
+        return {str(k): str(k) for k in range(n, 0, -1)}
+
+    mock.archive_rows = entries(50)
+    assert scan(0)["status"] == "done"
+    mock.archive_rows = entries(200)  # 一次新增 150 张，第二页失败时保留首批。
+    mock.fail_page = 2
+    assert scan(2)["status"] == "partial"
+    assert scan(2)["status"] == "failed"
+    with db_sessionmaker() as db:
+        s = db.get(InvoiceSyncState, a)
+        assert s.last_archive_at == now and s.archive_scan["next"] == 2
+        assert _count(db, InvoiceArchiveItem) == 150
+    mock.fail_page = None
+    mock.archive_rows = entries(205)  # 续页前再新增 5 张，重扫时不重复登记。
+    assert scan(3)["status"] == "partial"
+    assert scan(3)["status"] == "partial"
+    assert scan(3)["status"] == "done"
+    assert not mock.queries and not mock.downloads
+    with db_sessionmaker() as db:
+        assert _count(db, InvoiceArchiveItem) == 205
+        item = next(t for t in state.admin_view(db)["templates"] if t["template_id"] == str(a))
+        assert item["archive_progress"]["waiting"] == 205
+        assert "boundary" not in item["archive_progress"]
+    # 第一页已知仍多看一页，随后由独立补扫捕获深页后补记录。
+    mock.archive_rows["900"] = "900"
+    assert scan(5)["status"] == "partial"
+    assert scan(5)["status"] == "done"
+    assert scan(5, "backfill")["status"] == "done"
+    assert scan(6, "backfill")["status"] == "idle"
+    assert scan(20, "backfill")["status"] == "done"
+    with db_sessionmaker() as db:
+        assert _count(db, InvoiceArchiveItem) == 206
+
+
+def test_archive_fifteen_claims_and_forty_five_files(world, monkeypatch, db_sessionmaker):
+    (a, _), mock, now, _ = world
+    _monitor(db_sessionmaker, a, monkeypatch)
+    mock.archive_rows = {str(n): str(n+100) for n in range(15)}
+    mock.states = dict.fromkeys(mock.archive_rows.values(), 3)
+    assert _tick(db_sessionmaker, a, now, mock, kind="archive")["status"] == "done"
+    assert mock.pages == [1] and not mock.downloads
+    for _ in range(12):
+        before = len(mock.downloads)
+        result = _tick(db_sessionmaker, a, now, mock, kind="drain")
+        assert 0 < len(mock.downloads) - before <= 4
+    assert result["status"] == "done"
+    assert len(mock.downloads) == len(set(mock.downloads)) == 45
+    with db_sessionmaker() as db:
+        assert _count(db, InvoiceOAOrder) == 15
+        assert _count(db, InvoiceOrderLink) == 45
+        assert db.get(InvoiceSyncState, a).next_drain_at is None
+        assert not db.scalar(select(InvoiceOAOrder.id).where(InvoiceOAOrder.attachment_pending))
+    _tick(db_sessionmaker, a, now + timedelta(minutes=2), mock, kind="archive")
+    assert _tick(db_sessionmaker, a, now + timedelta(minutes=2), mock, kind="drain")["status"] == "idle"
+
+
+def test_archive_job_queues_continuation_and_attachment_batches(world, monkeypatch, db_sessionmaker):
+    from app.db.models import Job
+    from app.invoice_oa import job
+    (a, _), mock, now, _ = world
+    _monitor(db_sessionmaker, a, monkeypatch)
+    mock.archive_rows = {str(n): FLOW_A if n == 1 else FLOW_B for n in range(1, 102)}
+    mock.states = {FLOW_A: 3, FLOW_B: 3}
+    monkeypatch.setattr(sync, "OAClient", mock.factory)
+    monkeypatch.setattr(sync, "DOWNLOADS_PER_JOB", 1)
+    with db_sessionmaker() as db:
+        job.handle(db, {"template_id": str(a), "mode": "archive"})
+        jobs = db.scalars(select(Job).where(Job.type == job.JOB)).all()
+        assert {j.payload["mode"] for j in jobs} == {"archive", "drain"}
+        assert not mock.downloads
+    assert _tick(db_sessionmaker, a, utcnow(), mock, kind="drain")["status"] == "partial"
+    assert mock.downloads == [ATT_A]
+    with db_sessionmaker() as db:
+        assert db.scalar(select(InvoiceOAOrder)).attachment_pending
+    _tick(db_sessionmaker, a, utcnow(), mock, kind="drain")
+    assert len(mock.downloads) == 2 and len(set(mock.downloads)) == 2
+
+
+def test_archive_discovery_recheck_and_withdrawal(world, monkeypatch, db_sessionmaker):
+    (a, b), mock, now, _ = world
+    _monitor(db_sessionmaker, a, monkeypatch)
+    mock.archive_rows = {"22": None, "23": FLOW_A}
+    mock.states = {FLOW_A: 3, FLOW_B: 3}
+
+    def tick(minutes, kind="archive", tid=a):
+        return _tick(db_sessionmaker, tid, now + timedelta(minutes=minutes), mock, kind=kind)
+
+    assert tick(0, tid=b)["status"] == "idle"
+    assert tick(0)["status"] == "done"
+    assert not mock.downloads
+    assert tick(0, "drain")["status"] == "done"
+    assert mock.downloads == [ATT_A, ATT_COPY]
+    assert tick(1)["status"] == "idle"
+    mock.archive_rows = {"23": FLOW_A, "24": FLOW_B}
+    mock.states[FLOW_A] = 5
+    assert tick(2)["status"] == "done"
+    assert tick(2, "drain")["status"] == "done"
+    assert Counter(mock.queries) == Counter(["22", "23", "24", "22"])
+    with db_sessionmaker() as db:
+        assert _count(db, InvoiceOAOrder) == 2 and _count(db, InvoiceOrderLink) == 1
+        assert _count(db, InvoiceRiskEvent) == 0
+        assert db.scalar(select(InvoiceOAOrder).where(InvoiceOAOrder.flow_id == FLOW_A)).flow_state == 5
+    mock.archive_rows.clear()
+    mock.states[FLOW_B] = 9
+    assert tick(3, "tracking")["code"] == "flow_review"
+    with db_sessionmaker() as db:
+        assert _count(db, InvoiceOrderLink) == 1
+    mock.states[FLOW_B] = 5
+    mock.paid.add(FLOW_B)
+    assert tick(8, "tracking")["code"] == "flow_review"
+    with db_sessionmaker() as db:
+        assert _count(db, InvoiceOrderLink) == 1
+    mock.paid.clear()
+    assert tick(13, "tracking")["status"] == "done"
+    with db_sessionmaker() as db:
+        assert _count(db, InvoiceOrderLink) == 0
+        assert _count(db, InvoiceOAAttachment) == 3
+
+
+def test_archive_pending_files_resume_by_flow(world, monkeypatch, db_sessionmaker, actor):
+    (a, _), mock, now, _ = world
+    _monitor(db_sessionmaker, a, monkeypatch)
+    mock.archive_rows = {"23": FLOW_A}
+    mock.states = {FLOW_A: 3}
+    mock.fail_file = ATT_COPY
+    assert _tick(db_sessionmaker, a, now, mock, kind="archive")["status"] == "done"
+    _tick(db_sessionmaker, a, now, mock, kind="drain")
+    mock.archive_rows.clear()
+    mock.fail_file = None
+    with db_sessionmaker() as db:
+        assert db.scalar(select(InvoiceOAOrder)).attachment_pending
+    assert _tick(db_sessionmaker, a, now, mock, kind="drain")["status"] == "idle"
+    admin, csrf = actor("retry-admin", "sys.invoice_oa")
+    result = admin.post(f"/api/v1/admin/invoice-oa/sync/{a}/retry", headers={"X-CSRF-Token": csrf})
+    assert result.is_success
+    assert _tick(db_sessionmaker, a, utcnow(), mock, kind="drain")["status"] == "done"
+    with db_sessionmaker() as db:
+        assert not db.scalar(select(InvoiceOAOrder)).attachment_pending
+        assert _count(db, InvoiceOrderLink) == 1
+        assert mock.downloads == [ATT_A, ATT_COPY, ATT_COPY]
+
+
+def test_archive_close_and_paid_protection(world, monkeypatch, db_sessionmaker):
+    (a, _), mock, now, _ = world
+    _monitor(db_sessionmaker, a, monkeypatch)
+    mock.archive_rows = {"23": FLOW_A, "24": FLOW_B}
+    mock.states = {FLOW_A: 3, FLOW_B: 3}
+    mock.paid.add(FLOW_A)
+    assert _tick(db_sessionmaker, a, now, mock, kind="archive")["status"] == "done"
+    assert _tick(db_sessionmaker, a, now, mock, kind="drain")["status"] == "done"
+    mock.states = {FLOW_A: 5, FLOW_B: 0}
+    assert _tick(db_sessionmaker, a, now, mock, kind="tracking")["code"] == "flow_review"
+    with db_sessionmaker() as db:
+        assert _count(db, InvoiceOrderLink) == 2 and _count(db, InvoiceRiskEvent) == 1
+        assert db.scalar(select(InvoiceOAOrder).where(InvoiceOAOrder.flow_id == FLOW_B)).flow_state == 0
+    assert Counter(mock.downloads) == Counter([ATT_A, ATT_COPY, ATT_B])
 
 
 def test_settings_gate_is_explicit_persistent_and_company_scoped(world, actor, monkeypatch, db_sessionmaker):

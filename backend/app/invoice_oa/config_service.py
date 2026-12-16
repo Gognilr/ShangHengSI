@@ -1,16 +1,16 @@
 """OA 配置与分步验连；支持多台 OA 服务器、多家公司与同公司新旧多流程。"""
 import os
-from datetime import date
+from datetime import date, datetime
 from time import monotonic
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
-from sqlalchemy import exists, select, text
+from sqlalchemy import delete, exists, select, text
 from sqlalchemy.orm import Session
 
 from app.audit import service as audit
-from app.db.models import InvoiceOAConnection, InvoiceOATemplate, InvoiceOAOrder, InvoiceSyncState
+from app.db.models import InvoiceArchiveItem, InvoiceOAConnection, InvoiceOATemplate, InvoiceOAOrder, InvoiceSyncState
 from app.invoice_oa import approval, mapper
 from app.invoice_oa.client import OAClient, OAError, validate_base_url
 from app.security import crypto
@@ -30,6 +30,8 @@ class TemplateConfig(BaseModel):
     id: UUID | None = None
     connection_id: UUID | None = None
     template_code: TemplateCode
+    archive_id: str | None = Field(default=None, pattern=r"^-?[0-9]{1,32}$")
+    oa_template_id: str | None = Field(default=None, pattern=r"^-?[0-9]{1,32}$")
     company: Label
     flow_name: OptionalLabel | None = None
     enabled: bool = False
@@ -91,6 +93,14 @@ class SampleChoice(BaseModel):
     index: int = Field(ge=0, strict=True)
     revision: Revision
     proof: Revision
+
+
+class ArchiveCheckInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["identify", "verify"]
+    template: TemplateConfig
+    sources_revision: Revision
+    expected_base_url: str = Field(min_length=1, max_length=512)
 
 
 class WorkflowDiagnosticInput(BaseModel):
@@ -229,6 +239,8 @@ def config_view(db: Session):
             "flow_name": t.flow_name or "",
             "enabled": t.enabled,
             "in_use": in_use,
+            "archive_id": (t.field_map or {}).get("archive_id"),
+            "oa_template_id": (t.field_map or {}).get("oa_template_id"),
             "field_map": fields,
             "paid_values": paid,
             "unconfirmed_values": unconfirmed,
@@ -271,6 +283,7 @@ def config_view(db: Session):
 def _validate_templates(templates: list[TemplateConfig], default_conn_id: UUID | None = None,
                         valid_conn_ids: set[UUID] | None = None):
     keys = set()
+    archives = set()
     for t in templates:
         cid = t.connection_id or default_conn_id
         if valid_conn_ids is not None and cid not in valid_conn_ids:
@@ -278,6 +291,12 @@ def _validate_templates(templates: list[TemplateConfig], default_conn_id: UUID |
         if not t.company.isprintable():
             raise AppError(422, "OA_CONFIG_INVALID", "公司名称不能含控制字符")
         _clean_optional_label(t.flow_name)
+        if bool(t.archive_id) != bool(t.oa_template_id):
+            raise AppError(422, "OA_ARCHIVE_INVALID", "请同时填写预归档目录 ID 和 OA 内部模板 ID")
+        if t.archive_id:
+            if (cid, t.archive_id) in archives:
+                raise AppError(422, "OA_ARCHIVE_INVALID", "同一服务器的预归档目录不能重复绑定")
+            archives.add((cid, t.archive_id))
         key = (cid, t.template_code)
         if key in keys:
             raise AppError(422, "OA_CONFIG_INVALID", "同一 OA 服务器下的模板编号不可重复")
@@ -385,6 +404,13 @@ def _match_templates(old_rows: list[InvoiceOATemplate], requested: list[Template
     return matched, creating
 
 
+def _template_map(new, fields):
+    mapping = {"labels": fields, "paid_values": new.paid_values, "unconfirmed_values": new.unconfirmed_values}
+    if new.archive_id:
+        mapping.update(archive_id=new.archive_id, oa_template_id=new.oa_template_id)
+    return mapping
+
+
 def _write_templates(db, old_rows: list[InvoiceOATemplate], matched: dict[UUID, TemplateConfig],
                      creating: list[tuple[UUID, TemplateConfig]]):
     for t in old_rows:
@@ -412,7 +438,17 @@ def _write_templates(db, old_rows: list[InvoiceOATemplate], matched: dict[UUID, 
         t.company = new.company
         t.flow_name = _clean_optional_label(new.flow_name)
         t.enabled = new.enabled
-        t.field_map = {"labels": fields, "paid_values": new.paid_values, "unconfirmed_values": new.unconfirmed_values}
+        if any((t.field_map or {}).get(k) != getattr(new, k) for k in ("archive_id", "oa_template_id")):
+            sync = db.get(InvoiceSyncState, t.id)
+            if sync:
+                sync.paused = True
+                db.execute(delete(InvoiceArchiveItem).where(InvoiceArchiveItem.template_id == t.id))
+                sync.archive_scan = sync.next_drain_at = sync.last_backfill_at = None
+                sync.last_archive_at = sync.archive_page = sync.last_tracking_at = sync.tracking_cursor = None
+                sync.failures = [f for f in sync.failures if f.get("mode") not in ("archive", "tracking", "backfill", "drain")]
+                sync.next_retry_at = min((datetime.fromisoformat(f["retry_at"]) for f in sync.failures
+                                          if f.get("retry_at")), default=None)
+        t.field_map = _template_map(new, fields)
     for cid, new in creating:
         fields = _labels(new)
         t = InvoiceOATemplate(
@@ -421,7 +457,7 @@ def _write_templates(db, old_rows: list[InvoiceOATemplate], matched: dict[UUID, 
             company=new.company,
             flow_name=_clean_optional_label(new.flow_name),
             enabled=new.enabled,
-            field_map={"labels": fields, "paid_values": new.paid_values, "unconfirmed_values": new.unconfirmed_values},
+            field_map=_template_map(new, fields),
         )
         db.add(t)
 
@@ -527,6 +563,54 @@ def diagnose(db, user_id, body: DiagnosticInput):
     if t is None:
         raise AppError(422, "OA_SAMPLE_RANGE_INVALID", "请选择配置内的流程")
     return _diagnose(db, user_id, body, t, cfg, base, password, cfg.allow_http)
+
+
+def archive_check(db: Session, body: ArchiveCheckInput):
+    from app.invoice_oa.archive_check import check_archive
+
+    draft = body.template
+    _validate_templates([draft])
+    if not draft.id or not draft.connection_id or (body.action == "verify" and not draft.archive_id):
+        raise AppError(422, "OA_ARCHIVE_REQUIRED", "请选择已保存的流程，验证时需同时填写两个 ID")
+    db.execute(text("SELECT pg_advisory_xact_lock_shared(1936289908, 3902)"))
+    rows = _templates(db)
+    approval.check_revision(body.sources_revision, _sources_revision(rows))
+    saved = next((t for t in rows if t.id == draft.id), None)
+    if (not saved or saved.connection_id != draft.connection_id or saved.template_code != draft.template_code
+            or saved.company != draft.company or template_rules(saved) != (
+                _labels(draft), draft.paid_values, draft.unconfirmed_values)):
+        raise AppError(409, "OA_SAMPLE_SOURCE_CHANGED", "请先保存流程来源和字段映射，再检查在途配置")
+    conn = _saved_connection(db, connection_id=saved.connection_id, expected_base_url=body.expected_base_url)
+    if not conn.enabled or not conn.rest_password_enc:
+        raise AppError(409, "OA_CONNECTION_REQUIRED", "请先启用已保存的只读连接")
+    http = conn.base_url.startswith("http://")
+    if http and not approval.http_grant(db, conn)[0]:
+        raise AppError(409, "OA_HTTP_NOT_CONFIRMED", "请先核对已保存的内网 HTTP 传输确认")
+    base = controlled_base(conn.base_url, allow_http=http)
+    requested = (draft.archive_id, draft.oa_template_id) if body.action == "verify" else None
+    other_folders = {(t.field_map or {}).get("archive_id") for t in rows
+                     if t.id != saved.id and t.connection_id == conn.id}
+    if requested and draft.archive_id in other_folders:
+        return {"steps": [], "reason": "duplicate"}
+    samples = []
+    if not requested:
+        samples = list(db.scalars(select(InvoiceOAOrder.flow_id).where(
+            InvoiceOAOrder.template_id == saved.id,
+            (InvoiceOAOrder.flow_state.is_(None) | (InvoiceOAOrder.flow_state == 0))
+        ).order_by(InvoiceOAOrder.declared_at.desc().nullslast(), InvoiceOAOrder.id).limit(3)))
+    try:
+        with OAClient(base, allow_http=http, timeout=8) as client:
+            password = crypto.decrypt_text(conn.rest_password_enc)
+            client.login(conn.rest_username, password, login_name=conn.login_name)
+            if requested or not samples:
+                client.login(conn.rest_username, password)
+            result = check_archive(client, saved.template_code, template_rules(saved), samples, requested)
+    except OAError as exc:
+        reason = "permission" if exc.code in ("unauthorized", "credentials", "binding", "forbidden") else "unavailable"
+        return {"steps": [], "reason": reason}
+    if result.get("archive_id") and result["archive_id"] in other_folders:
+        return {"steps": [], "reason": "duplicate"}
+    return result
 
 
 def diagnose_workflow(db, user_id, body: WorkflowDiagnosticInput):

@@ -14,6 +14,32 @@ FLOW = "-00001234567890123456"
 FILE = "-9007199254740993"
 
 
+def test_bound_archive_and_exact_summary_scope():
+    def send(req):
+        if req.url.path.endswith("/token"):
+            return httpx.Response(200, json={"id": "bound-test", "bindingUser": {"loginName": "mock"}})
+        assert req.url.params["token"] == "bound-test"
+        if req.url.path.endswith("/docs/search"):
+            assert json.loads(req.content) == {"archiveID": "-123", "pageNo": 2, "pageSize": 10}
+            return httpx.Response(200, json={"data": [{"is_folder": 1}, {"is_folder": "0", "source_id": FILE}],
+                                             "total": 12, "pageNo": 2})
+        assert req.url.params["method"] == "summary"
+        return httpx.Response(200, json={"data": {"businessData": {
+            "urlParam": {"affairId": FILE}, "summary": {"id": FLOW, "templateId": "21"},
+            "template": {"id": "21"}}}})
+
+    with client.OAClient(BASE, transport=httpx.MockTransport(send)) as oa:
+        with pytest.raises(client.OAError, match="binding"):
+            oa.archive("-123", 2)
+        oa.login("reader", "mock-only", login_name="mock")
+        assert oa.archive("-123", 2) == ((FILE,), False)
+        assert oa.summary_id(FILE, "21") == FLOW
+        with pytest.raises(client.OAError, match="archive_mismatch"):
+            oa.summary_id(FILE, "22")
+        with pytest.raises(client.OAError, match="archive_mismatch"):
+            oa.summary_id("999", "21")
+
+
 def test_five_endpoints_and_token_separation(caplog):
     caplog.set_level(logging.DEBUG)
     seen = []

@@ -5,6 +5,8 @@ export interface OaTemplate {
   id?: string
   connection_id?: string
   template_code: string
+  archive_id?: string | null
+  oa_template_id?: string | null
   company: string
   flow_name?: string
   enabled: boolean
@@ -87,7 +89,19 @@ export interface OaSample {
   sample_flow_id?: string // 保留负号与前导零，不经 Number
 }
 const base = '/admin/invoice-oa'
+export type ArchiveAction = 'identify' | 'verify'
+export interface ArchiveReceipt {
+  steps: string[]
+  reason: 'ok' | 'conflict' | 'no_history' | 'empty' | 'mismatch' | 'no_active' | 'unavailable'
+    | 'no_file' | 'timeout' | 'permission' | 'mapping' | 'download_failed' | 'duplicate'
+  samples?: number
+  archive_id?: string
+  oa_template_id?: string
+}
+
 export const invoiceOa = {
+  archiveCheck: (action: ArchiveAction, template: OaTemplate, sources_revision: string, expected_base_url: string) =>
+    http.post<ArchiveReceipt>(base + '/archive-check', { action, template, sources_revision, expected_base_url }),
   get: () => http.get<OaState>(base + '/config'),
   testConnection: (body: OaConnectionDraft) => http.post<{ ok: boolean }>(base + '/test-connection', body),
   addressStatus: (base_url: string) => http.post<OaAddressReceipt>(base + '/address-status', { base_url }),

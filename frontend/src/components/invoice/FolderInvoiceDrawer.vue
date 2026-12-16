@@ -23,7 +23,7 @@ const previewOpen = ref(false)
 
 const riskShortExplain: Record<string, string> = {
   oa_paid: 'OA 已登记支付的旧票再次作为日常新票收录，存在重复报销风险。',
-  oa_closed: 'OA 已有已结束报销单的票据再次作为日常新票收录，请确认原单付款状态。',
+  oa_closed: '发票已关联 OA 报销单，请核对原单的审批和付款状态。',
   cross_order: '同一张发票出现在多张 OA 报销单中，存在重复报销付款风险。',
   local_duplicate: '同一张发票在本地被重复收录多次，请核对是否存在重复提交隐患。',
 }

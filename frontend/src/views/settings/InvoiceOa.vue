@@ -3,6 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { ApiError } from '@/api/http'
 import {
   invoiceOa,
+  type ArchiveAction,
+  type ArchiveReceipt,
   type FieldKey,
   type OaAddressStatus,
   type OaConnection,
@@ -15,6 +17,7 @@ import {
   type StepKey,
 } from '@/api/invoiceOa'
 import { useAuthStore } from '@/stores/auth'
+import OaParameterHelp from '@/components/invoice/OaParameterHelp.vue'
 import InvoiceOaSamples from '@/components/invoice/InvoiceOaSamples.vue'
 import InvoiceSyncPanel from '@/components/invoice/InvoiceSyncPanel.vue'
 import SettingSection from '@/components/SettingSection.vue'
@@ -47,7 +50,7 @@ const loading = ref(true)
 const tested = ref(false)
 type SaveScope = 'connection' | 'sources'
 type Action = 'test' | 'connection' | 'sources' | 'diagnose'
-const busy = ref<Action | ''>('')
+const busy = ref<Action | ArchiveAction | ''>('')
 const loadError = ref('')
 const saved = reactive<Record<SaveScope, boolean>>({ connection: false, sources: false })
 const needsReadback = reactive<Record<SaveScope, boolean>>({ connection: false, sources: false })
@@ -357,6 +360,7 @@ const reasons: Record<string, string> = {
   OA_CONNECTION_REQUIRED: '请先保存 OA 服务器连接。',
   OA_CONNECTION_CHANGED: '服务器上已保存的 OA 地址有变化，请重新读取配置后再操作。',
   OA_SAMPLE_RANGE_INVALID: '请选择配置内的模板；区间含首尾最多 93 天。',
+  OA_ARCHIVE_INVALID: '请核对目录和内部模板 ID。同一服务器的预归档目录只能绑定一次。',
   OA_TEMPLATE_IN_USE: '已有同步记录的流程不能删除、更换服务器、模板编号或归属公司；可先停用。',
 }
 
@@ -416,7 +420,32 @@ watch([form, password], () => {
   }
 }, { deep: true, flush: 'sync' })
 
+const archiveReceipt = ref<{ row: number; action: ArchiveAction; result: ArchiveReceipt } | null>(null)
+watch([() => auth.user?.id, () => auth.can('sys.invoice_oa'), syncRevision], () => {
+  archiveReceipt.value = null
+}, { flush: 'sync' })
+const archiveSteps: Record<string, string> = {
+  history: '历史样本', directory: '预归档目录', template: '模板归属',
+  form: '在途表单', control: '发票控件', download: '附件读取',
+}
+const archiveReasons: Record<ArchiveReceipt['reason'], string> = {
+  ok: '',
+  conflict: '历史样本对应多个目录或模板，已保留原值。请核对流程版本后手填。',
+  no_history: '未找到历史样本，近 7 天也没有办结单。可手工填写两个 ID 后验证。',
+  empty: '目录首页没有可读取的单据，请确认预归档位置和绑定人员权限。',
+  mismatch: '事项、目录或模板信息不一致，请核对所选流程与两个 ID。',
+  no_active: '目录首页未找到在途单，请在有审批中样本时再验证。',
+  unavailable: '部分数据无法读取，请核对连接、样本可见性和 OA 版本后重试。',
+  no_file: '已读到在途表单，但首页样本没有匹配的电子发票附件。请核对控件与样本。',
+  timeout: '本次检查超时，请稍后重试。',
+  permission: '读取被拒绝，请核对只读账号及绑定人员权限。',
+  mapping: '表单字段未匹配，请核对已保存的字段映射。',
+  download_failed: '已找到发票附件，但未能读取有效文件。请核对下载权限和文件格式。',
+  duplicate: '同一服务器已有其他流程使用此目录，请检查流程归属。',
+}
+
 watch(templates, () => {
+  archiveReceipt.value = null
   draftSources.value = true
   if (!needsReadback.sources) {
     errors.sources = ''
@@ -481,6 +510,11 @@ function sourceDraft(t: TemplateDraft, action: Action): OaTemplate | null {
   if (!/^[A-Za-z0-9_]{1,20}$/.test(code) || !company) {
     return showError(action, '请填写公司名和 1 至 20 位字母、数字或下划线组成的 OA 模板编号。')
   }
+  const archive = t.archive_id?.trim() || ''
+  const internal = t.oa_template_id?.trim() || ''
+  if ((archive || internal) && ![archive, internal].every(v => /^-?[0-9]{1,32}$/.test(v))) {
+    return showError(action, '请同时填写预归档目录 ID 和 OA 内部模板 ID，支持数字和开头的负号。两项留空可关闭在途监控。')
+  }
   const paid = markers(t.paidText)
   const unconfirmed = markers(t.unconfirmedText)
   if ([paid, unconfirmed].some(v => !v.length || v.length > 12 || v.some(m => m.length > 40)) || paid.some(m => unconfirmed.includes(m))) {
@@ -491,6 +525,8 @@ function sourceDraft(t: TemplateDraft, action: Action): OaTemplate | null {
     ...(t.id ? { id: t.id } : {}),
     connection_id: connId,
     template_code: code,
+    archive_id: archive || null,
+    oa_template_id: internal || null,
     company,
     ...(t.flow_name?.trim() ? { flow_name: t.flow_name.trim() } : {}),
     enabled: t.enabled,
@@ -615,6 +651,36 @@ async function removeConnection(conn: OaConnection) {
   }
 }
 
+async function checkArchive(t: TemplateDraft, action: ArchiveAction) {
+  if (busy.value || !t.id || needsReadback.connection || needsReadback.sources) return
+  archiveReceipt.value = null
+  errors.sources = ''
+  const source = sourceDraft(action === 'identify' ? { ...t, archive_id: null, oa_template_id: null } : t, 'sources')
+  if (!source) return
+  const conn = connections.value.find(c => c.id === source.connection_id)
+  if (!conn) return showError('sources', '请先保存 OA 服务器连接。')
+  if (action === 'verify' && !source.archive_id) return showError('sources', '请先自动识别或手工填写两个 ID。')
+  const snapshot = JSON.stringify(t)
+  const viewer = auth.user?.id
+  const revision = sourceRevision.value
+  busy.value = action
+  try {
+    const result = await invoiceOa.archiveCheck(action, source, revision, conn.base_url)
+    if (!alive || viewer !== auth.user?.id || !templates.value.includes(t) || sourceRevision.value !== revision
+        || JSON.stringify(t) !== snapshot || !auth.can('sys.invoice_oa')) return
+    if (action === 'identify' && result.reason === 'ok') {
+      if (!result.archive_id || !result.oa_template_id) return showError('sources', '未取得完整配置，请重新识别。')
+      t.archive_id = result.archive_id
+      t.oa_template_id = result.oa_template_id
+    }
+    archiveReceipt.value = { row: t.row, action, result }
+  } catch (e) {
+    if (alive) showError('sources', message(e))
+  } finally {
+    if (alive) busy.value = ''
+  }
+}
+
 async function saveSources() {
   if (busy.value || !state.value || needsReadback.sources) return
   errors.sources = ''
@@ -734,7 +800,7 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
         </button>
       </nav>
 
-      <el-form v-if="area !== 'sync'" :disabled="!!busy" label-position="left" label-width="124px" @submit.prevent>
+      <el-form v-if="area !== 'sync'" :disabled="!!busy" label-position="left" label-width="164px" @submit.prevent>
         <!-- 步骤 1：多 OA 服务器连接（统一折叠摘要卡片） -->
         <SettingSection v-if="area === 'connection'" title="OA 服务器连接"
           description="致远 OA 只读通道。已保存的服务器自动收起为摘要卡片，点击「编辑」即可展开调整。">
@@ -772,22 +838,22 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
 
                 <div v-if="connEditing === c.id" class="oa-card-form">
                   <div class="pair">
-                    <el-form-item label="服务器名称">
+                    <el-form-item label="服务器名称"><template #label><OaParameterHelp label="服务器名称" /></template>
                       <el-input v-model="form.name" maxlength="128" placeholder="如：总部致远 OA、子公司 OA（选填）" autocomplete="off" />
                     </el-form-item>
-                    <el-form-item label="OA 基础地址">
+                    <el-form-item label="OA 基础地址"><template #label><OaParameterHelp label="OA 基础地址" /></template>
                       <el-input v-model="form.base_url" maxlength="500" placeholder="含协议、端口和 /seeyon" autocomplete="off" @blur="checkAddress" />
                       <p v-if="addressCheck" class="hint" role="status" data-oa-address>{{ addressMessages[addressCheck] }}</p>
                       <p v-else class="hint">商衡服务器部署配置需放行此地址（多台用逗号分隔）。</p>
                     </el-form-item>
-                    <el-form-item label="REST 账号"><el-input v-model="form.rest_username" maxlength="128" autocomplete="off" /></el-form-item>
-                    <el-form-item label="REST 密码"><el-input v-model="password" type="password" autocomplete="new-password"
+                    <el-form-item label="REST 账号"><template #label><OaParameterHelp label="REST 账号" /></template><el-input v-model="form.rest_username" maxlength="128" autocomplete="off" /></el-form-item>
+                    <el-form-item label="REST 密码"><template #label><OaParameterHelp label="REST 密码" /></template><el-input v-model="password" type="password" autocomplete="new-password"
                       :placeholder="reuse ? '已设置；留空沿用现有密码' : '输入专用 REST 账号密码'" /></el-form-item>
-                    <el-form-item label="绑定人员">
+                    <el-form-item label="绑定人员"><template #label><OaParameterHelp label="绑定人员" /></template>
                       <el-input v-model="form.login_name" maxlength="128" autocomplete="off" />
                       <p class="hint">填写专用只读 OA 人员登录名，不是人员密码。</p>
                     </el-form-item>
-                    <el-form-item label="启用连接"><el-switch v-model="form.enabled" aria-label="启用连接" /></el-form-item>
+                    <el-form-item label="启用连接"><template #label><OaParameterHelp label="启用连接" /></template><el-switch v-model="form.enabled" aria-label="启用连接" /></el-form-item>
                   </div>
                   <el-form-item v-if="isHttp" label="明文传输">
                     <el-checkbox v-model="form.allow_http">已获准在受控内网使用 HTTP</el-checkbox>
@@ -831,21 +897,21 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
                 </header>
                 <div class="oa-card-form">
                   <div class="pair">
-                    <el-form-item label="服务器名称">
+                    <el-form-item label="服务器名称"><template #label><OaParameterHelp label="服务器名称" /></template>
                       <el-input v-model="form.name" maxlength="128" placeholder="如：总部致远 OA、子公司 OA（选填）" autocomplete="off" />
                     </el-form-item>
-                    <el-form-item label="OA 基础地址">
+                    <el-form-item label="OA 基础地址"><template #label><OaParameterHelp label="OA 基础地址" /></template>
                       <el-input v-model="form.base_url" maxlength="500" placeholder="含协议、端口和 /seeyon" autocomplete="off" @blur="checkAddress" />
                       <p v-if="addressCheck" class="hint" role="status" data-oa-address>{{ addressMessages[addressCheck] }}</p>
                       <p v-else class="hint">商衡服务器部署配置需放行此地址（多台用逗号分隔）。</p>
                     </el-form-item>
-                    <el-form-item label="REST 账号"><el-input v-model="form.rest_username" maxlength="128" autocomplete="off" /></el-form-item>
-                    <el-form-item label="REST 密码"><el-input v-model="password" type="password" autocomplete="new-password" placeholder="输入专用 REST 账号密码" /></el-form-item>
-                    <el-form-item label="绑定人员">
+                    <el-form-item label="REST 账号"><template #label><OaParameterHelp label="REST 账号" /></template><el-input v-model="form.rest_username" maxlength="128" autocomplete="off" /></el-form-item>
+                    <el-form-item label="REST 密码"><template #label><OaParameterHelp label="REST 密码" /></template><el-input v-model="password" type="password" autocomplete="new-password" placeholder="输入专用 REST 账号密码" /></el-form-item>
+                    <el-form-item label="绑定人员"><template #label><OaParameterHelp label="绑定人员" /></template>
                       <el-input v-model="form.login_name" maxlength="128" autocomplete="off" />
                       <p class="hint">填写专用只读 OA 人员登录名，不是人员密码。</p>
                     </el-form-item>
-                    <el-form-item label="启用连接"><el-switch v-model="form.enabled" aria-label="启用连接" /></el-form-item>
+                    <el-form-item label="启用连接"><template #label><OaParameterHelp label="启用连接" /></template><el-switch v-model="form.enabled" aria-label="启用连接" /></el-form-item>
                   </div>
                   <el-form-item v-if="isHttp" label="明文传输">
                     <el-checkbox v-model="form.allow_http">已获准在受控内网使用 HTTP</el-checkbox>
@@ -922,34 +988,71 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
 
                 <div v-if="expandedTplRow === t.row" class="oa-card-form">
                   <div class="pair">
-                    <el-form-item label="所属 OA 服务器">
+                    <el-form-item label="所属 OA 服务器"><template #label><OaParameterHelp label="所属 OA 服务器" /></template>
                       <el-select v-model="t.connection_id" :disabled="!!t.in_use" placeholder="选择 OA 服务器">
                         <el-option v-for="c in connections" :key="c.id" :value="c.id" :label="c.name ? `${c.name}（${c.base_url}）` : c.base_url" />
                       </el-select>
                     </el-form-item>
-                    <el-form-item label="公司名称">
+                    <el-form-item label="公司名称"><template #label><OaParameterHelp label="公司名称" /></template>
                       <el-input v-model="t.company" :disabled="!!t.in_use" maxlength="128" placeholder="输入公司全称（同名公司可配多个流程）" />
                     </el-form-item>
-                    <el-form-item label="流程名称">
+                    <el-form-item label="流程名称"><template #label><OaParameterHelp label="流程名称" /></template>
                       <el-input v-model="t.flow_name" maxlength="128" placeholder="如：费用报销（旧版）、费用报销（2025新版）" />
                     </el-form-item>
-                    <el-form-item label="OA 模板编号">
+                    <el-form-item label="OA 模板编号"><template #label><OaParameterHelp label="OA 模板编号" /></template>
                       <el-input v-model="t.template_code" :disabled="!!t.in_use" maxlength="20" autocomplete="off" />
                     </el-form-item>
                   </div>
                   <div class="tpl-switch-row">
-                    <el-form-item label="启用来源"><el-switch v-model="t.enabled" aria-label="启用来源" /></el-form-item>
+                    <el-form-item label="启用来源"><template #label><OaParameterHelp label="启用来源" /></template><el-switch v-model="t.enabled" aria-label="启用来源" /></el-form-item>
+                  </div>
+                  <div class="pair">
+                    <el-form-item label="预归档目录 ID"><template #label><OaParameterHelp label="预归档目录 ID" /></template>
+                      <el-input v-model="t.archive_id" maxlength="33" autocomplete="off" placeholder="选填，取自费用报销文件夹属性" />
+                    </el-form-item>
+                    <el-form-item label="OA 内部模板 ID"><template #label><OaParameterHelp label="OA 内部模板 ID" /></template>
+                      <el-input v-model="t.oa_template_id" maxlength="33" autocomplete="off" placeholder="与目录配套的流程模板 ID" />
+                    </el-form-item>
+                  </div>
+                  <div>
+                    <div class="tpl-switch-row">
+                      <el-button :disabled="!t.id || needsReadback.connection || needsReadback.sources"
+                        @click="checkArchive(t, 'identify')">{{ busy === 'identify' ? '正在识别配置' : '自动识别配置' }}</el-button>
+                      <el-button :disabled="!t.id || needsReadback.connection || needsReadback.sources"
+                        @click="checkArchive(t, 'verify')">{{ busy === 'verify' ? '正在只读验证' : '只读验证' }}</el-button>
+                    </div>
+                    <p class="hint" v-if="!t.id">新流程请先保存公司与流程，再展开编辑进行识别或验证。</p>
+                    <p class="hint" v-else>识别成功会替换上方两项草稿。验证只在内存中读取一份附件。两项操作均不保存、不启动同步。</p>
+                    <div v-if="archiveReceipt?.row === t.row" aria-live="polite">
+                      <SiNotice :type="archiveReceipt.result.reason === 'ok' ? 'success' : 'warning'"
+                        :title="archiveReceipt.result.reason === 'ok'
+                          ? archiveReceipt.action === 'identify' ? '已识别配置，请核对并只读验证' : '在途样本及附件读取通过'
+                          : archiveReceipt.action === 'identify' ? '未回填配置' : '只读验证未完成'"
+                        :description="archiveReasons[archiveReceipt.result.reason] || (archiveReceipt.action === 'identify'
+                          ? '已核对 ' + archiveReceipt.result.samples + ' 张历史单及目录中的模板。确认后请保存公司与流程。'
+                          : '仅验证当前样本和附件格式，不代表全部单据已收录。')" />
+                      <ol class="steps" aria-label="在途配置检查结果">
+                        <li v-for="(key, n) in (archiveReceipt.action === 'identify'
+                          ? ['history', 'directory', 'template'] : ['directory', 'template', 'form', 'control', 'download'])" :key="key">
+                          <span class="number">{{ n + 1 }}</span><span class="step-name">{{ archiveSteps[key] }}</span>
+                          <SiBadge :tone="archiveReceipt.result.steps.includes(key) ? 'ok' : 'neutral'">
+                            {{ archiveReceipt.result.steps.includes(key) ? '通过' : '未确认' }}
+                          </SiBadge>
+                        </li>
+                      </ol>
+                    </div>
+                    <p class="hint">两项留空关闭在途监控。修改后需恢复同步。约每 2 分钟查新，每页 100 条并连续翻页。每 5 分钟复查在途单，状态不明时请人工核实。</p>
                     <p v-if="t.in_use" class="hint">已有同步记录，服务器、公司名与模板编号已锁定；可修改流程名称、字段或停用。</p>
                   </div>
                   <details class="adv-details">
                     <summary>调整表单字段和支付标记（高级）</summary>
                     <p class="hint">字段填 OA 表单显示名，留空采用默认。只匹配电子发票控件，不读取所有附件。</p>
                     <div class="pair">
-                      <el-form-item v-for="f in fields" :key="f.key" :label="f.label">
+                      <el-form-item v-for="f in fields" :key="f.key" :label="f.label"><template #label><OaParameterHelp :label="f.label" /></template>
                         <el-input v-model="t.field_map[f.key]" :placeholder="state.field_defaults[f.key]" maxlength="128" />
                       </el-form-item>
-                      <el-form-item label="已支付标记"><el-input v-model="t.paidText" /></el-form-item>
-                      <el-form-item label="未确认支付标记">
+                      <el-form-item label="已支付标记"><template #label><OaParameterHelp label="已支付标记" /></template><el-input v-model="t.paidText" /></el-form-item>
+                      <el-form-item label="未确认支付标记"><template #label><OaParameterHelp label="未确认支付标记" /></template>
                         <el-input v-model="t.unconfirmedText" />
                         <p class="hint">多项用顿号分隔。未识别的状态不算已支付。</p>
                       </el-form-item>
@@ -998,7 +1101,7 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
           description="使用对应 OA 服务器连接，只检查选中的报销流程。不保存草稿，不触发后台同步。">
           <el-button v-if="!connections.length" text @click="openArea('connection')">先配置 OA 服务器连接</el-button>
           <el-button v-else-if="!state.templates.length || !selectedSource" text @click="openArea('sources')">先配置公司与流程</el-button>
-          <el-form-item label="待验流程">
+          <el-form-item label="待验流程"><template #label><OaParameterHelp label="待验流程" /></template>
             <el-select v-model="sample.row" placeholder="选择要诊断的报销流程">
               <el-option v-for="t in templates.filter(t => t.template_code.trim())" :key="t.row"
                 :label="`${t.company}${t.flow_name ? ' · ' + t.flow_name : ''}（${t.template_code} · ${serverLabel(t.connection_id)}）`"
@@ -1006,8 +1109,8 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
             </el-select>
           </el-form-item>
           <div class="pair">
-            <el-form-item label="样本起始日"><el-date-picker v-model="sample.start" type="date" value-format="YYYY-MM-DD" placeholder="选择起始日" /></el-form-item>
-            <el-form-item label="样本结束日"><el-date-picker v-model="sample.end" type="date" value-format="YYYY-MM-DD" placeholder="选择结束日" /></el-form-item>
+            <el-form-item label="样本起始日"><template #label><OaParameterHelp label="样本起始日" /></template><el-date-picker v-model="sample.start" type="date" value-format="YYYY-MM-DD" placeholder="选择起始日" /></el-form-item>
+            <el-form-item label="样本结束日"><template #label><OaParameterHelp label="样本结束日" /></template><el-date-picker v-model="sample.end" type="date" value-format="YYYY-MM-DD" placeholder="选择结束日" /></el-form-item>
           </div>
           <div class="oa-action">
             <div class="oa-action-controls">
@@ -1019,7 +1122,7 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
               </el-button>
             </div>
             <template v-if="manual">
-              <el-form-item label="OA 数字流程 ID" :error="invalidFlowId ? '仅支持 1 至 32 位数字，可带负号；不是报销单号。' : undefined">
+              <el-form-item label="OA 数字流程 ID" :error="invalidFlowId ? '仅支持 1 至 32 位数字，可带负号；不是报销单号。' : undefined"><template #label><OaParameterHelp label="OA 数字流程 ID" /></template>
                 <el-input v-model="sample.flow" type="text" maxlength="33" autocomplete="off" placeholder="选填，仅限获授权样本" />
                 <p class="hint">留空只检查已结束流程列表，不读取单号、详情或附件。</p>
               </el-form-item>
