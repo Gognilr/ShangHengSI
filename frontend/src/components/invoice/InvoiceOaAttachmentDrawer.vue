@@ -37,13 +37,47 @@ const previewError = ref('')
 const previewUrl = ref('')
 const previewPage = ref(1)
 const previewRotation = ref(0)
+const previewZoom = ref(100)
 const previewMemberIndex = ref<number | null>(null)
+const PREVIEW_MIN_ZOOM = 50
+const PREVIEW_MAX_ZOOM = 300
+const PREVIEW_ZOOM_STEP = 25
 let previewInfoSeq = 0
 let previewPageSeq = 0
 
 function rotatePreview() {
   previewRotation.value = (previewRotation.value + 90) % 360
 }
+
+function adjustPreviewZoom(delta: number) {
+  previewZoom.value = Math.min(PREVIEW_MAX_ZOOM, Math.max(PREVIEW_MIN_ZOOM, previewZoom.value + delta))
+}
+
+function resetPreviewZoom() {
+  previewZoom.value = 100
+}
+
+function togglePreviewDoubleZoom() {
+  previewZoom.value = previewZoom.value === 100 ? 200 : 100
+}
+
+function onPreviewStageWheel(e: WheelEvent) {
+  if (!e.ctrlKey || !previewUrl.value) return
+  e.preventDefault()
+  adjustPreviewZoom(e.deltaY < 0 ? PREVIEW_ZOOM_STEP : -PREVIEW_ZOOM_STEP)
+}
+
+const previewImgStyle = computed(() => {
+  const style: Record<string, string> = {}
+  if (previewZoom.value !== 100) {
+    style.width = `${previewZoom.value}%`
+    style.maxWidth = 'none'
+  }
+  if (previewRotation.value) {
+    style.transform = `rotate(${previewRotation.value}deg)`
+  }
+  return style
+})
 
 // 人工补录入账表单（对照预览图手动补录有效票据并纳入查重）
 interface ManualRow {
@@ -260,6 +294,7 @@ async function openPreview(item: OaAttachmentIssue) {
   previewError.value = ''
   previewPage.value = 1
   previewRotation.value = 0
+  previewZoom.value = 100
   previewMemberIndex.value = null
   previewOpen.value = true
   previewLoading.value = true
@@ -291,12 +326,14 @@ function selectMember(m: OaAttachmentPreviewMember) {
   previewMemberIndex.value = m.index
   previewPage.value = 1
   previewRotation.value = 0
+  previewZoom.value = 100
   void loadPreviewPage(previewItem.value.attachment_id, 1, m.index)
 }
 
 function goPage(nextPage: number) {
   if (!previewItem.value || nextPage < 1 || nextPage > previewTotalPages.value) return
   previewPage.value = nextPage
+  previewZoom.value = 100
   const member = previewInfo.value?.kind === 'archive' ? (previewMemberIndex.value ?? undefined) : undefined
   void loadPreviewPage(previewItem.value.attachment_id, nextPage, member)
 }
@@ -511,12 +548,20 @@ async function reparseAll() {
                 <el-button size="small" :disabled="previewPage >= previewTotalPages || previewPageLoading"
                   @click="goPage(previewPage + 1)">下一页</el-button>
               </template>
-              <el-button v-if="previewUrl" size="small" @click="rotatePreview">旋转 90°</el-button>
+              <template v-if="previewUrl">
+                <el-button size="small" :disabled="previewZoom <= PREVIEW_MIN_ZOOM" @click="adjustPreviewZoom(-PREVIEW_ZOOM_STEP)">缩小</el-button>
+                <el-button size="small" :disabled="previewZoom === 100" @click="resetPreviewZoom">{{ previewZoom }}%</el-button>
+                <el-button size="small" :disabled="previewZoom >= PREVIEW_MAX_ZOOM" @click="adjustPreviewZoom(PREVIEW_ZOOM_STEP)">放大</el-button>
+                <el-button size="small" @click="rotatePreview">旋转 90°{{ previewRotation ? `（${previewRotation}°）` : '' }}</el-button>
+              </template>
             </div>
-            <div class="stage-canvas">
+            <div class="stage-canvas" @wheel="onPreviewStageWheel">
               <p v-if="previewPageLoading" class="empty">正在从 OA 加载预览…</p>
               <img v-else-if="previewUrl" :src="previewUrl" :alt="previewItem?.file_name || '附件预览'"
-                class="stage-img" :style="previewRotation ? { transform: `rotate(${previewRotation}deg)` } : undefined" />
+                class="stage-img" :class="previewZoom > 100 ? 'is-zoomed' : 'can-zoom'"
+                :style="previewImgStyle"
+                title="双击可快速放大或还原，按住 Ctrl 滚动鼠标滚轮可缩放"
+                @dblclick="togglePreviewDoubleZoom" />
               <p v-else class="empty">
                 {{ previewInfo.kind === 'archive' ? '压缩包内没有可直接预览的 PDF 或图片文件。' : '暂无可显示画面。' }}
               </p>
@@ -616,8 +661,10 @@ async function reparseAll() {
 
 .preview-stage { display: grid; gap: 10px; align-content: start; }
 .pager { display: flex; align-items: center; justify-content: center; gap: 12px; font-variant-numeric: tabular-nums; }
-.stage-canvas { border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-surface-2); min-height: 360px; max-height: 58vh; overflow: auto; display: flex; align-items: flex-start; justify-content: center; padding: 12px; }
-.stage-img { max-width: 100%; height: auto; display: block; margin: auto; border-radius: var(--si-radius-control); box-shadow: var(--si-shadow-1); background: var(--si-surface-1); }
+.stage-canvas { border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-surface-2); min-height: 360px; max-height: 66vh; overflow: auto; display: flex; padding: 12px; }
+.stage-img { max-width: 100%; height: auto; display: block; margin: auto; border-radius: var(--si-radius-control); box-shadow: var(--si-shadow-1); background: var(--si-surface-1); flex-shrink: 0; }
+.stage-img.can-zoom { cursor: zoom-in; }
+.stage-img.is-zoomed { cursor: zoom-out; }
 .preview-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
 
 .manual-box { border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-surface-1); padding: 12px; display: grid; gap: 10px; }

@@ -23,7 +23,11 @@ const error = ref('')
 const imgUrl = ref('')
 const page = ref(1)
 const rotation = ref(0)
+const zoom = ref(100)
 const memberIndex = ref<number | null>(null)
+const MIN_ZOOM = 50
+const MAX_ZOOM = 300
+const ZOOM_STEP = 25
 
 let infoSeq = 0
 let pageSeq = 0
@@ -45,12 +49,43 @@ function reset() {
   error.value = ''
   page.value = 1
   rotation.value = 0
+  zoom.value = 100
   memberIndex.value = null
 }
 
 function rotate() {
   rotation.value = (rotation.value + 90) % 360
 }
+
+function adjustZoom(delta: number) {
+  zoom.value = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom.value + delta))
+}
+
+function resetZoom() {
+  zoom.value = 100
+}
+
+function toggleDoubleZoom() {
+  zoom.value = zoom.value === 100 ? 200 : 100
+}
+
+function onStageWheel(e: WheelEvent) {
+  if (!e.ctrlKey || !imgUrl.value) return
+  e.preventDefault()
+  adjustZoom(e.deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP)
+}
+
+const imgStyle = computed(() => {
+  const style: Record<string, string> = {}
+  if (zoom.value !== 100) {
+    style.width = `${zoom.value}%`
+    style.maxWidth = 'none'
+  }
+  if (rotation.value) {
+    style.transform = `rotate(${rotation.value}deg)`
+  }
+  return style
+})
 
 const currentMember = computed<OaAttachmentPreviewMember | null>(() => {
   if (!info.value || info.value.kind !== 'archive' || memberIndex.value == null) return null
@@ -74,6 +109,7 @@ async function loadPage(nextPage: number, nextMember?: number) {
   error.value = ''
   page.value = nextPage
   rotation.value = 0
+  zoom.value = 100
   if (nextMember !== undefined) memberIndex.value = nextMember
   revokeUrl()
   try {
@@ -98,6 +134,7 @@ async function loadInfo() {
   error.value = ''
   page.value = 1
   rotation.value = 0
+  zoom.value = 100
   memberIndex.value = null
   try {
     const res = await props.fetchInfo()
@@ -145,7 +182,7 @@ onBeforeUnmount(reset)
   <el-dialog
     :model-value="modelValue"
     :title="title"
-    width="min(880px, 95vw)"
+    width="min(1040px, 95vw)"
     destroy-on-close
     append-to-body
     @update:model-value="emit('update:modelValue', $event)"
@@ -190,6 +227,15 @@ onBeforeUnmount(reset)
               <span class="meta">第 {{ page }} / {{ totalPages }} 页</span>
               <el-button size="small" :disabled="page >= totalPages || pageLoading" @click="goPage(1)">下一页</el-button>
             </template>
+            <el-button size="small" :disabled="pageLoading || !imgUrl || zoom <= MIN_ZOOM" @click="adjustZoom(-ZOOM_STEP)">
+              缩小
+            </el-button>
+            <el-button size="small" :disabled="pageLoading || !imgUrl || zoom === 100" @click="resetZoom">
+              {{ zoom }}%
+            </el-button>
+            <el-button size="small" :disabled="pageLoading || !imgUrl || zoom >= MAX_ZOOM" @click="adjustZoom(ZOOM_STEP)">
+              放大
+            </el-button>
             <el-button size="small" :disabled="pageLoading || !imgUrl" @click="rotate">
               旋转 90°{{ rotation ? `（${rotation}°）` : '' }}
             </el-button>
@@ -201,12 +247,15 @@ onBeforeUnmount(reset)
               <el-button size="small" @click="loadPage(page, memberIndex ?? undefined)">重试</el-button>
             </template>
           </SiNotice>
-          <div v-else-if="imgUrl" class="stage-canvas">
+          <div v-else-if="imgUrl" class="stage-canvas" @wheel="onStageWheel">
             <img
               :src="imgUrl"
               :alt="title"
               class="stage-img"
-              :style="rotation ? { transform: `rotate(${rotation}deg)` } : undefined"
+              :class="zoom > 100 ? 'is-zoomed' : 'can-zoom'"
+              :style="imgStyle"
+              title="双击可快速放大或还原，按住 Ctrl 滚动鼠标滚轮可缩放"
+              @dblclick="toggleDoubleZoom"
             />
           </div>
         </div>
@@ -239,8 +288,10 @@ onBeforeUnmount(reset)
 .member-meta { font: var(--si-font-meta); color: var(--si-ink-3); font-variant-numeric: tabular-nums; }
 .preview-stage { display: grid; gap: 10px; align-content: start; }
 .pager { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 10px; font-variant-numeric: tabular-nums; }
-.stage-canvas { border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-surface-2); min-height: 360px; max-height: 60vh; overflow: auto; display: flex; align-items: center; justify-content: center; padding: 16px; }
-.stage-img { max-width: 100%; height: auto; display: block; margin: auto; border-radius: var(--si-radius-control); box-shadow: var(--si-shadow-1); background: var(--si-surface-1); transition: transform 0.15s ease; }
+.stage-canvas { border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-surface-2); min-height: 360px; max-height: 70vh; overflow: auto; display: flex; padding: 16px; }
+.stage-img { max-width: 100%; height: auto; display: block; margin: auto; border-radius: var(--si-radius-control); box-shadow: var(--si-shadow-1); background: var(--si-surface-1); transition: transform 0.15s ease; flex-shrink: 0; }
+.stage-img.can-zoom { cursor: zoom-in; }
+.stage-img.is-zoomed { cursor: zoom-out; }
 .preview-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
 @media (max-width: 720px) {
   .preview-layout.has-sidebar { grid-template-columns: 1fr; }
