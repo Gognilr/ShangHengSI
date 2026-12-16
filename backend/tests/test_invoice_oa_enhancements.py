@@ -764,3 +764,62 @@ def test_oa_webhook_sync_in_progress_and_cancel_releases_invoices(actor, db_sess
         assert res2["status"] == "done" and res2["code"] == "cancelled"
         assert db.scalar(select(InvoiceOAOrder).where(InvoiceOAOrder.flow_id == "5001")) is None
         assert len(db.scalars(select(InvoiceOrderLink)).all()) == 0
+
+
+def test_oa_toll_summary_sheet_multipage_auto_ignored(monkeypatch):
+    """票根网《收费公路通行费电子票据汇总单》及其跨页续页在 OA 识别路径下自动归为非发票辅助材料。"""
+    import pdfplumber
+    import pypdfium2
+    from app.invoice import recognize
+
+    assert recognize.is_certain_non_invoice(
+        "收费公路通行费电子票据汇总单购买方纳税人识别号税额税率价税合计通行费财政票据",
+        source="text",
+        has_qr=False,
+    ) is True
+
+    class _FakePage:
+        width = 595.0
+
+        def __init__(self, words):
+            self._words = words
+            self.chars = [{"text": ch} for w in words for ch in w["text"]]
+
+        def dedupe_chars(self):
+            return self
+
+        def extract_words(self, **kwargs):
+            return self._words
+
+    class _FakePdf:
+        def __init__(self, pages):
+            self.pages = pages
+
+        def close(self):
+            pass
+
+    class _FakePdfiumDoc:
+        def __init__(self, data):
+            pass
+
+        def close(self):
+            pass
+
+    p1 = _FakePage([
+        {"text": "收费公路通行费电子票据汇总单", "x0": 150, "top": 20, "x1": 450, "bottom": 36},
+        {"text": "购买方名称：示例单位", "x0": 40, "top": 60, "x1": 220, "bottom": 74},
+        {"text": "税额合计", "x0": 40, "top": 90, "x1": 120, "bottom": 104},
+        {"text": "价税合计（小写）120.00", "x0": 40, "top": 120, "x1": 240, "bottom": 134},
+    ])
+    p2 = _FakePage([
+        {"text": "续页明细记录", "x0": 40, "top": 20, "x1": 200, "bottom": 34},
+        {"text": "本汇总单仅供通行费电子发票与通行费财政电子票据归集对账使用", "x0": 40, "top": 60, "x1": 480, "bottom": 74},
+    ])
+    monkeypatch.setattr(pdfplumber, "open", lambda bio: _FakePdf([p1, p2]))
+    monkeypatch.setattr(pypdfium2, "PdfDocument", _FakePdfiumDoc)
+    monkeypatch.setattr(recognize, "_render", lambda doc, i, dpi: (None, 1.0))
+    monkeypatch.setattr(recognize.qr, "decode", lambda img, scale=1.0: [])
+
+    res = recognize.recognize("summary.pdf", "pdf", b"%PDF-1.4 fake", ocr_budget=0, source_id="oa")
+    assert res.invoices == []
+    assert res.failures == [(1, recognize.MSG_NON_INVOICE), (2, recognize.MSG_NON_INVOICE)]

@@ -50,11 +50,29 @@ _NON_INVOICE_TITLES = (
     "销货清单", "货物或应税劳务、服务清单", "收款收据", "往来结算票据",
     "酒店水单", "宾馆水单", "消费明细",
 )
+# 票根网等导出的通行费汇总单本身含“发票/税额/价税合计/财政”等栏目词，但绝非单张发票。
+_SUMMARY_SHEET_TITLES = (
+    "收费公路通行费电子票据汇总单",
+    "收费公路通行费增值税电子普通发票汇总单",
+    "通行费电子票据汇总单",
+    "通行费电子发票汇总单",
+)
+
+
+def _is_summary_sheet(body: str) -> bool:
+    if not body:
+        return False
+    compact = "".join(body.split())
+    return any(t in compact for t in _SUMMARY_SHEET_TITLES)
 
 
 def is_certain_non_invoice(body: str, *, source: str, has_qr: bool) -> bool:
     """高置信度非发票判定（仅用于 OA 同步自动过滤）：无二维码、无税务/财政票据特征，且有明确非票据证据。"""
-    if has_qr or not body:
+    if not body:
+        return False
+    if _is_summary_sheet(body):
+        return True
+    if has_qr:
         return False
     upper = body.upper()
     if "OFFICIALRECEIPT" in upper or "IMMIGRATION" in upper:
@@ -179,14 +197,14 @@ def _page_invoices(name: str, segs: list[Seg], qrs, width: float, source: str,
         rows = layout.build_rows(group)
         inv = layout.read_invoice(rows, source=source, low_conf=LOW_OCR_CONF)
         if not inv.number:
-            if layout.looks_like_invoice(rows):
+            body = "".join("".join(s.text.split()) for s in group) if source_id == "oa" and len(groups) == 1 else ""
+            if body and _is_summary_sheet(body):
+                res.failures.append((page, MSG_NON_INVOICE))
+            elif layout.looks_like_invoice(rows):
                 res.failures.append((page, MSG_NO_NUMBER))
             elif len(groups) == 1:
                 # OA 仅在无二维码、无税务发票特征且有明确非票据证据时记“自动忽略”；拿不准的一律留待核验。
-                certain = False
-                if source_id == "oa":
-                    body = "".join("".join(s.text.split()) for s in group)
-                    certain = is_certain_non_invoice(body, source=source, has_qr=bool(qrs))
+                certain = is_certain_non_invoice(body, source=source, has_qr=bool(qrs)) if body else False
                 res.failures.append((page, MSG_NON_INVOICE if certain else MSG_NOT_INVOICE))
             continue
         if not inv.kind and code is not None:
@@ -255,6 +273,7 @@ def _read_pdf(name: str, data: bytes, budget: int, source_id: str | None, *, con
             return FileResult(failures=[(None, MSG_TOO_MANY_PAGES)])
         res.page_count = n
         doc = pypdfium2.PdfDocument(data)
+        summary_sheet_pdf = False
         try:
             for i in range(n):
                 if continue_ocr is not None and not continue_ocr():
@@ -267,6 +286,8 @@ def _read_pdf(name: str, data: bytes, budget: int, source_id: str | None, *, con
                     res.failures.append((i + 1, MSG_PDF_BAD))
                     continue
                 if len(text) >= TEXT_PAGE_MIN_CHARS:
+                    if i == 0 and source_id == "oa" and _is_summary_sheet(text):
+                        summary_sheet_pdf = True
                     words = page.extract_words(keep_blank_chars=False, x_tolerance=2, y_tolerance=2)
                     segs = [Seg(w["text"], w["x0"], w["top"], w["x1"], w["bottom"]) for w in words]
                     qrs = []
@@ -291,6 +312,10 @@ def _read_pdf(name: str, data: bytes, budget: int, source_id: str | None, *, con
             doc.close()
     finally:
         pdf.close()
+    # 首页明确为通行费汇总单且整份 PDF 未提取到任何发票（也无 OCR 中断/受限）时，续页一并归为非发票辅助材料。
+    if (summary_sheet_pdf and not res.invoices and res.failures
+            and all(reason not in (MSG_OCR_FULL, MSG_OCR_DEFERRED, MSG_PDF_BAD) for _, reason in res.failures)):
+        res.failures = [(p, MSG_NON_INVOICE) for p, _ in res.failures]
     if not res.invoices and not res.failures:
         res.failures.append((None, MSG_NOT_INVOICE))
     return res
