@@ -18,7 +18,7 @@ import { LAW_STATUS, LAWSYNC_INTERVAL, LAW_IMPORT_STATUS, LAW_IMPORT_KIND, LAW_S
 import { formatDate, formatDateTime } from '@/utils/time'
 
 const auth = useAuthStore()
-const canLaws = computed(() => auth.can('content.laws'))
+const canView = computed(() => auth.can('content.laws', 'sys.lawsync'))
 const canSync = computed(() => auth.can('sys.lawsync'))
 const rows = ref<LawRow[]>([])
 const records = ref<LawImport[]>([])
@@ -127,13 +127,19 @@ async function load(silent = false) {
   loading.value = true
   if (!silent && !loaded.value) error.value = ''
   try {
-    if (canLaws.value) {
-      const [list, imports, settings] = await Promise.all([lawsApi.list(filter), lawsApi.imports(), lawsApi.settings()])
-      if (!active) return
+    const [list, imports, settings] = await Promise.all([
+      canView.value ? lawsApi.list(filter) : Promise.resolve(null),
+      canSync.value ? lawsApi.imports() : Promise.resolve(null),
+      canSync.value ? lawsApi.settings() : Promise.resolve(null),
+    ])
+    if (!active) return
+    if (list) {
       rows.value = list.items; total.value = list.total; counts.value = list.counts; readable.value = list.readable
-      records.value = imports.items; enabled.value = settings.refs_enabled; settingsLoaded.value = true; error.value = ''
-      if (detailOpen.value && detail.value?.status === 'parsing') await loadDetail(detail.value.id)
     }
+    if (imports) records.value = imports.items
+    if (settings) { enabled.value = settings.refs_enabled; settingsLoaded.value = true }
+    error.value = ''
+    if (canSync.value && detailOpen.value && detail.value?.status === 'parsing') await loadDetail(detail.value.id)
   } catch (e) { error.value = `未能刷新法规库，当前列表可能已过期：${err(e)}。请刷新后重试。` }
   finally {
     loading.value = false
@@ -217,7 +223,7 @@ function changeValue(key: string, value: unknown) {
   if (key === 'effective_on') return formatDate(String(value))
   return String(value)
 }
-// ---- 法规库自动更新（V31-U5F-06 18）：开关与频率用 sys.lawsync，确认变更用 content.laws ----
+// ---- 法规库自动更新与维护：统一由 sys.lawsync 控制 ----
 const sync = ref<LawsyncSettings | null>(null)
 const syncForm = reactive({ enabled: false, interval: 'monthly' as 'monthly' | 'weekly' })
 const syncError = ref('')
@@ -267,7 +273,7 @@ async function loadSync(silent = false) {
       await load(true)
       void auth.refresh().catch(() => {})
       // 同步成功直接打开差异，免得到下方时间线里找
-      if (!error.value && result.last_status?.ok && openImport.value?.kind === 'sync' && canLaws.value) void loadDetail(openImport.value.id)
+      if (!error.value && result.last_status?.ok && openImport.value?.kind === 'sync') void loadDetail(openImport.value.id)
     }
   } catch (e) {
     syncUnknown.value = true
@@ -285,7 +291,7 @@ async function changeSyncEnabled(value: string | number | boolean) {
   if (value) {
     // 开启后会访问外网，须明确确认；其余改动即保存
     try {
-      await ElMessageBox.confirm('开启后，系统会定期访问国家法律法规数据库（flk.npc.gov.cn 及其全文文件存储 flkoss.obs-bj2.cucloud.cn），只下载公开的法规目录与全文，请求中不含任何任务数据。同步结果需有“法规库”权限的管理员确认后才生效。网络出口须放行这两个域名。', '开启法规库自动更新', { type: 'warning', confirmButtonText: '确认开启', cancelButtonText: '取消' })
+      await ElMessageBox.confirm('开启后，系统会定期访问国家法律法规数据库（flk.npc.gov.cn 及其全文文件存储 flkoss.obs-bj2.cucloud.cn），只下载公开的法规目录与全文，请求中不含任何任务数据。同步结果需确认后才生效。网络出口须放行这两个域名。', '开启法规库自动更新', { type: 'warning', confirmButtonText: '确认开启', cancelButtonText: '取消' })
     } catch { syncForm.enabled = false; return }
   }
   syncSave.schedule(0)
@@ -302,7 +308,7 @@ async function runSync() {
   } catch (e) {
     if (e instanceof ApiError && e.code === 'LAWSYNC_RUNNING') { syncRunning.value = true; watchSync(); return }
     // 已有未处理的更新：刷新记录让“待处理”入口出现，不再只给一句提示
-    if (e instanceof ApiError && e.code === 'LAW_IMPORT_PENDING' && canLaws.value) { await load(true); if (openImport.value) void loadDetail(openImport.value.id) }
+    if (e instanceof ApiError && e.code === 'LAW_IMPORT_PENDING') { await load(true); if (openImport.value) void loadDetail(openImport.value.id) }
     else {
       syncError.value = err(e)
       if (!(e instanceof ApiError) || !e.status || e.status >= 500) syncUnknown.value = true
@@ -312,7 +318,7 @@ async function runSync() {
 onMounted(() => {
   void load()
   if (canSync.value) void loadSync()
-  timer = setInterval(() => { if (pending.value && !saving.value) void load(true) }, 3000)
+  timer = setInterval(() => { if (canSync.value && pending.value && !saving.value) void load(true) }, 3000)
 })
 onBeforeUnmount(() => { active = false; if (timer) clearInterval(timer); if (syncTimer) clearInterval(syncTimer) })
 </script>
@@ -321,7 +327,7 @@ onBeforeUnmount(() => { active = false; if (timer) clearInterval(timer); if (syn
   <div>
     <div class="panel setting-panel">
       <SiNotice v-if="error" :title="error" type="error" :closable="false" class="gap" />
-      <SettingSection v-if="canLaws" title="全文收录" description="按法规版本统计已入库正文，不含待确认批次。">
+      <SettingSection v-if="canView" title="全文收录" description="按法规版本统计已入库正文，不含待确认批次。">
         <div v-if="coverage.length" class="coverage">
           <div v-for="item in coverage" :key="item.label">
             <div class="scope"><span>{{ item.label }}可读</span><strong class="num">{{ item.found }} / {{ item.all }}</strong>
@@ -330,37 +336,36 @@ onBeforeUnmount(() => { active = false; if (timer) clearInterval(timer); if (syn
           </div>
         </div>
         <span v-else>{{ loaded ? '未取得收录统计，请刷新后重试。' : '正在读取收录统计…' }}</span>
-        <p class="scope-note">自动补全文只覆盖符合条件的现行有效版本。其他版本可手动导入官方全文。</p>
+        <p v-if="canSync" class="scope-note">自动补全文只覆盖符合条件的现行有效版本。其他版本可手动导入官方全文。</p>
       </SettingSection>
-      <SettingSection v-if="canSync" title="自动更新" description="定期从国家法律法规数据库拉取公开法规；变更经业务管理员确认后才生效。默认关闭。">
+      <SettingSection v-if="canSync" title="自动更新" description="定期从国家法律法规数据库拉取公开法规；变更确认后才生效。默认关闭。">
         <SiNotice v-if="syncError" :title="syncError" type="error" :closable="false" class="gap" />
         <el-form label-position="left" label-width="140px" @submit.prevent>
           <el-form-item label="自动更新"><el-switch v-model="syncForm.enabled" :disabled="!sync || syncBusy || syncUnknown" aria-label="法规库自动更新" @change="changeSyncEnabled" /></el-form-item>
           <el-form-item label="更新频率"><el-select v-model="syncForm.interval" :disabled="!sync || syncBusy || syncUnknown" aria-label="法规更新频率" @change="syncSave.schedule(0)"><el-option v-for="(label, value) in LAWSYNC_INTERVAL" :key="value" :value="value" :label="label" /></el-select><SaveState :status="syncSave.status.value" :message="syncSave.message.value" @retry="syncSave.retry()" /></el-form-item>
           <el-form-item label="上次运行">{{ formatDateTime(sync?.last_run_at) }}</el-form-item>
           <el-form-item label="运行结果"><span :class="{ bad: sync?.last_status && !sync.last_status.ok && !syncRunning }">{{ syncResult }}</span></el-form-item>
-          <el-form-item v-if="canLaws && openImport" label="待处理">
+          <el-form-item v-if="openImport" label="待处理">
             <span class="pend-line">{{ formatDateTime(openImport.created_at) }} · {{ LAW_IMPORT_KIND[openImport.kind] }} · {{ LAW_IMPORT_STATUS[openImport.status] }}</span>
             <el-button type="primary" @click="loadDetail(openImport.id)">{{ openImport.status === 'pending' ? '查看并确认' : '查看进度' }}</el-button>
           </el-form-item>
           <el-form-item label=" ">
-            <el-button :disabled="!sync?.enabled || syncBusy || syncUnknown || syncSave.status.value === 'saving' || !!openImport || (canLaws && (!loaded || !!error))" @click="runSync">{{ syncUnknown ? '状态待核实' : syncSubmitting ? '提交中' : queued ? '排队中' : syncRunning ? '同步中' : '立即同步一批' }}</el-button>
+            <el-button :disabled="!sync?.enabled || syncBusy || syncUnknown || syncSave.status.value === 'saving' || !!openImport || !loaded || !!error" @click="runSync">{{ syncUnknown ? '状态待核实' : syncSubmitting ? '提交中' : queued ? '排队中' : syncRunning ? '同步中' : '立即同步一批' }}</el-button>
             <p class="scope-note">每批更新目录，最多尝试补入 200 部全文。确认生效后可继续同步下一批；仍符合条件的失败项会轮转重试。</p>
             <p v-if="!sync?.enabled" class="hint">先开启自动更新才能同步。</p>
-            <p v-else-if="canLaws && openImport && !syncRunning" class="hint">上面的更新确认生效或放弃后才能再次同步。</p>
-            <p v-if="!canLaws" class="hint">变更需由有“法规库内容”权限的管理员确认。</p>
+            <p v-else-if="openImport && !syncRunning" class="hint">上面的更新确认生效或放弃后才能再次同步。</p>
           </el-form-item>
         </el-form>
       </SettingSection>
-      <SettingSection v-if="canLaws" title="审核时附带相关法条" description="审核时把检索到的法条原文一并发给模型。">
+      <SettingSection v-if="canSync" title="审核时附带相关法条" description="审核时把检索到的法条原文一并发给模型。">
         <el-switch :model-value="enabled" :disabled="saving || loading || !settingsLoaded" aria-label="审核时附带相关法条" @change="saveSetting" />
         <p class="hint">开启后每次审核约多 5 千个 token，默认关闭，评测确认效果后再开启。</p>
       </SettingSection>
-      <SettingSection v-if="canLaws" title="导入目录与全文" description="导入官方导出的法规目录与全文，预览差异后确认生效。">
+      <SettingSection v-if="canSync" title="导入目录与全文" description="导入官方导出的法规目录与全文，预览差异后确认生效。">
         <el-button :disabled="pending || saving" @click="openUpload('catalog')">导入目录</el-button><el-button :disabled="pending || saving" @click="openUpload('fulltext')">导入全文</el-button>
         <p v-if="pending" class="hint">有一项更新正在解析或等待确认，请处理后再导入。</p>
       </SettingSection>
-      <SettingSection v-if="canLaws" title="同步时间线" description="每次导入与自动同步一个节点；待确认的置顶，确认生效后才写入法规库。">
+      <SettingSection v-if="canSync" title="同步时间线" description="每次导入与自动同步一个节点；待确认的置顶，确认生效后才写入法规库。">
         <EmptyState v-if="!records.length" compact title="尚无导入或同步记录" />
         <ol v-else class="lawtl">
           <li v-for="r in timeline" :key="r.id" class="lawn" :class="{ pend: r.status === 'pending' }">
@@ -383,7 +388,7 @@ onBeforeUnmount(() => { active = false; if (timer) clearInterval(timer); if (syn
           </li>
         </ol>
       </SettingSection>
-      <SettingSection v-if="canLaws" v-loading="loading" title="法规列表" description="按标题、分类、时效性查找法规。" stacked>
+      <SettingSection v-if="canView" v-loading="loading" title="法规列表" description="按标题、分类、时效性查找法规。" stacked>
       <div class="counts">
         <span v-for="o in toOptions(LAW_STATUS)" :key="o.value">{{ o.label }} <b class="num">{{ counts[o.value] ?? 0 }}</b></span>
         <span>全库总数 <b class="num">{{ counts.total ?? '—' }}</b></span>
@@ -408,7 +413,7 @@ onBeforeUnmount(() => { active = false; if (timer) clearInterval(timer); if (syn
         <el-table-column label="全文" width="85"><template #default="{ row }">{{ row.has_fulltext ? '可阅读' : '仅目录' }}</template></el-table-column>
         <el-table-column label="替代法规" min-width="120"><template #default="{ row }">{{ row.replaced_by || '—' }}</template></el-table-column>
         <el-table-column label="来源" width="80"><template #default="{ row }">{{ LAW_SOURCE[row.source] }}</template></el-table-column>
-        <el-table-column label="操作" width="90" fixed="right"><template #default="{ row }"><el-button link type="primary" @click="editReplacement(row)">编辑替代</el-button></template></el-table-column>
+        <el-table-column v-if="canSync" label="操作" width="90" fixed="right"><template #default="{ row }"><el-button link type="primary" @click="editReplacement(row)">编辑替代</el-button></template></el-table-column>
       </el-table>
       <div class="pagination"><span>查询结果 {{ total }} 条 · 本页可读 {{ fulltextCount }} / {{ rows.length }}</span><el-pagination v-model:current-page="filter.page" :page-size="20" :total="total" layout="prev, pager, next" @current-change="load()" /></div>
     </SettingSection>
@@ -421,9 +426,9 @@ onBeforeUnmount(() => { active = false; if (timer) clearInterval(timer); if (syn
       </div>
       <div v-else-if="!articles.length">
         <p>本机仅有此版本的目录，尚无已确认生效的正文。</p>
-        <p class="hint">可导入同标题、同公布日期的官方全文 ZIP，再在同步时间线确认生效。已开启自动更新时，适用的现行法规也会分批补入。</p>
-        <el-button v-if="canLaws && !pending" @click="readerOpen = false; openUpload('fulltext')">导入法规全文</el-button>
-        <p v-if="pending" class="hint">有一项更新尚未处理，请先在同步时间线查看。</p>
+        <p v-if="canSync" class="hint">可导入同标题、同公布日期的官方全文 ZIP，再在同步时间线确认生效。已开启自动更新时，适用的现行法规也会分批补入。</p>
+        <el-button v-if="canSync && !pending" @click="readerOpen = false; openUpload('fulltext')">导入法规全文</el-button>
+        <p v-if="canSync && pending" class="hint">有一项更新尚未处理，请先在同步时间线查看。</p>
       </div>
       <template v-else>
         <div class="reader-tools">

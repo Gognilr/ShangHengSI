@@ -68,11 +68,10 @@ def admin_alerts(db: Session, perms: set[str]) -> list[dict]:
                            "数据保留已改为分层设置，新增的保留项暂为永久，请在设置 → 数据中确认"})
     if "sys.models" in perms:
         alerts += _cap_alerts(db)
-    if any(not p.startswith("use.") for p in perms):  # 会让全部审核被拦，任何管理者都应看到
+    if any(not p.startswith("use.") and p != "content.laws" for p in perms):  # 会让全部审核被拦，任何管理者都应看到
         alerts += _prompt_term_alerts(db)
     if "sys.lawsync" in perms:
         alerts += _lawsync_alerts(db)
-    if "content.laws" in perms:
         alerts += _law_import_alerts(db)
     return alerts
 

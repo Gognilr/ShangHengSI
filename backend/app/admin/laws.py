@@ -1,4 +1,4 @@
-"""法规库管理接口，仅业务管理员可用。"""
+"""法规库接口：浏览/阅读全文需 content.laws 或 sys.lawsync，导入、确认变更、开关与编辑替代需 sys.lawsync。"""
 import uuid
 from pathlib import PurePosixPath
 from typing import Literal
@@ -19,8 +19,9 @@ from app.security.permissions import require
 from app.security.errors import AppError, NotFoundError
 from app.security.sessions import client_ip
 
-_perm = require("content.laws")
-router = APIRouter(prefix='/admin', dependencies=[Depends(_perm)])
+_view = require("content.laws", "sys.lawsync")
+_manage = require("sys.lawsync")
+router = APIRouter(prefix='/admin')
 LawStatus = Literal['not_yet', 'valid', 'amended', 'repealed']
 
 
@@ -29,14 +30,14 @@ class LawSettings(BaseModel):
     refs_enabled: bool
 
 
-@router.get('/settings/laws')
+@router.get('/settings/laws', dependencies=[Depends(_manage)])
 def get_law_settings(db: Session = Depends(get_db)):
     from app.admin.settings_store import get_setting
     return {'refs_enabled':get_setting(db,'laws.refs_enabled')}
 
 
 @router.put('/settings/laws')
-def put_law_settings(body: LawSettings, request: Request, admin: User = Depends(_perm),
+def put_law_settings(body: LawSettings, request: Request, admin: User = Depends(_manage),
                      db: Session = Depends(get_db)):
     from app.admin.settings_store import set_setting
     set_setting(db,'laws.refs_enabled',body.refs_enabled,admin.id)
@@ -74,7 +75,7 @@ def record_audit(db, request, user, action, target, detail):
 
 @router.post('/law-imports', status_code=202)
 def upload_import(request: Request, kind: Literal['catalog', 'fulltext'] = Form(...), status: LawStatus | None = Form(None),
-                  files: list[UploadFile] = File(...), admin: User = Depends(_perm),
+                  files: list[UploadFile] = File(...), admin: User = Depends(_manage),
                   db: Session = Depends(get_db)):
     if kind == 'catalog' and status is None:
         raise AppError(422, 'LAW_IMPORT_STATUS', '请选择目录的时效性')
@@ -113,19 +114,19 @@ def upload_import(request: Request, kind: Literal['catalog', 'fulltext'] = Form(
     return {'id': row.id}
 
 
-@router.get('/law-imports')
+@router.get('/law-imports', dependencies=[Depends(_manage)])
 def list_imports(db: Session = Depends(get_db)):
     return {'items': [import_dict(row) for row in db.scalars(
         select(LawImport).order_by(LawImport.created_at.desc(), LawImport.id).limit(20))]}
 
 
-@router.get('/law-imports/{iid}')
+@router.get('/law-imports/{iid}', dependencies=[Depends(_manage)])
 def get_import(iid: uuid.UUID, db: Session = Depends(get_db)):
     return import_dict(imports.load(db, iid), detail=True)
 
 
 @router.post('/law-imports/{iid}/apply')
-def apply_import(iid: uuid.UUID, request: Request, admin: User = Depends(_perm),
+def apply_import(iid: uuid.UUID, request: Request, admin: User = Depends(_manage),
                  db: Session = Depends(get_db)):
     row = imports.apply(db, iid, admin.id)
     record_audit(db, request, admin, 'law_import_apply', iid,
@@ -135,7 +136,7 @@ def apply_import(iid: uuid.UUID, request: Request, admin: User = Depends(_perm),
 
 
 @router.post('/law-imports/{iid}/discard')
-def discard_import(iid: uuid.UUID, request: Request, admin: User = Depends(_perm),
+def discard_import(iid: uuid.UUID, request: Request, admin: User = Depends(_manage),
                    db: Session = Depends(get_db)):
     row = imports.discard(db, iid, admin.id)
     record_audit(db, request, admin, 'law_import_discard', iid, {'kind': row.kind})
@@ -143,7 +144,7 @@ def discard_import(iid: uuid.UUID, request: Request, admin: User = Depends(_perm
     return import_dict(row, detail=True)
 
 
-@router.get('/laws')
+@router.get('/laws', dependencies=[Depends(_view)])
 def list_laws(q: str = Query('', max_length=300), category: str = Query('', max_length=60),
               status: LawStatus | None = None, fulltext: Literal['available', 'missing'] | None = None,
               page: int = Query(1, ge=1),
@@ -174,7 +175,7 @@ def list_laws(q: str = Query('', max_length=300), category: str = Query('', max_
             'page': page, 'page_size': page_size, 'total': total, 'counts': counts, 'readable': readable}
 
 
-@router.get('/laws/{law_id}/fulltext')
+@router.get('/laws/{law_id}/fulltext', dependencies=[Depends(_view)])
 def law_fulltext(law_id: int, db: Session = Depends(get_db)):
     law = db.get(Law, law_id)
     if law is None:
@@ -190,7 +191,7 @@ class LawPatch(BaseModel):
 
 
 @router.patch('/laws/{law_id}')
-def patch_law(law_id: int, body: LawPatch, request: Request, admin: User = Depends(_perm),
+def patch_law(law_id: int, body: LawPatch, request: Request, admin: User = Depends(_manage),
               db: Session = Depends(get_db)):
     imports.lock(db)
     row = db.get(Law, law_id, with_for_update=True)

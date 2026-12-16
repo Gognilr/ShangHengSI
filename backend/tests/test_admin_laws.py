@@ -17,7 +17,7 @@ ROOT = '/api/v1/admin'
 
 @pytest.fixture
 def admin(make_user, login, env):
-    make_user('lawboss', role='biz_admin')
+    make_user('lawboss', role='sys_admin')
     return login('lawboss')
 
 
@@ -89,7 +89,7 @@ def test_t41_3_10_17_discard_and_alerts(admin, db_sessionmaker, make_user, login
     for role in ['biz_admin', 'admin', 'sys_admin', 'user']:
         make_user(role, role=role)
         codes = [x['code'] for x in login(role)[0].get('/api/v1/auth/me').json()['alerts']]
-        assert ('LAW_IMPORT_PENDING' in codes) == (role in ['biz_admin', 'admin'])
+        assert ('LAW_IMPORT_PENDING' in codes) == (role in ['sys_admin', 'admin'])
     assert action(admin, iid, 'discard').status_code == 200
     assert admin[0].get(f'{ROOT}/law-imports/{iid}').json()['status'] == 'discarded'
     with db_sessionmaker() as db:
@@ -115,16 +115,31 @@ def test_t41_11_stale_is_atomic(admin, db_sessionmaker, conflict):
         assert not list(db.scalars(select(Law).where(Law.source == 'import')))
 
 
-@pytest.mark.parametrize('role', ['user', 'sys_admin'])
-def test_t41_12_permissions(make_user, login, role):
-    make_user(role, role=role)
-    admin = login(role)
-    assert upload(admin).status_code == 403
-    c, token = admin
-    for path in ['/laws', '/law-imports', '/law-imports/'+str(uuid.uuid4())]:
+def test_t41_12_permissions(make_user, login, db_sessionmaker):
+    seed(db_sessionmaker)
+    make_user('user', role='user')
+    user_client = login('user')
+    assert upload(user_client).status_code == 403
+    c, token = user_client
+    for path in ['/laws', '/law-imports', '/law-imports/'+str(uuid.uuid4()), '/settings/laws']:
         assert c.get(ROOT+path).status_code == 403
-    assert action(admin, str(uuid.uuid4()), 'apply').status_code == 403
+    assert action(user_client, str(uuid.uuid4()), 'apply').status_code == 403
     assert c.patch(ROOT+'/laws/1', json={'replaced_by': '示例'}, headers={'X-CSRF-Token': token}).status_code == 403
+
+    # 仅有 content.laws（如普通查看角色/业务管理员）：可读法规列表与全文，不能导入、确认变更、改开关或编辑替代
+    make_user('biz_admin', role='biz_admin')
+    biz = login('biz_admin')
+    bc, btoken = biz
+    listed = bc.get(ROOT+'/laws')
+    assert listed.status_code == 200
+    law_id = listed.json()['items'][0]['id']
+    assert bc.get(f'{ROOT}/laws/{law_id}/fulltext').status_code == 200
+    assert upload(biz).status_code == 403
+    for path in ['/law-imports', '/law-imports/'+str(uuid.uuid4()), '/settings/laws']:
+        assert bc.get(ROOT+path).status_code == 403
+    assert bc.put(ROOT+'/settings/laws', json={'refs_enabled': True}, headers={'X-CSRF-Token': btoken}).status_code == 403
+    assert action(biz, str(uuid.uuid4()), 'apply').status_code == 403
+    assert bc.patch(f'{ROOT}/laws/{law_id}', json={'replaced_by': '示例'}, headers={'X-CSRF-Token': btoken}).status_code == 403
 
 
 def test_t41_16_patch_and_query(admin, db_sessionmaker):

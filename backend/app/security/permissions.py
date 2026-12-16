@@ -29,7 +29,7 @@ PERMISSIONS: list[tuple[str, str, str]] = [
     ("content.templates", "公司范本", "内容维护"),
     ("content.kb", "知识库（公共库）", "内容维护"),
     ("content.terms", "术语表", "内容维护"),
-    ("content.laws", "法规库（含确认同步变更）", "内容维护"),
+    ("content.laws", "法规库", "使用"),
     ("content.bid_categories", "标书分类", "内容维护"),
     ("content.invoice_audit", "企业发票风险审计", "内容维护"),
     ("redaction.names", "已记住的名称", "脱敏维护"),
@@ -38,7 +38,7 @@ PERMISSIONS: list[tuple[str, str, str]] = [
     ("sys.accounts", "账号与角色", "系统"),
     ("sys.models", "模型", "系统"),
     ("sys.data", "数据（备份、保留期、系统状态）", "系统"),
-    ("sys.lawsync", "法规同步开关", "系统"),
+    ("sys.lawsync", "法规同步更新", "系统"),
     ("sys.invoice_oa", "发票 OA 同步配置", "系统"),
     ("sys.ops", "服务器运维", "系统"),
 ]
