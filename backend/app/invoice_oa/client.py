@@ -206,16 +206,16 @@ class OAClient:
             raise OAError("binding" if bound else "unauthorized")
         return self._request("GET", path, query={**(query or {}), "token": self._tokens[bound]}, limit=limit)
 
-    def archive(self, archive_id, page):
+    def archive(self, archive_id, page, size=10):
         """文档查询使用绑定人员的只读凭据，不采集文档标题。"""
         if True not in self._tokens:
             raise OAError("binding")
-        if type(page) is not int or page < 1:
+        if type(page) is not int or page < 1 or type(size) is not int or size not in (10, 100):
             raise OAError("format")
         result = _json(self._request("POST", "/rest/docs/search", query={"token": self._tokens[True]},
-                                     body={"archiveID": _id(archive_id), "pageNo": page, "pageSize": 10}))
+                                     body={"archiveID": _id(archive_id), "pageNo": page, "pageSize": size}))
         if (not isinstance(result, dict) or str(result.get("pageNo")) != str(page)
-                or not isinstance(result.get("data"), list) or len(result["data"]) > 10
+                or not isinstance(result.get("data"), list) or len(result["data"]) > size
                 or not re.fullmatch(r"[0-9]{1,10}", str(result.get("total")))):
             raise OAError("format")
         affairs = []
@@ -228,7 +228,11 @@ class OAClient:
             if folder not in ("0", "false"):
                 raise OAError("format")
             affairs.append(_id(row.get("source_id")))
-        return tuple(dict.fromkeys(affairs)), page * 10 < int(result["total"])
+        total = int(result["total"])
+        if size == 100 and len(result["data"]) != min(size, max(0, total - (page - 1) * size)):
+            # 服务端静默限制页大小或返回残页时，不允许前推扫描边界。
+            raise OAError("archive_page")
+        return tuple(dict.fromkeys(affairs)), page * size < total
 
     def archive_binding(self, template_code, *, flow_id=None, affair_id=None):
         """历史单与目录条目只使用固定的两种入口，返回经交叉核对的三个文本 ID。"""

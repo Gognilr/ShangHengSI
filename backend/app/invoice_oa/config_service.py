@@ -6,11 +6,11 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
-from sqlalchemy import exists, select, text
+from sqlalchemy import delete, exists, select, text
 from sqlalchemy.orm import Session
 
 from app.audit import service as audit
-from app.db.models import InvoiceOAConnection, InvoiceOATemplate, InvoiceOAOrder, InvoiceSyncState
+from app.db.models import InvoiceArchiveItem, InvoiceOAConnection, InvoiceOATemplate, InvoiceOAOrder, InvoiceSyncState
 from app.invoice_oa import approval, mapper
 from app.invoice_oa.client import OAClient, OAError, validate_base_url
 from app.security import crypto
@@ -442,8 +442,10 @@ def _write_templates(db, old_rows: list[InvoiceOATemplate], matched: dict[UUID, 
             sync = db.get(InvoiceSyncState, t.id)
             if sync:
                 sync.paused = True
+                db.execute(delete(InvoiceArchiveItem).where(InvoiceArchiveItem.template_id == t.id))
+                sync.archive_scan = sync.next_drain_at = sync.last_backfill_at = None
                 sync.last_archive_at = sync.archive_page = sync.last_tracking_at = sync.tracking_cursor = None
-                sync.failures = [f for f in sync.failures if f.get("mode") not in ("archive", "tracking")]
+                sync.failures = [f for f in sync.failures if f.get("mode") not in ("archive", "tracking", "backfill", "drain")]
                 sync.next_retry_at = min((datetime.fromisoformat(f["retry_at"]) for f in sync.failures
                                           if f.get("retry_at")), default=None)
         t.field_map = _template_map(new, fields)

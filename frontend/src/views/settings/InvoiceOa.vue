@@ -1041,7 +1041,7 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
                         </li>
                       </ol>
                     </div>
-                    <p class="hint">两项留空关闭在途监控。修改后需恢复同步。约每 2 分钟查新单，每 5 分钟复查在途单。状态不明时保留预警，交人工核实。</p>
+                    <p class="hint">两项留空关闭在途监控。修改后需恢复同步。约每 2 分钟查新，每页 100 条并连续翻页。每 5 分钟复查在途单，状态不明时请人工核实。</p>
                     <p v-if="t.in_use" class="hint">已有同步记录，服务器、公司名与模板编号已锁定；可修改流程名称、字段或停用。</p>
                   </div>
                   <details class="adv-details">

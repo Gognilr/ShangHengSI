@@ -1,6 +1,6 @@
 """复用 jobs 队列；每次只排已授权且到期的模板，下一次轮询自然续跑有界切片。"""
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import exists, select, text
 
@@ -41,7 +41,32 @@ def handle(db, payload):
     if payload.get("mode") == "webhook":
         sync.sync_single_flow(db, tid, str(payload["flow_id"]), action=str(payload.get("action", "start")))
         return
-    sync.run_template(db, tid, kind=payload.get("mode", "auto"))
+    result = sync.run_template(db, tid, kind=payload.get("mode", "auto"))
+    mode = result["kind"]
+    if mode not in ("archive", "backfill", "drain") or result["status"] not in ("partial", "done"):
+        return
+    # 只有持久游标提交后才请求续跑。若进程中断或锁繁忙，原定时器仍能从数据库恢复。
+    if not db.scalar(text("SELECT pg_try_advisory_xact_lock(1936289908, 3904)")):
+        db.rollback()
+        return
+    template = db.get(InvoiceOATemplate, tid)
+    s = db.get(InvoiceSyncState, tid)
+    if not (template and template.enabled and s and not s.paused and s.history_start and state.live_allowed(db)):
+        db.rollback()
+        return
+    now = datetime.now(UTC)
+    for next_mode in ("archive", "drain"):
+        if next_mode == "drain" and result["code"] == "history_paced":
+            continue
+        if not sync._due(s, next_mode, now, template):
+            continue
+        statuses = ("queued",) if next_mode == mode else ("queued", "running")
+        if not db.scalar(select(exists().where(
+                Job.type == JOB, Job.status.in_(statuses), Job.payload["template_id"].astext == str(tid),
+                Job.payload["mode"].astext == next_mode))):
+            jobs.enqueue(db, JOB, {"template_id": str(tid), "mode": next_mode},
+                         run_after=now + timedelta(seconds=1 if next_mode == "archive" else 2))
+    db.commit()
 
 
 register_periodic("invoice_oa_due", enqueue_due, 30)

@@ -11,7 +11,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -21,7 +21,7 @@ from app.db.base import utcnow
 from app.db.jobs import STALE_AFTER
 from app.db.models import (
     InvoiceOAConnection, InvoiceOATemplate, InvoiceOAOrder, InvoiceOAAttachment,
-    InvoiceSource, InvoiceSyncState, InvoiceOrderLink, Job,
+    InvoiceArchiveItem, InvoiceSource, InvoiceSyncState, InvoiceOrderLink, Job,
 )
 from app.invoice_oa import approval, config_service
 from app.invoice_oa.approval import live_allowed
@@ -30,7 +30,7 @@ from app.security.errors import AppError, NotFoundError
 
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 _RESOLVED_ATT = ("recognized", "ignored", "manual_ignored")
-_MODES = ("history", "incremental", "unpaid", "paid", "archive", "tracking")
+_MODES = ("history", "incremental", "unpaid", "paid", "archive", "tracking", "backfill", "drain")
 _PREVIEW_LOCK = threading.Lock()
 _PREVIEW_CACHE_LOCK = threading.Lock()
 _PREVIEW_CACHE: OrderedDict[str, tuple[float, str, str, bytes]] = OrderedDict()
@@ -281,6 +281,7 @@ def _issues(state):
 def admin_view(db: Session) -> dict:
     from app.invoice_folder.service import company_coverages
     from app.invoice_oa.sync import is_archived
+    from app.invoice_oa.archive_scan import metrics
 
     db.execute(text("SELECT pg_advisory_xact_lock_shared(1936289908, 3902)"))
     rows = _rows(db)
@@ -289,10 +290,12 @@ def admin_view(db: Session) -> dict:
     today = now.astimezone(_SHANGHAI).date()
     counts = _open_attachment_counts(db, ids)
     totals, tasks = _metrics(db, ids, now)
+    backlog = metrics(db, ids)
     items = []
     for template, conn, state in rows:
         orders, invoices = totals.get(template.id, (0, 0))
         progress = _cursor(state)
+        scan = (state.archive_scan or {}) if state else {}
         unresolved = counts.get(template.id, 0)
         items.append({
             **_window_facts(progress),
@@ -318,6 +321,11 @@ def admin_view(db: Session) -> dict:
             "covered_to": state.covered_to if state else None,
             "monitored": bool((template.field_map or {}).get("archive_id")),
             "last_archive_at": state.last_archive_at if state else None,
+            "last_backfill_at": state.last_backfill_at if state else None,
+            "archive_progress": {
+                "next_page": scan.get("next"), "read": scan.get("read", 0), "added": scan.get("added", 0),
+                **backlog.get(template.id, {"waiting": 0, "attachments": 0, "retry": 0}),
+            },
             "last_tracking_at": state.last_tracking_at if state else None,
             "last_success_at": state.last_success_at if state else None,
             "next_retry_at": state.next_retry_at if state else None,
@@ -415,6 +423,12 @@ def retry_now(db: Session, template_id: UUID, user_id: UUID) -> dict:
             updated.append({**f, "retry_at": now.isoformat()})
     st.failures = updated
     st.next_retry_at = now if updated else None
+    if (template.field_map or {}).get("archive_id"):
+        retries = db.execute(update(InvoiceArchiveItem).where(
+            InvoiceArchiveItem.template_id == template_id, InvoiceArchiveItem.attempts > 0,
+            InvoiceArchiveItem.due_at > now).values(due_at=now))
+        if retries.rowcount:
+            st.next_drain_at = now
     tid = str(template_id)
     for mode in oa_sync.due_modes(st, now, template):
         active = db.scalar(select(Job.id).where(

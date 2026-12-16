@@ -35,7 +35,7 @@ const editRevision = ref('')
 const drawerOpen = ref(false)
 const drawerTemplate = ref<SyncTemplate | null>(null)
 
-const modes = { archive: '预归档查新', tracking: '在途复查', history: '历史补齐', incremental: '日常检查', paid: '已支付复查', unpaid: '待支付复查' }
+const modes = { drain: '表单与附件读取', backfill: '目录补扫', archive: '预归档查新', tracking: '在途复查', history: '历史补齐', incremental: '日常检查', paid: '已支付复查', unpaid: '待支付复查' }
 const phases = { running: '进行中', queued: '排队中', stale: '心跳超时，待核对' }
 const issueLabels: Record<SyncIssueReason, string> = {
   authorization: 'OA 授权或连接地址未放行，已自动暂停，请核对服务器连接后恢复',
@@ -296,6 +296,9 @@ function status(t: SyncTemplate) {
   if (!data.value?.live_allowed) return '未开启'
   if (t.paused) return '已暂停'
   if (data.value.blocked_reason && !t.tasks?.length) return '请核对配置'
+  if (t.monitored && t.archive_progress?.retry) return '在途记录待重试'
+  if (t.monitored && t.archive_progress?.next_page) return '目录查新未完成'
+  if (t.monitored && (t.archive_progress?.waiting || t.archive_progress?.attachments)) return '在途记录待处理'
   if (t.archived) return '历史已归档完成'
   if (t.tasks?.length) return t.tasks.map(task => modes[task.mode] + phases[task.status]).join(' · ')
   if (t.issues?.length) return '同步受阻 · 等待重试'
@@ -305,6 +308,9 @@ function status(t: SyncTemplate) {
 }
 
 function badgeTone(t: SyncTemplate) {
+  if (t.monitored && t.archive_progress?.retry) return 'warn'
+  if (t.monitored && (t.archive_progress?.next_page || t.archive_progress?.waiting || t.archive_progress?.attachments))
+    return t.paused || !t.enabled || !data.value?.live_allowed ? 'neutral' : 'brand'
   if (t.issues?.length || t.unresolved_attachments > 0 || t.tasks?.some(j => j.status === 'stale')) return 'warn'
   if (t.archived || (t.covered_to && data.value?.today && t.covered_to >= data.value.today && !t.paused && data.value.live_allowed && t.enabled)) return 'ok'
   if (!readError.value && !t.paused && data.value?.live_allowed && t.enabled) return 'brand'
@@ -489,6 +495,17 @@ function companyProgress(g: CompanyGroup) {
               </div>
             </dl>
 
+            <div v-if="t.monitored && t.archive_progress" class="archive-summary">
+              <strong>在途监控</strong>
+              <span>待核对流程 {{ t.archive_progress.waiting }} 条</span>
+              <span>附件未读完 {{ t.archive_progress.attachments }} 单</span>
+              <SiBadge v-if="t.archive_progress.retry" tone="warn">其中 {{ t.archive_progress.retry }} 条待重试</SiBadge>
+              <el-button v-if="t.archive_progress.retry && !t.paused && t.enabled && data.live_allowed && !t.issues?.length"
+                text size="small" :disabled="!!writing || reading || !!readError" @click="retryNow(t)">立即重试</el-button>
+              <span v-if="t.archive_progress.next_page">待查第 {{ t.archive_progress.next_page }} 页</span>
+              <span class="meta">最近完成目录查新 {{ t.last_archive_at ? formatDateTimeMinute(t.last_archive_at) : '尚未完成' }}</span>
+            </div>
+
             <!-- 故障提醒：说清原因 + 立即重试 -->
             <SiNotice v-for="issue in t.issues" :key="issue.mode" type="error"
               :title="`${modes[issue.mode]}受阻${issue.attempts && issue.attempts > 1 ? `（已尝试 ${issue.attempts} 次）` : ''}`"
@@ -520,7 +537,11 @@ function companyProgress(g: CompanyGroup) {
               </template>
               <p class="meta">
                 <template v-if="t.monitored">
-                  预归档查新 {{ t.last_archive_at ? formatDateTimeMinute(t.last_archive_at) : '尚未完成' }} ·
+                  <template v-if="t.archive_progress && (t.last_archive_at || t.archive_progress.next_page)">
+                    {{ t.archive_progress.next_page ? '本轮' : '上轮' }}目录读取 {{ t.archive_progress.read }} 条 ·
+                    新登记 {{ t.archive_progress.added }} 条 · 每页最多 100 条<br>
+                  </template>
+                  最近补扫 {{ t.last_backfill_at ? formatDateTimeMinute(t.last_backfill_at) : '尚未执行' }} ·
                   在途复查 {{ t.last_tracking_at ? formatDateTimeMinute(t.last_tracking_at) : '尚未完成' }}<br>
                 </template>
                 上次窗口成功：{{ formatDateTimeMinute(t.last_success_at) }} · 历史图片识别时段：{{ t.ocr_start_hour != null && t.ocr_end_hour != null ? `${t.ocr_start_hour} 时至 ${t.ocr_end_hour} 时` : '不限时段' }}
@@ -624,6 +645,7 @@ function companyProgress(g: CompanyGroup) {
 .metrics dd { margin: 4px 0 0; font: var(--si-font-body); color: var(--si-ink-1); overflow-wrap: anywhere; }
 @container (max-width: 780px) { .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @container (max-width: 460px) { .metrics { grid-template-columns: 1fr; } }
+.archive-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; font: var(--si-font-body); }
 .scan-detail { padding: 10px 12px; border-radius: var(--si-radius-control); background: var(--si-card-2); display: grid; gap: 4px; }
 .policy-form { padding: 12px; border-radius: var(--si-radius-control); background: var(--si-card-2); border: 1px solid var(--si-hair); }
 .policy-actions { display: flex; gap: 8px; margin-top: 8px; }

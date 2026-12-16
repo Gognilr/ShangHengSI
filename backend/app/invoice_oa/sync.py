@@ -5,15 +5,15 @@ import uuid
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import or_, select, text
+from sqlalchemy import func, or_, select, text
 
 from app.db.models import (
     InvoiceOAConnection, InvoiceOATemplate, InvoiceOAOrder, InvoiceOAAttachment,
-    InvoiceOrderLink, InvoiceSource, InvoiceSyncState,
+    InvoiceOrderLink, InvoiceSource, InvoiceSyncState, InvoiceArchiveItem,
 )
 from app.audit import service as audit
 from app.invoice_folder.service import refresh_oa_order, withdraw_oa_order
-from app.invoice_oa import approval, mapper, state
+from app.invoice_oa import approval, archive_scan, mapper, state
 from app.invoice_oa.attachments import AttachmentRetry, process_attachment
 from app.invoice_oa.client import OAClient, OAError
 from app.invoice_oa.config_service import controlled_base, template_rules
@@ -21,8 +21,8 @@ from app.security import crypto
 from app.security.errors import AppError, NotFoundError
 
 _ZONE = ZoneInfo("Asia/Shanghai")
-_MODES = ("history", "incremental", "unpaid", "paid", "archive", "tracking")
-_INTERVAL = {"archive": timedelta(minutes=2), "tracking": timedelta(minutes=5),
+_MODES = ("history", "incremental", "unpaid", "paid", "archive", "tracking", "backfill", "drain")
+_INTERVAL = {"backfill": timedelta(minutes=15), "archive": timedelta(minutes=2), "tracking": timedelta(minutes=5),
              "incremental": timedelta(minutes=5), "unpaid": timedelta(minutes=30), "paid": timedelta(days=1)}
 WINDOW_DAYS = 7
 FLOWS_PER_JOB = 8
@@ -107,11 +107,11 @@ def _front(s):
 
 
 def _due(s, mode, now, template=None):
-    if mode in ("archive", "tracking"):
+    if mode in ("archive", "tracking", "backfill", "drain"):
         config = template.field_map if template else None
         if not config or not config.get("archive_id") or not config.get("oa_template_id"):
             return False
-        if mode == "archive" and s.history_end and s.history_end < now.astimezone(_ZONE).date():
+        if mode in ("archive", "backfill") and s.history_end and s.history_end < now.astimezone(_ZONE).date():
             return False
     for failure in s.failures or ():
         if isinstance(failure, dict) and failure.get("mode") == mode:
@@ -122,6 +122,12 @@ def _due(s, mode, now, template=None):
                 return False  # 无法解释旧游标时不冒进；管理页可见异常。
     today = now.astimezone(_ZONE).date()
     target = _target_end(s, today)
+    if mode == "drain":
+        return s.next_drain_at is not None and s.next_drain_at <= now and s.history_start <= today
+    if mode == "archive" and (s.archive_scan or {}).get("next"):
+        return s.history_start <= today
+    if mode == "backfill" and (not s.last_archive_at or (s.archive_scan or {}).get("next")):
+        return False
     if mode == "history":
         return s.history_start <= target and (_front(s) is None or _front(s) < target)
     if mode == "incremental" and s.history_end is not None and s.history_end < today:
@@ -137,7 +143,7 @@ def due_modes(s, now, template=None):
     # 首轮先历史；其后把较短的支付/增量轮次插在历史窗口之间，避免多年回溯饿死今日任务。
     choices = ("history", "incremental", "unpaid", "paid") if _front(s) is None else (
         "incremental", "unpaid", "paid", "history")
-    return tuple(mode for mode in ("archive", "tracking", *choices) if _due(s, mode, now, template))
+    return tuple(mode for mode in ("archive", "drain", "tracking", "backfill", *choices) if _due(s, mode, now, template))
 
 
 def due_kind(s, now, template=None):
@@ -247,7 +253,7 @@ def _apply_order(db, client, template, flow_id, budget, allow_ocr, *, recheck=Fa
         # 已核实的流程标识先保留。下载失败或等候 OCR 时，下次可脱离目录继续。
         try:
             with db.begin_nested():
-                return _apply_files(db, client, row, form, budget, allow_ocr)
+                return _apply_files(db, client, row, form, budget, allow_ocr, queued=True)
         except (AttachmentRetry, OAError) as exc:
             if exc.code in _BLOCKING:
                 raise
@@ -255,7 +261,7 @@ def _apply_order(db, client, template, flow_id, budget, allow_ocr, *, recheck=Fa
     return _apply_files(db, client, row, form, budget, allow_ocr)
 
 
-def _apply_files(db, client, row, form, budget, allow_ocr):
+def _apply_files(db, client, row, form, budget, allow_ocr, *, queued=False):
     flow_id = row.flow_id
     prior = set(db.scalars(select(InvoiceOAAttachment.file_id).where(InvoiceOAAttachment.order_id == row.id)))
     matched = mapper.match_attachments(client.attachments(flow_id), flow_id, form.attachment_ref) if form.attachment_ref else ()
@@ -276,7 +282,17 @@ def _apply_files(db, client, row, form, budget, allow_ocr):
             if not budget[0]:
                 return "more"
             budget[0] -= 1
-            status = process_attachment(db, client, row, ref, allow_ocr=allow_ocr)
+            if queued:
+                # 单份失败仅回滚这一份。避免最后一份反复失败时整批重复下载。
+                try:
+                    with db.begin_nested():
+                        status = process_attachment(db, client, row, ref, allow_ocr=allow_ocr)
+                except (AttachmentRetry, OAError) as exc:
+                    if exc.code in _BLOCKING:
+                        raise
+                    return "pending"
+            else:
+                status = process_attachment(db, client, row, ref, allow_ocr=allow_ocr)
         review |= status in ("partial", "unrecognized")
     refresh_oa_order(db, row)
     return "review" if review else "ok"
@@ -417,7 +433,7 @@ def _collect(db, client, t, flow, affair, status, budget, checked, now, s):
     if status == 5:
         if order:
             _withdraw(db, client, order)
-        return False
+        return "ok"
     if order and (order.flow_state == 5 or (order.flow_state == 0 and status == 3)):
         raise OAError("flow_review")
     outcome = _apply_order(db, client, t, flow, budget, state.ocr_allowed(s, now),
@@ -426,37 +442,57 @@ def _collect(db, client, t, flow, affair, status, budget, checked, now, s):
         order = db.scalar(select(InvoiceOAOrder).where(InvoiceOAOrder.template_id == t.id,
                                                       InvoiceOAOrder.flow_id == flow))
     order.attachment_pending = outcome in ("more", "pending")
-    return _check_conflicts(db, client, t, order, checked) or order.attachment_pending
+    conflict = _check_conflicts(db, client, t, order, checked)
+    if order.attachment_pending:
+        return outcome
+    return "review" if conflict else "ok"
 
 
-def _archive(db, client, t, s, now):
-    # 每次都看首页，另轮转一页，避免只凭首条或目录顺序判断增量。
-    config = t.field_map
-    affairs, more = client.archive(config["archive_id"], 1)
-    page = s.archive_page or 2
-    if more:
-        extra, more = client.archive(config["archive_id"], page)
-        affairs = tuple(dict.fromkeys((*affairs, *extra)))
-    s.archive_page = page + 1 if more else 2
-    known = set(db.scalars(select(InvoiceOAOrder.affair_id).where(
-        InvoiceOAOrder.template_id == t.id, InvoiceOAOrder.affair_id.in_(affairs))))
-    review, budget, checked = False, [DOWNLOADS_PER_JOB], set()
-    for affair in affairs:
-        if affair in known:
-            continue
+def _drain(db, client, t, s, now):
+    """每条异常单独退避。附件用完额度只让出本批，下一批凭流程 ID 继续。"""
+    item = InvoiceArchiveItem
+    pending = (item.template_id == t.id, item.due_at.is_not(None))
+    batch = db.scalars(select(item).where(*pending, item.due_at <= now)
+                       .order_by(item.priority, item.due_at, item.affair_id).limit(FLOWS_PER_JOB)).all()
+    budget, checked = [DOWNLOADS_PER_JOB], set()
+    for entry in batch:
+        if not budget[0]:
+            break
         try:
+            flow = entry.flow_id or client.summary_id(entry.affair_id, t.field_map["oa_template_id"])
+            # 先保留已核实的流程 ID，详情暂不可读时也能脱离目录重试。
+            entry.flow_id = flow
             with db.begin_nested():
-                flow = client.summary_id(affair, config["oa_template_id"])
                 status = client.flow_state(flow)
-                # 已结束的历史流程由原分窗处理，不在查新任务重复拉取。
-                if status == 3:
-                    review |= _collect(db, client, t, flow, affair, status, budget, checked, now, s)
+                # 从未收录的历史办结单仍由 FromFinish 负责。
+                if status == 3 or db.scalar(select(InvoiceOAOrder.id).where(
+                        InvoiceOAOrder.template_id == t.id, InvoiceOAOrder.flow_id == flow,
+                        or_(InvoiceOAOrder.attachment_pending, InvoiceOAOrder.flow_state == 3))):
+                    outcome = _collect(db, client, t, flow, entry.affair_id, status, budget, checked, now, s)
+                    if outcome == "more":
+                        entry.due_at = now
+                        continue
+                    if outcome != "ok":
+                        _retry_item(entry, now)
+                        continue
+                entry.due_at = entry.flow_id = None
+                entry.attempts = 0
         except (OAError, mapper.MappingError, AttachmentRetry) as exc:
             if exc.code in _BLOCKING:
                 raise
-            review = True
-    s.last_archive_at = now
-    return _result("partial" if review else "done", "archive_review" if review else "archive_checked", "archive")
+            _retry_item(entry, now)
+    db.flush()
+    s.next_drain_at = db.scalar(select(func.min(item.due_at)).where(*pending))
+    more = s.next_drain_at is not None and s.next_drain_at <= now
+    # 首轮历史存量可能很大。整批仅命中深页旧单时交回定时器，避免连续打满 OA。
+    paced = batch and all(entry.priority > 1 for entry in batch) and budget[0] == DOWNLOADS_PER_JOB
+    code = "history_paced" if paced else "archive_more" if more else "archive_processed"
+    return _result("partial" if more else "done", code, "drain")
+
+
+def _retry_item(entry, now):
+    entry.attempts = min(entry.attempts + 1, 10)
+    entry.due_at = now + timedelta(seconds=min(3600, 60 * 2 ** (entry.attempts - 1)))
 
 
 def _tracking(db, client, t, s, now):
@@ -475,7 +511,15 @@ def _tracking(db, client, t, s, now):
                 status = client.flow_state(order.flow_id)
                 if status == 3 and not order.attachment_pending:
                     continue
-                review |= _collect(db, client, t, order.flow_id, order.affair_id, status, budget, checked, now, s)
+                # 附件重试由持久队列调度，避免绕开单项退避。旧版遗留待办仍可由复查接续。
+                queued = db.get(InvoiceArchiveItem, (t.id, order.affair_id)) if order.affair_id else None
+                if status != 5 and queued and queued.due_at is not None and order.attachment_pending:
+                    continue
+                outcome = _collect(db, client, t, order.flow_id, order.affair_id, status, budget, checked, now, s)
+                if status == 5 and queued:
+                    queued.due_at = queued.flow_id = None
+                    queued.attempts = 0
+                review |= outcome != "ok"
         except (OAError, mapper.MappingError, AttachmentRetry) as exc:
             if exc.code in _BLOCKING:
                 raise
@@ -554,7 +598,13 @@ def run_template(db, template_id, *, now=None, client_factory=None, kind="auto")
             with factory(base, allow_http=base.startswith("http://")) as raw:
                 client = _ReadSession(raw, c, password)
                 if mode == "archive":
-                    result = _archive(db, client, t, s, now)
+                    complete = archive_scan.scan(db, client, t, s, now)
+                    result = _result("done" if complete else "partial", "archive_checked" if complete else "archive_more", mode)
+                elif mode == "backfill":
+                    archive_scan.backfill(db, client, t, s, now)
+                    result = _result("done", "backfill_checked", mode)
+                elif mode == "drain":
+                    result = _drain(db, client, t, s, now)
                 elif mode == "tracking":
                     result = _tracking(db, client, t, s, now)
                 elif mode in ("history", "incremental"):
