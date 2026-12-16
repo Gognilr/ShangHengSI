@@ -2,58 +2,109 @@
 import SiBadge from '@/components/ui/SiBadge.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { accountDirectoryApi, adminRolesApi, adminUsersApi, type AccountCompany, type RoleRow, type UserPatchBody, type UserRow } from '@/api/admin'
 import AccountDirectory from '@/components/settings/AccountDirectory.vue'
+import EmptyState from '@/components/EmptyState.vue'
+import RowMore from '@/components/RowMore.vue'
 import { ApiError } from '@/api/http'
 import { useAuthStore } from '@/stores/auth'
 import { userStatusLabel } from '@/utils/labels'
-import { formatDateTime } from '@/utils/time'
-import { Plus } from '@lucide/vue'
-import EmptyState from '@/components/EmptyState.vue'
-import RowMore from '@/components/RowMore.vue'
-import SiRowCard from '@/components/ui/SiRowCard.vue'
+import { formatDateTime, formatDateTimeMinute } from '@/utils/time'
+import { ArrowLeft, Plus, Search } from '@lucide/vue'
 
+type Scope = { companyId: string; departmentId?: string }
+type Filters = Scope & { query: string; pending: boolean }
+type Drawer = '' | 'detail' | 'create' | 'edit' | 'assign'
 const auth = useAuthStore()
 const items = ref<UserRow[]>([])
 const companies = ref<AccountCompany[]>([])
-const directoryOpen = ref(false)
+const roles = ref<RoleRow[]>([])
+const activeTab = ref('people')
 const canAssign = computed(() => companies.value.some(c => c.enabled && c.departments.some(d => d.enabled)))
 const query = ref('')
+const searchInput = ref<{ focus: () => void }>()
+const pageRef = ref<HTMLElement>()
 const companyFilter = ref('')
 const deptFilter = ref('')
 const pendingOnly = ref(false)
 const pending = computed(() => items.value.filter(row => !row.organization).length)
-const departments = computed(() => companies.value.find(c => c.id === companyFilter.value)?.departments ?? [])
+const companyInScope = computed(() => companies.value.find(c => c.id === companyFilter.value))
+const departments = computed(() => companyInScope.value?.departments ?? [])
+const departmentInScope = computed(() => departments.value.find(d => d.id === deptFilter.value))
+const matchesScope = (row: UserRow) => pendingOnly.value ? !row.organization :
+  (!companyFilter.value || row.organization?.company_id === companyFilter.value) &&
+  (!deptFilter.value || row.organization?.department_id === deptFilter.value)
 const visible = computed(() => {
   const q = query.value.trim().toLowerCase()
-  return items.value.filter(row =>
-    (!q || row.display_name.toLowerCase().includes(q) || row.username.toLowerCase().includes(q)) &&
-    (!pendingOnly.value || !row.organization) &&
-    (!companyFilter.value || row.organization?.company_id === companyFilter.value) &&
-    (!deptFilter.value || row.organization?.department_id === deptFilter.value))
+  return items.value.filter(row => matchesScope(row) &&
+    (!q || row.display_name.toLowerCase().includes(q) || row.username.toLowerCase().includes(q)))
 })
-function resetFilters(onlyUnassigned = false) {
+const moved = ref<{ name: string; action: string; label: string; scope: Scope } | null>(null)
+const directoryReturn = ref<Filters | null>(null)
+
+function clearFilters() {
   query.value = companyFilter.value = deptFilter.value = ''
-  pendingOnly.value = onlyUnassigned
+  pendingOnly.value = false
 }
-function filterByOrganization(target: { companyId: string; departmentId?: string }) {
+
+function setScope(target: Scope) {
   query.value = ''
   pendingOnly.value = false
   companyFilter.value = target.companyId
   deptFilter.value = target.departmentId ?? ''
 }
+
+function viewMembers(target: Scope) {
+  directoryReturn.value = { companyId: companyFilter.value, departmentId: deptFilter.value, query: query.value, pending: pendingOnly.value }
+  moved.value = null
+  setScope(target)
+  activeTab.value = 'people'
+  void nextTick(() => searchInput.value?.focus())
+}
+
+function returnToDirectory() {
+  activeTab.value = 'directory'
+  void nextTick(() => pageRef.value?.querySelector<HTMLElement>('#tab-directory')?.focus())
+}
+
+watch(activeTab, (tab) => {
+  if (tab !== 'directory') return
+  moved.value = null
+  const restore = directoryReturn.value
+  if (!restore) return
+  setScope(restore)
+  normalizeScope()
+  query.value = restore.query
+  pendingOnly.value = restore.pending
+  directoryReturn.value = null
+})
+
 function assignmentLabel(row: UserRow) {
   const org = row.organization
-  return org ? `${org.company_name} / ${org.department_name}${org.enabled ? '' : '（已停用）'}` : '待分配'
+  return org ? org.company_name + ' / ' + org.department_name + (org.enabled ? '' : '（已停用）') : '待分配'
 }
 const loading = ref(false)
 const loaded = ref(false)
 const error = ref('')
-const roles = ref<RoleRow[]>([])
-const roleName = (id: number) => roles.value.find(r => r.id === id)?.name ?? '已删除的角色'
-const isAdminRole = (id: number) => { const b = roles.value.find(r => r.id === id)?.builtin; return b === 'sys_admin' || b === 'biz_admin' }
+const rolesById = computed(() => new Map(roles.value.map(role => [role.id, role])))
+const roleName = (id: number) => rolesById.value.get(id)?.name ?? '已删除的角色'
+function prominentRole(ids: number[]) {
+  // 多角色只收起次要标签；现有管理角色不能在列表中被普通角色遮住。
+  const first = ids.find(id => rolesById.value.get(id)?.builtin === 'sys_admin') ??
+    ids.find(id => rolesById.value.get(id)?.builtin === 'biz_admin') ?? ids[0]
+  return first === undefined ? '' : roleName(first)
+}
 const defaultRole = computed(() => roles.value.find(r => r.builtin === 'user')?.id)
+
+function normalizeScope() {
+  if (companyFilter.value && !companyInScope.value) {
+    companyFilter.value = ''
+    deptFilter.value = ''
+  } else if (deptFilter.value && !departmentInScope.value) {
+    deptFilter.value = ''
+  }
+}
 
 async function load() {
   loading.value = true
@@ -63,16 +114,9 @@ async function load() {
     companies.value = directory
     items.value = users.items
     roles.value = roleList.items
-    // 若当前筛选的公司或部门已被删除，自动清空失效筛选
-    const activeCompany = directory.find(c => c.id === companyFilter.value)
-    if (companyFilter.value && !activeCompany) {
-      companyFilter.value = ''
-      deptFilter.value = ''
-    } else if (deptFilter.value && !activeCompany?.departments.some(d => d.id === deptFilter.value)) {
-      deptFilter.value = ''
-    }
+    normalizeScope()
   } catch (e) {
-    error.value = e instanceof ApiError ? `加载失败：${e.message}` : '加载失败，请刷新页面'
+    error.value = e instanceof ApiError ? '加载失败：' + e.message : '加载失败，请重新加载'
   } finally {
     loading.value = false
     loaded.value = true
@@ -81,26 +125,41 @@ async function load() {
 onMounted(load)
 
 const isSelf = (row: UserRow) => row.id === auth.user?.id
-
 function errText(e: unknown, fallback: string): string {
   return e instanceof ApiError ? e.message : fallback
 }
 
-// ---- 新增 / 编辑 ----
 const formRef = ref<FormInstance>()
-const dialog = ref<'' | 'create' | 'edit'>('')
+const drawer = ref<Drawer>('')
+const drawerOpen = ref(false)
 const editing = ref<UserRow | null>(null)
 const submitting = ref(false)
-const form = reactive({ username: '', display_name: '', password: '', role_ids: [] as number[], company: '', department: '' })
+const form = reactive({ username: '', display_name: '', password: '', company: '', department: '', role_ids: [] as number[] })
 const chosenCompany = computed(() => companies.value.find(c => c.id === form.company))
 const chosenDepartment = computed(() => chosenCompany.value?.departments.find(d => d.id === form.department))
 const editingOrg = computed(() => editing.value?.organization)
-const requiresOrg = computed(() => dialog.value === 'create' || !!editingOrg.value || !!form.company)
+const requiresOrg = computed(() => drawer.value === 'create' || drawer.value === 'assign' || !!editingOrg.value || !!form.company)
 const changedOrg = computed(() => (editingOrg.value?.department_id ?? '') !== form.department ||
   (editingOrg.value?.company_id ?? '') !== form.company)
+const formError = ref('')
+const conflict = ref(false)
+const prefilled = ref(false)
+let drawerTrigger: HTMLElement | null = null
+const drawerTitle = computed(() => {
+  if (drawer.value === 'create') return '新增账号'
+  const title = drawer.value === 'detail' ? '账号详情' : drawer.value === 'assign' ? '分配归属' : '编辑账号'
+  return editing.value ? title + ' · ' + editing.value.display_name : title
+})
+const freshRow = computed(() => items.value.find(row => row.id === editing.value?.id))
+
+function organizationChanged() {
+  prefilled.value = false
+  if (!conflict.value) formError.value = ''
+}
 function companyChanged() {
   form.department = ''
   formRef.value?.clearValidate('department')
+  organizationChanged()
 }
 function validateDepartment(_rule: unknown, value: string, callback: (e?: Error) => void) {
   if (requiresOrg.value && !value) return callback(new Error('请选择所属部门'))
@@ -133,59 +192,108 @@ const rules: FormRules = {
   role_ids: [{ type: 'array', required: true, min: 1, message: '至少选一个角色', trigger: 'change' }],
 }
 
-function openCreate() {
-  Object.assign(form, { username: '', display_name: '', password: '', company: '', department: '', role_ids: defaultRole.value ? [defaultRole.value] : [] })
-  editing.value = null
-  dialog.value = 'create'
-  formRef.value?.clearValidate()
+function openDrawer(mode: Exclude<Drawer, ''>) {
+  if (!drawerOpen.value) {
+    drawerTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  }
+  formError.value = ''
+  conflict.value = false
+  moved.value = null
+  drawer.value = mode
+  drawerOpen.value = true
+  void nextTick(() => formRef.value?.clearValidate())
 }
 
-function openEdit(row: UserRow) {
+function openCreate() {
+  const company = !pendingOnly.value && companyInScope.value?.enabled ? companyInScope.value : undefined
+  const department = company && departmentInScope.value?.enabled ? departmentInScope.value : undefined
+  Object.assign(form, { username: '', display_name: '', password: '', company: company?.id ?? '',
+    department: department?.id ?? '', role_ids: defaultRole.value ? [defaultRole.value] : [] })
+  prefilled.value = !!company
+  editing.value = null
+  openDrawer('create')
+}
+
+function openUser(row: UserRow, mode: 'detail' | 'edit' | 'assign') {
   Object.assign(form, { username: row.username, display_name: row.display_name, password: '', role_ids: [...row.role_ids],
     company: row.organization?.company_id ?? '', department: row.organization?.department_id ?? '' })
+  prefilled.value = false
   editing.value = row
-  dialog.value = 'edit'
-  formRef.value?.clearValidate()
+  openDrawer(mode)
+}
+
+function onDrawerClosed() {
+  form.password = ''
+  drawer.value = ''
+  editing.value = null
+  if (drawerTrigger?.isConnected) drawerTrigger.focus()
+  else searchInput.value?.focus()
+  drawerTrigger = null
+}
+
+function resumeAfterConflict() {
+  if (error.value || !freshRow.value || !editing.value) return
+  // 只重设归属的并发比较基线；其他字段保留打开时的基线，未改字段仍不发送。
+  editing.value = { ...editing.value, organization: freshRow.value.organization }
+  conflict.value = false
+  formError.value = ''
+  formRef.value?.clearValidate(['company', 'department'])
+}
+
+function movedNotice(row: UserRow, transfer: boolean) {
+  const org = row.organization
+  if (!org || matchesScope(row)) return
+  moved.value = { name: row.display_name, action: transfer ? '已调至' : '已分配至', label: assignmentLabel(row),
+    scope: { companyId: org.company_id, departmentId: org.department_id } }
+}
+
+function goToDestination() {
+  if (moved.value) setScope(moved.value.scope)
+  moved.value = null
+  void nextTick(() => searchInput.value?.focus())
 }
 
 async function submit() {
-  if (submitting.value || !formRef.value || !(await formRef.value.validate().catch(() => false))) return
+  if (submitting.value || conflict.value || !formRef.value) return
   submitting.value = true
+  formError.value = ''
   try {
-    if (dialog.value === 'create') {
+    if (!await formRef.value.validate().catch(() => false)) {
+      formRef.value.$el?.querySelector('.is-error input')?.focus()
+      return
+    }
+    const choice = { company_id: form.company, department_id: form.department }
+    if (drawer.value === 'create') {
       await adminUsersApi.create({
-        organization: { company_id: form.company, department_id: form.department },
-        username: form.username.trim(),
-        display_name: form.display_name.trim(),
-        password: form.password,
-        role_ids: form.role_ids,
+        organization: choice, username: form.username.trim(), display_name: form.display_name.trim(),
+        password: form.password, role_ids: form.role_ids,
       })
-      resetFilters()
       ElMessage.success('账号已创建，首次登录须修改密码')
-    } else if (editing.value) {
+    } else if (editing.value && (drawer.value === 'edit' || drawer.value === 'assign')) {
       const row = editing.value
       const body: UserPatchBody = {}
-      if (changedOrg.value) {
-        body.organization = {
-          company_id: form.company, department_id: form.department,
-          previous_department_id: row.organization?.department_id ?? null,
-        }
+      if (changedOrg.value) body.organization = { ...choice, previous_department_id: row.organization?.department_id ?? null }
+      if (drawer.value === 'edit') {
+        if (form.display_name.trim() !== row.display_name) body.display_name = form.display_name.trim()
+        const roleIds = [...form.role_ids].sort((a, b) => a - b)
+        if (!isSelf(row) && roleIds.join() !== [...row.role_ids].sort((a, b) => a - b).join()) body.role_ids = roleIds
       }
-      if (form.display_name.trim() !== row.display_name) body.display_name = form.display_name.trim()
-      const sorted = [...form.role_ids].sort((a, b) => a - b)
-      if (!isSelf(row) && sorted.join() !== [...row.role_ids].sort((a, b) => a - b).join()) body.role_ids = sorted
-      if (Object.keys(body).length) await adminUsersApi.update(row.id, body)
-      ElMessage.success('已保存')
+      if (Object.keys(body).length) {
+        const updated = await adminUsersApi.update(row.id, body)
+        if (body.organization) movedNotice(updated, !!row.organization)
+        ElMessage.success(body.organization && !body.role_ids ? '归属已保存，原角色和权限不变' : '账号已保存')
+      }
     }
-    dialog.value = ''
     await load()
-    if (!pending.value) pendingOnly.value = false
+    drawerOpen.value = false
   } catch (e) {
     if (e instanceof ApiError && ['ORG_CHANGED', 'ORG_DISABLED', 'ORG_MISMATCH'].includes(e.code)) {
-      dialog.value = ''
+      conflict.value = e.code === 'ORG_CHANGED'
+      formError.value = conflict.value ? '别人已修改该账号的归属。请核对最新归属，再继续保存。' : e.message
       await load()
+    } else {
+      formError.value = errText(e, '保存失败，请稍后重试')
     }
-    ElMessage.error(errText(e, '保存失败，请稍后重试'))
   } finally {
     submitting.value = false
   }
@@ -256,102 +364,254 @@ async function submitReset() {
   }
 }
 
-const dialogTitle = computed(() => (dialog.value === 'create' ? '新增账号' : '编辑账号'))
 </script>
 
 <template>
-  <div class="settings-page users-page">
-    <div class="head-row">
-      <div><h2>账号</h2><p class="aux">{{ items.length }} 个账号 · 管理员也看不到他人的任务内容</p></div>
-      <div class="head-actions">
-        <el-button :disabled="!loaded || loading || !!error" @click="directoryOpen = true">公司与部门</el-button>
-        <el-button type="primary" :disabled="loading || !!error || !canAssign" @click="openCreate"><template #icon><Plus :size="16" :stroke-width="1.75" /></template>新增账号</el-button>
+  <div ref="pageRef" class="settings-page users-page">
+    <header class="head-row">
+      <div>
+        <h2>账号</h2>
+        <p class="lede">管理人员账号与组织归属。管理员也看不到他人的任务内容。</p>
       </div>
-    </div>
-    <AccountDirectory v-model="directoryOpen" :companies="companies" :refresh="load" :error="error" @filter="filterByOrganization" />
-    <div v-if="error">
-      <SiNotice type="error" :closable="false" :title="error" class="gap" />
-      <el-button @click="load">重新加载</el-button>
-    </div>
-    <div v-else-if="loaded" class="tools">
-      <p v-if="!canAssign" class="setup">请先在“公司与部门”中添加或启用公司和部门，再新增账号。</p>
-      <div class="filters">
-        <el-input v-model="query" clearable aria-label="搜索账号" placeholder="搜索显示名或用户名" />
-        <el-select v-model="companyFilter" filterable clearable aria-label="筛选公司" placeholder="全部公司" @change="deptFilter = ''; pendingOnly = false">
-          <el-option v-for="c in companies" :key="c.id" :value="c.id" :label="c.name + (c.enabled ? '' : '（已停用）')" />
-        </el-select>
-        <el-select v-model="deptFilter" filterable clearable aria-label="筛选部门" placeholder="全部部门" :disabled="!companyFilter">
-          <el-option v-for="d in departments" :key="d.id" :value="d.id" :label="d.name + (d.enabled ? '' : '（已停用）')" />
-        </el-select>
-        <el-button :aria-pressed="pendingOnly" :plain="pendingOnly" :type="pendingOnly ? 'primary' : 'default'" :disabled="!pending && !pendingOnly" @click="resetFilters(!pendingOnly)">待分配 {{ pending }} 人</el-button>
-      </div>
-    </div>
-    <div v-if="!loaded" class="skel si-wait" aria-busy="true"><i v-for="n in 4" :key="n" /></div>
-    <div v-else-if="!error && !visible.length" class="no-match">
-      <EmptyState compact :title="items.length ? '没有符合条件的账号' : '暂无账号'" />
-      <el-button v-if="items.length" @click="resetFilters()">清空筛选</el-button>
-    </div>
-    <div v-else-if="!error" v-loading="loading" class="rows">
-      <SiRowCard v-for="row in visible" :key="row.id" class="urow" :class="{ off: row.status !== 'active' }">
-        <template #icon><span class="avatar" aria-hidden="true">{{ Array.from(row.display_name)[0] ?? '?' }}</span></template>
-        <template #title>{{ row.display_name }}<SiBadge v-for="id in row.role_ids" :key="id" :tone="isAdminRole(id) ? 'ai' : 'neutral'">{{ roleName(id) }}</SiBadge></template>
-        <template #sub><span :title="row.username + ' · ' + assignmentLabel(row)">{{ row.username }} · {{ assignmentLabel(row) }}</span></template>
-        <template #data>
-          <span class="login"><span class="num">最近登录 {{ formatDateTime(row.last_login_at) }}</span><span class="aux num">{{ row.last_login_ip ?? '' }}<b v-if="row.online" class="online">在线 {{ row.online }} 处</b></span></span>
-        </template>
-        <template #status><SiBadge :tone="row.status === 'active' ? 'ok' : 'neutral'" dot>{{ userStatusLabel(row.status) }}</SiBadge></template>
-        <template #actions>
-          <el-button size="small" @click="openEdit(row)">编辑账号</el-button>
-          <RowMore>
-            <el-dropdown-item @click="openReset(row)">重置密码</el-dropdown-item>
-            <el-dropdown-item v-if="row.online" @click="forceLogout(row)">强制下线</el-dropdown-item>
-            <el-dropdown-item v-if="!isSelf(row)" :class="{ 'danger-item': row.status === 'active' }" @click="toggleStatus(row)">{{ row.status === 'active' ? '停用' : '启用' }}</el-dropdown-item>
-          </RowMore>
-        </template>
-      </SiRowCard>
+      <el-button v-if="activeTab === 'people'" type="primary" :disabled="loading || !!error || !canAssign" @click="openCreate">
+        <template #icon><Plus :size="16" :stroke-width="1.75" /></template>新增账号
+      </el-button>
+    </header>
+
+    <div v-if="error" class="load-error">
+      <SiNotice type="error" :title="error"><template #actions><el-button size="small" @click="load">重新加载</el-button></template></SiNotice>
     </div>
 
-    <el-dialog :model-value="dialog !== ''" :title="dialogTitle" width="540px" :close-on-click-modal="false" @close="dialog = ''">
-      <el-form ref="formRef" :model="form" :rules="rules" label-width="140px" @submit.prevent="submit">
-        <el-form-item label="用户名" prop="username">
-          <el-input v-model="form.username" :disabled="dialog === 'edit'" maxlength="50" autocomplete="off" />
-        </el-form-item>
-        <el-form-item label="显示名" prop="display_name">
-          <el-input v-model="form.display_name" maxlength="50" show-word-limit autocomplete="off" />
-        </el-form-item>
-        <el-form-item label="所属公司" prop="company" :required="requiresOrg">
-          <el-select v-model="form.company" filterable :clearable="dialog === 'edit' && !editingOrg" value-on-clear="" placeholder="选择公司" @change="companyChanged">
-            <el-option v-for="c in companies" :key="c.id" :label="c.name + (c.enabled ? '' : '（已停用）')" :value="c.id" :disabled="!c.enabled" />
-          </el-select>
-        </el-form-item>
-        <el-form-item label="所属部门" prop="department" :required="requiresOrg">
-          <el-select v-model="form.department" filterable :disabled="!chosenCompany?.enabled" :placeholder="!chosenCompany ? '请先选择公司' : '搜索或选择部门'">
-            <el-option v-for="d in chosenCompany?.departments" :key="d.id" :label="d.name + (d.enabled ? '' : '（已停用）')" :value="d.id" :disabled="!d.enabled" />
-          </el-select>
-        </el-form-item>
-        <p v-if="chosenCompany?.enabled && !chosenCompany.departments.some(d => d.enabled)" class="org-note">该公司没有可选部门，请先到“公司与部门”添加或启用部门。</p>
-        <p v-else-if="editing && changedOrg && chosenCompany && chosenDepartment" class="org-note" aria-live="polite">
-          归属：{{ assignmentLabel(editing) }} → {{ chosenCompany.name }} / {{ chosenDepartment.name }}。调岗不会自动改动角色。
-        </p>
-        <p v-else-if="editing && !editingOrg" class="org-note">待分配。仅修改其他资料时，可暂不填写归属。</p>
-        <el-form-item v-if="dialog === 'create'" label="初始密码" prop="password">
-          <el-input v-model="form.password" type="password" show-password autocomplete="new-password" placeholder="至少 8 位，含字母和数字" />
-        </el-form-item>
-        <el-form-item label="角色" prop="role_ids">
-          <el-checkbox-group v-model="form.role_ids" :disabled="dialog === 'edit' && editing !== null && isSelf(editing)">
-            <el-checkbox v-for="r in roles" :key="r.id" :value="r.id">{{ r.name }}</el-checkbox>
-          </el-checkbox-group>
-        </el-form-item>
-        <div class="hint">可兼多个角色，权限取并集；各角色有哪些权限在“设置 → 角色”中调整。<template v-if="dialog === 'edit' && editing !== null && isSelf(editing)">不能修改自己的角色。</template></div>
-        <div v-if="dialog === 'create'" class="hint">新账号首次登录时须先修改密码。</div>
-      </el-form>
-      <template #footer>
-        <el-button @click="dialog = ''">取消</el-button>
-        <el-button type="primary" :loading="submitting" @click="submit">确定</el-button>
+    <el-tabs v-model="activeTab" class="account-tabs">
+      <el-tab-pane label="人员账号" name="people">
+        <div v-if="!loaded" class="skel si-wait" aria-busy="true" aria-label="正在读取账号"><i v-for="n in 4" :key="n" /></div>
+        <template v-else-if="!error">
+          <SiNotice v-if="!canAssign" class="setup-note" title="请先在“公司与部门”中添加或启用公司和部门，再新增账号。">
+            <template #actions><el-button link type="primary" @click="returnToDirectory">去公司与部门</el-button></template>
+          </SiNotice>
+
+          <div class="filters" role="group" aria-label="筛选人员账号">
+            <el-input ref="searchInput" v-model="query" clearable aria-label="搜索账号" placeholder="搜姓名或用户名">
+              <template #prefix><Search :size="16" :stroke-width="1.75" aria-hidden="true" /></template>
+            </el-input>
+            <el-select v-model="companyFilter" filterable clearable :disabled="pendingOnly" aria-label="筛选公司"
+              placeholder="全部公司" value-on-clear="" @change="deptFilter = ''">
+              <el-option v-for="c in companies" :key="c.id" :value="c.id" :label="c.name + (c.enabled ? '' : '（已停用）')" />
+            </el-select>
+            <el-select v-model="deptFilter" filterable clearable aria-label="筛选部门" placeholder="全部部门"
+              value-on-clear="" :disabled="pendingOnly || !companyFilter">
+              <el-option v-for="d in departments" :key="d.id" :value="d.id" :label="d.name + (d.enabled ? '' : '（已停用）')" />
+            </el-select>
+            <el-button class="pending-toggle" :class="{ 'is-selected': pendingOnly }" :aria-pressed="pendingOnly"
+              :aria-label="'待分配 ' + pending + ' 人'" @click="pendingOnly = !pendingOnly">
+              待分配 <span class="filter-count" aria-hidden="true">{{ pending }}</span>
+            </el-button>
+          </div>
+
+          <div class="list-meta">
+            <span role="status">{{ visible.length }} 个账号<span v-if="visible.length !== items.length"> · 共 {{ items.length }} 个</span>
+              <span v-if="pendingOnly && (companyFilter || deptFilter)"> · 待分配不按公司或部门筛选</span>
+            </span>
+            <el-button v-if="directoryReturn" link type="primary" @click="returnToDirectory">
+              <template #icon><ArrowLeft :size="16" :stroke-width="1.75" /></template>返回名录
+            </el-button>
+          </div>
+
+          <SiNotice v-if="moved" class="setup-note" :title="moved.name + ' ' + moved.action + ' ' + moved.label" closable @close="moved = null">
+            <template #actions><el-button link type="primary" @click="goToDestination">查看该部门</el-button></template>
+          </SiNotice>
+
+          <div v-if="!visible.length" class="no-match">
+            <EmptyState compact :title="pendingOnly && !pending ? '已全部分配' : items.length ? '没有符合条件的账号' : '暂无账号'" />
+            <el-button v-if="pendingOnly && !pending" @click="pendingOnly = false">查看全部账号</el-button>
+            <el-button v-else-if="items.length" @click="clearFilters">清空筛选</el-button>
+          </div>
+
+          <div v-else v-loading="loading" class="user-list" role="table" aria-label="人员账号">
+            <div role="row" class="row-head">
+              <span role="columnheader">人员 / 账号</span>
+              <span role="columnheader">公司 / 部门</span>
+              <span role="columnheader" class="role-column">角色</span>
+              <span role="columnheader" class="login-column">最近登录</span>
+              <span role="columnheader">账号状态</span>
+              <span role="columnheader" class="actions-column">操作</span>
+            </div>
+
+            <div v-for="row in visible" :key="row.id" role="row" class="urow" :class="{ off: row.status !== 'active' }">
+              <div role="rowheader" class="identity-cell">
+                <span class="avatar" aria-hidden="true">{{ Array.from(row.display_name)[0] ?? '?' }}</span>
+                <div class="identity-text">
+                  <button type="button" class="person-name" :aria-label="'查看账号详情：' + row.display_name" @click="openUser(row, 'detail')">{{ row.display_name }}</button>
+                  <span class="username">{{ row.username }}</span>
+                </div>
+              </div>
+              <div role="cell" class="organization-cell">
+                <template v-if="row.organization">
+                  <span class="company-name">{{ row.organization.company_name }}</span>
+                  <strong>{{ row.organization.department_name }}</strong>
+                  <span v-if="!row.organization.enabled" class="org-state">归属已停用</span>
+                </template>
+                <SiBadge v-else tone="warn">待分配</SiBadge>
+              </div>
+              <div role="cell" class="role-column row-roles">
+                <span class="compact-role-label">角色：</span>
+                <SiBadge v-if="row.role_ids.length" class="role-badge">{{ prominentRole(row.role_ids) }}</SiBadge>
+                <SiBadge v-if="row.role_ids.length > 1" :aria-label="'另有 ' + (row.role_ids.length - 1) + ' 个角色'">+{{ row.role_ids.length - 1 }}</SiBadge>
+                <span v-if="!row.role_ids.length" class="username">无</span>
+              </div>
+              <div role="cell" class="login-column">
+                <span class="login-time">{{ row.last_login_at ? formatDateTimeMinute(row.last_login_at) : '未记录' }}</span>
+              </div>
+              <div role="cell" class="status-cell">
+                <SiBadge :tone="row.status === 'active' ? 'ok' : 'neutral'" dot>{{ userStatusLabel(row.status) }}</SiBadge>
+              </div>
+              <div role="cell" class="actions-column row-actions">
+                <el-button v-if="row.organization" link type="primary" @click="openUser(row, 'edit')">编辑账号</el-button>
+                <el-button v-else link type="primary" :disabled="!canAssign" @click="openUser(row, 'assign')">分配归属</el-button>
+                <RowMore>
+                  <el-dropdown-item v-if="!row.organization" @click="openUser(row, 'edit')">编辑账号</el-dropdown-item>
+                  <el-dropdown-item @click="openReset(row)">重置密码</el-dropdown-item>
+                  <el-dropdown-item v-if="row.online" @click="forceLogout(row)">强制下线</el-dropdown-item>
+                  <el-dropdown-item v-if="!isSelf(row)" divided :class="{ 'danger-item': row.status === 'active' }" @click="toggleStatus(row)">{{ row.status === 'active' ? '停用账号' : '启用账号' }}</el-dropdown-item>
+                </RowMore>
+              </div>
+            </div>
+          </div>
+        </template>
+      </el-tab-pane>
+      <el-tab-pane label="公司与部门" name="directory">
+        <div v-if="!loaded" class="skel si-wait" aria-busy="true" aria-label="正在读取名录"><i v-for="n in 3" :key="n" /></div>
+        <AccountDirectory v-else :companies="companies" :refresh="load" v-show="!error" @filter="viewMembers" />
+      </el-tab-pane>
+    </el-tabs>
+
+    <el-drawer v-model="drawerOpen" :title="drawerTitle" size="min(560px, 100vw)" append-to-body destroy-on-close
+      class="account-drawer" :close-on-click-modal="false" :show-close="!submitting" :close-on-press-escape="!submitting" @closed="onDrawerClosed">
+      <template v-if="drawer === 'detail' && editing">
+        <div class="drawer-content">
+          <section class="drawer-section">
+            <h3>基本信息</h3>
+            <dl class="values">
+              <div><dt>显示名</dt><dd>{{ editing.display_name }}</dd></div>
+              <div><dt>用户名</dt><dd>{{ editing.username }}</dd></div>
+              <div><dt>账号状态</dt><dd><SiBadge :tone="editing.status === 'active' ? 'ok' : 'neutral'" dot>{{ userStatusLabel(editing.status) }}</SiBadge></dd></div>
+            </dl>
+          </section>
+          <section class="drawer-section">
+            <h3>组织归属</h3>
+            <p v-if="!editingOrg" class="drawer-hint">待分配，不影响账号登录或已有权限。</p>
+            <dl v-else class="values">
+              <div><dt>所属公司</dt><dd>{{ editingOrg.company_name }}</dd></div>
+              <div><dt>所属部门</dt><dd>{{ editingOrg.department_name }}</dd></div>
+            </dl>
+            <p v-if="editingOrg && !editingOrg.enabled" class="org-note">归属已停用，不等于账号已停用。</p>
+          </section>
+          <section class="drawer-section">
+            <h3>角色权限</h3>
+            <div class="detail-roles">
+              <SiBadge v-for="id in editing.role_ids" :key="id" class="role-badge">{{ roleName(id) }}</SiBadge>
+              <span v-if="!editing.role_ids.length">无</span>
+            </div>
+          </section>
+        </div>
       </template>
-    </el-dialog>
 
-    <el-dialog :model-value="resetTarget !== null" title="重置密码" width="480px" :close-on-click-modal="false" @close="resetTarget = null">
+      <el-form v-else ref="formRef" :model="form" :rules="rules" :disabled="submitting" label-position="top"
+        class="drawer-content" @submit.prevent="submit" scroll-to-error>
+        <section v-if="drawer !== 'assign'" class="drawer-section">
+          <h3>基本信息</h3>
+          <div class="form-columns">
+            <el-form-item label="显示名" prop="display_name">
+              <el-input v-model="form.display_name" maxlength="50" autocomplete="off" />
+            </el-form-item>
+            <el-form-item :label="drawer === 'edit' ? '用户名（只读）' : '用户名'" prop="username" :required="drawer === 'create'">
+              <el-input v-model="form.username" :readonly="drawer === 'edit'" maxlength="50" autocomplete="off" />
+            </el-form-item>
+          </div>
+          <template v-if="drawer === 'create'">
+            <el-form-item label="初始密码" prop="password">
+              <el-input v-model="form.password" type="password" show-password autocomplete="new-password" placeholder="至少 8 位，含字母和数字" />
+            </el-form-item>
+            <p class="drawer-hint">首次登录时须先修改密码。</p>
+          </template>
+        </section>
+        <p v-else-if="editing" class="account-reference">用户名：{{ editing.username }}</p>
+
+        <section class="drawer-section">
+          <h3>组织归属</h3>
+          <div class="form-columns">
+            <el-form-item label="所属公司" prop="company" :required="requiresOrg">
+              <el-select v-model="form.company" filterable :clearable="drawer === 'edit' && !editingOrg" value-on-clear=""
+                placeholder="选择公司" @change="companyChanged">
+                <el-option v-for="c in companies" :key="c.id" :label="c.name + (c.enabled ? '' : '（已停用）')" :value="c.id" :disabled="!c.enabled" />
+              </el-select>
+            </el-form-item>
+            <el-form-item label="所属部门" prop="department" :required="requiresOrg">
+              <el-select v-model="form.department" filterable :disabled="!chosenCompany?.enabled"
+                :placeholder="!chosenCompany ? '请先选择公司' : '搜索或选择部门'" @change="organizationChanged">
+                <el-option v-for="d in chosenCompany?.departments" :key="d.id" :label="d.name + (d.enabled ? '' : '（已停用）')" :value="d.id" :disabled="!d.enabled" />
+              </el-select>
+            </el-form-item>
+          </div>
+          <p v-if="editing && changedOrg && chosenCompany && chosenDepartment" class="org-note" aria-live="polite">
+            {{ assignmentLabel(editing) }} → {{ chosenCompany.name }} / {{ chosenDepartment.name }}。仅变更组织归属，不会自动改角色。
+          </p>
+          <p v-if="chosenCompany?.enabled && !chosenCompany.departments.some(d => d.enabled)" class="org-note">该公司没有可分配的部门。请到「公司与部门」添加或启用部门。</p>
+          <p v-else-if="prefilled" class="drawer-hint">已按当前筛选预填，可以修改。</p>
+          <p v-else-if="editingOrg && !editingOrg.enabled && !changedOrg" class="org-note">当前归属已停用，原归属可保留。如需重新分配，请选择启用的公司和部门。</p>
+          <p v-else-if="drawer === 'edit' && !editingOrg && !changedOrg" class="drawer-hint">待分配。只修改其他资料时，可以暂不填写归属。</p>
+          <p v-else-if="drawer === 'assign' && !chosenDepartment" class="drawer-hint">只补录归属，角色与权限保持不变。</p>
+        </section>
+
+        <section v-if="drawer !== 'assign'" class="drawer-section">
+          <h3>角色权限</h3>
+          <el-form-item label="角色" prop="role_ids">
+            <el-checkbox-group v-model="form.role_ids" class="role-options" :disabled="editing !== null && isSelf(editing)">
+              <el-checkbox v-for="r in roles" :key="r.id" :value="r.id">{{ r.name }}</el-checkbox>
+            </el-checkbox-group>
+          </el-form-item>
+          <p class="drawer-hint">可选多个角色，权限取并集。在「设置 → 角色」中查看各角色的权限。<span v-if="editing && isSelf(editing)">不能修改自己的角色。</span></p>
+        </section>
+
+        <SiNotice v-if="formError" type="error" :title="formError">
+          <template v-if="conflict" #default>
+            <p v-if="!error && freshRow">最新归属：{{ assignmentLabel(freshRow) }}</p>
+            <p v-else-if="error">未能读取最新归属，请重新加载。</p>
+            <p v-else>已找不到该账号，请关闭后检查列表。</p>
+          </template>
+          <template v-if="conflict" #actions>
+            <el-button v-if="error" size="small" :loading="loading" @click="load">重新加载</el-button>
+            <el-button v-else-if="freshRow" size="small" :disabled="submitting" @click="resumeAfterConflict">已核对，继续编辑</el-button>
+          </template>
+        </SiNotice>
+      </el-form>
+
+      <details v-if="editing && (drawer === 'edit' || drawer === 'detail')" class="login-details" :open="drawer === 'detail'">
+        <summary>登录情况</summary>
+        <dl class="values">
+          <div><dt>最近登录</dt><dd>{{ editing.last_login_at ? formatDateTime(editing.last_login_at) : '未记录' }}</dd></div>
+          <div><dt>登录 IP</dt><dd>{{ editing.last_login_ip || '未记录' }}</dd></div>
+          <div><dt>在线会话</dt><dd>{{ editing.online }} 处</dd></div>
+        </dl>
+      </details>
+
+      <template #footer>
+        <div class="drawer-actions">
+          <template v-if="drawer === 'detail' && editing">
+            <el-button @click="drawerOpen = false">关闭</el-button>
+            <el-button type="primary" @click="openUser(editing, 'edit')">编辑账号</el-button>
+          </template>
+          <template v-else>
+            <el-button :disabled="submitting" @click="drawerOpen = false">取消</el-button>
+            <el-button type="primary" :loading="submitting" :disabled="conflict" @click="submit">
+              {{ drawer === 'create' ? '创建账号' : drawer === 'assign' ? '保存归属' : '保存更改' }}
+            </el-button>
+          </template>
+        </div>
+      </template>
+    </el-drawer>
+
+    <el-dialog :model-value="resetTarget !== null" title="重置密码" width="min(480px, 96vw)" :close-on-click-modal="false" @close="resetTarget = null">
       <el-form ref="resetRef" :model="resetForm" :rules="{ password: rules.password }" label-width="140px" @submit.prevent="submitReset">
         <el-form-item label="账号">{{ resetTarget?.username }}（{{ resetTarget?.display_name }}）</el-form-item>
         <el-form-item label="新密码" prop="password">
@@ -367,22 +627,107 @@ const dialogTitle = computed(() => (dialog.value === 'create' ? '新增账号' :
   </div>
 </template>
 
+
 <style scoped>
-.head-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
-.head-actions { flex: none; }
-.tools { margin-bottom: 16px; }
-.filters { display: grid; grid-template-columns: minmax(156px, 1.3fr) repeat(2, minmax(116px, 1fr)) auto; gap: 10px; }
-.setup, .org-note { padding: 10px 14px; margin: 0 0 16px; font: var(--si-font-meta); color: var(--si-ink-2); background: var(--si-zone-l); border-radius: var(--si-radius-control); overflow-wrap: anywhere; }
-.no-match { text-align: center; }
-@media (max-width: 1100px) { .filters { grid-template-columns: 1fr 1fr; } .urow .login { width: 176px; } }
-.head-row h2 { margin: 0; font: var(--si-font-h3); color: var(--si-ink-1); }
-.aux { margin: 4px 0 0; font: var(--si-font-meta); color: var(--si-ink-3); }
-.rows { display: flex; flex-direction: column; gap: 10px; }
-.skel { display: flex; flex-direction: column; gap: 10px; }
-.skel i { display: block; height: 72px; border-radius: var(--si-radius-card); background: var(--si-hover-bg); }
-.avatar { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%; background: var(--si-blue-tint); color: var(--si-blue-ink); font: var(--si-font-h4); }
-.urow.off .avatar { background: var(--si-hover-bg); color: var(--si-ink-4); }
-.urow.off :deep(.rc-n b) { color: var(--si-ink-3); }
-.login { display: flex; flex-direction: column; width: 220px; font: var(--si-font-meta); color: var(--si-ink-2); }
-.online { margin-left: 8px; font-weight: 500; color: var(--si-ok-ink, var(--si-ok)); }
+/* 全站桌面最小宽仍为 1280；仅账号设置按其可用宽度重排。 */
+:global(body:has(.users-page)) { min-width: 0; }
+.users-page {
+  container: accounts / inline-size;
+  --columns: minmax(0, 1.2fr) minmax(0, 1.35fr) minmax(0, .85fr) minmax(106px, .8fr) max-content minmax(112px, max-content);
+  min-width: 0;
+}
+.head-row { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 12px 16px; margin-bottom: 6px; }
+.head-row h2 { margin: 0; font: var(--si-font-h2); }
+.lede { margin: 4px 0 0; color: var(--si-ink-3); font: var(--si-font-body); }
+.account-tabs { min-width: 0; }
+.account-tabs :deep(.el-tabs__item) { font: var(--si-font-label); }
+.account-tabs :deep(.el-tabs__item.is-active) { color: var(--si-blue-ink); font-weight: 600; }
+.account-tabs :deep(.el-tabs__content) { overflow: visible; }
+.account-tabs :deep(.el-tabs__header) { margin-bottom: 20px; }
+.load-error, .setup-note { margin: 0 0 16px; }
+.filters { display: grid; grid-template-columns: minmax(140px, 1.35fr) repeat(2, minmax(112px, 1fr)) auto; gap: 8px; align-items: start; }
+.filters :deep(.el-select) { width: 100%; min-width: 0; }
+.pending-toggle.is-selected { border-color: var(--si-brand-line); color: var(--si-blue-ink); background: var(--si-zone-l); }
+.filter-count { display: inline-grid; place-items: center; min-width: 24px; min-height: 20px; padding: 0 5px; margin-left: 6px; border-radius: var(--si-radius-badge); background: var(--si-warn-soft); color: var(--si-warn-ink); font: var(--si-font-badge); font-variant-numeric: tabular-nums; }
+.list-meta { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; column-gap: 12px; min-height: 40px; color: var(--si-ink-3); font: var(--si-font-meta); }
+.list-meta > span { overflow-wrap: anywhere; }
+.user-list, .no-match { background: var(--si-surface-1); border: 1px solid var(--si-hair); border-radius: var(--si-radius-card); box-shadow: var(--si-shadow-1); }
+.no-match { padding: 12px 16px 20px; text-align: center; }
+.row-head, .urow { display: grid; grid-template-columns: var(--columns); align-items: center; gap: 12px; box-sizing: border-box; padding: 12px 16px; }
+.row-head { padding-block: 8px; background: var(--si-card-2); border-radius: var(--si-radius-card) var(--si-radius-card) 0 0; color: var(--si-ink-2); font: var(--si-font-label-sm); }
+.urow { min-height: 64px; border-top: 1px solid var(--si-hair-faint); }
+.urow:last-child { border-radius: 0 0 var(--si-radius-card) var(--si-radius-card); }
+.urow:hover { background: var(--si-card-2); }
+.urow:focus-within { background-color: var(--si-hover-bg); }
+.identity-cell, .organization-cell, .row-roles, .login-column { min-width: 0; overflow-wrap: anywhere; }
+.identity-cell { display: flex; gap: 8px; align-items: center; }
+.identity-text { min-width: 0; }
+.avatar { display: grid; flex: none; place-items: center; width: 32px; height: 32px; border-radius: 50%; background: var(--si-zone-l); color: var(--si-blue-ink); font: var(--si-font-h4); }
+.off .avatar { background: var(--si-hover-bg); color: var(--si-ink-3); }
+.person-name { max-width: 100%; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--si-ink-1); text-align: left; font: var(--si-font-h4); overflow-wrap: anywhere; cursor: pointer; }
+.person-name:hover { color: var(--si-blue-ink); text-decoration: underline; }
+.person-name:focus-visible, .login-details summary:focus-visible { outline: 2px solid var(--si-focus); outline-offset: 3px; }
+.username, .company-name, .org-state, .login-time { display: block; color: var(--si-ink-3); font: var(--si-font-meta); }
+.organization-cell strong { display: block; color: var(--si-ink-1); font: var(--si-font-h4); }
+.org-state { color: var(--si-warn-ink); }
+.row-roles, .detail-roles { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.role-badge { box-sizing: border-box; max-width: 100%; height: auto; min-height: 22px; padding-block: 2px; white-space: normal; overflow-wrap: anywhere; }
+.compact-role-label { display: none; color: var(--si-ink-3); font: var(--si-font-meta); }
+.login-time { font-variant-numeric: tabular-nums; }
+.actions-column { justify-self: end; }
+.row-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; column-gap: 8px; }
+.row-actions :deep(.el-button + .el-button) { margin-left: 0; }
+.skel { display: grid; gap: 4px; }
+.skel i { height: 64px; border-radius: var(--si-radius-card); background: var(--si-hover-bg); }
+.drawer-content { display: grid; gap: 16px; min-width: 0; }
+.drawer-section { min-width: 0; padding-bottom: 16px; border-bottom: 1px solid var(--si-hair); }
+.drawer-section h3 { margin: 0 0 12px; font: var(--si-font-h3); color: var(--si-ink-1); }
+.account-drawer :deep(.el-drawer__title) { font: var(--si-font-h2); overflow-wrap: anywhere; min-width: 0; }
+.form-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 16px; }
+.form-columns :deep(.el-select) { width: 100%; }
+.drawer-content :deep(.el-form-item) { margin-bottom: 16px; }
+.drawer-content :deep(.el-form-item__label) { margin-bottom: 4px; }
+.drawer-content :deep(.el-form-item__error) { position: static; }
+.account-reference, .drawer-hint { overflow-wrap: anywhere; margin: 0; color: var(--si-ink-3); font: var(--si-font-meta); }
+.org-note { padding: 8px 12px; margin: 0; border-radius: var(--si-radius-control); background: var(--si-zone-l); overflow-wrap: anywhere; color: var(--si-ink-2); font: var(--si-font-body); }
+.org-note + .org-note { margin-top: 8px; }
+.role-options { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.role-options :deep(.el-checkbox) { height: auto; min-height: 28px; margin: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.login-details { margin-top: 12px; padding: 4px 0; }
+.login-details summary { width: fit-content; padding: 4px; margin-left: -4px; cursor: pointer; font: var(--si-font-h3); }
+.login-details .values { margin-top: 8px; }
+.values { margin: 0; display: grid; gap: 8px; color: var(--si-ink-2); font: var(--si-font-body); }
+.values div { display: grid; grid-template-columns: minmax(68px, .4fr) minmax(0, 1fr); gap: 8px; }
+.values dt { color: var(--si-ink-3); }
+.values dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.values + .org-note { margin-top: 8px; }
+.drawer-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.drawer-actions :deep(.el-button + .el-button) { margin-left: 0; }
+@container accounts (max-width: 820px) {
+  .row-head, .urow { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1.35fr) minmax(0, .8fr) max-content minmax(108px, max-content); }
+  .login-column { display: none; }
+}
+@container accounts (max-width: 580px) {
+  .row-head { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; padding: 0; white-space: nowrap; }
+  .urow { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; }
+  .row-head + .urow { border-top: 0; border-radius: var(--si-radius-card) var(--si-radius-card) 0 0; }
+  .user-list > .urow:last-child { border-radius: 0 0 var(--si-radius-card) var(--si-radius-card); }
+  .urow .row-roles { grid-area: 2 / 1 / 3 / 3; }
+  .urow .status-cell { grid-area: 1 / 3 / 2 / 4; justify-self: end; }
+  .urow .actions-column { grid-area: 2 / 3 / 3 / 4; }
+  .compact-role-label { display: inline; }
+  .filters { grid-template-columns: minmax(0, 1fr) auto; }
+  .filters > :nth-child(2), .filters > :nth-child(3) { grid-row: 2; }
+  .filters > :nth-child(4) { grid-area: 1 / 2; }
+}
+@container accounts (max-width: 390px) {
+  .urow { grid-template-columns: minmax(0, 1fr) auto; padding-inline: 12px; }
+  .urow .organization-cell { grid-area: 2 / 1 / 3 / -1; }
+  .urow .row-roles { grid-area: 3 / 1 / 4 / 2; }
+  .urow .status-cell { grid-area: 1 / 2 / 2 / 3; }
+  .urow .actions-column { grid-area: 3 / 2 / 4 / 3; }
+}
+@media (max-width: 440px) {
+  .form-columns { grid-template-columns: minmax(0, 1fr); }
+}
 </style>
