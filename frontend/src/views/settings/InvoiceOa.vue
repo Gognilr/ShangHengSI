@@ -3,6 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { ApiError } from '@/api/http'
 import {
   invoiceOa,
+  type ArchiveAction,
+  type ArchiveReceipt,
   type FieldKey,
   type OaAddressStatus,
   type OaConnection,
@@ -48,7 +50,7 @@ const loading = ref(true)
 const tested = ref(false)
 type SaveScope = 'connection' | 'sources'
 type Action = 'test' | 'connection' | 'sources' | 'diagnose'
-const busy = ref<Action | ''>('')
+const busy = ref<Action | ArchiveAction | ''>('')
 const loadError = ref('')
 const saved = reactive<Record<SaveScope, boolean>>({ connection: false, sources: false })
 const needsReadback = reactive<Record<SaveScope, boolean>>({ connection: false, sources: false })
@@ -418,7 +420,32 @@ watch([form, password], () => {
   }
 }, { deep: true, flush: 'sync' })
 
+const archiveReceipt = ref<{ row: number; action: ArchiveAction; result: ArchiveReceipt } | null>(null)
+watch([() => auth.user?.id, () => auth.can('sys.invoice_oa'), syncRevision], () => {
+  archiveReceipt.value = null
+}, { flush: 'sync' })
+const archiveSteps: Record<string, string> = {
+  history: '历史样本', directory: '预归档目录', template: '模板归属',
+  form: '在途表单', control: '发票控件', download: '附件读取',
+}
+const archiveReasons: Record<ArchiveReceipt['reason'], string> = {
+  ok: '',
+  conflict: '历史样本对应多个目录或模板，已保留原值。请核对流程版本后手填。',
+  no_history: '未找到历史样本，近 7 天也没有办结单。可手工填写两个 ID 后验证。',
+  empty: '目录首页没有可读取的单据，请确认预归档位置和绑定人员权限。',
+  mismatch: '事项、目录或模板信息不一致，请核对所选流程与两个 ID。',
+  no_active: '目录首页未找到在途单，请在有审批中样本时再验证。',
+  unavailable: '部分数据无法读取，请核对连接、样本可见性和 OA 版本后重试。',
+  no_file: '已读到在途表单，但首页样本没有匹配的电子发票附件。请核对控件与样本。',
+  timeout: '本次检查超时，请稍后重试。',
+  permission: '读取被拒绝，请核对只读账号及绑定人员权限。',
+  mapping: '表单字段未匹配，请核对已保存的字段映射。',
+  download_failed: '已找到发票附件，但未能读取有效文件。请核对下载权限和文件格式。',
+  duplicate: '同一服务器已有其他流程使用此目录，请检查流程归属。',
+}
+
 watch(templates, () => {
+  archiveReceipt.value = null
   draftSources.value = true
   if (!needsReadback.sources) {
     errors.sources = ''
@@ -619,6 +646,36 @@ async function removeConnection(conn: OaConnection) {
     }
   } catch (e) {
     if (alive) showError('connection', message(e))
+  } finally {
+    if (alive) busy.value = ''
+  }
+}
+
+async function checkArchive(t: TemplateDraft, action: ArchiveAction) {
+  if (busy.value || !t.id || needsReadback.connection || needsReadback.sources) return
+  archiveReceipt.value = null
+  errors.sources = ''
+  const source = sourceDraft(action === 'identify' ? { ...t, archive_id: null, oa_template_id: null } : t, 'sources')
+  if (!source) return
+  const conn = connections.value.find(c => c.id === source.connection_id)
+  if (!conn) return showError('sources', '请先保存 OA 服务器连接。')
+  if (action === 'verify' && !source.archive_id) return showError('sources', '请先自动识别或手工填写两个 ID。')
+  const snapshot = JSON.stringify(t)
+  const viewer = auth.user?.id
+  const revision = sourceRevision.value
+  busy.value = action
+  try {
+    const result = await invoiceOa.archiveCheck(action, source, revision, conn.base_url)
+    if (!alive || viewer !== auth.user?.id || !templates.value.includes(t) || sourceRevision.value !== revision
+        || JSON.stringify(t) !== snapshot || !auth.can('sys.invoice_oa')) return
+    if (action === 'identify' && result.reason === 'ok') {
+      if (!result.archive_id || !result.oa_template_id) return showError('sources', '未取得完整配置，请重新识别。')
+      t.archive_id = result.archive_id
+      t.oa_template_id = result.oa_template_id
+    }
+    archiveReceipt.value = { row: t.row, action, result }
+  } catch (e) {
+    if (alive) showError('sources', message(e))
   } finally {
     if (alive) busy.value = ''
   }
@@ -958,6 +1015,32 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
                     </el-form-item>
                   </div>
                   <div>
+                    <div class="tpl-switch-row">
+                      <el-button :disabled="!t.id || needsReadback.connection || needsReadback.sources"
+                        @click="checkArchive(t, 'identify')">{{ busy === 'identify' ? '正在识别配置' : '自动识别配置' }}</el-button>
+                      <el-button :disabled="!t.id || needsReadback.connection || needsReadback.sources"
+                        @click="checkArchive(t, 'verify')">{{ busy === 'verify' ? '正在只读验证' : '只读验证' }}</el-button>
+                    </div>
+                    <p class="hint" v-if="!t.id">新流程请先保存公司与流程，再展开编辑进行识别或验证。</p>
+                    <p class="hint" v-else>识别成功会替换上方两项草稿。验证只在内存中读取一份附件。两项操作均不保存、不启动同步。</p>
+                    <div v-if="archiveReceipt?.row === t.row" aria-live="polite">
+                      <SiNotice :type="archiveReceipt.result.reason === 'ok' ? 'success' : 'warning'"
+                        :title="archiveReceipt.result.reason === 'ok'
+                          ? archiveReceipt.action === 'identify' ? '已识别配置，请核对并只读验证' : '在途样本及附件读取通过'
+                          : archiveReceipt.action === 'identify' ? '未回填配置' : '只读验证未完成'"
+                        :description="archiveReasons[archiveReceipt.result.reason] || (archiveReceipt.action === 'identify'
+                          ? '已核对 ' + archiveReceipt.result.samples + ' 张历史单及目录中的模板。确认后请保存公司与流程。'
+                          : '仅验证当前样本和附件格式，不代表全部单据已收录。')" />
+                      <ol class="steps" aria-label="在途配置检查结果">
+                        <li v-for="(key, n) in (archiveReceipt.action === 'identify'
+                          ? ['history', 'directory', 'template'] : ['directory', 'template', 'form', 'control', 'download'])" :key="key">
+                          <span class="number">{{ n + 1 }}</span><span class="step-name">{{ archiveSteps[key] }}</span>
+                          <SiBadge :tone="archiveReceipt.result.steps.includes(key) ? 'ok' : 'neutral'">
+                            {{ archiveReceipt.result.steps.includes(key) ? '通过' : '未确认' }}
+                          </SiBadge>
+                        </li>
+                      </ol>
+                    </div>
                     <p class="hint">两项留空关闭在途监控。修改后需恢复同步。约每 2 分钟查新单，每 5 分钟复查在途单。状态不明时保留预警，交人工核实。</p>
                     <p v-if="t.in_use" class="hint">已有同步记录，服务器、公司名与模板编号已锁定；可修改流程名称、字段或停用。</p>
                   </div>

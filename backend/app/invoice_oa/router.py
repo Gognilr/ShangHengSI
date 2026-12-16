@@ -83,6 +83,13 @@ def save_sources(body: service.SourceConfig, response: Response, user: User = De
     return service.save_templates(db, user.id, body)
 
 
+@router.post("/archive-check")
+def archive_check(body: service.ArchiveCheckInput, response: Response, user: User = Depends(_oa),
+                  db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return service.archive_check(db, body)
+
+
 @router.post("/diagnose-workflow")
 def diagnose_workflow(body: service.WorkflowDiagnosticInput, response: Response, user: User = Depends(_oa),
                       db: Session = Depends(get_db)):

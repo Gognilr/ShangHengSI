@@ -230,6 +230,27 @@ class OAClient:
             affairs.append(_id(row.get("source_id")))
         return tuple(dict.fromkeys(affairs)), page * 10 < int(result["total"])
 
+    def archive_binding(self, template_code, *, flow_id=None, affair_id=None):
+        """历史单与目录条目只使用固定的两种入口，返回经交叉核对的三个文本 ID。"""
+        if (flow_id is None) == (affair_id is None):
+            raise OAError("format")
+        key = {"summaryId": _id(flow_id)} if flow_id is not None else {"affairId": _id(affair_id)}
+        data = _json(self._get("/rest/collaboration/v1/web/new/baseInfo", bound=True,
+                               query={"method": "summary", **key}))
+        try:
+            info = data["data"]["businessData"]
+            summary, template = info["summary"], info["template"]
+            flow, folder, internal = _id(summary["id"]), _id(summary["archiveId"]), _id(template["id"])
+            if (folder in ("0", "-1") or internal in ("0", "-1")
+                    or str(template["templeteNumber"]) != template_code
+                    or _id(summary["templateId"]) != internal
+                    or (flow_id is not None and flow != key["summaryId"])
+                    or (affair_id is not None and _id(info["urlParam"]["affairId"]) != key["affairId"])):
+                raise OAError("archive_mismatch")
+            return flow, folder, internal
+        except (TypeError, KeyError):
+            raise OAError("format") from None
+
     def summary_id(self, affair_id, template_id):
         key = _id(affair_id)
         result = _json(self._get("/rest/collaboration/v1/web/new/baseInfo", bound=True,

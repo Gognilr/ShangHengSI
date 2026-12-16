@@ -45,8 +45,22 @@ class Replay:
                 return httpx.Response(401, json={"success": False, "message": BAD_PASSWORD})
             return httpx.Response(200, json={"id": BOUND, "bindingUser": {"id": "fictional-user"}}
                                   if body.get("loginName") else {"id": TOKEN, "bindingUser": None})
-        assert req.method == "GET"
         token = req.url.params["token"]
+        if path == "docs/search":
+            assert token == BOUND and req.method == "POST"
+            assert json.loads(req.content) == {"archiveID": "-000123", "pageNo": 1, "pageSize": 10}
+            return httpx.Response(200, json={"pageNo": 1, "total": 1, "data": [{"source_id": "71", "is_folder": False}]})
+        assert req.method == "GET"
+        if path == "collaboration/v1/web/new/baseInfo":
+            assert token == BOUND
+            template = "90071992547409935"
+            key = req.url.params.get("summaryId", FLOW)
+            return httpx.Response(200, json={"data": {"businessData": {
+                "summary": {"archiveId": "-000123" if key == FLOW else "-88", "id": key, "templateId": template},
+                "template": {"id": template, "templeteNumber": "MOCK_A"}, "urlParam": {"affairId": "71"}}}})
+        if path == f"flow/state/{FLOW}":
+            assert token == TOKEN
+            return httpx.Response(200, json=0 if self.mode == "closed" else 3)
         if path.startswith("flow/FromFinish/"):
             assert token == TOKEN
             return httpx.Response(200, json=[] if self.mode == "empty" else [int(FLOW)])
@@ -60,6 +74,8 @@ class Replay:
                 {"displayName": "支付时间", "value": "2026-01-03"},
                 {"displayName": "银行账号", "value": PRIVATE_BANK},
             ]}, "attachmentList": []}
+            if self.mode in ("archive", "html"):
+                detail.update(flowId=FLOW, flowState=3)
             return httpx.Response(200, json=detail)
         if path == f"coll/attachments/{FLOW}/0":
             assert token == TOKEN
@@ -117,6 +133,45 @@ def _request(actor, method, route, payload):
 def _no_sensitive(text):
     for value in (PASSWORD, BAD_PASSWORD, TOKEN, BOUND, FLOW, FILE, CONTROL, PRIVATE_FORM, PRIVATE_BANK):
         assert value not in text, "响应、日志或审计含有本不应提供给管理端的内容"
+
+
+def test_archive_check_scoped_draft_only(replay, actor, files_dir, db_sessionmaker):
+    admin = actor("archive-admin", "sys.invoice_oa")
+    other = actor("archive-other", "use.invoice_folder")
+    saved = _request(admin, "PUT", "/config", _config()).json()
+    tpl = saved["templates"][0]
+    body = dict(template=tpl, expected_base_url=BASE, sources_revision=saved["sources_revision"], action="identify")
+    replay.calls.clear()
+    assert _request(other, "POST", "/archive-check", body).status_code == 403
+    assert _request(admin, "POST", "/archive-check", {**body, "sources_revision": "a"*64}).status_code == 409
+    assert not replay.calls
+    result = _request(admin, "POST", "/archive-check", body)
+    assert result.headers["cache-control"] == "no-store"
+    assert result.json() == {"steps": ["history", "directory", "template"], "reason": "ok",
+                             "samples": 1, "archive_id": "-000123", "oa_template_id": "90071992547409935"}
+    body["action"] = "verify"
+    tpl.update(archive_id="-000123", oa_template_id="321")
+    assert _request(admin, "POST", "/archive-check", body).json()["reason"] == "mismatch"
+    assert not any(path.startswith("flow/state") for _, path in replay.calls)
+    tpl.update(oa_template_id="90071992547409935")
+    replay.mode = "closed"
+    assert _request(admin, "POST", "/archive-check", body).json()["reason"] == "no_active"
+    replay.mode = "archive"
+    response = _request(admin, "POST", "/archive-check", body)
+    assert response.json() == {"steps": ["directory", "template", "form", "control", "download"], "reason": "ok"}
+    assert sum(path.startswith("attachment/file") for _, path in replay.calls) == 1
+    replay.mode = "html"
+    failed = _request(admin, "POST", "/archive-check", body)
+    assert failed.json() == {"steps": ["directory", "template", "form", "control"], "reason": "download_failed"}
+    _no_sensitive(failed.text)
+    assert admin[0].get(URL + "/config").json()["templates"][0]["archive_id"] is None
+    with db_sessionmaker.begin() as db:
+        assert db.scalar(select(func.count()).select_from(InvoiceOAOrder)) == 0
+        source = db.scalar(select(InvoiceOATemplate).where(InvoiceOATemplate.template_code == "MOCK_A"))
+        for flow in (FLOW, "1234"):
+            db.add(InvoiceOAOrder(template_id=source.id, flow_id=flow, company=source.company))
+    body["action"] = "identify"
+    assert _request(admin, "POST", "/archive-check", body).json() == {"steps": [], "reason": "conflict"}
 
 
 def test_admin_guard_persisted_password_and_non_destructive_replacement(replay, actor, files_dir, db_sessionmaker, caplog):

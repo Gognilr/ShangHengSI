@@ -2,7 +2,7 @@
 import os
 from datetime import date, datetime
 from time import monotonic
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
@@ -93,6 +93,14 @@ class SampleChoice(BaseModel):
     index: int = Field(ge=0, strict=True)
     revision: Revision
     proof: Revision
+
+
+class ArchiveCheckInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["identify", "verify"]
+    template: TemplateConfig
+    sources_revision: Revision
+    expected_base_url: str = Field(min_length=1, max_length=512)
 
 
 class WorkflowDiagnosticInput(BaseModel):
@@ -553,6 +561,54 @@ def diagnose(db, user_id, body: DiagnosticInput):
     if t is None:
         raise AppError(422, "OA_SAMPLE_RANGE_INVALID", "请选择配置内的流程")
     return _diagnose(db, user_id, body, t, cfg, base, password, cfg.allow_http)
+
+
+def archive_check(db: Session, body: ArchiveCheckInput):
+    from app.invoice_oa.archive_check import check_archive
+
+    draft = body.template
+    _validate_templates([draft])
+    if not draft.id or not draft.connection_id or (body.action == "verify" and not draft.archive_id):
+        raise AppError(422, "OA_ARCHIVE_REQUIRED", "请选择已保存的流程，验证时需同时填写两个 ID")
+    db.execute(text("SELECT pg_advisory_xact_lock_shared(1936289908, 3902)"))
+    rows = _templates(db)
+    approval.check_revision(body.sources_revision, _sources_revision(rows))
+    saved = next((t for t in rows if t.id == draft.id), None)
+    if (not saved or saved.connection_id != draft.connection_id or saved.template_code != draft.template_code
+            or saved.company != draft.company or template_rules(saved) != (
+                _labels(draft), draft.paid_values, draft.unconfirmed_values)):
+        raise AppError(409, "OA_SAMPLE_SOURCE_CHANGED", "请先保存流程来源和字段映射，再检查在途配置")
+    conn = _saved_connection(db, connection_id=saved.connection_id, expected_base_url=body.expected_base_url)
+    if not conn.enabled or not conn.rest_password_enc:
+        raise AppError(409, "OA_CONNECTION_REQUIRED", "请先启用已保存的只读连接")
+    http = conn.base_url.startswith("http://")
+    if http and not approval.http_grant(db, conn)[0]:
+        raise AppError(409, "OA_HTTP_NOT_CONFIRMED", "请先核对已保存的内网 HTTP 传输确认")
+    base = controlled_base(conn.base_url, allow_http=http)
+    requested = (draft.archive_id, draft.oa_template_id) if body.action == "verify" else None
+    other_folders = {(t.field_map or {}).get("archive_id") for t in rows
+                     if t.id != saved.id and t.connection_id == conn.id}
+    if requested and draft.archive_id in other_folders:
+        return {"steps": [], "reason": "duplicate"}
+    samples = []
+    if not requested:
+        samples = list(db.scalars(select(InvoiceOAOrder.flow_id).where(
+            InvoiceOAOrder.template_id == saved.id,
+            (InvoiceOAOrder.flow_state.is_(None) | (InvoiceOAOrder.flow_state == 0))
+        ).order_by(InvoiceOAOrder.declared_at.desc().nullslast(), InvoiceOAOrder.id).limit(3)))
+    try:
+        with OAClient(base, allow_http=http, timeout=8) as client:
+            password = crypto.decrypt_text(conn.rest_password_enc)
+            client.login(conn.rest_username, password, login_name=conn.login_name)
+            if requested or not samples:
+                client.login(conn.rest_username, password)
+            result = check_archive(client, saved.template_code, template_rules(saved), samples, requested)
+    except OAError as exc:
+        reason = "permission" if exc.code in ("unauthorized", "credentials", "binding", "forbidden") else "unavailable"
+        return {"steps": [], "reason": reason}
+    if result.get("archive_id") and result["archive_id"] in other_folders:
+        return {"steps": [], "reason": "duplicate"}
+    return result
 
 
 def diagnose_workflow(db, user_id, body: WorkflowDiagnosticInput):
