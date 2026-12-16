@@ -219,6 +219,13 @@ def verify(event_id: UUID, body: VerifyRequest, response: Response,
     return service.verify(db, user, event_id, body.note)
 
 
+@router.post("/audit/risks/{event_id}/unverify")
+def unverify(event_id: UUID, response: Response,
+             user: User = Depends(_audit), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return service.unverify(db, user, event_id)
+
+
 @router.get("/coverage")
 def coverage(response: Response, user: User = Depends(require("use.invoice_folder", "content.invoice_audit")),
              db: Session = Depends(get_db)):

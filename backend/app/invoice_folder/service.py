@@ -674,3 +674,18 @@ def verify(db, user, event_id: uuid.UUID, note):
     result = _event_view(db, event, audit=True)
     db.commit()
     return result
+
+
+def unverify(db, user, event_id: uuid.UUID):
+    from app.audit import service as audit_service
+
+    event = db.scalar(select(InvoiceRiskEvent).where(InvoiceRiskEvent.id == event_id).with_for_update())
+    if event is None:
+        raise NotFoundError("EVENT_NOT_FOUND", "风险事件不存在")
+    if event.status == "verified":
+        event.status, event.verified_at, event.verified_by, event.note_enc = "open", None, None, None
+        audit_service.record(db, "invoice_risk_unverify", user_id=user.id,
+                             target_type="invoice_risk_event", target_id=str(event.id))
+    result = _event_view(db, event, audit=True)
+    db.commit()
+    return result

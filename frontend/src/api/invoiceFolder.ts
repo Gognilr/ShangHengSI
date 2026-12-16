@@ -156,4 +156,5 @@ export const folderApi = {
     return http.getBlob(base + '/risks/' + encodeURIComponent(eventId) + '/preview-page?' + qs.toString())
   },
   verify: (id: string, note: string) => http.post<FolderRisk>(base + '/audit/risks/' + encodeURIComponent(id) + '/verify', { note }),
+  unverify: (id: string) => http.post<FolderRisk>(base + '/audit/risks/' + encodeURIComponent(id) + '/unverify', {}),
 }

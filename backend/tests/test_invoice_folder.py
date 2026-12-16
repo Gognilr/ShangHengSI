@@ -317,3 +317,15 @@ def test_cross_company_access_and_non_destructive_verification(actor, templates,
                 assert ev.status == "open"
         assert db.scalar(select(func.count()).select_from(InvoiceIdentity)) == 1
         assert db.scalar(select(func.count()).select_from(InvoiceOrderLink)) == 2
+
+    # 误核实后支持撤销，恢复为待处理状态；非审计员禁止调用，重复撤销幂等
+    unverify_path = URL + f'/audit/risks/{cross["id"]}/unverify'
+    assert clerk[0].post(unverify_path, json={}, headers={"X-CSRF-Token": clerk[1]}).status_code == 403
+    ru = auditor[0].post(unverify_path, json={}, headers={"X-CSRF-Token": auditor[1]})
+    assert 200 <= ru.status_code < 300, ru.text
+    assert ru.json()["status"] == "open" and ru.json()["verified_at"] is None and ru.json()["note"] is None
+    ru_again = auditor[0].post(unverify_path, json={}, headers={"X-CSRF-Token": auditor[1]})
+    assert 200 <= ru_again.status_code < 300 and ru_again.json()["status"] == "open"
+    with db_sessionmaker() as db:
+        ev = db.get(InvoiceRiskEvent, UUID(cross["id"]))
+        assert ev is not None and ev.status == "open" and ev.verified_at is None and ev.verified_by is None and ev.note_enc is None

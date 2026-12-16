@@ -199,6 +199,22 @@ async function verify() {
   } catch { if (active && key === detailSeq) detailError.value = '未确认核实成功，请重新读取事件后再操作。' }
   finally { if (active && key === detailSeq) verifying.value = false }
 }
+async function unverify() {
+  if (!audit.value || !detail.value || detail.value.status !== 'verified' || verifying.value) return
+  const key = detailSeq, target = detail.value.id
+  verifying.value = true; detailError.value = ''
+  try {
+    const v = await folderApi.unverify(target)
+    if (active && key === detailSeq) {
+      detail.value = v
+      note.value = ''
+      emit('changed')
+      await load()
+      ElMessage.success('已撤销核实，恢复为待处理')
+    }
+  } catch { if (active && key === detailSeq) detailError.value = '未能撤销核实，请重新读取事件后再操作。' }
+  finally { if (active && key === detailSeq) verifying.value = false }
+}
 onBeforeUnmount(() => { active = false; seq++; detailSeq++ })
 function paid(v: string) { return v === 'paid' ? 'OA 已登记支付' : v === 'unconfirmed' ? '尚未确认支付' : '支付状态待核实' }
 </script>
@@ -308,6 +324,11 @@ function paid(v: string) { return v === 'paid' ? 'OA 已登记支付' : v === 'u
         </template>
         <p v-if="audit && detail.verified_at" class="hint">核实时间：{{ formatDateTimeMinute(detail.verified_at) }}</p>
         <p v-if="audit && detail.note" class="hint">核实说明：{{ detail.note }}</p>
+        <div v-if="audit && detail.status === 'verified'">
+          <el-popconfirm title="确定撤销核实，将该风险恢复为待处理？" width="280" confirm-button-text="确认撤销" cancel-button-text="取消" @confirm="unverify">
+            <template #reference><el-button :disabled="verifying" class="verify">撤销核实</el-button></template>
+          </el-popconfirm>
+        </div>
       </template>
     </div>
 
