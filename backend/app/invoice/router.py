@@ -4,6 +4,8 @@
 """
 from urllib.parse import quote
 
+from pydantic import BaseModel, Field, StrictInt
+
 from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy.orm import Session as DbSession
 from starlette.concurrency import run_in_threadpool
@@ -57,9 +59,10 @@ async def _read_files(request: Request) -> list[tuple[str | None, bytes]]:
 
 
 @router.post("/batches", status_code=status.HTTP_201_CREATED)
-async def create_batch(request: Request, user: User = Depends(_export), db: DbSession = Depends(get_db)):
+async def create_batch(request: Request, append_to: str | None = None, request_id: str | None = None,
+                       user: User = Depends(_export), db: DbSession = Depends(get_db)):
     raw = await _read_files(request)
-    bid = await run_in_threadpool(service.start_batch, db, user, raw)
+    bid = await run_in_threadpool(service.start_batch, db, user, raw, append_to, request_id)
     return {"id": bid}
 
 
@@ -67,6 +70,17 @@ async def create_batch(request: Request, user: User = Depends(_export), db: DbSe
 def get_batch(bid: str, response: Response, user: User = Depends(current_user), db: DbSession = Depends(get_db)):
     response.headers.update(_NO_STORE)
     return service.view(service.owned_batch(db, user, bid))
+
+
+class Exclusion(BaseModel):
+    rows: list[StrictInt] = Field(min_length=1, max_length=1000)
+
+
+@router.post("/batches/{bid}/exclude")
+def exclude_batch_rows(bid: str, request: Exclusion, response: Response,
+                       user: User = Depends(_export), db: DbSession = Depends(get_db)):
+    response.headers.update(_NO_STORE)
+    return service.exclude_rows(db, user, bid, request.rows)
 
 
 @router.get("/batches/{bid}/excel")
@@ -80,5 +94,5 @@ def download_excel(bid: str, request: Request, user: User = Depends(_export), db
 
 @router.delete("/batches/{bid}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_batch(bid: str, user: User = Depends(current_user), db: DbSession = Depends(get_db)):
-    service.clear_batch(db, service.owned_batch(db, user, bid))
+    service.clear_batch(db, user, bid)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

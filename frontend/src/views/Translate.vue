@@ -123,7 +123,7 @@ async function uploadText() {
   finally { uploading.value = null }
 }
 function pasteText(event: ClipboardEvent) {
-  if (id.value || textOpen.value || uploading.value !== null || event.clipboardData?.files.length) return
+  if (event.defaultPrevented || id.value || textOpen.value || uploading.value !== null || event.clipboardData?.files.length) return
   const el = event.target as HTMLElement | null
   if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return
   const text = event.clipboardData?.getData('text/plain') ?? ''
@@ -195,7 +195,7 @@ async function retryMessage(mid: number) { if (session.value) { await assistantA
     <TransLine :cloud="engine === 'cloud'" />
     <div class="card-in">
       <div class="setup"><span class="label">译成</span><el-select v-model="target" aria-label="目标语言" class="lang"><el-option v-for="l in LANGS" :key="l" :value="l" :label="l" /></el-select></div>
-      <div class="drop" :class="{ dragging, busy: uploading !== null }" role="button" tabindex="0" @click="picker?.click()" @keydown.enter.self="picker?.click()" @dragover.prevent="dragging = true" @dragleave="dragging = false" @drop.prevent="drop">
+      <div class="drop" :class="{ dragging, busy: uploading !== null }" role="button" tabindex="0" @click="picker?.click()" @keydown.enter.self.prevent="picker?.click()" @keydown.space.self.prevent="picker?.click()" @dragover.prevent="dragging = true" @dragleave="dragging = false" @drop.prevent="drop">
         <UploadCloud :size="20" :stroke-width="1.75" />
         <span class="drop-title">{{ uploading !== null ? `正在上传 ${uploading}%` : dragging ? '松开即可加入' : '拖入文件，或直接粘贴文字' }}</span>
         <el-button v-if="uploading === null" link type="primary" @click.stop="textOpen = true">粘贴文字翻译</el-button>

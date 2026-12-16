@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, watch, onBeforeUnmount } from 'vue'
+import { computed, nextTick, ref, watch, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { ApiError } from '@/api/http'
 import { ElMessage } from 'element-plus'
 import { useAuthStore } from '@/stores/auth'
 import {
@@ -32,25 +33,64 @@ const risks = ref<FolderRisk[]>([]), sources = ref<FolderSource[]>([])
 const riskTab = computed(() => tab.value === 'open' || tab.value === 'verified')
 let seq = 0, detailSeq = 0, active = true
 
+const list = ref<HTMLElement>()
+const toolbar = ref<HTMLElement>()
+let displayedScope = ''
+const scope = computed(() => JSON.stringify([auth.user?.id, audit.value, auditAct.value, own.value, props.view, tab.value, offset.value]))
+function rows() { return Array.from(list.value?.querySelectorAll<HTMLElement>('[data-record]') ?? []) }
+function scrollHost() {
+  for (let el = list.value?.parentElement; el; el = el.parentElement) {
+    if (/(auto|scroll)/.test(getComputedStyle(el).overflowY)) return el
+  }
+  return null
+}
+function captureAnchor(remaining: Set<string>) {
+  const host = scrollHost()
+  if (!host) return undefined
+  const top = Math.max(host.getBoundingClientRect().top, toolbar.value?.getBoundingClientRect().bottom ?? 0)
+  const candidates = rows().filter(row => remaining.has(row.dataset.record!))
+  const row = candidates.find(row => row.getBoundingClientRect().bottom > top) ?? candidates.at(-1)
+  return row && { host, id: row.dataset.record, top: row.getBoundingClientRect().top }
+}
+function resetList() { risks.value = []; sources.value = []; more.value = false }
+
 async function load() {
-  const key = ++seq
-  risks.value = []; sources.value = []; more.value = false; error.value = ''; loading.value = true
+  const key = ++seq, target = scope.value
+  const same = displayedScope === target
+  if (!same) resetList()
+  error.value = ''; loading.value = true
   try {
-    if (riskTab.value && (audit.value || own.value)) {
-      const v = await folderApi.risks(audit.value, tab.value === 'verified' ? 'verified' : 'open', offset.value)
-      if (active && key === seq) { more.value = v.items.length > PAGE_SIZE; risks.value = v.items.slice(0, PAGE_SIZE) }
-    } else if (own.value) {
-      const v = await folderApi.sources(tab.value === 'failed', offset.value)
-      if (active && key === seq) { more.value = v.items.length > PAGE_SIZE; sources.value = v.items.slice(0, PAGE_SIZE) }
+    let nextRisks: FolderRisk[] = [], nextSources: FolderSource[] = []
+    if (auth.user?.id && riskTab.value && (audit.value || own.value)) {
+      nextRisks = (await folderApi.risks(audit.value, tab.value === 'verified' ? 'verified' : 'open', offset.value)).items
+    } else if (auth.user?.id && own.value) {
+      nextSources = (await folderApi.sources(tab.value === 'failed', offset.value)).items
     }
-  } catch { if (active && key === seq) error.value = '未能读取记录，请核对网络和当前权限。' }
-  finally { if (active && key === seq) loading.value = false }
+    if (!active || key !== seq || target !== scope.value) return
+    const visibleRisks = nextRisks.slice(0, PAGE_SIZE), visibleSources = nextSources.slice(0, PAGE_SIZE)
+    const remaining = new Set([...visibleRisks.map(r => r.id), ...visibleSources.map(r => r.source_id)])
+    const anchor = same ? captureAnchor(remaining) : undefined
+    risks.value = visibleRisks; sources.value = visibleSources
+    more.value = nextRisks.length > PAGE_SIZE || nextSources.length > PAGE_SIZE
+    displayedScope = target
+    await nextTick()
+    if (anchor && active && key === seq && target === scope.value) {
+      const row = rows().find(row => row.dataset.record === anchor.id)
+      if (row) anchor.host.scrollTop += row.getBoundingClientRect().top - anchor.top
+    }
+  } catch (e) {
+    if (active && key === seq && target === scope.value) {
+      if (e instanceof ApiError && [401, 403, 404].includes(e.status)) { resetList(); displayedScope = '' }
+      error.value = '未能读取记录，请核对网络和当前权限。'
+      if (risks.value.length || sources.value.length) error.value += ' 当前显示上次读取的记录，请刷新后再操作。'
+    }
+  } finally { if (active && key === seq) loading.value = false }
 }
 watch(() => props.view, next => {
   if (next === 'sources') select('sources')
   if (next === 'risks') select('open')
 })
-watch([tab, offset, () => auth.user?.id, audit, own, () => props.view], () => void load(), { immediate: true })
+watch(scope, () => void load(), { immediate: true })
 function select(value: Tab) { offset.value = 0; tab.value = value }
 
 const id = computed(() => typeof route.query.risk === 'string' ? route.query.risk : '')
@@ -177,6 +217,24 @@ async function readDetail() {
   finally { if (active && key === detailSeq) detailBusy.value = false }
 }
 watch([id, () => auth.user?.id, audit, own], () => void readDetail(), { immediate: true })
+let returnTarget: { id: string; index: number; scope: string } | undefined
+watch(id, value => {
+  if (value) returnTarget = { id: value, index: risks.value.findIndex(r => r.id === value), scope: scope.value }
+}, { immediate: true })
+async function restoreFocus() {
+  // Element 的焦点圈会先执行自己的回焦，再把焦点交回稳定列表。
+  await nextTick()
+  if (!active || id.value || !list.value?.getClientRects().length) return
+  const target = returnTarget
+  returnTarget = undefined
+  const current = rows()
+  const row = target && target.scope === scope.value && !error.value
+    ? current.find(r => r.dataset.record === target.id) ??
+      (target.index >= 0 ? current[Math.min(target.index, current.length - 1)] : undefined)
+    : undefined
+  const focusTarget = row?.querySelector<HTMLElement>('button') ?? toolbar.value
+  focusTarget?.focus({ preventScroll: true })
+}
 function open(riskId: string) { void router.push({ path: '/invoice/folder', query: { risk: riskId } }) }
 function close() {
   previewOpen.value = false
@@ -185,7 +243,7 @@ function close() {
   void router.replace({ path: route.path, query: q })
 }
 async function verify() {
-  if (!audit.value || !detail.value || detail.value.status !== 'open' || verifying.value) return
+  if (!auditAct.value || !detail.value || detail.value.status !== 'open' || verifying.value) return
   const key = detailSeq, target = detail.value.id
   verifying.value = true; detailError.value = ''
   try {
@@ -195,6 +253,7 @@ async function verify() {
       note.value = ''
       emit('changed')
       await load()
+      if (!active || key !== detailSeq) return
       ElMessage.success('已标记为已核实')
       close()
     }
@@ -202,7 +261,7 @@ async function verify() {
   finally { if (active && key === detailSeq) verifying.value = false }
 }
 async function unverify() {
-  if (!audit.value || !detail.value || detail.value.status !== 'verified' || verifying.value) return
+  if (!auditAct.value || !detail.value || detail.value.status !== 'verified' || verifying.value) return
   const key = detailSeq, target = detail.value.id
   verifying.value = true; detailError.value = ''
   try {
@@ -212,6 +271,7 @@ async function unverify() {
       note.value = ''
       emit('changed')
       await load()
+      if (!active || key !== detailSeq) return
       ElMessage.success('已撤销核实，恢复为待处理')
     }
   } catch { if (active && key === detailSeq) detailError.value = '未能撤销核实，请重新读取事件后再操作。' }
@@ -221,26 +281,26 @@ onBeforeUnmount(() => { active = false; seq++; detailSeq++ })
 function paid(v: string) { return v === 'paid' ? 'OA 已登记支付' : v === 'unconfirmed' ? '尚未确认支付' : '支付状态待核实' }
 </script>
 <template>
-  <section class="events">
-    <div class="modes" role="group" aria-label="选择记录类型">
+  <section ref="list" class="events" :aria-busy="loading">
+    <div ref="toolbar" tabindex="-1" class="modes modes-filter si-sticky-controls" role="group" aria-label="选择记录类型">
       <button v-for="t in tabs.filter(t => (view === 'sources') === (t.id === 'sources' || t.id === 'failed'))"
         :key="t.id" type="button" :aria-pressed="tab === t.id" @click="select(t.id)">{{ t.label }}</button>
       <el-button text :disabled="loading" @click="load(); emit('changed')">刷新记录</el-button>
     </div>
     <p class="hint">{{ view === 'sources' ? '查看本人收票和识别情况。报销状态请看「我的发票」。' : audit ? '涵盖全部已启用公司的发票风险。核实仅确认本次事件，不修改报销记录。' : '仅显示与本人有关的风险，由发票审计人员核实。' }}</p>
-    <SiCardSkeleton v-if="loading" :count="1" />
-    <SiNotice v-else-if="error" type="error" :title="error" />
-    <template v-else>
+    <SiCardSkeleton v-if="loading && !risks.length && !sources.length" :count="1" />
+    <SiNotice v-if="error" type="error" :title="error" />
+    <template v-if="risks.length || sources.length || (!loading && !error)">
       <p v-if="!risks.length && !sources.length" class="hint">{{ offset ? '此页没有更多记录，可返回上一页。' : '此列表当前没有记录，不代表所有历史报销都已核验。' }}</p>
-      <div v-for="e in risks" :key="e.id" class="row"><div><b>{{ riskLabels[e.risk_type] ?? '发票风险待核实' }}</b><p>{{ formatDateTimeMinute(e.created_at) }}<span v-if="e.is_late"> · 后续同步补发</span><span v-if="e.cross_company"> · 跨公司</span></p></div>
-        <SiBadge :tone="e.severity === 'high' ? 'danger' : 'warn'">{{ e.severity === 'high' ? '高风险' : '提醒' }}</SiBadge><el-button @click="open(e.id)">查看证据</el-button>
+      <div v-for="e in risks" :key="e.id" :data-record="e.id" class="row"><div><b>{{ riskLabels[e.risk_type] ?? '发票风险待核实' }}</b><p>{{ formatDateTimeMinute(e.created_at) }}<span v-if="e.is_late"> · 后续同步补发</span><span v-if="e.cross_company"> · 跨公司</span></p></div>
+        <SiBadge :tone="e.severity === 'high' ? 'danger' : 'warn'">{{ e.severity === 'high' ? '高风险' : '提醒' }}</SiBadge><el-button :disabled="!!error" @click="open(e.id)">查看证据</el-button>
       </div>
-      <div v-for="s in sources" :key="s.source_id" class="row"><div><b>{{ s.number_hint || '未识别票号' }}</b><p>{{ formatDateTimeMinute(s.observed_at) }} · {{ s.is_baseline ? '首次基线' : '日常收录' }}</p></div><span>{{ sourceReasons[s.reason] ?? (s.status === 'risk' ? '有命中事件' : '待核验') }}</span></div>
-      <div v-if="more || offset" class="modes"><el-button :disabled="!offset" @click="offset = Math.max(0, offset - PAGE_SIZE)">上一页</el-button><el-button :disabled="!more" @click="offset += PAGE_SIZE">下一页</el-button></div>
+      <div v-for="s in sources" :key="s.source_id" :data-record="s.source_id" class="row"><div><b>{{ s.number_hint || '未识别票号' }}</b><p>{{ formatDateTimeMinute(s.observed_at) }} · {{ s.is_baseline ? '首次基线' : '日常收录' }}</p></div><span>{{ sourceReasons[s.reason] ?? (s.status === 'risk' ? '有命中事件' : '待核验') }}</span></div>
+      <div v-if="more || offset" class="modes"><el-button :disabled="loading || !!error || !offset" @click="offset = Math.max(0, offset - PAGE_SIZE)">上一页</el-button><el-button :disabled="loading || !!error || !more" @click="offset += PAGE_SIZE">下一页</el-button></div>
     </template>
   </section>
 
-  <el-drawer title="发票风险证据" :model-value="!!id" size="min(560px, 95vw)" destroy-on-close @close="close">
+  <el-drawer title="发票风险证据" :model-value="!!id" size="min(560px, 95vw)" destroy-on-close @close="close" @close-auto-focus="restoreFocus">
     <div class="risk-drawer">
       <SiCardSkeleton v-if="detailBusy" :count="1" />
       <SiNotice v-if="detailError" type="warning" :title="detailError"><template #actions><el-button @click="readDetail">重新读取</el-button></template></SiNotice>
@@ -347,6 +407,7 @@ function paid(v: string) { return v === 'paid' ? 'OA 已登记支付' : v === 'u
 <style scoped>
 .modes, .row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .modes { margin: 10px 0; }
+.modes-filter { padding: 4px; }
 .events { padding: 8px 20px 20px; }
 .modes :deep(.el-button) { margin-left: auto; }
 .modes button:not(.el-button) { cursor: pointer; color: var(--si-ink-2); background: transparent; border: 0; border-radius: 8px; padding: 6px 12px; font: var(--si-font-body); }

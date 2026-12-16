@@ -59,15 +59,21 @@ export function useInvoicePrint() {
     clear()
   })
 
-  async function setSources(sources: readonly InvoicePrintSource[]) {
-    if (disposed) throw new Error('发票工作页已关闭')
+  function setSources(sources: readonly InvoicePrintSource[]) {
     clear()
+    return appendSources(sources)
+  }
+
+  // 继续收票时保留旧票面及其本机预览缓存；清空批次才释放。
+  async function appendSources(sources: readonly InvoicePrintSource[]) {
+    if (disposed) throw new Error('发票工作页已关闭')
     const owner = session
     reading.value = true
-    const found: InvoiceFace[] = []
-    const failed: SourceError[] = []
+    const found: InvoiceFace[] = [...faces.value]
+    const failed: SourceError[] = [...errors.value]
     try {
       for (const source of sources) {
+        if (loaded.has(source.id)) continue
         const controller = new AbortController()
         const abort = () => controller.abort()
         owner.signal.addEventListener('abort', abort, { once: true })
@@ -275,7 +281,8 @@ export function useInvoicePrint() {
 
   return {
     faces: readonly(faces), errors: readonly(errors), reading: readonly(reading),
-    setSources, clear, preview, releaseUrl, exportPdf, savePdf, print,
+    setSources,
+    appendSources, clear, preview, releaseUrl, exportPdf, savePdf, print,
   }
 }
 

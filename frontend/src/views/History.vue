@@ -254,22 +254,25 @@ onMounted(load)
 <template>
   <div class="page history-page">
     <header class="head"><h1 class="entry-title">历史记录</h1><p class="entry-lede">你做过的审核、标书、会议、翻译和对话都在这里，只有你自己能看到。<span v-if="updatedAt && !loading && !error">共 {{ total }} 条。</span></p></header>
-    <div v-if="queue" class="queue-filter">
-      当前筛选：{{ queueNames[queue] }}
-      <el-button link type="primary" @click="router.replace({ query: { ...route.query, queue: undefined } })">取消待办筛选</el-button>
-    </div>
-    <div class="filters">
-      <SiSegmented v-model="kind" :options="kindOptions" ariaLabel="类型" />
-      <el-input v-model="q" aria-label="按文件名搜索" clearable placeholder="按文件名搜索" class="q" @input="typing" @keyup.enter="search" @clear="search"><template #prefix><Search :size="16" :stroke-width="1.75" /></template></el-input>
-      <el-date-picker
-        v-model="range"
-        type="daterange"
-        value-format="YYYY-MM-DD"
-        range-separator="至"
-        start-placeholder="开始日期"
-        end-placeholder="结束日期"
-        @change="search"
-      />
+    <div class="history-filters si-sticky-controls" role="group" aria-label="筛选历史记录">
+      <div v-if="queue" class="queue-filter">
+        当前筛选：{{ queueNames[queue] }}
+        <el-button link type="primary" @click="router.replace({ query: { ...route.query, queue: undefined } })">取消待办筛选</el-button>
+      </div>
+      <div class="filters">
+        <SiSegmented v-model="kind" :options="kindOptions" ariaLabel="类型" />
+        <el-input v-model="q" aria-label="按文件名搜索" clearable placeholder="按文件名搜索" class="q" @input="typing" @keyup.enter="search" @clear="search"><template #prefix><Search :size="16" :stroke-width="1.75" /></template></el-input>
+        <el-date-picker
+          v-model="range"
+          type="daterange"
+          value-format="YYYY-MM-DD"
+          range-separator="至"
+          start-placeholder="开始日期"
+          end-placeholder="结束日期"
+          aria-label="历史记录日期"
+          @change="search"
+        />
+      </div>
     </div>
 
     <SiNotice v-if="error" type="error" :title="`第 ${retryPage} 页读取失败：${error}`" class="gap">
@@ -307,12 +310,13 @@ onMounted(load)
 </template>
 
 <style scoped>
-.queue-filter { display: flex; gap: 12px; align-items: center; font: var(--si-font-label); color: var(--si-ink-2); }
+.queue-filter { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 4px; font: var(--si-font-label); color: var(--si-ink-2); }
 .queue-history :deep(.ti-trip) { display: none; }
 .history-page { max-width: 1120px; }
-.filters { align-items: center; }
-.q { width: 240px; }
-.filters :deep(.el-date-editor) { width: 280px; margin-left: auto; }
+.history-filters { margin-bottom: 16px; }
+.filters { align-items: center; flex-wrap: wrap; margin-bottom: 0; }
+.q { flex: 1 1 160px; min-width: 0; max-width: 240px; }
+.filters :deep(.el-date-editor) { width: 260px; max-width: 100%; margin-inline-start: auto; }
 .pager { display: flex; margin-top: 20px; justify-content: flex-end; }
 .tl-wrap { min-height: 120px; }
 .tl-skel { display: flex; flex-direction: column; gap: 8px; padding-left: 128px; }

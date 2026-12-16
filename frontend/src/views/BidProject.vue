@@ -455,7 +455,7 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
       <p class="upload-scope">仅加入已获授权、可查阅的材料副本；未启封的正式投标文件不得上传。</p>
       <!-- 招标文件卡：满宽；没有文件时就是拖放区 -->
       <section v-if="!tender" class="tender drop-card si-card" :class="{ over: overTender }" role="button" tabindex="0" :aria-disabled="blocked"
-        @click="choose()" @keydown.enter="choose()" @dragover.prevent="overTender = !blocked" @dragleave.self="overTender = false" @drop.prevent="drop($event)">
+        @click="choose()" @keydown.enter.self.prevent="choose()" @keydown.space.self.prevent="choose()" @dragover.prevent="overTender = !blocked" @dragleave.self="overTender = false" @drop.prevent="drop($event)">
         <span class="si-mod-icon mod"><UploadCloud :size="20" :stroke-width="1.75" /></span>
         <div class="grow"><b>先加入招标文件</b><span>拖入或点击选择 · Word、PDF、Excel 或图片 · 正文、发标单位一览表、答疑或补遗可分别加入，最多 {{ project.limits.tender_files }} 份</span></div>
         <el-button :disabled="blocked" @click.stop="choose()">选择文件</el-button>
@@ -478,11 +478,11 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
             :preliminary="preliminary" :selected="selected === b.id"
             @open="bidderOpen = b.id" @select="selectBidder(b.id)" @drop="e => drop(e, b.id)" />
           <div v-for="name in waiting" :key="name" class="bc-wait" :class="{ over: overWaiting === name }" role="button" tabindex="0" :aria-disabled="blocked" :aria-label="`为 ${name} 加入投标文件`"
-            @click="choose(undefined, name)" @keydown.enter="choose(undefined, name)" @dragover.prevent="overWaiting = name" @dragleave.self="overWaiting = null" @drop.prevent.stop="drop($event, undefined, false, name)">
+            @click="choose(undefined, name)" @keydown.enter.self.prevent="choose(undefined, name)" @keydown.space.self.prevent="choose(undefined, name)" @dragover.prevent="overWaiting = name" @dragleave.self="overWaiting = null" @drop.prevent.stop="drop($event, undefined, false, name)">
             <b :title="name">{{ name }}</b><span>名单中 · 还没交文件</span><span class="t4">拖入这家的文件，或点击选择</span>
           </div>
           <div v-if="!locked" class="bc-add" :class="{ over: overAdd }" role="button" tabindex="0" :aria-disabled="blocked"
-            @click="addBidder" @keydown.enter="addBidder" @dragover.prevent="overAdd = true" @dragleave.self="overAdd = false" @drop.prevent.stop="drop($event, undefined, true)">
+            @click="addBidder" @keydown.enter.self.prevent="addBidder" @keydown.space.self.prevent="addBidder" @dragover.prevent="overAdd = true" @dragleave.self="overAdd = false" @drop.prevent.stop="drop($event, undefined, true)">
             <span class="add-ic"><component :is="project.bidders.length ? Plus : FolderOpen" :size="20" :stroke-width="1.75" /></span>
             <b>{{ project.bidders.length || waiting.length ? '添加投标人' : '把各家的投标文件夹一起拖进来' }}</b>
             <span>{{ project.bidders.length || waiting.length ? '拖入文件夹即可建卡' : '每个文件夹建一家投标人，上传前可核对名称' }}</span>
@@ -511,7 +511,7 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
         <div class="d-head"><h3>招标文件</h3><span class="hint num">{{ tenderFiles.length }} / {{ project.limits.tender_files }}</span></div>
         <BidFiles v-if="tenderFiles.length" :project-id="id" :files="tenderFiles" :disabled="blocked" :busy="project.busy" :row-errors="rowErrors" @remove="removeFile" @password="setPassword" />
         <div v-if="!locked && tenderFiles.length < project.limits.tender_files" class="si-drop slim" :aria-disabled="blocked" role="button" tabindex="0"
-          @click="choose()" @keydown.enter="choose()" @dragover.prevent @drop.prevent="drop($event)">
+          @click="choose()" @keydown.enter.self.prevent="choose()" @keydown.space.self.prevent="choose()" @dragover.prevent @drop.prevent="drop($event)">
           <UploadCloud :size="18" :stroke-width="1.75" /><p class="si-drop-title">{{ tenderFiles.length ? '加入发标单位一览表、答疑或补遗文件' : '拖入招标文件，或点击选择' }}</p>
         </div>
       </section>

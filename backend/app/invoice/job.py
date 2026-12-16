@@ -82,8 +82,10 @@ def handle(db: Session, payload: dict) -> None:
         return
     started = time.monotonic()
     files = manifest["files"]
-    records, failed = [], [Unrecognized.from_json(s) for s in manifest["skipped"]]
-    budget = MAX_OCR_PAGES
+    seed = manifest.get("seed", {})
+    records = [Invoice.from_json(r) for r in seed.get("records", [])]
+    failed = [Unrecognized.from_json(s) for s in seed.get("unrecognized", []) + manifest["skipped"]]
+    budget = MAX_OCR_PAGES - seed.get("ocr_pages", 0)
     errors = 0
     for i, meta in enumerate(files):
         # 结构化 XML / OFD 不接触 pdfium/RapidOCR，不应被标书扫描挡住。
@@ -112,8 +114,10 @@ def handle(db: Session, payload: dict) -> None:
                 name = f"{meta['name']} 第 {page} 页" if page is not None and res.page_count > 1 else meta["name"]
                 failed.append(Unrecognized(name, reason, SourceRef(source_id, page) if source_id else None))
         _progress(db, bid, i + 1, len(files))
-    rows = _finalize(records, files)
-    result = {"invoices": [r.to_json() for r in rows], "unrecognized": [asdict(u) for u in failed]}
+    source_names = {**seed.get("source_names", {}), **{f["source_id"]: f["name"] for f in files if f.get("source_id")}}
+    rows = _finalize(records, [{"source_id": k, "name": v} for k, v in source_names.items()])
+    result = {"invoices": [r.to_json() for r in rows], "unrecognized": [asdict(u) for u in failed],
+              "records": [r.to_json() for r in records], "source_names": source_names, "ocr_pages": MAX_OCR_PAGES - budget}
     if store.save_result(bid, result):
         store.drop_originals(bid)
     log.info("发票批次 %s 识别完成：文件 %s 个，发票 %s 张，未识别 %s 项，出错 %s 个，耗时 %.1fs",

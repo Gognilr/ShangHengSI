@@ -36,6 +36,18 @@
   margin-bottom: 16px;
 }
 
+/* 仅长列表按需使用；跟随所在滚动区，不固定到整页，也不盖过下拉或抽屉。 */
+.si-sticky-controls {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 3;
+  box-sizing: border-box;
+  padding: 8px;
+  border: 1px solid var(--si-hair);
+  border-radius: var(--si-radius-md);
+  background: var(--si-surface-1);
+}
+
 /* 表面（澄明第六节）：一切成组的内容放卡片——白底、1px 细线、极浅阴影、圆角 14；卡片之间 16 */
 .panel { background: var(--si-surface-1); border: 1px solid var(--si-hair); border-radius: var(--si-radius-card); padding: 20px 24px; box-shadow: var(--si-shadow-1); }
 .panel + .panel { margin-top: 16px; }

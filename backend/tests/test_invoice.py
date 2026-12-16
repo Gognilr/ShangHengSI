@@ -164,6 +164,67 @@ def _run(db_sessionmaker):
         db.commit()
 
 
+def test_append_and_exclude_keep_previous_batch(mem, alice, db_sessionmaker, monkeypatch):  # noqa: F811
+    from app.invoice import job
+
+    client, csrf = alice
+    headers = {"X-CSRF-Token": csrf}
+
+    def send(number, value, previous=None, token=None):
+        data = f"<EInvoice><InvoiceNumber>{number}</InvoiceNumber><TotalTax-includedAmount>{value}</TotalTax-includedAmount></EInvoice>"
+        params = {k: v for k, v in {"append_to": previous, "request_id": token}.items() if v is not None}
+        return client.post(URL, params=params, headers=headers,
+                           files=[("files", ("invoice.xml", data.encode(), "text/xml"))])
+
+    def complete(bid):
+        with db_sessionmaker() as db:
+            row = db.scalars(select(Job).where(Job.payload["batch_id"].astext == bid)).one()
+            job.handle(db, row.payload)
+            db.execute(update(Job).where(Job.id == row.id).values(status="done", finished_at=func.now()))
+            db.commit()
+
+    first = send("26999000000000000001", "30.00")
+    assert first.status_code == 201
+    first_id = first.json()["id"]
+    complete(first_id)
+    calls = []
+    recognize = job.recognize.recognize
+
+    def count_recognition(*args, **kwargs):
+        calls.append(kwargs["source_id"])
+        return recognize(*args, **kwargs)
+
+    monkeypatch.setattr(job.recognize, "recognize", count_recognition)
+    second = send("26999000000000000002", "-10.00", first_id, "a" * 32)
+    assert second.status_code == 201, second.text
+    second_id = second.json()["id"]
+    assert send("26999000000000000002", "-10.00", first_id, "a" * 32).json() == {"id": second_id}
+    assert send("26999000000000000003", "1.00", first_id).status_code == 409
+    assert client.get(f"{URL}/{first_id}").json()["summary"]["total"] == "30.00"
+    complete(second_id)
+    visible = client.get(f"{URL}/{second_id}").json()
+    assert visible["input_count"] == 2 and visible["previous_batch_id"] == first_id
+    assert visible["summary"]["total"] == "20.00" and visible["summary"]["amount_count"] == 2
+    assert [r["sources"][0]["source_id"] for r in visible["rows"]] == ["1", "2"]
+    assert calls == ["2"]
+    for _ in range(2):
+        excluded = client.post(f"{URL}/{second_id}/exclude", headers=headers, json={"rows": [1]})
+        assert excluded.status_code == 200
+        assert [(r["seq"], r["total"]) for r in excluded.json()["rows"]] == [(2, "-10.00")]
+    exported = client.get(f"{URL}/{second_id}/excel")
+    assert load_workbook(io.BytesIO(exported.content))["发票清单"]["D2"].value == "26999000000000000002"
+    third = send("26999000000000000003", "1.00", second_id)
+    assert third.status_code == 201, third.text
+    third_id = third.json()["id"]
+    complete(third_id)
+    assert client.get(f"{URL}/{third_id}").json()["summary"]["total"] == "-9.00"
+    assert calls == ["2", "3"]
+    assert client.delete(f"{URL}/{third_id}", headers=headers).status_code == 204
+    for old_id in (first_id, second_id, third_id):
+        assert client.get(f"{URL}/{old_id}").status_code == 404
+        assert not store.batch_dir(old_id).exists()
+
+
 def test_batch_api_owner_export_and_clear(mem, alice, make_user, login, db_sessionmaker):  # noqa: F811
     client, csrf = alice
     h = {"X-CSRF-Token": csrf}
@@ -174,10 +235,10 @@ def test_batch_api_owner_export_and_clear(mem, alice, make_user, login, db_sessi
     assert r.status_code == 201, r.text
     bid = r.json()["id"]
     assert client.get(f"{URL}/{bid}").json()["status"] == "queued"
-    # 内存盘里只有密文，jobs 行只有批次 id 与 owner_id
+    # 内存盘里只有密文，jobs 行只有身份和计数元数据
     assert all(b"%PDF" not in p.read_bytes() for p in (mem / bid).iterdir())
     with db_sessionmaker() as db:
-        assert set(db.scalars(select(Job.payload)).one()) == {"batch_id", "owner_id"}
+        assert set(db.scalars(select(Job.payload)).one()) == {"batch_id", "owner_id", "input_count", "expanded_count", "input_bytes"}
     _run(db_sessionmaker)
 
     body = client.get(f"{URL}/{bid}").json()

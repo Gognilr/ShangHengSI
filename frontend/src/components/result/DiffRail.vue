@@ -83,7 +83,7 @@ async function exportTable() {
       <p v-if="diff.trace === 'flag'" class="note">本稿解析较早，只能按段落判断是否留痕。</p>
       <p v-if="diff.ocr" class="note">扫描件识字可能有误差，单字差异请对照原件。</p>
       <p v-if="diff.omitted?.length" class="note">稿件含{{ diff.omitted.join('、') }}，未对比。</p>
-      <div v-if="main.length" class="filters"><SiSegmented v-model="filter" :options="options" size="small" ariaLabel="按变化类型筛选" /></div>
+      <div v-if="main.length" class="filters si-sticky-controls"><SiSegmented v-model="filter" :options="options" size="small" ariaLabel="按变化类型筛选" /></div>
       <ul v-if="shown.length" class="list si-stagger">
         <li v-for="c in shown" :key="c.id">
           <button type="button" class="row" :class="{ on: c.id === selectedId, u: c.untracked }" @click="emit('pick', c)">
@@ -142,6 +142,7 @@ html:is([data-fx="lite"], [data-fx="off"]) .loading > :first-child { animation: 
 .sum-line .dot { margin: 0 6px; color: var(--si-ink-4); }
 .sum-line .warn { color: var(--si-warn-ink); font-weight: 600; }
 .note { margin: 0; padding: 6px 10px; border-radius: var(--si-radius-sm); background: var(--si-warn-soft); color: var(--si-warn-ink); font: var(--si-font-caption); }
+.filters { flex: none; margin: 0; padding: 4px; }
 .filters :deep(.si-segmented) { display: flex; width: 100%; }
 .filters :deep(.si-segmented button) { flex: 1; }
 .list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }

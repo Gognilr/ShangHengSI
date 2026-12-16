@@ -20,7 +20,7 @@ export interface Trip {
   act?: string
 }
 
-interface TripDef { names: string[]; mini?: number[]; local?: boolean }
+interface TripDef { names: string[]; mini?: number[]; local?: boolean; place?: string }
 export const TRIP_DEFS: Record<TripModule, TripDef> = {
   review: { names: ['读取', '确认遮住', '复检', '模型审核', '还原'] },
   chat: { names: ['读取附件', '遮住', '复检', '模型回答', '还原'] },
@@ -30,7 +30,7 @@ export const TRIP_DEFS: Record<TripModule, TripDef> = {
   transL: { names: ['读取', '本机翻译', '完成'], local: true },
   transC: { names: ['读取', '确认遮住', '复检', '模型翻译', '还原'] },
   local: { names: ['读取', '本机处理', '完成'], local: true },
-  inv: { names: ['读取', '本机识别', '生成清单'], local: true },
+  inv: { names: ['上传', '内网识别', '更新清单'], local: true, place: '公司内网' },
 }
 const GEN5 = ['读取', '遮住', '复检', '模型', '还原']
 const GEN3 = ['读取', '本机处理', '完成']
@@ -71,11 +71,15 @@ export function miniStations(t: Trip): Station[] {
   return stationsOf(gen, at, t.state)
 }
 export const isLocalTrip = (t: Trip) => !!TRIP_DEFS[t.mod].local
+export function tripPlace(t: Trip): string {
+  const def = TRIP_DEFS[t.mod]
+  return def.place ?? (def.local ? '全程本机' : '')
+}
 export const currentName = (t: Trip) => TRIP_DEFS[t.mod].names[t.at] ?? ''
 /** 读屏文字，例如“第 2 站 确认遮住：等你，2 份待确认” */
 export function tripAria(t: Trip): string {
   const def = TRIP_DEFS[t.mod]
-  if (t.state === 'done') return `${def.names.length} 站全部完成${def.local ? '，全程本机' : ''}${t.note ? '：' + t.note : ''}`
+  if (t.state === 'done') return `${def.names.length} 站全部完成${tripPlace(t) ? '，' + tripPlace(t) : ''}${t.note ? '：' + t.note : ''}`
   if (t.state === 'partial') return `${def.names.length} 站已走完，模型部分完成${t.note ? '：' + t.note : ''}`
   return `第 ${t.at + 1} 站 ${def.names[t.at]}：${STATE_WORD[t.state]}${t.note ? '，' + t.note : ''}`
 }
@@ -193,7 +197,7 @@ export function translateTrip(p: { status: string; engine?: 'local' | 'cloud' | 
   return { mod, at: work, state: 'todo', note: '待翻译' }
 }
 
-/** 发票管家（澄明二版 6.29）：本机三站“读取 · 本机识别 · 生成清单”，整条青色；完成后收成“已完成 · 全程本机” */
+/** 发票管家：三站“上传 · 内网识别 · 更新清单”，公司内网处理、不经外发模型。 */
 export function invoiceTrip(p: { upload?: number | null; status?: 'queued' | 'running' | 'done' | 'failed' | null; done?: number; total?: number; phase?: 'waiting_ocr' | 'recognizing' }): Trip {
   if (p.upload != null) return { mod: 'inv', at: 0, state: 'run', note: p.upload < 100 ? `正在上传 ${p.upload}%` : '正在读取' }
   if (p.status === 'failed') return { mod: 'inv', at: 1, state: 'fail', note: '识别未完成' }

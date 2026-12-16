@@ -199,7 +199,7 @@ async function retryMessage(mid: number) {
     <template v-else>
       <MeetingRecorder v-if="recordingOwner" :key="recordingOwner" ref="recorder" :owner-id="recordingOwner" :busy="uploading !== null" @recorded="upload([$event.file], $event)">
         <template #drop>
-          <div class="vb-drop" :class="{ dragging }" role="button" tabindex="0" @click="picker?.click()" @keydown.enter.self="picker?.click()" @dragover.prevent="dragging = true" @dragleave="dragging = false" @drop.prevent="drop">
+          <div class="vb-drop" :class="{ dragging }" role="button" tabindex="0" @click="picker?.click()" @keydown.enter.self.prevent="picker?.click()" @keydown.space.self.prevent="picker?.click()" @dragover.prevent="dragging = true" @dragleave="dragging = false" @drop.prevent="drop">
             <span class="mod-ic"><UploadCloud :size="18" :stroke-width="1.75" /></span>
             <div class="vd-t"><b>{{ uploading !== null ? (uploading < 100 ? `正在上传 ${uploading}%` : '上传完成，正在提交转写……') : dragging ? '松开即可加入' : '或把录音文件拖到这里' }}</b><span>MP3、M4A、WAV、AMR · 单个不超过 500 MB、3 小时</span></div>
             <el-button :disabled="uploading !== null" @click.stop="picker?.click()">选择录音</el-button>

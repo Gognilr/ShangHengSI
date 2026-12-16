@@ -26,6 +26,7 @@ const DOC = '.docx,.pdf,.xlsx,.doc,.wps,.rtf,.xls,.et,.jpg,.jpeg,.png'
 const picker = ref<HTMLInputElement>(), dragging = ref(false)
 const uploading = ref<number | null>(null), error = ref('')
 const recent = ref<HistoryItem[]>([])
+const recentLoading = ref(true), recentFailed = ref(false)
 
 const auth = useAuthStore()
 const storageMode = ref<StorageMode>('server'), storageBusy = ref(false), storageReady = ref(!platform.isDesktop)
@@ -122,10 +123,14 @@ function dragLeave() { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) d
 usePasteFiles(files => void upload(files), () => uploading.value === null)
 
 // 最近的审核：历史记录第一页中发起过审核的会话与旧审核任务，取前 5 条
-onMounted(async () => {
+async function loadRecent() {
+  recentLoading.value = true
+  recentFailed.value = false
   try { recent.value = (await assistantApi.history({ page: 1, type: 'review' })).items.slice(0, 5) }
-  catch { /* 列表失败不影响上传 */ }
-})
+  catch { recentFailed.value = true }
+  finally { recentLoading.value = false }
+}
+onMounted(loadRecent)
 // 每行（澄明二版 6.6）：按天的时间线，迷你往返线说进度，徽标只留结果的计数
 const rows = computed<(TimelineItem & { row: HistoryItem })[]>(() => recent.value.map(row => {
   const trip = rowTrip(row)
@@ -228,7 +233,7 @@ function open(row: HistoryItem) {
     </el-dialog>
     <!-- 纸叠（二版 6.6）：拖入时最上一张抬起；松手后纸滑进来，下方出现这份文件的迷你往返线 -->
     <div class="pile si-hov" :class="{ dragging, busy: uploading !== null }" role="button" tabindex="0" :aria-disabled="uploading !== null || !storageReady || storageBusy" aria-label="选择要审核的文件"
-      @click="choose()" @keydown.enter.self="choose()" @dragenter.prevent="dragEnter" @dragover.prevent @dragleave="dragLeave" @drop.prevent="drop">
+      @click="choose()" @keydown.enter.self.prevent="choose()" @keydown.space.self.prevent="choose()" @dragenter.prevent="dragEnter" @dragover.prevent @dragleave="dragLeave" @drop.prevent="drop">
       <SiIllus kind="stack" :on="dragging || uploading !== null" class="pile-obj" />
       <div class="pile-b">
         <h2>{{ dragging ? '松开即可加入' : '把文件放到这叠纸上' }}</h2>
@@ -246,9 +251,12 @@ function open(row: HistoryItem) {
     </div>
     <input ref="picker" class="file-input" type="file" multiple :accept="DOC" @change="picked">
     <input ref="draftPicker" class="file-input" type="file" :accept="DOC" @change="draftPicked">
-    <section v-if="rows.length" class="recent">
-      <div class="recent-head"><h2>最近的审核</h2><router-link to="/history" class="all">全部历史<ChevronRight :size="14" :stroke-width="1.75" /></router-link></div>
-      <TripTimeline :items="rows" @open="it => open(it.row)">
+    <section class="recent" :aria-busy="recentLoading">
+      <div class="recent-head"><h2>最近的审核</h2><router-link :to="{ name: 'history', query: { type: 'review' } }" class="all">全部历史<ChevronRight :size="14" :stroke-width="1.75" /></router-link></div>
+      <p v-if="recentLoading" class="hint" role="status">正在读取最近的审核…</p>
+      <div v-else-if="recentFailed" role="status" class="hint">暂时无法读取最近的审核。<el-button link type="primary" @click="loadRecent">重试</el-button></div>
+      <p v-else-if="!rows.length" class="hint">暂无审核记录。</p>
+      <TripTimeline v-else :items="rows" @open="it => open(it.row)">
         <template #actions="{ item }">
           <el-dropdown v-if="item.row.kind === 'session'" trigger="click" @command="() => pickDraft(item.row)">
             <button type="button" class="more" :aria-label="`${item.title} 的更多操作`"><Ellipsis :size="16" :stroke-width="1.75" /></button>

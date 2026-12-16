@@ -20,6 +20,9 @@ const emit = defineEmits<{ 'update:modelValue': [open: boolean]; updated: [view:
 const tab = ref<'open' | 'resolved'>('open')
 const items = ref<OaAttachmentIssue[]>([])
 const total = ref(0)
+const PAGE_SIZE = 100
+const pageNo = ref(1)
+const pageCount = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)))
 const loading = ref(false)
 const busyId = ref('')
 const batchBusy = ref(false)
@@ -229,10 +232,15 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const page = await invoiceSync.attachments(props.template.template_id, tab.value, 0, 100)
+    const page = await invoiceSync.attachments(props.template.template_id, tab.value, (pageNo.value - 1) * PAGE_SIZE, PAGE_SIZE)
     if (key !== seq) return
-    items.value = page.items
     total.value = page.total
+    if (pageNo.value > pageCount.value) {
+      pageNo.value = pageCount.value
+      await load()
+      return
+    }
+    items.value = page.items
   } catch (e) {
     if (key !== seq) return
     error.value = e instanceof ApiError && e.status === 403
@@ -244,11 +252,24 @@ async function load() {
 }
 
 watch(() => [props.modelValue, props.template?.template_id, tab.value], ([open]) => {
+  ++seq
   if (open) {
+    pageNo.value = 1
+    items.value = []
+    total.value = 0
     notice.value = ''
     void load()
   }
 })
+
+function movePage(delta: number) {
+  if (loading.value || batchBusy.value || busyId.value) return
+  const next = pageNo.value + delta
+  if (next < 1 || next > pageCount.value) return
+  pageNo.value = next
+  items.value = []
+  void load()
+}
 
 function switchTab(next: 'open' | 'resolved') {
   if (batchBusy.value || busyId.value) return
@@ -414,7 +435,7 @@ async function unignore(item: OaAttachmentIssue) {
 }
 
 async function reparseAll() {
-  if (batchBusy.value || busyId.value || !items.value.length) return
+  if (loading.value || error.value || batchBusy.value || busyId.value || !items.value.length) return
   batchBusy.value = true
   error.value = ''
   notice.value = ''
@@ -449,23 +470,30 @@ async function reparseAll() {
   <el-drawer :model-value="modelValue" :title="title" size="min(640px, 95vw)" destroy-on-close
     @update:model-value="emit('update:modelValue', $event)">
     <div class="att-drawer">
-      <p class="intro">
-        核对以下未能自动识别的 OA 报销单附件（支持 ZIP / RAR / 7Z 重新解压识别，以及 PDF、图片与压缩包成员在线预览和人工补录入账）。全部处理完成后，该流程的历史连续覆盖缺口将自动解除。
-      </p>
-      <div class="toolbar">
+      <div class="intro-row">
+        <p class="intro">
+          核对以下未能自动识别的 OA 报销单附件（支持 ZIP / RAR / 7Z 重新解压识别，以及 PDF、图片与压缩包成员在线预览和人工补录入账）。全部处理完成后，该流程的历史连续覆盖缺口将自动解除。
+        </p>
+        <el-button v-if="tab === 'open' && items.length" type="primary" :loading="batchBusy" :disabled="!!busyId || loading || !!error"
+          @click="reparseAll">{{ batchBusy ? batchProgress : `重新识别本页 ${items.length} 份` }}</el-button>
+      </div>
+      <div class="attachment-filter si-sticky-controls">
         <div class="tabs" role="group" aria-label="附件状态筛选">
           <button type="button" :aria-pressed="tab === 'open'" @click="switchTab('open')">待处理</button>
           <button type="button" :aria-pressed="tab === 'resolved'" @click="switchTab('resolved')">已人工忽略</button>
         </div>
-        <el-button v-if="tab === 'open' && items.length" type="primary" :loading="batchBusy" :disabled="!!busyId"
-          @click="reparseAll">{{ batchBusy ? batchProgress : '全部重新识别' }}</el-button>
+        <div v-if="pageCount > 1" class="tabs" role="group" aria-label="附件分页">
+          <el-button size="small" :disabled="pageNo <= 1 || loading || batchBusy || !!busyId" @click="movePage(-1)">上一页</el-button>
+          <span role="status">第 {{ pageNo }} / {{ pageCount }} 页 · 共 {{ total }} 份</span>
+          <el-button size="small" :disabled="pageNo >= pageCount || loading || batchBusy || !!busyId" @click="movePage(1)">下一页</el-button>
+        </div>
       </div>
 
-      <SiNotice v-if="error" type="error" title="操作未完成" :description="error" />
+      <SiNotice v-if="error" type="error" title="操作未完成" :description="error"><template #actions><el-button :disabled="loading || batchBusy || !!busyId" @click="load">重新读取附件</el-button></template></SiNotice>
       <SiNotice v-if="notice" type="info" :title="notice" />
 
       <SiCardSkeleton v-if="loading" :count="2" />
-      <p v-else-if="!items.length" class="empty">
+      <p v-else-if="!error && !items.length" class="empty">
         {{ tab === 'open' ? '当前没有待处理附件。该流程没有附件级覆盖缺口。' : '暂无已人工忽略的历史附件。' }}
       </p>
       <div v-else class="list" role="list">
@@ -517,7 +545,6 @@ async function reparseAll() {
           </div>
         </article>
       </div>
-      <p v-if="total > items.length" class="meta">当前显示前 {{ items.length }} 项，共 {{ total }} 项。</p>
     </div>
 
     <el-dialog v-model="previewOpen" :title="previewItem?.file_name || '附件预览'" width="min(920px, 94vw)"
@@ -630,9 +657,12 @@ async function reparseAll() {
 </template>
 
 <style scoped>
-.att-drawer { display: grid; gap: 14px; font: var(--si-font-body); color: var(--si-ink-1); }
-.intro { margin: 0; color: var(--si-ink-2); }
-.toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.att-drawer { display: flex; flex-direction: column; gap: 14px; font: var(--si-font-body); color: var(--si-ink-1); }
+.intro-row { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 8px 12px; }
+.intro { flex: 1 1 28ch; margin: 0; color: var(--si-ink-2); }
+.attachment-filter { padding: 4px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.attachment-filter .tabs { align-items: center; }
+.tabs button:focus-visible { outline: 2px solid var(--si-focus); outline-offset: -1px; }
 .tabs { display: inline-flex; padding: 4px; background: var(--si-surface-2); border-radius: var(--si-radius-md); gap: 4px; }
 .tabs button { border: 0; background: transparent; cursor: pointer; padding: 6px 12px; border-radius: var(--si-radius-control); font: var(--si-font-body); color: var(--si-ink-2); }
 .tabs button[aria-pressed="true"] { background: var(--si-surface-1); color: var(--si-blue-ink); font-weight: 600; box-shadow: var(--si-shadow-1); }

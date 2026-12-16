@@ -370,7 +370,7 @@ function step(delta: number) {
       <template v-for="side in (['baseline', 'revised'] as const)" :key="side">
         <div :ref="side === 'baseline' ? (el => { firstSheet = el as HTMLElement }) : undefined" class="sheet si-hov" :class="[side, { full: !!files[side].value, drag: dragSide === side, guide: side === 'revised' && !!baseline && !revised }]"
           role="button" tabindex="0" :aria-label="`选择${LABEL[side]}`" :aria-disabled="busy"
-          @click="!busy && pickers[side].value?.click()" @keydown.enter.self="!busy && pickers[side].value?.click()"
+          @click="!busy && pickers[side].value?.click()" @keydown.enter.self.prevent="!busy && pickers[side].value?.click()" @keydown.space.self.prevent="!busy && pickers[side].value?.click()"
           @dragenter.prevent="dragSide = side" @dragover.prevent @dragleave.self="dragSide = null" @drop.prevent="drop($event, side)">
           <span class="sp"><component :is="files[side].value ? FileText : FilePlus" :size="26" :stroke-width="1.5" /></span>
           <b>{{ LABEL[side] }}</b>

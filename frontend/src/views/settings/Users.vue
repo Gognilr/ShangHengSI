@@ -390,18 +390,20 @@ async function submitReset() {
             <template #actions><el-button link type="primary" @click="returnToDirectory">去公司与部门</el-button></template>
           </SiNotice>
 
-          <div class="filters" role="group" aria-label="筛选人员账号">
+          <div class="filters si-sticky-controls" role="group" aria-label="筛选人员账号">
             <el-input ref="searchInput" v-model="query" clearable aria-label="搜索账号" placeholder="搜姓名或用户名">
               <template #prefix><Search :size="16" :stroke-width="1.75" aria-hidden="true" /></template>
             </el-input>
-            <el-select v-model="companyFilter" filterable clearable :disabled="pendingOnly" aria-label="筛选公司"
-              placeholder="全部公司" value-on-clear="" @change="deptFilter = ''">
-              <el-option v-for="c in companies" :key="c.id" :value="c.id" :label="c.name + (c.enabled ? '' : '（已停用）')" />
-            </el-select>
-            <el-select v-model="deptFilter" filterable clearable aria-label="筛选部门" placeholder="全部部门"
-              value-on-clear="" :disabled="pendingOnly || !companyFilter">
-              <el-option v-for="d in departments" :key="d.id" :value="d.id" :label="d.name + (d.enabled ? '' : '（已停用）')" />
-            </el-select>
+            <div class="organization-filters">
+              <el-select v-model="companyFilter" filterable clearable :disabled="pendingOnly" aria-label="筛选公司"
+                placeholder="全部公司" value-on-clear="" @change="deptFilter = ''">
+                <el-option v-for="c in companies" :key="c.id" :value="c.id" :label="c.name + (c.enabled ? '' : '（已停用）')" />
+              </el-select>
+              <el-select v-model="deptFilter" filterable clearable aria-label="筛选部门" placeholder="全部部门"
+                value-on-clear="" :disabled="pendingOnly || !companyFilter">
+                <el-option v-for="d in departments" :key="d.id" :value="d.id" :label="d.name + (d.enabled ? '' : '（已停用）')" />
+              </el-select>
+            </div>
             <el-button class="pending-toggle" :class="{ 'is-selected': pendingOnly }" :aria-pressed="pendingOnly"
               :aria-label="'待分配 ' + pending + ' 人'" @click="pendingOnly = !pendingOnly">
               待分配 <span class="filter-count" aria-hidden="true">{{ pending }}</span>
@@ -645,7 +647,8 @@ async function submitReset() {
 .account-tabs :deep(.el-tabs__content) { overflow: visible; }
 .account-tabs :deep(.el-tabs__header) { margin-bottom: 20px; }
 .load-error, .setup-note { margin: 0 0 16px; }
-.filters { display: grid; grid-template-columns: minmax(140px, 1.35fr) repeat(2, minmax(112px, 1fr)) auto; gap: 8px; align-items: start; }
+.filters { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 2fr) auto; gap: 8px; align-items: start; margin-bottom: 4px; }
+.organization-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0; }
 .filters :deep(.el-select) { width: 100%; min-width: 0; }
 .pending-toggle.is-selected { border-color: var(--si-brand-line); color: var(--si-blue-ink); background: var(--si-zone-l); }
 .filter-count { display: inline-grid; place-items: center; min-width: 24px; min-height: 20px; padding: 0 5px; margin-left: 6px; border-radius: var(--si-radius-badge); background: var(--si-warn-soft); color: var(--si-warn-ink); font: var(--si-font-badge); font-variant-numeric: tabular-nums; }
@@ -717,8 +720,7 @@ async function submitReset() {
   .urow .actions-column { grid-area: 2 / 3 / 3 / 4; }
   .compact-role-label { display: inline; }
   .filters { grid-template-columns: minmax(0, 1fr) auto; }
-  .filters > :nth-child(2), .filters > :nth-child(3) { grid-row: 2; }
-  .filters > :nth-child(4) { grid-area: 1 / 2; }
+  .filters > :deep(.el-input) { grid-column: 1 / -1; }
 }
 @container accounts (max-width: 390px) {
   .urow { grid-template-columns: minmax(0, 1fr) auto; padding-inline: 12px; }

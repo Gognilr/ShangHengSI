@@ -166,17 +166,24 @@ function onHandled(f: Finding) {
 function onKey(e: KeyboardEvent) {
   if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.isComposing) return
   if (props.localOnly || !props.run || props.runLoading || !rail.value?.offsetParent) return
-  if (inField(e.target) || document.body.classList.contains('el-popup-parent--hidden')) return
+  if (e.defaultPrevented || !(e.target instanceof Element) ||
+    (e.target !== rail.value && !e.target.closest('[data-finding]')) ||
+    inField(e.target) || document.body.classList.contains('el-popup-parent--hidden')) return
   const key = e.key.toLowerCase()
-  if (key === 'arrowdown' || key === 'j') { e.preventDefault(); step(1) }
-  else if (key === 'arrowup' || key === 'k') { e.preventDefault(); step(-1) }
+  if (key === 'arrowdown' || key === 'j' || key === 'arrowup' || key === 'k') {
+    e.preventDefault()
+    rail.value.focus({ preventScroll: true })
+    step(key === 'arrowdown' || key === 'j' ? 1 : -1)
+  }
+  else if (e.target !== rail.value &&
+    e.target.closest('[data-finding]')?.getAttribute('data-finding') !== props.selectedId) return
   else if (key === 'a') { e.preventDefault(); void handle('adopted') }
   else if (key === 'i') { e.preventDefault(); void handle('ignored') }
 }
-onMounted(() => document.addEventListener('keydown', onKey))
-onBeforeUnmount(() => { document.removeEventListener('keydown', onKey); window.clearTimeout(handledTimer) })
+onBeforeUnmount(() => window.clearTimeout(handledTimer))
 
 const aiEl = ref<HTMLElement>()
+const aiFilters = ref<HTMLElement>()
 function showCoverage() {
   detailsOpen.value = !detailsOpen.value
   if (aiEl.value) aiEl.value.scrollTop = 0
@@ -194,12 +201,15 @@ watch(() => props.selectedId, async (id) => {
   if (!card) return
   let top = 0
   for (let el: HTMLElement | null = card; el && el !== zone; el = el.offsetParent as HTMLElement | null) top += el.offsetTop
-  zone.scrollTo({ top: Math.max(0, top - parseFloat(getComputedStyle(zone).paddingTop)), behavior: fx.value === 'off' ? 'auto' : 'smooth' })
+  const padding = parseFloat(getComputedStyle(zone).paddingTop)
+  // 筛选在同一栏内吸顶；原文定位时给筛选实际高度留位，窄栏换行也不会盖住命中的卡片。
+  const inset = padding + (aiFilters.value ? aiFilters.value.offsetHeight + 8 : 0)
+  zone.scrollTo({ top: Math.max(0, top - inset), behavior: fx.value === 'off' ? 'auto' : 'smooth' })
 })
 </script>
 
 <template>
-  <aside ref="rail" class="rail">
+  <aside ref="rail" class="rail" tabindex="0" aria-label="审核意见，可使用方向键切换" @keydown="onKey">
     <div class="rp-tabs">
       <span class="tab on">意见</span>
       <button v-if="diffCount !== undefined" type="button" class="tab" @click="emit('diffTab')">变化<span class="tab-n num">{{ diffCount ?? '…' }}</span></button>
@@ -237,7 +247,7 @@ watch(() => props.selectedId, async (id) => {
       <template v-if="!localOnly">
         <EmptyState v-if="run?.status === 'failed'" title="未取得有效 AI 结论" description="模型审核未完成，请重新审核。本机计算的结果在上方。" />
         <SiZone v-else-if="run" kind="ai" :count="live.length">
-          <div class="z-rows">
+          <div ref="aiFilters" class="z-rows si-sticky-controls" role="group" aria-label="筛选审核意见">
             <div class="filter-row">
               <SiSegmented v-model="severity" :options="severityOptions" size="small" ariaLabel="按等级筛选" class="sev-switch" />
               <div class="filter-selects">
@@ -314,7 +324,7 @@ watch(() => props.selectedId, async (id) => {
 .z-btn { display: inline-flex; align-items: center; gap: 2px; height: 26px; padding: 0 8px; border: 0; border-radius: var(--si-radius-sm); background: transparent; color: var(--si-blue-ink); font: var(--si-font-label-sm); cursor: pointer; }
 .z-btn:hover { background: var(--si-surface-1); }
 .z-btn:focus-visible { outline: 2px solid var(--si-focus); outline-offset: 1px; }
-.z-rows { display: flex; flex-direction: column; gap: 10px; margin-bottom: 12px; }
+.z-rows { display: flex; flex-direction: column; gap: 8px; margin: 0 -6px 12px; padding: 6px; border-color: var(--si-ai-line); background: var(--si-zone-m); }
 /* 依据问题栏实际可用宽度折行；拖窄栏宽时把两个下拉一起移到下一行。 */
 .filter-row, .filter-selects { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .sev-switch { flex: 1 0 auto; display: flex; }

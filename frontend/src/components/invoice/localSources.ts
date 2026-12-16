@@ -98,7 +98,7 @@ async function unpack(zip: File, header: DataView, entry: ReturnType<typeof zipE
   }
 }
 
-export async function localSources(files: readonly File[], signal: AbortSignal) {
+export async function localSources(files: readonly File[], signal: AbortSignal, offset = 0, prefix = '') {
   const sources: InvoicePrintSource[] = []
   let needsExtract = 0
   let count = 0
@@ -113,7 +113,7 @@ export async function localSources(files: readonly File[], signal: AbortSignal) 
   }
   for (const [index, file] of files.entries()) {
     signal.throwIfAborted()
-    const id = String(index + 1)
+    const id = prefix + String(offset + index + 1)
     if (ext(file.name) !== 'zip') {
       addEntry(file.size, file.name)
       addSize(file.size)

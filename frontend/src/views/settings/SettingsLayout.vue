@@ -53,7 +53,7 @@ const activeTab = computed(() => {
       </nav>
       <div ref="root" class="settings-content">
         <nav v-if="anchors.length >= 4" class="section-nav" aria-label="本页分节"><el-button v-for="section in anchors" :key="section.id" text :type="activeSection === section.id ? 'primary' : 'default'" :aria-current="activeSection === section.id ? 'location' : undefined" @click="jump(section)">{{ section.title }}</el-button></nav>
-        <div class="settings-body">
+        <div class="settings-body" :class="{ 'matrix-pane': activeTab === 'roles' }">
           <router-view v-slot="{ Component }"><Transition name="si-page"><component :is="Component" :key="activeTab" /></Transition></router-view>
         </div>
       </div>
@@ -76,6 +76,8 @@ const activeTab = computed(() => {
 .nav-item:focus-visible { outline-offset: -2px; }
 .settings-content { min-width: 0; overflow-y: auto; padding: 2px 4px 8px 2px; }
 .settings-body { padding: 0; }
+/* 权限矩阵的横、纵滚动都留在表格内；设置内容区不再跟着表格重复滚动。 */
+.settings-body.matrix-pane { height: 100%; }
 /* 各页自带的外层面板不再画边框与底色：卡片由每个分组（SettingSection）自己画 */
 .settings-body :deep(.panel) { padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
 /* 表单标签宽 140，控件宽 360（澄明 8.9） */

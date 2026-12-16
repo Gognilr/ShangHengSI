@@ -20,6 +20,8 @@ import SiSegmented from '@/components/ui/SiSegmented.vue'
 import SiStagger from '@/components/ui/SiStagger.vue'
 import SiTrip from '@/components/ui/SiTrip.vue'
 import { useAuthStore } from '@/stores/auth'
+import { transferFiles, usePasteFiles } from '@/composables/usePasteFiles'
+import { matchesRemoval, rowMatchesFace, summarizeInvoiceRows, type InvoiceRemoval } from '@/components/invoice/liveSnapshot'
 import { useFx } from '@/utils/motion'
 import { saveBlob } from '@/utils/save'
 import { formatClock } from '@/utils/time'
@@ -46,7 +48,8 @@ const overrides = ref(new Map<string, boolean>())
 const manual = ref(new Map<number, string>())
 const resumed = ref(false)
 // 即使旧批到期或提交失败，本次换批的文件仍使用原有排版勾选。
-const replacing = ref(false)
+const workspaceMode = ref<'server' | 'local'>('server')
+const hiddenFaces = computed(() => new Set(removed.value))
 let localSession = new AbortController()
 let active = true
 
@@ -76,20 +79,30 @@ function remember(id: string | null) {
 function recalled(): string | null { try { return localStorage.getItem(storeKey.value) } catch { return null } }
 
 const batch = shallowRef<InvoiceBatch | null>(null)
+const stable = shallowRef<InvoiceBatch | null>(null)
 const upload = ref<number | null>(null)
 const clearing = ref(false)
 const error = ref('')
 const notice = ref('')
 const added = ref(0)
+const expectedInputs = ref(0)
+const staged = shallowRef<File[]>([])
+const retryableUpload = ref(false)
+const pendingRemoval = shallowRef<InvoiceRemoval[]>([])
+const removing = ref(false)
+const removalFailed = ref(false)
+type StagedRequest = { files: File[]; token: string; appendTo?: string }
+let request: StagedRequest | null = null
+let localOnlyInputs = 0
+
 const work = computed(() => originals.value.length > 0 || !!batch.value)
 const finished = computed(() => batch.value?.status === 'done')
-const canGenerate = computed(() => originals.value.length > 0 && upload.value == null && !clearing.value
-  && (!batch.value || resumed.value || batch.value.status === 'failed' || !!error.value))
-const generateLabel = computed(() => replacing.value
-  ? `用本次 ${originals.value.length} 个文件重新生成`
-  : batch.value?.status === 'failed' || error.value ? '重新生成清单' : '生成清单')
 const pollUnavailable = ref(false)
 const waiting = computed(() => batch.value?.status === 'queued' || batch.value?.progress.phase === 'waiting_ocr')
+const processing = computed(() => upload.value != null || staged.value.length > 0
+  || batch.value?.status === 'queued' || batch.value?.status === 'running')
+const canAdd = computed(() => !clearing.value && !readingFiles.value && !printLocked.value
+  && !retryableUpload.value && (!batch.value || !!stable.value?.input_count || !resumed.value))
 const trip = computed(() => invoiceTrip({ upload: upload.value, status: batch.value?.status, done: batch.value?.progress.done, total: batch.value?.progress.total, phase: batch.value?.progress.phase }))
 
 let poll: ReturnType<typeof setTimeout> | undefined, expiry: ReturnType<typeof setTimeout> | undefined
@@ -104,14 +117,23 @@ watch(() => auth.user?.id, () => {
   active = false
   stopTimers()
   releaseLocal()
-  batch.value = null
+  batch.value = stable.value = null
+  staged.value = []
+  request = null
+  pendingRemoval.value = []
   upload.value = null
 }, { flush: 'sync' })
 
 function forgetBatch() {
   pollUnavailable.value = false
   stopTimers()
-  batch.value = null
+  batch.value = stable.value = null
+  staged.value = []
+  pendingRemoval.value = []
+  removalFailed.value = retryableUpload.value = false
+  request = null
+  expectedInputs.value = 0
+  localOnlyInputs = 0
   onlyHinted.value = false
   manual.value.clear()
   resumed.value = false
@@ -119,31 +141,70 @@ function forgetBatch() {
 }
 
 function batchUnavailable() {
+  if (stable.value && batch.value?.id !== stable.value.id) {
+    batch.value = stable.value
+    remember(stable.value.id)
+    retryableUpload.value = !!request
+    error.value = '未能取得新增结果，仍显示上一批已确认清单。'
+    return
+  }
   forgetBatch()
-  notice.value = '上次清单已到期或已清除。'
+  if (originals.value.length) workspaceMode.value = 'local'
+  notice.value = '上次清单已到期或已清除。已读的本机票面不受影响。'
 }
 
-function watchBatch(id: string) {
+function watchBatch(id: string, previous?: string) {
   pollUnavailable.value = false
   stopTimers()
-  batch.value = { id, status: 'queued', progress: { done: 0, total: 0 }, expires_at: '' }
+  batch.value = { id, status: 'queued', progress: { done: 0, total: 0 }, expires_at: '', previous_batch_id: previous }
   void refresh(id)
 }
 
 async function refresh(id: string) {
-  if (!active || batch.value?.id !== id || clearing.value) return
-  const request = ++refreshRequest
-  const isCurrent = () => active && batch.value?.id === id && !clearing.value && request === refreshRequest
+  if (!active || batch.value?.id !== id || clearing.value || removing.value) return
+  const version = ++refreshRequest
+  const isCurrent = () => active && batch.value?.id === id && !clearing.value && version === refreshRequest
   try {
     const b = await invoiceApi.get(id)
     if (!isCurrent()) return
     const left = Date.parse(b.expires_at) - Date.now()
     if (left <= 0) { batchUnavailable(); return }
+    const previous = b.previous_batch_id || batch.value?.previous_batch_id
+    b.previous_batch_id = previous
+    if (stable.value && stable.value.id !== id && Date.parse(stable.value.expires_at) <= Date.now()) stable.value = null
+    if (!stable.value && previous && b.status !== 'done') {
+      try {
+        const old = await invoiceApi.get(previous)
+        if (!isCurrent()) return
+        if (old.status === 'done' && Date.parse(old.expires_at) > Date.now()) stable.value = old
+      } catch { if (!isCurrent()) return }
+    }
     pollUnavailable.value = false
     batch.value = b
-    if (b.status === 'queued' || b.status === 'running') { poll = setTimeout(() => void refresh(id), 1000); return }
-    if (Number.isFinite(left)) expiry = setTimeout(() => {
-      if (isCurrent()) watchBatch(id)
+    expectedInputs.value = Math.max(expectedInputs.value, b.input_count ?? 0)
+    if (b.status === 'queued' || b.status === 'running') {
+      poll = setTimeout(() => void refresh(id), 1000)
+      return
+    }
+    if (b.status === 'done') {
+      if (stable.value?.id !== b.id) manual.value.clear()
+      stable.value = b
+      request = null
+      retryableUpload.value = false
+      // 先处理 OCR 期间已要求的移除，之后才扩展该快照。
+      await nextTick()
+      if (isCurrent()) pump()
+    } else {
+      retryableUpload.value = !!request
+      error.value = b.error || '这一批未能完成识别。'
+      if (!request) {
+        batch.value = stable.value
+        remember(stable.value?.id ?? null)
+        if (!stable.value) expectedInputs.value = 0
+      }
+    }
+    if (Number.isFinite(left) && isCurrent()) expiry = setTimeout(() => {
+      if (isCurrent()) void refresh(id)
     }, left)
   } catch (e) {
     if (!isCurrent()) return
@@ -152,7 +213,7 @@ async function refresh(id: string) {
       return
     }
     pollUnavailable.value = true
-    // 网络抖动：稍后再取，不重新提交批次
+    // 网络抖动只查询原批次，不重新上传。
     poll = setTimeout(() => void refresh(id), 3000)
   }
 }
@@ -165,47 +226,66 @@ onMounted(() => {
     watchBatch(id)
   }
   else if (id) remember(null)
-  window.addEventListener('paste', onPaste)
 })
-onBeforeUnmount(() => window.removeEventListener('paste', onPaste))
+usePasteFiles(files => void start(files, workspaceMode.value), () => canAdd.value)
 
-/* ================= 收票：拖入、点击、粘贴 ================= */
+/* ================= 收票：明确选择上传，或只做本机排版 ================= */
 const picker = ref<HTMLInputElement>()
+const pickerMode = ref<'server' | 'local'>('server')
 const dragging = ref(false)
 let dragDepth = 0
 const drops = ref<{ k: number; i: number }[]>([])
 const dropMore = ref(0)
 
-async function start(list: File[]) {
-  if (!active || readingFiles.value || clearing.value || originals.value.length) return
-  const msg = precheck(list)
+function chooseFiles(mode = workspaceMode.value) {
+  if (clearing.value || readingFiles.value || printLocked.value || (mode === 'server' && !canAdd.value)) return
+  pickerMode.value = mode
+  picker.value?.click()
+}
+
+async function start(list: File[], mode: 'server' | 'local') {
+  if (!active || readingFiles.value || clearing.value || printLocked.value || (mode === 'server' && !canAdd.value)) return
+  const msg = precheck([...originals.value, ...list])
   if (msg) { error.value = msg; return }
+  if (mode === 'server' && expectedInputs.value + list.length > 100) {
+    error.value = '本批累计最多接收 100 个原始文件，请分批整理。'
+    return
+  }
   error.value = ''
   notice.value = ''
-  // 完整档：文件化作小票卡依次落进票夹（每张晚 45 ms，最多 8 张，其余写 +n），落完再收成窄带
-  const anim = fx.value === 'full' && !work.value
-  if (anim) {
+  const wasEmpty = !work.value
+  if (wasEmpty) workspaceMode.value = mode
+  const owner = localSession.signal
+  const offset = mode === 'server' ? expectedInputs.value : localOnlyInputs
+  added.value = list.length
+  readingFiles.value = true
+  if (fx.value === 'full' && wasEmpty) {
     drops.value = list.slice(0, 8).map((_, i) => ({ k: Date.now() + i, i }))
     dropMore.value = Math.max(0, list.length - 8)
   }
-  added.value = list.length
-  readingFiles.value = true
-  const hadBatch = !!batch.value
-  const owner = localSession.signal
-  const landed = anim ? new Promise(r => setTimeout(r, 560 + Math.min(list.length, 8) * 45)) : Promise.resolve()
+  if (wasEmpty) view.value = 'layout'
+  if (mode === 'server') {
+    expectedInputs.value += list.length
+    staged.value = [...staged.value, ...list]
+    // 用户在明确标注的内网上传区投票即开始识别，和排版读取并行。
+    pump()
+  } else localOnlyInputs += list.length
+  originals.value = [...originals.value, ...list]
   try {
-    const { sources, needsExtract: count } = await localSources(list, owner)
-    await landed
+    const { sources, needsExtract: count } = await localSources(list, owner, offset, mode === 'local' ? 'local-' : '')
     if (owner.aborted) return
-    replacing.value = hadBatch
-    originals.value = list
-    printSources.value = new Map(sources.map(source => [source.id, source.file]))
-    names.value = new Map(sources.map(source => [source.id, source.file.name]))
-    needsExtract.value = count
-    if (!hadBatch) view.value = 'layout'
-    void engine.setSources(sources)
+    printSources.value = new Map([...printSources.value, ...sources.map(source => [source.id, source.file] as const)])
+    names.value = new Map([...names.value, ...sources.map(source => [source.id, source.file.name] as const)])
+    needsExtract.value += count
+    await engine.appendSources(sources)
   } catch (e) {
-    if (!owner.aborted) error.value = e instanceof Error ? e.message : '无法读取本批文件，请重新选择'
+    if (!owner.aborted) {
+      if (mode === 'local') {
+        originals.value = originals.value.slice(0, -list.length)
+        localOnlyInputs -= list.length
+      }
+      notice.value = e instanceof Error ? e.message : '部分本机票面无法打开。'
+    }
   } finally {
     if (!owner.aborted) {
       readingFiles.value = false
@@ -215,35 +295,53 @@ async function start(list: File[]) {
   }
 }
 
-async function generate() {
-  if (!active || !canGenerate.value) return
+function pump() {
+  if (!active || clearing.value || removing.value || upload.value != null || removalFailed.value || retryableUpload.value) return
+  if (batch.value && batch.value.status !== 'done') return
+  if (pendingRemoval.value.length && stable.value) {
+    void flushRemoval()
+  } else if (staged.value.length) {
+    const files = staged.value
+    staged.value = []
+    request = { files, appendTo: stable.value?.id, token: crypto.randomUUID().replaceAll('-', '') }
+    void submitRequest()
+  }
+}
+
+async function submitRequest() {
+  if (!active || !request || upload.value != null || clearing.value || removing.value) return
+  const submitted = request
   const owner = localSession.signal
-  const previousId = batch.value?.id
   upload.value = 0
+  retryableUpload.value = false
   error.value = ''
-  notice.value = ''
   try {
-    const { id } = await invoiceApi.upload(originals.value, (loaded, total) => {
+    const { id } = await invoiceApi.upload(submitted.files, (loaded, total) => {
       if (!owner.aborted) upload.value = total ? Math.round(loaded / total * 100) : 0
-    })
-    if (owner.aborted) return
-    resumed.value = false
-    onlyHinted.value = false
-    manual.value.clear()
+    }, { appendTo: submitted.appendTo, requestId: submitted.token })
+    if (owner.aborted || request !== submitted) return
     ticked.value = 0
-    notice.value = ''
     remember(id)
-    watchBatch(id)
+    watchBatch(id, submitted.appendTo)
   } catch (e) {
-    if (!owner.aborted) {
-      error.value = e instanceof ApiError ? e.message : '上传失败，请稍后重试'
-      // 失败可能发生在旧批已经被替换之后，重新确认旧批是否还在。
-      if (previousId && batch.value?.id === previousId) watchBatch(previousId)
+    if (!owner.aborted && request === submitted) {
+      retryableUpload.value = true
+      error.value = e instanceof ApiError ? e.message : '暂未收到上传结果。重试将继续使用原请求，不重复识别。'
     }
   } finally {
     if (!owner.aborted) upload.value = null
   }
 }
+
+function retryRecognition() {
+  if (!request || !retryableUpload.value) return
+  if (batch.value?.status === 'failed') {
+    request = { ...request, token: crypto.randomUUID().replaceAll('-', '') }
+    batch.value = stable.value
+  }
+  void submitRequest()
+}
+
 const showEntry = computed(() => !work.value || drops.value.length > 0)
 onMounted(async () => {
   try {
@@ -258,29 +356,23 @@ function pick(e: Event) {
   const input = e.target as HTMLInputElement
   const files = Array.from(input.files ?? [])
   input.value = ''
-  if (files.length) void start(files)
+  if (files.length) void start(files, pickerMode.value)
 }
 function onDragEnter(e: DragEvent) { if (!e.dataTransfer?.types.includes('Files')) return; dragDepth++; dragging.value = true }
 function onDragLeave() { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) dragging.value = false }
 function onDrop(e: DragEvent) {
   dragDepth = 0; dragging.value = false
-  const files = Array.from(e.dataTransfer?.files ?? [])
-  if (files.length) void start(files)
-}
-function onPaste(e: ClipboardEvent) {
-  if (originals.value.length || readingFiles.value || clearing.value) return
-  const t = e.target as HTMLElement | null
-  if (t && (t.isContentEditable || /^(INPUT|TEXTAREA)$/.test(t.tagName))) return
-  const files = Array.from(e.clipboardData?.files ?? [])
-  if (!files.length) return
-  e.preventDefault()
-  void start(files)
+  const files = transferFiles(e.dataTransfer)
+  if (files.length) void start(files, workspaceMode.value)
 }
 
 /* ================= 结果 ================= */
-const rows = computed<InvoiceRow[]>(() => batch.value?.rows ?? [])
+const rows = computed<InvoiceRow[]>(() => {
+  const b = stable.value
+  return b?.rows?.filter(row => !pendingRemoval.value.some(removal => matchesRemoval(b.id, row, removal))) ?? []
+})
 const candidates = computed(() => new Map(rows.value.map(row => [
-  row.seq, resumed.value ? [] : rowCandidates(row, printable.value),
+  row.seq, rowCandidates(row, printable.value),
 ])))
 const selected = computed(() => {
   const suppressed = new Set<string>()
@@ -293,7 +385,7 @@ const selected = computed(() => {
   }
   return printable.value.filter(face => {
     const key = faceKey(face)
-    return overrides.value.get(key) ?? (replacing.value || preferred.has(key) || !suppressed.has(key))
+    return overrides.value.get(key) ?? (preferred.has(key) || !suppressed.has(key))
   })
 })
 
@@ -324,7 +416,7 @@ function pickOptions(row: InvoiceRow) {
     key: faceKey(face), group: [face], label: faceLabel([face]), hinted: hints.has(names.value.get(face.sourceId) ?? ''),
   })).sort((a, b) => Number(b.hinted) - Number(a.hinted))
 }
-const optionsByRow = computed(() => new Map((resumed.value ? [] : rows.value).map(row => [row.seq, pickOptions(row)])))
+const optionsByRow = computed(() => new Map(rows.value.filter(row => row.sources?.some(ref => printSources.value.has(ref.source_id))).map(row => [row.seq, pickOptions(row)])))
 const selectedKeys = computed(() => new Set(selected.value.map(faceKey)))
 
 function chooseRow(row: InvoiceRow, key: string) {
@@ -348,11 +440,71 @@ function chosenRow(row: InvoiceRow) {
 }
 const onlyHinted = ref(false)
 const shownRows = computed(() => onlyHinted.value ? rows.value.filter(r => r.hints.length) : rows.value)
-const summary = computed(() => batch.value?.summary)
-const fileCount = computed(() => upload.value != null || (resumed.value && originals.value.length)
-  ? originals.value.length
-  : batch.value?.progress.total || originals.value.length)
-const unrecognized = computed(() => batch.value?.unrecognized ?? [])
+const summary = computed(() => summarizeInvoiceRows(rows.value))
+const fileCount = computed(() => expectedInputs.value || stable.value?.input_count || batch.value?.progress.total || originals.value.length)
+const unrecognized = computed(() => stable.value?.unrecognized ?? [])
+
+function requestRemoval(row: InvoiceRow, removeAllFaces = true) {
+  const current = stable.value
+  if (!current || clearing.value || pendingRemoval.value.some(removal => matchesRemoval(current.id, row, removal))) return
+  if (removeAllFaces) {
+    for (const face of engine.faces.value) if (rowMatchesFace(row, face)) removed.value.add(faceKey(face))
+  }
+  pendingRemoval.value = [...pendingRemoval.value, { batch: current.id, row }]
+  void nextTick(pump)
+}
+
+function removeFace(face: InvoiceFace) { removed.value.add(faceKey(face)) }
+
+watch([stable, engine.faces, hiddenFaces], () => {
+  const current = stable.value
+  if (!current) return
+  for (const row of rows.value) {
+    if (!row.sources?.length || !row.sources.every(ref => printSources.value.has(ref.source_id))) continue
+    const faces = engine.faces.value.filter(face => rowMatchesFace(row, face))
+    if (faces.length && faces.every(face => hiddenFaces.value.has(faceKey(face)))) requestRemoval(row, false)
+  }
+})
+
+async function flushRemoval() {
+  const current = stable.value
+  if (!current || removing.value) return
+  const intents = pendingRemoval.value
+  const seqs = current.rows?.filter(row => intents.some(removal => matchesRemoval(current.id, row, removal))).map(row => row.seq) ?? []
+  if (!seqs.length) {
+    pendingRemoval.value = pendingRemoval.value.filter(item => !intents.includes(item))
+    void nextTick(pump)
+    return
+  }
+  const owner = localSession.signal
+  ++refreshRequest
+  clearTimeout(expiry)
+  removing.value = true
+  try {
+    const updated = await invoiceApi.exclude(current.id, seqs)
+    if (owner.aborted || stable.value?.id !== current.id) return
+    stable.value = updated
+    if (batch.value?.id === current.id) {
+      batch.value = updated
+      const left = Date.parse(updated.expires_at) - Date.now()
+      if (Number.isFinite(left)) expiry = setTimeout(() => void refresh(current.id), Math.max(0, left))
+    }
+    pendingRemoval.value = pendingRemoval.value.filter(item => !intents.includes(item))
+  } catch {
+    if (!owner.aborted) {
+      removalFailed.value = true
+      error.value = '清单移除尚未同步。当前预览保留你的选择，请重试后再下载。'
+    }
+  } finally {
+    if (!owner.aborted) { removing.value = false; void nextTick(pump) }
+  }
+}
+
+function retryRemoval() {
+  removalFailed.value = false
+  error.value = ''
+  pump()
+}
 // 识别中：每识别完一个文件弹入一行占位，正在识别的那一行带扫描光条（预览行在全部识别完后才有内容，V36Q-22）
 const pending = computed(() => {
   const p = batch.value?.progress
@@ -366,7 +518,7 @@ const SHORT: [RegExp, string][] = [
   [/铁路/, '铁路电子客票'], [/航空|行程单/, '机票行程单'],
 ]
 const shortKind = (k: string) => SHORT.find(([re]) => re.test(k))?.[1] ?? (k || '—')
-const expiresAt = computed(() => batch.value?.expires_at ? formatClock(batch.value.expires_at) : '')
+const expiresAt = computed(() => stable.value?.expires_at ? formatClock(stable.value.expires_at) : '')
 // 只在第一次看到这一批的结果时滚动金额；从别处回来直接显示
 const rolled = ref(false)
 watch(finished, (on, was) => {
@@ -375,23 +527,25 @@ watch(finished, (on, was) => {
 })
 
 const downloadingId = ref<string>()
-const downloading = computed(() => !!batch.value && downloadingId.value === batch.value.id)
+const downloading = computed(() => !!stable.value && downloadingId.value === stable.value.id)
+const canDownload = computed(() => !!stable.value && !processing.value && !retryableUpload.value
+  && !pendingRemoval.value.length && !removing.value && !clearing.value)
 const ticked = ref(0)
 async function download() {
-  const id = batch.value?.id
-  if (!id || !finished.value || downloading.value || clearing.value || upload.value != null) return
+  const id = stable.value?.id
+  if (!id || !canDownload.value || downloading.value) return
   downloadingId.value = id
   try {
     const { blob, filename } = await invoiceApi.excel(id)
-    if (!active || batch.value?.id !== id || !finished.value || clearing.value || upload.value != null) return
+    if (!active || stable.value?.id !== id || !canDownload.value) return
     const res = await saveBlob(blob, filename)
-    if (!active || batch.value?.id !== id) return
+    if (!active || stable.value?.id !== id) return
     if (res !== 'cancelled') {
       if (res === 'downloaded') ElMessage.success('发票清单已下载')
       if (fx.value === 'full') ticked.value++
     }
   } catch (e) {
-    if (!active || batch.value?.id !== id || clearing.value) return
+    if (!active || stable.value?.id !== id || clearing.value) return
     if (e instanceof ApiError && e.status === 404) batchUnavailable()
     else ElMessage.error(e instanceof ApiError ? e.message : '下载失败，请稍后重试')
   } finally {
@@ -400,25 +554,27 @@ async function download() {
 }
 async function clear() {
   const id = batch.value?.id
-  if (clearing.value || upload.value != null) return
+  if (clearing.value || upload.value != null || removing.value) return
+  const ids = new Set([id, stable.value?.id, batch.value?.previous_batch_id].filter((value): value is string => !!value))
   stopTimers()
   clearing.value = true
   try {
-    if (id) await invoiceApi.clear(id)
-  } catch (e) {
-    if (!(e instanceof ApiError && e.status === 404)) {
-      clearing.value = false
-      if (!active) return
-      ElMessage.error(e instanceof ApiError ? e.message : '清除失败，请稍后重试')
-      if (id) watchBatch(id)
-      return
+    for (const target of ids) {
+      try { await invoiceApi.clear(target) }
+      catch (e) { if (!(e instanceof ApiError) || e.status !== 404) throw e }
     }
+  } catch (e) {
+    clearing.value = false
+    if (!active) return
+    ElMessage.error(e instanceof ApiError ? e.message : '清除失败，请稍后重试')
+    if (id) watchBatch(id)
+    return
   }
   clearing.value = false
   if (!active) return
   forgetBatch()
   releaseLocal()
-  replacing.value = false
+  workspaceMode.value = 'server'
   added.value = 0
   error.value = ''
   notice.value = ''
@@ -437,24 +593,30 @@ const folder = ref<HTMLElement>()
     <header class="invoice-page-head">
       <div>
         <h1 class="entry-title">发票管家</h1>
-        <p class="entry-lede">选一次发票，即可排版打印，也可生成 Excel 清单。</p>
+        <p class="entry-lede">上传到公司服务器后自动识别，发票清单、张数与价税合计随收票更新。也可只在本机排版。</p>
       </div>
       <InvoiceModeTabs />
     </header>
     <SiNotice v-if="notice" class="note" type="info" :title="notice" closable @close="notice = ''" />
-    <SiNotice v-if="error" class="note" type="error" :title="error" />
+    <SiNotice v-if="error" class="note" type="error" :title="error">
+      <template v-if="retryableUpload" #actions><el-button @click="retryRecognition">重试识别</el-button></template>
+    </SiNotice>
     <div ref="folder" class="folder si-hov" :class="{ drag: dragging, busy: drops.length > 0 }" role="button" tabindex="0"
-      aria-label="选择发票文件，也可以拖入或按 Ctrl+V 粘贴" @click="picker?.click()" @keydown.enter.self="picker?.click()" @keydown.space.self.prevent="picker?.click()">
+      aria-label="上传发票到公司服务器识别，也可以拖入或按 Ctrl+V 粘贴" @click="chooseFiles('server')"
+      @keydown.enter.self="chooseFiles('server')" @keydown.space.self.prevent="chooseFiles('server')">
       <div class="clip-wrap">
         <SiIllus kind="folder" class="illus" :open="dragging" />
         <span v-for="d in drops" :key="d.k" class="drop" :style="{ '--i': d.i }" aria-hidden="true"><i /><i /></span>
         <span v-if="dropMore" class="drop-more" aria-hidden="true">+{{ dropMore }}</span>
       </div>
-      <b class="f-t">{{ dragging ? '松开即可加入' : readingFiles ? `正在本机读取 ${added} 个文件` : '拖入发票，或点击选择' }}</b>
-      <span class="f-h">也可以按 Ctrl+V 粘贴</span>
-      <span class="f-b" aria-hidden="true"><FileUp :size="15" :stroke-width="1.75" />选择文件</span>
+      <b class="f-t">{{ dragging ? '松开即上传到公司服务器识别' : readingFiles ? `正在读取 ${added} 个文件` : '拖入发票，或点击上传识别' }}</b>
+      <span class="f-h">直接按 Ctrl+V 也会上传识别，仅在公司内网处理</span>
+      <span class="f-b" aria-hidden="true"><FileUp :size="15" :stroke-width="1.75" />上传发票</span>
     </div>
-    <p class="foot">PDF、OFD、XML、JPG、PNG 或 ZIP · 解开后每批最多 100 个文件 · 点击生成清单时才上传</p>
+    <div class="entry-local">
+      <el-button text @click="chooseFiles('local')">仅本机排版，不上传</el-button>
+      <p class="foot">PDF、OFD、XML、JPG、PNG 或 ZIP · 解开后每批最多 100 个文件</p>
+    </div>
     <section v-if="windowsVersion" class="windows-download" aria-label="Windows 客户端">
       <div class="windows-actions">
         <a class="el-button" href="/downloads/windows/ShanghengInvoice-x64-ocr-setup.exe" download>
@@ -467,7 +629,8 @@ const folder = ref<HTMLElement>()
   </section>
 
   <!-- 识别中与结果：票夹收成上方一条窄带，下方是清单预览 -->
-  <section v-else class="inv-work" aria-label="发票管家">
+  <section v-else class="inv-work" aria-label="发票管家"
+    @dragenter.prevent="onDragEnter" @dragover.prevent @dragleave="onDragLeave" @drop.prevent="onDrop">
     <InvoiceModeTabs class="invoice-work-modes" />
     <header class="band">
       <div class="band-t">
@@ -475,58 +638,78 @@ const folder = ref<HTMLElement>()
         <span class="num">{{ fileCount }} 个文件</span>
       </div>
       <SiSegmented v-model="view" class="views" :options="viewOptions" ariaLabel="工作视图" />
-      <el-button class="band-clear" :disabled="clearing || upload != null" @click="clear"><Eraser :size="15" :stroke-width="1.75" />清除本批</el-button>
+      <div class="band-summary" role="status" aria-live="polite">
+        <template v-if="stable">
+          <span>{{ summary.count }} 张 · 含税 <b class="num">{{ summary.total !== null ? '¥' + money(summary.total) : '待确认' }}</b></span>
+          <span v-if="summary.amountCount < summary.count"> · {{ summary.count - summary.amountCount }} 张金额待确认</span>
+          <span v-if="processing"> · 新票识别中</span>
+        </template>
+        <span v-else-if="workspaceMode === 'local'">仅本机排版 · 未上传</span>
+        <span v-else-if="processing">{{ fileCount }} 个文件已选 · 正在识别</span>
+      </div>
+      <div class="band-actions">
+        <el-button :disabled="!canAdd" @click="chooseFiles()">
+          <FileUp :size="15" :stroke-width="1.75" />{{ workspaceMode === 'local' ? '添加本机票面' : '上传更多发票' }}
+        </el-button>
+        <el-button class="band-clear" :disabled="clearing || upload != null || removing" @click="clear">
+          <Eraser :size="15" :stroke-width="1.75" />清除本批
+        </el-button>
+      </div>
     </header>
 
-    <div class="body" :class="{ 'layout-body': view === 'layout' }">
+    <div class="body" :class="{ 'layout-body': view === 'layout', 'long-list': view === 'list' && !!stable && shownRows.length > 8 }">
       <div v-if="batch || upload != null" class="batch-state">
         <SiTrip v-if="!pollUnavailable" :trip="trip" scale="bar" />
         <span v-else class="sum-t wait" role="status">暂时未取得批次状态，正在重新连接；无需重新上传。</span>
         <span v-if="upload != null" class="sum-t wait" role="status">正在把文件送进内存盘…</span>
       </div>
       <SiNotice v-if="notice" class="note" type="info" :title="notice" closable @close="notice = ''" />
-      <SiNotice v-if="error" class="note" type="error" :title="error" />
+      <SiNotice v-if="error" class="note" type="error" :title="error">
+        <template v-if="retryableUpload || removalFailed" #actions>
+          <el-button v-if="retryableUpload" @click="retryRecognition">重试识别</el-button>
+          <el-button v-if="removalFailed" @click="retryRemoval">重试同步移除</el-button>
+        </template>
+      </SiNotice>
       <SiNotice v-if="view === 'layout' && needsExtract" class="note" type="info"
         :title="`${needsExtract} 个条目的压缩方式无法在浏览器展开。要打印这些票面，请先解压，再选择原件。`" />
-      <SiNotice v-if="resumed && !originals.length" class="note" type="info" title="清单已从服务器恢复。排版打印请重新选择原件。">
-        <template #actions><el-button :loading="readingFiles" :disabled="clearing" @click="picker?.click()">重新选择原件</el-button></template>
+      <SiNotice v-if="resumed && !originals.length && stable" class="note" type="info" title="已恢复上次清单。服务器未保留票面原件；需要打印时可在本机重新选择文件。">
+        <template #actions><el-button :loading="readingFiles" :disabled="clearing" @click="chooseFiles('local')">添加本机票面，不上传</el-button></template>
       </SiNotice>
+      <SiNotice v-if="resumed && stable && !stable.input_count" class="note" type="info"
+        title="本批由旧版生成，可查看、移除和下载；需继续收票时请清除本批后重新上传。" />
       <InvoiceLayout v-if="originals.length" v-show="view === 'layout'" :visible="view === 'layout'"
-        :engine="engine" :selected="selected" :names="sourceLabels" :sources="printSources" :rows="resumed || !finished ? [] : rows"
-        v-model:locked="printLocked" @remove="face => removed.add(faceKey(face))" @select="(face, checked) => overrides.set(faceKey(face), checked)" />
+        :engine="engine" :selected="selected" :names="sourceLabels" :sources="printSources" :rows="rows" :hidden-faces="hiddenFaces"
+        v-model:locked="printLocked" @remove="removeFace" @select="(face, checked) => overrides.set(faceKey(face), checked)" />
       <template v-if="view === 'list'">
-        <SiNotice v-if="upload == null && batch?.status === 'failed'" class="note" type="error"
-          :title="batch.error || '清单识别失败。可重新生成清单。'" />
-        <div v-if="canGenerate" class="sum">
-          <p v-if="!replacing && !batch && !error" class="sum-t">生成清单时上传本批文件，由服务器在本机识别。</p>
-          <el-button type="primary" @click="generate">{{ generateLabel }}</el-button>
-        </div>
-        <template v-if="upload == null && batch && batch.status !== 'failed'">
-        <section v-if="finished && summary" class="list-summary" aria-labelledby="total-label">
-          <div v-if="resumed" class="sum-t">上次清单</div>
+        <SiNotice v-if="workspaceMode === 'local'" class="note" type="info"
+          title="当前仅在本机排版，未上传。不支持的票面金额显示待确认；已取金额可在排版页的票据汇总查看。" />
+        <template v-if="batch || stable">
+        <section v-if="stable" class="list-summary" aria-labelledby="total-label">
+          <div v-if="processing" class="sum-t">先显示已确认结果，新票识别后自动补入</div>
           <div id="total-label" class="total-label">价税合计（元）</div>
-          <strong class="total-value num">{{ money(summary.total) }}</strong>
+          <strong class="total-value num">{{ summary.total !== null ? money(summary.total) : '待确认' }}</strong>
           <div class="sum list-actions">
-            <span class="sum-t"><b class="num">{{ summary.count }}</b> 张</span>
-            <div v-if="summary.hinted" class="hint-actions">
-              <button type="button" class="hinted" :class="{ on: onlyHinted }" :aria-pressed="onlyHinted" @click="onlyHinted = !onlyHinted">有核对提示 <b class="num">{{ summary.hinted }}</b> 张</button>
-              <button v-if="onlyHinted" type="button" class="all" @click="onlyHinted = false">显示全部</button>
-            </div>
-            <el-button v-if="summary.count" class="acts" :type="canGenerate ? 'default' : 'primary'" :disabled="clearing" :loading="downloading" @click="download">
+            <span class="sum-t"><b class="num">{{ summary.count }}</b> 张 · {{ summary.amountCount }} 张有金额<span v-if="unrecognized.length"> · {{ unrecognized.length }} 项未识别</span></span>
+            <el-button v-if="summary.count" class="acts" type="primary" :disabled="!canDownload" :loading="downloading" @click="download">
               <span v-if="!downloading" class="dl-ic" aria-hidden="true"><Download :size="15" :stroke-width="1.75" class="ic-a" :class="{ gone: ticked }" /><svg v-if="ticked" :key="ticked" class="tick" viewBox="0 0 16 16"><path d="M3 8.5l3.2 3L13 4.5" /><rect class="tick-m" x="1" y="1" width="14" height="14" /></svg></span>
-              下载 Excel 清单
+              下载本批全部 Excel
             </el-button>
           </div>
         </section>
-        <p v-else-if="!finished" v-show="!pollUnavailable" class="sum-t wait" role="status">{{ resumed && !batch.progress.total ? '正在查询上次批次…' : waiting ? '本批已接收，轮到后自动识别。可以先去排版，也可以清除本批。' : '正在本机识别，可以先去排版' }}</p>
+        <p v-else-if="processing" v-show="!pollUnavailable" class="sum-t wait" role="status">{{ resumed ? '正在查询上次清单…' : waiting ? '本批已接收，轮到后自动识别。可以先去排版。' : '正在公司内网识别，结果将在这里自动出现。' }}</p>
 
+        <div v-if="stable && summary.hinted" class="hint-actions si-sticky-controls" role="group" aria-label="筛选发票清单">
+          <button type="button" class="hinted" :class="{ on: onlyHinted }" :aria-pressed="onlyHinted" @click="onlyHinted = !onlyHinted">有核对提示 <b class="num">{{ summary.hinted }}</b> 张</button>
+          <button v-if="onlyHinted" type="button" class="all" @click="onlyHinted = false">显示全部</button>
+          <span v-if="onlyHinted" class="preview-scope">预览 {{ shownRows.length }} / {{ summary.count }} 张；Excel 下载整个当前批次。</span>
+        </div>
         <div class="tbl-wrap" role="region" aria-label="发票清单预览" tabindex="0">
           <table class="tbl">
             <thead><tr>
               <th class="c-seq">序号</th><th class="c-kind">票种</th><th class="c-no">发票号码</th><th class="c-date">开票日期</th>
-              <th>销售方</th><th class="c-amt">价税合计</th><th class="c-rate">税率</th><th class="c-amt c-tax">税额</th><th class="c-hint">核对提示</th>
+              <th>销售方</th><th class="c-amt">价税合计</th><th class="c-rate">税率</th><th class="c-amt c-tax">税额</th><th class="c-hint">核对提示</th><th class="c-op">操作</th>
             </tr></thead>
-            <SiStagger v-if="finished" tag="tbody">
+            <SiStagger v-if="stable" tag="tbody">
               <tr v-for="(r, i) in shownRows" :key="r.seq" :data-i="i" :class="{ hint: r.hints.length }">
                 <td class="c-seq num">{{ r.seq }}</td>
                 <td class="c-kind" :title="r.kind">{{ shortKind(r.kind) }}</td>
@@ -553,25 +736,28 @@ const folder = ref<HTMLElement>()
                   </el-tooltip>
                   <span v-else class="ok">—</span>
                 </td>
+                <td class="c-op">
+                  <el-button link type="primary" :disabled="clearing || printLocked" :aria-label="`移出本批第 ${r.seq} 张发票`" @click="requestRemoval(r)">移出本批</el-button>
+                </td>
               </tr>
             </SiStagger>
             <SiStagger v-else tag="tbody">
               <tr v-for="p in pending" :key="p.i" :data-i="0" class="ph" :class="{ cur: p.cur }">
                 <td class="c-seq num">{{ p.i + 1 }}</td>
                 <td colspan="7" class="ph-c"><span v-if="p.cur" class="scan" aria-hidden="true" /><span class="ph-t">{{ p.cur ? `正在识别第 ${p.i + 1} 个文件` : `第 ${p.i + 1} 个文件已识别` }}</span><span class="ph-bars" aria-hidden="true"><i /><i /><i /></span></td>
-                <td class="c-hint"><span class="ok">—</span></td>
+                <td class="c-hint"><span class="ok">—</span></td><td />
               </tr>
             </SiStagger>
           </table>
-          <p v-if="finished && !rows.length" class="none">这一批没有识别出发票，原因见下方“未识别”。</p>
+          <p v-if="stable && !rows.length" class="none">{{ unrecognized.length ? '当前清单没有可计入的发票，原因见下方“未识别”。' : '当前清单没有发票，可继续上传。' }}</p>
         </div>
 
-        <details v-if="finished && unrecognized.length" class="unrec">
+        <details v-if="stable && unrecognized.length" class="unrec">
           <summary><ChevronRight :size="15" :stroke-width="2" class="chev" />未识别 <b class="num">{{ unrecognized.length }}</b> 个文件</summary>
           <ul><li v-for="(u, i) in unrecognized" :key="i"><b :title="u.name">{{ u.name }}</b><span>{{ u.reason }}</span></li></ul>
         </details>
 
-        <p class="keep">服务器识别完成后释放原件。<template v-if="finished && expiresAt">这一批的清单将在 {{ expiresAt }} 清除。</template></p>
+        <p class="keep">服务器识别完成后释放原件。<template v-if="stable && expiresAt">清单会在 {{ expiresAt }} 到期。</template></p>
         </template>
       </template>
     </div>
@@ -615,7 +801,11 @@ const folder = ref<HTMLElement>()
 .band-t { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 8px; }
 .band-t h1 { margin: 0; color: var(--si-ink-1); font: var(--si-font-h2); }
 .band-t span { color: var(--si-ink-3); font: var(--si-font-meta); white-space: nowrap; }
-.band-clear { margin-left: auto; }
+.entry-local { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.band-summary { color: var(--si-ink-2); font: var(--si-font-meta); }
+.band-summary b { color: var(--si-blue-ink); }
+.band-actions { display: flex; margin-inline-start: auto; flex-wrap: wrap; gap: 8px; }
+.band-actions :deep(.el-button) { margin: 0; }
 .band :deep(.el-button > span) { gap: 6px; }
 .body { flex: 1; min-height: 0; overflow-y: auto; padding: 12px 16px 16px; }
 .body > * { width: 100%; max-width: 1440px; box-sizing: border-box; margin-left: auto; margin-right: auto; }
@@ -632,12 +822,13 @@ const folder = ref<HTMLElement>()
 .total-value { display: block; margin: 4px 0 8px; color: var(--si-blue-ink); font: var(--si-font-display); font-family: var(--si-font-mono); overflow-wrap: anywhere; }
 .list-actions { flex-wrap: wrap; gap: 8px 16px; margin: 0; }
 .list-actions .sum-t { flex: none; }
-.hint-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.preview-scope { color: var(--si-ink-3); font: var(--si-font-meta); padding-inline-start: 8px; }
+.hint-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding-block: 4px; margin-bottom: 8px; }
 .list-actions .acts { margin-left: auto; }
 .sum-t { flex: 1; margin: 0; color: var(--si-ink-2); font: var(--si-font-body); font-size: calc(15px * var(--si-fs)); }
 .sum-t b { color: var(--si-ink-1); font-weight: 600; }
 .sum-t.wait { color: var(--si-ink-3); }
-.hinted { padding: 2px 10px; border: 0; border-radius: var(--si-radius-badge); background: var(--si-warn-soft); color: var(--si-warn-ink); font: inherit; cursor: pointer; transition: box-shadow var(--si-d2) var(--si-ease-out); }
+.hinted { min-height: 30px; padding: 2px 10px; border: 0; border-radius: var(--si-radius-badge); background: var(--si-warn-soft); color: var(--si-warn-ink); font: inherit; cursor: pointer; transition: box-shadow var(--si-d2) var(--si-ease-out); }
 .hinted b { color: inherit; }
 .hinted:hover { box-shadow: inset 0 0 0 1px var(--si-warn-line); }
 .hinted.on { box-shadow: inset 0 0 0 1.5px var(--si-warn); }
@@ -657,13 +848,26 @@ const folder = ref<HTMLElement>()
 /* 表格换皮：表头 13px 辅助色，行高 56，无竖线，无斑马纹 */
 .tbl-wrap { overflow-x: auto; border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-surface-1); }
 .tbl-wrap:focus-visible { outline: 2px solid var(--si-focus); outline-offset: 2px; }
-.tbl { width: 100%; min-width: 1010px; border-collapse: collapse; table-layout: fixed; font: var(--si-font-body); }
+.tbl { width: 100%; min-width: 1100px; border-collapse: collapse; table-layout: fixed; font: var(--si-font-body); }
+/* 窄窗的长清单由同一表格视口承接横、纵滚动，不必到最后一张票才能横拖。 */
+@container (max-width: 1168px) {
+  .long-list { display: flex; flex-direction: column; }
+  .long-list > :not(.tbl-wrap) { flex: none; }
+  .long-list > .list-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; padding: 8px 12px; }
+  .long-list .list-summary > .sum-t { flex: none; }
+  .long-list .total-value { margin: 0; font: var(--si-font-h2); font-family: var(--si-font-mono); }
+  .long-list .list-actions { flex: 1 1 222px; min-height: 36px; }
+  .long-list > .tbl-wrap { flex: 1 0 min(180px, 36dvh); min-height: 0; overflow: auto; scroll-padding-block-start: 44px; }
+  .long-list .tbl { border-collapse: separate; border-spacing: 0; }
+  .long-list .tbl th { position: sticky; inset-block-start: 0; z-index: 2; background: var(--si-surface-1); }
+}
 .tbl th, .tbl td { box-sizing: border-box; }
 .tbl th { height: 44px; padding: 0 14px; border-bottom: 1px solid var(--si-hair); color: var(--si-ink-3); font: var(--si-font-meta); font-weight: 500; text-align: left; white-space: nowrap; }
 .tbl td { position: relative; height: 56px; padding: 0 14px; border-bottom: 1px solid var(--si-hair-faint); overflow: hidden; color: var(--si-ink-2); text-overflow: ellipsis; white-space: nowrap; }
 .tbl tbody tr:last-child td { border-bottom: 0; }
 .tbl tbody tr:hover td { background: var(--si-hover-bg); }
 .c-seq { width: 64px; } .c-kind { width: 112px; } .c-no { width: 204px; } .c-date { width: 116px; }
+.c-op { width: 104px; }
 .c-amt { width: 128px; text-align: right !important; } .c-tax { width: 112px; } .c-rate { width: 80px; white-space: nowrap; } .c-hint { width: 232px; }
 .c-amt :deep(.money) { white-space: normal; overflow-wrap: anywhere; }
 td.c-seller, td.c-amt { color: var(--si-ink-1); }

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import SiNotice from '@/components/ui/SiNotice.vue'
 // 标书初审 · 项目列表（澄明 8.5 ①，列表页模板 1200）：页头一句说明 + 新建；左文件夹树卡片 240；右分段筛选、搜索、分类、开标日期，项目一行一张卡。
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ChevronDown, ChevronRight, FileStack, Folder, FolderOpen, FolderPlus, Inbox, ListChecks, Plus, ScanSearch, Search, UploadCloud } from '@lucide/vue'
@@ -71,8 +71,9 @@ const projects = computed(() => items.value.map(item => {
   return { item, trip, conclusion }
 }))
 
+const filterBar = ref<HTMLElement>(), resultsHead = ref<HTMLElement>()
 let generation = 0, timer: ReturnType<typeof setTimeout> | undefined
-async function load(quiet = false) {
+async function load(quiet = false, revealResults = false) {
   const current = ++generation
   clearTimeout(timer)
   if (!quiet) loading.value = true
@@ -82,6 +83,16 @@ async function load(quiet = false) {
     const [data, folders] = await Promise.all([bidApi.list({ ...query.value, opening_view: true }), bidApi.folders({ q, category, stage, from, to })])
     if (current !== generation) return
     items.value = data.items; total.value = data.total; tree.value = folders; ruler.value = data.opening_ruler
+    if (revealResults) {
+      await nextTick()
+      if (current !== generation) return
+      const head = resultsHead.value, bar = filterBar.value
+      const scroller = head?.closest('main')
+      if (head && bar && scroller) {
+        const top = head.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+        scroller.scrollTo({ top: Math.max(0, scroller.scrollTop + top - bar.offsetHeight - 8) })
+      }
+    }
     if (projects.value.some(({ trip }) => trip.state === 'run')) timer = setTimeout(() => void load(true), 3000)
   } catch (e) {
     if (current !== generation) return
@@ -98,7 +109,7 @@ watch(query, value => {
 watch(() => route.query, () => {
   Object.assign(filters, readFilters())
   keyword.value = filters.q
-  void load()
+  if (route.path === '/bid') void load(false, true)
 })
 function selectFolder(folder: string) { filters.folder = folder; filters.page = 1 }
 function toggleFolder(node: FolderNode) { if (collapsed.has(node.value)) collapsed.delete(node.value); else collapsed.add(node.value) }
@@ -171,10 +182,21 @@ const moving = ref<BidSummary>(), moveTo = ref<string | null>(null)
 function openMove(item: BidSummary) { moving.value = item; moveTo.value = item.folder_id }
 async function confirmMove() { if (moving.value) { const id = moving.value.id; moving.value = undefined; await place(id, moveTo.value) } }
 
+function rememberResults(event: MouseEvent) {
+  if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+  const scroller = resultsHead.value?.closest('main')
+  if (scroller) history.replaceState({ ...history.state, siBidResults: { path: route.fullPath, top: scroller.scrollTop } }, '')
+}
+
 onMounted(async () => {
+  const position = history.state?.siBidResults as { path: string; top: number } | undefined
   try { categories.value = (await bidApi.categories()).items } catch { /* 下拉为空 */ }
   await load()
   ready.value = true
+  if (position?.path === route.fullPath) {
+    await nextTick()
+    resultsHead.value?.closest('main')?.scrollTo({ top: position.top })
+  }
 })
 onBeforeUnmount(() => { generation++; clearTimeout(timer) })
 // 全局搜索的“新建标书初审”带 ?new=1 来：直接打开新建对话框，并去掉地址里的参数
@@ -237,7 +259,7 @@ watch(() => route.query.new, value => { if (value) { openDialog(); void router.r
       <!-- 右：分段筛选、搜索、分类、开标日期与项目卡片 -->
       <section class="list" aria-label="项目列表">
         <OpeningRuler v-if="ruler" :ruler="ruler" :dates="filters.dates" @filter="setOpeningDate" />
-        <div class="bar">
+        <div ref="filterBar" class="bar si-sticky-controls" role="group" aria-label="筛选标书项目">
           <SiSegmented :model-value="filters.stage" :options="PHASES" ariaLabel="进度" @update:model-value="v => setPhase(v as Phase)" />
           <el-input v-model="keyword" class="search" placeholder="搜索项目名，回车查找" clearable aria-label="搜索项目名称" @keyup.enter="search" @clear="search">
             <template #prefix><Search :size="16" :stroke-width="1.75" /></template>
@@ -246,14 +268,14 @@ watch(() => route.query.new, value => { if (value) { openDialog(); void router.r
             <el-option v-for="c in categories" :key="c.id" :label="c.enabled ? c.name : `${c.name}（已停用）`" :value="String(c.id)" />
           </el-select>
           <div class="dates"><el-date-picker v-model="filters.dates" type="daterange" value-format="YYYY-MM-DD" range-separator="至" start-placeholder="开标从" end-placeholder="开标到" aria-label="开标日期" @change="filters.page = 1" /></div>
-        </div>
-        <div class="list-head">
-          <h2>{{ currentName }}</h2>
-          <span class="hint num">{{ loading ? '正在读取…' : `${total} 个项目` }}</span>
           <el-button v-if="narrowed" link type="primary" class="reset" @click="clearFilters">清除筛选</el-button>
         </div>
+        <div ref="resultsHead" class="list-head">
+          <h2>{{ currentName }}</h2>
+          <span class="hint num">{{ loading ? '正在读取…' : `${total} 个项目` }}</span>
+        </div>
         <div class="cards si-stagger" :aria-busy="loading">
-          <router-link v-for="{ item, trip, conclusion } in projects" :key="item.id" :to="`/bid/${item.id}`" class="proj si-card si-lift" :class="{ dragging: dragId === item.id }" draggable="true"
+          <router-link v-for="{ item, trip, conclusion } in projects" :key="item.id" :to="`/bid/${item.id}`" class="proj si-card si-lift" @click="rememberResults" :class="{ dragging: dragId === item.id }" draggable="true"
             @dragstart="dragStart($event, item)" @dragend="dragEnd">
             <span class="si-mod-icon si-lift-icon mod" aria-hidden="true"><FileStack :size="20" :stroke-width="1.75" /></span>
             <span class="main"><b :title="item.title">{{ item.title }}</b><span>{{ sub(item) }}</span></span>
@@ -327,14 +349,14 @@ watch(() => route.query.new, value => { if (value) { openDialog(); void router.r
 .tip { margin: 8px 10px 4px; font: var(--si-font-caption); color: var(--si-ink-4); }
 
 .list { flex: 1; min-width: 0; }
-.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 16px; }
-.search { flex: 1; min-width: 150px; max-width: 260px; }
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 16px; }
+.search { flex: 1 1 140px; min-width: 0; max-width: 260px; }
 .cat { flex: none; width: 132px; }
 .dates { flex: none; width: 236px; }
 .dates :deep(.el-date-editor) { width: 100%; box-sizing: border-box; }
 .list-head { display: flex; align-items: baseline; gap: 12px; margin: 22px 0 12px; }
 .list-head h2 { margin: 0; font: var(--si-font-h3); color: var(--si-ink-1); }
-.reset { margin-left: auto; }
+.reset { flex: none; }
 .cards { display: flex; flex-direction: column; gap: 10px; }
 .proj { display: flex; align-items: center; gap: 16px; padding: 14px 16px 14px 20px; color: inherit; text-decoration: none; cursor: pointer; }
 .proj:focus-visible { outline: none; box-shadow: var(--si-ring), var(--si-shadow-2); }

@@ -2,6 +2,7 @@
 import { onBeforeUnmount, ref, watch } from 'vue'
 import { FileSearch, Upload } from '@lucide/vue'
 import { ApiError } from '@/api/http'
+import { transferFiles, usePasteFiles } from '@/composables/usePasteFiles'
 import { folderApi, type QuickCheckResult } from '@/api/invoiceFolder'
 import SiNotice from '@/components/ui/SiNotice.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -9,6 +10,7 @@ import { useAuthStore } from '@/stores/auth'
 defineProps<{ scope: import('@/api/invoiceSync').FolderCoverage | null }>()
 const auth = useAuthStore()
 const input = ref<HTMLInputElement>()
+const surface = ref<HTMLElement>()
 const busy = ref(false)
 const dragging = ref(false)
 const error = ref('')
@@ -49,10 +51,20 @@ function pickFile() {
   input.value?.click()
 }
 
-async function runFile(file: File | undefined) {
+const mimeExtensions = new Map([
+  ['image/png', 'png'], ['image/jpeg', 'jpg'], ['application/pdf', 'pdf'],
+  ['application/ofd', 'ofd'], ['application/xml', 'xml'], ['text/xml', 'xml'],
+])
+async function runFiles(files: File[]) {
+  if (!files.length || busy.value || !auth.can('use.invoice_folder')) return
   clear()
-  if (!file || !auth.can('use.invoice_folder')) return
+  if (files.length !== 1) {
+    error.value = '一次只核验一张发票，请只选一个文件。'
+    return
+  }
+  const file = files[0]!
   const extension = file.name.match(/\.(pdf|ofd|xml|png|jpe?g)$/i)?.[1]?.toLowerCase()
+    ?? (!/\.[^.]+$/.test(file.name) ? mimeExtensions.get(file.type) : undefined)
   if (!extension || !file.size || file.size > 20 * 1024 * 1024) {
     error.value = '请选择一份非空的 PDF、XML、OFD、JPG 或 PNG 文件，大小不超过 20 MB。'
     return
@@ -77,28 +89,54 @@ async function runFile(file: File | undefined) {
 }
 
 function onInputChange(event: Event) {
-  void runFile((event.target as HTMLInputElement).files?.[0])
+  void runFiles(Array.from((event.target as HTMLInputElement).files ?? []))
+}
+
+function draggingFiles(data: DataTransfer | null) {
+  return !!data && (data.types.includes('Files') || Array.from(data.items).some(item => item.kind === 'file'))
 }
 
 function onDragOver(event: DragEvent) {
+  if (!draggingFiles(event.dataTransfer)) return
   event.preventDefault()
-  if (!busy.value) dragging.value = true
+  if (event.dataTransfer) event.dataTransfer.dropEffect = busy.value ? 'none' : 'copy'
+  dragging.value = !busy.value
 }
 
-function onDragLeave() {
+function onDragLeave(event: DragEvent) {
+  if (event.relatedTarget instanceof Node && surface.value?.contains(event.relatedTarget)) return
   dragging.value = false
 }
 
 function onDrop(event: DragEvent) {
-  event.preventDefault()
   dragging.value = false
-  if (busy.value) return
-  void runFile(event.dataTransfer?.files?.[0])
+  const files = transferFiles(event.dataTransfer)
+  if (!files.length && !draggingFiles(event.dataTransfer)) return
+  event.preventDefault()
+  if (busy.value || !auth.can('use.invoice_folder')) return
+  if (!files.length) {
+    clear()
+    error.value = '没有读到拖入的文件，请先保存发票，或点击选择原件。'
+    return
+  }
+  void runFiles(files)
 }
+
+// 只接收当前可见的单票卡片或本页空白处的手动粘贴，不读取系统剪贴板。
+usePasteFiles(files => void runFiles(files), event => {
+  const card = surface.value, target = event.target
+  if (!card || busy.value || !auth.can('use.invoice_folder')) return false
+  if (target !== document.body && target !== document.documentElement &&
+    (!(target instanceof Node) || !card.contains(target))) return false
+  const rect = card.getBoundingClientRect(), bounds = card.closest('main')?.getBoundingClientRect()
+  return rect.height > 0 && rect.bottom > Math.max(0, bounds?.top ?? 0)
+    && rect.top < Math.min(window.innerHeight, bounds?.bottom ?? window.innerHeight)
+})
 </script>
 
 <template>
   <section
+    ref="surface"
     class="quick-check-card"
     :class="{ dragging, active: busy || !!result || !!error }"
     aria-label="单票即时核验"
@@ -115,7 +153,7 @@ function onDrop(event: DragEvent) {
       <div class="qc-copy">
         <div class="qc-title-row">
           <h2>单票即时核验</h2>
-          <span class="qc-badge">拖入或点击 · 一步直查</span>
+          <span class="qc-badge" title="也可以按 Ctrl+V 粘贴文件或截图">拖入、粘贴或点击 · 一步直查</span>
         </div>
         <p class="qc-desc">
           上传至公司服务器，直查已同步的 OA 报销状态（支持 PDF / OFD / XML / JPG / PNG，不超过 20 MB）。不加入发票清单，不发起报销。

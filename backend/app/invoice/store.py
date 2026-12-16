@@ -38,11 +38,14 @@ def _write(path: Path, data: bytes) -> None:
         f.write(data)
 
 
-def save(bid: str, files: list[Item], skipped: list[Unrecognized]) -> None:
+def save(bid: str, files: list[Item], skipped: list[Unrecognized], *, seed: dict | None = None) -> None:
     """余量不足时抛出 503，不留半批。"""
     base = root()
     base.mkdir(parents=True, exist_ok=True)
-    need = sum(len(item.data) for item in files) + 1024 * 1024
+    manifest = {"files": [{"name": item.name, "ext": item.ext, "source_id": item.source_id} for item in files],
+                "skipped": [asdict(u) for u in skipped], "seed": seed or {}}
+    encoded = json.dumps(manifest, ensure_ascii=False).encode()
+    need = sum(len(item.data) for item in files) + len(encoded) + 1024 * 1024
     if shutil.disk_usage(base).free - need < RESERVE_BYTES:
         raise AppError(503, "INVOICE_BUSY", MSG_BUSY)
     d = batch_dir(bid)
@@ -50,9 +53,7 @@ def save(bid: str, files: list[Item], skipped: list[Unrecognized]) -> None:
     try:
         for i, item in enumerate(files):
             _write(d / f"f{i}.bin", crypto.encrypt(item.data, aad=_aad(bid, f"f{i}")))
-        manifest = {"files": [{"name": item.name, "ext": item.ext, "source_id": item.source_id} for item in files],
-                    "skipped": [asdict(u) for u in skipped]}
-        _write(d / "manifest.bin", crypto.encrypt(json.dumps(manifest, ensure_ascii=False).encode(), aad=_aad(bid, "m")))
+        _write(d / "manifest.bin", crypto.encrypt(encoded, aad=_aad(bid, "m")))
     except OSError:
         clear(bid)
         raise AppError(503, "INVOICE_BUSY", MSG_BUSY) from None
@@ -100,6 +101,7 @@ def load_result(bid: str) -> dict | None:
 
 def drop_originals(bid: str) -> None:
     """识别完成后原件不再需要，先删掉，只留结果。"""
+    (batch_dir(bid) / "manifest.bin").unlink(missing_ok=True)
     for p in batch_dir(bid).glob("f*.bin"):
         p.unlink(missing_ok=True)
 

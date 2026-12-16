@@ -1,6 +1,7 @@
 import type { InvoiceRow } from '@/api/invoice'
 import type { InvoiceFace } from './faces'
 import { faceKey } from './selection'
+import { centsAmount, invoiceCents } from '../liveSnapshot'
 
 export type InvoiceCategory = 'special' | 'plain' | 'ticket' | 'toll' | 'medical' | 'nontax' | 'other'
 
@@ -49,8 +50,8 @@ function normDate(raw: string): string {
 
 function normMoney(raw: string): string {
   const cleaned = raw.replace(/[¥￥,\s]/g, '')
-  const num = Number(cleaned)
-  return Number.isFinite(num) && cleaned !== '' ? num.toFixed(2) : ''
+  const cents = invoiceCents(cleaned)
+  return cents === null ? '' : centsAmount(cents)
 }
 
 function parseInvoiceText(text: string): Partial<TicketMeta> {
@@ -177,8 +178,8 @@ export function resolveTicketMeta(
   const taxAmount = edited?.taxAmount ?? (serverRow?.tax ? normMoney(serverRow.tax) : '') ?? localMeta?.taxAmount ?? ''
   let amountNoTax = edited?.amountNoTax ?? (serverRow?.amount ? normMoney(serverRow.amount) : '') ?? localMeta?.amountNoTax ?? ''
   if (!amountNoTax && amountTax && taxAmount) {
-    const diff = Number(amountTax) - Number(taxAmount)
-    if (Number.isFinite(diff)) amountNoTax = diff.toFixed(2)
+    const total = invoiceCents(amountTax), tax = invoiceCents(taxAmount)
+    if (total !== null && tax !== null) amountNoTax = centsAmount(total - tax)
   }
   return {
     invoiceType,
@@ -199,48 +200,42 @@ export function resolveTicketMeta(
 export function summarizeLogicalAmounts(
   items: ReadonlyArray<{ face: InvoiceFace; meta: TicketMeta }>,
 ) {
-  const seenNo = new Set<string>()
+  const logical = new Map<string, (typeof items)[number]>()
   const detailKeys = new Set<string>()
+  for (const item of items) {
+    const no = item.meta.invoiceNo.trim()
+    const key = no ? `invoice:${no}` : `face:${faceKey(item.face)}`
+    const previous = logical.get(key)
+    if (!previous) logical.set(key, item)
+    else if (invoiceCents(previous.meta.amountTax) === null && invoiceCents(item.meta.amountTax) !== null) {
+      detailKeys.add(faceKey(previous.face))
+      logical.set(key, item)
+    } else detailKeys.add(faceKey(item.face))
+  }
   let totalTaxCents = 0n
   let totalNoTaxCents = 0n
   let totalTaxOnlyCents = 0n
   let count = 0
 
-  const toCents = (v: string) => (/^-?\d+\.\d{2}$/.test(v) ? BigInt(v.replace('.', '')) : null)
-
-  for (const { face, meta } of items) {
-    const key = faceKey(face)
-    const no = meta.invoiceNo.trim()
-    if (no) {
-      if (seenNo.has(no)) {
-        detailKeys.add(key)
-        continue
-      }
-      seenNo.add(no)
-    }
-    const amt = toCents(meta.amountTax)
+  for (const { meta } of logical.values()) {
+    const amt = invoiceCents(meta.amountTax)
     if (amt !== null) {
       totalTaxCents += amt
       count++
     }
-    const noTax = toCents(meta.amountNoTax)
+    const noTax = invoiceCents(meta.amountNoTax)
     if (noTax !== null) totalNoTaxCents += noTax
-    const tax = toCents(meta.taxAmount)
+    const tax = invoiceCents(meta.taxAmount)
     if (tax !== null) totalTaxOnlyCents += tax
-  }
-
-  const fmt = (cents: bigint) => {
-    const abs = cents < 0n ? -cents : cents
-    return `${cents < 0n ? '-' : ''}${(abs / 100n).toString()}.${String(abs % 100n).padStart(2, '0')}`
   }
 
   return {
     detailKeys,
-    logicalCount: items.length - detailKeys.size,
+    logicalCount: logical.size,
     amountCount: count,
-    totalTax: fmt(totalTaxCents),
-    totalNoTax: fmt(totalNoTaxCents),
-    totalTaxOnly: fmt(totalTaxOnlyCents),
+    totalTax: centsAmount(totalTaxCents),
+    totalNoTax: centsAmount(totalNoTaxCents),
+    totalTaxOnly: centsAmount(totalTaxOnlyCents),
   }
 }
 

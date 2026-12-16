@@ -39,6 +39,8 @@ export interface InvoiceBatch {
   status: InvoiceBatchStatus
   progress: { done: number; total: number; phase?: 'waiting_ocr' | 'recognizing' }
   expires_at: string
+  input_count?: number
+  previous_batch_id?: string | null
   error?: string
   rows?: InvoiceRow[]
   unrecognized?: { name: string; reason: string; source?: InvoiceSourceRef | null }[]
@@ -46,11 +48,17 @@ export interface InvoiceBatch {
 }
 
 export const invoiceApi = {
-  upload: (files: File[], onProgress: (loaded: number, total: number) => void) => {
+  upload: (files: File[], onProgress: (loaded: number, total: number) => void,
+    options: { appendTo?: string; requestId?: string } = {}) => {
     const form = new FormData()
     for (const f of files) form.append('files', f, f.name)
-    return http.postFormWithProgress<{ id: string }>('/invoice/batches', form, onProgress)
+    const query = new URLSearchParams()
+    if (options.appendTo) query.set('append_to', options.appendTo)
+    if (options.requestId) query.set('request_id', options.requestId)
+    const suffix = query.toString()
+    return http.postFormWithProgress<{ id: string }>(`/invoice/batches${suffix ? '?' + suffix : ''}`, form, onProgress)
   },
+  exclude: (id: string, rows: number[]) => http.post<InvoiceBatch>(`/invoice/batches/${id}/exclude`, { rows }),
   get: (id: string) => http.get<InvoiceBatch>(`/invoice/batches/${id}`),
   excel: (id: string) => http.getDownload(`/invoice/batches/${id}/excel`),
   clear: (id: string) => http.delete<void>(`/invoice/batches/${id}`),

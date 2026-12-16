@@ -2,7 +2,7 @@
 import { computed, getCurrentInstance, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { Check, TriangleAlert, X } from '@lucide/vue'
 import { useFx } from '@/utils/motion'
-import { barStations, currentName, isLocalTrip, miniStations, segmentsOf, tripAria, tripTitle, type Station, type Trip } from '@/utils/trip'
+import { barStations, currentName, isLocalTrip, miniStations, segmentsOf, tripAria, tripPlace, tripTitle, type Station, type Trip } from '@/utils/trip'
 
 /**
  * 往返线「衡线」（澄明二版第二节）：一件工作从本机出发，遮住后经网关到模型，再回到本机还原。
@@ -44,6 +44,7 @@ const took = computed(() => {
   return s >= 60 ? `${Math.floor(s / 60)} 分 ${Math.round(s % 60)} 秒` : `${Math.max(1, Math.round(s))} 秒`
 })
 const local = computed(() => isLocalTrip(props.trip))
+const place = computed(() => tripPlace(props.trip))
 const done = computed(() => props.trip.state === 'done')
 
 /* ---- 迷你：8px 点、2px 线，五站宽 80 ---- */
@@ -116,7 +117,7 @@ watch(() => [props.trip.mod, props.trip.at] as const, async ([mod, at], old) => 
         <path v-if="d.state === 'fail'" class="x" :d="`M${d.cx - 2} 4l4 4M${d.cx + 2} 4l-4 4`" />
       </template>
     </svg>
-    <span v-if="!hideText" class="t"><b v-if="miniText">{{ miniText }}</b><template v-if="trip.note">{{ miniText ? ' · ' : '' }}{{ trip.note }}</template><template v-else-if="done">已完成{{ local ? ' · 全程本机' : '' }}</template></span>
+    <span v-if="!hideText" class="t"><b v-if="miniText">{{ miniText }}</b><template v-if="trip.note">{{ miniText ? ' · ' : '' }}{{ trip.note }}</template><template v-else-if="done">已完成{{ place ? ' · ' + place : '' }}</template></span>
   </span>
 
   <!-- 工具条：完成后收成徽标 -->
@@ -131,7 +132,7 @@ watch(() => [props.trip.mod, props.trip.at] as const, async ([mod, at], old) => 
         <circle class="dot done" :class="d.zone" :cx="d.cx" cy="6" r="4" />
       </template>
     </svg>
-    <Check v-if="done" :size="14" :stroke-width="2.25" aria-hidden="true" /><TriangleAlert v-else :size="14" :stroke-width="2.25" aria-hidden="true" />{{ done ? '已完成' : '部分完成' }}<template v-if="took"> · 用时 {{ took }}</template><template v-if="local"> · 全程本机</template>
+    <Check v-if="done" :size="14" :stroke-width="2.25" aria-hidden="true" /><TriangleAlert v-else :size="14" :stroke-width="2.25" aria-hidden="true" />{{ done ? '已完成' : '部分完成' }}<template v-if="took"> · 用时 {{ took }}</template><template v-if="place"> · {{ place }}</template>
   </span>
   <ol v-else ref="ol" class="si-trip-bar" :aria-label="label">
     <li v-for="(s, i) in bar" :key="i" class="ts" :class="[s.zone, s.state === 'run' ? 'cur' : s.state, { partial: s.partial, now: i === trip.at && s.state !== 'todo', [`pass-${barSegs[i - 1]?.zone}`]: i > 0 && barSegs[i - 1]?.pass }]" :aria-current="i === trip.at ? 'step' : undefined">

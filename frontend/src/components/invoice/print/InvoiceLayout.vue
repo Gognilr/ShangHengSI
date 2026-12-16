@@ -29,6 +29,7 @@ const props = defineProps<{
   sources: ReadonlyMap<string, File>
   rows: readonly InvoiceRow[]
   visible: boolean
+  hiddenFaces: ReadonlySet<string>
 }>()
 const locked = defineModel<boolean>('locked', { required: true })
 const emit = defineEmits<{ select: [face: InvoiceFace, selected: boolean]; remove: [face: InvoiceFace] }>()
@@ -48,6 +49,7 @@ const printedKeys = reactive(new Set<string>())
 const localMetaMap = reactive(new Map<string, Partial<TicketMeta>>())
 const editedMetaMap = reactive(new Map<string, Partial<TicketMeta>>())
 
+let metaToken = 0
 const paperOf = (face: Ticket): PreviewPaper => overrides.get(faceKey(face)) ?? suggestedPaper(face) ?? 'pending'
 const tabs: PreviewPaper[] = [...paperOptions, 'pending']
 const tab = ref<PreviewPaper | 'all'>('all')
@@ -67,16 +69,22 @@ function switchTab(next: PreviewPaper | 'all') {
   tab.value = next
 }
 
-watch(props.engine.faces, faces => {
-  tickets.value = faces.map(f => ({ ...f, copies: 1 }))
-  userPickedAll.value = false
-  localMetaMap.clear()
-  editedMetaMap.clear()
-  printedKeys.clear()
+watch([props.engine.faces, () => props.hiddenFaces], ([faces, hidden]) => {
+  const existing = new Set(tickets.value.map(faceKey))
+  const visible = faces.filter(face => !hidden.has(faceKey(face)))
+  const next = new Set(visible.map(faceKey))
+  tickets.value = [...tickets.value.filter(face => next.has(faceKey(face))),
+    ...visible.filter(face => !existing.has(faceKey(face))).map(face => ({ ...face, copies: 1 }))]
   if (faces.length) {
-    tab.value = preferredPaperTab(counts.value)
-    void runLocalMetaExtraction(faces)
+    // 保留已调纸型、排序、份数和手改字段；新票只追加，未完成的提取重新排上。
+    void runLocalMetaExtraction(visible.filter(face => !localMetaMap.has(faceKey(face))))
   } else {
+    metaToken++
+    userPickedAll.value = false
+    localMetaMap.clear()
+    editedMetaMap.clear()
+    printedKeys.clear()
+    overrides.clear()
     tab.value = 'all'
   }
 }, { immediate: true })
@@ -94,7 +102,6 @@ watch(counts, value => {
 })
 
 // 桌面端与票据汇总：零上传本机提取 PDF 文字层与 XML 字段
-let metaToken = 0
 async function runLocalMetaExtraction(faces: readonly InvoiceFace[]) {
   const token = ++metaToken
   for (const face of faces) {
@@ -360,8 +367,9 @@ function applySlotToGroup() {
 }
 
 // 票据汇总数据（融合本机提取、服务端清单与手工编辑）
+// 核算全批已勾选票据，不随纸型或显示筛选切换；打印仍按所在纸型输出。
 const checkedSummaryItems = computed(() =>
-  checked.value.map(ticket => ({ ticket, meta: metaOf(ticket) })),
+  tickets.value.filter(ticket => selected.value.has(faceKey(ticket))).map(ticket => ({ ticket, meta: metaOf(ticket) })),
 )
 const amount = computed(() => {
   const res = summarizeLogicalAmounts(checkedSummaryItems.value.map(i => ({ face: i.ticket, meta: i.meta })))
@@ -601,13 +609,13 @@ watch(active, async () => {
 
           <div class="amount">
             <div class="amount-head">
-              <span>已选价税合计<span v-if="amount.count"> · {{ amount.count }} 张</span></span>
-              <button type="button" class="summary-btn" :disabled="!checked.length" @click="summaryOpen = true">
+              <span>全批已选价税合计<span v-if="amount.logicalCount"> · {{ amount.count }}/{{ amount.logicalCount }} 张有金额</span></span>
+              <button type="button" class="summary-btn" :disabled="!checkedSummaryItems.length" @click="summaryOpen = true">
                 <Table2 :size="14" />票据汇总
               </button>
             </div>
             <strong>{{ amount.text }}</strong>
-            <span v-if="amount.missing">部分票面未取得金额，可点「票据汇总」核对或生成清单</span>
+            <span v-if="amount.missing">{{ amount.missing }} 张未取得金额，待识别或人工核对；未当作 0 元。</span>
           </div>
         </section>
 
@@ -935,7 +943,7 @@ watch(active, async () => {
       </el-dialog>
 
       <el-dialog :model-value="!!removePrompt.length" title="从本次排版中删除？" width="420px" @close="removePrompt = []">
-        将移除 {{ removePrompt.length }} 个票面，不改原件和识别清单。
+        将移除 {{ removePrompt.length }} 个票面；本批同一张发票的关联票面均移除时，识别清单与合计同步更新。原件不变。
         <template #footer>
           <el-button @click="removePrompt = []">取消</el-button>
           <el-button type="danger" @click="remove">删除</el-button>
