@@ -14,6 +14,8 @@ const perms = ref<PermissionDef[]>([])
 const loaded = ref(false)
 const loading = ref(false)
 const error = ref('')
+/** 可见角色筛选（空数组表示全部显示） */
+const selectedRoleIds = ref<number[]>([])
 /** 草稿：角色 id → 勾选的权限点；与服务端不同的格子高亮 */
 const draft = reactive<Record<number, Perm[]>>({})
 const saving = ref(false)
@@ -33,7 +35,33 @@ const locked = (r: RoleRow, code: Perm) => r.builtin === 'sys_admin' && code ===
 const has = (r: RoleRow, code: Perm) => draft[r.id]?.includes(code) ?? false
 const was = (r: RoleRow, code: Perm) => r.permissions.includes(code)
 const changed = (r: RoleRow, code: Perm) => has(r, code) !== was(r, code)
-const changeCount = computed(() => roles.value.reduce((n, r) => n + perms.value.filter(p => changed(r, p.code)).length, 0))
+const roleChanges = (r: RoleRow) => perms.value.filter(p => changed(r, p.code)).length
+const changeCount = computed(() => roles.value.reduce((n, r) => n + roleChanges(r), 0))
+const filtering = computed(() => selectedRoleIds.value.length > 0)
+const visibleRoles = computed(() =>
+  filtering.value ? roles.value.filter(r => selectedRoleIds.value.includes(r.id)) : roles.value,
+)
+const isRoleVisible = (id: number) => !filtering.value || selectedRoleIds.value.includes(id)
+
+function toggleVisibleRole(id: number) {
+  if (!filtering.value) {
+    // 从“全部显示”切为仅隐藏该角色（若总角色<=1则保持全部）
+    if (roles.value.length <= 1) return
+    selectedRoleIds.value = roles.value.map(r => r.id).filter(rid => rid !== id)
+    return
+  }
+  if (selectedRoleIds.value.includes(id)) {
+    if (selectedRoleIds.value.length <= 1) return
+    selectedRoleIds.value = selectedRoleIds.value.filter(rid => rid !== id)
+  } else {
+    const next = [...selectedRoleIds.value, id]
+    selectedRoleIds.value = next.length >= roles.value.length ? [] : next
+  }
+}
+
+function showAllRoles() {
+  selectedRoleIds.value = []
+}
 
 function toggle(r: RoleRow, code: Perm) {
   if (locked(r, code) || saving.value) return
@@ -50,6 +78,9 @@ async function load() {
     const res = await adminRolesApi.list()
     roles.value = res.items
     perms.value = res.permissions
+    const validIds = new Set(res.items.map(r => r.id))
+    selectedRoleIds.value = selectedRoleIds.value.filter(id => validIds.has(id))
+    if (selectedRoleIds.value.length >= res.items.length) selectedRoleIds.value = []
     resetDraft()
   } catch (e) {
     error.value = e instanceof ApiError ? `加载失败：${e.message}` : '加载失败，请刷新页面'
@@ -76,20 +107,34 @@ async function saveAll() {
   }
 }
 
-// ---- 新建 / 重命名 ----
+// ---- 新建 / 复制 / 重命名 ----
 const editing = ref<RoleRow | null>(null)
+const copyFrom = ref<RoleRow | null>(null)
 const open = ref(false)
 const name = ref('')
-function openCreate() { editing.value = null; name.value = ''; open.value = true }
-function openRename(row: RoleRow) { editing.value = row; name.value = row.name; open.value = true }
+function openCreate() { editing.value = null; copyFrom.value = null; name.value = ''; open.value = true }
+function openCopy(row: RoleRow) {
+  editing.value = null
+  copyFrom.value = row
+  name.value = `${row.name}（副本）`.slice(0, 30)
+  open.value = true
+}
+function openRename(row: RoleRow) { editing.value = row; copyFrom.value = null; name.value = row.name; open.value = true }
 async function saveName() {
   const value = name.value.trim()
   if (!value) { ElMessage.error('请输入角色名称'); return }
   saving.value = true
   try {
-    if (editing.value) await adminRolesApi.update(editing.value.id, { name: value, permissions: editing.value.permissions })
-    else await adminRolesApi.create({ name: value, permissions: [] })
-    ElMessage.success(editing.value ? '已重命名' : '角色已创建，请在表格里勾选它的功能')
+    if (editing.value) {
+      await adminRolesApi.update(editing.value.id, { name: value, permissions: editing.value.permissions })
+    } else {
+      const seedPerms = copyFrom.value ? [...(draft[copyFrom.value.id] ?? copyFrom.value.permissions)] : []
+      const created = await adminRolesApi.create({ name: value, permissions: seedPerms })
+      if (filtering.value && created?.id != null) {
+        selectedRoleIds.value = [...selectedRoleIds.value, created.id]
+      }
+    }
+    ElMessage.success(editing.value ? '已重命名' : copyFrom.value ? '已复制角色，可继续微调权限' : '角色已创建，请在表格里勾选它的功能')
     open.value = false
     await load()
   } catch (e) {
@@ -122,31 +167,56 @@ async function remove(row: RoleRow) {
     <SiNotice v-if="error" type="error" :closable="false" :title="error" class="gap" />
     <div v-if="!loaded" class="skel si-wait" aria-busy="true" />
     <div v-else v-loading="loading" class="card mx-wrap">
-      <table class="matrix">
-        <thead>
-          <tr>
-            <th scope="col">功能</th>
-            <th v-for="r in roles" :key="r.id" scope="col">
-              <span class="rn">{{ r.name }}</span>
-              <span class="rs num">{{ r.users }} 人<template v-if="r.builtin"> · {{ BUILTIN_NOTE[r.builtin] }}</template></span>
-              <RowMore class="rm"><el-dropdown-item @click="openRename(r)">重命名</el-dropdown-item><el-dropdown-item v-if="!r.builtin" class="danger-item" @click="remove(r)">删除</el-dropdown-item></RowMore>
-            </th>
-          </tr>
-        </thead>
-        <tbody v-for="g in groups" :key="g.name">
-          <tr class="g" :style="{ '--mc': GROUP_COLOR[g.name] ?? 'var(--si-ink-3)' }"><td :colspan="roles.length + 1">{{ g.name }}</td></tr>
-          <tr v-for="p in g.items" :key="p.code">
-            <td>{{ p.name }}</td>
-            <td v-for="r in roles" :key="r.id" :class="{ chg: changed(r, p.code) }">
-              <button type="button" role="checkbox" class="cb2" :class="{ on: has(r, p.code) }" :aria-checked="has(r, p.code)" :aria-label="`${r.name} · ${p.name}`" :disabled="locked(r, p.code) || saving" :title="locked(r, p.code) ? '必须保留，否则没有人能再管理账号' : undefined" @click="toggle(r, p.code)"><Check v-if="has(r, p.code)" :size="14" :stroke-width="3" /></button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="filter-bar" role="group" aria-label="筛选对比角色">
+        <span class="filter-label">显示角色（{{ visibleRoles.length }}/{{ roles.length }}）：</span>
+        <button
+          v-for="r in roles"
+          :key="r.id"
+          type="button"
+          class="role-chip"
+          :class="{ on: isRoleVisible(r.id) }"
+          :aria-pressed="isRoleVisible(r.id)"
+          @click="toggleVisibleRole(r.id)"
+        >
+          <span>{{ r.name }}</span>
+          <span v-if="roleChanges(r)" class="chg-dot" :title="`${roleChanges(r)} 处未保存改动`" />
+        </button>
+        <el-button v-if="filtering" text size="small" class="show-all" @click="showAllRoles">全部显示</el-button>
+      </div>
+      <div class="mx-scroll">
+        <table class="matrix">
+          <thead>
+            <tr>
+              <th scope="col" class="sticky-col">功能</th>
+              <th v-for="r in visibleRoles" :key="r.id" scope="col" class="role-col">
+                <span class="rn">{{ r.name }}</span>
+                <span class="rs num">{{ r.users }} 人<template v-if="r.builtin"> · {{ BUILTIN_NOTE[r.builtin] }}</template></span>
+                <RowMore class="rm">
+                  <el-dropdown-item @click="openCopy(r)">复制为新角色</el-dropdown-item>
+                  <el-dropdown-item @click="openRename(r)">重命名</el-dropdown-item>
+                  <el-dropdown-item v-if="!r.builtin" class="danger-item" @click="remove(r)">删除</el-dropdown-item>
+                </RowMore>
+              </th>
+            </tr>
+          </thead>
+          <tbody v-for="g in groups" :key="g.name">
+            <tr class="g" :style="{ '--mc': GROUP_COLOR[g.name] ?? 'var(--si-ink-3)' }">
+              <td class="sticky-col g-title">{{ g.name }}</td>
+              <td v-if="visibleRoles.length" :colspan="visibleRoles.length" class="g-fill" />
+            </tr>
+            <tr v-for="p in g.items" :key="p.code">
+              <td class="sticky-col perm-col">{{ p.name }}</td>
+              <td v-for="r in visibleRoles" :key="r.id" class="role-col" :class="{ chg: changed(r, p.code) }">
+                <button type="button" role="checkbox" class="cb2" :class="{ on: has(r, p.code) }" :aria-checked="has(r, p.code)" :aria-label="`${r.name} · ${p.name}`" :disabled="locked(r, p.code) || saving" :title="locked(r, p.code) ? '必须保留，否则没有人能再管理账号' : undefined" @click="toggle(r, p.code)"><Check v-if="has(r, p.code)" :size="14" :stroke-width="3" /></button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
     <div v-if="changeCount" class="savebar" role="status"><span>{{ changeCount }} 处改动</span><el-button class="drop" size="small" :disabled="saving" @click="resetDraft">放弃</el-button><el-button type="primary" size="small" :loading="saving" @click="saveAll">保存</el-button></div>
 
-    <el-dialog v-model="open" :title="editing ? '重命名角色' : '新建角色'" width="480px" :close-on-click-modal="false">
+    <el-dialog v-model="open" :title="editing ? '重命名角色' : copyFrom ? '复制角色' : '新建角色'" width="480px" :close-on-click-modal="false">
       <el-form label-position="left" label-width="140px" @submit.prevent="saveName">
         <el-form-item label="名称"><el-input v-model="name" maxlength="30" show-word-limit /></el-form-item>
       </el-form>
@@ -160,17 +230,30 @@ async function remove(row: RoleRow) {
 .head-row h2 { margin: 0; font: var(--si-font-h3); color: var(--si-ink-1); }
 .aux { margin: 4px 0 0; font: var(--si-font-meta); color: var(--si-ink-3); }
 .card { background: var(--si-surface-1); border: 1px solid var(--si-hair); border-radius: var(--si-radius-card); box-shadow: var(--si-shadow-1); }
-.mx-wrap { padding: 4px 0 8px; overflow-x: auto; }
+.mx-wrap { padding: 0 0 8px; overflow: hidden; }
+.filter-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 12px 18px; border-bottom: 1px solid var(--si-hair-faint); background: var(--si-surface-1); }
+.filter-label { font: var(--si-font-meta); color: var(--si-ink-3); font-variant-numeric: tabular-nums; }
+.role-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 12px; border: 1px solid var(--si-hair); border-radius: 999px; background: var(--si-surface-1); color: var(--si-ink-3); font: var(--si-font-meta); cursor: pointer; transition: background var(--si-d2) var(--si-ease-out), border-color var(--si-d2) var(--si-ease-out), color var(--si-d2) var(--si-ease-out); }
+.role-chip:hover { background: var(--si-hover-bg); color: var(--si-ink-1); }
+.role-chip.on { border-color: var(--si-brand-2); background: var(--si-brand-soft); color: var(--si-ink-1); font-weight: 500; }
+.role-chip:focus-visible { outline: 2px solid var(--si-ring); outline-offset: 1px; }
+.chg-dot { width: 7px; height: 7px; border-radius: 999px; background: var(--si-warn); }
+.show-all { margin-left: auto; }
+.mx-scroll { overflow-x: auto; }
 .skel { height: 240px; border-radius: var(--si-radius-card); background: var(--si-hover-bg); }
 .matrix { border-collapse: separate; border-spacing: 0; width: 100%; font: var(--si-font-body); }
 .matrix th { position: relative; padding: 12px 8px; text-align: center; font-weight: 500; vertical-align: top; background: var(--si-surface-1); }
-.matrix th:first-child, .matrix td:first-child { padding-left: 18px; text-align: left; }
-.rn { display: block; padding: 0 22px; color: var(--si-ink-1); font: var(--si-font-label); font-weight: 600; }
-.rs { display: block; margin-top: 2px; color: var(--si-ink-3); font: var(--si-font-caption); }
+.matrix th.sticky-col, .matrix td.sticky-col { position: sticky; left: 0; z-index: 2; padding-left: 18px; padding-right: 16px; text-align: left; min-width: 180px; width: 210px; border-right: 1px solid var(--si-hair-faint); }
+.matrix th.sticky-col, .matrix td.perm-col { background: var(--si-surface-1); }
+.matrix th.role-col, .matrix td.role-col { min-width: 152px; }
+.rn { display: block; padding: 0 22px; color: var(--si-ink-1); font: var(--si-font-label); font-weight: 600; white-space: nowrap; }
+.rs { display: block; margin-top: 2px; color: var(--si-ink-3); font: var(--si-font-caption); white-space: nowrap; }
 .rm { position: absolute; top: 8px; right: 2px; }
 .matrix th:first-child { color: var(--si-ink-3); font: var(--si-font-meta); }
 .matrix td { height: 44px; padding: 0 8px; border-top: 1px solid var(--si-hair-faint); text-align: center; color: var(--si-ink-2); }
-.matrix tr.g td { height: 36px; background: var(--si-card-2); color: var(--si-ink-1); font-weight: 600; text-align: left; box-shadow: inset 3px 0 0 var(--mc); }
+.matrix tr.g td { height: 36px; background: var(--si-card-2); color: var(--si-ink-1); font-weight: 600; text-align: left; }
+.matrix tr.g td.g-title { box-shadow: inset 3px 0 0 var(--mc); border-right: 0; }
+.matrix tr.g td.g-fill { padding: 0; }
 .matrix td.chg { background: var(--si-warn-soft); }
 .cb2 { display: inline-grid; place-items: center; width: 20px; height: 20px; padding: 0; border: 1.5px solid var(--si-hair-strong); border-radius: 6px; background: var(--si-surface-1); color: var(--si-white); cursor: pointer; transition: background var(--si-d2) var(--si-ease-out); }
 .cb2.on { background: var(--si-brand-2); border-color: var(--si-brand-2); }
