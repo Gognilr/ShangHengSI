@@ -35,7 +35,7 @@ const editRevision = ref('')
 const drawerOpen = ref(false)
 const drawerTemplate = ref<SyncTemplate | null>(null)
 
-const modes = { history: '历史补齐', incremental: '日常检查', paid: '已支付复查', unpaid: '待支付复查' }
+const modes = { archive: '预归档查新', tracking: '在途复查', history: '历史补齐', incremental: '日常检查', paid: '已支付复查', unpaid: '待支付复查' }
 const phases = { running: '进行中', queued: '排队中', stale: '心跳超时，待核对' }
 const issueLabels: Record<SyncIssueReason, string> = {
   authorization: 'OA 授权或连接地址未放行，已自动暂停，请核对服务器连接后恢复',
@@ -44,6 +44,7 @@ const issueLabels: Record<SyncIssueReason, string> = {
   network: '连接 OA 服务器超时或网络中断，将自动重试',
   download: '下载电子发票附件失败或长度校验不符，将自动重试',
   parse: '附件解析超时或处理异常，将自动重试',
+  review: '部分单据或状态无法确认，请核对预归档目录、模板 ID 和 OA 流程状态，原有占用保留',
   retry: '本轮同步遇到临时异常，等待自动重试',
 }
 const windows = ['history', 'incremental'] as const
@@ -518,6 +519,10 @@ function companyProgress(g: CompanyGroup) {
                 </p>
               </template>
               <p class="meta">
+                <template v-if="t.monitored">
+                  预归档查新 {{ t.last_archive_at ? formatDateTimeMinute(t.last_archive_at) : '尚未完成' }} ·
+                  在途复查 {{ t.last_tracking_at ? formatDateTimeMinute(t.last_tracking_at) : '尚未完成' }}<br>
+                </template>
                 上次窗口成功：{{ formatDateTimeMinute(t.last_success_at) }} · 历史图片识别时段：{{ t.ocr_start_hour != null && t.ocr_end_hour != null ? `${t.ocr_start_hour} 时至 ${t.ocr_end_hour} 时` : '不限时段' }}
               </p>
             </div>

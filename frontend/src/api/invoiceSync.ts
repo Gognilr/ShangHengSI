@@ -25,8 +25,8 @@ export interface FolderCoverage extends Coverage {
   company_count?: number
   companies?: CompanyCoverageItem[]
 }
-export type SyncMode = 'history' | 'incremental' | 'paid' | 'unpaid'
-export type SyncIssueReason = 'authorization' | 'ocr' | 'mapping' | 'network' | 'download' | 'parse' | 'retry'
+export type SyncMode = 'history' | 'incremental' | 'paid' | 'unpaid' | 'archive' | 'tracking'
+export type SyncIssueReason = 'authorization' | 'ocr' | 'mapping' | 'network' | 'download' | 'parse' | 'retry' | 'review'
 interface WindowRange { start: string; end: string }
 interface WindowReceipt extends WindowRange { returned: number; at: string; review: boolean }
 interface WindowSlice extends WindowRange { processed: number; total: number }
@@ -36,6 +36,9 @@ export interface SyncTemplate extends Coverage {
   incremental_receipt: WindowReceipt | null
   history_slice: WindowSlice | null
   incremental_slice: WindowSlice | null
+  monitored?: boolean
+  last_archive_at?: string | null
+  last_tracking_at?: string | null
   last_incremental_at: string | null
   gap_from: string | null
   discovered_to: string | null

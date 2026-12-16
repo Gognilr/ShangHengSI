@@ -1243,12 +1243,16 @@ class InvoiceOAOrder(Base):
     __table_args__ = (
         CheckConstraint("payment_status IN ('paid', 'unconfirmed')", name="payment_status_valid"),
         UniqueConstraint("template_id", "flow_id"),
+        Index("ix_invoice_oa_orders_affair", "template_id", "affair_id"),
         Index("ix_invoice_oa_orders_template_id_payment_status", "template_id", "payment_status"),
     )
 
     id: Mapped[uuid.UUID] = uuid_pk()
     template_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("invoice_oa_templates.id"))
     flow_id: Mapped[str] = mapped_column(Text)
+    attachment_pending: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    affair_id: Mapped[Optional[str]] = mapped_column(Text)
+    flow_state: Mapped[Optional[int]] = mapped_column(SmallInteger)
     order_number_enc: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
     company: Mapped[str] = mapped_column(String(128))
     payment_status: Mapped[str] = mapped_column(String(20), server_default="unconfirmed")
@@ -1358,6 +1362,10 @@ class InvoiceSyncState(Base):
     covered_to: Mapped[Optional[date]] = mapped_column(Date)
     failures: Mapped[list] = _jsonb_list()
     next_retry_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
+    last_archive_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
+    archive_page: Mapped[Optional[int]] = mapped_column(Integer)
+    last_tracking_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
+    tracking_cursor: Mapped[Optional[str]] = mapped_column(Text)
     unpaid_cursor: Mapped[Optional[str]] = mapped_column(Text)
     history_start: Mapped[Optional[date]] = mapped_column(Date)
     history_end: Mapped[Optional[date]] = mapped_column(Date)

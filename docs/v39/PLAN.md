@@ -56,6 +56,7 @@
 | V39-I-01 | I | 企业发票身份库、HMAC 轮换扩展、显式权限与确定性查重核心 | A-01 | GPT-6.2 Astra · ultra | Alembic 迁移、`rotate.py` 轮换验通、四项权限默认不放权 | 已完成（2026-12-09，[V39-I-01.md](reports/V39-I-01.md)） |
 | V39-I-02 | I | 致远 OA 五接口只读适配器、后台配置/诊断页与服务器出口实测 | I-01 | GPT-6.2 Astra · ultra | Mock 五接口通过 + 商衡服务器实际出口复验一个授权模板 | 进行中（2026-12-09，代码与 Mock 专项已通过，真实出口未验收，[V39-I-02.md](reports/V39-I-02.md)） |
 | V39-I-03 | I | OA 历史与增量后台同步、支付复查、低优先级 OCR 与覆盖展示 | I-02 | GPT-6.2 Astra · ultra | 分窗幂等、未支付变已支付更新、跨单风险、OCR 避让主线 | 代码与 Mock 验收已完成（2026-12-09，真实同步未启用，受 I-02 现场停点约束，[V39-I-03.md](reports/V39-I-03.md)） |
+| V39-I-05 | I | 预归档在途查重和撤销复查 | I-03 | Codex | 虚构样本验证发起、撤销、已支付保护与授权隔离 | 进行中（Codex） |
 | V39-I-04 | I | 桌面端本机发票夹监听、加密离线队列、服务端查重与第二批 I 验收 | A-04、I-03 | NEON · high | 正常报销静默、重报/跨公司主动预警、断网重启补扫不丢不重 | 进行中（2026-12-09，GPT-6.2 Astra；Docker、托管 Windows、共享浏览器虚构样本通过；待现场 OA / 办公机试运行，[报告](reports/V39-I-04.md)） |
 | V39-D-02 | D（增补） | 本地文件保留模式、独立加密临时区、跨端 SHA-256 重关联与历史兼容闭环 | A-04、D-01 | GPT-6.2 Astra · ultra | 前置 UI 落位确认；临时区不进备份、1–72h 空闲防竞态清理、缺件/改稿/换机/Web 重关联与双端截图 | 代码与合成验收通过（2026-12-09；待办公机 / 实物介质现场验收，[报告](reports/V39-D-02.md)） |
 | V39-O-01 | O | 系统运维只读监控、真实进程/模型状态、安全缓存清理与日志摘要 | I-01 | GPT-6.2 Astra · ultra | 复用系统状态/模型页、过期缓存（含过期临时原件）不伤业务库与在途文件 | 已完成（2026-12-09，代码与隔离容器 / 浏览器验收通过，宿主能力依 O-02，[报告](reports/V39-O-01.md)） |
@@ -239,6 +240,11 @@ V39-Z 补修：V39Q-28 双端版本更新说明已实现（2026-12-10，GPT-6.2 
 * **验收**：Docker 专项跑通 `test_local_retention.py`、`test_migrations.py`、`test_backup.py`、`test_retention.py`、`test_rotate_key.py`（覆盖临时区不进备份、在途不清理、轮询不续期、清理后历史/节点/报告完好、重传竞态保护、SHA-256 错稿拒绝、越权 404）；实测移动/删除/改稿/U盘离线/换机/Web 临时提供闭环；提交 Web 与 Desktop 浅色、深色、字号缩放、动效与缺件/冲突状态真实截图验收。
 
 ---
+
+#### V39-I-05 · 预归档在途查重和撤销复查
+
+* 文件范围为 backend/app/invoice_oa 下的 client、config_service、sync、job、state，db/models.py、迁移 0077，invoice_folder/service.py、preview.py，相关专项测试，frontend/src/api/invoiceOa.ts、invoiceSync.ts、components/invoice 下的 OaParameterHelp.vue、InvoiceSyncPanel.vue、FolderEvents.vue、FolderInvoiceDrawer.vue 与 views/settings/InvoiceOa.vue，本计划、问题单和报告。
+* 仅在隔离环境验证。新入口默认关闭，按模板匹配，撤销保留历史，已支付和状态不明交人工。现场启用另行确认。
 
 ### 第三批 O · 管理员轻量化运维与受控半自动升级
 

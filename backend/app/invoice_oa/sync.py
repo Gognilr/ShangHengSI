@@ -5,14 +5,14 @@ import uuid
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import delete, or_, select, text
+from sqlalchemy import or_, select, text
 
 from app.db.models import (
     InvoiceOAConnection, InvoiceOATemplate, InvoiceOAOrder, InvoiceOAAttachment,
-    InvoiceOrderLink, InvoiceRiskEvent, InvoiceSource, InvoiceSyncState,
+    InvoiceOrderLink, InvoiceSource, InvoiceSyncState,
 )
 from app.audit import service as audit
-from app.invoice_folder.service import refresh_oa_order
+from app.invoice_folder.service import refresh_oa_order, withdraw_oa_order
 from app.invoice_oa import approval, mapper, state
 from app.invoice_oa.attachments import AttachmentRetry, process_attachment
 from app.invoice_oa.client import OAClient, OAError
@@ -21,8 +21,9 @@ from app.security import crypto
 from app.security.errors import AppError, NotFoundError
 
 _ZONE = ZoneInfo("Asia/Shanghai")
-_MODES = ("history", "incremental", "unpaid", "paid")
-_INTERVAL = {"incremental": timedelta(minutes=5), "unpaid": timedelta(minutes=30), "paid": timedelta(days=1)}
+_MODES = ("history", "incremental", "unpaid", "paid", "archive", "tracking")
+_INTERVAL = {"archive": timedelta(minutes=2), "tracking": timedelta(minutes=5),
+             "incremental": timedelta(minutes=5), "unpaid": timedelta(minutes=30), "paid": timedelta(days=1)}
 WINDOW_DAYS = 7
 FLOWS_PER_JOB = 8
 DOWNLOADS_PER_JOB = 4
@@ -37,7 +38,7 @@ def _result(status, code, mode=None):
 
 
 class _ReadSession:
-    """先普通认证读取表单，需要首次下载时才绑定人员。只对 GET 的 401 有界重认证一次。"""
+    """先普通认证读取表单，需要首次下载时才绑定人员。只对只读请求的 401 有界重认证一次。"""
 
     def __init__(self, raw, config, password):
         self.raw, self.config, self.password = raw, config, password
@@ -58,6 +59,15 @@ class _ReadSession:
         self.renewed.add(bound)
         self._login(bound)
         return method(*args, **kwargs)
+
+    def archive(self, *args):
+        return self._read(self.raw.archive, *args, bound=True)
+
+    def summary_id(self, *args):
+        return self._read(self.raw.summary_id, *args, bound=True)
+
+    def flow_state(self, *args):
+        return self._read(self.raw.flow_state, *args)
 
     def finished(self, *args):
         return self._read(self.raw.finished, *args)
@@ -96,7 +106,13 @@ def _front(s):
     return date.fromisoformat(value) if value else s.covered_to
 
 
-def _due(s, mode, now):
+def _due(s, mode, now, template=None):
+    if mode in ("archive", "tracking"):
+        config = template.field_map if template else None
+        if not config or not config.get("archive_id") or not config.get("oa_template_id"):
+            return False
+        if mode == "archive" and s.history_end and s.history_end < now.astimezone(_ZONE).date():
+            return False
     for failure in s.failures or ():
         if isinstance(failure, dict) and failure.get("mode") == mode:
             try:
@@ -115,17 +131,17 @@ def _due(s, mode, now):
     return (last is None or now - last >= _INTERVAL[mode]) and s.history_start <= today
 
 
-def due_modes(s, now):
+def due_modes(s, now, template=None):
     if s.paused or not s.history_start:
         return ()
     # 首轮先历史；其后把较短的支付/增量轮次插在历史窗口之间，避免多年回溯饿死今日任务。
     choices = ("history", "incremental", "unpaid", "paid") if _front(s) is None else (
         "incremental", "unpaid", "paid", "history")
-    return tuple(mode for mode in choices if _due(s, mode, now))
+    return tuple(mode for mode in ("archive", "tracking", *choices) if _due(s, mode, now, template))
 
 
-def due_kind(s, now):
-    return next(iter(due_modes(s, now)), None)
+def due_kind(s, now, template=None):
+    return next(iter(due_modes(s, now, template)), None)
 
 
 def _failure(s, mode, code, now):
@@ -172,7 +188,8 @@ def clear_resolved_gap(db, template_id: uuid.UUID) -> bool:
         return False
     unresolved = select(InvoiceOAAttachment.id).join(
         InvoiceOAOrder, InvoiceOAOrder.id == InvoiceOAAttachment.order_id
-    ).where(InvoiceOAOrder.template_id == template_id, InvoiceOAAttachment.parse_status.notin_(_RESOLVED))
+    ).where(InvoiceOAOrder.template_id == template_id, InvoiceOAOrder.flow_state.is_distinct_from(5),
+            InvoiceOAAttachment.parse_status.notin_(_RESOLVED))
     if db.scalar(select(unresolved.exists())):
         return False
     progress.pop("discovered_to", None)
@@ -182,9 +199,26 @@ def clear_resolved_gap(db, template_id: uuid.UUID) -> bool:
     return True
 
 
-def _apply_order(db, client, template, flow_id, budget, allow_ocr, *, recheck=False, allow_in_progress=False):
+def _apply_order(db, client, template, flow_id, budget, allow_ocr, *, recheck=False, allow_in_progress=False,
+                 affair_id=None, expected_state=None):
     labels, paid, unpaid = template_rules(template)
-    form = mapper.map_form(client.detail(flow_id), labels, paid_values=paid, unconfirmed_values=unpaid)
+    row = db.scalar(select(InvoiceOAOrder).where(InvoiceOAOrder.template_id == template.id,
+                                                 InvoiceOAOrder.flow_id == flow_id))
+    if row and row.flow_state == 5:
+        return "ok"
+    detail = client.detail(flow_id)
+    if "flowId" in detail and str(detail["flowId"]) != flow_id:
+        raise OAError("archive_mismatch")
+    if affair_id is not None and (str(detail.get("flowId")) != flow_id
+                                  or str(detail.get("flowState")) != str(expected_state)):
+        raise OAError("flow_review")
+    if row and row.affair_id and affair_id is None and str(detail.get("flowState")) == "5":
+        raise OAError("flow_review")
+    if row and row.flow_state == 3 and affair_id is None and not allow_in_progress:
+        if str(detail.get("flowState")) != "0":
+            raise OAError("flow_review")
+        row.flow_state = 0
+    form = mapper.map_form(detail, labels, paid_values=paid, unconfirmed_values=unpaid)
     payment_status = form.payment_status
     if payment_status == "unknown":
         if allow_in_progress:
@@ -192,13 +226,16 @@ def _apply_order(db, client, template, flow_id, budget, allow_ocr, *, recheck=Fa
             payment_status = "unconfirmed"
         else:
             raise OAError("payment_unknown")
-    row = db.scalar(select(InvoiceOAOrder).where(InvoiceOAOrder.template_id == template.id,
-                                                 InvoiceOAOrder.flow_id == flow_id))
     if row is None:
         row = InvoiceOAOrder(template_id=template.id, flow_id=flow_id, company=template.company)
         db.add(row)
     if not row.order_number_enc or crypto.decrypt_text(row.order_number_enc) != form.order_number:
         row.order_number_enc = crypto.encrypt_text(form.order_number)
+    if affair_id is not None:
+        row.affair_id = affair_id
+        row.flow_state = expected_state
+    if (allow_in_progress or row.affair_id) and row.payment_status == "paid" and payment_status != "paid":
+        raise OAError("flow_review")
     row.payment_status = payment_status
     row.declared_at, row.declared_day_only = form.declared_at, form.declared_day_only
     row.paid_at, row.paid_day_only = form.paid_at, form.paid_day_only
@@ -206,6 +243,20 @@ def _apply_order(db, client, template, flow_id, budget, allow_ocr, *, recheck=Fa
     if recheck:
         refresh_oa_order(db, row)
         return "ok"  # 仅复查支付字段；不重复下载附件。
+    if affair_id is not None:
+        # 已核实的流程标识先保留。下载失败或等候 OCR 时，下次可脱离目录继续。
+        try:
+            with db.begin_nested():
+                return _apply_files(db, client, row, form, budget, allow_ocr)
+        except (AttachmentRetry, OAError) as exc:
+            if exc.code in _BLOCKING:
+                raise
+            return "pending"
+    return _apply_files(db, client, row, form, budget, allow_ocr)
+
+
+def _apply_files(db, client, row, form, budget, allow_ocr):
+    flow_id = row.flow_id
     prior = set(db.scalars(select(InvoiceOAAttachment.file_id).where(InvoiceOAAttachment.order_id == row.id)))
     matched = mapper.match_attachments(client.attachments(flow_id), flow_id, form.attachment_ref) if form.attachment_ref else ()
     if not matched:
@@ -238,7 +289,8 @@ def _window(db, client, t, s, mode, now):
     if "gap_from" in progress:
         unresolved = select(InvoiceOAAttachment.id).join(
             InvoiceOAOrder, InvoiceOAOrder.id == InvoiceOAAttachment.order_id
-        ).where(InvoiceOAOrder.template_id == t.id, InvoiceOAAttachment.parse_status.notin_(_RESOLVED))
+        ).where(InvoiceOAOrder.template_id == t.id, InvoiceOAOrder.flow_state.is_distinct_from(5),
+                InvoiceOAAttachment.parse_status.notin_(_RESOLVED))
         if not db.scalar(select(unresolved.exists())):
             # 缺口已人工解决：从最后一个可证明边界重扫，而不是把“已发现”直接提升为“已核验”。
             progress.pop("discovered_to", None)
@@ -307,10 +359,140 @@ def _window(db, client, t, s, mode, now):
     return _result("done", "window_finished", mode)
 
 
+def _withdraw(db, client, order):
+    if order.payment_status == "paid" or order.paid_at is not None:
+        raise OAError("flow_review")
+    if order.flow_state != 5:
+        # 上次收录后可能补登记过支付。释放前再核对一次当前单据。
+        detail = client.detail(order.flow_id)
+        if str(detail.get("flowId")) != order.flow_id or str(detail.get("flowState")) != "5":
+            raise OAError("flow_review")
+        labels, paid, unpaid = template_rules(db.get(InvoiceOATemplate, order.template_id))
+        form = mapper.map_form(detail, labels, paid_values=paid, unconfirmed_values=unpaid)
+        # 在途空字段很常见，非空但无法解释（含原值和显示值矛盾）则交人工。
+        ambiguous = form.payment_status == "unknown" and any(
+            str(field.get(key) or "").strip()
+            for field in detail["formContent"]["values"]
+            if isinstance(field, dict) and field.get("displayName") == labels["payment_status"]
+            for key in ("value", "displayValue")
+        )
+        if form.payment_status == "paid" or form.paid_at is not None or ambiguous:
+            raise OAError("flow_review")
+        order.attachment_pending = False
+        withdraw_oa_order(db, order)
+        audit.record(db, "invoice_oa_flow_cancelled", target_type="invoice_oa_order", target_id=str(order.id))
+
+
+def _check_conflicts(db, client, template, order, checked):
+    """同一授权连接下，提交跨单提醒前复查旧在途单。查不到仍保留提醒。"""
+    identities = select(InvoiceOrderLink.identity_id).where(InvoiceOrderLink.order_id == order.id)
+    others = (select(InvoiceOAOrder).join(InvoiceOrderLink, InvoiceOrderLink.order_id == InvoiceOAOrder.id)
+              .join(InvoiceOATemplate, InvoiceOATemplate.id == InvoiceOAOrder.template_id)
+              .join(InvoiceSyncState, InvoiceSyncState.template_id == InvoiceOATemplate.id)
+              .where(InvoiceOrderLink.identity_id.in_(identities), InvoiceOAOrder.id != order.id,
+                     InvoiceOAOrder.flow_state == 3, InvoiceOATemplate.connection_id == template.connection_id,
+                     InvoiceOATemplate.enabled, InvoiceSyncState.paused.is_(False),
+                     InvoiceOATemplate.field_map["archive_id"].astext.is_not(None))
+              .distinct().limit(FLOWS_PER_JOB + 1))
+    review = False
+    for other in db.scalars(others):
+        if other.id in checked:
+            continue
+        if len(checked) >= FLOWS_PER_JOB:
+            return True
+        checked.add(other.id)
+        try:
+            if client.flow_state(other.flow_id) == 5:
+                _withdraw(db, client, other)
+        except (OAError, mapper.MappingError) as exc:
+            if exc.code in _BLOCKING:
+                raise
+            review = True
+    return review
+
+
+def _collect(db, client, t, flow, affair, status, budget, checked, now, s):
+    order = db.scalar(select(InvoiceOAOrder).where(InvoiceOAOrder.template_id == t.id,
+                                                  InvoiceOAOrder.flow_id == flow))
+    if status == 5:
+        if order:
+            _withdraw(db, client, order)
+        return False
+    if order and (order.flow_state == 5 or (order.flow_state == 0 and status == 3)):
+        raise OAError("flow_review")
+    outcome = _apply_order(db, client, t, flow, budget, state.ocr_allowed(s, now),
+                           allow_in_progress=status == 3, affair_id=affair, expected_state=status)
+    if order is None:
+        order = db.scalar(select(InvoiceOAOrder).where(InvoiceOAOrder.template_id == t.id,
+                                                      InvoiceOAOrder.flow_id == flow))
+    order.attachment_pending = outcome in ("more", "pending")
+    return _check_conflicts(db, client, t, order, checked) or order.attachment_pending
+
+
+def _archive(db, client, t, s, now):
+    # 每次都看首页，另轮转一页，避免只凭首条或目录顺序判断增量。
+    config = t.field_map
+    affairs, more = client.archive(config["archive_id"], 1)
+    page = s.archive_page or 2
+    if more:
+        extra, more = client.archive(config["archive_id"], page)
+        affairs = tuple(dict.fromkeys((*affairs, *extra)))
+    s.archive_page = page + 1 if more else 2
+    known = set(db.scalars(select(InvoiceOAOrder.affair_id).where(
+        InvoiceOAOrder.template_id == t.id, InvoiceOAOrder.affair_id.in_(affairs))))
+    review, budget, checked = False, [DOWNLOADS_PER_JOB], set()
+    for affair in affairs:
+        if affair in known:
+            continue
+        try:
+            with db.begin_nested():
+                flow = client.summary_id(affair, config["oa_template_id"])
+                status = client.flow_state(flow)
+                # 已结束的历史流程由原分窗处理，不在查新任务重复拉取。
+                if status == 3:
+                    review |= _collect(db, client, t, flow, affair, status, budget, checked, now, s)
+        except (OAError, mapper.MappingError, AttachmentRetry) as exc:
+            if exc.code in _BLOCKING:
+                raise
+            review = True
+    s.last_archive_at = now
+    return _result("partial" if review else "done", "archive_review" if review else "archive_checked", "archive")
+
+
+def _tracking(db, client, t, s, now):
+    # 只依赖本地保存的流程 ID。撤销后预归档条目可能已经消失。
+    query = select(InvoiceOAOrder).where(InvoiceOAOrder.template_id == t.id,
+                                          or_(InvoiceOAOrder.flow_state == 3, InvoiceOAOrder.attachment_pending))
+    if s.tracking_cursor:
+        query = query.where(InvoiceOAOrder.id > uuid.UUID(s.tracking_cursor))
+    rows = db.scalars(query.order_by(InvoiceOAOrder.id).limit(FLOWS_PER_JOB + 1)).all()
+    review, budget, checked = False, [DOWNLOADS_PER_JOB], set()
+    for order in rows[:FLOWS_PER_JOB]:
+        if order.flow_state == 5:
+            continue
+        try:
+            with db.begin_nested():
+                status = client.flow_state(order.flow_id)
+                if status == 3 and not order.attachment_pending:
+                    continue
+                review |= _collect(db, client, t, order.flow_id, order.affair_id, status, budget, checked, now, s)
+        except (OAError, mapper.MappingError, AttachmentRetry) as exc:
+            if exc.code in _BLOCKING:
+                raise
+            review = True
+    more = len(rows) > FLOWS_PER_JOB
+    s.tracking_cursor = str(rows[FLOWS_PER_JOB - 1].id) if more else None
+    if not more:
+        s.last_tracking_at = now
+    return _result("partial" if review or more else "done", "flow_review" if review else "flows_checked", "tracking")
+
+
 def _payments(db, client, t, s, mode, now):
     pending = mode == "unpaid"
     attr = mode + "_cursor"
     query = select(InvoiceOAOrder).where(InvoiceOAOrder.template_id == t.id,
+                                         InvoiceOAOrder.flow_state.is_distinct_from(5),
+                                         InvoiceOAOrder.flow_state.is_distinct_from(3),
                                          InvoiceOAOrder.payment_status == ("unconfirmed" if pending else "paid"))
     if not pending:
         since = now - timedelta(days=30)
@@ -359,8 +541,8 @@ def run_template(db, template_id, *, now=None, client_factory=None, kind="auto")
             and not approval.http_grant(db, c)[0]):
         db.rollback()
         return _result("disabled", "http_not_confirmed")
-    mode = due_kind(s, now) if kind == "auto" else kind
-    if mode is None or not _due(s, mode, now):
+    mode = due_kind(s, now, t) if kind == "auto" else kind
+    if mode is None or not _due(s, mode, now, t):
         db.rollback()
         return _result("idle", "not_due", mode)
     try:
@@ -371,7 +553,11 @@ def run_template(db, template_id, *, now=None, client_factory=None, kind="auto")
             factory = client_factory or OAClient
             with factory(base, allow_http=base.startswith("http://")) as raw:
                 client = _ReadSession(raw, c, password)
-                if mode in ("history", "incremental"):
+                if mode == "archive":
+                    result = _archive(db, client, t, s, now)
+                elif mode == "tracking":
+                    result = _tracking(db, client, t, s, now)
+                elif mode in ("history", "incremental"):
                     result = _window(db, client, t, s, mode, now)
                 else:
                     result = _payments(db, client, t, s, mode, now)
@@ -384,7 +570,10 @@ def run_template(db, template_id, *, now=None, client_factory=None, kind="auto")
         _failure(s, mode, "sync_internal", now)
         result = _result("failed", "sync_internal", mode)
     else:
-        if result["status"] != "deferred":
+        if result["code"] in ("archive_review", "flow_review"):
+            _set_failure(s, mode, {"mode": mode, "code": result["code"], "attempts": 1,
+                                   "retry_at": (now + _INTERVAL[mode]).isoformat()})
+        elif result["status"] != "deferred":
             _set_failure(s, mode)
     db.commit()
     return result
@@ -396,6 +585,8 @@ def fetch_attachment_content(db, attachment_id: uuid.UUID, *, client_factory=Non
     if attachment is None:
         raise NotFoundError("OA_ATTACHMENT_NOT_FOUND", "附件记录不存在")
     order = db.get(InvoiceOAOrder, attachment.order_id)
+    if order and order.flow_state == 5:
+        raise AppError(409, "OA_WITHDRAWN", "该报销单已撤销")
     template = db.get(InvoiceOATemplate, order.template_id) if order else None
     conn = db.get(InvoiceOAConnection, template.connection_id) if template else None
     if not (order and template and conn and conn.enabled and conn.rest_password_enc):
@@ -436,6 +627,8 @@ def reparse_attachment(db, attachment_id: uuid.UUID, *, client_factory=None) -> 
     if attachment is None:
         raise NotFoundError("OA_ATTACHMENT_NOT_FOUND", "附件记录不存在")
     order = db.get(InvoiceOAOrder, attachment.order_id)
+    if order and order.flow_state == 5:
+        raise AppError(409, "OA_WITHDRAWN", "该报销单已撤销")
     template = db.get(InvoiceOATemplate, order.template_id) if order else None
     conn = db.get(InvoiceOAConnection, template.connection_id) if template else None
     if not (order and template and conn and conn.enabled and conn.rest_password_enc):
@@ -474,7 +667,7 @@ def reparse_attachment(db, attachment_id: uuid.UUID, *, client_factory=None) -> 
 
 def sync_single_flow(db, template_id: uuid.UUID, flow_id: str, *, action: str = "start",
                      client_factory=None) -> dict:
-    """响应致远 CIP Webhook：单条在途报销单即时拉取入库，或撤销/终止时释放发票占用。"""
+    """响应致远 CIP Webhook：单条在途报销单即时拉取入库，确认撤销后释放发票占用。"""
     if not db.scalar(text("SELECT pg_try_advisory_xact_lock(1936289908, 3903)")) or not db.scalar(
             text("SELECT pg_try_advisory_xact_lock_shared(1936289908, 3902)")):
         db.rollback()
@@ -494,24 +687,6 @@ def sync_single_flow(db, template_id: uuid.UUID, flow_id: str, *, action: str = 
         if order is None:
             db.commit()
             return _result("done", "not_found", "webhook")
-        oid_str = str(order.id)
-        att_ids = db.scalars(select(InvoiceOAAttachment.id).where(InvoiceOAAttachment.order_id == order.id)).all()
-        db.execute(delete(InvoiceOrderLink).where(InvoiceOrderLink.order_id == order.id))
-        if att_ids:
-            db.execute(delete(InvoiceSource).where(InvoiceSource.attachment_id.in_(att_ids)))
-            db.execute(delete(InvoiceOAAttachment).where(InvoiceOAAttachment.id.in_(att_ids)))
-        # 清理仅涉及该作废单据的未核销告警；涉及其他有效报销单的告警保留。
-        for ev in db.scalars(select(InvoiceRiskEvent).where(InvoiceRiskEvent.status == "open")).all():
-            if oid_str in (ev.order_ids or []):
-                remaining = [x for x in ev.order_ids if x != oid_str]
-                if not remaining:
-                    db.delete(ev)
-                else:
-                    ev.order_ids = remaining
-        db.delete(order)
-        audit.record(db, "invoice_oa_flow_cancelled", target_type="invoice_oa_order", target_id=oid_str)
-        db.commit()
-        return _result("done", "cancelled", "webhook")
 
     base = controlled_base(conn.base_url, allow_http=conn.base_url.startswith("http://"))
     if base.startswith("http://") and not approval.http_grant(db, conn)[0]:
@@ -522,6 +697,13 @@ def sync_single_flow(db, template_id: uuid.UUID, flow_id: str, *, action: str = 
         factory = client_factory or OAClient
         with factory(base, allow_http=base.startswith("http://")) as raw:
             client = _ReadSession(raw, conn, password)
+            if action == "cancel":
+                # 回调也可能来自终止或作废，必须另取明确的撤销状态。
+                if client.flow_state(flow_id) != 5:
+                    raise OAError("flow_review")
+                _withdraw(db, client, order)
+                db.commit()
+                return _result("done", "cancelled", "webhook")
             budget = [32]
             outcome = _apply_order(db, client, template, flow_id, budget, allow_ocr=True, allow_in_progress=True)
     except (OAError, mapper.MappingError, AttachmentRetry) as exc:

@@ -87,6 +87,8 @@ class _FakeOA:
             return httpx.Response(200, json={"id": TOKEN_REST})
         if "/rest/flow/FromFinish/" in path:
             return httpx.Response(200, json=list(self.flows.keys()))
+        if "/rest/flow/state/" in path:
+            return httpx.Response(200, json=5)
         if "/rest/flow/data/" in path:
             fid = path.rsplit("/", 1)[-1]
             return httpx.Response(200, json=self.flows[fid]["detail"])
@@ -758,11 +760,18 @@ def test_oa_webhook_sync_in_progress_and_cancel_releases_invoices(actor, db_sess
         assert order is not None and order.payment_status == "unconfirmed"
         assert len(db.scalars(select(InvoiceOrderLink).where(InvoiceOrderLink.order_id == order.id)).all()) == 1
 
-    # 5. 模拟撤销事件，自动清理该作废单据并释放发票关联
+    # 5. 模拟撤销事件，保留撤销历史并释放发票关联
+    fake.flows["5001"]["detail"].update(flowId="5001", flowState=5)
+    payment_field = fake.flows["5001"]["detail"]["formContent"]["values"][2]
+    payment_field["value"] = "虚构待判断"
     with db_sessionmaker() as db:
-        res2 = sync.sync_single_flow(db, tid, "5001", action="cancel")
+        assert sync.sync_single_flow(db, tid, "5001", action="cancel", client_factory=fake.factory)["code"] == "flow_review"
+        assert len(db.scalars(select(InvoiceOrderLink)).all()) == 1
+    payment_field["value"] = ""
+    with db_sessionmaker() as db:
+        res2 = sync.sync_single_flow(db, tid, "5001", action="cancel", client_factory=fake.factory)
         assert res2["status"] == "done" and res2["code"] == "cancelled"
-        assert db.scalar(select(InvoiceOAOrder).where(InvoiceOAOrder.flow_id == "5001")) is None
+        assert db.scalar(select(InvoiceOAOrder).where(InvoiceOAOrder.flow_id == "5001")).flow_state == 5
         assert len(db.scalars(select(InvoiceOrderLink)).all()) == 0
 
 

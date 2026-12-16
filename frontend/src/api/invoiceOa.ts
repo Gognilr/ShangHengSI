@@ -5,6 +5,8 @@ export interface OaTemplate {
   id?: string
   connection_id?: string
   template_code: string
+  archive_id?: string | null
+  oa_template_id?: string | null
   company: string
   flow_name?: string
   enabled: boolean

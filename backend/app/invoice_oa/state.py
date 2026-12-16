@@ -30,7 +30,7 @@ from app.security.errors import AppError, NotFoundError
 
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 _RESOLVED_ATT = ("recognized", "ignored", "manual_ignored")
-_MODES = ("history", "incremental", "unpaid", "paid")
+_MODES = ("history", "incremental", "unpaid", "paid", "archive", "tracking")
 _PREVIEW_LOCK = threading.Lock()
 _PREVIEW_CACHE_LOCK = threading.Lock()
 _PREVIEW_CACHE: OrderedDict[str, tuple[float, str, str, bytes]] = OrderedDict()
@@ -108,7 +108,7 @@ def _open_attachment_counts(db, ids):
     return dict(db.execute(
         select(InvoiceOAOrder.template_id, func.count(InvoiceOAAttachment.id))
         .join(InvoiceOAAttachment, InvoiceOAAttachment.order_id == InvoiceOAOrder.id)
-        .where(InvoiceOAOrder.template_id.in_(ids),
+        .where(InvoiceOAOrder.template_id.in_(ids), InvoiceOAOrder.flow_state.is_distinct_from(5),
                InvoiceOAAttachment.parse_status.notin_(_RESOLVED_ATT))
         .group_by(InvoiceOAOrder.template_id)
     ).all())
@@ -179,7 +179,8 @@ def _metrics(db, ids, now):
         select(InvoiceOAOrder.template_id, func.count(InvoiceOAOrder.id.distinct()),
                func.count(InvoiceOrderLink.identity_id.distinct()))
         .outerjoin(InvoiceOrderLink, InvoiceOrderLink.order_id == InvoiceOAOrder.id)
-        .where(InvoiceOAOrder.template_id.in_(ids)).group_by(InvoiceOAOrder.template_id)
+        .where(InvoiceOAOrder.template_id.in_(ids), InvoiceOAOrder.flow_state.is_distinct_from(5))
+        .group_by(InvoiceOAOrder.template_id)
     )}
     tasks = {str(tid): [] for tid in ids}
     template, mode = Job.payload["template_id"].astext, Job.payload["mode"].astext
@@ -251,6 +252,8 @@ def _issue_reason(failure: dict) -> str:
         return "ocr"
     if failure.get("blocked"):
         return "authorization"
+    if code in ("archive_mismatch", "flow_review", "archive_review"):
+        return "review"
     if code == "payment_unknown" or code.startswith("OA_FIELD_") or code.startswith("OA_FORM_") or code.startswith("OA_ORDER_") or code.startswith("OA_DATE_") or code.startswith("OA_ATTACHMENT_"):
         return "mapping"
     if code in ("timeout", "network", "transport"):
@@ -313,6 +316,9 @@ def admin_view(db: Session) -> dict:
             "archived": is_archived(state, today, unresolved_attachments=unresolved),
             "covered_from": state.covered_from if state else None,
             "covered_to": state.covered_to if state else None,
+            "monitored": bool((template.field_map or {}).get("archive_id")),
+            "last_archive_at": state.last_archive_at if state else None,
+            "last_tracking_at": state.last_tracking_at if state else None,
             "last_success_at": state.last_success_at if state else None,
             "next_retry_at": state.next_retry_at if state else None,
             "failure_count": len(state.failures or []) + unresolved if state else unresolved,
@@ -410,7 +416,7 @@ def retry_now(db: Session, template_id: UUID, user_id: UUID) -> dict:
     st.failures = updated
     st.next_retry_at = now if updated else None
     tid = str(template_id)
-    for mode in oa_sync.due_modes(st, now):
+    for mode in oa_sync.due_modes(st, now, template):
         active = db.scalar(select(Job.id).where(
             Job.type == oa_job.JOB, Job.status.in_(("queued", "running")),
             Job.payload["template_id"].astext == tid, Job.payload["mode"].astext == mode,
@@ -470,7 +476,7 @@ def list_attachments(db: Session, template_id: UUID, *, status_filter: str = "op
         raise NotFoundError("OA_TEMPLATE_NOT_FOUND", "流程来源不存在")
     q = (select(InvoiceOAAttachment, InvoiceOAOrder)
          .join(InvoiceOAOrder, InvoiceOAOrder.id == InvoiceOAAttachment.order_id)
-         .where(InvoiceOAOrder.template_id == template_id))
+         .where(InvoiceOAOrder.template_id == template_id, InvoiceOAOrder.flow_state.is_distinct_from(5)))
     if status_filter == "resolved":
         q = q.where(InvoiceOAAttachment.parse_status == "manual_ignored")
     else:
@@ -492,8 +498,8 @@ def ignore_attachment(db: Session, attachment_id: UUID, user_id: UUID, reason: s
     if att is None:
         raise NotFoundError("OA_ATTACHMENT_NOT_FOUND", "附件记录不存在")
     order = db.get(InvoiceOAOrder, att.order_id)
-    if order is None:
-        raise NotFoundError("OA_ATTACHMENT_NOT_FOUND", "附件对应报销单不存在")
+    if order is None or order.flow_state == 5:
+        raise NotFoundError("OA_ATTACHMENT_NOT_FOUND", "附件对应报销单不存在或已撤销")
     att.parse_status = "manual_ignored"
     db.flush()
     gap_cleared = clear_resolved_gap(db, order.template_id)
@@ -511,8 +517,8 @@ def unignore_attachment(db: Session, attachment_id: UUID, user_id: UUID) -> dict
     if att is None:
         raise NotFoundError("OA_ATTACHMENT_NOT_FOUND", "附件记录不存在")
     order = db.get(InvoiceOAOrder, att.order_id)
-    if order is None:
-        raise NotFoundError("OA_ATTACHMENT_NOT_FOUND", "附件对应报销单不存在")
+    if order is None or order.flow_state == 5:
+        raise NotFoundError("OA_ATTACHMENT_NOT_FOUND", "附件对应报销单不存在或已撤销")
     if att.parse_status != "manual_ignored":
         raise AppError(409, "OA_ATTACHMENT_NOT_IGNORED", "该附件当前不是已人工忽略状态")
     has_recognized = db.scalar(select(InvoiceSource.id).where(
@@ -743,8 +749,8 @@ def manual_record_attachment(db: Session, attachment_id: UUID, user_id: UUID,
     if att is None:
         raise NotFoundError("OA_ATTACHMENT_NOT_FOUND", "附件记录不存在")
     order = db.get(InvoiceOAOrder, att.order_id)
-    if order is None:
-        raise NotFoundError("OA_ATTACHMENT_NOT_FOUND", "附件对应报销单不存在")
+    if order is None or order.flow_state == 5:
+        raise NotFoundError("OA_ATTACHMENT_NOT_FOUND", "附件对应报销单不存在或已撤销")
     folder_service.record_manual_oa_invoices(db, att, parsed_entries, mark_resolved=body.mark_resolved)
     folder_service.refresh_oa_order(db, order)
     db.flush()

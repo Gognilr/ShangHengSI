@@ -1,6 +1,6 @@
 """OA 配置与分步验连；支持多台 OA 服务器、多家公司与同公司新旧多流程。"""
 import os
-from datetime import date
+from datetime import date, datetime
 from time import monotonic
 from typing import Annotated
 from uuid import UUID
@@ -30,6 +30,8 @@ class TemplateConfig(BaseModel):
     id: UUID | None = None
     connection_id: UUID | None = None
     template_code: TemplateCode
+    archive_id: str | None = Field(default=None, pattern=r"^-?[0-9]{1,32}$")
+    oa_template_id: str | None = Field(default=None, pattern=r"^-?[0-9]{1,32}$")
     company: Label
     flow_name: OptionalLabel | None = None
     enabled: bool = False
@@ -229,6 +231,8 @@ def config_view(db: Session):
             "flow_name": t.flow_name or "",
             "enabled": t.enabled,
             "in_use": in_use,
+            "archive_id": (t.field_map or {}).get("archive_id"),
+            "oa_template_id": (t.field_map or {}).get("oa_template_id"),
             "field_map": fields,
             "paid_values": paid,
             "unconfirmed_values": unconfirmed,
@@ -271,6 +275,7 @@ def config_view(db: Session):
 def _validate_templates(templates: list[TemplateConfig], default_conn_id: UUID | None = None,
                         valid_conn_ids: set[UUID] | None = None):
     keys = set()
+    archives = set()
     for t in templates:
         cid = t.connection_id or default_conn_id
         if valid_conn_ids is not None and cid not in valid_conn_ids:
@@ -278,6 +283,12 @@ def _validate_templates(templates: list[TemplateConfig], default_conn_id: UUID |
         if not t.company.isprintable():
             raise AppError(422, "OA_CONFIG_INVALID", "公司名称不能含控制字符")
         _clean_optional_label(t.flow_name)
+        if bool(t.archive_id) != bool(t.oa_template_id):
+            raise AppError(422, "OA_ARCHIVE_INVALID", "请同时填写预归档目录 ID 和 OA 内部模板 ID")
+        if t.archive_id:
+            if (cid, t.archive_id) in archives:
+                raise AppError(422, "OA_ARCHIVE_INVALID", "同一服务器的预归档目录不能重复绑定")
+            archives.add((cid, t.archive_id))
         key = (cid, t.template_code)
         if key in keys:
             raise AppError(422, "OA_CONFIG_INVALID", "同一 OA 服务器下的模板编号不可重复")
@@ -385,6 +396,13 @@ def _match_templates(old_rows: list[InvoiceOATemplate], requested: list[Template
     return matched, creating
 
 
+def _template_map(new, fields):
+    mapping = {"labels": fields, "paid_values": new.paid_values, "unconfirmed_values": new.unconfirmed_values}
+    if new.archive_id:
+        mapping.update(archive_id=new.archive_id, oa_template_id=new.oa_template_id)
+    return mapping
+
+
 def _write_templates(db, old_rows: list[InvoiceOATemplate], matched: dict[UUID, TemplateConfig],
                      creating: list[tuple[UUID, TemplateConfig]]):
     for t in old_rows:
@@ -412,7 +430,15 @@ def _write_templates(db, old_rows: list[InvoiceOATemplate], matched: dict[UUID, 
         t.company = new.company
         t.flow_name = _clean_optional_label(new.flow_name)
         t.enabled = new.enabled
-        t.field_map = {"labels": fields, "paid_values": new.paid_values, "unconfirmed_values": new.unconfirmed_values}
+        if any((t.field_map or {}).get(k) != getattr(new, k) for k in ("archive_id", "oa_template_id")):
+            sync = db.get(InvoiceSyncState, t.id)
+            if sync:
+                sync.paused = True
+                sync.last_archive_at = sync.archive_page = sync.last_tracking_at = sync.tracking_cursor = None
+                sync.failures = [f for f in sync.failures if f.get("mode") not in ("archive", "tracking")]
+                sync.next_retry_at = min((datetime.fromisoformat(f["retry_at"]) for f in sync.failures
+                                          if f.get("retry_at")), default=None)
+        t.field_map = _template_map(new, fields)
     for cid, new in creating:
         fields = _labels(new)
         t = InvoiceOATemplate(
@@ -421,7 +447,7 @@ def _write_templates(db, old_rows: list[InvoiceOATemplate], matched: dict[UUID, 
             company=new.company,
             flow_name=_clean_optional_label(new.flow_name),
             enabled=new.enabled,
-            field_map={"labels": fields, "paid_values": new.paid_values, "unconfirmed_values": new.unconfirmed_values},
+            field_map=_template_map(new, fields),
         )
         db.add(t)
 

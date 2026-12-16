@@ -18,16 +18,16 @@ def enqueue_due(db):
             or not state.live_allowed(db)):
         db.rollback()
         return
-    rows = db.scalars(select(InvoiceSyncState)
+    rows = db.execute(select(InvoiceSyncState, InvoiceOATemplate)
                       .join(InvoiceOATemplate, InvoiceOATemplate.id == InvoiceSyncState.template_id)
                       .join(InvoiceOAConnection, InvoiceOAConnection.id == InvoiceOATemplate.connection_id)
                       .where(InvoiceOAConnection.enabled, InvoiceOATemplate.enabled, InvoiceSyncState.paused.is_(False),
                              InvoiceSyncState.history_start.is_not(None)).order_by(InvoiceSyncState.template_id))
     now = datetime.now(UTC)
-    for s in rows:
+    for s, template in rows:
         tid = str(s.template_id)
         # 各模式单独去重，FIFO 队列使持续有增量/未支付复查时也不会饿死历史或另一家公司。
-        for mode in sync.due_modes(s, now):
+        for mode in sync.due_modes(s, now, template):
             active = select(exists().where(Job.type == JOB, Job.status.in_(("queued", "running")),
                                            Job.payload["template_id"].astext == tid, Job.payload["mode"].astext == mode))
             if not db.scalar(active):

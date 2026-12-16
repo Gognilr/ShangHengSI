@@ -142,12 +142,12 @@ const riskSummary = computed(() => {
   if (d.risk_type === 'oa_closed') {
     const first = orders[0]
     const local = locals[locals.length - 1]
-    const oaPart = first?.order_number ? `OA 已结束报销单（${first.order_number}，尚未登记支付）` : '已结束的 OA 报销单（尚未登记支付）'
+    const oaPart = first?.order_number ? `OA 报销单（${first.order_number}，尚未登记支付）` : 'OA 报销单（尚未登记支付）'
     const localPart = local ? `于 ${formatDateTimeMinute(local.observed_at)} ` : ''
     return {
       type: 'warning' as const,
       title: '风险说明：已有历史报销申请的发票再次收录',
-      description: `该发票已关联 ${oaPart}，${localPart}再次作为日常新票收录${lateNote}。请向经办人确认原单是否已付款或被退回。`,
+      description: `该发票已关联 ${oaPart}，${localPart}再次作为日常新票收录${lateNote}。请核对原单是否仍在审批、已撤销或已付款。`,
     }
   }
   if (d.risk_type === 'local_duplicate') {

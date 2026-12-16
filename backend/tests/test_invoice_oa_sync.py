@@ -5,6 +5,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import io
+import json
 
 import httpx
 import pytest
@@ -40,6 +41,9 @@ class MockOA:
         self.details = []
         self.downloads = []
         self.hidden_from_increment = False
+        self.archive_rows = {}
+        self.states = {}
+        self.queries = []
 
     def factory(self, base_url, **kwargs):
         assert base_url == BASE
@@ -51,7 +55,23 @@ class MockOA:
         if path == "token":
             assert request.method == "POST"
             return httpx.Response(200, json={"id": "fake-token", "bindingUser": {"id": "mock-reader"}})
+        if path == "docs/search":
+            body = json.loads(request.content)
+            assert request.method == "POST" and body == {"archiveID": "-17", "pageNo": 1, "pageSize": 10}
+            rows = [{"source_id": aid, "is_folder": False} for aid in self.archive_rows]
+            return httpx.Response(200, json={"total": len(rows), "pageNo": 1, "data": rows})
         assert request.method == "GET"
+        if path == "collaboration/v1/web/new/baseInfo":
+            aid = request.url.params["affairId"]
+            self.queries.append(aid)
+            flow = self.archive_rows[aid]
+            if not flow:
+                return httpx.Response(412)
+            return httpx.Response(200, json={"code": 200, "data": {"businessData": {
+                "urlParam": {"affairId": aid, "summaryId": ""},
+                "summary": {"id": flow, "templateId": "19"}, "template": {"id": 19}}}})
+        if path.startswith("flow/state/"):
+            return httpx.Response(200, json=self.states[path.split("/")[-1]])
         if path.startswith("flow/FromFinish/"):
             _, _, code, start, end = path.split("/")
             start, end = date.fromisoformat(start), date.fromisoformat(end)
@@ -65,7 +85,8 @@ class MockOA:
             rows = {"申报编号": "虚构申请" + flow, "申报日期": self.old.isoformat(),
                     "支付情况": "已支付" if flow in self.paid else "未支付",
                     "支付时间": self.old.isoformat() if flow in self.paid else "", "电子发票附件": "00090001"}
-            return httpx.Response(200, json={"formContent": {"values": [
+            return httpx.Response(200, json={"flowId": flow, "flowState": self.states.get(flow, 0),
+                                             "formContent": {"values": [
                 {"displayName": k, "value": v} for k, v in rows.items()]}})
         if path.startswith("coll/attachments/"):
             _, _, flow, end = path.split("/")
@@ -132,6 +153,86 @@ def test_access_and_live_activation_are_separate(world, actor, monkeypatch, db_s
 def _tick(factory, template_id, clock, mock, **kwargs):
     with factory() as db:
         return sync.run_template(db, template_id, now=clock, client_factory=mock.factory, **kwargs)
+
+
+def _monitor(db_sessionmaker, tid, monkeypatch):
+    from app.invoice_oa.config_service import template_rules
+    monkeypatch.setenv("INVOICE_OA_SYNC_APPROVED", "1")
+    with db_sessionmaker.begin() as db:
+        t = db.get(InvoiceOATemplate, tid)
+        labels, paid, unpaid = template_rules(t)
+        t.field_map = dict(labels=labels, paid_values=paid, unconfirmed_values=unpaid,
+                           archive_id="-17", oa_template_id="19")
+
+
+def test_archive_discovery_recheck_and_withdrawal(world, monkeypatch, db_sessionmaker):
+    (a, b), mock, now, _ = world
+    _monitor(db_sessionmaker, a, monkeypatch)
+    mock.archive_rows = {"22": None, "23": FLOW_A}
+    mock.states = {FLOW_A: 3, FLOW_B: 3}
+
+    def tick(minutes, kind="archive", tid=a):
+        return _tick(db_sessionmaker, tid, now + timedelta(minutes=minutes), mock, kind=kind)
+
+    assert tick(0, tid=b)["status"] == "idle"
+    assert tick(0)["code"] == "archive_review"
+    assert mock.downloads == [ATT_A, ATT_COPY]
+    assert tick(1)["status"] == "idle"
+    mock.archive_rows = {"23": FLOW_A, "24": FLOW_B}
+    mock.states[FLOW_A] = 5
+    assert tick(2)["status"] == "done"
+    assert mock.queries == ["22", "23", "24"]
+    with db_sessionmaker() as db:
+        assert _count(db, InvoiceOAOrder) == 2 and _count(db, InvoiceOrderLink) == 1
+        assert _count(db, InvoiceRiskEvent) == 0
+        assert db.scalar(select(InvoiceOAOrder).where(InvoiceOAOrder.flow_id == FLOW_A)).flow_state == 5
+    mock.archive_rows.clear()
+    mock.states[FLOW_B] = 9
+    assert tick(3, "tracking")["code"] == "flow_review"
+    with db_sessionmaker() as db:
+        assert _count(db, InvoiceOrderLink) == 1
+    mock.states[FLOW_B] = 5
+    mock.paid.add(FLOW_B)
+    assert tick(8, "tracking")["code"] == "flow_review"
+    with db_sessionmaker() as db:
+        assert _count(db, InvoiceOrderLink) == 1
+    mock.paid.clear()
+    assert tick(13, "tracking")["status"] == "done"
+    with db_sessionmaker() as db:
+        assert _count(db, InvoiceOrderLink) == 0
+        assert _count(db, InvoiceOAAttachment) == 3
+
+
+def test_archive_pending_files_resume_by_flow(world, monkeypatch, db_sessionmaker):
+    (a, _), mock, now, _ = world
+    _monitor(db_sessionmaker, a, monkeypatch)
+    mock.archive_rows = {"23": FLOW_A}
+    mock.states = {FLOW_A: 3}
+    mock.fail_file = ATT_A
+    assert _tick(db_sessionmaker, a, now, mock, kind="archive")["status"] == "partial"
+    mock.archive_rows.clear()
+    mock.fail_file = None
+    with db_sessionmaker() as db:
+        assert db.scalar(select(InvoiceOAOrder)).attachment_pending
+    assert _tick(db_sessionmaker, a, now, mock, kind="tracking")["status"] == "done"
+    with db_sessionmaker() as db:
+        assert not db.scalar(select(InvoiceOAOrder)).attachment_pending
+        assert _count(db, InvoiceOrderLink) == 1
+
+
+def test_archive_close_and_paid_protection(world, monkeypatch, db_sessionmaker):
+    (a, _), mock, now, _ = world
+    _monitor(db_sessionmaker, a, monkeypatch)
+    mock.archive_rows = {"23": FLOW_A, "24": FLOW_B}
+    mock.states = {FLOW_A: 3, FLOW_B: 3}
+    mock.paid.add(FLOW_A)
+    assert _tick(db_sessionmaker, a, now, mock, kind="archive")["status"] == "done"
+    mock.states = {FLOW_A: 5, FLOW_B: 0}
+    assert _tick(db_sessionmaker, a, now, mock, kind="tracking")["code"] == "flow_review"
+    with db_sessionmaker() as db:
+        assert _count(db, InvoiceOrderLink) == 2 and _count(db, InvoiceRiskEvent) == 1
+        assert db.scalar(select(InvoiceOAOrder).where(InvoiceOAOrder.flow_id == FLOW_B)).flow_state == 0
+    assert Counter(mock.downloads) == Counter([ATT_A, ATT_COPY, ATT_B])
 
 
 def test_settings_gate_is_explicit_persistent_and_company_scoped(world, actor, monkeypatch, db_sessionmaker):

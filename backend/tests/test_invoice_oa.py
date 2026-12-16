@@ -273,6 +273,18 @@ def test_split_connection_and_sources_persist_independently(replay, actor, files
     with db_sessionmaker() as db:
         sync = db.get(InvoiceSyncState, template_id)
         assert sync.paused is True and sync.window_cursor == "old-progress"
+    with db_sessionmaker.begin() as db:
+        db.get(InvoiceSyncState, template_id).paused = False
+    monitor = {**templates[0], "archive_id": "-00123"}
+    assert _request(admin, "PUT", "/sources", {**sources, "templates": [monitor, templates[1]]}).status_code == 422
+    monitor["oa_template_id"] = "90071992547409931"
+    result = _request(admin, "PUT", "/sources", {**sources, "templates": [monitor, templates[1]]})
+    assert result.is_success and not replay.calls
+    saved = next(t for t in result.json()["templates"] if t["archive_id"])
+    assert saved["archive_id"] == "-00123" and saved["oa_template_id"] == monitor["oa_template_id"]
+    with db_sessionmaker() as db:
+        sync = db.get(InvoiceSyncState, template_id)
+        assert sync.paused and sync.window_cursor == "old-progress"
     # 只有显式变更映射才使旧覆盖失效，不能替换已有来源 ID 或凭据。
     changed = {**templates[0], "field_map": {"order_number": "凭证号"}}
     r = _request(admin, "PUT", "/sources", {**sources, "templates": [changed, templates[1]]})

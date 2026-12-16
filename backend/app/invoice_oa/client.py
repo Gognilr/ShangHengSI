@@ -206,6 +206,51 @@ class OAClient:
             raise OAError("binding" if bound else "unauthorized")
         return self._request("GET", path, query={**(query or {}), "token": self._tokens[bound]}, limit=limit)
 
+    def archive(self, archive_id, page):
+        """文档查询使用绑定人员的只读凭据，不采集文档标题。"""
+        if True not in self._tokens:
+            raise OAError("binding")
+        if type(page) is not int or page < 1:
+            raise OAError("format")
+        result = _json(self._request("POST", "/rest/docs/search", query={"token": self._tokens[True]},
+                                     body={"archiveID": _id(archive_id), "pageNo": page, "pageSize": 10}))
+        if (not isinstance(result, dict) or str(result.get("pageNo")) != str(page)
+                or not isinstance(result.get("data"), list) or len(result["data"]) > 10
+                or not re.fullmatch(r"[0-9]{1,10}", str(result.get("total")))):
+            raise OAError("format")
+        affairs = []
+        for row in result["data"]:
+            if not isinstance(row, dict):
+                raise OAError("format")
+            folder = str(row.get("is_folder")).lower()
+            if folder in ("1", "true"):
+                continue
+            if folder not in ("0", "false"):
+                raise OAError("format")
+            affairs.append(_id(row.get("source_id")))
+        return tuple(dict.fromkeys(affairs)), page * 10 < int(result["total"])
+
+    def summary_id(self, affair_id, template_id):
+        key = _id(affair_id)
+        result = _json(self._get("/rest/collaboration/v1/web/new/baseInfo", bound=True,
+                                 query={"method": "summary", "affairId": key}))
+        try:
+            business = result["data"]["businessData"]
+            summary = business["summary"]
+            if (_id(business["urlParam"]["affairId"]) != key
+                    or _id(summary["templateId"]) != _id(template_id)
+                    or _id(business["template"]["id"]) != _id(template_id)):
+                raise OAError("archive_mismatch")
+            return _id(summary["id"])
+        except (KeyError, TypeError):
+            raise OAError("format") from None
+
+    def flow_state(self, flow_id):
+        value = _json(self._get(f"/rest/flow/state/{_id(flow_id)}"))
+        if type(value) not in (int, str) or str(value) not in ("0", "3", "5"):
+            raise OAError("flow_review")
+        return int(value)
+
     def finished(self, template, start, end):
         first, last = _day(start), _day(end)
         if not isinstance(template, str) or not _TEMPLATE.fullmatch(template) or first > last:
