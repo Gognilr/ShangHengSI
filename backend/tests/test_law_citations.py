@@ -142,6 +142,13 @@ def test_07_09_11_refs_are_bound_per_chunk_and_frozen(db_sessionmaker):
         assert not limited['local_refs']
         assert not {'local_index', 'law_id', 'article_id', 'fingerprint', 'seq'}.intersection(limited['items'][0])
         assert present(conflict, {'basis': conflict.basis}, True)['local_refs'][0]['title'] == second.title
+        mixed = check(first, TITLE, ['LAW1'], '约定交货')
+        mixed.problem = f'《{second.title}》第十二条'
+        verify_findings(db, [mixed])
+        assert items(mixed)[0]['origin'] == 'local_lookup' and not mixed.law_unverified
+        mixed.problem += '【LAW1】'
+        verify_findings(db, [mixed])
+        assert 'source_conflict' in items(mixed)[0]['flags'] and mixed.law_unverified
         original = b.law_verification['checked_at']
         article = db.get(LawArticle, b.law_refs[0]['article_id'])
         article.text = '同版替换后的文字。'

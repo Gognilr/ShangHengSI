@@ -420,6 +420,12 @@ def _check(finding, by_field, catalog, now):
     refs = list(getattr(finding, 'law_refs', []))
     bindings = getattr(finding, 'ref_bindings', {})
     items, local, sources, used = [], [], set(), set()
+    sent_keys = [_source_key(row) for row in refs]
+    # 一条意见可同时引用发送候选甲和本地另查的乙。只要甲已有对应出处，
+    # 不能把同条意见中没有显式标号的乙误判成“LAW1 指向甲却写了乙”。
+    has_pair = any((c.title, c.key) == key and edition_matches(refs[i], c.edition)
+                   and (not c.ref or bindings.get(c.ref) == i)
+                   for group in by_field.values() for c in group if c.key for i, key in enumerate(sent_keys))
     today = now.astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
     basis = getattr(finding, 'basis', None) or ''
     if getattr(finding, 'source', '') == 'template' or re.search(r'公司(?:规定|要求|制度|范本|审核要求)', basis):
@@ -442,7 +448,7 @@ def _check(finding, by_field, catalog, now):
                     item['flags'].append('incomplete')
                 items.append(item)
                 continue
-            potential = [i for i, r in enumerate(refs) if _source_key(r) == (cite.title, cite.key)]
+            potential = [i for i, key in enumerate(sent_keys) if key == (cite.title, cite.key)]
             if cite.ref:
                 potential = [i for i in potential if i == bindings.get(cite.ref)]
             matched = [i for i in potential if edition_matches(refs[i], cite.edition)]
@@ -458,7 +464,7 @@ def _check(finding, by_field, catalog, now):
                     item['flags'].append('version_conflict')
                 elif len(matched) > 1:
                     item['flags'].append('version_ambiguous')
-                elif refs:
+                elif refs and (cite.ref or not has_pair):
                     item['flags'].append('source_conflict')
                 row = catalog.locate(cite, item)
                 if row:
