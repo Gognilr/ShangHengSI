@@ -53,6 +53,7 @@ test('补传发标名单会更新开标桌；同一项目的解析中和失败�
     let body = {items: [], total: 0, count: 0}
     if (path === '/auth/me') body = {user:{id:'fictional-user',username:'fixture',display_name:'虚构人员',roles:[],permissions:['use.bid'],must_change_password:false},csrf_token:'fictional',alerts:[],version:'fixture'}
     else if (path === '/auth/notice') body = {ip:null,at:null}
+    else if (path === '/auth/announcements/next') body = null // No release modal in the synthetic bidder workflow.
     else if (path === '/bid/folders') body = {folders:[],all:0,unfiled:0}
     else if (path === projectPath) body = p
     else if (path === projectPath + '/requirements') body = reqs()
@@ -105,11 +106,13 @@ test('补传发标名单会更新开标桌；同一项目的解析中和失败�
     const drawer = page.getByRole('dialog', {name:'招标文件与条款'})
     const confirm = drawer.getByRole('button', {name:'确认清单',exact:true})
     await confirm.waitFor()
+    await drawer.locator('summary').filter({hasText:'受邀投标单位'}).click()
     await page.getByText('未在招标文件中识别到发标单位一览表', {exact:false}).waitFor()
 
     // 抽屉已保留第一份文件的已读结果：第二份等待期间仍不能确认。
+    await drawer.locator('summary').filter({hasText:'招标文件'}).click()
     await sendDrop(drawer.locator('.si-drop'), 'fictional-list.docx')
-    await drawer.getByText('文件还在读取，完成后才能确认清单', {exact:true}).waitFor()
+    await drawer.getByRole('contentinfo').getByText('文件还在读取，完成后才能确认清单', {exact:true}).waitFor()
     assert.equal(await confirm.isDisabled(), true)
     await confirm.dispatchEvent('click')
     assert.ok(!visits.includes('POST ' + projectPath + '/confirm'))

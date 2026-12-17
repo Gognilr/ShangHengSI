@@ -21,6 +21,7 @@ import { matchInvitee, nameKey } from '@/components/bid/invitees'
 import { folderPath } from '@/components/bid/folders'
 import BidSettingsDialog from '@/components/bid/BidSettingsDialog.vue'
 import BidRequirements from '@/components/bid/BidRequirements.vue'
+import { workdeskKey } from '@/components/bid/workdeskKeys'
 import BidMaterialDesk from '@/components/bid/BidMaterialDesk.vue'
 import BidResults from '@/components/bid/BidResults.vue'
 import BidSentDrawer from '@/components/bid/BidSentDrawer.vue'
@@ -152,13 +153,15 @@ async function dismiss(key: string, dismissed: boolean) {
   finally { saving-- }
 }
 async function markSigning(pages: BidSigning[], mark: BidSignMark | null) {
-  if (!pages.length || pending.value) return
+  if (!pages.length || pending.value || saving) return
+  const taskId = id.value
   const before = pages.map(s => [s, s.mark] as const)
   pages.forEach(s => { s.mark = mark }); notice.value = ''; saving++
   try {
-    if (pages.length === 1) await bidApi.sign(id.value, pages[0]!, mark)
-    else await bidApi.signBatch(id.value, pages.map(s => ({ file_id: s.file_id, page: s.page, loc: s.loc })), mark)
-    check.value = await bidApi.check(id.value)  // 缺章是严重问题，结论随之更新
+    if (pages.length === 1) await bidApi.sign(taskId, pages[0]!, mark)
+    else await bidApi.signBatch(taskId, pages.map(s => ({ file_id: s.file_id, page: s.page, loc: s.loc })), mark)
+    const result = await bidApi.check(taskId)  // 缺章是严重问题，结论随之更新
+    if (id.value === taskId) check.value = result
   } catch (e) {
     before.forEach(([s, m]) => { s.mark = m })
     notice.value = e instanceof ApiError ? e.message : '标注没有保存，已恢复，请重试'
@@ -170,6 +173,13 @@ const previewFailed = ref(false)
 watch(() => [page.value?.fileId, page.value?.page], () => { previewFailed.value = false }, {flush:'sync'})
 const pageCount = computed(() => project.value?.files.find(f => f.id === page.value?.fileId)?.page_count ?? 1)
 function openPage(fileId: string, n: number, loc?: string | null) { page.value = { fileId, page: n, loc: loc ?? null, first: n } }
+function pageKeys(event: KeyboardEvent) {
+  if (!page.value || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return
+  const dialog = (event.currentTarget as HTMLElement)?.closest<HTMLElement>('[role="dialog"],[aria-modal="true"]')
+  if (!workdeskKey(event, dialog)) return
+  event.preventDefault()
+  page.value.page = Math.min(pageCount.value, Math.max(1, page.value.page + (event.key === 'ArrowRight' ? 1 : -1)))
+}
 
 // 工具条（规范第二节）：本机四站；发起模型补查后接上遮住 · 复检 · 模型补查 · 还原。
 const trip = computed(() => {
@@ -409,7 +419,7 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
 </script>
 
 <template>
-  <div class="page bidp">
+  <div class="page bidp" :class="{ 'result-shell': phase === 'results' }">
     <nav class="crumb" aria-label="位置">
       <router-link to="/bid">标书初审</router-link>
       <template v-if="folderName"><ChevronRight :size="14" :stroke-width="1.75" aria-hidden="true" /><router-link :to="{ path: '/bid', query: { folder: project?.folder_id } }">{{ folderName }}</router-link></template>
@@ -543,7 +553,7 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
       </template>
     </el-drawer>
 
-    <el-dialog :model-value="!!page" width="min(920px, 92vw)" append-to-body :title="page ? `${fileNames[page.fileId] ?? '原件'} · 第 ${page.page} 页` : ''" @update:model-value="(v: boolean) => { if (!v) page = null }">
+    <el-dialog :model-value="!!page" @keydown="pageKeys" width="min(920px, 92vw)" append-to-body :title="page ? `${fileNames[page.fileId] ?? '原件'} · 第 ${page.page} 页` : ''" @update:model-value="(v: boolean) => { if (!v) page = null }">
       <div v-if="page" class="page-view">
         <p v-if="previewFailed" class="hint" role="status">本页暂时无法预览，请核对原始文件。</p>
         <img v-else :key="`${page.fileId}:${page.page}`" :src="bidApi.pageUrl(id, page.fileId, page.page, 1100, page.page === page.first ? page.loc : null)" :alt="`第 ${page.page} 页`" @error="previewFailed = true">
@@ -644,7 +654,11 @@ h1 { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis
 .result-wait { display: flex; align-items: center; gap: 16px; margin-top: 24px; padding: 24px; border-style: dashed; background: transparent; box-shadow: none; color: var(--si-ink-4); }
 .result-wait b { font: var(--si-font-h3); color: var(--si-ink-1); }
 .result-wait p { margin: 2px 0 0; font: var(--si-font-meta); color: var(--si-ink-3); }
-.results { margin-top: 24px; }
+.results { margin-top: 8px; }
+.bidp.result-shell { padding-block-start: 12px; }
+.result-shell .head { margin-top: 3px; }
+.result-shell .badges { margin-top: 4px; gap: 4px; }
+.result-shell :deep(.si-trip) { margin-block: 4px; }
 .page-foot { margin-top: auto; padding-top: 48px; }
 .page-foot .hint { margin: 0; padding-top: 14px; border-top: 1px solid var(--si-hair); }
 

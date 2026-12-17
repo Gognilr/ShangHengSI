@@ -1,10 +1,14 @@
 <script setup lang="ts">
-import { computed, inject, ref, watch } from 'vue'
-import { ChevronRight, ClipboardList, GitCompareArrows, FileSearch, Info } from '@lucide/vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { ChevronRight, ClipboardList, GitCompareArrows, FileSearch, Info, ReceiptText, Stamp, Maximize2 } from '@lucide/vue'
 import type { BidFinding, BidProject, BidScopeCheck } from '@/api/bid'
 import BidEvidence from './BidEvidence.vue'
 import BidModelCheck from './BidModelCheck.vue'
 import BidPageShot from './BidPageShot.vue'
+import BidPricingMatrix from './BidPricingMatrix.vue'
+import BidSigningWall from './BidSigningWall.vue'
+import BidSigningMark from './BidSigningMark.vue'
+import { workdeskKey } from './workdeskKeys'
 import { bidResultsKey, checkStatus, findingSource, placeText, scopePlace, scopeStatus } from './results'
 import { manualQueue, pairQueue, type ReviewRow } from './reviewWorkspace'
 
@@ -18,7 +22,21 @@ const scope = computed(() => props.bidder ? ctx.shorts.value[props.bidder] || '�
 const mine = computed(() => (c.value?.findings ?? []).filter(f => !props.bidder || f.bidder_ids.includes(props.bidder) || (f.category === '项目日期' && !f.bidder_ids.length)))
 const manual = computed(() => manualQueue(mine.value, summary.value?.manual_actions ?? []))
 const crossRows = computed(() => pairQueue(mine.value))
-const lane = ref<'manual'|'cross'>('manual'), selected = ref(''), showScans = ref(false), showDismissed = ref(false), busy = ref('')
+const lane = ref<'manual'|'cross'|'pricing'|'signing'>('manual'), selected = ref(''), showScans = ref(false), showDismissed = ref(false), busy = ref('')
+const root = ref<HTMLElement>(), wide = ref(false)
+const pricingCount = computed(() => (dataBidders.value).filter(b => {
+  const p = ctx.data.value?.pricing?.bidders[b.id]
+  return p?.manual_total ? !!p.file_total : !!p?.total || (p?.totals_found.length ?? 0) > 0
+}).length)
+const dataBidders = computed(() => props.project.bidders.filter(b => !props.bidder || b.id === props.bidder))
+const signPages = computed(() => (ctx.data.value?.signing ?? []).filter(s => !props.bidder || s.bidder_id === props.bidder))
+const unmarked = computed(() => signPages.value.filter(s => s.mark == null).length)
+const signMatch = computed(() => {
+  const a = action.value
+  if (a?.type !== 'signing' || !a.file_id || !a.bidder_id) return undefined
+  const found = signPages.value.filter(s => s.file_id === a.file_id && s.bidder_id === a.bidder_id && s.page === (a.page ?? null) && (!a.loc || s.loc === a.loc))
+  return found.length === 1 ? found[0] : undefined
+})
 const excluded = computed(() => mine.value.filter(f => f.dismissed && (lane.value === 'cross') === (f.kind === 'clue')).map(f => ({key:f.id, finding:f})))
 const rows = computed<ReviewRow[]>(() => [
   ...(lane.value === 'manual' ? [...manual.value.main, ...(showScans.value ? manual.value.scans : [])] :
@@ -69,10 +87,25 @@ function checkCounts(r:BidScopeCheck) {
   const files = r.file_count ?? r.input_file_count
   return [r.bidder_count == null ? '' : `${r.bidder_count} 家`, files == null ? '' : `${files} 份文件`, r.checked_response_count == null ? '' : `${r.checked_response_count} 条响应`, r.certificate_file_count == null ? '' : `${r.certificate_file_count} 份证书文件`, r.signing_file_count == null ? '' : `${r.signing_file_count} 份签章文件`, r.manual_count ? `${r.manual_count} 项人工核对` : '', r.excluded_count ? `已排除 ${r.excluded_count} 条` : ''].filter(Boolean).join(' · ')
 }
-async function toggle(f:BidFinding) { busy.value = f.id; try { await ctx.dismiss(f.id,!f.dismissed) } finally { busy.value = '' } }
+async function toggle(f:BidFinding) { if (busy.value) return; busy.value = f.id; try { await ctx.dismiss(f.id,!f.dismissed) } finally { busy.value = '' } }
+function keyboard(event: KeyboardEvent) {
+  if (!root.value?.isConnected || (lane.value !== 'manual' && lane.value !== 'cross') || !workdeskKey(event)) return
+  const key = event.key.toLowerCase()
+  if (key === 'z' && !event.repeat) { event.preventDefault(); wide.value = !wide.value }
+  if (key === 'd' && current.value?.finding && !event.repeat && !busy.value) { event.preventDefault(); void toggle(current.value.finding) }
+  if (key !== 'j' && key !== 'k') return
+  const i = rows.value.findIndex(row => row.key === selected.value)
+  const row = rows.value[Math.max(0, Math.min(rows.value.length - 1, i + (key === 'j' ? 1 : -1)))]
+  if (!row) return
+  event.preventDefault()
+  selected.value = row.key
+  void nextTick(() => root.value?.querySelector('.queue [aria-pressed="true"]')?.scrollIntoView({block:'nearest'}))
+}
+onMounted(() => window.addEventListener('keydown', keyboard))
+onBeforeUnmount(() => window.removeEventListener('keydown', keyboard))
 </script>
 <template>
-  <section class="workspace" aria-labelledby="workspace-title">
+  <section ref="root" class="workspace" aria-labelledby="workspace-title">
     <header class="wh"><div><p class="eyebrow">材料核查</p><h2 id="workspace-title">核查工作台</h2></div>
       <p class="scope">{{ scope }}<button v-if="bidder" class="link" type="button" @click="emit('clear')">返回全项目</button></p></header>
     <div v-if="!c" class="notice" role="status">尚未取得本次结果。<button type="button" class="link" @click="emit('retry')">重新读取</button></div>
@@ -80,10 +113,14 @@ async function toggle(f:BidFinding) { busy.value = f.id; try { await ctx.dismiss
       <div class="lanes" role="group" aria-label="核查视图">
         <button type="button" :aria-pressed="lane === 'manual'" @click="lane = 'manual'"><ClipboardList :size="20" /><span><b>人工核对</b><small>条款、日期、报价与原件</small></span><strong>{{ manualCount }} 项</strong></button>
         <button type="button" :aria-pressed="lane === 'cross'" @click="lane = 'cross'"><GitCompareArrows :size="20" /><span><b>跨家线索</b><small>对照两家材料中的相同或异常之处</small></span><strong>{{ crossBadge }}</strong></button>
+        <button type="button" :aria-pressed="lane === 'pricing'" @click="lane = 'pricing'"><ReceiptText :size="19" /><span><b>报价与关键项</b><small>文件报价与关键条款</small></span><strong>{{ pricingCount ? '已识别 ' + pricingCount + ' 家' : '未识别' }}</strong></button>
+        <button type="button" :aria-pressed="lane === 'signing'" @click="lane = 'signing'"><Stamp :size="19" /><span><b>签章快审</b><small>人工核对投标格式页</small></span><strong>{{ signPages.length && !unmarked ? '✓ ' : '' }}待标 {{ unmarked }} / 共 {{ signPages.length }} 页</strong></button>
       </div>
       <p v-if="result?.note" class="notice"><Info :size="15" />{{ result.note }} <button v-if="result.state === 'failed'" type="button" class="link" @click="emit('refresh')">重试更新</button></p>
-      <div class="columns">
-        <section class="queue si-card" :aria-label="lane === 'manual' ? '人工核对清单' : '跨家线索清单'">
+      <BidPricingMatrix v-if="lane === 'pricing'" :project="project" :bidder="bidder" />
+      <BidSigningWall v-else-if="lane === 'signing'" :project="project" :bidder="bidder" />
+      <div v-else class="columns" :class="{ wide }">
+        <section v-if="!wide" class="queue si-card" :aria-label="lane === 'manual' ? '人工核对清单' : '跨家线索清单'">
           <header class="section-h"><h3>{{ lane === 'manual' ? '待核对事项' : '直接关联的投标人' }}</h3>
             <span>{{ lane === 'manual' ? (summary ? scopeStatus[summary.state] : '覆盖未知') : crossScope }}</span></header>
           <template v-if="lane === 'manual'">
@@ -108,6 +145,7 @@ async function toggle(f:BidFinding) { busy.value = f.id; try { await ctx.dismiss
           <template v-if="showDismissed"><button v-for="r in excluded" :key="r.key" type="button" class="row minor" :aria-pressed="selected === r.key" @click="selected = r.key"><span><b>{{ label(r) }}</b><small>{{ meta(r) }}</small></span></button></template>
         </section>
         <div class="detail">
+          <div class="detail-tools"><button class="link" type="button" :aria-pressed="wide" @click="wide = !wide"><Maximize2 :size="14" />{{ wide ? '恢复清单（Z）' : '宽屏看原件（Z）' }}</button></div>
           <template v-if="current?.finding"><BidEvidence :key="current.key" :entry="current.finding" />
             <div class="decision"><span>{{ findingSource[current.finding.source] }} · 仅处理本项</span><button class="link" type="button" :disabled="busy === current.finding.id" @click="toggle(current.finding)">{{ current.finding.dismissed ? '撤销排除' : '不是问题' }}</button></div>
           </template>
@@ -115,6 +153,7 @@ async function toggle(f:BidFinding) { busy.value = f.id; try { await ctx.dismiss
             <h4>{{ action.text }}</h4><p v-if="action.reason">{{ action.reason }}</p><p class="location">{{ meta(current!) }}</p><p v-if="rule">{{ '第 ' + rule.seq + ' 条：' + rule.text }}</p>
             <template v-if="action.file_id && action.page && ctx.renderable.value[action.file_id]"><BidPageShot :project-id="ctx.projectId" :file-id="action.file_id" :page="action.page" :loc="action.loc" :alt="scopePlace(action,ctx.fileNames.value)" @zoom="ctx.openPage(action.file_id!,action.page!,action.loc)" /></template>
             <p v-else-if="!action.file_id || !action.page">未记录可预览的原件页，请核对原始材料。</p>
+            <BidSigningMark v-if="signMatch" class="inline-mark" :entry="signMatch" />
             <aside><b>下一步</b><p>{{ nextAction(action.type) }}</p>
               <button v-if="action.bidder_id" type="button" class="link" @click="emit('files',action.bidder_id)">查看本家材料</button>
               <button v-else type="button" class="link" @click="emit('tender')">查看招标材料</button></aside>
@@ -140,13 +179,17 @@ async function toggle(f:BidFinding) { busy.value = f.id; try { await ctx.dismiss
 .eyebrow { margin:0 0 2px; font:var(--si-font-caption); color:var(--si-blue-ink); }
 .scope,.section-h span,.decision,.empty,footer,small { color:var(--si-ink-3); font:var(--si-font-caption); }
 .scope { margin:0; } .scope .link { margin-left:8px; }
-.lanes { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
-.lanes button { gap:12px; padding:10px 14px; min-width:0; border:1px solid var(--si-hair); border-radius:var(--si-radius-control); background:var(--si-surface-1); color:var(--si-ink-2); cursor:pointer; text-align:start; }
+.lanes { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; }
+.lanes button { gap:7px; padding:7px 9px; min-width:0; border:1px solid var(--si-hair); border-radius:var(--si-radius-control); background:var(--si-surface-1); color:var(--si-ink-2); cursor:pointer; text-align:start; }
 .lanes button[aria-pressed="true"] { border-color:var(--si-brand); background:var(--si-zone-l); color:var(--si-blue-ink); }
 .lanes button > span,.row > span { display:grid; gap:2px; min-width:0; flex:1; }
-.lanes b { font:var(--si-font-h3); }
-.lanes strong { font:var(--si-font-meta); font-variant-numeric:tabular-nums; }
+.lanes svg { flex:none; } .lanes b { font:var(--si-font-h3); }
+.lanes strong { font:var(--si-font-meta); font-variant-numeric:tabular-nums; flex:none; }
 .columns { display:grid; grid-template-columns:minmax(260px,.88fr) minmax(0,1.45fr); align-items:start; gap:14px; }
+.columns.wide { grid-template-columns:minmax(0,1fr); }
+.detail-tools { display:flex; justify-content:flex-end; margin:0 0 5px; }
+.detail-tools .link { display:inline-flex; align-items:center; gap:4px; font:var(--si-font-meta); }
+.inline-mark { margin-top:8px; }
 .queue,.detail,.action { min-width:0; }
 .queue,.empty-detail,.action,.coverage { box-shadow:none; }
 .queue { padding:0; overflow:hidden; }
@@ -178,6 +221,7 @@ aside { margin-top:16px; padding-top:10px; border-top:1px solid var(--si-hair); 
 .coverage ul { margin:8px 0; padding:0; list-style:none; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
 .coverage li { padding-top:8px; border-top:1px solid var(--si-hair); }
 footer { padding:4px 0 0; }
+@media(max-width:1100px) { .lanes { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media(max-width:1050px) { .columns { grid-template-columns:minmax(215px,.8fr) minmax(0,1.25fr); } }
 @media(max-width:790px) { .columns,.coverage ul { grid-template-columns:minmax(0,1fr); } .lanes button { flex-wrap:wrap; padding:8px; } .lanes small { display:none; } }
 </style>
