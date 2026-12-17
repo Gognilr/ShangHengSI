@@ -15,7 +15,7 @@ export const SETTING_TABS: { name: string; label: string; search?: string; perms
   { name: 'roles', label: '角色', search: '角色与权限', perms: ['sys.accounts'] },
   { name: 'model', label: '模型', perms: ['sys.models'] },
   { name: 'requirements', label: '审核要求', perms: ['content.requirements'] },
-  { name: 'laws', label: '法规库', perms: ['content.laws', 'sys.lawsync'] },
+  { name: 'laws', label: '法规库', perms: ['sys.lawsync'] },
   { name: 'templates', label: '公司范本', perms: ['use.templates', 'content.templates'] },
   { name: 'knowledge', label: '知识库', perms: ['use.kb', 'content.kb'] },
   { name: 'bid-categories', label: '标书分类', perms: ['content.bid_categories'] },

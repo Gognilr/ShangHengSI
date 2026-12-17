@@ -20,9 +20,11 @@ export interface LawImport {
   id: string; kind: string; status: string; added: number; changed: number; unchanged: number; skipped: number
   error: string | null; created_at: string; file_names: string[]; diff?: ImportDiff | null
 }
+export interface LawCoverage { status: string; category: string; total: number; readable: number; indexed: number }
 export const lawsApi = {
+  coverage: () => http.get<{ items: LawCoverage[] }>('/admin/laws/coverage'),
   list: (query: { q?: string; category?: string; status?: string; fulltext?: string; page?: number; page_size?: number }) =>
-    http.get<{ items: LawRow[]; total: number; counts: Record<string, number>; readable?: Record<string, number> }>('/admin/laws', query),
+    http.get<{ items: LawRow[]; categories?: string[]; total: number; counts: Record<string, number>; readable?: Record<string, number> }>('/admin/laws', query),
   fulltext: (id: number) =>
     http.get<{ articles: { seq: number; text: string }[] }>(`/admin/laws/${id}/fulltext`),
   update: (id: number, replaced_by: string) => http.patch<LawRow>(`/admin/laws/${id}`, { replaced_by }),

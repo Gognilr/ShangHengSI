@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { ClockFading, FileSearch, FileStack, GitCompareArrows, House, Info, KeyRound, Languages, LogOut, Mic, Moon, Palette, PanelLeftClose, Plus, ReceiptText, Search, Settings, Sun } from '@lucide/vue'
+import { BookOpen, ClockFading, FileSearch, FileStack, GitCompareArrows, House, Info, KeyRound, Languages, LogOut, Mic, Moon, Palette, PanelLeftClose, Plus, ReceiptText, Search, Settings, Sun } from '@lucide/vue'
 import AboutDialog from '@/components/AboutDialog.vue'
 import AlertList from '@/components/AlertList.vue'
 import AppearanceDialog from '@/components/AppearanceDialog.vue'
@@ -56,7 +56,7 @@ onBeforeUnmount(() => narrowQuery.removeEventListener('change', onNarrow))
 // V3.4 一事一入口（V34Q-01）：工作台｜文件审查｜工具｜历史记录、搜索；分组名在收起的窄栏里变为一条短线
 // 合同对比（V351-E-01）放在文件审核之后，同属审核权限与审核模块色；发票管家只显示有权核实的事件件数
 // 澄明 8.0：选中时图标变成模块色（mc），工作台、历史记录、搜索没有模块色，用衡青
-type Menu = { key: keyof Waiting | 'history' | 'compare' | 'invoice'; to: string; label: string; icon: typeof House; mc?: string; perms?: Perm[] }
+type Menu = { key: keyof Waiting | 'history' | 'compare' | 'invoice' | 'laws'; to: string; label: string; icon: typeof House; mc?: string; perms?: Perm[] }
 const SECTIONS: { title: string; items: Menu[] }[] = [
   { title: '', items: [{ key: 'workbench', to: '/assistant', label: '工作台', icon: House, perms: ['use.assistant'] }] },
   { title: '文件审查', items: [
@@ -69,6 +69,7 @@ const SECTIONS: { title: string; items: Menu[] }[] = [
     { key: 'translate', to: '/translate', label: '翻译', icon: Languages, mc: 'trans' },
     { key: 'invoice', get to() { return auth.can(...batchPage.perms) ? batchPage.path : folderPage.path },
       label: batchPage.label, icon: ReceiptText, mc: 'inv', perms: invoicePerms },
+    { key: 'laws', to: '/laws', label: '法规库', icon: BookOpen, perms: ['content.laws'] },
   ] },
   { title: '', items: [{ key: 'history', to: '/history', label: '历史记录', icon: ClockFading }] },
 ]
@@ -86,6 +87,7 @@ const activeMenu = computed(() => {
   }
   if (path.startsWith('/meeting')) return 'meeting'
   if (path.startsWith('/translate')) return 'translate'
+  if (path === '/laws') return 'laws'
   if (path === '/invoice' || path.startsWith('/invoice/')) return 'invoice'
   if (path.startsWith('/history')) return 'history'
   return ''
@@ -99,7 +101,7 @@ const roleLine = computed(() => (auth.user?.roles ?? []).join('、'))
 // 等待数与首页共用同一份回执，绝不混入异常或把发票事件算成一组。
 const pending = usePendingStore()
 function badge(m: Menu) {
-  if (m.key === 'history' || m.key === 'compare') return ''
+  if (m.key === 'laws' || m.key === 'history' || m.key === 'compare') return ''
   const n = m.key === 'invoice' ? pending.invoices.data?.count : pending.tasks.data?.waiting[m.key]
   return n && n > 99 ? '99+' : n || ''
 }

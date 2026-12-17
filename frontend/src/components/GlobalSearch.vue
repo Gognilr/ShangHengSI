@@ -2,7 +2,7 @@
 import { SETTING_TABS, batchPage, folderPage } from '@/utils/permissions'
 import { computed, nextTick, ref, watch, type Component } from 'vue'
 import { useRouter } from 'vue-router'
-import { AlertCircle, ClockFading, CornerDownLeft, FilePlus, FileSearch, FileStack, FolderClosed, GitCompareArrows, House, Languages, MessageSquare, MessageSquarePlus, Mic, Printer, Search, Settings } from '@lucide/vue'
+import { BookOpen, AlertCircle, ClockFading, CornerDownLeft, FilePlus, FileSearch, FileStack, FolderClosed, GitCompareArrows, House, Languages, MessageSquare, MessageSquarePlus, Mic, Printer, Search, Settings } from '@lucide/vue'
 import EmptyState from '@/components/EmptyState.vue'
 import { isReviewSession, sessionLocation } from '@/api/assistant'
 import { searchApi, type SearchResult } from '@/api/search'
@@ -44,6 +44,7 @@ const staticEntries = computed<Entry[]>(() => {
     ...(auth.can('use.bid') ? [{ key: 'p-bid', group: '页面', label: '标书初审', icon: FileStack, mod: 'bid', run: go('/bid') }] : []),
     ...(auth.can('use.meeting') ? [{ key: 'p-meeting', group: '页面', label: '会议纪要', icon: Mic, mod: 'meet', run: go('/meeting') }] : []),
     { key: 'p-translate', group: '页面', label: '翻译', icon: Languages, mod: 'trans', run: go('/translate') },
+    ...(auth.can('content.laws') ? [{ key: 'p-laws', group: '页面', label: '法规库', icon: BookOpen, run: go('/laws') }] : []),
     ...(auth.can(...batchPage.perms) ? [{ key: 'p-batch', group: '页面', label: `${batchPage.label} · ${batchPage.tab}`, icon: Printer, mod: 'inv', run: go(batchPage.path) }] : []),
     ...(auth.can(...folderPage.perms) ? [{ key: 'p-folder', group: '页面', label: folderPage.label, icon: FolderClosed, mod: 'inv', run: go(folderPage.path) }] : []),
     { key: 'p-history', group: '页面', label: '历史记录', icon: ClockFading, run: go('/history') },
