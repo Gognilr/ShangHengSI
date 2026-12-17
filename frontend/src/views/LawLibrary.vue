@@ -1,15 +1,21 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { BookOpen, Search } from '@lucide/vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import SiBadge from '@/components/ui/SiBadge.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
-import { lawsApi, type LawRow } from '@/api/laws'
+import { lawsApi, type LawLocation, type LawRow } from '@/api/laws'
 import { useAuthStore } from '@/stores/auth'
 import { LAW_STATUS, LAW_SOURCE, toOptions } from '@/utils/labels'
 import { formatDate } from '@/utils/time'
 import { ApiError } from '@/api/http'
 
+// 在审查页复用同一阅读抽屉：保留任务、选中问题和滚动位置，不把审查上下文带入地址栏。
+const props = defineProps<{ jump?: LawLocation }>()
+const emit = defineEmits<{ close: [] }>()
+const route = useRoute()
+const router = useRouter()
 const auth = useAuthStore()
 const canSync = computed(() => auth.can('sys.lawsync'))
 const rows = ref<LawRow[]>([])
@@ -24,26 +30,103 @@ const activeMatch = ref(0)
 const readerBody = ref<HTMLElement | null>(null)
 let readRequest = 0
 
-async function openLaw(row: LawRow) {
+const canRead = computed(() => auth.can('content.laws'))
+const anchor = ref<LawLocation>()
+const retryable = ref(false)
+
+async function openLaw(row: LawRow | null, jump?: LawLocation) {
   const request = ++readRequest
   reading.value = row
+  anchor.value = jump
   readerOpen.value = true
   articles.value = []
-  keyword.value = row.title.includes(applied.value.q) ? '' : applied.value.q
+  keyword.value = !row || row.title.includes(applied.value.q) ? '' : applied.value.q
   textError.value = ''
+  retryable.value = false
   textLoading.value = true
   try {
-    const result = await lawsApi.fulltext(row.id)
-    if (request === readRequest) {
-      articles.value = result.articles
-      row.has_fulltext = result.articles.length > 0
+    const id = row?.id ?? jump?.lawId
+    if (!id || !canRead.value) { textError.value = '没有查阅法规原文的权限。'; return }
+    const result = await lawsApi.fulltext(id, jump?.seq)
+    if (request !== readRequest || !canRead.value) return
+    if (jump) {
+      const { law, target } = result
+      if (law?.id !== id) { textError.value = '未能确认法规版本，请重新打开。'; return }
+      if (result.articles.length) {
+        const expected = jump.expected
+        if (!target || target.law_id !== id || target.seq !== jump.seq ||
+            result.articles.filter(a => a.seq === jump.seq).length !== 1) {
+          textError.value = '该版本未找到指定条文。'
+          return
+        }
+        if (expected && (target.article_id !== expected.articleId || target.fingerprint !== expected.fingerprint)) {
+          textError.value = '库中版本已变化，请以问题卡内的审查时依据为准。'
+          return
+        }
+      }
+      reading.value = law
     }
-  } catch {
-    if (request === readRequest) textError.value = '未能读取全文，请重试。'
+    articles.value = result.articles
+    if (row) row.has_fulltext = !!result.articles.length
+    if (jump) { textLoading.value = false; await scrollToSection() }
+  } catch (e) {
+    if (request !== readRequest) return
+    if (e instanceof ApiError && e.status === 403) textError.value = '没有查阅法规原文的权限。'
+    else if (e instanceof ApiError && e.status === 404) textError.value = e.code === 'LAW_SECTION_MISSING'
+      ? '该版本已找不到指定条文。' : '此版本已删除或不可用。'
+    else {
+      textError.value = '未能读取全文，请重试。'
+      retryable.value = true
+    }
   } finally {
     if (request === readRequest) textLoading.value = false
   }
 }
+
+async function scrollToSection() {
+  if (!anchor.value || keyword.value.trim()) return
+  await nextTick()
+  const target = readerBody.value?.querySelector<HTMLElement>('.target')
+  target?.scrollIntoView({ block: 'center' })
+}
+
+function fromLink() {
+  if (props.jump) return
+  const { lawId, seq } = route.query
+  if (lawId === undefined && seq === undefined) {
+    if (anchor.value) readerOpen.value = false
+    return
+  }
+  const valid = (value: unknown) => typeof value === 'string' && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value))
+  if (!valid(lawId) || !valid(seq)) {
+    readerOpen.value = false
+    error.value = '法规定位信息无效，请从列表选择版本。'
+    return
+  }
+  void openLaw(null, { lawId: Number(lawId), seq: Number(seq) })
+}
+function closed() {
+  if (props.jump) emit('close')
+  else if (anchor.value && (route.query.lawId || route.query.seq)) {
+    void router.replace({ query: { ...route.query, lawId: undefined, seq: undefined } })
+  }
+  anchor.value = undefined
+}
+watch(readerOpen, open => {
+  // Element Plus 先触发 closed，再更新 v-model；以实际值变化为准，确保可反复从同一条打开。
+  if (!open) { ++readRequest; articles.value = []; textLoading.value = false; closed() }
+})
+watch(canRead, allowed => {
+  if (!allowed) {
+    ++readRequest
+    articles.value = []
+    reading.value = null
+    textLoading.value = retryable.value = false
+    textError.value = '没有查阅法规原文的权限。'
+  }
+})
+watch(() => [route.query.lawId, route.query.seq], fromLink)
+watch(() => props.jump, value => { if (value) void openLaw(null, value) })
 
 const markedArticles = computed(() => {
   const term = keyword.value.trim()
@@ -70,7 +153,7 @@ async function jumpMatch(position: number) {
   await nextTick()
   readerBody.value?.querySelector(`[data-match="${activeMatch.value}"]`)?.scrollIntoView({ block: 'nearest' })
 }
-watch(markedArticles, () => void jumpMatch(1))
+watch(markedArticles, () => { if (keyword.value.trim()) void jumpMatch(1); else void scrollToSection() })
 
 const filter = reactive({ q: '', category: '', status: '', fulltext: '', page: 1, page_size: 20 })
 const fulltextCount = computed(() => rows.value.filter(r => r.has_fulltext).length)
@@ -111,11 +194,14 @@ function reset() {
   Object.assign(filter, { q: '', category: '', status: '', fulltext: '' })
   search()
 }
-onMounted(load)
+onMounted(() => {
+  if (props.jump) void openLaw(null, props.jump)
+  else { void load(); fromLink() }
+})
 </script>
 
 <template>
-  <section class="library">
+  <section v-if="!props.jump" class="library">
     <header>
       <BookOpen :size="26" aria-hidden="true" />
       <h1>法规库</h1>
@@ -152,21 +238,24 @@ onMounted(load)
         <el-pagination v-if="total > filter.page_size" v-model:current-page="filter.page" :page-size="filter.page_size" :total="total" layout="prev, pager, next" @current-change="load()" />
       </template>
     </div>
-    <el-drawer v-model="readerOpen" :title="reading?.title" size="min(760px, 100vw)">
+  </section>
+  <el-drawer v-model="readerOpen" append-to-body :title="reading?.title || '法规原文'" size="min(760px, 100vw)"
+    @opened="scrollToSection">
       <div v-if="reading" class="info">
+        <div v-if="anchor" class="version">{{ anchor.expected && articles.length ? '已定位到审查时的同版条文' : '当前库版本' }}<template v-if="articles.length"> · 第 {{ anchor.seq }} 段</template></div>
         <div>{{ reading.category }}　{{ LAW_STATUS[reading.status] }}　{{ LAW_SOURCE[reading.source] }}</div>
         <div>公布 {{ formatDate(reading.published_on) }}　施行 {{ formatDate(reading.effective_on) }}</div>
         <div v-if="reading.replaced_by">替代法规　{{ reading.replaced_by }}</div>
-        <el-button v-if="canSync" link @click="editReplacement(reading)">编辑替代法规</el-button>
+        <el-button v-if="canSync && !props.jump" link @click="editReplacement(reading)">编辑替代法规</el-button>
       </div>
       <div v-if="textLoading" role="status">正在读取法规全文…</div>
       <div v-else-if="textError">
         <SiNotice type="error" :title="textError" />
-        <el-button v-if="reading" @click="openLaw(reading)">重试</el-button>
+        <el-button v-if="retryable" @click="openLaw(reading, anchor)">重试</el-button>
       </div>
       <div v-else-if="!articles.length">
         <p>本机仅有此版本的目录，尚无已确认生效的正文。</p>
-        <router-link v-if="canSync" to="/settings/laws">前往设置补充原文</router-link>
+        <router-link v-if="canSync && !props.jump" to="/settings/laws">前往设置补充原文</router-link>
       </div>
       <template v-else>
         <div class="reader-tools">
@@ -176,11 +265,10 @@ onMounted(load)
           <el-button :disabled="!markedArticles.count" @click="jumpMatch(activeMatch + 1)">下一处</el-button>
         </div>
         <div ref="readerBody" class="reader-text">
-          <p v-for="article in markedArticles.rows" :key="article.seq"><template v-for="(part, index) in article.parts" :key="index"><mark v-if="part.hit" :data-match="part.hit" :class="{ current: part.hit === activeMatch }">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></p>
+          <p v-for="article in markedArticles.rows" :key="article.seq" :data-seq="article.seq" :class="{ target: article.seq === anchor?.seq }"><template v-for="(part, index) in article.parts" :key="index"><mark v-if="part.hit" :data-match="part.hit" :class="{ current: part.hit === activeMatch }">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></p>
         </div>
       </template>
-    </el-drawer>
-  </section>
+  </el-drawer>
 </template>
 
 <style scoped>
@@ -205,8 +293,11 @@ article { border-top: 1px solid var(--si-hair); }
 .info { margin-bottom: 16px; padding: 12px 16px; background: var(--si-zone-l); border-radius: 8px; }
 .reader-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .reader-tools .el-input { flex: 1 0 180px; }
-.reader-text { max-height: calc(100dvh - 300px); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.version { color: var(--si-brand); font: var(--si-font-label-sm); }
+.info { overflow-wrap: anywhere; }
+.reader-text { max-height: max(160px, calc(100dvh - 320px)); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .reader-text mark { color: var(--si-ink-1); background: var(--si-select-bg); }
 .reader-text mark.current { outline: 1px solid var(--si-brand); }
-.reader-text p { font-size: 16px; line-height: 1.9; margin: 1em 0; }
+.reader-text .target { background: var(--si-select-bg); border-left: 3px solid var(--si-brand); padding: 8px 12px; }
+.reader-text p { font-size: calc(16px * var(--si-fs)); line-height: 1.9; margin: 1em 0; }
 </style>

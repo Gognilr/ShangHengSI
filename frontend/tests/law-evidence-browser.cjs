@@ -1,0 +1,168 @@
+// 使用生产构建的两个实际路由。仅合成同源响应，不启动后端、外网、模型或真实文档。
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const path = require('node:path')
+const fs = require('node:fs')
+const { chromium } = require('playwright-core')
+const origin = 'https://law-evidence.invalid', dist = path.resolve(__dirname, '../dist')
+const stamp = '2026-12-17T02:00:00Z'
+const title = '示例设备交付条例'
+const second = '示例大型成套设备跨地区联合交付与验收资料移送及技术服务管理办法'
+const historical = '供货人应在十日内交付清单。'
+const changed = '这段新正文不能冒充审查时依据。'
+const quote = '供货人应在三日内交付清单。'
+const identity = { law_id: 51, seq: 12, article_id: 112, fingerprint: 'a'.repeat(64), title,
+  article_no: '第十二条', published_on: '2025-03-01', effective_on: '2025-06-01', status_at_check: 'valid' }
+const check = { ...identity, origin: 'sent_ref', snapshot_index: 0, field: 'basis', ordinal: 1,
+  version_match: 'unique', article_match: 'found', quote_match: 'different', flags: ['applicability_unchecked'], opinion_quote: quote }
+const supplement = { ...identity, law_id: 80, article_id: 301, seq: 5, title: second, article_no: '第五条', fingerprint: 'b'.repeat(64) }
+const extra = { ...supplement, field: 'problem', ordinal: 1, origin: 'local_lookup', local_index: 0,
+  version_match: 'unique', article_match: 'found', quote_match: 'absent', flags: ['applicability_unchecked'] }
+const unbound = { field: 'law_refs', ordinal: 2, origin: 'unbound', ref: 'LAW99', flags: ['unknown_ref', 'applicability_unchecked'],
+  version_match: 'uncertain', article_match: 'unchecked', quote_match: 'absent' }
+const law = { id: 51, title, status: 'valid', category: '行政法规', source: 'import',
+  published_on: identity.published_on, effective_on: identity.effective_on, has_fulltext: true }
+const doc = { id: 'doc', seq: 1, original_name: '示例设备供货合同.docx', ext: 'docx', is_main: true,
+  annotatable: true, parse_state: 'done', storage_mode: 'server', warnings: [], doc_type: 'contract' }
+const task = { id: 'sample', title: '示例设备供货合同', policy: 'ai', status: 'reviewed', stance: 'purchase',
+  files: [doc], latest_run: { id: 'round', run_no: 1, status: 'completed' } }
+const clauses = ['双方就设备交付事宜达成以下约定。', '供货清单于到货后一个月内提供。', '交付文件应加盖公章。']
+function run(granted) {
+  const common = { severity: 'medium', category: 'legal', handling_status: 'pending', source: 'model', marks: {}, unresolved: 0,
+    law_refs: [{ ...identity, text: historical }], locs: ['F1-P2'], quote_excerpt: clauses[1], location: '第 2 段' }
+  const findings = [
+    { ...common, id: 'a', seq: 1, law_unverified: true, title: '交付期限与引用依据不符', cite_status: 'verified',
+      problem: '请同时核对《' + second + '》第五条的材料要求。', basis: '《' + title + '》第十二条：“' + quote + '”',
+      suggestion: '核对适用时间后再确定交付期限。',
+      law_verification: { schema: 1, checked_at: stamp, items: [extra, check, unbound],
+        local_refs: granted ? [{ ...supplement, text: '仅供有权查阅者阅读的补查原文。' }] : [], sources: ['law'] } },
+    { ...common, id: 'b', seq: 2, law_unverified: false, title: '补充交付清单', cite_status: 'unverified', quote_excerpt: null,
+      problem: '原文件未明确约定清单内容。', basis: '《' + title + '》第十二条：“' + historical + '”',
+      law_verification: { schema: 1, checked_at: stamp, items: [{ ...check, quote_match: 'equal', opinion_quote: historical }],
+        local_refs: [], sources: ['law'] } },
+  ]
+  return { ...task.latest_run, task_id: task.id, started_at: stamp, queued_at: stamp, finished_at: stamp,
+    model_label: '虚构样本', model_name: 'mock', findings, requirement_results: [], file_ids: [doc.id], scope: 'full' }
+}
+async function shot(page, name) {
+  if (!process.env.LAW_PROOF_DIR) return
+  await page.evaluate(() => document.fonts.ready)
+  await page.screenshot({ path: path.join(process.env.LAW_PROOF_DIR, 'V39-L-05-' + name + '.png'), animations: 'disabled' })
+}
+
+test('问题卡与法规库：双向独立、同版精确定位、变化拒绝替换、无权限保留原快照', async () => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, args: ['--no-sandbox', '--disable-dev-shm-usage'] })
+  try {
+    for (const [width, height, shell] of [[1280, 720, 'light'], [1440, 900, 'night']]) {
+      const page = await browser.newPage({ viewport: { width, height }, serviceWorkers: 'block', reducedMotion: 'reduce' })
+      page.setDefaultTimeout(7500)
+      const unexpected = [], reads = []
+      let granted = true, state = 'same'
+      page.on('pageerror', e => unexpected.push(e.message))
+      await page.addInitScript(shell => {
+        localStorage.setItem('si.appearance', JSON.stringify({ shell, fs: 'md', fx: 'off' }))
+        localStorage.setItem('si.review.railWidth', '470')
+      }, shell)
+      await page.route('**/*', route => {
+        const req = route.request(), url = new URL(req.url())
+        if (url.origin !== origin || req.method() !== 'GET') { unexpected.push(req.method()); return route.abort() }
+        if (!url.pathname.startsWith('/api/v1/')) {
+          const f = path.resolve(dist, req.resourceType() === 'document' ? 'index.html' : '.' + decodeURIComponent(url.pathname))
+          return f.startsWith(dist + path.sep) && fs.existsSync(f) ? route.fulfill({ path: f }) : route.fulfill({ status: 404 })
+        }
+        const p = url.pathname.slice('/api/v1'.length)
+        let json = { items: [] }
+        if (p === '/auth/me') json = { user: { id: 'fixture', username: 'fixture', display_name: '验收样例', roles: [],
+          permissions: ['use.review', granted ? 'content.laws' : 'sys.lawsync'], must_change_password: false },
+          alerts: [], csrf_token: 'fictional', version: '3.9' }
+        else if (p === '/auth/announcements/next' || p.endsWith('/runs/outbound-block')) json = null
+        else if (p === '/tasks/sample') json = task
+        else if (p.endsWith('/runs')) json = { items: [task.latest_run] }
+        else if (p === '/runs/round') json = run(granted)
+        else if (p.endsWith('/nodes')) json = { text_available: true, items: clauses.map((text, i) => ({
+          loc: 'F1-P' + (i + 1), kind: 'paragraph', part: 'body', ord: i + 1, text, page: 1 })) }
+        else if (p.endsWith('/redaction')) json = { summary: {}, items: [], suspects: [] }
+        else if (p.endsWith('/chat')) json = { available: true, items: [] }
+        else if (p === '/admin/laws') json = { items: [], total: 0, counts: {} } // 定位对象不在列表第一页
+        else if (p.endsWith('/fulltext')) {
+          reads.push(p + url.search)
+          if (state === 'denied') return route.fulfill({ status: 403, json: { code: 'FORBIDDEN', message: '无权查阅' } })
+          if (state === 'deleted') return route.fulfill({ status: 404, json: { code: 'NOT_FOUND', message: '版本已删除' } })
+          const replaced = state === 'changed'
+          const articles = [2, 4, 6, 8, 10, 12, 14].map(seq => ({ seq, text: seq === 12
+            ? '第十二条　' + (replaced ? changed : historical) : '第' + seq + '条　示例设备的清单资料另行约定。' }))
+          json = { law, target: { ...identity, fingerprint: replaced ? 'c'.repeat(64) : identity.fingerprint }, articles }
+        }
+        return route.fulfill({ json })
+      })
+      const route = origin + '/review/sample'
+      const card = page.locator('[data-finding="a"]')
+      const open = async () => {
+        await page.goto(route)
+        await card.waitFor()
+        if (!await card.locator('.selected').count()) await card.locator('.head').click()
+        await card.getByRole('button', { name: /法规引用 3/ }).press('Enter')
+      }
+      await open()
+      assert.equal(await page.evaluate(() => document.documentElement.dataset.shell), shell)
+      const first = card.locator('.entry').first()
+      await first.getByText('引文不一致', { exact: true }).waitFor()
+      await card.getByText('文件原文定位 · 引用已校验', { exact: true }).waitFor()
+      await card.getByText('引用编号未绑定', { exact: true }).waitFor()
+      assert.match(await first.innerText(), /三日内交付清单/)
+      assert.match(await first.innerText(), /十日内交付清单/)
+      assert.deepEqual(reads, [])
+      assert.ok(await card.locator('.law-evidence').evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+      await card.locator('.law-evidence .summary').evaluate(el => el.scrollIntoView({ block: 'start' }))
+      await shot(page, shell + '-' + width)
+      const button = first.getByRole('button', { name: '定位同版条文' })
+      const drawer = page.getByRole('dialog')
+      for (state of shell === 'light' ? ['same', 'changed', 'deleted', 'denied'] : ['same']) {
+        await button.focus()
+        const previous = await button.evaluate(el => el.getBoundingClientRect().top)
+        await button.press('Enter')
+        await drawer.waitFor()
+        if (state === 'same') {
+          await drawer.locator('p.target[data-seq="12"]').waitFor()
+          assert.match(await drawer.locator('p.target').innerText(), /十日内交付/)
+          await drawer.getByText('已定位到审查时的同版条文 · 第 12 段').waitFor()
+          if (shell === 'night') await shot(page, 'location-night')
+          await drawer.getByRole('textbox', { name: '搜索法规全文' }).fill('清单')
+          await drawer.getByRole('button', { name: '下一处' }).click()
+          await drawer.getByText('2 / 7', { exact: true }).waitFor()
+          await drawer.getByRole('button', { name: '上一处' }).click()
+          await drawer.getByText('1 / 7', { exact: true }).waitFor()
+        } else {
+          await drawer.getByText({ changed: /库中版本已变化/, deleted: /此版本已删除/, denied: /没有查阅/ }[state]).waitFor()
+          assert.equal(await drawer.locator('.reader-text').count(), 0)
+          assert.equal(await drawer.getByText(changed).count(), 0)
+          assert.match(await first.innerText(), /十日内交付清单/)
+        }
+        await page.keyboard.press('Escape')
+        await drawer.waitFor({ state: 'hidden' })
+        await page.waitForFunction(() => document.activeElement?.classList.contains('locate'))
+        assert.equal(page.url(), route)
+        assert.ok(Math.abs((await button.evaluate(el => el.getBoundingClientRect().top)) - previous) <= 2)
+      }
+      const other = page.locator('[data-finding="b"]')
+      await other.locator('.head').click()
+      await other.getByRole('button', { name: /法规引用 1/ }).click()
+      await other.getByText('引文字句相符', { exact: true }).waitFor()
+      await other.getByText('文件原文定位 · 待核实', { exact: true }).waitFor()
+      state = 'changed'
+      await page.goto(origin + '/laws?lawId=51&seq=12')
+      await drawer.getByText('当前库版本 · 第 12 段').waitFor()
+      assert.match(await drawer.locator('p.target').innerText(), /新正文/)
+      assert.ok(reads.every(url => url === '/admin/laws/51/fulltext?seq=12'))
+      const before = reads.length
+      granted = false
+      await open()
+      await card.getByText('没有查阅法规原文的权限。').waitFor()
+      assert.equal(await card.getByRole('button', { name: '定位同版条文' }).count(), 0)
+      assert.match(await first.innerText(), /十日内交付清单/)
+      assert.equal(reads.length, before)
+      assert.deepEqual(unexpected, [])
+      await page.close()
+    }
+  } finally { await browser.close() }
+})

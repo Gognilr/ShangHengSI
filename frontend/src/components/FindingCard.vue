@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import LawEvidence from '@/components/LawEvidence.vue'
 import SiBadge from '@/components/ui/SiBadge.vue'
 import { ElMessage, type InputInstance } from 'element-plus'
 import { BookOpen, Check, Copy, FileDiff, MapPin, MessageSquare, Undo2 } from '@lucide/vue'
@@ -27,12 +28,11 @@ const emit = defineEmits<{
 }>()
 
 const f = computed(() => props.finding)
-// 原文定位校验和法规库核实是两件事，不把没有警告误说成法规已核实。
-const citationBadge = computed(() => {
-  const label = citeStatusLabel(f.value.cite_status)
-  if (!f.value.law_unverified) return { label, tone: CITE_TAG[f.value.cite_status] ?? 'info' }
-  const quote = f.value.cite_status === 'unverified' ? '原文引用待核实' : label
-  return { label: `${quote} · 法规库未核实`, tone: 'warning' as const }
+// 旧记录没有逐项数据时仍显示当时保存的警告，不能从 false 推断法规已通过。
+const legacy = computed(() => !f.value.law_verification || f.value.law_verification.legacy)
+const basisSource = computed(() => {
+  const sources: Record<string, string> = { project: '项目约定', company: '公司要求', business: '商务建议', uncertain: '依据待确认' }
+  return (f.value.law_verification?.sources ?? []).map(key => sources[key]).filter(Boolean).join(' · ') || '依据'
 })
 const auth = useAuthStore()
 const sharing = ref(false)
@@ -148,8 +148,14 @@ async function copy(text: string) {
       <div v-if="f.impact" class="row"><span class="label">对我方的影响</span><MarkedText class="text" :text="f.impact" :marks="f.marks.impact" /></div>
       <blockquote v-if="f.quote_excerpt || f.quote" class="quote">{{ f.quote_excerpt || f.quote }}</blockquote>
       <p v-else class="muted">缺失型问题，没有对应的原文</p>
-      <div v-if="basisLine || f.basis" class="basis"><BookOpen :size="14" :stroke-width="1.75" /><span>依据：<MarkedText v-if="f.basis" :text="f.basis" :marks="f.marks.basis" /><template v-else>{{ basisLine }}</template></span></div>
-      <el-collapse v-if="f.law_refs?.length" class="laws">
+      <div class="citation"><SiBadge :tone="CITE_TAG[f.cite_status] ?? 'info'" plain :icon="MapPin">文件原文定位 · {{ citeStatusLabel(f.cite_status) }}</SiBadge></div>
+      <div v-if="basisLine || f.basis" class="basis"><BookOpen :size="14" :stroke-width="1.75" /><span>{{ basisSource }}：<MarkedText v-if="f.basis" :text="f.basis" :marks="f.marks.basis" /><template v-else>{{ basisLine }}</template></span></div>
+      <LawEvidence v-if="f.law_verification?.items.length" :key="f.id" :evidence="f.law_verification" :sent="f.law_refs ?? []" />
+      <div v-if="legacy && (f.law_refs?.length || f.law_unverified)" class="legacy">
+        <SiBadge v-if="f.law_unverified" tone="warn" plain :icon="BookOpen">引用未经法规库核实</SiBadge>
+        <span>旧记录未保存核验信息</span>
+      </div>
+      <el-collapse v-if="legacy && f.law_refs?.length" class="laws">
         <el-collapse-item v-for="(law, index) in f.law_refs" :key="index" :name="index" :title="`《${law.title}》${law.article_no ?? ''} 原文`">
           <p class="text">{{ law.text }}</p>
         </el-collapse-item>
@@ -186,7 +192,6 @@ async function copy(text: string) {
       <el-button v-if="f.shared && !f.suggested_text && !f.discussed_text && auth.can('use.review')" text size="small"
         :loading="sharing" @click.stop="changeSharing">撤回沉淀</el-button>
       <div class="badges">
-        <SiBadge :tone="citationBadge.tone" plain>{{ citationBadge.label }}</SiBadge>
         <SiBadge v-if="f.source === 'template'" tone="info" plain>范本对照</SiBadge>
         <span class="cat">{{ categoryLabel(f.category) }}</span>
       </div>
@@ -247,6 +252,8 @@ async function copy(text: string) {
 .row { display: flex; flex-direction: column; gap: 2px; }
 .label { font: var(--si-font-label-sm); color: var(--si-ink-3); }
 .basis { display: flex; align-items: flex-start; gap: 6px; color: var(--si-ink-3); font: var(--si-font-meta); }
+.basis > span { min-width: 0; overflow-wrap: anywhere; }
+.legacy { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--si-ink-3); font: var(--si-font-meta); }
 .basis svg { flex: none; margin-top: 3px; }
 .laws { margin-top: -4px; }
 .sugg { padding: 10px 12px; border: 1px solid var(--si-hair-faint); border-radius: var(--si-radius-md); background: var(--si-card-2); }
