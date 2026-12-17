@@ -554,6 +554,109 @@ async function run() {
           Buffer.from(shot.data, 'base64'));
       }
     }
+    const saved = await evaluate(async () => {
+      const el = id => document.getElementById(id);
+      const set = (id, value) => { el(id).value = value; el(id).dispatchEvent(new Event('change')); };
+      const name = value => {
+        el('paperPresetName').value = value;
+        el('paperPresetName').dispatchEvent(new Event('input'));
+        el('paperPresetDialog').querySelector('button[type=submit]').click();
+      };
+      const current = () => JSON.parse(localStorage.getItem('ticketchan-settings'));
+      const dimensions = () => [getSettings().paperW, getSettings().paperH];
+      const data = {};
+      window.confirm = () => true;
+      // 文件恢复锁期间：立即保存纸型，不改已记忆的路径、备注与单票调整。
+      _restoringFileList = true;
+      localStorage.setItem('ticketchan-settings', JSON.stringify({
+        filePaths: ['示例.png'], summaryNotes: {a: '示例'}, fileAdjustments: {a: {copies: 3}}
+      }));
+      set('paperSize', 'custom');
+      set('customW', '234.25'); set('customH', '117.55'); set('paperUnit', 'px');
+      el('savePaperPreset').click(); name('凭证A');
+      const firstId = el('paperSize').value;
+      data.saved = [current().savedPapers.length, current().paperSize === firstId, ...dimensions(),
+        isAutoGroupsActive(), current().filePaths[0], current().summaryNotes.a, current().fileAdjustments.a.copies];
+      _restoringFileList = false;
+      set('paperSize', 'custom'); set('customW', '200.5'); el('savePaperPreset').click();
+      data.invalid = !el('paperPresetDialog').open;
+      set('customW', '1200'); set('customH', '1800'); el('savePaperPreset').click(); name(' 凭证ａ ');
+      data.duplicate = el('paperPresetDialog').open && current().savedPapers.length === 1;
+      name('附件'); data.pixels = dimensions();
+      set('paperSize', firstId); set('orientation', 'portrait');
+      el('renamePaperPreset').click(); name('凭证<em>甲</em>');
+      set('printMode', 'confirm');
+      await doPrint();
+      const printed = el('printConfirmBody');
+      data.manual = [...dimensions(), printed.textContent.includes('凭证<em>甲</em> 117.55×234.25mm'),
+        !printed.querySelector('em'), el('confirmPrintEngine').options.length];
+      closePrintConfirm();
+      let exported;
+      invoke = async (cmd, args) => {
+        if (cmd === 'plugin:dialog|save' || cmd === 'plugin:dialog|open') return '虚构设置.json';
+        if (cmd === 'write_text_file') exported = args.content;
+        if (cmd === 'read_text_file') return exported;
+      };
+      await exportSettings();
+      resetSettings('layout');
+      data.partial = [el('paperSize').value, collectSettings().savedPapers.length, el('paperPresetActions').hidden];
+      resetSettings();
+      data.cleared = !document.querySelector('#paperSize option[value^="saved-"]');
+      await importSettings();
+      return data;
+    });
+    equal(saved.saved, [1, true, 234.25, 117.55, false, '示例.png', '示例', 3], '恢复中只合入纸型，保持精确尺寸与手动模式');
+    equal([saved.invalid, saved.duplicate, saved.pixels], [true, true, [101.6, 152.4]], '无效像素和重名被拦截，直接输入按 300 DPI 换算');
+    equal(saved.manual, [117.55, 234.25, true, true, 1], '改名保留方向，打印确认显示文本且仅走自定义纸型引擎');
+    equal([saved.partial, saved.cleared], [['A4', 2, true], true], '仅恢复版面保留常用纸型，恢复全部清空');
+    for (let i = 0; i < 50; i++) {
+      await delay(100);
+      if (await evaluate(() => window._importingSettings === false && document.readyState === 'complete')) break;
+    }
+    const reopened = await evaluate(() => {
+      const el = id => document.getElementById(id);
+      const set = (id, value) => { el(id).value = value; el(id).dispatchEvent(new Event('change')); };
+      const size = () => [getSettings().paperW, getSettings().paperH];
+      const firstId = el('paperSize').value;
+      const loaded = [el('previewPaperType').textContent, ...size(), collectSettings().savedPapers.length];
+      S.files = [[210, 297], [240, 140]].map(([w, h]) =>
+        createFileObj({name: '虚构.pdf', type: 'pdf', ow: w * 10, oh: h * 10, renderDpi: 254}));
+      set('paperSize', 'A4');
+      set('autoOutputPaper', 'custom');
+      const saveGroup = () => document.querySelector('[data-focus="save-paper"]').click();
+      set('autoCustomW', '0'); renderInvoiceGroups(); saveGroup();
+      const rejected = !el('paperPresetDialog').open;
+      const height = el('autoCustomH');
+      set('autoCustomW', '225.5'); height.value = '135'; renderInvoiceGroups(); saveGroup();
+      el('paperPresetName').value = '分组常用';
+      el('paperPresetDialog').querySelector('button[type=submit]').click();
+      const groupSave = [rejected, el('paperSize').value, el('autoOutputPaper').value.startsWith('saved-'), ...size()];
+      set('autoOutputPaper', firstId);
+      const applied = [el('autoOutputPaper').value === firstId, getSettings().customPaper, ...size()];
+      selectInvoiceGroup('all');
+      const mixed = currentOverview.map(page => [page.settings.paperW, page.settings.paperH]);
+      const blocked = getActiveFiles().length === 0;
+      set('paperSize', firstId); set('orientation', 'portrait');
+      window.confirm = () => true;
+      el('deletePaperPreset').click();
+      const retained = [el('paperSize').value, ...size(), collectSettings().savedPapers.length];
+      set('paperUnit', 'mm');
+      const converted = size(), group = getGroupCustomPaper('a4').width;
+      localStorage.setItem('ticketchan-settings', JSON.stringify({
+        paperSize: 'saved-broken', customW: 210, customH: 140,
+        savedPapers: [{ id: 'saved-broken', name: '异常项', w: -1, h: 140 }]
+      }));
+      loadSettings();
+      const broken = [el('paperSize').value, canOutputPaper(), collectSettings().savedPapers.length];
+      return { loaded, groupSave, applied, mixed, blocked, retained, converted, group, broken };
+    });
+    equal(reopened.loaded, ['凭证<em>甲</em>', 117.55, 234.25, 2], '导出、导入、重载保留已选纸型和旋转方向');
+    equal(reopened.groupSave, [true, 'A4', true, 225.5, 135], '分组刷新不丢输入、拦截无效尺寸、保存只更新当前组');
+    equal(reopened.broken, ['custom', false, 0], '损坏的预设不得自动改用其他纸型输出');
+    equal([reopened.applied, reopened.mixed, reopened.blocked],
+      [[true, true, 234.25, 117.55], [[234.25, 117.55], [240, 140]], true], '分组仅套用到本组，不改变混纸预览和输出边界');
+    equal([reopened.retained, reopened.converted, reopened.group],
+      [['custom', 117.55, 234.25, 2], [117.55, 234.25], 234.25], '像素模式删除后保留实际尺寸，不改已套用的组');
     await closeBrowser();
     console.log('PASS: ' + checks + ' custom paper and icon checks');
     return;
