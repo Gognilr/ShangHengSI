@@ -350,7 +350,7 @@ V39-Z 补修：V39Q-26/27 两项代码停点在联调候选 `684992c8` 修复并
 | OPS-U1～U4（后续版本） | 已批准服务器构建的签发暂存、同包公告、预检与一次执行确认 | 2026-12-12 独立云端开发候选，见[工作卡及隔离验收](reports/OPS-U-oneclick.md)。正式启用、Windows 现场及生产恢复验证单列。 |
 | V393-I-QUICK | 企业发票夹 · 单票核验（仅查已同步的 OA 索引，不收录） | 2026-12-13 云端候选通过 Docker、Vue 和 Chromium [专项验收](reports/V393-I-QUICK.md)，Windows 实机、现场数据另验。 |
 | V393-OA | 设置 · 后台同步启停、同址 HTTP 确认与撤回 | 已完成云端候选（2026-12-13，Astra，[隔离回执](reports/V393-OA-SYNC-SETTINGS.md)）；V39Q-11 真实现场另验。 |
-| V396-P01 | 发票打印单机版收尾（单票改纸型/首帧预览/全部混纸型Tab）、OCR 唯一发行版收敛及商衡客户端发票排版打印模块对齐 | 已完成（2026-12-14，Codex，[云端专项报告](reports/V396-P01-invoice-print-parity.md)），待用户验收，Windows 原生与发布另验 |
+| V396-P01 | 发票打印单机版收尾（单票改纸型/首帧预览/全部混纸型Tab）、OCR 唯一发行版收敛及商衡客户端发票排版打印模块对齐 | 已完成（2026-12-14，Codex，[云端专项报告](reports/V396-P01-invoice-print-parity.md)）；已完成（2026-12-17，Leevun，[OCR 双包发布兼容补验](reports/V396-P01-ocr-release.md)），待用户验收，Windows 原生与正式发布另验 |
 
 ---
 
