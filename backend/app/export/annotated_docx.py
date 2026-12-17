@@ -14,7 +14,6 @@ from app.checks.service import list_findings
 from app.db.models import DocNode, Finding, Task, TaskFile
 from app.export.docx_anchor import AnchorMismatch, MISMATCH, load_anchors, split_runs
 from app.export.report_docx import CATEGORY, CHECKS, SEVERITY, _clean, _law_summary
-from app.laws.citations import snapshot_label
 from app.redaction.engine import load_date_pairs, load_local_values, run_redaction_map
 from app.redaction.restore import restore, check
 from app.review.service import run_detail
@@ -123,9 +122,6 @@ def finding_text(f, run):
     if f.basis:
         lines.append(f"依据：{f.basis}")
     lines.extend(_law_summary(f))
-    # 老记录没有逐项定位；新记录在上方已列出处，不在批注中重复整段法规。
-    if not getattr(f, 'law_verification', None) or f.law_verification.get('legacy'):
-        lines.extend(f"依据：{snapshot_label(ref)}" for ref in f.law_refs)
     if f.unresolved:
         examples = list(dict.fromkeys(getattr(f, field)[mark.start:mark.end]
                                       for field, marks in f.marks.items() for mark in marks))[:3]

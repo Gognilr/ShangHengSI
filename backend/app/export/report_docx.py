@@ -15,7 +15,7 @@ from sqlalchemy import select
 
 from app.checks.service import list_findings
 from app.db.models import ReviewRun, Task, TaskFile, User
-from app.laws.citations import needs_review, snapshot_label
+from app.laws.citations import FIELDS, needs_review, snapshot_label
 from app.review.coverage import ai_instruction_notice
 from app.review.prompt import DOC_TYPE_LABELS, SOURCE_LABELS, STANCE_LABELS
 from app.review.service import run_detail
@@ -256,8 +256,39 @@ _LAW_TEXT = {
 }
 
 
-def _law_summary(finding) -> list[str]:
-    """报告和批注共用审查时判定，不取今日库，也不把本地补查正文带入文档。"""
+def _law_line(item: dict) -> str:
+    headline = item.get('label') or item.get('ref') or ''
+    if item.get('title'):
+        headline = f"《{item['title']}》{item.get('requested_no') or item.get('article_no') or ''}"
+        if item.get('level'):
+            headline += item['level']
+    if not headline:
+        headline = item.get('requested_no') or '引用来源'
+    if item.get('published_on'):
+        headline += f"（{item['published_on']} 公布）"
+    if item.get('seq'):
+        headline += f" · 第 {item['seq']} 段"
+    origin = {'sent_ref': '审查时已发送', 'local_lookup': '本地核对', 'unbound': '未绑定编号'}
+    codes = [item['quote_match'] if item['article_match'] == 'found' else item['article_match']]
+    if item['version_match'] in ('not_recorded', 'ambiguous'):
+        codes.append('version_ambiguous' if item['version_match'] == 'ambiguous' else 'not_recorded')
+    codes.extend(item.get('status_at_check') if flag == 'non_current' else flag for flag in item['flags'])
+    if item['quote_match'] == 'uncertain':
+        codes.append('uncertain')
+    reasons = '；'.join(dict.fromkeys(_LAW_TEXT[c] for c in codes if c in _LAW_TEXT)) or '待核对'
+    if item.get('available_statuses'):
+        state = {'valid': '有效', 'amended': '已修改', 'repealed': '已废止', 'not_yet': '未施行'}
+        reasons += '；库内记录：' + '、'.join(state.get(s, '状态不明') for s in item['available_statuses'])
+    if 'candidate_only' in item['flags']:
+        prefix = '已发参考候选'
+    else:
+        role = '意见引用' if item.get('field') in FIELDS and 'source_uncertain' not in item['flags'] else '引用来源'
+        prefix = f"{role}（{origin[item['origin']]}）"
+    return f"{prefix}：{headline} · {reasons}"
+
+
+def _law_summary(finding, *, include_sent_text=False) -> list[str]:
+    """报告、问题清单和批注同一归属；只有前两者列出已发送的原文，不导出本地补查正文。"""
     evidence = getattr(finding, 'law_verification', None) or {}
     items = evidence.get('items') or []
     lines = []
@@ -265,31 +296,32 @@ def _law_summary(finding) -> list[str]:
         lines.append('引用未经法规库核实')
     if (not evidence or evidence.get('legacy')) and (finding.law_refs or finding.law_unverified):
         lines.append('旧记录未保存核验信息')
-    for item in sorted(items, key=lambda x: (x['quote_match'] != 'different', not needs_review(x))):
-        headline = item.get('label') or item.get('ref') or ''
-        if item.get('title'):
-            headline = f"《{item['title']}》{item.get('requested_no') or item.get('article_no') or ''}"
-            if item.get('level'):
-                headline += item['level']
-        if not headline:
-            headline = item.get('requested_no') or '引用来源'
-        if item.get('published_on'):
-            headline += f"（{item['published_on']} 公布）"
-        if item.get('seq'):
-            headline += f" · 第 {item['seq']} 段"
-        origin = {'sent_ref': '审查时已发送', 'local_lookup': '本地核对', 'unbound': '未绑定编号'}
-        codes = [item['quote_match'] if item['article_match'] == 'found' else item['article_match']]
-        if item['version_match'] in ('not_recorded', 'ambiguous'):
-            codes.append('version_ambiguous' if item['version_match'] == 'ambiguous' else 'not_recorded')
-        codes.extend(item.get('status_at_check') if flag == 'non_current' else flag for flag in item['flags'])
-        if item['quote_match'] == 'uncertain':
-            codes.append('uncertain')
-        reasons = '；'.join(dict.fromkeys(_LAW_TEXT[c] for c in codes if c in _LAW_TEXT)) or '待核对'
-        if item.get('available_statuses'):
-            state = {'valid': '有效', 'amended': '已修改', 'repealed': '已废止', 'not_yet': '未施行'}
-            reasons += '；库内记录：' + '、'.join(state.get(s, '状态不明') for s in item['available_statuses'])
-        prefix = '依据来源' if 'source_uncertain' in item['flags'] else '法规引用'
-        lines.append(f"{prefix}（{origin[item['origin']]}）：{headline} · {reasons}")
+    shown = set()
+    for detached in (False, True):
+        group = [i for i in items if bool(i.get('detached')) == detached]
+        if not group:
+            continue
+        if detached:
+            lines.append('来自合并前的另一条意见，当前文字无法对应')
+        if any('source_conflict' in i['flags'] for i in group):
+            lines.append('引用来源待核对')
+        elif all('candidate_only' in i['flags'] for i in group):
+            lines.append('仅有参考候选')
+        for item in sorted(group, key=lambda i: ('candidate_only' in i['flags'], i['quote_match'] != 'different',
+                                                 not needs_review(i))):
+            lines.append(_law_line(item))
+            index = item.get('snapshot_index')
+            if (item['origin'] == 'sent_ref' and isinstance(index, int)
+                    and 0 <= index < len(finding.law_refs) and index not in shown):
+                shown.add(index)
+                if include_sent_text:
+                    lines.append('审查时原文：' + finding.law_refs[index]['text'])
+    # 旧轮次没有可用的关联索引。保留原始快照，但不能根据数组位置推断引用关系。
+    for index, ref in enumerate(finding.law_refs):
+        if index not in shown:
+            lines.append('历史快照，无法确认是否为意见依据：' + snapshot_label(ref))
+            if include_sent_text:
+                lines.append(ref['text'])
     if items:
         lines.append('仅核对出处与字句，适用性须人工判断。')
     return lines
@@ -304,9 +336,7 @@ def _problem_lines(finding):
         value = getattr(finding, field)
         if value:
             problem.append([(label, False)] + _marked(value, finding.marks.get(field, ())))
-    problem.extend([(_clean(line), False)] for line in _law_summary(finding))
-    for ref in finding.law_refs:
-        problem.append([(f"依据：{_clean(snapshot_label(ref))}\n{_clean(ref['text'])}", False)])
+    problem.extend([(_clean(line), False)] for line in _law_summary(finding, include_sent_text=True))
     return problem
 
 
