@@ -162,6 +162,7 @@ html[data-fx="off"] .si-badge > .d { animation: none; }
 
 /* 发票入口共用页面宽度和页头位置。 */
 .invoice-page { max-width: 1040px; margin: 0 auto; padding: 48px 28px 64px; box-sizing: border-box; }
+@media (max-width: 640px) { .invoice-page { padding: 24px 14px 36px; } }
 .invoice-drop-surface { box-sizing: border-box; height: 340px; padding-inline: 24px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-sheet); background: var(--si-surface-1); box-shadow: var(--si-shadow-1); }
 .invoice-page-head { display: grid; gap: 16px; margin-bottom: 24px; }
 .invoice-page-head .entry-lede { margin-bottom: 0; }

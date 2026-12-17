@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { useRoute } from 'vue-router'
 import { batchPage } from '@/utils/permissions'
-import InvoiceModeTabs from '@/components/invoice/InvoiceModeTabs.vue'
+import InvoicePageHead from '@/components/invoice/InvoicePageHead.vue'
 // 本页持有一批原件和排版状态。浏览器只记服务器批次 ID，供刷新后查询清单。
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
-import { ChevronRight, Download, Eraser, FileUp } from '@lucide/vue'
+import { ChevronDown, ChevronRight, Download, Eraser, FileUp, LockKeyhole } from '@lucide/vue'
 import { ElMessage } from 'element-plus'
 import { invoiceApi, type InvoiceBatch, type InvoiceRow } from '@/api/invoice'
 import { ApiError, http } from '@/api/http'
@@ -593,14 +593,8 @@ const folder = ref<HTMLElement>()
 <template>
   <input ref="picker" type="file" multiple accept=".pdf,.ofd,.xml,.jpg,.jpeg,.png,.zip" hidden @change="pick">
   <!-- 入口：票夹 -->
-  <section v-if="showEntry" class="inv-entry invoice-page si-stagger" @dragenter.prevent="onDragEnter" @dragover.prevent @dragleave="onDragLeave" @drop.prevent="onDrop">
-    <header class="invoice-page-head">
-      <div>
-        <h1 class="entry-title">发票管家</h1>
-        <p class="entry-lede">上传到公司服务器后自动识别，发票清单、张数与价税合计随收票更新。也可只在本机排版。</p>
-      </div>
-      <InvoiceModeTabs />
-    </header>
+  <section v-if="showEntry" class="inv-entry invoice-page" @dragenter.prevent="onDragEnter" @dragover.prevent @dragleave="onDragLeave" @drop.prevent="onDrop">
+    <InvoicePageHead mode="print" />
     <SiNotice v-if="notice" class="note" type="info" :title="notice" closable @close="notice = ''" />
     <SiNotice v-if="error" class="note" type="error" :title="error">
       <template v-if="retryableUpload" #actions><el-button @click="retryRecognition">重试识别</el-button></template>
@@ -618,27 +612,32 @@ const folder = ref<HTMLElement>()
       <span class="f-b" aria-hidden="true"><FileUp :size="15" :stroke-width="1.75" />上传发票</span>
     </div>
     <div class="entry-local">
-      <el-button text @click="chooseFiles('local')">仅本机排版，不上传</el-button>
+      <button type="button" class="local-print" @click="chooseFiles('local')">
+        <LockKeyhole :size="15" aria-hidden="true" />仅本机排版，不上传
+      </button>
       <p class="foot">PDF、OFD、XML、JPG、PNG 或 ZIP · 解开后每批最多 100 个文件</p>
+      <el-popover v-if="windowsVersion" placement="bottom-end" trigger="click" :width="232">
+        <template #reference>
+          <el-button size="small" aria-label="下载发票管家">
+            <Download :size="15" aria-hidden="true" />下载发票管家<ChevronDown :size="13" aria-hidden="true" />
+          </el-button>
+        </template>
+        <div class="windows-download" aria-label="Windows 客户端">
+          <span class="windows-meta">Windows x64 · {{ windowsVersion }}</span>
+          <a href="/downloads/windows/ShanghengInvoice-x64-ocr-setup.exe" download>OCR 安装版 <small>EXE</small></a>
+          <a href="/downloads/windows/ShanghengInvoice-x64-ocr-portable.zip" download>OCR 便携版（免安装） <small>ZIP</small></a>
+        </div>
+      </el-popover>
     </div>
-    <section v-if="windowsVersion" class="windows-download" aria-label="Windows 客户端">
-      <div class="windows-actions">
-        <a class="el-button" href="/downloads/windows/ShanghengInvoice-x64-ocr-setup.exe" download>
-          <Download :size="16" aria-hidden="true" />下载发票管家
-        </a>
-        <span class="windows-meta">Windows x64 · {{ windowsVersion }}</span>
-      </div>
-      <a class="windows-other" href="/downloads/windows/ShanghengInvoice-x64-ocr-portable.zip" download>OCR 便携版（免安装）</a>
-    </section>
   </section>
 
   <!-- 识别中与结果：票夹收成上方一条窄带，下方是清单预览 -->
   <section v-else class="inv-work" aria-label="发票管家"
     @dragenter.prevent="onDragEnter" @dragover.prevent @dragleave="onDragLeave" @drop.prevent="onDrop">
-    <InvoiceModeTabs class="invoice-work-modes" />
+    <div class="invoice-page inv-work-head"><InvoicePageHead mode="print" /></div>
     <header class="band">
       <div class="band-t">
-        <h1>发票管家</h1>
+        <strong>本批发票</strong>
         <span class="num">{{ fileCount }} 个文件</span>
       </div>
       <SiSegmented v-model="view" class="views" :options="viewOptions" ariaLabel="工作视图" />
@@ -773,7 +772,7 @@ const folder = ref<HTMLElement>()
 :global(body:has(.inv-entry, .inv-work)) { min-width: 0; }
 
 /* ---- 入口：票夹（内容宽 1040） ---- */
-.invoice-work-modes { padding: 12px 16px; }
+.invoice-page.inv-work-head { flex: none; width: 100%; margin-block: 0; padding-bottom: 0; }
 .note { margin-bottom: 16px; }
 .folder { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; cursor: pointer; transition: transform var(--si-d3) var(--si-ease-out), box-shadow var(--si-d3) var(--si-ease-out), border-color var(--si-d3) var(--si-ease-out); }
 .folder:hover { box-shadow: var(--si-shadow-2); }
@@ -785,13 +784,18 @@ const folder = ref<HTMLElement>()
 .f-h { color: var(--si-ink-3); font: var(--si-font-meta); }
 .f-b { display: inline-flex; align-items: center; gap: 6px; margin-top: 10px; padding: 0 14px; min-height: 36px; border: 1px solid var(--si-hair); border-radius: var(--el-border-radius-base); color: var(--si-ink-2); font: var(--si-font-body); }
 .acts :deep(.el-button > span) { gap: 6px; }
-.foot { margin: 20px 0 0; color: var(--si-ink-3); font: var(--si-font-meta); text-align: center; }
-.windows-download { display: grid; justify-items: center; gap: 8px; margin-top: 24px; }
-.windows-actions { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px 12px; }
-.windows-actions a { gap: 6px; text-decoration: none; }
-.windows-meta, .windows-other { color: var(--si-ink-3); font: var(--si-font-meta); }
-.windows-other { color: var(--si-blue-ink); }
-.windows-download a:focus-visible { outline: 2px solid var(--si-focus); outline-offset: 2px; }
+.entry-local { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; padding: 12px 4px 0; }
+.entry-local :deep(.el-button > span) { gap: 6px; }
+.foot, .local-print, .windows-meta { margin: 0; color: var(--si-ink-3); font: var(--si-font-meta); }
+.local-print { display: inline-flex; align-items: center; gap: 7px; min-height: 32px; padding: 0; background: none; border: 0; cursor: pointer; text-align: start; }
+.local-print svg { color: var(--si-blue-ink); flex: none; }
+.local-print:hover { color: var(--si-blue-ink); text-decoration: underline; }
+.local-print:focus-visible, .windows-download a:focus-visible { outline: 2px solid var(--si-focus); outline-offset: 2px; }
+.windows-download { display: grid; gap: 4px; }
+.windows-meta { padding: 0 8px 6px; border-bottom: 1px solid var(--si-hair-faint); }
+.windows-download a { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; padding-inline: 8px; border-radius: var(--si-radius-control); color: var(--si-ink-1); font: var(--si-font-body); text-decoration: none; }
+.windows-download a:hover { background: var(--si-hover-bg); color: var(--si-blue-ink); }
+.windows-download small { font: var(--si-font-meta); color: var(--si-ink-3); }
 /* 落入：小票卡从上方依次落进夹口 */
 .drop { position: absolute; left: 50%; top: 40%; width: 46px; height: 32px; margin: -16px 0 0 -23px; box-sizing: border-box; padding: 8px 7px; border: 1.5px solid var(--si-m-inv); border-radius: 4px; background: var(--si-paper); box-shadow: var(--si-shadow-1); opacity: 0; animation: inv-drop 520ms var(--si-ease-out) both; animation-delay: calc(var(--i) * 45ms); }
 .drop i { display: block; height: 3px; margin-bottom: 5px; border-radius: 2px; background: color-mix(in srgb, var(--si-m-inv) 38%, var(--si-surface-1)); }
@@ -801,11 +805,10 @@ const folder = ref<HTMLElement>()
 
 /* ---- 工作区：窄带 + 清单预览 ---- */
 .inv-work { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; container-type: inline-size; }
-.band { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 16px; min-height: 48px; padding: 4px 16px; border-bottom: 1px solid var(--si-hair); background: var(--si-surface-1); }
+.band { flex: none; inline-size: min(984px, calc(100% - 56px)); box-sizing: border-box; margin: 0 auto; border-radius: var(--si-radius-md); display: flex; align-items: center; flex-wrap: wrap; gap: 4px 16px; min-height: 48px; padding: 4px 16px; border-bottom: 1px solid var(--si-hair); background: var(--si-surface-1); }
 .band-t { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 8px; }
-.band-t h1 { margin: 0; color: var(--si-ink-1); font: var(--si-font-h2); }
+.band-t strong { color: var(--si-ink-1); font: var(--si-font-h3); }
 .band-t span { color: var(--si-ink-3); font: var(--si-font-meta); white-space: nowrap; }
-.entry-local { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
 .band-summary { color: var(--si-ink-2); font: var(--si-font-meta); }
 .band-summary b { color: var(--si-blue-ink); }
 .band-actions { display: flex; margin-inline-start: auto; flex-wrap: wrap; gap: 8px; }
@@ -920,6 +923,7 @@ html:is([data-fx="lite"], [data-fx="off"]) .scan { display: none; }
 
 /* 1366：号码不截断，让核对提示列窄一些（全文在悬停里） */
 @media (max-width: 1400px) { .c-seq { width: 52px; } .c-kind { width: 96px; } .c-no { width: 206px; } .c-date { width: 106px; } .c-amt { width: 112px; } .c-tax { width: 96px; } .c-rate { width: 68px; } .c-hint { width: 172px; } }
+@media (max-width: 640px) { .band { inline-size: calc(100% - 28px); } }
 @container (max-width: 640px) {
   .band { column-gap: 8px; padding-inline: 12px; }
   .body { padding-inline: 12px; }

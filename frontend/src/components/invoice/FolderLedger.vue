@@ -179,32 +179,32 @@ function onOpenRisk(riskId: string) {
 
 <template>
   <div class="ledger">
-    <div class="toolbar">
-      <div v-if="platform.isDesktop" class="switch" role="group" aria-label="清单范围">
+    <div v-if="platform.isDesktop" class="toolbar">
+      <div class="switch" role="group" aria-label="清单范围">
         <button type="button" :aria-pressed="current" @click="current = true">本机目录</button>
         <button type="button" :aria-pressed="!current" @click="current = false">本人历史</button>
       </div>
-      <strong v-else>本人历史</strong>
-      <el-button v-if="!blocked" text :disabled="busy" @click="read">
+      <el-button v-if="current && !blocked" text class="refresh" :disabled="busy" @click="read">
         <RefreshCw :size="15" aria-hidden="true" />刷新清单
       </el-button>
     </div>
 
-    <div v-show="current"><slot /></div>
+    <div v-if="platform.isDesktop" v-show="current"><slot /></div>
 
-    <p v-if="!current" class="hint">
-      点击任意一行可查看完整票面、关联报销单或移除误录记录。{{ platform.isDesktop ? '' : '自动监听多级目录收票请使用 Windows 客户端。' }}
-    </p>
     <div v-if="!current" class="dates" role="group" aria-label="按收录日期筛选">
-      <span>收录日期</span>
+      <span class="date-label">收录日期</span>
       <el-date-picker v-model="range" type="daterange" value-format="YYYY-MM-DD" range-separator="至"
         start-placeholder="收录开始日期" end-placeholder="收录结束日期" />
       <el-button text :disabled="!range?.length && filter === 'all'" @click="clearFilters">清空筛选</el-button>
+      <el-button text class="refresh" :disabled="busy" @click="read">
+        <RefreshCw :size="15" aria-hidden="true" />刷新清单
+      </el-button>
     </div>
+    <p v-if="!current && !platform.isDesktop" class="hint platforms">自动监听多级目录收票请使用 Windows 客户端。</p>
+    <p v-else-if="!current" class="hint platforms">点击任意一行可查看完整票面、关联报销单或移除误录记录。</p>
 
-    <div v-if="ledger" class="scope" role="status">
-      <strong v-if="!current">共匹配 {{ ledger.total }} 条</strong>
-      <span v-else-if="state?.paused">已暂停，只显示上次扫描结果</span>
+    <div v-if="ledger && current" class="scope" role="status">
+      <span v-if="state?.paused">已暂停，只显示上次扫描结果</span>
       <span v-else-if="state?.state !== 'watching'">本机扫描或提交尚未完成</span>
     </div>
 
@@ -214,7 +214,9 @@ function onOpenRisk(riskId: string) {
         {{ k === 'all' ? (current ? '本页全部' : '全部') : labels[k].title }}
         <b>{{ count(k) }}</b>
       </button>
+      <span v-if="ledger && !current" class="count-note" role="status">共匹配 {{ ledger.total }} 条</span>
     </div>
+    <p v-else-if="ledger && !current" class="hint count-empty" role="status">共匹配 {{ ledger.total }} 条</p>
 
     <template v-if="blocked">
       <SiNotice v-if="blocked !== 'unbound'" type="info" :title="blocked" />
@@ -290,16 +292,21 @@ function onOpenRisk(riskId: string) {
 .switch button, .filters button { cursor: pointer; border: 0; background: transparent; padding: 6px 12px; border-radius: 8px; font: var(--si-font-body); color: var(--si-ink-2); }
 .switch [aria-pressed="true"] { background: var(--si-surface-1); box-shadow: var(--si-shadow-1); }
 .switch button[aria-pressed="true"], .filters button[aria-pressed="true"] { color: var(--si-blue-ink); font-weight: 600; }
-.dates { margin-top: 12px; font: var(--si-font-body); color: var(--si-ink-2); }
-.dates :deep(.el-date-editor) { flex: 0 1 300px; max-width: 100%; }
+.dates { font: var(--si-font-body); color: var(--si-ink-2); }
+.dates .date-label { white-space: nowrap; }
+.dates :deep(.el-button) { margin-inline: 0; }
+.dates .refresh { margin-inline-start: auto; }
+.platforms { margin-top: 6px !important; }
+.count-note { margin-inline-start: auto; color: var(--si-ink-3); font: var(--si-font-meta); }
+.count-empty { margin-top: 12px !important; }
+.dates :deep(.el-date-editor) { flex: 0 1 300px; max-width: 100%; min-width: min(216px, 100%); }
 .filters { margin: 12px 0; gap: 4px; }
 .filters button[aria-pressed="true"] { background: var(--si-blue-tint); }
 .filters b { margin-left: 4px; font: var(--si-font-badge); }
 button:focus-visible { outline: 2px solid var(--si-focus); outline-offset: 2px; }
 .scope, .hint, small, nav { color: var(--si-ink-3); font: var(--si-font-meta); }
 .scope { column-gap: 20px; }
-.dates + .scope { margin-top: 12px; }
-.scope strong { color: var(--si-ink-2); font-variant-numeric: tabular-nums; }
+.scope:empty { display: none; }
 .entries { max-height: 52vh; overflow-y: auto; border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); }
 .entry { display: grid; align-items: center; grid-template-columns: minmax(0, 1.15fr) minmax(132px, 0.55fr) minmax(0, 1fr); gap: 20px; padding: 12px 14px; border-top: 1px solid var(--si-hair-faint); font: var(--si-font-body); }
 .entry-row { width: 100%; text-align: left; background: var(--si-surface-1); border-right: 0; border-bottom: 0; border-left: 2px solid transparent; transition: background 180ms ease, border-color 180ms ease; }

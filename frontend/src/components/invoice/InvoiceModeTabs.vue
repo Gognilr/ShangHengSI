@@ -15,7 +15,7 @@ const auth = useAuthStore()
 
 <style scoped>
 .modes { display: flex; flex-wrap: wrap; gap: 8px; font: var(--si-font-label); }
-.modes a { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 12px; border: 1px solid var(--si-hair-strong); border-radius: var(--si-radius-control); background: var(--si-surface-1); color: var(--si-ink-1); text-decoration: none; }
+.modes a { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 12px; border: 1px solid var(--si-hair-strong); border-radius: var(--si-radius-control); background: var(--si-surface-1); color: var(--si-ink-1); text-decoration: none; font-weight: 600; }
 .modes a:hover { background: var(--si-hover-bg); }
 .modes a[aria-current="page"] { color: var(--si-blue-ink); background: var(--si-blue-tint); border-color: var(--si-brand-line); font-weight: 600; }
 .modes a:focus-visible { outline: 2px solid var(--si-focus); outline-offset: 2px; }

@@ -240,7 +240,8 @@ async function onCommand(cmd: string) {
       <AdminAnnouncement :key="auth.user?.id" />
       <main class="main">
         <router-view v-slot="{ Component }">
-          <Transition name="si-page"><component :is="Component" /></Transition>
+          <!-- 发票管家切页不采用页面位移动画，避免共享的标题和标签上下跳。 -->
+          <Transition name="si-page" :css="activeMenu !== 'invoice'"><component :is="Component" /></Transition>
         </router-view>
       </main>
     </div>

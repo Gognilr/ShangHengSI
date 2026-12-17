@@ -10,7 +10,7 @@ import { platform, type InvoiceWatchState } from '@/platform'
 import FolderWatch from '@/components/invoice/FolderWatch.vue'
 import FolderLedger from '@/components/invoice/FolderLedger.vue'
 import FolderEvents from '@/components/invoice/FolderEvents.vue'
-import InvoiceModeTabs from '@/components/invoice/InvoiceModeTabs.vue'
+import InvoicePageHead from '@/components/invoice/InvoicePageHead.vue'
 
 const auth = useAuthStore()
 const route = useRoute()
@@ -97,16 +97,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section v-if="own || audit" class="invoice-page si-stagger">
-    <header class="invoice-page-head">
-      <div class="headline">
-        <div>
-          <h1 class="entry-title">企业发票夹</h1>
-          <p class="entry-lede">{{ own ? '核对本人已收录发票的报销进度，及时发现重复收票和跨单风险。' : '按授权范围核实全部已启用公司的发票风险。' }}</p>
-        </div>
-      </div>
-      <InvoiceModeTabs />
-    </header>
+  <section v-if="own || audit" class="invoice-page">
+    <InvoicePageHead mode="folder" />
 
     <div class="coverage-line" :class="{ incomplete: !busy && !complete }">
       <div class="scope-title" role="status">
@@ -157,15 +149,12 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.invoice-page { padding-top: 32px; }
-.invoice-page-head { margin-bottom: 16px; }
-.headline, .coverage-line, .scope-title, .scope-actions, .folders, .scope-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 12px; }
-.headline { justify-content: space-between; }
+.coverage-line, .scope-title, .scope-actions, .folders, .scope-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 12px; }
 .coverage-line { gap: 8px 12px; margin-bottom: 16px; padding: 10px 14px; color: var(--si-ink-2); font: var(--si-font-body); background: var(--si-surface-1); border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); }
 .coverage-line.incomplete { background: var(--si-warn-soft); color: var(--si-warn-ink); border-color: var(--si-warn-line); }
 .scope-title { flex: 1 1 280px; gap: 8px; flex-wrap: nowrap; }
 .scope-title svg { flex: none; }
-.scope-actions { flex: none; }
+.scope-actions { flex: 0 1 auto; min-width: 0; }
 .scope-actions :deep(.el-button) { margin: 0; }
 .scope-detail { width: 100%; padding-top: 8px; border-top: 1px solid var(--si-hair); display: grid; gap: 8px; }
 .scope-foot { justify-content: space-between; }
