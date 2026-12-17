@@ -71,6 +71,15 @@ const displayMean=computed(()=>{
   if(list.length<2)return null
   return moneyText((list.reduce((n,row)=>n+row.cents,0n)+BigInt(list.length)/2n)/BigInt(list.length))
 })
+function trialDeviation(id:string) {
+  const list=converted.value, row=list.find(p=>p.id===id)
+  if(!row || list.length<2) return null
+  const sum=list.reduce((n,p)=>n+p.cents,0n)
+  if (sum<=0n) return null
+  const delta=row.cents*BigInt(list.length)-sum
+  const magnitude=(((delta<0n?-delta:delta)*1000n)+sum/2n)/sum
+  return (delta<0n?'-':delta>0n?'+':'')+String(magnitude/10n)+'.'+String(magnitude%10n)+'%'
+}
 const showChart = computed(() => !selectedLot.value && (basisActive.value ? converted.value.length>=2 : !mixed.value && (pricing.value?.compare?.n ?? 0) >= 2))
 const chart = ref<HTMLElement>()
 const width = useWidth(chart)
@@ -143,7 +152,7 @@ function openQuote(id: string) {
     </div>
     <div ref="chart" class="plot">
       <template v-if="showChart && points.length">
-        <h4>书面报价分布</h4>
+        <h4>{{ basisActive?(taxMode==='net'?'不含税试算分布':'含税口径分布'):'书面报价分布' }}</h4>
         <svg :viewBox="'0 0 ' + (width) + ' ' + (axisY + 13)" :height="axisY + 13" role="img" aria-label="各家文件报价位置、同口径均价和已触发异常低价提示对应参考线">
           <line :x1="23" :x2="width-23" :y1="axisY" :y2="axisY" class="axis" />
           <line v-if="Number.isFinite(mean)" :x1="x(mean)" :x2="x(mean)" y1="14" :y2="axisY + 5" class="mean" />
@@ -165,18 +174,19 @@ function openQuote(id: string) {
       <table>
         <thead><tr><th scope="col">核对项</th><th v-for="b in bidders" :key="b.id" scope="col" :title="b.name">{{ b.code }} {{ b.short || b.name }}</th></tr></thead>
         <tbody>
-          <tr><th scope="row">{{ pricing?.quote_mode && pricing.quote_mode !== 'fixed' ? '文件报价 / 费率' : '文件报价' }}</th><td v-for="b in bidders" :key="b.id">
+          <tr><th scope="row">{{ selectedLot || basisActive ? (taxMode==='net'?'不含税内部试算价':'含税口径报价') : pricing?.quote_mode && pricing.quote_mode !== 'fixed' ? '文件报价 / 费率' : '文件报价' }}</th><td v-for="b in bidders" :key="b.id">
             <button v-if="!selectedLot && price(b.id)?.source?.file_id && price(b.id)?.source?.page && ctx.renderable.value[price(b.id)!.source!.file_id!]" type="button"
               class="link" @click="openQuote(b.id)">{{ quote(b.id) || '查看报价原件' }}<small> · 原件</small></button>
             <strong v-else>{{ quote(b.id) || (selectedLot ? '未识别报价（待核原件）' : '未识别') }}</strong>
             <small v-if="!selectedLot && multiple(b.id)" class="danger">多处不同报价：{{ price(b.id)?.totals_found.join(' / ') }}</small>
             <small v-else-if="!quote(b.id)">请核对报价原件</small>
             <small v-if="!selectedLot && (price(b.id)?.tax_basis || price(b.id)?.tax_rate || price(b.id)?.tax_pairs?.length)">
-              {{ price(b.id)?.tax_basis }} {{ price(b.id)?.tax_rate || [...new Set(price(b.id)?.tax_pairs?.map(p => p.rate))].join(' / ') }}
+              原件口径：{{ price(b.id)?.tax_basis || '未注明含税与否' }} {{ price(b.id)?.tax_rate || [...new Set(price(b.id)?.tax_pairs?.map(p => p.rate))].join(' / ') }}
             </small>
           </td></tr>
-          <tr><th scope="row">偏离均价</th><td v-for="b in bidders" :key="b.id">
-            <template v-if="!mixed && !mixedRates && !useTaxBasis && !selectedLot && price(b.id)?.vs_mean">{{ price(b.id)?.vs_mean }}<small v-if="price(b.id)?.low_price" class="warn">已列低价核对线索</small></template>
+          <tr><th scope="row">{{ basisActive ? '偏离试算同口径均价' : '偏离均价' }}</th><td v-for="b in bidders" :key="b.id">
+            <template v-if="basisActive && trialDeviation(b.id)">{{ trialDeviation(b.id) }}</template>
+            <template v-else-if="!mixed && !mixedRates && !useTaxBasis && !selectedLot && price(b.id)?.vs_mean">{{ price(b.id)?.vs_mean }}<small v-if="price(b.id)?.low_price" class="warn">已列低价核对线索</small></template>
             <span v-else>未纳入比较</span>
           </td></tr>
           <tr v-if="mixedRates || useTaxBasis"><th scope="row">异常低价线索（双口径）</th><td v-for="b in bidders" :key="b.id"><span :class="{warn:lowEvidence(b.id)}">{{ lowEvidence(b.id) || '本次未列出；不代表无风险' }}</span></td></tr>

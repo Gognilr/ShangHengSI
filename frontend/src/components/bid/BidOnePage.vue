@@ -54,13 +54,13 @@ thead th{background:var(--si-surface-2);}.note{color:var(--si-ink-3);}
 </style>
 <style>
 @media print{
-  @page {size:A4 landscape;margin:12mm;}
+  @page bid-v40-wide {size:A4 landscape;margin:12mm;}
   body:has(.bid-v40-overview) {overflow:visible!important;}
   body:has(.bid-v40-overview) #app {display:none!important;}
   body:has(.bid-v40-overview) .el-overlay:not(:has(.bid-v40-overview)){display:none!important;}
   .el-overlay:has(.bid-v40-overview),.el-overlay-dialog:has(.bid-v40-overview),.bid-v40-overview {position:static!important;overflow:visible!important;max-height:none!important;width:auto!important;margin:0!important;padding:0!important;background:none!important;box-shadow:none!important;}
   .bid-v40-overview .el-dialog__header,.bid-v40-overview .el-dialog__footer {display:none!important;}
-  .bid-v40-overview .overview-paper {--si-surface-1:Canvas;--si-ink-1:CanvasText;--si-ink-3:CanvasText;--si-warn-ink:CanvasText;--si-warn-soft:Canvas;--si-hair:CanvasText;--si-surface-2:Canvas;}
+  .bid-v40-overview .overview-paper {page:bid-v40-wide;--si-surface-1:Canvas;--si-ink-1:CanvasText;--si-ink-3:CanvasText;--si-warn-ink:CanvasText;--si-warn-soft:Canvas;--si-hair:CanvasText;--si-surface-2:Canvas;}
   .bid-v40-overview thead {display:table-header-group;} .bid-v40-overview tr,.bid-v40-overview aside {break-inside:avoid;}
 }
 </style>
