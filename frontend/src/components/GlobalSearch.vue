@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { SETTING_TABS, batchPage, folderPage } from '@/utils/permissions'
+import { SETTING_TABS, batchPage, folderPage, quickCheckPage } from '@/utils/permissions'
 import { computed, nextTick, ref, watch, type Component } from 'vue'
 import { useRouter } from 'vue-router'
 import { AlertCircle, ClockFading, CornerDownLeft, FilePlus, FileSearch, FileStack, FolderClosed, GitCompareArrows, House, Languages, MessageSquare, MessageSquarePlus, Mic, Printer, Search, Settings } from '@lucide/vue'
@@ -45,6 +45,7 @@ const staticEntries = computed<Entry[]>(() => {
     ...(auth.can('use.meeting') ? [{ key: 'p-meeting', group: '页面', label: '会议纪要', icon: Mic, mod: 'meet', run: go('/meeting') }] : []),
     { key: 'p-translate', group: '页面', label: '翻译', icon: Languages, mod: 'trans', run: go('/translate') },
     ...(auth.can(...batchPage.perms) ? [{ key: 'p-batch', group: '页面', label: `${batchPage.label} · ${batchPage.tab}`, icon: Printer, mod: 'inv', run: go(batchPage.path) }] : []),
+    ...(auth.can(...quickCheckPage.perms) ? [{ key: 'p-quick-check', group: '页面', label: quickCheckPage.label, icon: FileSearch, mod: 'inv', run: go(quickCheckPage.path) }] : []),
     ...(auth.can(...folderPage.perms) ? [{ key: 'p-folder', group: '页面', label: folderPage.label, icon: FolderClosed, mod: 'inv', run: go(folderPage.path) }] : []),
     { key: 'p-history', group: '页面', label: '历史记录', icon: ClockFading, run: go('/history') },
   ]

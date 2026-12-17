@@ -1,13 +1,14 @@
 <script setup lang="ts">
-import { FolderClosed, Printer } from '@lucide/vue'
+import { FileSearch, FolderClosed, Printer } from '@lucide/vue'
 import { useAuthStore } from '@/stores/auth'
-import { batchPage, folderPage } from '@/utils/permissions'
+import { batchPage, folderPage, quickCheckPage } from '@/utils/permissions'
 const auth = useAuthStore()
 </script>
 
 <template>
-  <nav v-if="auth.can(...batchPage.perms) && auth.can(...folderPage.perms)" class="modes" aria-label="发票管家分页">
-    <router-link :to="batchPage.path"><Printer :size="16" :stroke-width="1.75" />{{ batchPage.tab }}</router-link>
+  <nav v-if="auth.can(...folderPage.perms) && (auth.can(...batchPage.perms) || auth.can(...quickCheckPage.perms))" class="modes" aria-label="发票管家分页">
+    <router-link v-if="auth.can(...quickCheckPage.perms)" :to="quickCheckPage.path"><FileSearch :size="16" :stroke-width="1.75" />{{ quickCheckPage.label }}</router-link>
+    <router-link v-if="auth.can(...batchPage.perms)" :to="batchPage.path"><Printer :size="16" :stroke-width="1.75" />{{ batchPage.tab }}</router-link>
     <router-link :to="folderPage.path"><FolderClosed :size="16" :stroke-width="1.75" />{{ folderPage.label }}</router-link>
   </nav>
 </template>

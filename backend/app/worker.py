@@ -338,7 +338,11 @@ def run_worker(
               ("maintenance", 1, ("backup", "retention", "law_embed", "law_sync", "template_embed")))
     # 专线程常驻，入队和执行前分别核对数据库开关；设置启停不要求重启 worker。
     groups += (("invoice-oa", 1, ("invoice_oa_sync",)), ("oa-archive", 1, ("invoice_oa_archive",)))
-    threads = []
+    from app.invoice_folder import quick_batch
+
+    threads = [threading.Thread(
+        target=quick_batch.run_worker, args=(session_factory, stop), name="worker-invoice-quick", daemon=True,
+    )]
     wakeup = _Wakeup()
     listener = None
     for group, concurrency, types in groups:

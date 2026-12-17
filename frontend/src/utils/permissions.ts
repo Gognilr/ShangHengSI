@@ -25,14 +25,15 @@ export const SETTING_TABS: { name: string; label: string; search?: string; perms
   { name: 'ops', label: '系统运维', search: '系统运维（公司服务器、服务状态、模型校验、缓存清理）', perms: ['sys.ops', 'sys.data'] },
 ]
 
-// 发票管家仍只有一个侧栏入口。批量与发票夹各自校验，进入夹后仍由原页面区分本人和审计。
+// 发票管家仍只有一个侧栏入口。核验沿用本人发票夹权限；只读审计不授予文件上传权。
 export const batchPage = { path: '/invoice', label: '发票管家', tab: '批量识别与打印', perms: ['use.invoice_batch'] } as const
+export const quickCheckPage = { path: '/invoice/quick-check', label: '发票报销核验', perms: ['use.invoice_folder'] } as const
 export const folderPage = { path: '/invoice/folder', label: '企业发票夹', perms: ['use.invoice_folder', 'content.invoice_audit_view', 'content.invoice_audit'] } as const
 export const invoicePerms = [...batchPage.perms, ...folderPage.perms]
 
 export const homeLabels = {
   '/assistant': '工作台', '/review': '文件审核', '/bid': '标书初审', '/meeting': '会议纪要',
-  [folderPage.path]: folderPage.label, [batchPage.path]: batchPage.label, '/translate': '翻译',
+  [quickCheckPage.path]: quickCheckPage.label, [folderPage.path]: folderPage.label, [batchPage.path]: batchPage.label, '/translate': '翻译',
 }
 
 type Can = (...p: Perm[]) => boolean
@@ -41,6 +42,7 @@ export function homeFor(can: Can): keyof typeof homeLabels {
   if (can('use.review')) return '/review'
   if (can('use.bid')) return '/bid'
   if (can('use.meeting')) return '/meeting'
+  if (can(...quickCheckPage.perms)) return quickCheckPage.path
   if (can(...folderPage.perms)) return folderPage.path
   // 导出也是其他岗位的通用权限，不覆盖翻译岗位；本地翻译仍向所有人开放。
   if (can(...batchPage.perms) && !can('use.translate')) return batchPage.path

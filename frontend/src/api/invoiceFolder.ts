@@ -87,12 +87,45 @@ export interface LedgerDetail {
   preview_source?: 'local' | 'oa' | null
   coverage: import('./invoiceSync').FolderCoverage
 }
+export interface QuickCheckOrder {
+  company: string
+  flow_name?: string | null
+  order_number: string | null
+  order_number_masked: boolean
+  declared_date?: string | null
+  payment_status: 'paid' | 'unconfirmed'
+  paid_date?: string | null
+}
 export interface QuickCheckResult {
   reimbursement: LedgerRow['reimbursement']
   number_hint: string | null
   reason: string | null
   covered_from: string | null
   covered_to: string | null
+  issued_on?: string | null
+  seller_name?: string | null
+  total?: string | null
+  orders?: QuickCheckOrder[]
+  orders_total?: number
+}
+export interface QuickCheckItem extends QuickCheckResult {
+  id: string
+  kind: 'invoice' | 'issue'
+  file_index: number
+  file_name: string
+  member_name: string | null
+  page: number | null
+}
+interface QuickCheckTicket {
+  id: string
+  file_count: number
+}
+export interface QuickCheckBatch extends QuickCheckTicket {
+  state: 'queued' | 'running' | 'completed' | 'partial' | 'failed'
+  processed_files: number
+  checked_count: number
+  pending_count: number
+  items: QuickCheckItem[]
 }
 export interface LedgerPage {
   items: LedgerRow[]
@@ -112,13 +145,24 @@ export const sourceReasons: Record<string, string> = {
   PARSE_UNVERIFIED: '票面暂未识别', NO_REPEAT_IN_SYNCED_RANGE: '在已同步范围内暂未发现重复', RISK_FOUND: '有命中事件',
 }
 const base = '/invoice-folder'
+const quickBatches = base + '/quick-check/batches'
 export const PAGE_SIZE = 20
 export const folderApi = {
-  quickCheck: (file: File, extension: string, signal: AbortSignal) => {
+  quickCheck: (file: File, extension: string, signal: AbortSignal, details = false) => {
     const form = new FormData()
     form.append('file', file, 'invoice.' + extension)
-    return http.postForm<QuickCheckResult>(base + '/quick-check', form, signal)
+    return http.postForm<QuickCheckResult>(base + '/quick-check' + (details ? '?details=true' : ''), form, signal)
   },
+  createQuickBatch: (files: { file: File; extension: string }[], signal: AbortSignal) => {
+    const form = new FormData()
+    // 真实文件名只在当前页面显示。索引与提交次序一一对应，不上传清单或本地路径。
+    files.forEach(({ file, extension }, i) => form.append('files', file, 'invoice-' + (i + 1) + '.' + extension))
+    return http.postForm<QuickCheckTicket>(quickBatches, form, signal)
+  },
+  quickBatch: (id: string, signal: AbortSignal) =>
+    http.get<QuickCheckBatch>(quickBatches + '/' + encodeURIComponent(id), undefined, { signal }),
+  clearQuickBatch: (id: string) =>
+    http.delete<void>(quickBatches + '/' + encodeURIComponent(id), { keepalive: true, silent401: true }),
   ledger: (offset: number, range: string[] | null, reimbursement?: LedgerRow['reimbursement'], parseFailed?: boolean) =>
     http.get<LedgerPage>(base + '/ledger', {
       offset,

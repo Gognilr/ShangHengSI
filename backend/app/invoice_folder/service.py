@@ -2,7 +2,7 @@
 import hashlib
 import json
 import uuid
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from io import BytesIO
@@ -57,7 +57,20 @@ def _identity(db: Session, norm: NormalizedIdentity, inv: Invoice) -> InvoiceIde
     return obj
 
 
-def _parse(extension: str, data: bytes, budget: int, *, oa_direct=False, continue_ocr=None, single=False) -> recognize.FileResult:
+@contextmanager
+def _quick_slot(lock, active):
+    while active():
+        if lock.acquire(timeout=0.25):
+            try:
+                yield active()
+            finally:
+                lock.release()
+            return
+    yield False
+
+
+def _parse(extension: str, data: bytes, budget: int, *, oa_direct=False, continue_ocr=None, single=False,
+           source_id=None, quick_multi=False, page_budget=None) -> recognize.FileResult:
     """复用既有嗅探及解析；丢弃上传文件名，固定原因码入库。"""
     from app.worker import ocr_slot
 
@@ -74,8 +87,21 @@ def _parse(extension: str, data: bytes, budget: int, *, oa_direct=False, continu
         inputs, _ = intake.collect([("input." + ext, data)])
         if not inputs:
             return recognize.FileResult(failures=[(None, "INVALID_FILE")])
-        with nullcontext() if oa_direct else ocr_slot():
-            opts = {"source_id": "oa"} if oa_direct else {}
+        if quick_multi and continue_ocr is not None:
+            slot = _quick_slot(ocr_slot(), continue_ocr)
+        elif oa_direct or source_id == "quick":
+            slot = nullcontext(True)
+        else:
+            # threading.Lock.__enter__ 在此专门用于保留既有接口行为。
+            slot = ocr_slot()
+        with slot as locked:
+            if quick_multi and locked is False:
+                return recognize.FileResult(failures=[(None, recognize.MSG_OCR_DEFERRED)])
+            opts = {"source_id": "oa"} if oa_direct else ({"source_id": source_id} if source_id else {})
+            if quick_multi:
+                opts["quick_multi"] = True
+            if page_budget is not None:
+                opts["page_budget"] = page_budget
             if single:
                 opts["single"] = True
             if continue_ocr is not None:

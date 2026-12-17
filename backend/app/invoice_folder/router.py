@@ -17,7 +17,7 @@ from app.db.base import utcnow
 from app.db.models import DeviceSession, InvoiceRiskEvent, User
 from app.db.session import get_db
 from app.invoice import intake
-from app.invoice_folder import device, ledger, preview, service
+from app.invoice_folder import device, ledger, preview, quick_batch, service
 from app.invoice_folder.schemas import MAX_BYTES, MAX_FILES, Manifest, VerifyRequest
 from app.invoice_oa.state import folder_coverage
 from app.security.sessions import AuthContext, require_auth
@@ -33,6 +33,7 @@ _audit_view = require("content.invoice_audit_view", "content.invoice_audit")
 def _can_audit_view(db: Session, user: User) -> bool:
     return bool(user_permissions(db, user.id) & {"content.invoice_audit_view", "content.invoice_audit"})
 _slots = BoundedSemaphore(2)
+_batch_upload_slots = BoundedSemaphore(2)
 
 
 class _InMemory(MultiPartParser):
@@ -103,7 +104,7 @@ def _check_quota(uid):
 
 
 @router.post("/quick-check")
-async def quick_check(request: Request, response: Response, user: User = Depends(_folder),
+async def quick_check(request: Request, response: Response, details: bool = False, user: User = Depends(_folder),
                       db: Session = Depends(get_db)):
     _check_quota(user.id)
     if not _slots.acquire(blocking=False):
@@ -123,9 +124,71 @@ async def quick_check(request: Request, response: Response, user: User = Depends
         finally:
             await form.close()
         response.headers["Cache-Control"] = "no-store"
-        return await run_in_threadpool(ledger.quick_check, db, ext, data)
+        return await run_in_threadpool(ledger.quick_check, db, ext, data, details=details,
+                                       audit=details and _can_audit_view(db, user))
     finally:
         _slots.release()
+
+
+async def _quick_files(request):
+    cap = quick_batch.limits()
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "multipart/form-data":
+        raise AppError(422, "INVALID_UPLOAD", "请选择需核验的发票文件")
+
+    oversized = False
+
+    async def bounded():
+        nonlocal oversized
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > cap["upload_bytes"] + 1024 * 1024:
+                oversized = True
+                raise MultiPartException("limit")
+            yield chunk
+
+    try:
+        form = await _InMemory(request.headers, bounded(), max_files=cap["files"], max_fields=0,
+                               max_part_size=16 * 1024).parse()
+    except MultiPartException:
+        if oversized:
+            raise AppError(413, "QUICK_BATCH_LIMIT", "本批上传总容量超过限制") from None
+        raise AppError(422, "INVALID_UPLOAD", "上传不正确或文件数量超过上限") from None
+    try:
+        uploads = form.getlist("files")
+        if set(form) != {"files"} or not uploads or not all(isinstance(f, UploadFile) for f in uploads):
+            raise AppError(422, "INVALID_UPLOAD", "请选择需核验的发票文件")
+        if sum(f.size or 0 for f in uploads) > cap["upload_bytes"]:
+            raise AppError(413, "QUICK_BATCH_LIMIT", "本批上传总容量超过限制")
+        return [(f.filename, await f.read()) for f in uploads]
+    finally:
+        await form.close()
+
+
+@router.post("/quick-check/batches", status_code=202)
+async def start_quick_batch(request: Request, response: Response, user: User = Depends(_folder),
+                            ctx: AuthContext = Depends(require_auth)):
+    if not _batch_upload_slots.acquire(blocking=False):
+        raise AppError(429, "QUICK_BATCH_BUSY", "核验上传繁忙，请稍后重试")
+    try:
+        files = await _quick_files(request)
+        response.headers["Cache-Control"] = "no-store"
+        return await run_in_threadpool(quick_batch.start, user.id, ctx.session.id, files)
+    finally:
+        _batch_upload_slots.release()
+
+
+@router.get("/quick-check/batches/{batch_id}")
+def get_quick_batch(batch_id: str, response: Response, user: User = Depends(_folder),
+                    ctx: AuthContext = Depends(require_auth), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    return quick_batch.view(user.id, ctx.session.id, batch_id, audit=_can_audit_view(db, user))
+
+
+@router.delete("/quick-check/batches/{batch_id}", status_code=204)
+def cancel_quick_batch(batch_id: str, user: User = Depends(_folder), ctx: AuthContext = Depends(require_auth)):
+    quick_batch.cancel(user.id, ctx.session.id, batch_id)
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/ingest")

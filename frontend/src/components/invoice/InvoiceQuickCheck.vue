@@ -1,274 +1,207 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue'
-import { FileSearch, Upload } from '@lucide/vue'
-import { ApiError } from '@/api/http'
+import { computed, nextTick, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import { ArrowUp, CalendarDays, FileSearch, LockKeyhole } from '@lucide/vue'
+import { invoiceSync, type FolderCoverage } from '@/api/invoiceSync'
+import InvoiceQuickCheckResults from './InvoiceQuickCheckResults.vue'
 import { transferFiles, usePasteFiles } from '@/composables/usePasteFiles'
-import { folderApi, type QuickCheckResult } from '@/api/invoiceFolder'
+import { useInvoiceQuickCheck } from '@/composables/useInvoiceQuickCheck'
 import SiNotice from '@/components/ui/SiNotice.vue'
 import { useAuthStore } from '@/stores/auth'
+import { folderPage, quickCheckPage } from '@/utils/permissions'
 
-defineProps<{ scope: import('@/api/invoiceSync').FolderCoverage | null }>()
-const auth = useAuthStore()
-const input = ref<HTMLInputElement>()
-const surface = ref<HTMLElement>()
-const busy = ref(false)
-const dragging = ref(false)
-const error = ref('')
-const result = ref<QuickCheckResult | null>(null)
-let active: AbortController | undefined
+const props = defineProps<{ scope?: FolderCoverage | null; standalone?: boolean }>()
+const auth = useAuthStore(), route = useRoute()
+const {
+  allowed, busy, rows, count, processed, retrying, seconds, stage, paused, single, error,
+  canRetry, retry, resume, start, clear, cancel,
+} = useInvoiceQuickCheck()
 
-const labels = {
-  paid: '已报销 · OA 已登记支付',
-  closed: '已有报销申请，支付待确认',
-  not_found: '已同步范围内未查到',
-  unknown: '待核验',
-}
-const guidance: Record<string, string> = {
-  disabled: '尚未开启 OA 同步，请联系管理员确认。',
-  coverage: 'OA 历史同步记录不完整，请让管理员核对同步状态。',
-  outside: '开票日不在已同步范围，请另查对应时段的 OA 记录。',
-  no_date: '未读到有效开票日期，请换用原始电子发票。',
-  parse: '未能完整识别单张发票，请换用清晰的单票原件。',
-  multiple: '文件中有多张发票，请拆分后逐张核验。',
-}
+const input = ref<HTMLInputElement>(), drop = ref<HTMLElement>()
+const dragging = ref(false), invalidDrop = ref(false)
+const pageActive = computed(() => route.path === (props.standalone ? quickCheckPage.path : folderPage.path))
+const hasBatch = computed(() => count.value > 0)
+const tickets = computed(() => rows.value.filter(item => item.kind === 'invoice').length)
+const problems = computed(() => rows.value.length - tickets.value)
+const readScope = ref<FolderCoverage | null>(null)
+const currentScope = computed(() => props.standalone ? readScope.value : props.scope)
+const currentRange = computed(() => {
+  const v = currentScope.value
+  return v?.live_allowed && v.ready && !v.failure_count && v.covered_from && v.covered_to
+    ? `OA 共同覆盖 ${v.covered_from} 至 ${v.covered_to}` : ''
+})
+watch([pageActive, allowed, () => auth.user?.id], ([active, permission, owner], _, onCleanup) => {
+  let ignore = false
+  onCleanup(() => { ignore = true })
+  readScope.value = null
+  invalidDrop.value = dragging.value = false
+  if (!active) clear()
+  if (props.standalone && active && permission && owner) {
+    void invoiceSync.coverage().then(data => { if (!ignore) readScope.value = data }, () => {})
+  }
+}, { immediate: true, flush: 'sync' })
 
-function clear() {
-  active?.abort()
-  active = undefined
-  busy.value = false
-  dragging.value = false
-  error.value = ''
-  result.value = null
+function upload(files: File[]) {
+  if (!pageActive.value || !allowed.value || busy.value || !files.length) return
+  invalidDrop.value = false
+  start(files)
   if (input.value) input.value.value = ''
 }
-
-watch(() => auth.user?.id, clear)
-onBeforeUnmount(clear)
-
-function pickFile() {
-  if (busy.value) return
-  if (input.value) input.value.value = ''
-  input.value?.click()
+function pick() {
+  if (!allowed.value || busy.value || !pageActive.value || !input.value) return
+  input.value.value = ''
+  input.value.click()
 }
-
-const mimeExtensions = new Map([
-  ['image/png', 'png'], ['image/jpeg', 'jpg'], ['application/pdf', 'pdf'],
-  ['application/ofd', 'ofd'], ['application/xml', 'xml'], ['text/xml', 'xml'],
-])
-async function runFiles(files: File[]) {
-  if (!files.length || busy.value || !auth.can('use.invoice_folder')) return
-  clear()
-  if (files.length !== 1) {
-    error.value = '一次只核验一张发票，请只选一个文件。'
-    return
-  }
-  const file = files[0]!
-  const extension = file.name.match(/\.(pdf|ofd|xml|png|jpe?g)$/i)?.[1]?.toLowerCase()
-    ?? (!/\.[^.]+$/.test(file.name) ? mimeExtensions.get(file.type) : undefined)
-  if (!extension || !file.size || file.size > 20 * 1024 * 1024) {
-    error.value = '请选择一份非空的 PDF、XML、OFD、JPG 或 PNG 文件，大小不超过 20 MB。'
-    return
-  }
-  const controller = new AbortController()
-  active = controller
-  busy.value = true
-  try {
-    const data = await folderApi.quickCheck(file, extension, controller.signal)
-    if (active !== controller) return
-    if (!data || !Object.prototype.hasOwnProperty.call(labels, data.reimbursement)) {
-      error.value = '未收到有效核验结果，请稍后重试。'
-    } else result.value = data
-  } catch (e) {
-    if (active !== controller) return
-    if (e instanceof ApiError && e.status === 429) error.value = '当前核验繁忙或操作过于频繁，请稍后重试。'
-    else if (e instanceof ApiError && e.status === 403) error.value = '当前账号不能核验，请检查权限或重新登录。'
-    else error.value = '核验未完成，请检查连接后重新选择发票。'
-  } finally {
-    if (active === controller) { active = undefined; busy.value = false }
-  }
+function onPick(event: Event) {
+  upload(Array.from((event.target as HTMLInputElement).files ?? []))
 }
-
-function onInputChange(event: Event) {
-  void runFiles(Array.from((event.target as HTMLInputElement).files ?? []))
-}
-
-function draggingFiles(data: DataTransfer | null) {
+function isFileDrag(data: DataTransfer | null) {
   return !!data && (data.types.includes('Files') || Array.from(data.items).some(item => item.kind === 'file'))
 }
-
-function onDragOver(event: DragEvent) {
-  if (!draggingFiles(event.dataTransfer)) return
+function dragOver(event: DragEvent) {
+  if (!isFileDrag(event.dataTransfer)) return
   event.preventDefault()
-  if (event.dataTransfer) event.dataTransfer.dropEffect = busy.value ? 'none' : 'copy'
-  dragging.value = !busy.value
+  const ready = pageActive.value && allowed.value && !busy.value
+  if (event.dataTransfer) event.dataTransfer.dropEffect = ready ? 'copy' : 'none'
+  dragging.value = ready
 }
-
-function onDragLeave(event: DragEvent) {
-  if (event.relatedTarget instanceof Node && surface.value?.contains(event.relatedTarget)) return
+function dragLeave(event: DragEvent) {
+  if (event.relatedTarget instanceof Node && drop.value?.contains(event.relatedTarget)) return
   dragging.value = false
 }
-
-function onDrop(event: DragEvent) {
+function dropped(event: DragEvent) {
   dragging.value = false
+  if (!isFileDrag(event.dataTransfer)) return
+  event.preventDefault()
+  if (!pageActive.value || !allowed.value || busy.value) return
   const files = transferFiles(event.dataTransfer)
-  if (!files.length && !draggingFiles(event.dataTransfer)) return
-  event.preventDefault()
-  if (busy.value || !auth.can('use.invoice_folder')) return
-  if (!files.length) {
-    clear()
-    error.value = '没有读到拖入的文件，请先保存发票，或点击选择原件。'
-    return
-  }
-  void runFiles(files)
+  if (files.length) upload(files)
+  else invalidDrop.value = true
 }
-
-// 只接收当前可见的单票卡片或本页空白处的手动粘贴，不读取系统剪贴板。
-usePasteFiles(files => void runFiles(files), event => {
-  const card = surface.value, target = event.target
-  if (!card || busy.value || !auth.can('use.invoice_folder')) return false
-  if (target !== document.body && target !== document.documentElement &&
-    (!(target instanceof Node) || !card.contains(target))) return false
-  const rect = card.getBoundingClientRect(), bounds = card.closest('main')?.getBoundingClientRect()
-  return rect.height > 0 && rect.bottom > Math.max(0, bounds?.top ?? 0)
-    && rect.top < Math.min(window.innerHeight, bounds?.bottom ?? window.innerHeight)
+function focusDrop(event: MouseEvent) {
+  if (event.target instanceof Element && !event.target.closest('button')) drop.value?.focus()
+}
+usePasteFiles(upload, event => {
+  // /invoice 的打印页也有粘贴监听。只接收当前核验页、明确聚焦拖入框内的文件，页面切换和输入框不抢粘贴。
+  const target = event.target
+  return pageActive.value && allowed.value && !busy.value && !hasBatch.value &&
+    !!drop.value && target instanceof Node && drop.value.contains(target)
 })
+async function clearBatch() {
+  clear()
+  invalidDrop.value = dragging.value = false
+  await nextTick()
+  drop.value?.focus()
+}
 </script>
 
 <template>
-  <section
-    ref="surface"
-    class="quick-check-card"
-    :class="{ dragging, active: busy || !!result || !!error }"
-    aria-label="单票即时核验"
-    @dragover="onDragOver"
-    @dragleave="onDragLeave"
-    @drop="onDrop"
-  >
-    <input ref="input" type="file" hidden accept=".pdf,.xml,.ofd,.jpg,.jpeg,.png" aria-label="选择单张发票文件" @change="onInputChange" />
-
-    <div class="qc-main">
-      <span class="si-mod-icon qc-icon" style="--mc: var(--si-blue-ink); --mc-soft: var(--si-blue-tint)">
-        <FileSearch :size="20" :stroke-width="1.75" aria-hidden="true" />
-      </span>
-      <div class="qc-copy">
-        <div class="qc-title-row">
-          <h2>单票即时核验</h2>
-          <span class="qc-badge" title="也可以按 Ctrl+V 粘贴文件或截图">拖入、粘贴或点击 · 一步直查</span>
-        </div>
-        <p class="qc-desc">
-          上传至公司服务器，直查已同步的 OA 报销状态（支持 PDF / OFD / XML / JPG / PNG，不超过 20 MB）。不加入发票清单，不发起报销。
-        </p>
+  <section v-if="allowed && pageActive" class="quick-check" :class="{ embedded: !standalone }" aria-label="发票报销核验">
+    <input ref="input" type="file" multiple hidden accept=".pdf,.ofd,.xml,.jpg,.jpeg,.png,.zip,.rar,.7z" aria-label="选择待核验发票或压缩包" @change="onPick" />
+    <div v-if="!hasBatch" ref="drop" tabindex="0" aria-label="发票核验拖入区，可粘贴文件或截图"
+      class="check-drop" :class="[{ dragging }, standalone ? 'invoice-drop-surface' : 'compact-drop']"
+      @click="focusDrop" @dragover="dragOver" @dragleave="dragLeave" @drop="dropped">
+      <svg v-if="standalone" class="art" viewBox="0 0 180 138" fill="none" aria-hidden="true" stroke-linecap="round" stroke-linejoin="round">
+        <ellipse cx="84" cy="121" rx="68" ry="6" fill="var(--si-blue-tint)" />
+        <g transform="rotate(-11 75 75)" stroke="var(--si-brand)" stroke-width="1.8"><rect x="27" y="31" width="100" height="80" rx="8" fill="var(--si-blue-tint)" /><path d="M40 47h72M40 57h24" opacity=".45" /></g>
+        <g stroke="var(--si-blue-ink)" stroke-width="2">
+          <rect x="42" y="20" width="105" height="83" rx="8" fill="var(--si-surface-1)" />
+          <rect x="53" y="31" width="21" height="21" rx="3" fill="var(--si-blue-tint)" />
+          <path d="M59 37h3v3h-3zM66 37h2M67 43v3M59 46h3" />
+          <path d="M86 36h46" stroke-width="4" /><path d="M86 47h32M55 65h73M55 76h53M55 87h25" opacity=".35" stroke-width="3.5" />
+          <path d="M136 101l20 20" stroke-width="9" /><circle cx="119" cy="84" r="26" fill="var(--si-blue-tint)" stroke-width="3.5" /><circle cx="119" cy="84" r="19.5" fill="var(--si-surface-1)" stroke="none" />
+          <path d="M111 77l8 8 8-8M119 85v9M112 86h14M112 91h14" stroke-width="2.6" stroke="var(--si-brand)" />
+        </g>
+      </svg>
+      <span v-else class="si-mod-icon batch-icon"><FileSearch :size="20" :stroke-width="1.75" aria-hidden="true" /></span>
+      <div class="drop-copy">
+        <h2 v-if="standalone">{{ dragging ? '松开即可核验' : '拖入发票或压缩包' }}</h2>
+        <h2 v-else>{{ dragging ? '松开即可核验' : '发票报销核验' }}</h2>
+        <p class="instruction"><template v-if="!standalone">可拖入。<wbr /></template>点击此处后，按 <kbd>Ctrl</kbd> + <kbd>V</kbd> 粘贴文件或截图</p>
+        <p v-if="standalone" class="formats">PDF、OFD、XML、JPG、PNG、ZIP、RAR、7Z</p>
       </div>
-      <div class="qc-actions">
-        <el-button type="primary" :loading="busy" @click="pickFile">
-          <Upload v-if="!busy" :size="15" aria-hidden="true" />
-          <span>{{ result ? '再核验一张' : '选择发票核验' }}</span>
-        </el-button>
-        <el-button v-if="(result || error) && !busy" @click="clear">清空</el-button>
+      <div class="drop-action">
+        <el-button type="primary" @click="pick"><ArrowUp :size="16" :stroke-width="1.75" aria-hidden="true" />选择文件核验</el-button>
+        <span v-if="standalone">每批最多 50 个文件 · 100 MiB</span>
       </div>
     </div>
 
-    <div v-if="busy || error || result || (scope && !scope.live_allowed)" class="qc-feedback">
-      <SiNotice v-if="busy" title="正在识别并核对，尚无结论" description="图片和扫描件可能需要等待识别，请稍候。" :closable="false" />
-      <SiNotice v-else-if="error" type="error" title="未完成核验" :description="error" :closable="false" />
-      <template v-else-if="result">
-        <SiNotice
-          :type="result.reimbursement === 'paid' || result.reimbursement === 'unknown' ? 'warning' : 'info'"
-          :title="labels[result.reimbursement]"
-          :closable="false"
-        >
-          <span v-if="result.reimbursement === 'paid'">请勿重复提交报销申请。支付登记不代表银行到账。</span>
-          <span v-else-if="result.reimbursement === 'closed'">已有报销申请，请向经办人核实付款状态。</span>
-          <span v-else-if="result.reimbursement === 'not_found'">未匹配已结束的报销单。不代表尚未报销，提交前请核对最新记录。</span>
-          <span v-else>{{ guidance[result.reason ?? ''] ?? '请另行核对原件和 OA 记录。' }}</span>
-        </SiNotice>
-        <p v-if="result.number_hint" class="meta">
-          票号 {{ result.number_hint }}
-          <span v-if="result.covered_from && result.covered_to"> · 共同覆盖 {{ result.covered_from }} 至 {{ result.covered_to }}</span>
-          <span v-else-if="result.reason !== 'disabled'"> · 共同覆盖不完整</span>
-        </p>
-      </template>
-      <SiNotice v-else-if="scope && !scope.live_allowed" type="warning" title="OA 同步未开放" description="目前无法判断是否报销，请先联系管理员。" :closable="false" />
+    <div v-if="!hasBatch && standalone" class="foot">
+      <span><LockKeyhole :size="15" :stroke-width="1.75" aria-hidden="true" />公司内网核验</span>
+      <span v-if="currentRange"><CalendarDays :size="15" :stroke-width="1.75" aria-hidden="true" />{{ currentRange }}</span>
     </div>
+    <SiNotice v-if="!hasBatch && currentScope?.live_allowed === false" type="warning" title="OA 同步尚未开启" description="当前只能识别票面，报销状态仍待核验。" />
+    <SiNotice v-if="invalidDrop" type="warning" title="未读到拖入的文件" description="请先保存原件，或点击「选择文件核验」。" />
+
+    <div v-if="hasBatch" ref="drop" class="batch-bar" :class="{ dragging }"
+      @dragover="dragOver" @dragleave="dragLeave" @drop="dropped">
+      <span class="si-mod-icon batch-icon"><FileSearch :size="19" :stroke-width="1.75" aria-hidden="true" /></span>
+      <div class="batch-summary">
+        <h2>本批核验结果</h2>
+        <span v-if="!busy" class="work-text" role="status">已处理 {{ processed }} / {{ count }} 个文件 · {{ tickets }} 张发票<template v-if="problems"> · {{ problems }} 项异常</template></span>
+        <span v-else class="work-text" role="status">
+          {{ stage }}<template v-if="retrying"> · 重试 {{ retrying }}</template><template v-else> · {{ processed }} / {{ count }} 个文件</template>
+        </span>
+        <span v-if="busy" class="work-text">{{ seconds }} 秒</span>
+      </div>
+      <div class="batch-actions">
+        <el-button v-if="busy" text @click="cancel">停止核验</el-button>
+        <el-button text @click="clearBatch">清空本批</el-button>
+        <el-button v-if="!busy" type="primary" @click="pick"><ArrowUp :size="16" :stroke-width="1.75" aria-hidden="true" />核验新一批</el-button>
+      </div>
+    </div>
+    <SiNotice v-if="error" :type="paused || rows.length ? 'warning' : 'error'" :title="paused ? '进度读取中断' : '核验提示'" :description="error">
+      <template v-if="paused" #actions><el-button size="small" @click="resume">继续查询进度</el-button></template>
+    </SiNotice>
+    <progress v-if="busy && !retrying && !paused && stage !== '正在上传' && count" class="progress"
+      :value="processed" :max="count" aria-label="已处理文件进度" />
+    <InvoiceQuickCheckResults v-if="rows.length" :rows="rows" :single="single" :busy="busy" :can-retry="canRetry" @retry="retry" />
   </section>
 </template>
 
 <style scoped>
-.quick-check-card {
-  margin-bottom: 16px;
-  padding: 16px 18px;
-  border-radius: 14px;
-  border: 1.5px dashed var(--si-blue-line, var(--si-hair-strong));
-  background: var(--si-surface-1);
-  box-shadow: var(--si-shadow-1);
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+.quick-check { display: grid; gap: 12px; min-width: 0; container: quick-entry / inline-size; }
+.embedded { margin-bottom: 16px; }
+.check-drop, .batch-bar { display: flex; align-items: center; min-width: 0; transition: background-color var(--si-d2), border-color var(--si-d2); }
+.check-drop { gap: clamp(12px, 3cqw, 28px); }
+.check-drop:focus-visible { outline: 2px solid var(--si-focus); outline-offset: 2px; }
+.check-drop.dragging, .batch-bar.dragging { background: var(--si-blue-tint); border-color: var(--si-brand); }
+.compact-drop, .batch-bar { padding: 12px 16px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-surface-1); box-shadow: var(--si-shadow-1); }
+.art { width: clamp(114px, 18cqw, 176px); height: auto; flex: none; }
+.drop-copy { flex: 1 1 auto; min-width: 0; }
+.drop-copy h2 { margin: 0; color: var(--si-ink-1); font: var(--si-font-title); }
+.compact-drop h2, .batch-summary h2 { font: var(--si-font-h3); }
+.instruction { margin: 8px 0 0; color: var(--si-ink-2); font: var(--si-font-body); }
+.formats, .drop-action span, .foot, .work-text { margin: 0; color: var(--si-ink-3); font: var(--si-font-meta); }
+.formats { margin-top: 6px; }
+kbd { padding: 1px 4px; border: 1px solid var(--si-hair-strong); border-radius: 5px; background: var(--si-card-2); font: var(--si-font-label-sm); white-space: nowrap; }
+.drop-action { display: grid; justify-items: center; gap: 9px; flex: none; text-align: center; }
+.drop-action :deep(button) { min-height: 39px; }
+.drop-action :deep(button > span), .batch-actions :deep(button > span) { gap: 6px; }
+.foot { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px 12px; padding-inline: 4px; }
+.foot span { display: inline-flex; align-items: center; gap: 7px; }
+.foot svg { flex: none; color: var(--si-blue-ink); }
+.batch-bar { flex-wrap: wrap; gap: 8px 12px; }
+.batch-summary { flex: 1; display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; min-width: 0; }
+.batch-summary h2 { margin: 0; }
+.batch-icon { width: 38px; height: 38px; }
+.work-text { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.batch-actions { display: flex; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
+.batch-actions :deep(button) { margin: 0; }
+.progress { width: 100%; height: 5px; border: 0; accent-color: var(--si-brand); }
+@container quick-entry (max-width: 610px) {
+  .check-drop.invoice-drop-surface { flex-wrap: wrap; align-content: center; gap: 12px 16px; }
+  .invoice-drop-surface .drop-copy { flex: 1; }
+  .invoice-drop-surface .drop-action { flex: 1 1 100%; justify-items: start; padding-inline-start: calc(clamp(114px, 18cqw, 176px) + 16px); text-align: start; }
+  .compact-drop { flex-wrap: wrap; }
+  .compact-drop .drop-copy { flex: 1 1 60%; }
+  .batch-summary { flex: 1 1 calc(100% - 60px); }
 }
-.quick-check-card.dragging {
-  border-color: var(--si-blue-ink);
-  background: var(--si-blue-tint);
-}
-.quick-check-card.active {
-  border-style: solid;
-  border-color: var(--si-hair-strong);
-}
-.qc-main {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 12px 14px;
-}
-.qc-icon {
-  flex: none;
-}
-.qc-copy {
-  flex: 1 1 280px;
-  min-width: 0;
-}
-.qc-title-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 4px;
-}
-.qc-title-row h2 {
-  margin: 0;
-  font: var(--si-font-h4);
-  color: var(--si-ink-1);
-}
-.qc-badge {
-  padding: 2px 8px;
-  border-radius: 999px;
-  font: var(--si-font-badge);
-  color: var(--si-blue-ink);
-  background: var(--si-blue-tint);
-}
-.qc-desc {
-  margin: 0;
-  font: var(--si-font-meta);
-  color: var(--si-ink-3);
-}
-.qc-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: none;
-}
-.qc-actions :deep(.el-button) {
-  margin: 0;
-  gap: 6px;
-}
-.qc-feedback {
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--si-hair);
-  display: grid;
-  gap: 8px;
-}
-.meta {
-  margin: 0;
-  font: var(--si-font-meta);
-  color: var(--si-ink-3);
-  font-variant-numeric: tabular-nums;
+@container quick-entry (max-width: 405px) {
+  .check-drop.invoice-drop-surface { display: grid; align-content: center; justify-items: start; gap: 6px; }
+  .invoice-drop-surface .art { width: min(70px, 30%); }
+  .invoice-drop-surface .drop-action { padding-inline-start: 0; justify-items: start; }
+  .drop-copy h2 { font: var(--si-font-h2); }
+  .instruction { margin-top: 4px; }
 }
 </style>
