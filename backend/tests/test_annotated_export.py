@@ -75,6 +75,68 @@ def case(make_user, db_sessionmaker):
     return user, task.id, run.id, file.id, data
 
 
+def test_law_consistency_in_history_word_and_assistant(case, login, make_user, db_sessionmaker, tmp_path):
+    """02/07–12：复用同一条意见，走真实读取与两种导出入口，检查 OOXML 和来源快照。"""
+    from types import SimpleNamespace
+    from app.assistant import sources
+    from app.db.models import LawArticle
+    from app.laws.citations import snapshot, verify_findings
+    from app.security.errors import NotFoundError
+    from tests.test_law_citations import add_law, TITLE, TEXT
+
+    user, tid, rid, fid, original = case
+    root = f'/api/v1/runs/{rid}'
+    with db_sessionmaker() as db:
+        law = add_law(db, texts=((None, '无编号的审查时段落。'), ('第十二条', TEXT), ('第十二条之一', '不得增加价款。')))
+        add_law(db, title='示例补充规定', texts=(('第二条', '仅限补查阅读的正文。'),))
+        articles = db.scalars(select(LawArticle).where(LawArticle.law_id == law.id).order_by(LawArticle.seq)).all()
+        f = db.scalar(select(Finding).where(Finding.run_id == rid, Finding.seq == 1))
+        f.law_refs = [snapshot(law, a) for a in articles]
+        f.basis = (f'《{TITLE}》第十二条：“供货人应在三日内交付清单。”'
+                   f'《{TITLE}》第十二条之一：“得增加价款。”《示例补充规定》第二条。')
+        verify_findings(db, [f])
+        assert sum(i['quote_match'] == 'different' for i in f.law_verification['items']) == 2
+        articles[1].text = '不可改写旧报告的新正文。'
+        db.commit()
+        message = SimpleNamespace(task_id=tid, finding_id=f.id, content_redacted='', extras={})
+        task = db.get(Task, tid)
+        listed, links = sources.build(db, task, message, f'《{TITLE}》第１２条、第十二条之一', {})
+        assert [x['ref'] for x in listed] == ['LAW2', 'LAW3', 'LAW1']
+        assert [x['ref'] for x in links] == ['LAW2', 'LAW3']
+        assert '第 1 段' in listed[-1]['label'] and not listed[-1]['cited']
+        assert sources.detail(db, task, message, 'LAW2')['text'] == TEXT
+        assert not sources.build(db, task, message, f'《{TITLE}》（2021年修订）第十二条', {})[1]
+        with pytest.raises(NotFoundError):
+            sources.detail(db, task, message, 'LAW4')
+        with pytest.raises(NotFoundError):
+            sources.detail(db, SimpleNamespace(id=None), message, 'LAW2')
+    client, _ = login(user.username)
+    before = client.get(root).json()['findings'][0]
+    assert before['law_refs'][1]['text'] == TEXT and before['law_verification']['local_refs']
+    make_user('law-other', role='admin')
+    other, _ = login('law-other')
+    for path in ('', '/report', '/annotated?file_seq=1'):
+        assert other.get(root + path).status_code == 404
+    for name, path in (('report', '/report'), ('annotated', '/annotated?file_seq=1')):
+        response = client.get(root + path)
+        assert response.status_code == 200
+        artifact = tmp_path / f'{name}.docx'
+        artifact.write_bytes(response.content)
+        doc = Document(artifact)
+        if name == 'report':
+            text = '\n'.join(cell.text for table in doc.tables for row in table.rows for cell in row.cells)
+            assert TEXT in text and '无编号的审查时段落。' in text
+        else:
+            text = '\n'.join(c.text for c in doc.comments)
+            annotated_docx.validate(original, response.content)
+            assert TEXT not in text  # 短批注只有定位与核验警告
+        assert text.count('引文不一致') >= 2 and '适用性须人工判断' in text
+        assert '2020-03-01 公布' in text and '第 1 段' in text
+        assert not any(token in text for token in ('仅限补查阅读', '不可改写', 'None', 'null'))
+    assert client.get(root).json()['findings'][0]['law_verification'] == before['law_verification']
+    assert storage.load_original(_file(db_sessionmaker, fid).storage_key) == original
+
+
 def test_comments_restore_body_headers_and_audit(case, login, db_sessionmaker):
     user, tid, rid, fid, original = case
     client, _ = login(user.username)

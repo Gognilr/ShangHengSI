@@ -218,7 +218,17 @@ def snapshot(law, article) -> dict:
     return row
 
 
-def _version_matches(info: dict, edition: str) -> bool:
+def snapshot_label(row: dict) -> str:
+    """现有依据入口共用定位名；无编号的正文只能标真实段序，不能反推条号。"""
+    label = f"《{row['title']}》{row.get('article_no') or ''}"
+    if not row.get('article_no'):
+        label += f" · 第 {row['seq']} 段" if row.get('seq') else ' · 无条号'
+    if row.get('published_on'):
+        label += f"（{row['published_on']} 公布）"
+    return label
+
+
+def edition_matches(info: dict, edition: str) -> bool:
     if not edition:
         return True
     m = _YEAR.fullmatch(re.sub(r'(?:修订版?|修正版?|版|公布|施行|实施|发布|生效)$', '', edition.removeprefix('于')))
@@ -320,7 +330,7 @@ class _Catalog:
             if not _LEGAL.search(cite.title):
                 item['flags'].append('source_uncertain')
             return None
-        candidates = [v for v in versions if (_version_matches(v, cite.edition) if cite.edition
+        candidates = [v for v in versions if (edition_matches(v, cite.edition) if cite.edition
                                                else v['status_at_check'] == 'valid')]
         if len(candidates) != 1:
             if cite.edition and not candidates:
@@ -420,7 +430,7 @@ def _check(finding, by_field, catalog, now):
             potential = [i for i, r in enumerate(refs) if _source_key(r) == (cite.title, cite.key)]
             if cite.ref:
                 potential = [i for i in potential if i == bindings.get(cite.ref)]
-            matched = [i for i in potential if _version_matches(refs[i], cite.edition)]
+            matched = [i for i in potential if edition_matches(refs[i], cite.edition)]
             if len(matched) == 1:
                 idx = matched[0]
                 used.add(idx)

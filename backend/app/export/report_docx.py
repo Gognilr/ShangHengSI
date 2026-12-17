@@ -15,6 +15,7 @@ from sqlalchemy import select
 
 from app.checks.service import list_findings
 from app.db.models import ReviewRun, Task, TaskFile, User
+from app.laws.citations import needs_review, snapshot_label
 from app.review.coverage import ai_instruction_notice
 from app.review.prompt import DOC_TYPE_LABELS, SOURCE_LABELS, STANCE_LABELS
 from app.review.service import run_detail
@@ -224,6 +225,72 @@ def _run_files(db, run):
     return task, files, main
 
 
+_LAW_TEXT = {
+    'level_uncertain': '仅核对到条，款项待确认',
+    'missing': '暂未找到该条',
+    'catalog_only': '该版本仅有目录',
+    'unnumbered': '正文无明确条号',
+    'ambiguous': '条号对应多段，待确认',
+    'not_recorded': '法规库暂未收录',
+    'unknown_ref': '引用编号未绑定',
+    'source_conflict': '标注来源与文字不一致',
+    'version_conflict': '标注版本与库中版本不一致',
+    'version_ambiguous': '版本待确认',
+    'source_uncertain': '来源待辨别',
+    'incomplete': '条号或引用范围待确认',
+    'uncertain_quote': '引文无法可靠比对',
+    'status_unknown': '效力状态待确认',
+    'date_unknown': '版本日期不完整',
+    'date_conflict': '版本日期与状态冲突',
+    'split_uncertain': '正文分段待确认',
+    'candidate_only': '仅附带候选，意见未明确引用',
+    'snapshot_incomplete': '审查时依据不完整',
+    'library_changed': '库中版本已变化',
+    'different': '引文不一致',
+    'equal': '引文字句相符',
+    'uncertain': '引文无法可靠比对',
+    'absent': '条号存在，未比对引文',
+    'amended': '审查时该版已修改',
+    'repealed': '审查时该版已废止',
+    'not_yet': '审查时该版未施行',
+}
+
+
+def _law_summary(finding) -> list[str]:
+    """报告和批注共用审查时判定，不取今日库，也不把本地补查正文带入文档。"""
+    evidence = getattr(finding, 'law_verification', None) or {}
+    items = evidence.get('items') or []
+    lines = []
+    if finding.law_unverified:
+        lines.append('引用未经法规库核实')
+    if (not evidence or evidence.get('legacy')) and (finding.law_refs or finding.law_unverified):
+        lines.append('旧记录未保存核验信息')
+    for item in sorted(items, key=lambda x: (x['quote_match'] != 'different', not needs_review(x))):
+        headline = item.get('label') or item.get('ref') or ''
+        if item.get('title'):
+            headline = f"《{item['title']}》{item.get('requested_no') or item.get('article_no') or ''}"
+            if item.get('level'):
+                headline += item['level']
+        if not headline:
+            headline = item.get('requested_no') or '引用来源'
+        if item.get('published_on'):
+            headline += f"（{item['published_on']} 公布）"
+        if item.get('seq'):
+            headline += f" · 第 {item['seq']} 段"
+        origin = {'sent_ref': '审查时已发送', 'local_lookup': '本地核对', 'unbound': '未绑定编号'}
+        codes = [item['quote_match'] if item['article_match'] == 'found' else item['article_match']]
+        if item['version_match'] in ('not_recorded', 'ambiguous'):
+            codes.append('version_ambiguous' if item['version_match'] == 'ambiguous' else 'not_recorded')
+        codes.extend(item.get('status_at_check') if flag == 'non_current' else flag for flag in item['flags'])
+        if item['quote_match'] == 'uncertain':
+            codes.append('uncertain')
+        reasons = '；'.join(dict.fromkeys(_LAW_TEXT[c] for c in codes if c in _LAW_TEXT)) or '待核对'
+        lines.append(f"法规引用（{origin[item['origin']]}）：{headline} · {reasons}")
+    if items:
+        lines.append('仅核对出处与字句，适用性须人工判断。')
+    return lines
+
+
 def _problem_lines(finding):
     problem = [_marked(finding.title, finding.marks.get('title', ())),
                _marked(finding.problem, finding.marks.get('problem', ()))]
@@ -233,10 +300,9 @@ def _problem_lines(finding):
         value = getattr(finding, field)
         if value:
             problem.append([(label, False)] + _marked(value, finding.marks.get(field, ())))
+    problem.extend([(_clean(line), False)] for line in _law_summary(finding))
     for ref in finding.law_refs:
-        problem.append([(f"依据：《{_clean(ref['title'])}》{_clean(ref.get('article_no') or '')}\n{_clean(ref['text'])}", False)])
-    if finding.law_unverified:
-        problem.append([('引用未经法规库核实', False)])
+        problem.append([(f"依据：{_clean(snapshot_label(ref))}\n{_clean(ref['text'])}", False)])
     return problem
 
 
