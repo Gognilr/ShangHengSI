@@ -71,7 +71,7 @@ async function markAll(id: string, name: string) {
   finally { busy.value = false }
 }
 function keys(e: KeyboardEvent) {
-  if (!workdeskKey(e) || !root.value?.isConnected || busy.value) return
+  if (!workdeskKey(e) || !root.value?.getClientRects().length || busy.value) return
   const k = e.key.toLowerCase()
   const index = flat.value.findIndex(s => key(s) === activeKey.value)
   const delta = ['arrowleft','k'].includes(k) ? -1 : ['arrowright','j'].includes(k) ? 1 : 0

@@ -12,8 +12,8 @@ import { workdeskKey } from './workdeskKeys'
 import { bidResultsKey, checkStatus, findingSource, placeText, scopePlace, scopeStatus } from './results'
 import { manualQueue, pairQueue, type ReviewRow } from './reviewWorkspace'
 
-const props = defineProps<{ project: BidProject; bidder: string; modelKey: string }>()
-const emit = defineEmits<{ changed: []; clear: []; refresh: []; retry: []; tender: []; files: [id: string] }>()
+const props = defineProps<{ project: BidProject; bidder: string; modelKey: string; searchActive?: boolean }>()
+const emit = defineEmits<{ changed: []; clear: []; refresh: []; retry: []; 'exit-search': []; tender: []; files: [id: string] }>()
 const ctx = inject(bidResultsKey)!
 const c = computed(() => ctx.data.value?.conclusion)
 const summary = computed(() => props.bidder ? c.value?.bidder_summaries[props.bidder] : c.value?.project_summary)
@@ -121,7 +121,7 @@ function checkCounts(r:BidScopeCheck) {
 }
 async function toggle(f:BidFinding) { if (busy.value) return; busy.value = f.id; try { await ctx.dismiss(f.id,!f.dismissed) } finally { busy.value = '' } }
 function keyboard(event: KeyboardEvent) {
-  if (!root.value?.isConnected || (lane.value !== 'manual' && lane.value !== 'cross') || !workdeskKey(event)) return
+  if (props.searchActive || !root.value?.isConnected || (lane.value !== 'manual' && lane.value !== 'cross') || !workdeskKey(event)) return
   const key = event.key.toLowerCase()
   if (key === 'z' && !event.repeat) { event.preventDefault(); wide.value = !wide.value }
   if (key === 'd' && current.value && !event.repeat && !busy.value) { event.preventDefault(); markCurrent('dismissed') }
@@ -139,16 +139,19 @@ onBeforeUnmount(() => window.removeEventListener('keydown', keyboard))
 </script>
 <template>
   <section ref="root" class="workspace" aria-labelledby="workspace-title">
-    <header class="wh"><div><p class="eyebrow">材料核查</p><h2 id="workspace-title">核查工作台</h2></div>
+    <header class="wh"><div><h2 id="workspace-title">核查工作台</h2></div>
       <p class="scope"><span v-if="progress" class="progress" role="status">已过目 {{ progress.done }} / {{ progress.total }}<template v-if="progress.clarify"> · 拟澄清 {{ progress.clarify }}</template></span>{{ scope }}<button v-if="bidder" class="link" type="button" @click="emit('clear')">返回全项目</button></p></header>
+      <div v-if="c" class="lanes" role="group" aria-label="核查视图">
+        <button type="button" :aria-pressed="!searchActive && lane === 'manual'" @click="lane = 'manual'; if (searchActive) emit('exit-search')"><ClipboardList :size="20" /><span><b>人工核对</b><small>条款、日期、报价与原件</small></span><strong>{{ manualCount }} 项</strong></button>
+        <button type="button" :aria-pressed="!searchActive && lane === 'cross'" @click="lane = 'cross'; if (searchActive) emit('exit-search')"><GitCompareArrows :size="20" /><span><b>跨家线索</b><small>对照两家材料中的相同或异常之处</small></span><strong>{{ crossBadge }}</strong></button>
+        <button type="button" :aria-pressed="!searchActive && lane === 'pricing'" @click="lane = 'pricing'; if (searchActive) emit('exit-search')"><ReceiptText :size="19" /><span><b>报价与关键项</b><small>文件报价与关键条款</small></span><strong>{{ pricingCount ? '已识别 ' + pricingCount + ' 家' : '未识别' }}</strong></button>
+        <button type="button" :aria-pressed="!searchActive && lane === 'signing'" @click="lane = 'signing'; if (searchActive) emit('exit-search')"><Stamp :size="19" /><span><b>签章快审</b><small>人工核对投标格式页</small></span><strong>{{ signPages.length && !unmarked ? '✓ ' : '' }}待标 {{ unmarked }} / 共 {{ signPages.length }} 页</strong></button>
+      </div>
+    <div class="workpane">
+      <div v-show="searchActive" id="bid-original-search-results" />
+      <div v-show="!searchActive" :inert="searchActive || undefined" class="workpane-content">
     <div v-if="!c" class="notice" role="status">尚未取得本次结果。<button type="button" class="link" @click="emit('retry')">重新读取</button></div>
     <template v-else>
-      <div class="lanes" role="group" aria-label="核查视图">
-        <button type="button" :aria-pressed="lane === 'manual'" @click="lane = 'manual'"><ClipboardList :size="20" /><span><b>人工核对</b><small>条款、日期、报价与原件</small></span><strong>{{ manualCount }} 项</strong></button>
-        <button type="button" :aria-pressed="lane === 'cross'" @click="lane = 'cross'"><GitCompareArrows :size="20" /><span><b>跨家线索</b><small>对照两家材料中的相同或异常之处</small></span><strong>{{ crossBadge }}</strong></button>
-        <button type="button" :aria-pressed="lane === 'pricing'" @click="lane = 'pricing'"><ReceiptText :size="19" /><span><b>报价与关键项</b><small>文件报价与关键条款</small></span><strong>{{ pricingCount ? '已识别 ' + pricingCount + ' 家' : '未识别' }}</strong></button>
-        <button type="button" :aria-pressed="lane === 'signing'" @click="lane = 'signing'"><Stamp :size="19" /><span><b>签章快审</b><small>人工核对投标格式页</small></span><strong>{{ signPages.length && !unmarked ? '✓ ' : '' }}待标 {{ unmarked }} / 共 {{ signPages.length }} 页</strong></button>
-      </div>
       <p v-if="result?.note" class="notice"><Info :size="15" />{{ result.note }} <button v-if="result.state === 'failed'" type="button" class="link" @click="emit('refresh')">重试更新</button></p>
       <BidPricingMatrix v-if="lane === 'pricing'" :project="project" :bidder="bidder" />
       <BidSigningWall v-else-if="lane === 'signing'" :project="project" :bidder="bidder" />
@@ -213,24 +216,32 @@ onBeforeUnmount(() => window.removeEventListener('keydown', keyboard))
           <p v-if="r.baseline_removed?.sentences || r.baseline_removed?.images">已排除招标范本的相同句 {{ r.baseline_removed.sentences ?? 0 }} 句、图片 {{ r.baseline_removed.images ?? 0 }} 张。</p></li></ul>
         <p v-for="n in notes" :key="n">{{ n }}</p></details>
       <BidModelCheck v-if="project.policy === 'ai'" :project-id="project.id" :state-key="modelKey" :lookup="c.lookup ?? 0" @changed="emit('changed')" />
-    </template>
+        </template>
+      </div>
+    </div>
     <footer>系统只提供材料核查线索，不作否决、串通认定或中标推荐。</footer>
   </section>
 </template>
 <style scoped>
-.workspace { min-width:0; display:grid; gap:12px; }
+.workspace { min-width:0; display:grid; gap:7px; }
+.workpane { min-width:0; }
+.workpane-content { min-width:0; display:grid; gap:10px; }
 .wh,.section-h,.row,.lanes button,.fold,.decision,.notice { display:flex; align-items:center; }
 .wh,.section-h,.decision { justify-content:space-between; gap:10px; }
 .wh h2,.section-h h3,.empty-detail h3 { margin:0; font:var(--si-font-h2); color:var(--si-ink-1); }
 .eyebrow { margin:0 0 2px; font:var(--si-font-caption); color:var(--si-blue-ink); }
 .scope,.section-h span,.decision,.empty,footer,small { color:var(--si-ink-3); font:var(--si-font-caption); }
 .scope { margin:0; } .scope .link { margin-left:8px; }
-.lanes { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; }
-.lanes button { gap:7px; padding:7px 9px; min-width:0; border:1px solid var(--si-hair); border-radius:var(--si-radius-control); background:var(--si-surface-1); color:var(--si-ink-2); cursor:pointer; text-align:start; }
-.lanes button[aria-pressed="true"] { border-color:var(--si-brand); background:var(--si-zone-l); color:var(--si-blue-ink); }
-.lanes button > span,.row > span { display:grid; gap:2px; min-width:0; flex:1; }
-.lanes svg { flex:none; } .lanes b { font:var(--si-font-h3); }
-.lanes strong { font:var(--si-font-meta); font-variant-numeric:tabular-nums; flex:none; }
+.lanes { min-width:0; display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); border-bottom:1px solid var(--si-hair); }
+.lanes button { gap:5px; min-width:0; min-height:38px; border:0; border-bottom:2px solid transparent; padding:4px 6px; background:none; color:var(--si-ink-2); cursor:pointer; text-align:start; }
+.lanes button:hover { background:var(--si-hover-bg); }
+.lanes button[aria-pressed="true"] { border-bottom-color:var(--si-brand); color:var(--si-blue-ink); }
+.lanes button > span { flex:0 1 auto; min-width:0; overflow-wrap:anywhere; }
+.row > span { display:grid; gap:2px; min-width:0; flex:1; }
+.lanes small { position:absolute; width:1px; height:1px; padding:0; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+.lanes svg { flex:none; inline-size:15px; block-size:15px; }
+.lanes b { font:var(--si-font-label); }
+.lanes strong { font:var(--si-font-caption); font-variant-numeric:tabular-nums; }
 .columns { display:grid; grid-template-columns:minmax(260px,.88fr) minmax(0,1.45fr); align-items:start; gap:14px; }
 .columns.wide { grid-template-columns:minmax(0,1fr); }
 .detail-tools { display:flex; justify-content:flex-end; margin:0 0 5px; }
@@ -277,7 +288,7 @@ footer { padding:4px 0 0; }
 .review-note label { color:var(--si-ink-3); font:var(--si-font-meta); }
 .review-note input { flex:1; min-width:min(100%,180px); }
 .review-note button:disabled { color:var(--si-ink-3); }
-@media(max-width:1100px) { .lanes { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+@media(max-width:900px) { .lanes { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media(max-width:1050px) { .columns { grid-template-columns:minmax(215px,.8fr) minmax(0,1.25fr); } }
-@media(max-width:790px) { .columns,.coverage ul { grid-template-columns:minmax(0,1fr); } .lanes button { flex-wrap:wrap; padding:8px; } .lanes small { display:none; } }
+@media(max-width:790px) { .columns,.coverage ul { grid-template-columns:minmax(0,1fr); } .lanes button { flex-wrap:wrap; padding:8px; } }
 </style>

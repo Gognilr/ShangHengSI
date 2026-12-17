@@ -69,6 +69,7 @@ const grouped = ref<{ original: string; name: string; files: File[] }[]>([])
 let timer: ReturnType<typeof setTimeout> | undefined
 let generation = 0, edits = 0, readRequest = 0  // 轮询和修改只采纳当前项目的最新快照
 const statusUnknown = ref(false)
+const searchActive = ref(false), dismissSearch = ref(0)
 
 function resetTimer() { if (timer) clearTimeout(timer); timer = undefined }
 function accept(data: BidProject) {
@@ -95,7 +96,7 @@ async function load(initial: boolean) {
   } finally { if (current === generation && request === readRequest) loading.value = false }
 }
 watch(id, () => {
-  generation++; resetTimer(); project.value = undefined; check.value = undefined; error.value = ''
+  generation++; resetTimer(); searchActive.value = false; dismissSearch.value++; project.value = undefined; check.value = undefined; error.value = ''
   grouped.value = []; groupDialog.value = false; tenderOpen.value = false; bidderOpen.value = ''; selected.value = ''
   void load(true)
 }, { immediate: true })
@@ -443,14 +444,19 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
     <SiNotice v-if="error && !project" :title="error" type="error" :closable="false" />
     <template v-if="project">
       <header class="head">
-        <h1 :title="project.title">{{ project.title }}</h1>
+        <div class="identity">
+          <h1 :title="project.title">{{ project.title }}</h1>
+          <div id="bid-head-metadata" />
+        </div>
+        <BidParallelSearch v-if="phase === 'results'" :dismiss="dismissSearch"
+          @visible="searchActive = $event" />
         <div class="acts">
           <span v-if="startHint && phase === 'materials'" class="why">{{ startHint }}</span>
           <el-button v-if="phase === 'materials'" type="primary" :class="{ 'start-glow': startGlow }" :disabled="!canStart" @click="startCheck"><Play :size="16" :stroke-width="1.75" />开始检查</el-button>
           <template v-else-if="phase === 'results'">
-            <el-button v-if="project.policy === 'local_only'" class="ai-on" :disabled="pending" @click="enableModel"><Sparkle :size="16" :stroke-width="1.75" />开启模型补查</el-button>
-            <el-button :disabled="pending || reopenBlock" @click="recheck"><RefreshCw :size="16" :stroke-width="1.75" />重新检查</el-button>
-            <el-button type="primary" :loading="exporting" :disabled="!auth.can('use.export')" :title="auth.can('use.export') ? '' : '当前账号没有导出权限'" @click="exportReport('full')"><Download :size="16" :stroke-width="1.75" />导出问题清单</el-button>
+            <el-button v-if="project.policy === 'local_only'" size="small" class="ai-on" :disabled="pending" @click="enableModel"><Sparkle :size="16" :stroke-width="1.75" />开启模型补查</el-button>
+            <el-button size="small" :disabled="pending || reopenBlock" @click="recheck"><RefreshCw :size="16" :stroke-width="1.75" />重新检查</el-button>
+            <el-button type="primary" size="small" :loading="exporting" :disabled="!auth.can('use.export')" :title="auth.can('use.export') ? '' : '当前账号没有导出权限'" @click="exportReport('full')"><Download :size="16" :stroke-width="1.75" />导出问题清单</el-button>
           </template>
           <RowMore :disabled="pending">
             <el-dropdown-item @click="openSettings">项目设置</el-dropdown-item>
@@ -464,6 +470,7 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
           </RowMore>
         </div>
       </header>
+      <Teleport to="#bid-head-metadata" :disabled="phase !== 'results'" defer>
       <div class="badges">
         <span class="si-badge is-line"><Calendar :size="13" :stroke-width="1.75" />任务开标日 {{ project.opening_date }}</span>
         <span class="si-badge is-line"><Users :size="13" :stroke-width="1.75" />{{ project.bidders.length }} 家投标人</span>
@@ -471,15 +478,13 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
         <span v-if="project.policy === 'local_only'" class="si-badge is-brand"><Lock :size="13" :stroke-width="1.75" />只在本机处理</span>
         <SiTrip v-if="trip" class="head-trip" :trip="trip" scale="bar" :since="phase === 'checking' ? project.last_activity_at : null" :seconds="tripSeconds" @act="toModelCheck" />
       </div>
+      </Teleport>
       <SiNotice v-if="error" class="alert" :title="error" type="error" @close="error = ''" />
       <SiNotice v-if="notice" class="alert" :title="notice" type="warning" @close="notice = ''" />
       <SiNotice v-if="project.check.state === 'failed'" class="alert" type="error" :closable="false" :title="`检查没有完成：${project.check.error ?? '请重新开始'}`" />
 
-      <BidMaterialDesk v-if="phase === 'results'" :project="project" :conclusion="conclusion" :selected="selected" @tender="tenderOpen = true" @files="bidderOpen = $event" @bidder="selectBidder" @clear="selected = ''">
-        <template #search><BidParallelSearch /></template>
-      </BidMaterialDesk>
-      <div v-if="phase === 'results'" id="bid-original-search-results" />
-      <BidResults v-if="phase === 'results'" class="results" :project="project" :bidder="selected" :model-key="modelKey" @changed="load(false)" @refresh="refreshCheck" @clear="selected = ''" @tender="tenderOpen = true" @retry="loadCheck" @files="bidderOpen = $event" />
+      <BidMaterialDesk v-if="phase === 'results'" :project="project" :conclusion="conclusion" :selected="selected" @tender="tenderOpen = true" @files="bidderOpen = $event" @bidder="selectBidder" @clear="selected = ''" />
+      <BidResults v-if="phase === 'results'" class="results" :project="project" :bidder="selected" :model-key="modelKey" :search-active="searchActive" @exit-search="dismissSearch++" @changed="load(false)" @refresh="refreshCheck" @clear="selected = ''" @tender="tenderOpen = true" @retry="loadCheck" @files="bidderOpen = $event" />
 
       <template v-if="phase !== 'results'">
       <p class="upload-scope">仅加入已获授权、可查阅的材料副本；未启封的正式投标文件不得上传。</p>
@@ -621,6 +626,7 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
 .crumb a { color: var(--si-ink-3); text-decoration: none; }
 .crumb a:hover { color: var(--si-blue-ink); }
 .crumb svg { color: var(--si-ink-5); }
+.identity { flex:1; min-width:0; }
 .head { display: flex; align-items: center; gap: 16px; margin-top: 8px; }
 h1 { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--si-font-title); color: var(--si-ink-1); }
 .acts { flex: none; display: flex; align-items: center; gap: 8px; }
@@ -676,9 +682,19 @@ h1 { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis
 .result-wait p { margin: 2px 0 0; font: var(--si-font-meta); color: var(--si-ink-3); }
 .results { margin-top: 8px; }
 .bidp.result-shell { padding-block-start: 12px; }
-.result-shell .head { margin-top: 3px; }
-.result-shell .badges { margin-top: 4px; gap: 4px; }
-.result-shell :deep(.si-trip) { margin-block: 4px; }
+.result-shell .head { margin-top:2px; min-height:48px; gap:4px 12px; flex-wrap:wrap; }
+.result-shell h1 { font:var(--si-font-h2); }
+.result-shell .badges { margin-top:2px; gap:2px 5px; }
+.result-shell .badges .si-badge { padding-block:0; }
+.result-shell .head-trip { margin-inline-start:0; }
+.result-shell .acts { gap:4px; }
+.result-shell .acts :deep(.el-button) { margin-inline-start:0; }
+.result-shell :deep(.si-trip) { margin-block:0; }
+#bid-head-metadata:empty { display:none; }
+@media(max-width:680px) {
+  .result-shell .identity { flex-basis:100%; }
+  .result-shell .acts :deep(.el-button) { padding-inline:7px; }
+}
 .page-foot { margin-top: auto; padding-top: 48px; }
 .page-foot .hint { margin: 0; padding-top: 14px; border-top: 1px solid var(--si-hair); }
 

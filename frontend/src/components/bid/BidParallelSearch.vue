@@ -5,8 +5,13 @@ import { bidApi, type BidSearchMatch, type BidSearchResult } from '@/api/bid'
 import { bidResultsKey } from './results'
 import { workdeskKey } from './workdeskKeys'
 
+const props = defineProps<{ dismiss: number }>()
+const emit = defineEmits<{ visible: [value: boolean] }>()
 const ctx = inject(bidResultsKey)!
 const term = ref(''), result = ref<BidSearchResult>(), busy = ref(false), error = ref('')
+const active = computed(() => busy.value || !!error.value || !!result.value)
+watch(active, value => emit('visible', value))
+watch(() => props.dismiss, () => clear(false))
 const input = ref<HTMLInputElement>(), panel = ref<HTMLElement>(), focused = ref<BidSearchMatch>()
 let epoch = 0
 const total = computed(() => result.value?.groups.reduce((n,g) => n + g.total, 0) ?? 0)
@@ -15,8 +20,11 @@ function parts(row: BidSearchMatch) {
   const c = Array.from(row.excerpt)
   return [c.slice(0,row.match_start).join(''), c.slice(row.match_start,row.match_end).join(''), c.slice(row.match_end).join('')]
 }
-function clear() { epoch++; term.value = ''; result.value = undefined; busy.value = false; focused.value = undefined; error.value = '' }
-watch(() => ctx.projectId, clear)
+function clear(refocus = true) {
+  epoch++; term.value = ''; result.value = undefined; busy.value = false; focused.value = undefined; error.value = ''
+  if (refocus) input.value?.focus({preventScroll:true})
+}
+watch(() => ctx.projectId, () => clear(false))
 async function submit() {
   const q = term.value.trim()
   if (!q || busy.value) return
@@ -41,20 +49,23 @@ function keys(e: KeyboardEvent) {
   if (e.key === 'Escape' && workdeskKey(e) && (e.target === document.body || (e.target instanceof Node && panel.value?.contains(e.target)))) clear()
 }
 onMounted(() => window.addEventListener('keydown',keys))
-onBeforeUnmount(() => { epoch++; window.removeEventListener('keydown',keys) })
+onBeforeUnmount(() => { epoch++; emit('visible',false); window.removeEventListener('keydown',keys) })
 </script>
 
 <template>
   <form class="lookup" role="search" aria-label="全项目原件快搜" @submit.prevent="submit">
     <Search :size="15" aria-hidden="true" />
-    <input ref="input" v-model="term" maxlength="60" aria-label="全项目原件关键词" placeholder="搜原件（/）" @keydown.esc.stop.prevent="clear">
+    <input ref="input" v-model="term" maxlength="60" aria-label="全项目原件关键词" placeholder="搜原件（/）" @keydown.esc.stop.prevent="clear()">
     <button type="submit" :disabled="!term.trim() || busy">{{ busy ? '检索中' : '检索' }}</button>
   </form>
   <Teleport to="#bid-original-search-results" defer>
-    <p v-if="error" class="error" role="alert">{{ error }}</p>
+    <section v-if="busy || error" class="hits si-card lookup-feedback" aria-label="原件检索状态">
+      <p v-if="error" class="error" role="alert">{{ error }}</p><p v-else role="status">正在检索原件…</p>
+      <button type="button" class="close" @click="clear()">返回核查</button>
+    </section>
     <section v-if="result" ref="panel" tabindex="-1" class="hits si-card" aria-label="全项目原件检索结果">
       <header><div><h3>原件并行对照</h3><p role="status">本次命中 {{ total }} 次 · 每组最多展示前 5 处</p></div>
-        <button type="button" class="close" aria-label="清空原件检索" @click="clear"><X :size="16" />清空</button>
+        <button type="button" class="close" aria-label="清空原件检索" @click="clear()"><X :size="16" />退出检索</button>
       </header>
       <div class="scroll" role="region" aria-label="招标文件与投标原件并行检索" tabindex="0">
         <div class="groups">
@@ -84,7 +95,8 @@ onBeforeUnmount(() => { epoch++; window.removeEventListener('keydown',keys) })
 .lookup input { min-width:0; width:min(15vw,170px); border:0; background:none; color:var(--si-ink-1); font:var(--si-font-meta); }
 .lookup button,.close { display:inline-flex; align-items:center; gap:4px; padding:3px 6px; border:0; border-radius:var(--si-radius-sm); background:var(--si-zone-l); color:var(--si-blue-ink); font:var(--si-font-meta); cursor:pointer; }
 .lookup button:disabled { color:var(--si-ink-3); cursor:default; }
-.hits { min-width:0; padding:10px 12px; margin-top:8px; } header { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.hits { min-width:0; padding:10px 12px; margin-top:0; }
+.lookup-feedback { display:flex; justify-content:space-between; align-items:center; gap:8px; } header { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 h3,h4 { margin:0; color:var(--si-ink-1); font:var(--si-font-h3); }
 p,small,.hit span { color:var(--si-ink-3); font:var(--si-font-meta); } p { margin:3px 0; }
 .scroll { max-width:100%; overflow:auto; border:1px solid var(--si-hair); border-radius:var(--si-radius-control); margin-top:8px; }
