@@ -327,12 +327,23 @@ def _law_summary(finding, *, include_sent_text=False) -> list[str]:
     return lines
 
 
+def _basis_label(finding) -> str:
+    """有依据栏原话也不等于核实过出处。历史记录保留文字，不认定快照与文字对应。"""
+    evidence = getattr(finding, 'law_verification', None) or {}
+    if any(i['field'] == 'basis' and not i.get('detached') and 'source_uncertain' not in i['flags']
+           for i in evidence.get('items', ())):
+        return '意见引用：'
+    if (not evidence or evidence.get('legacy')) and (finding.law_refs or finding.law_unverified):
+        return '意见原文：'
+    return '依据：'
+
+
 def _problem_lines(finding):
     problem = [_marked(finding.title, finding.marks.get('title', ())),
                _marked(finding.problem, finding.marks.get('problem', ()))]
     if finding.source == 'template':
         problem.insert(0, [('范本对照', False)])
-    for field, label in (('impact', '对我方的影响：'), ('basis', '依据：')):
+    for field, label in (('impact', '对我方的影响：'), ('basis', _basis_label(finding))):
         value = getattr(finding, field)
         if value:
             problem.append([(label, False)] + _marked(value, finding.marks.get(field, ())))

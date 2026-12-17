@@ -152,6 +152,7 @@ def test_r2_r4_merged_sources_survive_delta_and_word(case, login, db_sessionmake
     """同段去重 → 跨段 LAW1 重号 → 与上轮合并。验证真实保存、读取、报告及批注。"""
     from types import SimpleNamespace
     from app.db.models import LawArticle
+    from app.export.report_docx import _law_summary
     from app.laws.citations import snapshot, verify_findings
     from app.review.job import _save_delta
     from app.review.validate import ChunkOutcome, DocNodeView, _merge_duplicates, merge_reviews, validate_output
@@ -166,6 +167,14 @@ def test_r2_r4_merged_sources_survive_delta_and_word(case, login, db_sessionmake
                                   ('第三条', rule), ('第四条', '补查正文不进入导出。'), ('第五条', '其他候选。')))
         sent = [snapshot(law, a) for a in db.scalars(select(LawArticle).where(
             LawArticle.law_id == law.id).order_by(LawArticle.seq))]
+        candidate = SimpleNamespace(law_refs=[sent[0]])
+        verify_findings(db, [candidate])
+        for include_sent_text in (False, True):
+            summary = '\n'.join(_law_summary(candidate, include_sent_text=include_sent_text))
+            assert '仅有参考候选' in summary and f'已发参考候选：《{TITLE}》第一条' in summary
+            assert '依据：' not in summary and '意见引用' not in summary
+            assert ('交付时附清单。' in summary) == include_sent_text
+
         prior = db.scalar(select(Finding).where(Finding.run_id == rid, Finding.seq == 1))
         prior.law_refs, prior.basis = [sent[0]], citation
         verify_findings(db, [prior])
@@ -228,6 +237,7 @@ def test_r2_r4_merged_sources_survive_delta_and_word(case, login, db_sessionmake
         retained, marker, detached = text.partition('来自合并前的另一条意见，当前文字无法对应')
         assert marker and '引文字句相符' in retained and '引文不一致' not in retained
         assert '引用来源待核对' in retained and '已发参考候选' in retained and '意见引用' in retained
+        assert f'意见引用：{citation}' in retained
         assert '引文不一致' in detached and '第五条' in detached
         assert wrong not in text and '补查正文不进入导出' not in text
 
