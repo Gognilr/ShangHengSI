@@ -60,7 +60,21 @@ export interface LawCheck extends LawIdentity {
 export interface LawVerification {
   schema: number; checked_at: string; items: LawCheck[]; local_refs: LawSnapshot[]; sources: string[]; legacy?: boolean
 }
+export type ConditionSpan = readonly [number, number] // Unicode 码点，下标左闭右开
+type ConditionRelation = 'same' | 'different' | 'pending'
+export interface ConditionCheck {
+  evidence_index: number
+  status: ConditionRelation
+  reasons: string[]
+  contract_span: ConditionSpan | null
+  law_span: ConditionSpan | null
+  dimensions: {
+    key: string; relation: ConditionRelation
+    contract_span: ConditionSpan | null; law_span: ConditionSpan | null
+  }[]
+}
 export interface Finding {
+  condition_checks?: ConditionCheck[] | null
   law_refs: LawSnapshot[]
   law_verification?: LawVerification | null
   law_unverified: boolean

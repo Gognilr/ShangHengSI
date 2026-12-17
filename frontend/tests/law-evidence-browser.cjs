@@ -67,10 +67,54 @@ function boundaryCases() {
     { ...common, id: 'old', seq: 5, title: '历史记录', basis: '旧意见描述。', law_verification: null },
   ]
 }
+const timedRule = '供货人应自收到验收通知之日起十日内提交A𠀀清单。'
+const timedContract = timedRule.replace('十日', '十五日')
+const exception = '当事人另有约定的除外。'
+const span = (text, piece) => [Array.from(text.slice(0, text.indexOf(piece))).length,
+  Array.from(text.slice(0, text.indexOf(piece)) + piece).length]
+function conditionCases(granted) {
+  const [base] = run(granted).findings
+  const law = { ...identity, article_no: '第三条', seq: 3, article_id: 103, text: timedRule }
+  const excepted = { ...law, article_no: '第四条', seq: 4, article_id: 104, fingerprint: '4'.repeat(64),
+    text: timedRule + '\n' + exception }
+  const candidate = { ...law, article_no: '第一条', seq: 1, article_id: 101, fingerprint: '1'.repeat(64), text: '候选不作依据。' }
+  const lawItem = (row, index) => ({ ...check, ...row, text: undefined, snapshot_index: index, quote_match: 'equal',
+    opinion_quote: timedRule })
+  const dims = [
+    ['subject', 'same', '供货人', '供货人'], ['matter', 'same', '提交A𠀀清单', '提交A𠀀清单'],
+    ['direction', 'same', '应', '应'], ['start', 'same', '自收到验收通知之日起', '自收到验收通知之日起'],
+    ['deadline', 'different', '十五日内', '十日内'],
+  ].map(([key, relation, contract, law]) => ({ key, relation, contract_span: span(timedContract, contract),
+    law_span: span(timedRule, law) }))
+  // 验收机可使用导出用例保存的真实 API 记录替换此条，路由仍全部隔离。
+  const replay = process.env.LAW_L06_REPLAY && JSON.parse(fs.readFileSync(process.env.LAW_L06_REPLAY, 'utf8'))
+  const review = replay ? { ...replay.timed, id: 'timed', seq: 1, locs: ['F1-P2'] } : {
+    ...base, id: 'timed', seq: 1, title: '核对交付时限', law_unverified: true, quote_excerpt: timedContract,
+    law_refs: [candidate, law], basis: '《' + title + '》第三条：“' + timedRule + '”',
+    law_verification: { schema: 1, checked_at: stamp, sources: ['law'], local_refs: [],
+      items: [{ ...lawItem(candidate, 0), field: 'law_refs', quote_match: 'absent', opinion_quote: undefined,
+        flags: ['candidate_only', 'applicability_unchecked'] }, lawItem(law, 1)] },
+    condition_checks: [{ evidence_index: 1, status: 'different', reasons: ['deadline'], dimensions: dims,
+      contract_span: span(timedContract, timedContract), law_span: span(timedRule, timedRule) }],
+  }
+  return [
+    review,
+    replay ? { ...replay.excepted, id: 'excepted', seq: 2, locs: ['F1-P2'] } : { ...base, id: 'excepted', seq: 2, title: '核对例外约定', law_unverified: false, quote_excerpt: timedContract,
+      law_refs: [excepted], basis: '《' + title + '》第四条：“' + timedRule + '”',
+      law_verification: { schema: 1, checked_at: stamp, items: [lawItem(excepted, 0)], local_refs: [], sources: ['law'] },
+      condition_checks: [{ evidence_index: 0, status: 'pending', reasons: ['exception', 'law_excerpt'],
+        dimensions: [{ key: 'exception', relation: 'pending', law_span: span(excepted.text, exception), contract_span: null }],
+        contract_span: span(timedContract, timedContract), law_span: span(excepted.text, excepted.text) }] },
+    { ...base, id: 'incomplete', seq: 3, title: '核对原句来源', quote_excerpt: null, law_refs: [law],
+      law_verification: { schema: 1, checked_at: stamp, items: [lawItem(law, 0)], local_refs: [], sources: ['law'] },
+      condition_checks: [{ evidence_index: 0, status: 'pending', reasons: ['contract_source'], dimensions: [],
+        contract_span: null, law_span: span(timedRule, timedRule) }] },
+  ]
+}
 async function shot(page, name) {
   if (!process.env.LAW_PROOF_DIR) return
   await page.evaluate(() => document.fonts.ready)
-  await page.screenshot({ path: path.join(process.env.LAW_PROOF_DIR, 'V39-L-05-' + name + '.png'), animations: 'disabled' })
+  await page.screenshot({ path: path.join(process.env.LAW_PROOF_DIR, (name.startsWith('conditions-') ? 'V39-L-06-' : 'V39-L-05-') + name + '.png'), animations: 'disabled' })
 }
 
 test('问题卡与法规库：双向独立、同版精确定位、变化拒绝替换、无权限保留原快照', async () => {
@@ -101,8 +145,9 @@ test('问题卡与法规库：双向独立、同版精确定位、变化拒绝�
         else if (p === '/auth/announcements/next' || p.endsWith('/runs/outbound-block')) json = null
         else if (p === '/tasks/sample') json = task
         else if (p.endsWith('/runs')) json = { items: [task.latest_run] }
-        else if (p === '/runs/round') json = state === 'boundary' ? { ...run(true), findings: boundaryCases() } : run(granted)
-        else if (p.endsWith('/nodes')) json = { text_available: true, items: clauses.map((text, i) => ({
+        else if (p === '/runs/round') json = state === 'boundary' ? { ...run(true), findings: boundaryCases() }
+          : state === 'conditions' ? { ...run(granted), findings: conditionCases(granted) } : run(granted)
+        else if (p.endsWith('/nodes')) json = { text_available: true, items: (state === 'conditions' ? [clauses[0], timedContract, clauses[2]] : clauses).map((text, i) => ({
           loc: 'F1-P' + (i + 1), kind: 'paragraph', part: 'body', ord: i + 1, text, page: 1 })) }
         else if (p.endsWith('/redaction')) json = { summary: {}, items: [], suspects: [] }
         else if (p.endsWith('/chat')) json = { available: true, items: [] }
@@ -224,6 +269,8 @@ test('问题卡与法规库：双向独立、同版精确定位、变化拒绝�
       assert.ok(await conflict.locator('.law-evidence').evaluate(el => el.scrollWidth <= el.clientWidth + 1))
       await conflict.locator('.law-evidence .summary').evaluate(el => el.scrollIntoView({ block: 'start' }))
       await shot(page, 'conflict-' + shell)
+      await shot(page, 'conditions-conflict-' + shell)
+      assert.equal(await conflict.locator('.law-conditions').count(), 0)
       const only = await expand('only')
       assert.match(await only.locator('.summary').innerText(), /仅有参考候选/)
       assert.match(await only.locator('.basis').innerText(), /意见原文：参见 \[LAW1\]/)
@@ -232,6 +279,41 @@ test('问题卡与法规库：双向独立、同版精确定位、变化拒绝�
       await row('old').getByText('旧记录未保存核验信息').waitFor()
       assert.match(await row('old').locator('.basis').innerText(), /意见原文：旧意见描述。/)
       assert.doesNotMatch(await row('old').locator('.body').innerText(), /依据：《|意见引用/)
+      state = 'conditions'
+      // 维护权限不新增法规库定位，仍可比较本人原先已发的条文。
+      granted = shell === 'light'
+      await page.goto(route)
+      await row('timed').waitFor()
+      const timed = await expand('timed')
+      const cardSection = timed.locator('.law-conditions')
+      assert.equal(await cardSection.count(), 1, '明确引用才显示一处条件核对')
+      assert.equal(await timed.locator('.entry').filter({ hasText: '已发参考候选' }).locator('.law-conditions').count(), 0)
+      const summary = cardSection.locator('summary')
+      await summary.getByText('期限表述不同', { exact: true }).waitFor()
+      assert.equal(await cardSection.locator('.condition-body').isVisible(), false)
+      await summary.press('Enter')
+      await cardSection.getByText('合同原句', { exact: true }).waitFor()
+      assert.equal(await cardSection.getByText(timedContract, { exact: true }).count(), 1)
+      assert.equal(await cardSection.getByText(timedRule, { exact: true }).count(), 1)
+      assert.match(await cardSection.locator('.dimensions').innerText(), /A𠀀清单/)
+      assert.match(await cardSection.innerText(), /十五日内[\s\S]*十日内[\s\S]*适用性须人工判断/)
+      assert.doesNotMatch(await cardSection.innerText(), /超期|违法|合规|无风险/)
+      assert.equal(await cardSection.locator('..').getByRole('button', { name: '定位同版条文' }).count(), granted ? 1 : 0)
+      assert.ok(await cardSection.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+      await summary.evaluate(el => el.scrollIntoView({ block: 'start' }))
+      await shot(page, 'conditions-deadline-' + shell)
+      const risk = await expand('excepted')
+      const riskSummary = risk.locator('.law-conditions summary')
+      await riskSummary.getByText('条文或合同含适用前提或例外', { exact: true }).waitFor()
+      await riskSummary.press('Space')
+      await risk.locator('.law-conditions .dimensions').getByText('条文 ' + exception, { exact: true }).waitFor()
+      assert.doesNotMatch(await risk.locator('.law-conditions').innerText(), /期限表述不同|所列文字一致/)
+      await riskSummary.evaluate(el => el.scrollIntoView({ block: 'start' }))
+      await shot(page, 'conditions-exception-' + shell)
+      const incomplete = await expand('incomplete')
+      await incomplete.locator('.law-conditions summary').getByText('合同原句不足，请定位原文', { exact: true }).waitFor()
+      await incomplete.locator('.law-conditions summary').press('Enter')
+      assert.equal(await incomplete.locator('.law-conditions').getByText('合同原句', { exact: true }).count(), 0)
       assert.equal(reads.length, before)
       assert.deepEqual(unexpected, [])
       await page.close()

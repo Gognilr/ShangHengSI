@@ -1,14 +1,16 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, ref } from 'vue'
 import { BookOpen, ChevronDown, CircleAlert, FileSearch, TriangleAlert } from '@lucide/vue'
-import type { LawCheck, LawSnapshot, LawVerification } from '@/api/runs'
+import LawConditions from '@/components/LawConditions.vue'
+import type { ConditionCheck, LawCheck, LawSnapshot, LawVerification } from '@/api/runs'
 import type { LawLocation } from '@/api/laws'
 import { useAuthStore } from '@/stores/auth'
 import { LAW_STATUS } from '@/utils/labels'
 import { formatDate, formatDateTimeMinute } from '@/utils/time'
 
 const LawLibrary = defineAsyncComponent(() => import('@/views/LawLibrary.vue'))
-const props = defineProps<{ evidence: LawVerification; sent: LawSnapshot[]; notice: string }>()
+const props = defineProps<{ evidence: LawVerification; sent: LawSnapshot[]; notice: string;
+  conditions: ConditionCheck[]; contract?: string | null }>()
 const auth = useAuthStore()
 const canRead = computed(() => auth.can('content.laws'))
 const expanded = ref(false)
@@ -83,6 +85,7 @@ function destination(item: LawCheck, row?: LawSnapshot): LawLocation | undefined
       row.article_id !== item.article_id || row.seq !== item.seq) return
   return { lawId: row.law_id, seq: row.seq, expected: { articleId: row.article_id, fingerprint: row.fingerprint } }
 }
+const conditionByIndex = computed(() => new Map(props.conditions.map(check => [check.evidence_index, check])))
 const entries = computed(() => props.evidence.items.map((item, index) => {
   const row = snapshot(item)
   const attention = item.article_match !== 'found' || item.version_match !== 'unique' ||
@@ -95,7 +98,10 @@ const entries = computed(() => props.evidence.items.map((item, index) => {
   const candidate = item.flags.includes('candidate_only')
   const explicit = item.field !== 'law_refs' && !item.flags.includes('source_uncertain')
   const relation = candidate ? '已发参考候选' : explicit ? '意见引用' : '引用来源'
-  return { item, index, rank, title, main, other, row, versions, candidate, relation, location: destination(item, row) }
+  // 只呈现已发且明确属于本条的服务端结果，不在浏览器从候选/补查正文推断。
+  const condition = explicit && !candidate && !item.detached && item.origin === 'sent_ref' &&
+    item.quote_match === 'equal' && rank === 2 && row ? conditionByIndex.value.get(index) : undefined
+  return { item, index, rank, title, main, other, row, versions, candidate, relation, condition, location: destination(item, row) }
 }).sort((a, b) => Number(a.candidate) - Number(b.candidate) || a.rank - b.rank))
 const groups = computed(() => [false, true].map(detached => {
   const rows = entries.value.filter(e => !!e.item.detached === detached)
@@ -158,6 +164,7 @@ async function closeReader() {
           <button v-if="entry.location" type="button" class="locate" @click="locate($event, entry.location)">
             <FileSearch :size="16" :stroke-width="1.75" aria-hidden="true" />定位同版条文
           </button>
+          <LawConditions v-if="entry.condition && entry.row" :result="entry.condition" :contract="contract" :law="entry.row.text" />
         </section>
       </section>
       <p v-if="!canRead" class="muted foot">没有查阅法规原文的权限。</p>

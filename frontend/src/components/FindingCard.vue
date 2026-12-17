@@ -170,7 +170,7 @@ async function copy(text: string) {
       <p v-else class="muted">缺失型问题，没有对应的原文</p>
       <div class="citation"><SiBadge :tone="CITE_TAG[f.cite_status] ?? 'info'" plain :icon="MapPin">文件原文定位 · {{ citeStatusLabel(f.cite_status) }}</SiBadge></div>
       <div v-if="f.basis" class="basis"><BookOpen :size="14" :stroke-width="1.75" /><span>{{ basisLabel }}：<MarkedText :text="f.basis" :marks="f.marks.basis" /></span></div>
-      <LawEvidence v-if="f.law_verification?.items.length" :key="f.id" :evidence="f.law_verification" :sent="f.law_refs ?? []" :notice="lawNotice" />
+      <LawEvidence v-if="f.law_verification?.items.length" :key="f.id" :evidence="f.law_verification" :sent="f.law_refs ?? []" :notice="lawNotice" :conditions="f.condition_checks ?? []" :contract="f.quote_excerpt" />
       <div v-if="legacy && (f.law_refs?.length || f.law_unverified)" class="legacy">
         <SiBadge v-if="f.law_unverified" tone="warn" plain :icon="BookOpen">引用未经法规库核实</SiBadge>
         <span>旧记录未保存核验信息</span>
