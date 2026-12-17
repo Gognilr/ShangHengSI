@@ -400,10 +400,10 @@ def build_run_report(db, run: ReviewRun, user: User) -> tuple[str, bytes]:
             row += (state + ("\n" + _clean(finding.carry_note) if finding.carry_note else ""),)
         rows.append(row)
     if rows and delta:
-        _table(doc, ("序号", "等级", "类别", "位置", "原文", "问题说明", "修改建议", "原文定位", "处理状态与备注", "本轮状态"),
+        _table(doc, ("序号", "等级", "类别", "位置", "原文", "问题说明", "修改建议", "引用状态", "处理状态与备注", "本轮状态"),
                rows, (1, 1, 1.3, 2.6, 4, 5, 4.6, 1.8, 2.6, 2.6))
     elif rows:
-        _table(doc, ("序号", "等级", "类别", "位置", "原文", "问题说明", "修改建议", "原文定位", "处理状态与备注"),
+        _table(doc, ("序号", "等级", "类别", "位置", "原文", "问题说明", "修改建议", "引用状态", "处理状态与备注"),
                rows, (1, 1, 1.5, 3, 4.5, 5.5, 5, 2.2, 3))
     else:
         doc.add_paragraph("本次没有列出问题条目。结果由 AI 生成，仅供参考，请以人工复核为准。")

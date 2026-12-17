@@ -479,3 +479,39 @@ def test_0074_keeps_existing_account_and_task_on_upgrade_and_rollback():
     finally:
         with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
             admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+def test_0080_law_evidence_does_not_backfill_or_overwrite_legacy_refs():
+    """旧快照以及原文定位、法规警告保持独立；回退只移除新列。"""
+    name = "aireview_test_" + uuid.uuid4().hex[:10]
+    with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE "{name}"')
+    url = _url_for(name)
+    cfg = _alembic(url)
+    try:
+        command.upgrade(cfg, "0079")
+        with psycopg.connect(url, autocommit=True) as db:
+            owner = _insert_user(db)
+            task = _insert_task(db, owner)
+            run = db.execute("""
+                INSERT INTO review_runs(task_id,run_no,status,stance,source,main_doc_type,created_by,queued_at)
+                VALUES (%s,1,'queued','sales','outgoing','contract',%s,now()) RETURNING id
+            """, (task, owner)).fetchone()[0]
+            key = db.execute("""
+                INSERT INTO findings(run_id,task_id,seq,title,category,severity,cite_status,problem,law_refs,law_unverified)
+                VALUES (%s,%s,1,'虚构问题','legal','high','verified','核对期限',
+                        '[{"title":"示例条例","article_no":null,"text":"历史段落"}]',true) RETURNING id
+            """, (run, task)).fetchone()[0]
+            read = 'SELECT law_refs,law_unverified,cite_status FROM findings WHERE id=%s'
+            before = db.execute(read, (key,)).fetchone()
+        command.upgrade(cfg, "0080")
+        with psycopg.connect(url, autocommit=True) as db:
+            assert db.execute(read, (key,)).fetchone() == before
+            assert db.execute('SELECT law_verification IS NULL FROM findings WHERE id=%s', (key,)).fetchone() == (True,)
+            db.execute("""UPDATE findings SET law_verification='{"schema":1,"items":[]}' WHERE id=%s""", (key,))
+        command.downgrade(cfg, "0079")
+        with psycopg.connect(url, autocommit=True) as db:
+            assert db.execute(read, (key,)).fetchone() == before
+    finally:
+        with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
