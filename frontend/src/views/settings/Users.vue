@@ -368,20 +368,15 @@ async function submitReset() {
 
 <template>
   <div ref="pageRef" class="settings-page users-page">
-    <header class="head-row">
-      <div>
-        <h2>账号</h2>
-        <p class="lede">管理人员账号与组织归属。管理员也看不到他人的任务内容。</p>
-      </div>
-      <el-button v-if="activeTab === 'people'" type="primary" :disabled="loading || !!error || !canAssign" @click="openCreate">
-        <template #icon><Plus :size="16" :stroke-width="1.75" /></template>新增账号
-      </el-button>
-    </header>
 
     <div v-if="error" class="load-error">
       <SiNotice type="error" :title="error"><template #actions><el-button size="small" @click="load">重新加载</el-button></template></SiNotice>
     </div>
 
+    <div class="account-toolbar" :class="{ 'new-account': activeTab === 'people' }">
+      <el-button v-if="activeTab === 'people'" type="primary" class="account-create" :disabled="loading || !!error || !canAssign" @click="openCreate">
+        <template #icon><Plus :size="16" :stroke-width="1.75" /></template>新增账号
+      </el-button>
     <el-tabs v-model="activeTab" class="account-tabs">
       <el-tab-pane label="人员账号" name="people">
         <div v-if="!loaded" class="skel si-wait" aria-busy="true" aria-label="正在读取账号"><i v-for="n in 4" :key="n" /></div>
@@ -486,6 +481,7 @@ async function submitReset() {
         <AccountDirectory v-else :companies="companies" :refresh="load" v-show="!error" @filter="viewMembers" />
       </el-tab-pane>
     </el-tabs>
+    </div>
 
     <el-drawer v-model="drawerOpen" :title="drawerTitle" size="min(560px, 100vw)" append-to-body destroy-on-close
       class="account-drawer" :close-on-click-modal="false" :show-close="!submitting" :close-on-press-escape="!submitting" @closed="onDrawerClosed">
@@ -638,9 +634,10 @@ async function submitReset() {
   --columns: minmax(0, 1.2fr) minmax(0, 1.35fr) minmax(0, .85fr) minmax(106px, .8fr) max-content minmax(112px, max-content);
   min-width: 0;
 }
-.head-row { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 12px 16px; margin-bottom: 6px; }
-.head-row h2 { margin: 0; font: var(--si-font-h2); }
-.lede { margin: 4px 0 0; color: var(--si-ink-3); font: var(--si-font-body); }
+.account-toolbar { display: grid; }
+.account-toolbar > * { grid-area: 1 / 1; }
+.account-create { justify-self: end; align-self: start; z-index: 1; }
+.new-account .account-tabs :deep(.el-tabs__nav-wrap) { margin-inline-end: 124px; }
 .account-tabs { min-width: 0; }
 .account-tabs :deep(.el-tabs__item) { font: var(--si-font-label); }
 .account-tabs :deep(.el-tabs__item.is-active) { color: var(--si-blue-ink); font-weight: 600; }

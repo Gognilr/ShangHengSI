@@ -50,7 +50,7 @@ async function acknowledge() {
              align-center append-to-body :close-on-click-modal="false" @update:model-value="!$event && acknowledge()">
     <ReleaseHighlights :note="note" />
     <template #footer>
-      <div class="announcement-footer"><span>可在「设置 → 个人 → 版本更新」回看</span><el-button type="primary" @click="acknowledge">知道了</el-button></div>
+      <div class="announcement-footer"><span>可在「设置 → 版本更新」回看</span><el-button type="primary" @click="acknowledge">知道了</el-button></div>
     </template>
   </el-dialog>
 </template>

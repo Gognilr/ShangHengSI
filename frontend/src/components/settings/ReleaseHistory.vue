@@ -21,12 +21,14 @@ watch(() => [auth.user?.id, auth.version, retry.value] as const, async ([owner, 
 </script>
 
 <template>
-  <SettingSection title="版本更新" :description="auth.version ? '当前服务器版本：' + auth.version : '公司服务器的版本更新记录'">
+  <SettingSection title="版本更新">
+    <template v-if="auth.version" #actions><span class="current-label">当前服务器版本 · V{{ auth.version }}</span></template>
     <p v-if="state === 'loading'" role="status">正在读取更新说明…</p>
     <div v-else-if="state === 'error'" role="status">暂时无法读取更新说明。<el-button link type="primary" @click="retry++">重试</el-button></div>
     <p v-else-if="!items.length">此服务器版本暂未提供更新说明。</p>
-    <details v-for="entry in items" :key="entry.version">
-      <summary><span class="num">V{{ entry.version }}</span> · {{ entry.title }}</summary>
+    <details v-for="entry in items" :key="entry.version" :open="entry.version === auth.version">
+      <summary><span class="num">V{{ entry.version }}</span><span>{{ entry.title }}</span>
+        <small v-if="entry.version === auth.version">当前版本</small></summary>
       <ReleaseHighlights :note="entry" />
     </details>
   </SettingSection>
@@ -34,7 +36,11 @@ watch(() => [auth.user?.id, auth.version, retry.value] as const, async ([owner, 
 
 <style scoped>
 p { margin: 0; color: var(--si-ink-3); }
-details { max-width: 720px; }
-summary { cursor: pointer; padding: 8px 0; color: var(--si-ink-1); font: var(--si-font-body); }
-details[open] summary { margin-bottom: 12px; }
+details { padding: 10px 12px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); min-width: 0; }
+details[open] { background: var(--si-surface-2); }
+summary { cursor: pointer; color: var(--si-ink-1); font: var(--si-font-body); overflow-wrap: anywhere; }
+summary > span, summary > small { margin-inline-start: 8px; }
+summary .num { color: var(--si-blue-ink); font-weight: 600; white-space: nowrap; }
+details[open] summary { margin-bottom: 10px; }
+.current-label, small { padding: 3px 7px; border-radius: var(--si-radius-badge); background: var(--si-blue-tint); color: var(--si-blue-ink); font: var(--si-font-meta); }
 </style>

@@ -44,7 +44,6 @@ onMounted(() => run(() => bidApi.adminCategories()))
 
 <template>
   <div class="settings-page cat-page">
-    <header class="head"><h2>标书分类</h2><p class="aux">新建标书初审项目时必选一个分类，全公司统一。计数是分类下的项目数；停用的分类不能再选，已使用它的项目保留；已有项目使用的分类不能删除。</p></header>
     <SiNotice v-if="error" :title="error" type="error" :closable="false" class="gap" />
     <div v-loading="loading" class="ctree">
       <div class="card tr2" role="listbox" aria-label="标书分类">
@@ -67,8 +66,6 @@ onMounted(() => run(() => bidApi.adminCategories()))
 </template>
 
 <style scoped>
-.head { margin-bottom: 16px; }
-.head h2 { margin: 0; font: var(--si-font-h3); color: var(--si-ink-1); }
 .aux { margin: 4px 0 0; font: var(--si-font-meta); color: var(--si-ink-3); }
 .card { background: var(--si-surface-1); border: 1px solid var(--si-hair); border-radius: var(--si-radius-card); box-shadow: var(--si-shadow-1); }
 .ctree { display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 16px; align-items: start; }

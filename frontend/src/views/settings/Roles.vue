@@ -244,12 +244,11 @@ async function remove(row: RoleRow) {
 
 <template>
   <div class="settings-page roles-page">
-    <div class="head-row">
-      <div><h2>角色</h2><p class="aux">勾选每个角色能用的功能。改动过的格子高亮，保存后生效。任何角色都不能查看他人的审核与会话内容。</p></div>
-      <el-button type="primary" @click="openCreate"><template #icon><Plus :size="16" :stroke-width="1.75" /></template>新建角色</el-button>
-    </div>
     <SiNotice v-if="error" type="error" :closable="false" :title="error" class="gap" />
-    <div v-if="!loaded" class="skel si-wait" aria-busy="true" />
+    <template v-if="!loaded">
+      <el-button type="primary" class="role-create" @click="openCreate"><template #icon><Plus :size="16" :stroke-width="1.75" /></template>新建角色</el-button>
+      <div class="skel si-wait" aria-busy="true" />
+    </template>
     <div v-else v-loading="loading" class="card mx-wrap">
       <div class="filter-bar" role="group" aria-label="筛选对比角色">
         <span class="filter-label">显示角色（{{ visibleRoles.length }}/{{ roles.length }}）：</span>
@@ -266,6 +265,7 @@ async function remove(row: RoleRow) {
           <span v-if="roleChanges(r)" class="chg-dot" :title="`${roleChanges(r)} 处未保存改动`" />
         </button>
         <el-button v-if="filtering" text size="small" class="show-all" @click="showAllRoles">全部显示</el-button>
+        <el-button type="primary" class="role-create" @click="openCreate"><template #icon><Plus :size="16" :stroke-width="1.75" /></template>新建角色</el-button>
       </div>
       <div class="mx-scroll" role="region" aria-label="功能与角色权限矩阵" tabindex="0">
         <table class="matrix">
@@ -314,8 +314,8 @@ async function remove(row: RoleRow) {
 /* 窄窗由矩阵承接横向滚动，不扩大整个设置页。 */
 :global(body:has(.roles-page)) { min-width: 0; overflow: hidden; }
 .roles-page { display: flex; flex-direction: column; min-height: 0; height: 100%; }
-.head-row { flex: none; display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
-.head-row h2 { margin: 0; font: var(--si-font-h3); color: var(--si-ink-1); }
+.roles-page > .role-create { align-self: end; margin-bottom: 10px; }
+.filter-bar .role-create { margin-inline-start: auto; }
 .aux { margin: 4px 0 0; font: var(--si-font-meta); color: var(--si-ink-3); }
 .card { background: var(--si-surface-1); border: 1px solid var(--si-hair); border-radius: var(--si-radius-card); box-shadow: var(--si-shadow-1); }
 .mx-wrap { display: flex; flex-direction: column; min-height: 0; overflow: clip; }

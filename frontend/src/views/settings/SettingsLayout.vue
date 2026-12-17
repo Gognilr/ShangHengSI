@@ -4,7 +4,7 @@ import { settingSectionsKey, type SettingAnchor } from '@/utils/settingSections'
 import { useFx } from '@/utils/motion'
 import { useRoute } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
-import { Activity, Cpu, Database, EyeOff, FileStack, LibraryBig, List, ListChecks, ReceiptText, Scale, ShieldCheck, Tags, UserRound, Users } from '@lucide/vue'
+import { Activity, ClockFading, Cpu, Database, EyeOff, FileStack, LibraryBig, List, ListChecks, ReceiptText, Scale, ShieldCheck, Tags, UserRound, Users } from '@lucide/vue'
 import { SETTING_TABS } from '@/utils/permissions'
 
 // 设置页导航与路由一一对应，分页按权限点显示，路由守卫再校验（V31-U5F-07）。
@@ -13,6 +13,7 @@ const ICONS = { personal: UserRound, users: Users, roles: ShieldCheck, model: Cp
 const tabs = computed(() => SETTING_TABS.filter(t => auth.can(...t.perms)).map(t => ({ ...t, icon: ICONS[t.name] ?? List })))
 // 导航分两组：个人、管理（澄明 8.9）；没有可见项的组不显示
 const GROUPS = [{ label: '个人', names: ['personal'] }, { label: '管理', names: ['users', 'roles', 'model', 'requirements', 'laws', 'templates', 'knowledge', 'bid-categories', 'redaction', 'data', 'invoice-oa', 'ops'] }]
+const release = computed(() => tabs.value.find(t => t.name === 'release-notes'))
 const groups = computed(() => GROUPS.map(g => ({ label: g.label, items: g.names.flatMap(n => tabs.value.filter(t => t.name === n)) })).filter(g => g.items.length))
 
 const anchors = ref<SettingAnchor[]>([]), activeSection = ref(''), root = ref<HTMLElement>(), fx = useFx()
@@ -25,7 +26,16 @@ function observe() {
   }, { root: root.value, rootMargin: '-64px 0px -55% 0px', threshold: 0 })
   anchors.value.forEach(a => observer!.observe(a.element))
 }
-provide(settingSectionsKey, { add(section) { anchors.value.push(section); observe() }, remove(id) { anchors.value = anchors.value.filter(a => a.id !== id); observe() } })
+provide(settingSectionsKey, {
+  add(section) {
+    anchors.value.push(section)
+    // 条件分节可能晚于后续内容挂载，定位栏仍按页面真实阅读顺序排列。
+    anchors.value.sort((a, b) => a.element === b.element ? 0
+      : a.element.compareDocumentPosition(b.element) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1)
+    observe()
+  },
+  remove(id) { anchors.value = anchors.value.filter(a => a.id !== id); observe() },
+})
 function jump(section: SettingAnchor) { activeSection.value = section.id; section.element.scrollIntoView({ behavior: fx.value === 'off' ? 'instant' : 'smooth', block: 'start' }) }
 onMounted(observe)
 onBeforeUnmount(() => observer?.disconnect())
@@ -40,8 +50,8 @@ const activeTab = computed(() => {
 
 <template>
   <!-- 设置区不是卡片：左列导航、一条细线、右列内容，只有右列滚动（V321Q-48，V34-A-06） -->
-  <div class="page settings">
-    <header class="head"><h1 class="entry-title">设置</h1><p class="entry-lede">个人外观与账号，以及管理员负责的账号、模型、审核要求和数据。</p></header>
+  <div class="page settings" :class="{ 'settings-compact': activeTab === 'ops' || activeTab === 'release-notes' }">
+    <header class="head"><h1 class="entry-title">设置</h1></header>
     <div class="shell">
       <nav class="settings-nav" aria-label="设置导航">
         <template v-for="g in groups" :key="g.label">
@@ -50,6 +60,10 @@ const activeTab = computed(() => {
             <component :is="t.icon" :size="16" :stroke-width="1.75" /><span>{{ t.label }}</span>
           </router-link>
         </template>
+        <router-link v-if="release" :to="`/settings/${release.name}`" class="nav-item release-tab"
+          :class="{ selected: activeTab === release.name }" :aria-current="activeTab === release.name ? 'page' : undefined">
+          <ClockFading :size="16" :stroke-width="1.75" aria-hidden="true" /><span>{{ release.label }}</span>
+        </router-link>
       </nav>
       <div ref="root" class="settings-content">
         <nav v-if="anchors.length >= 4" class="section-nav" aria-label="本页分节"><el-button v-for="section in anchors" :key="section.id" text :type="activeSection === section.id ? 'primary' : 'default'" :aria-current="activeSection === section.id ? 'location' : undefined" @click="jump(section)">{{ section.title }}</el-button></nav>
@@ -63,7 +77,10 @@ const activeTab = computed(() => {
 
 <style scoped>
 .settings { max-width: 1200px; height: 100%; box-sizing: border-box; display: flex; flex-direction: column; padding-top: 32px; padding-bottom: 24px; }
-.settings .entry-lede { margin-bottom: 20px; }
+.settings .head { margin-bottom: 12px; }
+.release-tab { position: relative; margin-top: 12px; }
+.release-tab::before { position: absolute; inset: -7px 0 auto; border-top: 1px solid var(--si-hair); content: ''; }
+:global(body:has(.settings-compact)) { min-width: 0; }
 .shell { flex: 1; min-height: 0; display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 24px; }
 .settings-nav { min-height: 0; display: flex; flex-direction: column; gap: 2px; max-height: 100%; padding: 12px; overflow-y: auto; box-sizing: border-box; background: var(--si-surface-1); border: 1px solid var(--si-hair); border-radius: var(--si-radius-card); box-shadow: var(--si-shadow-1); }
 .nav-group { flex: none; margin: 14px 0 4px; padding: 0 10px; font: var(--si-font-overline); color: var(--si-ink-3); }
@@ -85,4 +102,11 @@ const activeTab = computed(() => {
 .section-nav { position: sticky; top: 0; z-index: 5; display: flex; overflow-x: auto; margin-bottom: 12px; padding: 6px 8px; background: var(--si-surface-1); border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); box-shadow: var(--si-shadow-1); }
 .section-nav :deep(.el-button) { flex: none; margin: 0; }
 @media (max-width: 1279px) { .shell { grid-template-columns: 200px minmax(0, 1fr); gap: 16px; } }
+@media (max-width: 680px) {
+  .settings-compact { padding-inline: 12px; }
+  .settings-compact .shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); gap: 10px; }
+  .settings-compact .settings-nav { flex-direction: row; overflow: auto; padding: 6px; }
+  .settings-compact .nav-group, .settings-compact .release-tab::before { display: none; }
+  .settings-compact .release-tab { margin-top: 0; }
+}
 </style>

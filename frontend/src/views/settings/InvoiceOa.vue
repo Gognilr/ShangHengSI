@@ -784,9 +784,7 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
 </script>
 
 <template>
-  <div ref="root" class="oa">
-    <h1 class="entry-title">发票与 OA</h1>
-    <p class="entry-lede">支持配置多台 OA 服务器、多家公司及同公司新旧报销流程，选单核验后按流程开启同步。</p>
+  <div ref="root" class="oa" role="region" aria-label="发票与 OA">
     <SiCardSkeleton v-if="loading" :count="2" />
     <SiNotice v-else-if="loadError" type="error" title="未能读取配置" :description="loadError">
       <template #actions><el-button @click="load">重新读取</el-button></template>
@@ -1164,7 +1162,6 @@ const rows = computed(() => stages.map(s => ({ ...s, result: diagnosis.value?.st
 
 <style scoped>
 .sync-panel { margin-top: 4px; }
-.oa .entry-lede { margin-bottom: 12px; }
 .oa :deep(.setting-section) { padding: 16px 20px; }
 .oa :deep(.setting-section > .grid) { gap: 12px; }
 .oa { color: var(--si-ink-1); container-type: inline-size; }

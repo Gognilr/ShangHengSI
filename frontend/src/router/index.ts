@@ -76,6 +76,7 @@ export const router = createRouter({
             { path: 'invoice-oa', name: 'settings-invoice-oa', component: () => import('@/views/settings/InvoiceOa.vue') },
             { path: 'ops', name: 'settings-ops', component: () => import('@/views/settings/Ops.vue'), meta: { perms: ['sys.ops', 'sys.data'] } },
             { path: 'data', name: 'settings-data', component: () => import('@/views/settings/Data.vue') },
+            { path: 'release-notes', name: 'settings-release-notes', component: () => import('@/components/settings/ReleaseHistory.vue') },
           ],
         },
         // 未知地址在主框架内显示“页面不存在”（V33-B-03）；未登录时守卫先送去登录页

@@ -10,6 +10,7 @@ import DesktopPublication from '@/components/ops/DesktopPublication.vue'
 import SendAnnouncement from '@/components/ops/SendAnnouncement.vue'
 import SystemStatus from '@/components/settings/SystemStatus.vue'
 import SettingSection from '@/components/SettingSection.vue'
+import OpsModelRows from '@/components/ops/OpsModelRows.vue'
 import SiBadge from '@/components/ui/SiBadge.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
 
@@ -46,8 +47,6 @@ function serviceLabel(s: OpsStatus['services'][number]) {
   if (s.evidence==='NO_EXECUTOR' || s.evidence==='NO_RECENT_EVIDENCE') return '未取得运行状态'
   return Object.hasOwn(evidence,s.evidence) && Object.hasOwn(states,s.state) ? states[s.state] : '状态未知'
 }
-const checks: Record<string,string> = {sha256_verified:'SHA-256 已校验',package_verified:'安装包已校验',container_verified:'容器已校验',manifest_only:'仅核对清单',unavailable:'未取得校验结果'}
-const modelStates: Record<string,string> = {enabled:'配置已启用',disabled:'配置未启用',unavailable:'不可用'}
 const values = computed(() => { const s=status.value; if (!s) return []; return [
   ['应用版本',s.version || EMPTY],['应用运行时间',duration(s.uptime_seconds)],['等待队列',measure(s.queue?.queued,' 项')],['执行中',measure(s.queue?.running,' 项')],
   ['应用进程 CPU（单核 = 100%）',measured(s.process?.cpu_percent) ? measure(s.process.cpu_percent,'%') : '待采样'],['累计 CPU 时间',measure(s.process?.cpu_seconds,' 秒')],['应用进程常驻内存',bytes(s.process?.rss_bytes)],
@@ -100,6 +99,10 @@ const serviceInventory = computed(() => Object.keys(SERVICE_LABELS).map(id => ({
   app: status.value?.services.find(r => r.id === id),
 })))
 const modelGroup = (id: string) => id === 'transcriber' || id === 'translator'
+const inventories = computed(() => [
+  { label: '独立模型服务', entries: serviceInventory.value.filter(row => modelGroup(row.id)) },
+  { label: '基础服务', entries: serviceInventory.value.filter(row => !modelGroup(row.id)) },
+])
 function modelMembers(id: string) {
   return (status.value?.models ?? []).filter(m => id === 'transcriber'
     ? m.id === 'asr' || m.id.startsWith('asr-')
@@ -379,31 +382,62 @@ onBeforeUnmount(()=>{ ++epoch; releaseReset(); discard() })
         <div><dt>宿主磁盘（可用 / 总量）</dt><dd>{{ bytes(status.host.disk_free_bytes) }} / {{ bytes(status.host.disk_total_bytes) }}</dd></div>
       </dl>
     </SettingSection>
-    <SettingSection v-if="status || pendingId" title="服务与本地模型" description="每项服务只列一次。仅按宿主实际状态提供维护操作，执行前须再次确认。" stacked>
+    <SettingSection v-if="status || pendingId" title="服务与本地模型" stacked>
+      <template v-if="status" #actions><el-button size="small" :loading="loading" @click="refresh">刷新状态</el-button></template>
       <template v-if="status">
-        <ul class="rows host-services">
-          <li v-for="{id,host,app} in serviceInventory" :key="id">
-            <div class="host-name">
-              <b>{{ displayTarget(id) }}</b>
-              <span v-if="host">{{ hostStates[host.state] ?? '状态未知' }}<template v-if="host.state==='running'"> · {{ healthLabels[host.health ?? 'unknown'] ?? '健康状态未知' }}</template>（宿主）</span>
-              <span v-if="app">{{ serviceLabel(app) }} · {{ evidence[app.evidence] ?? '无可验证证据' }}（应用观测）</span>
-              <span v-if="(!host || !allowed(host).length) && modelGroup(id)">{{ unavailableReason(id,host) }}</span>
-              <details v-if="modelMembers(id).length"><summary>模型配置与校验（{{ modelMembers(id).length }}）</summary>
-                <p v-for="m in modelMembers(id)" :key="m.id">{{ m.purpose }} · {{ m.version }} · {{ modelStates[m.status] ?? '状态未知' }} · {{ checks[m.verification] ?? '未取得校验' }}</p>
-              </details>
+        <div class="service-overview">
+          <SiBadge :tone="hostOn ? 'ok' : 'warn'" dot>{{ hostOn ? '已接通宿主执行器' : '未接通宿主执行器 · 仅显示应用观测' }}</SiBadge>
+          <span class="muted">采样 {{ formatDateTime(status.observed_at) }}（北京时间）</span>
+        </div>
+        <div class="service-inventory">
+          <section v-for="group in inventories" :key="group.label" class="service-group" :aria-label="group.label">
+            <div class="service-grid service-columns" aria-hidden="true">
+              <strong>{{ group.label }}</strong><span>宿主状态</span><span>应用观测</span><span>维护</span>
             </div>
-            <div v-if="host" class="ctrls">
-              <el-button v-if="status.diagnostics?.state==='available' && ['running','stopped'].includes(host.state)" size="small" :disabled="logPending" :aria-label="'查看'+displayTarget(id)+'日志摘要'" @click="readLogs(id)">日志摘要</el-button>
-              <el-button v-for="a in allowed(host)" :key="a" size="small" :disabled="guarded() || confirmOpen || serviceConfirm" :aria-label="displayAction(a)+displayTarget(id)" @click="preflight(host,a)">{{ displayAction(a) }}</el-button>
-            </div>
-          </li>
-        </ul>
-        <details v-if="embedded.length"><summary>进程内模型（{{ embedded.length }}）</summary>
-          <p>实体识别、向量检索和 OCR 使用共享进程，没有单模型启停开关。不要为停止一个模型而停止整个后台服务。</p>
-          <ul class="rows"><li v-for="m in embedded" :key="m.id"><b>{{ m.purpose || m.id }}</b><span>{{ m.version }} · {{ modelStates[m.status] ?? '状态未知' }} · {{ checks[m.verification] ?? '未取得校验' }}</span></li></ul>
-        </details>
+            <h3 class="compact-group-title">{{ group.label }}</h3>
+            <ul class="service-rows">
+              <li v-for="{id,host,app} in group.entries" :key="id" class="service-row">
+                <div class="service-grid">
+                  <b class="service-name">{{ displayTarget(id) }}</b>
+                  <div class="service-field">
+                    <span class="compact-label">宿主状态</span>
+                    <SiBadge :tone="hostOn && host?.state === 'running' ? 'ok' : 'neutral'" dot>
+                      {{ hostOn && host ? hostStates[host.state] ?? '状态未知' : '未取得' }}
+                    </SiBadge>
+                    <small v-if="hostOn && host?.state === 'running'">{{ healthLabels[host.health ?? 'unknown'] ?? '健康状态未知' }}</small>
+                  </div>
+                  <div class="service-field">
+                    <span class="compact-label">应用观测</span>
+                    <span>{{ app ? serviceLabel(app) : '未取得' }}</span>
+                    <small v-if="app && app.evidence !== 'NO_EXECUTOR'">{{ evidence[app.evidence] ?? '无可验证证据' }}</small>
+                  </div>
+                  <div class="service-maint">
+                    <span class="compact-label">维护</span>
+                    <div v-if="hostOn && host" class="ctrls">
+                      <el-button v-if="status.diagnostics?.state==='available' && ['running','stopped'].includes(host.state)" size="small" :disabled="logPending" :aria-label="'查看'+displayTarget(id)+'日志摘要'" @click="readLogs(id)">日志摘要</el-button>
+                      <el-button v-for="a in allowed(host)" :key="a" size="small" :disabled="guarded() || confirmOpen || serviceConfirm" :aria-label="displayAction(a)+displayTarget(id)" @click="preflight(host,a)">{{ displayAction(a) }}</el-button>
+                    </div>
+                    <small v-if="id === 'db'">只读</small>
+                    <small v-else-if="hostOn && (!host || !allowed(host).length)">{{ unavailableReason(id,host) }}</small>
+                    <span v-else-if="!hostOn" aria-hidden="true">—</span>
+                  </div>
+                </div>
+                <details v-if="modelMembers(id).length" class="service-models">
+                  <summary>模型配置与校验（{{ modelMembers(id).length }} 项）</summary>
+                  <OpsModelRows :models="modelMembers(id)" />
+                </details>
+              </li>
+              <li v-if="group.label === '独立模型服务' && embedded.length" class="service-row embedded-models">
+                <details class="service-models">
+                  <summary>进程内模型（{{ embedded.length }} 项） · 仅查看配置与校验</summary>
+                  <p class="muted">实体识别、向量检索和 OCR 共用进程，不能逐个启停。</p>
+                  <OpsModelRows :models="embedded" />
+                </details>
+              </li>
+            </ul>
+          </section>
+        </div>
         <p v-if="!status.models_available" class="muted">未取得本地模型配置与校验证据。</p>
-        <p v-if="!hostOn" class="muted">只有独立部署的语音转写、本地翻译服务可启停。日志摘要未接入；服务端接通受控执行器后刷新本页。</p>
         <SiNotice v-if="log" type="info" :closable="false" :title="displayTarget(log.target_id)+' · 脱敏日志摘要'" :description="'采样 '+log.sampled_lines+' 行：错误 '+log.errors+'，警告 '+log.warnings+'，其他 '+log.other+'。'+(log.truncated?'已按采样上限截断。':'')+'不返回日志原文。'" />
         <SiNotice v-if="logError" type="warning" :closable="false" :title="logError" />
       </template>
@@ -504,6 +538,9 @@ onBeforeUnmount(()=>{ ++epoch; releaseReset(); discard() })
     </el-dialog>
     <el-dialog v-model="serviceConfirm" title="确认受控维护" width="min(480px, 94vw)" :close-on-click-modal="false" :destroy-on-close="true" @closed="clearClosedPlan">
       <template v-if="servicePlan">
+        <p v-if="modelGroup(servicePlan.target_id)" class="warn-text">
+          本次维护影响整个{{ displayTarget(servicePlan.target_id) }}服务<template v-if="modelMembers(servicePlan.target_id).length">及其 {{ modelMembers(servicePlan.target_id).length }} 个模型组件</template>，不是对某一个组件的操作。
+        </p>
         <p>将{{ displayAction(servicePlan.action) }}{{ displayTarget(servicePlan.target_id) }}。执行前公司服务器会再次核对权限、服务状态及在途任务；繁忙时不强制执行。</p>
         <p v-if="servicePlan.disconnect_expected || ['app','web'].includes(servicePlan.target_id)" class="warn-text">网页或桌面端可能短暂断线。恢复后会查询同一个维护任务，不会自动再发一次指令。</p>
         <p v-else-if="servicePlan.action==='stop'" class="warn-text">停止后，该服务暂时无法处理新任务，直至管理员重新启动。</p>
@@ -557,7 +594,29 @@ fieldset {min-width:0;padding:0;margin:8px 0 16px;border:0}.check-row>div {flex:
 .package-meta {min-width:12em;flex:1}.package-meta span {color:var(--si-ink-3);font:var(--si-font-caption)}
 .release-announcement {white-space:pre-line;overflow-wrap:anywhere}.preflight {margin:20px 0}details {margin:8px 0}summary {cursor:pointer;color:var(--si-brand)}
 .handoff {padding-inline-start:1.5em}.handoff li {margin:8px 0}.package-meta code {overflow-wrap:anywhere}
-.host-name {display:grid;gap:3px;flex:1;min-width:11em}.host-name span {font:var(--si-font-caption);color:var(--si-ink-3)}
+.service-overview { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
+.service-overview .muted { font: var(--si-font-meta); }
+.service-inventory { display: grid; gap: 12px; container-type: inline-size; }
+.service-group { border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); overflow: hidden; min-width: 0; }
+.service-grid { display: grid; grid-template-columns: minmax(8em, 1fr) minmax(7em, .9fr) minmax(7em, 1.1fr) minmax(9em, 1.35fr); align-items: start; gap: 8px 12px; }
+.service-columns { padding: 9px 12px; background: var(--si-card-2); color: var(--si-ink-2); font: var(--si-font-meta); }
+.service-columns strong, .service-name { color: var(--si-ink-1); font: var(--si-font-label); }
+.service-rows { margin: 0; padding: 0; list-style: none; }
+.service-row { padding: 10px 12px; border-top: 1px solid var(--si-hair-faint); }
+.service-field, .service-maint { display: grid; justify-items: start; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
+.service-field small, .service-maint small { color: var(--si-ink-3); font: var(--si-font-meta); }
+.service-maint :deep(.el-button) { margin: 0; }
+.service-models { margin: 8px 0 0; padding: 6px 8px; border-radius: var(--si-radius-control); background: var(--si-surface-2); }
+.service-models > summary { font: var(--si-font-meta); }
+.embedded-models .service-models { margin: 0; }
+.compact-label, .ops .compact-group-title { display: none; }
+@container (max-width: 620px) {
+  .service-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px 10px; }
+  .service-columns { display: none; }
+  .ops .compact-group-title { display: block; margin: 0; padding: 8px 12px; background: var(--si-card-2); }
+  .service-name, .service-maint { grid-column: 1 / -1; }
+  .compact-label { display: block; font: var(--si-font-meta); color: var(--si-ink-3); }
+}
 .ctrls {display:flex;align-items:center;flex-wrap:wrap;gap:6px}.receipt {padding:12px;margin-top:12px;background:var(--si-card-2);border:1px solid var(--si-hair);border-radius:var(--si-radius-md)}
 .warn-text {color:var(--si-warn-ink)}.job-history h3 {display:inline-block;margin-right:12px}
 .check-row p {margin:2px 0}.sr-only {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
