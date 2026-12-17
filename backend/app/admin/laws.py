@@ -58,6 +58,8 @@ def import_dict(row, *, detail=False):
     if detail:
         fields.append('diff')
     result = {k: getattr(row, k) for k in fields}
+    if detail and row.kind == 'sync' and row.diff:
+        result['diff'] = {k: v for k, v in row.diff.items() if k != '_remaining'}
     # 历史预览也可统计。列表只附数量，不下发差异明细或暂存条文。
     if row.kind == 'sync' and row.diff:
         matched = row.diff.get('fulltext')

@@ -284,3 +284,39 @@ def test_sync_backfills_existing_catalog_fairly_and_only_on_approval(db_sessionm
         assert '双方应按期供货。' in stored.text
         sync.run(db)
         assert attempted == [item(n)['bbbs'] for n in (20, 10, 20)]
+
+
+def test_continuous_sync_one_preview(db_sessionmaker, monkeypatch):
+    from app.lawsync import client, sync, job
+    from app.laws import imports
+    monkeypatch.setattr(sync, '_FULLTEXT_LIMIT', 1)
+    rows = [item(1), item(2), item(3)]
+    monkeypatch.setattr(client, 'list_page', lambda *args: dict(rows=rows, total=3))
+    attempted = []
+    def urls(ids):
+        attempted.extend(ids)
+        if ids == [item(2)['bbbs']]:
+            raise client.SyncError('NETWORK')
+        return ['https://flkoss.obs-bj2.cucloud.cn/prod/example']
+    monkeypatch.setattr(client, 'download_urls', urls)
+    monkeypatch.setattr(client, 'download_file', lambda url: document())
+    with db_sessionmaker() as db:
+        set_setting(db, 'lawsync.enabled', True, None)
+        queued = job.enqueue(db)
+        db.commit()
+        for i in range(3):
+            queued.status = 'running'
+            db.commit()
+            job.handle_sync(db, queued.payload)
+            queued.status = 'done'
+            db.commit()
+            rec = db.scalars(select(LawImport)).one()
+            assert db.scalar(select(func.count()).select_from(Law)) == 0
+            if i < 2:
+                assert rec.status == 'parsing'
+                queued = db.scalars(select(Job).where(Job.status == 'queued')).one()
+        assert rec.status == 'pending' and len(rec.diff['fulltext_failed']) == 1
+        assert attempted == [item(n)['bbbs'] for n in (3, 2, 1)]
+        imports.apply(db, rec.id, None)
+        db.commit()
+        assert db.scalar(select(func.count(func.distinct(LawArticle.law_id)))) == 2
