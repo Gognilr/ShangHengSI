@@ -156,9 +156,18 @@ def run(db, *, continuous=False, continuation=None, enabled=True):
         record.diff=diff
         record.status='pending'
         now=utcnow().isoformat()
+        outcome = dict(ok=True, at=now)
+        # 空检查不制造待确认项，否则下一次定时更新会一直被阻塞。
+        if continuous and not (record.added or record.changed or diff['fulltext']):
+            if diff['fulltext_failed']:
+                record.status, record.error = 'failed', '本轮未取得可入库的原文，下次同步将重试'
+                outcome.update(ok=False, reason='FULLTEXT')
+            else:
+                db.delete(record)
+                outcome['unchanged'] = True
         set_setting(db,'lawsync.last_run_at',now,None)
-        set_setting(db,'lawsync.last_status',{'ok':True,'at':now},None)
-        audit.record(db,'law_sync_run',detail=dict(requests=requests,result='OK',added=record.added,
+        set_setting(db,'lawsync.last_status',outcome,None)
+        audit.record(db,'law_sync_run',detail=dict(requests=requests,result=outcome.get('reason','OK'),added=record.added,
                      changed=record.changed,fulltext=len(diff['fulltext'])))
         db.commit()
     except Exception as exc:

@@ -320,3 +320,9 @@ def test_continuous_sync_one_preview(db_sessionmaker, monkeypatch):
         imports.apply(db, rec.id, None)
         db.commit()
         assert db.scalar(select(func.count(func.distinct(LawArticle.law_id)))) == 2
+        sync.run(db, continuous=True)
+        assert get_setting(db, 'lawsync.last_status')['reason'] == 'FULLTEXT'
+        monkeypatch.setattr(client, 'list_page', lambda *args: dict(rows=rows[::2], total=2))
+        sync.run(db, continuous=True)
+        assert get_setting(db, 'lawsync.last_status')['unchanged']
+        assert not db.scalar(select(LawImport.id).where(LawImport.status == 'pending'))
