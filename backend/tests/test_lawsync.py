@@ -238,7 +238,7 @@ def test_v2q109_subcategory_fulltext_candidate(db_sessionmaker,monkeypatch):
     seen=[]
     def page(c,s,p,n):
         assert c==CODES and s==(1,2,3,4) and p==1 and n==100
-        return dict(code=200,total=2,rows=[dict(item(),category='民法商法',flfgCodeId=120),dict(item(2),category='法律',flfgCodeId=210)])
+        return dict(code=200,total=2,rows=[dict(item(),category='民法商法',flfgCodeId=120),dict(item(2),category='行政法规',flfgCodeId=210)])
     monkeypatch.setattr(client,'list_page',page)
     def urls(ids):
         seen.extend(ids);return ['https://flkoss.obs-bj2.cucloud.cn/prod/a.docx']
@@ -248,9 +248,9 @@ def test_v2q109_subcategory_fulltext_candidate(db_sessionmaker,monkeypatch):
         sync.run(db)
         r=db.scalar(select(LawImport))
         assert r.status=='pending' and r.added==2
-        assert seen==[item()['bbbs']]
-        assert r.diff['fulltext_eligible'] == 1  # 目录中的 210 不计入补全文范围。
-        assert len(r.diff['fulltext'])==1 and r.diff['added'][0]['category']=='民法商法'
+        assert set(seen)=={item()['bbbs'],item(2)['bbbs']}
+        assert r.diff['fulltext_eligible'] == 2
+        assert len(r.diff['fulltext'])==2 and r.diff['added'][0]['category']=='民法商法'
         assert db.scalar(select(func.count()).select_from(Law))==0
 
 def test_sync_backfills_existing_catalog_fairly_and_only_on_approval(db_sessionmaker, monkeypatch):

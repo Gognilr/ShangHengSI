@@ -56,7 +56,7 @@ def run(db):
             seen.add(key)
             old=existing.get(key)
             if (value['status'] == 'valid' and r['flfgCodeId'] in client.CATEGORY_CODES and
-                    r['flfgCodeId'] != 210 and (old is None or old.id not in with_text) and
+                    (old is None or old.id not in with_text) and
                     not (old and old.source == 'builtin' and old.flk_id and old.flk_id != value['flk_id'])):
                 eligible.append(value)
             if old is None:
