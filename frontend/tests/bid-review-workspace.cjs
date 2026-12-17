@@ -49,7 +49,7 @@ test('两条核查路径：关键原件、低置信折叠、独立证据对及�
   const ctx = await browser.newContext({viewport:{width:1440,height:900},serviceWorkers:'block'})
   const page = await ctx.newPage(), errors=[],seen=[]
   page.on('pageerror',e=>errors.push(e.message)); page.setDefaultTimeout(8000)
-  let data=payload(), project=p, fail=false, failPage=false
+  let data=payload(), project=p, fail=false, failPage=false, originalPair=null
   await ctx.addInitScript(()=>{ if (!localStorage.getItem('si.appearance')) localStorage.setItem('si.appearance',JSON.stringify({shell:'light',fx:'off',fs:'md'})) })
   await ctx.route('**/*',async r=>{
     const req=r.request(),u=new URL(req.url())
@@ -84,6 +84,7 @@ test('两条核查路径：关键原件、低置信折叠、独立证据对及�
       data.conclusion.project_summary={...data.conclusion.project_summary,review_progress:{done:finds.filter(f=>f.review_state&&f.review_state!=='pending').length,total:finds.length,clarify:finds.filter(f=>f.review_state==='clarify').length}}
       obj=data
     }
+    else if(sub===routePath+'/cell' && originalPair) obj=originalPair
     else if(sub===routePath+'/cell') obj={requirement:{id:'r1',seq:2,group:'veto',method:'local',text:'须提供泵组材质证明。',sources:[]},bidder:{id:'A',name:names.A},cell:{verdict:'yes',source:'local',cite:'verified',reason:null},places:[{...place('F1',2,'a2'),renderable:true,before:'',text:'原件中的材质证明',after:''}]}
     else if(sub===routePath+'/signing'||sub===routePath+'/signing/batch') {
       const msg=req.postDataJSON(), pages=msg.signing??[msg]
@@ -95,13 +96,47 @@ test('两条核查路径：关键原件、低置信折叠、独立证据对及�
     return r.fulfill({contentType:'application/json',body:JSON.stringify(obj)})
   })
   try {
-    await page.goto(origin+routePath)
+    // Compare the actual compiled page to the independent template. All files and records below are fictional.
+    const fault = {...finding,id:'cell:r2:A',level:'severe',kind:'compliance',title:'未响应“交付不超过 60 天”（条款 3）',category:'否决',item_id:null,requirement_id:'r2',bidder_ids:['A'],places:[{bidder_id:'A',...place('F1',7,'a7')}]}
+    const excluded = {...finding,id:'item:other',title:'已人工核对的材料记录',review_state:'dismissed',dismissed:true}
+    data.conclusion.findings.push(fault,excluded)
+    data.conclusion.project_summary={...summary,review_progress:{done:1,total:8,clarify:0}}
+    data.requirements.push({id:'r2',seq:3,group:'veto',method:'local',text:'交付不超过 60 天'})
+    originalPair={requirement:{id:'r2',seq:3,group:'veto',method:'local',text:'交付不超过 60 天',sources:[
+      {...place('T',4,'t4'),renderable:true,text:'合同生效后，供货人须在六十个日历日内完成设备交付。'},
+      {...place('T',8,'t8'),renderable:true,text:'供货期以合同生效之日为起算日。'}]},bidder:{id:'A',name:names.A},
+      cell:{verdict:'no',source:'local',cite:null,reason:'投标响应列明七十五个日历日；请对照两侧原件核实范围与起算日。'},
+      places:[{...place('F1',7,'a7'),renderable:true,before:'',text:'我方计划在合同生效后七十五个日历日内完成本批设备交付。',after:''},
+      {...place('F1',10,'a10'),renderable:true,before:'',text:'附件：交货计划表的批次说明。',after:''}]}
+    await page.setViewportSize({width:1366,height:768});await page.goto(origin+routePath)
+    const pane=page.getByRole('region',{name:'条款双侧原文'}), l=pane.getByRole('article',{name:'招标原文'}), b=pane.getByRole('article',{name:'投标原文'})
+    await pane.waitFor();await l.getByText('合同生效后，供货人须在六十个日历日内完成设备交付。').waitFor()
+    assert.equal(await page.locator('#site-sidebar').isVisible(),false)
+    const outside=await page.locator('header.head').evaluate(el=>({left:el.getBoundingClientRect().left, heights:['.head','.desk','.lanes'].map(s=>Math.round(document.querySelector(s).getBoundingClientRect().height)), scroll:document.querySelector('.main').scrollWidth, width:document.querySelector('.main').clientWidth}))
+    console.log('1366 实测',JSON.stringify(outside));assert.ok(outside.left<32 && outside.scroll===outside.width);assert.ok(outside.heights[0]<=55 && outside.heights[1]<=42 && outside.heights[2]<=40,'常规字号三行不能挤占首屏')
+    for (const grp of ['红线线索','人工核查','覆盖盲区','已排除']) await page.getByRole('region',{name:'人工核对清单'}).getByText(grp,{exact:false}).first().waitFor()
+    await capture(page,'compare-1366-overview')
+    await l.getByRole('button',{name:'招标原文下一处'}).click()
+    await l.getByText('供货期以合同生效之日为起算日。').waitFor(); await b.getByText('我方计划在合同生效后七十五个日历日内完成本批设备交付。').waitFor()
+    await capture(page,'compare-1366-dual-original')
+    await l.getByRole('button',{name:'打开招标原文原件页'}).click();await page.getByRole('dialog',{name:'采购公告与补充说明.pdf · 第 8 页'}).waitFor();await page.keyboard.press('Escape')
+    await b.getByRole('button',{name:'打开投标原文原件页'}).click();await page.getByRole('dialog',{name:'白桦技术响应.pdf · 第 7 页'}).waitFor();await page.keyboard.press('Escape')
+    assert.ok(seen.some(s=>s.includes('/T/page/8?width=1100&loc=t8')) && seen.some(s=>s.includes('/F1/page/7?width=1100&loc=a7')))
+    await page.getByRole('button',{name:'展开主导航',exact:true}).click();assert.ok(await page.locator('#site-sidebar').isVisible());await page.getByRole('button',{name:'收起主导航',exact:true}).click()
+    await page.setViewportSize({width:1024,height:768});await page.evaluate(()=>localStorage.setItem('si.appearance',JSON.stringify({shell:'night',fx:'off',fs:'md'})));await page.reload();await l.getByText('合同生效后，供货人须在六十个日历日内完成设备交付。').waitFor()
+    assert.equal(await page.evaluate(()=>document.documentElement.dataset.shell),'night');assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth && document.querySelector('.main').scrollWidth===document.querySelector('.main').clientWidth))
+    await capture(page,'compare-1024-night')
+    originalPair={...originalPair,requirement:{...originalPair.requirement,sources:[]},places:[]}
+    await page.reload();await l.getByText(/未记录招标原文/).waitFor();await b.getByText(/未记录投标原文/).waitFor();assert.equal(await pane.locator('blockquote').count(),0)
+    await page.getByRole('link',{name:'返回标书项目列表'}).click(); await page.waitForURL('**/bid'); await page.locator('#site-sidebar').waitFor({state:'visible'})
+    data=payload();originalPair=null; await page.evaluate(()=>localStorage.setItem('si.appearance',JSON.stringify({shell:'light',fx:'off',fs:'md'})))
+    await page.setViewportSize({width:1440,height:900});await page.goto(origin+routePath)
     const desk=page.getByRole('region',{name:'材料桌'})
     const manual=page.getByRole('region',{name:'人工核对清单'})
     const cross=page.getByRole('region',{name:'跨家线索清单'})
     const toCross=page.getByRole('button',{name:/^跨家线索 对照两家材料/})
     await manual.getByRole('button',{name:/任务开标日与招标原文不一致/}).waitFor()
-    assert.equal(await manual.getByRole('button',{name:/低置信扫描页/}).getAttribute('aria-expanded'),'false')
+    assert.equal(await manual.getByRole('button',{name:/覆盖盲区/}).getAttribute('aria-expanded'),'false')
     assert.equal(await manual.getByRole('button',{name:/识读置信度低/}).count(),1) // 关键日期所在页不折叠
     assert.equal(await manual.getByRole('button',{name:/核对第 2 条/}).count(),1)
     const layout=await page.evaluate(()=>[document.getElementById('material-desk-title').getBoundingClientRect().y,document.getElementById('workspace-title').getBoundingClientRect().y])
@@ -111,7 +146,7 @@ test('两条核查路径：关键原件、低置信折叠、独立证据对及�
     const source=page.getByRole('region',{name:'证据'}); await source.getByRole('button',{name:'原件页',exact:true}).click()
     await page.getByRole('dialog',{name:'采购公告与补充说明.pdf · 第 3 页'}).waitFor(); await page.keyboard.press('Escape')
     assert.ok(seen.some(x=>x.includes('/T/page/3?width=1100&loc=p3')))
-    await manual.getByRole('button',{name:/低置信扫描页/}).click()
+    await manual.getByRole('button',{name:/覆盖盲区/}).click()
     assert.equal(await manual.getByRole('button',{name:/识读置信度低/}).count(),2)
     await toCross.click()
     await cross.getByRole('heading',{name:/白桦机电 与 青松设备/}).waitFor()

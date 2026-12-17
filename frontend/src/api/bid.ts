@@ -205,9 +205,9 @@ export interface BidCheck {
   requirements: { id: string; group: BidGroup; text: string; method: BidMethod; seq: number }[]
   signing: BidSigning[]
 }
-export interface BidCellPlace { file_id: string; file: string; page: number | null; renderable: boolean; before: string; text: string; after: string }
+export interface BidCellPlace { loc?: string | null; file_id: string; file: string; page: number | null; renderable: boolean; before: string; text: string; after: string }
 export interface BidCellDetail {
-  requirement: { id: string; text: string; group: BidGroup; method: BidMethod; seq: number; sources: { file: string; text: string }[] }
+  requirement: { id: string; text: string; group: BidGroup; method: BidMethod; seq: number; sources: { file: string; text: string; file_id?: string; page?: number | null; loc?: string | null; renderable?: boolean }[] }
   bidder: { id: string; name: string }
   cell: { verdict: BidVerdict; source: 'local' | 'model'; cite: BidCell['cite']; reason: string | null } | null
   places: BidCellPlace[]

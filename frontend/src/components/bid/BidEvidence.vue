@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, inject, ref, watch } from 'vue'
 import { ChevronDown, ChevronUp, Info } from '@lucide/vue'
-import { ApiError } from '@/api/http'
-import { bidApi, bidGroupLabel, type BidCellDetail, type BidFinding, type BidSignMark } from '@/api/bid'
+import { bidGroupLabel, type BidFinding, type BidSignMark } from '@/api/bid'
+import BidOriginalSides from './BidOriginalSides.vue'
+import type { OriginalSource } from './reviewWorkspace'
+import BidClauseSources from './BidClauseSources.vue'
 import SimilarMap from './charts/SimilarMap.vue'
 import BidPageShot from './BidPageShot.vue'
 import { bidResultsKey, bidTypeLabel, entrySteps, findingSource, sameSpans, scopePlace, type EvidenceSide, type EvidenceStep } from './results'
@@ -12,31 +14,40 @@ const props = defineProps<{ entry: BidFinding }>()
 const ctx = inject(bidResultsKey)!
 const data = computed(() => ctx.data.value!)
 const at = ref(0)
-const cell = ref<BidCellDetail>(), cellError = ref('')
+
 const kind = computed(() => props.entry.id.startsWith('cell:') ? 'cell' : props.entry.id.startsWith('sign:') ? 'sign' : 'item')
 const kase = computed(() => props.entry.case_id ? data.value.conclusion.cases.find(c => c.id === props.entry.case_id) : undefined)
 const item = computed(() => props.entry.item_id ? data.value.items.find(i => String(i.id) === String(props.entry.item_id)) : undefined)
 
-// 条款事项：读条款原文、判断与这一家的对应片段
-watch(() => props.entry.id, async id => {
-  at.value = 0; cell.value = undefined; cellError.value = ''
-  if (!id.startsWith('cell:')) return
-  const [, rid, bid] = id.split(':')
-  try { const d = await bidApi.cell(ctx.projectId, rid!, bid!); if (props.entry.id === id) cell.value = d }
-  catch (e) { cellError.value = e instanceof ApiError ? e.message : '证据读取失败' }
-}, { immediate: true })
-
+watch(() => props.entry.id, () => { at.value = 0 })
+const cellKeys = computed(() => {
+  const [, rid, bidder] = props.entry.id.split(':')
+  return kind.value === 'cell' && rid && bidder ? {rid,bidder} : undefined
+})
 const steps = computed<EvidenceStep[]>(() => {
   if (kind.value === 'sign') return (props.entry.places ?? []).slice(0, 1).map(p => ({ label: '签章页', sides: [{ bidderId: p.bidder_id, fileId: p.file_id, page: p.page, loc: p.loc }] }))
-  if (kind.value === 'cell') {
-    const bid = props.entry.bidder_ids[0]!
-    return (cell.value?.places ?? []).map(p => ({
-      label: '对应片段',
-      sides: [{ bidderId: bid, fileId: p.file_id, page: p.page, text: `${p.before ? p.before + '\n' : ''}\u0000${p.text}\u0000${p.after ? '\n' + p.after : ''}`,
-        loc: props.entry.places?.find(x => x.file_id === p.file_id && x.page === p.page)?.loc ?? null }],
-    }))
-  }
+  if (kind.value === 'cell') return []
   return entrySteps(props.entry, data.value)
+})
+// A finding can span several rows/files. Bind only the explicitly recorded side; a numeric field
+// or a summary is never promoted to quoted text. Cross-bidder comparisons keep their dedicated view.
+const findingPair=computed(() => {
+  if (kind.value !== 'item' || props.entry.kind === 'clue' || props.entry.bidder_ids.length!==1) return
+  const bid=props.entry.bidder_ids[0]!, left:OriginalSource[]=[], right:OriginalSource[]=[]
+  const seen=new Set<string>()
+  function add(owner:string,s:OriginalSource){
+    if (owner!=='tender' && owner!==bid) return
+    if (!s.file_id && !s.file && !s.loc && !s.text) return
+    const key=JSON.stringify([owner,s.file_id,s.file,s.page,s.loc,s.text]); if(seen.has(key)) return
+    seen.add(key);(owner==='tender'?left:right).push({...s,renderable:!!s.file_id && !!ctx.renderable.value[s.file_id]})
+  }
+  for(const step of steps.value) for(const side of step.sides){
+    const records=side.places?.length?side.places:[{file_id:side.fileId,file:side.file,page:side.page,loc:side.loc,excerpt:side.excerpt}]
+    for(const [i,p] of records.entries()) add(side.bidderId,{...p,text:p.excerpt || (i===0?side.text:undefined)})
+  }
+  for(const row of item.value?.rows??[]) for(const [owner,places] of Object.entries(row.places??{})) for(const p of places) add(owner,{...p,text:p.excerpt})
+  for(const p of props.entry.places??[]) if(!(p.bidder_id==='tender'?left:right).some(x=>x.file_id===p.file_id && x.page===p.page && x.loc===p.loc)) add(p.bidder_id,p)
+  return {left,right,bidder:ctx.names.value[bid]??'本家投标人'}
 })
 const dateSources = computed(() => item.value?.type === 'opening_date_conflict' ? item.value.rows : null)
 const step = computed(() => steps.value[Math.min(at.value, steps.value.length - 1)])
@@ -63,7 +74,6 @@ function sidePlace(s: EvidenceSide) {
   return scopePlace({ file_id: s.fileId, file: s.file, page: s.page, loc: s.loc }, ctx.fileNames.value) || '未记录原件位置'
 }
 function canShow(fileId: string | null, page: number | null) { return !!fileId && !!page && !!ctx.renderable.value[fileId] }
-const verdictLabel: Record<string, string> = { yes: '响应', no: '疑似不响应', missing: '本机未找到', unclear: '无法判断', manual: '人工核对' }
 /** 条款片段：\0 包住命中的那一段 */
 function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, i === 1] as [string, boolean]) }
 </script>
@@ -85,23 +95,13 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
     <div class="what">
       <p class="what-t" :class="entry.level">{{ entry.title }}</p>
       <p class="basis">{{ findingSource[entry.source] }}</p>
-      <p v-if="requirement" class="basis"><span class="k">招标文件</span>{{ bidGroupLabel[requirement.group] }} 第 {{ requirement.seq }} 条：{{ requirement.text }}</p>
+      <p v-if="requirement" class="basis"><span class="k">条款清单</span>{{ bidGroupLabel[requirement.group] }} 第 {{ requirement.seq }} 条：{{ requirement.text }}</p>
       <p v-if="basis" class="basis"><span class="k">依据</span>{{ basis }}</p>
     </div>
 
-    <!-- 条款事项：判断与理由 -->
-    <template v-if="kind === 'cell'">
-      <p v-if="cellError" class="err" role="alert">{{ cellError }}</p>
-      <div v-else-if="cell?.cell" class="verdict">
-        <span class="si-badge" :class="cell.cell.source === 'model' ? 'is-ai' : 'is-brand'">{{ cell.cell.source === 'model' ? '模型补查 · 请核实' : '本机计算' }}</span>
-        <b>{{ verdictLabel[cell.cell.verdict] ?? cell.cell.verdict }}</b>
-        <span v-if="cell.cell.cite === 'unverified'" class="warn">引文未能在片段中核实，请对照原件</span>
-        <p v-if="cell.cell.reason" class="reason">{{ cell.cell.reason }}</p>
-      </div>
-      <p v-else-if="cell && !cell.places.length" class="empty">这一家的文件中没有找到对应片段，请到原件中核对。</p>
-      <p v-else-if="!cell" class="empty" role="status">正在读取…</p>
-    </template>
+    <BidClauseSources v-if="cellKeys" :requirement-id="cellKeys.rid" :bidder-id="cellKeys.bidder" />
 
+    <BidOriginalSides v-if="findingPair" :tender="findingPair.left" :bid="findingPair.right" :bidder="findingPair.bidder" />
     <template v-if="dateSources">
       <div class="dates"><article v-for="(r,i) in dateSources" :key="i">
         <span>{{ r.label }}</span><strong>{{ r.value }}</strong>
@@ -114,10 +114,10 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
     </template>
     <template v-else-if="step">
       <p v-if="step.label && step.label !== entry.title && kind === 'item'" class="fact">{{ step.label }}</p>
-      <p v-if="step.value" class="same"><span class="k">{{ step.sides.length > 1 || step.pair ? '相同的内容' : item?.type === 'opening_date_conflict' || item?.type === 'cert_expired' ? '核查值' : '原文' }}</span><mark>{{ step.value }}</mark></p>
+      <p v-if="step.value" class="same"><span class="k">{{ step.sides.length > 1 || step.pair ? '比对值' : '核查值' }}</span><mark>{{ step.value }}</mark></p>
 
       <!-- 两段原文并排：相同处高亮 -->
-      <div v-if="step.pair" class="pair">
+      <div v-if="step.pair && !findingPair" class="pair">
         <article v-for="(s, i) in step.sides" :key="i" class="paper">
           <div class="paper-h"><span v-if="s.bidderId !== 'tender'" class="code">{{ ctx.codes.value[s.bidderId] }}</span><span class="nm" :title="ctx.names.value[s.bidderId]">{{ s.bidderId === 'tender' ? '招标原文' : ctx.shorts.value[s.bidderId] }}</span><span class="wh">{{ sidePlace(s) }}</span>
             <button v-if="canShow(s.fileId, s.page)" type="button" class="link" @click="ctx.openPage(s.fileId!, s.page!, s.loc)">原件页</button></div>
@@ -126,7 +126,7 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
       </div>
 
       <!-- 原件页：一家一列，两家并排 -->
-      <div v-else-if="step.sides.length" class="cols" :class="{ two: step.sides.length > 1 }">
+      <div v-else-if="step.sides.length && !findingPair" class="cols" :class="{ two: step.sides.length > 1 }">
         <article v-for="(s, i) in step.sides" :key="i" class="col">
           <div class="paper-h"><span v-if="s.bidderId !== 'tender'" class="code">{{ ctx.codes.value[s.bidderId] }}</span><span class="nm" :title="ctx.names.value[s.bidderId]">{{ s.bidderId === 'tender' ? '招标原文' : ctx.shorts.value[s.bidderId] }}</span><span class="wh">{{ sidePlace(s) }}</span>
             <button v-if="canShow(s.fileId, s.page)" type="button" class="link" @click="ctx.openPage(s.fileId!, s.page!, s.loc)">原件页</button></div>

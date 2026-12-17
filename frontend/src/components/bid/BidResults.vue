@@ -3,6 +3,7 @@ import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } fr
 import { ChevronRight, ClipboardList, GitCompareArrows, FileSearch, Info, ReceiptText, Stamp, Maximize2 } from '@lucide/vue'
 import type { BidFinding, BidMarkInput, BidProject, BidReviewState, BidScopeCheck } from '@/api/bid'
 import BidEvidence from './BidEvidence.vue'
+import BidClauseSources from './BidClauseSources.vue'
 import BidModelCheck from './BidModelCheck.vue'
 import BidPageShot from './BidPageShot.vue'
 import BidPricingMatrix from './BidPricingMatrix.vue'
@@ -38,7 +39,7 @@ const signMatch = computed(() => {
   return found.length === 1 ? found[0] : undefined
 })
 const excluded = computed<ReviewRow[]>(() => {
-  const list: ReviewRow[] = mine.value.filter(f => f.dismissed && (lane.value === 'cross') === (f.kind === 'clue')).map(f => ({key:f.id, finding:f}))
+  const list: ReviewRow[] = mine.value.filter(f => (f.dismissed || f.review_state === 'dismissed') && (lane.value === 'cross') === (f.kind === 'clue')).map(f => ({key:f.id, finding:f}))
   if (lane.value === 'manual') {
     const known = new Set(list.map(r => r.key))
     for (const a of summary.value?.manual_actions ?? []) {
@@ -48,8 +49,23 @@ const excluded = computed<ReviewRow[]>(() => {
   }
   return list
 })
+// Risk is supplied by the backend, never inferred from an issue title, amount or OCR confidence.
+const gapTypes = new Set(['unread_file','pending_scan','empty_scan','low_scan_confidence','scan_limit'])
+const priorityGapKeys = computed(() => new Set(manual.value.main.filter(r => r.action && gapTypes.has(r.action.type) && r.action.type === 'low_scan_confidence').map(r => r.key)))
+const buckets = computed(() => {
+  const critical:ReviewRow[]=[], pending:ReviewRow[]=[], gaps:ReviewRow[]=[]
+  for (const row of [...manual.value.main, ...manual.value.scans]) {
+    const f=row.finding, a=row.action
+    if (f?.review_state === 'dismissed') continue
+    if (a && gapTypes.has(a.type)) gaps.push(row)
+    else if (f?.level === 'severe') critical.push(row)
+    else pending.push(row)
+  }
+  return {critical,pending,gaps}
+})
+const uncovered = computed(() => (summary.value?.checks ?? []).filter(r => ['insufficient','coverage_unknown'].includes(r.state)))
 const rows = computed<ReviewRow[]>(() => [
-  ...(lane.value === 'manual' ? [...manual.value.main, ...(showScans.value ? manual.value.scans : [])] :
+  ...(lane.value === 'manual' ? [...buckets.value.critical,...buckets.value.pending, ...buckets.value.gaps.filter(r => showScans.value || priorityGapKeys.value.has(r.key))] :
     [...crossRows.value.pairs.flatMap(p => p.rows), ...crossRows.value.references]),
   ...(showDismissed.value ? excluded.value : []),
 ])
@@ -139,7 +155,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', keyboard))
 </script>
 <template>
   <section ref="root" class="workspace" aria-labelledby="workspace-title">
-    <header class="wh"><div><h2 id="workspace-title">核查工作台</h2></div>
+    <header class="wh"><h2 class="sr-only" id="workspace-title">核查工作台</h2>
       <p class="scope"><span v-if="progress" class="progress" role="status">已过目 {{ progress.done }} / {{ progress.total }}<template v-if="progress.clarify"> · 拟澄清 {{ progress.clarify }}</template></span>{{ scope }}<button v-if="bidder" class="link" type="button" @click="emit('clear')">返回全项目</button></p></header>
       <div v-if="c" class="lanes" role="group" aria-label="核查视图">
         <button type="button" :aria-pressed="!searchActive && lane === 'manual'" @click="lane = 'manual'; if (searchActive) emit('exit-search')"><ClipboardList :size="20" /><span><b>人工核对</b><small>条款、日期、报价与原件</small></span><strong>{{ manualCount }} 项</strong></button>
@@ -160,11 +176,17 @@ onBeforeUnmount(() => window.removeEventListener('keydown', keyboard))
           <header class="section-h"><h3>{{ lane === 'manual' ? '待核对事项' : '直接关联的投标人' }}</h3>
             <span>{{ lane === 'manual' ? (summary ? scopeStatus[summary.state] : '覆盖未知') : crossScope }}</span></header>
           <template v-if="lane === 'manual'">
-            <button v-for="r in manual.main" :key="r.key" type="button" class="row" :aria-pressed="selected === r.key" @click="selected = r.key">
-              <i :class="{ severe: r.finding?.level === 'severe' }" aria-hidden="true" /><span><b>{{ label(r) }} <span v-if="progress" class="review-state" :class="stateOf(r)">{{ stateOf(r) === 'confirmed' ? '✓ 已确认' : stateOf(r) === 'pending' ? '○' : words[stateOf(r)] }}</span></b><small>{{ meta(r) }}</small></span><ChevronRight :size="15" /></button>
-            <p v-if="!manual.main.length" class="empty">{{ manual.scans.length ? '其余待核对内容在下方扫描页清单。' : '当前清单没有待核对事项，请结合检查范围阅读。' }}</p>
-            <button v-if="manual.scans.length" type="button" class="fold" :aria-expanded="showScans" @click="showScans = !showScans"><ChevronRight :size="15" :class="{ rotate: showScans }" />低置信扫描页 <b>{{ manual.scans.length }} 处</b><small>{{ showScans ? '收起' : '展开' }}</small></button>
-            <template v-if="showScans"><button v-for="r in manual.scans" :key="r.key" type="button" class="row minor" :aria-pressed="selected === r.key" @click="selected = r.key"><span><b>{{ label(r) }} <span v-if="progress" class="review-state" :class="stateOf(r)">{{ stateOf(r) === 'confirmed' ? '✓ 已确认' : stateOf(r) === 'pending' ? '○' : words[stateOf(r)] }}</span></b><small>{{ meta(r) }}</small></span></button></template>
+            <section v-for="group in [{title:'红线线索',note:'系统标为严重，仍须核实',items:buckets.critical},{title:'人工核查',note:'待对照材料',items:buckets.pending}]" :key="group.title" class="bucket">
+              <h4 :class="{danger:group.title === '红线线索'}">{{ group.title }} <b>{{ group.items.length }}</b><small>{{ group.note }}</small></h4>
+              <button v-for="r in group.items" :key="r.key" type="button" class="row" :aria-pressed="selected === r.key" @click="selected = r.key"><i :class="{severe:r.finding?.level==='severe'}" aria-hidden="true"/><span><b>{{ label(r) }} <span v-if="progress" class="review-state" :class="stateOf(r)">{{ stateOf(r)==='pending' ? '○' : words[stateOf(r)] }}</span></b><small>{{ meta(r) }}</small></span><ChevronRight :size="15" /></button>
+              <p v-if="!group.items.length" class="group-empty">本组未列出事项</p>
+            </section>
+            <button type="button" class="fold bucket-toggle" :aria-expanded="showScans" @click="showScans = !showScans"><ChevronRight :size="15" :class="{rotate:showScans}"/>覆盖盲区 <b>{{ buckets.gaps.length }} 项</b><small v-if="uncovered.length">{{ uncovered.length }} 个检查范围受限</small></button>
+            <div class="bucket" v-if="showScans || priorityGapKeys.size">
+              <p v-if="!buckets.gaps.length && !uncovered.length" class="group-empty">{{ summary ? '未列出具体缺口，不代表全覆盖。' : '未取得本次覆盖记录。' }}</p>
+              <p v-for="check in (showScans ? uncovered : [])" :key="check.key" class="group-empty">{{ check.title }} · {{ check.basis }}</p>
+              <button v-for="r in buckets.gaps.filter(row => showScans || priorityGapKeys.has(row.key))" :key="r.key" type="button" class="row minor" :aria-pressed="selected === r.key" @click="selected = r.key"><span><b>{{ label(r) }}</b><small>{{ meta(r) }}</small></span></button>
+            </div>
           </template>
           <template v-else>
             <section v-for="p in crossRows.pairs" :key="p.key" class="pair-group">
@@ -177,8 +199,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', keyboard))
             <p v-if="!crossRows.pairs.length" class="empty" role="status">{{ noCross }}</p>
             <p v-if="cross?.coverage && cross.coverage !== 'complete'" class="explain">未比对或未读到的材料不在结论内。</p>
           </template>
-          <button v-if="excluded.length" type="button" class="fold" :aria-expanded="showDismissed" @click="showDismissed = !showDismissed"><ChevronRight :size="15" :class="{ rotate: showDismissed }" />已排除 {{ excluded.length }} 项</button>
-          <template v-if="showDismissed"><button v-for="r in excluded" :key="r.key" type="button" class="row minor" :aria-pressed="selected === r.key" @click="selected = r.key"><span><b>{{ label(r) }} <span v-if="progress" class="review-state" :class="stateOf(r)">{{ stateOf(r) === 'confirmed' ? '✓ 已确认' : stateOf(r) === 'pending' ? '○' : words[stateOf(r)] }}</span></b><small>{{ meta(r) }}</small></span></button></template>
+          <button v-if="excluded.length || lane === 'manual'" type="button" class="fold bucket-toggle" :aria-expanded="showDismissed" @click="showDismissed = !showDismissed"><ChevronRight :size="15" :class="{ rotate: showDismissed }" />已排除 {{ excluded.length }} 项</button>
+          <template v-if="showDismissed"><p v-if="!excluded.length" class="group-empty">没有已排除的记录。</p><button v-for="r in excluded" :key="r.key" type="button" class="row minor" :aria-pressed="selected === r.key" @click="selected = r.key"><span><b>{{ label(r) }} <span v-if="progress" class="review-state" :class="stateOf(r)">{{ stateOf(r) === 'confirmed' ? '✓ 已确认' : stateOf(r) === 'pending' ? '○' : words[stateOf(r)] }}</span></b><small>{{ meta(r) }}</small></span></button></template>
         </section>
         <div class="detail">
           <div class="detail-tools"><button class="link" type="button" :aria-pressed="wide" @click="wide = !wide"><Maximize2 :size="14" />{{ wide ? '恢复清单（Z）' : '宽屏看原件（Z）' }}</button></div>
@@ -187,7 +209,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', keyboard))
           </template>
           <section v-else-if="action" class="action si-card" aria-label="人工核对依据"><header class="section-h"><h3>核对依据</h3><span>原件与记录</span></header>
             <h4>{{ action.text }}</h4><p v-if="action.reason">{{ action.reason }}</p><p class="location">{{ meta(current!) }}</p><p v-if="rule">{{ '第 ' + rule.seq + ' 条：' + rule.text }}</p>
-            <template v-if="action.file_id && action.page && ctx.renderable.value[action.file_id]"><BidPageShot :project-id="ctx.projectId" :file-id="action.file_id" :page="action.page" :loc="action.loc" :alt="scopePlace(action,ctx.fileNames.value)" @zoom="ctx.openPage(action.file_id!,action.page!,action.loc)" /></template>
+            <BidClauseSources v-if="action.type === 'clause' && action.requirement_id && action.bidder_id" :requirement-id="action.requirement_id" :bidder-id="action.bidder_id" />
+            <template v-else-if="action.file_id && action.page && ctx.renderable.value[action.file_id]"><BidPageShot :project-id="ctx.projectId" :file-id="action.file_id" :page="action.page" :loc="action.loc" :alt="scopePlace(action,ctx.fileNames.value)" @zoom="ctx.openPage(action.file_id!,action.page!,action.loc)" /></template>
             <p v-else-if="!action.file_id || !action.page">未记录可预览的原件页，请核对原始材料。</p>
             <BidSigningMark v-if="signMatch" class="inline-mark" :entry="signMatch" />
             <aside><b>下一步</b><p>{{ nextAction(action.type) }}</p>
@@ -233,7 +256,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', keyboard))
 .scope,.section-h span,.decision,.empty,footer,small { color:var(--si-ink-3); font:var(--si-font-caption); }
 .scope { margin:0; } .scope .link { margin-left:8px; }
 .lanes { min-width:0; display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); border-bottom:1px solid var(--si-hair); }
-.lanes button { gap:5px; min-width:0; min-height:38px; border:0; border-bottom:2px solid transparent; padding:4px 6px; background:none; color:var(--si-ink-2); cursor:pointer; text-align:start; }
+.lanes button { gap:5px; min-width:0; min-height:37px; border:0; border-bottom:2px solid transparent; padding:4px 6px; background:none; color:var(--si-ink-2); cursor:pointer; text-align:start; }
 .lanes button:hover { background:var(--si-hover-bg); }
 .lanes button[aria-pressed="true"] { border-bottom-color:var(--si-brand); color:var(--si-blue-ink); }
 .lanes button > span { flex:0 1 auto; min-width:0; overflow-wrap:anywhere; }
@@ -291,4 +314,11 @@ footer { padding:4px 0 0; }
 @media(max-width:900px) { .lanes { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media(max-width:1050px) { .columns { grid-template-columns:minmax(215px,.8fr) minmax(0,1.25fr); } }
 @media(max-width:790px) { .columns,.coverage ul { grid-template-columns:minmax(0,1fr); } .lanes button { flex-wrap:wrap; padding:8px; } }
+.sr-only { position:absolute; width:1px;height:1px; overflow:hidden; clip-path:inset(50%); }
+.workspace { grid-template-areas:"views status" "body body" "foot foot";grid-template-columns:minmax(0,1fr) auto; gap:0 10px; }
+.wh { grid-area:status;white-space:nowrap; } .lanes { grid-area:views; } .workpane { grid-area:body; margin-top:10px; } footer{grid-area:foot;}
+.bucket h4,.bucket-toggle { display:flex;align-items:center;gap:7px; background:var(--si-surface-2);padding:7px 14px; margin:0; font:var(--si-font-label); border-top:1px solid var(--si-hair); }
+.bucket h4.danger { color:var(--si-danger-ink); }.bucket h4 small { margin-left:auto; }
+.group-empty { color:var(--si-ink-3);font:var(--si-font-caption);margin:7px 16px; }
+@media(max-width:760px){.workspace{grid-template-columns:minmax(0,1fr);grid-template-areas:"views" "status" "body" "foot";}.wh{justify-content:flex-end;}}
 </style>

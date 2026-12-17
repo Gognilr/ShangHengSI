@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import SiNotice from '@/components/ui/SiNotice.vue'
 // 标书初审项目页：检查中展示进度，检查完成后先显示结果。条款与各家文件在右侧抽屉里查看和修改。
-import { computed, nextTick, onBeforeUnmount, provide, reactive, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, provide, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { BookOpen, Calendar, ChevronLeft, ChevronRight, Download, FolderOpen, ListChecks, Lock, Play, Plus, RefreshCw, Sparkle, Tags, UploadCloud, Users } from '@lucide/vue'
+import { PanelLeftOpen, BookOpen, Calendar, ChevronLeft, ChevronRight, Download, FolderOpen, ListChecks, Lock, Play, Plus, RefreshCw, Sparkle, Tags, UploadCloud, Users } from '@lucide/vue'
 import { ApiError } from '@/api/http'
 import { reportApi } from '@/api/report'
 import { useAuthStore } from '@/stores/auth'
@@ -21,6 +21,7 @@ import { matchInvitee, nameKey } from '@/components/bid/invitees'
 import { folderPath } from '@/components/bid/folders'
 import BidSettingsDialog from '@/components/bid/BidSettingsDialog.vue'
 import BidRequirements from '@/components/bid/BidRequirements.vue'
+import { bidDeskShell } from '@/composables/bidDeskShell'
 import { workdeskKey } from '@/components/bid/workdeskKeys'
 import BidParallelSearch from '@/components/bid/BidParallelSearch.vue'
 import BidMaterialDesk from '@/components/bid/BidMaterialDesk.vue'
@@ -38,6 +39,9 @@ const folderName = computed(() => project.value?.folder_id ? folderPath(folderLi
 const project = ref<BidProject>(), loading = ref(false), error = ref(''), pending = ref(false), percent = ref<number | null>(null)
 const check = ref<BidCheck>(), notice = ref('')  // 初审结果：结果栏、投标人卡片与抽屉里的签章页共用
 const phase = computed<'materials' | 'checking' | 'results'>(() => project.value?.stage === 'checked' ? 'results' : project.value?.stage === 'checking' ? 'checking' : 'materials')
+const deskShell = inject(bidDeskShell, null)
+watch([phase, id], ([mode]) => { if (deskShell) deskShell.hidden.value = mode === 'results' }, { immediate:true, flush:'sync' })
+onBeforeUnmount(() => { if (deskShell) deskShell.hidden.value = false })
 const locked = computed(() => phase.value !== 'materials')  // 开始检查后材料锁定
 const blocked = computed(() => pending.value || locked.value)  // 读取期间仍可继续加文件、改名称，新文件由同一次读取接着处理
 const tenderFiles = computed(() => project.value?.files.filter(f => !f.bidder_id) ?? [])
@@ -436,7 +440,7 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
 
 <template>
   <div class="page bidp" :class="{ 'result-shell': phase === 'results' }">
-    <nav class="crumb" aria-label="位置">
+    <nav v-if="phase !== 'results'" class="crumb" aria-label="位置">
       <router-link to="/bid">标书初审</router-link>
       <template v-if="folderName"><ChevronRight :size="14" :stroke-width="1.75" aria-hidden="true" /><router-link :to="{ path: '/bid', query: { folder: project?.folder_id } }">{{ folderName }}</router-link></template>
     </nav>
@@ -444,6 +448,10 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
     <SiNotice v-if="error && !project" :title="error" type="error" :closable="false" />
     <template v-if="project">
       <header class="head">
+        <nav v-if="phase === 'results'" class="result-nav" aria-label="工作台导航">
+          <button v-if="deskShell" type="button" aria-controls="site-sidebar" :aria-expanded="!deskShell.hidden.value" :aria-label="deskShell.hidden.value ? '展开主导航' : '收起主导航'" :title="deskShell.hidden.value ? '展开主导航' : '收起主导航'" @click="deskShell.hidden.value = !deskShell.hidden.value"><PanelLeftOpen :size="17" /></button>
+          <router-link :to="project.folder_id ? {path:'/bid',query:{folder:project.folder_id}} : '/bid'" aria-label="返回标书项目列表" title="返回标书项目列表"><ChevronLeft :size="17" /></router-link>
+        </nav>
         <div class="identity">
           <h1 :title="project.title">{{ project.title }}</h1>
           <div id="bid-head-metadata" />
@@ -476,7 +484,11 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
         <span class="si-badge is-line"><Users :size="13" :stroke-width="1.75" />{{ project.bidders.length }} 家投标人</span>
         <span v-if="categoryName" class="si-badge is-line"><Tags :size="13" :stroke-width="1.75" />{{ categoryName }}</span>
         <span v-if="project.policy === 'local_only'" class="si-badge is-brand"><Lock :size="13" :stroke-width="1.75" />只在本机处理</span>
-        <SiTrip v-if="trip" class="head-trip" :trip="trip" scale="bar" :since="phase === 'checking' ? project.last_activity_at : null" :seconds="tripSeconds" @act="toModelCheck" />
+        <el-popover v-if="trip && phase === 'results'" placement="bottom-start" trigger="click" :width="320">
+          <template #reference><button type="button" class="trip-more" aria-label="查看项目处理进度">处理进度</button></template>
+          <SiTrip :trip="trip" scale="bar" :seconds="tripSeconds" @act="toModelCheck" />
+        </el-popover>
+        <SiTrip v-else-if="trip" class="head-trip" :trip="trip" scale="bar" :since="phase === 'checking' ? project.last_activity_at : null" :seconds="tripSeconds" @act="toModelCheck" />
       </div>
       </Teleport>
       <SiNotice v-if="error" class="alert" :title="error" type="error" @close="error = ''" />
@@ -720,4 +732,23 @@ h1 { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis
 .folder span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .group-list .hint { text-align: right; }
 .error { margin: 12px 0 0; color: var(--si-danger-ink); font: var(--si-font-meta); }
+.bidp.result-shell { width:100%; max-width:none; padding:0 clamp(10px,1.3vw,24px) 20px; margin:0; }
+.result-shell .head { min-height:52px; margin:0; gap:4px 10px; }
+.result-nav { display:flex; gap:2px; align-items:center; }
+.result-nav :is(button,a) { width:28px;height:30px;display:grid;place-items:center; border:none; border-radius:var(--si-radius-sm);background:transparent;color:var(--si-ink-2);cursor:pointer; }
+.result-nav :is(button,a):hover { background:var(--si-hover-bg); }
+.result-nav :is(button,a):focus-visible { outline:2px solid var(--si-focus); }
+.result-shell .results { margin:0; }
+@media(max-width:1050px) { .result-shell .head { gap:3px 6px; } .result-shell .identity { flex:1 1 200px; } }
+.trip-more {border:0;background:none;color:var(--si-blue-ink);font:var(--si-font-caption);padding:1px 5px;cursor:pointer;white-space:nowrap;}
+.result-shell .badges { flex-wrap:nowrap; min-width:0; margin-top:0; }
+.result-shell .badges>.si-badge {white-space:nowrap;flex-shrink:0;}
+@media (min-width:761px) and (max-width:1120px) {
+  .result-shell .head { flex-wrap:nowrap; }
+  .result-shell .identity { flex:1 1 270px; }
+  .result-shell .acts { flex-wrap:nowrap; }
+  .result-shell :deep(.lookup input) {width:86px;}
+  .result-shell .head .si-badge {font:var(--si-font-caption);padding-inline:3px;}
+}
+@media (max-width:760px){.result-shell .badges {flex-wrap:wrap;}}
 </style>

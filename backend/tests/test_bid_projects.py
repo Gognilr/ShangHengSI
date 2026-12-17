@@ -305,3 +305,45 @@ def test_deleting_requirement_and_bidder_removes_linked_findings(owner, db_sessi
     assert c.delete(f"{base}/bidders/{a}", headers=h).status_code == 200
     with db_sessionmaker() as db:
         assert list(db.scalars(select(BidItem.bidder_ids).where(BidItem.task_id == tid))) == [[b]]
+
+
+def test_workdesk_clause_originals_use_each_actual_source_node(owner, db_sessionmaker):
+    """两侧原件都按命中节点定位；清单摘要、过期页码不作为原文。"""
+    from app.db.models import BidCell, BidRequirement
+    from tests.fixtures.bid.samples import tender_date_pdf
+
+    c, h, _ = owner
+    base = create(c, h)
+    t = c.post(base + "/files", headers=h, files={"files": ("虚构招标.pdf", tender_date_pdf())})
+    assert t.status_code == 200
+    fid = uuid.UUID(t.json()["files"][0]["id"])
+    b = c.post(base + "/files", headers=h, data={"groups": json.dumps(["虚构甲"])},
+               files={"files": ("虚构响应.pdf", sample_pdf(encrypted=False))})
+    assert b.status_code == 200
+    bf = next(row for row in b.json()["files"] if row["bidder_id"])
+    bidder, bid_file = uuid.UUID(bf["bidder_id"]), uuid.UUID(bf["id"])
+    drain(db_sessionmaker, base)
+    with db_sessionmaker() as db:
+        def located(f):
+            return db.scalars(select(DocNode).where(DocNode.file_id == f, DocNode.part == "body",
+                              DocNode.page.is_not(None), DocNode.text_enc.is_not(None)).order_by(DocNode.ord)).first()
+        a, b = located(fid), located(bid_file)
+        assert a is not None and b is not None
+        task = uuid.UUID(base.rsplit("/", 1)[-1])
+        req = BidRequirement(task_id=task, group="veto", method="local", source="manual", seq=91,
+                             text_enc=crypto.encrypt_text("虚构清单摘要不是原文"),
+                             locs=[{"file_id": str(fid), "loc": a.loc}])
+        db.add(req)
+        db.flush()
+        db.add(BidCell(task_id=task, requirement_id=req.id, bidder_id=bidder, verdict="no", source="local",
+                       locs=[{"file_id": str(bid_file), "loc": b.loc, "page": 99}]))
+        expected = [(str(n.file_id), n.page, n.loc, crypto.decrypt_text(n.text_enc)) for n in (a, b)]
+        rid = str(req.id)
+        db.commit()
+    response = c.get(base + "/cell", params={"requirement_id": rid, "bidder_id": str(bidder)})
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    d = response.json()
+    left, = d["requirement"]["sources"]
+    right, = d["places"]
+    assert [(s["file_id"], s["page"], s["loc"], s["text"]) for s in (left, right)] == expected
+    assert left["text"] != d["requirement"]["text"] and right["page"] != 99

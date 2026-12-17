@@ -1,5 +1,6 @@
 import type { BidFinding, BidManualAction } from '@/api/bid'
 
+export interface OriginalSource {file?:string|null;file_id?:string|null;page?:number|null;loc?:string|null;renderable?:boolean;text?:string}
 export interface ReviewRow {
   key: string
   finding?: BidFinding

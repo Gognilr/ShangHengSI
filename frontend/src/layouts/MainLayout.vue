@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, provide, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ClockFading, FileSearch, FileStack, GitCompareArrows, House, Info, KeyRound, Languages, LogOut, Mic, Moon, Palette, PanelLeftClose, Plus, ReceiptText, Search, Settings, Sun } from '@lucide/vue'
@@ -20,6 +20,10 @@ import { ApiError } from '@/api/http'
 import { useAppearanceStore } from '@/stores/appearance'
 import { useAuthStore } from '@/stores/auth'
 import { useSessionsStore } from '@/stores/sessions'
+
+import { bidDeskShell } from '@/composables/bidDeskShell'
+const bidNavHidden = ref(false)
+provide(bidDeskShell, { hidden: bidNavHidden })
 
 const auth = useAuthStore()
 const appearance = useAppearanceStore()
@@ -166,8 +170,8 @@ async function onCommand(cmd: string) {
 </script>
 
 <template>
-  <div class="layout" :class="{ collapsed }">
-    <aside class="sidebar" :style="{ width: `${collapsed ? SIDEBAR_FOLDED : width}px` }" aria-label="主导航">
+  <div class="layout" :class="{ collapsed, 'bid-focus': bidNavHidden }">
+    <aside v-show="!bidNavHidden" id="site-sidebar" class="sidebar" :style="{ width: `${collapsed ? SIDEBAR_FOLDED : width}px` }" aria-label="主导航">
       <div class="brand">
         <el-tooltip v-if="collapsed" content="展开侧栏" placement="right">
           <button type="button" class="toggle brand-expand" aria-label="展开侧栏" aria-expanded="false" @click="toggleCollapsed"><SiLogo mark-only /></button>
@@ -260,6 +264,8 @@ async function onCommand(cmd: string) {
   grid-template-columns: auto minmax(0, 1fr);
   height: 100vh;
 }
+
+.layout.bid-focus { grid-template-columns: minmax(0, 1fr); }
 
 /* 侧栏（澄明 8.0）：白底细线，自上而下为标志、新建会话、菜单、近期会话、账号行 */
 .sidebar {

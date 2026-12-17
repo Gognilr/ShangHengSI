@@ -55,6 +55,7 @@ const coverageLabel = computed(() => {
   if (props.conclusion && props.conclusion.collusion?.coverage !== 'complete') return '跨家比对范围待核实'
   return scopeState.value ? scopeStatus[scopeState.value] ?? '检查状态待核对' : '以本次检查记录为准'
 })
+const scopeText=computed(() => (counts.value ? '已纳入 '+counts.value.files+' 份 · ' : '') + coverageLabel.value)
 const viewed = computed(() => props.project.bidders.find(b => b.id === props.selected))
 const visible = computed(() => props.project.bidders.filter(b => !onlyIssues.value || hasIssues(b.id)))
 function toggleIssues() {
@@ -75,10 +76,10 @@ function toggleIssues() {
         :type="gaps.length ? 'button' : undefined" :aria-expanded="gaps.length ? showGaps : undefined"
         :aria-controls="gaps.length ? 'material-read-gaps' : undefined" @click="gaps.length && (showGaps = !showGaps)">
         <span class="label"><Files :size="16" />投标材料<ChevronRight v-if="gaps.length" class="end" :class="{ down: showGaps }" :size="15" /></span>
-        <span class="sub read-summary">{{ readSummary }}</span>
+        <span class="sub read-summary" :title="readSummary">{{ readSummary }}</span>
       </component>
       <div class="source"><span class="label"><Layers :size="16" />本次检查范围</span>
-        <span class="sub">{{ counts ? '已纳入 ' + counts.files + ' 份 · ' : '' }}{{ coverageLabel }}</span>
+        <span class="sub" :title="scopeText">{{ scopeText }}</span>
       </div>
     </div>
     <ul v-if="gaps.length" v-show="showGaps" id="material-read-gaps" class="gaps" aria-label="需核对读取状态的投标文件">
@@ -108,7 +109,7 @@ function toggleIssues() {
 </template>
 
 <style scoped>
-.desk { display:grid; grid-template-columns:auto minmax(0,1.4fr) minmax(0,1fr); gap:4px 7px; align-items:center; margin-top:5px; padding:3px 8px; min-width:0; min-height:38px; border:1px solid var(--si-hair); border-radius:var(--si-radius-control); background:var(--si-surface-1); }
+.desk { display:grid; grid-template-columns:auto minmax(0,1.4fr) minmax(0,1fr); gap:4px 7px; align-items:center; margin-top:0; padding:3px 8px; min-width:0; min-height:40px; box-sizing:border-box; border:1px solid var(--si-hair); border-radius:var(--si-radius-control); background:var(--si-surface-1); }
 .label, .filters, .filters button { display:flex; align-items:center; gap:4px; }
 h2 { margin:0; font:var(--si-font-label); color:var(--si-ink-1); white-space:nowrap; }
 .sub { font: var(--si-font-caption); color: var(--si-ink-3); overflow-wrap: anywhere; }
@@ -129,7 +130,7 @@ h2 { margin:0; font:var(--si-font-label); color:var(--si-ink-1); white-space:now
 .gaps p { margin: 0; }
 .file-link { padding: 4px; border: 0; background: none; color: var(--si-blue-ink); font: var(--si-font-meta); cursor: pointer; }
 .file-link:hover { text-decoration: underline; }
-.filters { grid-column:3; grid-row:1; gap:4px; min-width:0; }
+.filters { margin:0; grid-column:3; grid-row:1; gap:4px; min-width:0; }
 .filter-scroll, .filter-actions { display:flex; align-items:center; flex-wrap:wrap; gap: 2px; }
 .filter-scroll { flex:1; min-width:0; flex-wrap:nowrap; overflow-x:auto; scrollbar-width:thin; }
 .filter-scroll > button { flex:none; white-space:nowrap; }
@@ -145,7 +146,7 @@ h2 { margin:0; font:var(--si-font-label); color:var(--si-ink-1); white-space:now
 .code { font:var(--si-font-code-sm); color:var(--si-ink-3); }
 .filters .files { margin-left:auto; color:var(--si-blue-ink); }
 button:focus-visible { outline: 2px solid var(--si-focus); outline-offset:-2px; }
-@media (max-width: 1150px) {
+@media (max-width: 930px) {
   .desk { grid-template-columns:auto minmax(0,1fr); }
   .filters { grid-column:1/-1; grid-row:2; }
   .gaps { grid-row:3; }
@@ -154,5 +155,12 @@ button:focus-visible { outline: 2px solid var(--si-focus); outline-offset:-2px; 
   .sources { grid-template-columns: minmax(0, 1fr); }
   .source + .source { border-inline-start: 0; border-top: 1px solid var(--si-hair); }
   .filters { align-items: start; flex-wrap: wrap; }
+}
+@media (min-width:931px) {
+  .desk { grid-template-columns:auto minmax(0,1.55fr) minmax(0,1fr); }
+  .source { flex-wrap:nowrap; }
+  .source .label { flex:none;white-space:nowrap; }
+  .source .sub { min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
+  .sources { grid-template-columns:auto minmax(0,.70fr) minmax(0,1.3fr); }
 }
 </style>

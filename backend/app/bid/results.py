@@ -196,7 +196,7 @@ def _context(db, task, file_id, loc, around=2):
 
     def text(part):
         return "\n".join(crypto.decrypt_text(t) for _l, t in part if t is not None)
-    return {"before": text(rows[:at]), "text": crypto.decrypt_text(node.text_enc), "after": text(rows[at + 1:])}
+    return {"loc": node.loc, "page": node.page, "before": text(rows[:at]), "text": crypto.decrypt_text(node.text_enc), "after": text(rows[at + 1:])}
 
 
 def cell_detail(db, task, requirement_id, bidder_id):
@@ -207,10 +207,13 @@ def cell_detail(db, task, requirement_id, bidder_id):
     files = {f.id: f for f in db.scalars(select(TaskFile).where(TaskFile.task_id == task.id))}
     sources = []
     for loc in req.locs or []:
-        ctx = _context(db, task, loc.get("file_id"), loc.get("loc"), 0)
         f = files.get(_uuid(loc.get("file_id")))
-        if ctx and f:
-            sources.append({"file": f.original_name, "text": ctx["text"]})
+        if f is None or f.bidder_id is not None:
+            continue
+        ctx = _context(db, task, loc.get("file_id"), loc.get("loc"), 0)
+        if ctx:
+            sources.append({"file_id": str(f.id), "file": f.original_name, "loc": ctx["loc"],
+                            "page": ctx["page"], "renderable": renderable(f), "text": ctx["text"]})
     cell = db.scalar(select(BidCell).where(BidCell.requirement_id == rid, BidCell.bidder_id == bid))
     out = {"requirement": {"id": str(req.id), "text": crypto.decrypt_text(req.text_enc), "group": req.group, "method": req.method,
                            "seq": req.seq, "sources": sources},
@@ -222,10 +225,12 @@ def cell_detail(db, task, requirement_id, bidder_id):
                    "reason": crypto.decrypt_text(cell.reason_enc) if cell.reason_enc else None}
     for loc in cell.locs or []:
         f = files.get(_uuid(loc.get("file_id")))
-        ctx = _context(db, task, loc.get("file_id"), loc.get("loc"))
-        if f is None or ctx is None:
+        if f is None or f.bidder_id != bidder.id:
             continue
-        out["places"].append({"file_id": str(f.id), "file": f.original_name, "page": loc.get("page"),
+        ctx = _context(db, task, loc.get("file_id"), loc.get("loc"))
+        if ctx is None:
+            continue
+        out["places"].append({"file_id": str(f.id), "file": f.original_name,
                               "renderable": renderable(f), **ctx})
     return out
 
