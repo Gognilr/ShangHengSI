@@ -1035,6 +1035,7 @@ def test_l06_conditions_only_on_final_owner_projection(db_sessionmaker, owner, r
     with db_sessionmaker() as db:
         file = db.scalar(select(TaskFile).where(TaskFile.task_id == task.id))
         file.doc_type = 'contract'
+        db.add(Party(task_id=task.id, code='[供应商_A]', role_label='供货人', is_our_party=True, confirmed=True))
         target = db.scalar(select(DocNode).where(DocNode.file_id == file.id, DocNode.ord == 2))
         loc = target.loc
         law = add_law(db, TITLE, published=date(2025, 3, 1), texts=(('第3条', RULE), ('第4条', '供货人应保存虚构补查附件。')))
