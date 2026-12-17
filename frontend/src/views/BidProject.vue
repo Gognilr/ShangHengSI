@@ -745,7 +745,10 @@ h1 { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis
 .result-shell .badges>.si-badge {white-space:nowrap;flex-shrink:0;}
 @media (min-width:761px) and (max-width:1120px) {
   .result-shell .head { flex-wrap:nowrap; }
-  .result-shell .identity { flex:1 1 270px; }
+  .result-shell .identity { flex:1 1 270px; position:relative; }
+  .result-shell .identity h1 { padding-inline-end:68px; }
+  .result-shell .trip-more { position:absolute; inset-inline-end:0; inset-block-start:2px; }
+  .result-shell .badges { flex-wrap:wrap; }
   .result-shell .acts { flex-wrap:nowrap; }
   .result-shell :deep(.lookup input) {width:86px;}
   .result-shell .head .si-badge {font:var(--si-font-caption);padding-inline:3px;}

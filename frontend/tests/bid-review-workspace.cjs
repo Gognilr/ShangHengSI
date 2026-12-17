@@ -125,10 +125,13 @@ test('两条核查路径：关键原件、低置信折叠、独立证据对及�
     await page.getByRole('button',{name:'展开主导航',exact:true}).click();assert.ok(await page.locator('#site-sidebar').isVisible());await page.getByRole('button',{name:'收起主导航',exact:true}).click()
     await page.setViewportSize({width:1024,height:768});await page.evaluate(()=>localStorage.setItem('si.appearance',JSON.stringify({shell:'night',fx:'off',fs:'md'})));await page.reload();await l.getByText('合同生效后，供货人须在六十个日历日内完成设备交付。').waitFor()
     assert.equal(await page.evaluate(()=>document.documentElement.dataset.shell),'night');assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth && document.querySelector('.main').scrollWidth===document.querySelector('.main').clientWidth))
+    const clearControls=await page.evaluate(()=>{const a=document.querySelector('.trip-more').getBoundingClientRect(),b=document.querySelector('header .lookup').getBoundingClientRect();return a.right<=b.left || a.bottom<=b.top || b.bottom<=a.top})
+    assert.ok(clearControls,'1024 夜间的处理进度入口不可被搜索框遮挡')
     await capture(page,'compare-1024-night')
     originalPair={...originalPair,requirement:{...originalPair.requirement,sources:[]},places:[]}
     await page.reload();await l.getByText(/未记录招标原文/).waitFor();await b.getByText(/未记录投标原文/).waitFor();assert.equal(await pane.locator('blockquote').count(),0)
     await page.getByRole('link',{name:'返回标书项目列表'}).click(); await page.waitForURL('**/bid'); await page.locator('#site-sidebar').waitFor({state:'visible'})
+    if (process.env.BID_COMPARE_SCREEN_ONLY==='1') {assert.deepEqual(errors,[]);return}
     data=payload();originalPair=null; await page.evaluate(()=>localStorage.setItem('si.appearance',JSON.stringify({shell:'light',fx:'off',fs:'md'})))
     await page.setViewportSize({width:1440,height:900});await page.goto(origin+routePath)
     const desk=page.getByRole('region',{name:'材料桌'})
