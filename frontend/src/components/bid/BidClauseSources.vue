@@ -6,6 +6,7 @@ import { ApiError } from '@/api/http'
 import { bidResultsKey } from './results'
 
 const props = defineProps<{ requirementId:string; bidderId:string }>()
+const emit=defineEmits<{tender:[];files:[id:string]}>()
 const ctx = inject(bidResultsKey)!
 const data = ref<BidCellDetail>(), error = ref(''), retry = ref(0)
 watch(() => [ctx.projectId, props.requirementId, props.bidderId, retry.value] as const, async ([project,rid,bid],_,cleanup) => {
@@ -27,7 +28,7 @@ const verdicts:Record<string,string>={yes:'响应',no:'疑似不响应',missing:
     <p v-else-if="!data" role="status">正在读取条款对应的原件…</p>
     <template v-else>
       <div v-if="data.cell" class="verdict"><span class="si-badge" :class="data.cell.source === 'model' ? 'is-ai' : 'is-brand'">{{ data.cell.source === 'model' ? '模型补查 · 请核实' : '本机计算' }}</span><b>{{ verdicts[data.cell.verdict] }}</b><span v-if="data.cell.cite==='unverified'">引文未经核实</span><p v-if="data.cell.reason">{{ data.cell.reason }}</p></div>
-      <BidOriginalSides :tender="data.requirement.sources" :bid="data.places" :bidder="data.bidder.name" />
+      <BidOriginalSides :tender="data.requirement.sources" :bid="data.places" :bidder="data.bidder.name" :bidder-id="bidderId" @tender="emit('tender')" @files="emit('files',$event)" />
     </template>
   </section>
 </template>

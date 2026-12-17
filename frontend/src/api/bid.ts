@@ -139,6 +139,8 @@ export interface BidPricing {
   items: { name: string; prices: Record<string, string | null>; fixed: boolean }[]
   pairs: { a: string; b: string; aligned: number; aligned_by: 'name' | 'row'; n?: number; mean_ratio?: string; cv?: string; level?: BidLevel; label?: string }[]
   aligned_by: Record<string, 'name' | 'row'>; base?: string
+  /** 可选的显式分包数据；旧接口未提供时不得推断谁未投。 */
+  lots?: { id:string;name:string;bidders:Record<string,{participation:'bid'|'not_bid'|'unknown';gross?:string|null;net?:string|null}> }[]
 }
 export type BidSignMark = 'stamped' | 'missing' | 'unclear'
 export interface BidSigning { bidder_id: string; file_id: string; file: string; page: number | null; loc: string; title: string; renderable: boolean; mark: BidSignMark | null }

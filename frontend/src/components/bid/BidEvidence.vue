@@ -11,6 +11,7 @@ import { bidResultsKey, bidTypeLabel, entrySteps, findingSource, sameSpans, scop
 
 // 证据栏（澄明 8.5 右栏）：单家的问题显示原件页图并框出命中处；两家之间的线索左右并排，相同处用琥珀色标出，右上角逐处翻看。
 const props = defineProps<{ entry: BidFinding }>()
+const emit=defineEmits<{tender:[];files:[id:string]}>()
 const ctx = inject(bidResultsKey)!
 const data = computed(() => ctx.data.value!)
 const at = ref(0)
@@ -99,9 +100,9 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
       <p v-if="basis" class="basis"><span class="k">依据</span>{{ basis }}</p>
     </div>
 
-    <BidClauseSources v-if="cellKeys" :requirement-id="cellKeys.rid" :bidder-id="cellKeys.bidder" />
+    <BidClauseSources v-if="cellKeys" :requirement-id="cellKeys.rid" :bidder-id="cellKeys.bidder" @tender="emit('tender')" @files="emit('files',$event)" />
 
-    <BidOriginalSides v-if="findingPair" :tender="findingPair.left" :bid="findingPair.right" :bidder="findingPair.bidder" />
+    <BidOriginalSides v-if="findingPair" :tender="findingPair.left" :bid="findingPair.right" :bidder="findingPair.bidder" :bidder-id="entry.bidder_ids[0]" @tender="emit('tender')" @files="emit('files',$event)" />
     <template v-if="dateSources">
       <div class="dates"><article v-for="(r,i) in dateSources" :key="i">
         <span>{{ r.label }}</span><strong>{{ r.value }}</strong>

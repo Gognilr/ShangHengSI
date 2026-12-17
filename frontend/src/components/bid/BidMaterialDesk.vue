@@ -3,13 +3,14 @@ import { computed, inject, ref } from 'vue'
 import { BookOpen, Files, Layers, ChevronRight, FolderOpen } from '@lucide/vue'
 import type { BidFile, BidProject, BidConclusionData, BidManualAction } from '@/api/bid'
 import { bidResultsKey, scopeStatus } from './results'
+import { bidderCoverageGap } from './bidCoverage'
 import { fileReadState } from './materialState'
 
 const props = defineProps<{ project: BidProject; conclusion?: BidConclusionData; selected: string }>()
 const emit = defineEmits<{ tender: []; files: [id: string]; bidder: [id: string]; clear: [] }>()
 const onlyIssues = ref(false)
 const badges = computed(() => Object.fromEntries((props.conclusion?.bidders ?? []).map(b => [b.id, b])))
-const hasIssues = (id: string) => Boolean((badges.value[id]?.severe ?? 0) + (badges.value[id]?.hint ?? 0))
+const hasIssues = (id: string) => Boolean((badges.value[id]?.severe ?? 0) + (badges.value[id]?.hint ?? 0)) || bidderCoverageGap(props.project,props.conclusion,id)
 const tender = computed(() => props.project.files.filter(f => !f.bidder_id))
 const submitted = computed(() => props.project.files.filter(f => !!f.bidder_id))
 const ctx = inject(bidResultsKey)!
@@ -91,17 +92,17 @@ function toggleIssues() {
       </li>
     </ul>
     <div class="filters">
-      <div class="filter-scroll" role="group" aria-label="投标人筛选" :class="{ single: project.bidders.length > 5 }">
+      <div class="filter-scroll" role="group" aria-label="投标人筛选" :class="{ single: project.bidders.length > 4 }">
         <button type="button" :aria-pressed="!selected" @click="emit('clear')">全项目</button>
         <button v-for="b in visible" :key="b.id" type="button" :aria-pressed="selected === b.id" :title="b.name" :aria-label="b.code.replace(/[（）()]/g, '') + ' ' + (b.short || b.name)" :aria-describedby="hasIssues(b.id) ? 'bidder-counts-' + b.id : undefined" @click="emit('bidder', b.id)">
           <span class="code">{{ b.code.replace(/[（）()]/g, '') }}</span>{{ b.short || b.name }}
           <span v-if="hasIssues(b.id)" :id="'bidder-counts-' + b.id" class="counts"><span v-if="badges[b.id]?.severe" class="severity">严重 {{ badges[b.id]!.severe }}</span>
-            <span v-if="badges[b.id]?.hint" class="caution">提示 {{ badges[b.id]!.hint }}</span></span>
+            <span v-if="badges[b.id]?.hint" class="caution">提示 {{ badges[b.id]!.hint }}</span><span v-if="bidderCoverageGap(project,conclusion,b.id)" class="caution">有缺口</span></span>
         </button>
         <span v-if="onlyIssues && !visible.length" class="sub">已列清单中没有标为严重或提示的投标人。</span>
       </div>
       <div class="filter-actions">
-        <button v-if="project.bidders.length > 5" type="button" :aria-pressed="onlyIssues" @click="toggleIssues">只看有异常</button>
+        <button type="button" :aria-pressed="onlyIssues" @click="toggleIssues">只看有异常</button>
         <button v-if="viewed" type="button" class="files" @click="emit('files', viewed.id)"><FolderOpen :size="14" />查看{{ viewed.short || viewed.name }}的文件</button>
       </div>
     </div>
@@ -122,7 +123,7 @@ h2 { margin:0; font:var(--si-font-label); color:var(--si-ink-1); white-space:now
 .label > svg { color: var(--si-blue-ink); flex: none; }
 .end { color: var(--si-ink-3); }
 .down { transform: rotate(90deg); }
-.gaps { grid-column:1/-1; margin: 0 0 5px; padding: 0; list-style: none; }
+.gaps { grid-column:1/-1; max-height:24vh; overflow:auto; margin: 0 0 5px; padding: 0; list-style: none; }
 .gaps li { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; padding: 8px 4px; border-bottom: 1px solid var(--si-hair-faint); }
 .gaps li > div { min-width: 0; overflow-wrap: anywhere; }
 .gaps b { font: var(--si-font-label); color: var(--si-ink-1); margin-inline-end: 8px; }

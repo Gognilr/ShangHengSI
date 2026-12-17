@@ -25,11 +25,14 @@ import { bidDeskShell } from '@/composables/bidDeskShell'
 import { workdeskKey } from '@/components/bid/workdeskKeys'
 import BidParallelSearch from '@/components/bid/BidParallelSearch.vue'
 import BidMaterialDesk from '@/components/bid/BidMaterialDesk.vue'
+import BidOnePage from '@/components/bid/BidOnePage.vue'
 import BidResults from '@/components/bid/BidResults.vue'
 import BidSentDrawer from '@/components/bid/BidSentDrawer.vue'
 
 const route = useRoute(), router = useRouter(), id = computed(() => String(route.params.id))
 const auth = useAuthStore()
+const onePage=ref(false)
+
 // 分类名与文件夹路径只用于页头显示（V34-B-01a）
 const categories = ref<BidCategory[]>([]), folderList = ref<BidFolder[]>([])
 void bidApi.categories().then(r => { categories.value = r.items }).catch(() => {})
@@ -100,7 +103,7 @@ async function load(initial: boolean) {
   } finally { if (current === generation && request === readRequest) loading.value = false }
 }
 watch(id, () => {
-  generation++; resetTimer(); searchActive.value = false; dismissSearch.value++; project.value = undefined; check.value = undefined; error.value = ''
+  generation++; resetTimer(); onePage.value=false; searchActive.value = false; dismissSearch.value++; project.value = undefined; check.value = undefined; error.value = ''
   grouped.value = []; groupDialog.value = false; tenderOpen.value = false; bidderOpen.value = ''; selected.value = ''
   void load(true)
 }, { immediate: true })
@@ -172,19 +175,22 @@ async function mark(body: BidMarkInput) {
     return false
   } finally { saving-- }
 }
-async function markSigning(pages: BidSigning[], mark: BidSignMark | null) {
-  if (!pages.length || pending.value || saving) return
+async function markSigning(pages: BidSigning[], mark: BidSignMark | null, batch=false) {
+  if (!pages.length || pending.value || saving) return false
   const taskId = id.value
   const before = pages.map(s => [s, s.mark] as const)
   pages.forEach(s => { s.mark = mark }); notice.value = ''; saving++
   try {
-    if (pages.length === 1) await bidApi.sign(taskId, pages[0]!, mark)
+    if (!batch && pages.length === 1) await bidApi.sign(taskId, pages[0]!, mark)
     else await bidApi.signBatch(taskId, pages.map(s => ({ file_id: s.file_id, page: s.page, loc: s.loc })), mark)
     const result = await bidApi.check(taskId)  // 缺章是严重问题，结论随之更新
-    if (id.value === taskId) check.value = result
+    if (id.value !== taskId) return false
+    check.value = result
+    return true
   } catch (e) {
     before.forEach(([s, m]) => { s.mark = m })
-    notice.value = e instanceof ApiError ? e.message : '标注没有保存，已恢复，请重试'
+    if (id.value === taskId) notice.value = e instanceof ApiError ? e.message : '标注未确认保存，请重新查看'
+    return false
   } finally { saving-- }
 }
 // 查看原件页：大图对话框，可翻页；loc 只框在打开的那一页
@@ -218,7 +224,11 @@ const tripSeconds = computed(() => {
   return e ? Object.values(e).reduce((n, v) => n + v, 0) : null
 })
 // 补查等你确认或失败时，工具条上的按钮带到结果区的模型补查卡
-function toModelCheck() { document.querySelector('.bidp .ai-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }
+function toModelCheck() {
+  const card=document.querySelector<HTMLDetailsElement>('.bidp .model-details')
+  if (card) {card.open=true;card.querySelector('summary')?.focus({preventScroll:true});return}
+  document.querySelector('.bidp .ai-card')?.scrollIntoView({behavior:'smooth',block:'center'})
+}
 const conclusion = computed(() => phase.value === 'results' ? check.value?.conclusion : undefined)
 const preliminary = computed(() => ['scanning', 'updating', 'failed', 'expired'].includes(check.value?.ocr_result?.state ?? ''))
 
@@ -456,8 +466,6 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
           <h1 :title="project.title">{{ project.title }}</h1>
           <div id="bid-head-metadata" />
         </div>
-        <BidParallelSearch v-if="phase === 'results'" :dismiss="dismissSearch"
-          @visible="searchActive = $event" />
         <div class="acts">
           <span v-if="startHint && phase === 'materials'" class="why">{{ startHint }}</span>
           <el-button v-if="phase === 'materials'" type="primary" :class="{ 'start-glow': startGlow }" :disabled="!canStart" @click="startCheck"><Play :size="16" :stroke-width="1.75" />开始检查</el-button>
@@ -467,6 +475,7 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
             <el-button type="primary" size="small" :loading="exporting" :disabled="!auth.can('use.export')" :title="auth.can('use.export') ? '' : '当前账号没有导出权限'" @click="exportReport('full')"><Download :size="16" :stroke-width="1.75" />导出问题清单</el-button>
           </template>
           <RowMore :disabled="pending">
+            <el-dropdown-item v-if="phase==='results'" @click="onePage=true">一页纸初审速览</el-dropdown-item>
             <el-dropdown-item @click="openSettings">项目设置</el-dropdown-item>
             <el-dropdown-item v-if="phase === 'results'" :disabled="reopenBlock" @click="reopen">返回修改材料</el-dropdown-item>
             <el-dropdown-item v-if="phase === 'results'" :disabled="exporting || !auth.can('use.export')" @click="exportReport('clues')">只导出跨家线索</el-dropdown-item>
@@ -478,6 +487,7 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
           </RowMore>
         </div>
       </header>
+      <BidOnePage v-if="phase==='results'" v-model="onePage" :project="project" :check="check" :can-print="auth.can('use.export')" />
       <Teleport to="#bid-head-metadata" :disabled="phase !== 'results'" defer>
       <div class="badges">
         <span class="si-badge is-line"><Calendar :size="13" :stroke-width="1.75" />任务开标日 {{ project.opening_date }}</span>
@@ -496,7 +506,10 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
       <SiNotice v-if="project.check.state === 'failed'" class="alert" type="error" :closable="false" :title="`检查没有完成：${project.check.error ?? '请重新开始'}`" />
 
       <BidMaterialDesk v-if="phase === 'results'" :project="project" :conclusion="conclusion" :selected="selected" @tender="tenderOpen = true" @files="bidderOpen = $event" @bidder="selectBidder" @clear="selected = ''" />
-      <BidResults v-if="phase === 'results'" class="results" :project="project" :bidder="selected" :model-key="modelKey" :search-active="searchActive" @exit-search="dismissSearch++" @changed="load(false)" @refresh="refreshCheck" @clear="selected = ''" @tender="tenderOpen = true" @retry="loadCheck" @files="bidderOpen = $event" />
+      <BidResults v-if="phase === 'results'" class="results" :project="project" :bidder="selected" :model-key="modelKey" :search-active="searchActive" @exit-search="dismissSearch++" @changed="load(false)" @refresh="refreshCheck" @clear="selected = ''" @tender="tenderOpen = true" @retry="loadCheck" @files="bidderOpen = $event" >
+        <template #search><BidParallelSearch :dismiss="dismissSearch"
+          @visible="searchActive = $event" /></template>
+      </BidResults>
 
       <template v-if="phase !== 'results'">
       <p class="upload-scope">仅加入已获授权、可查阅的材料副本；未启封的正式投标文件不得上传。</p>
@@ -752,6 +765,13 @@ h1 { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis
   .result-shell .acts { flex-wrap:nowrap; }
   .result-shell :deep(.lookup input) {width:86px;}
   .result-shell .head .si-badge {font:var(--si-font-caption);padding-inline:3px;}
+}
+@media (min-width:1024px) {
+  .bidp.result-shell { height:100vh; min-height:0; box-sizing:border-box; display:flex; flex-direction:column; padding-bottom:0; overflow:hidden; background:var(--si-bg-canvas); }
+  .result-shell .head { flex-wrap:nowrap; min-height:48px; flex-shrink:0; }
+  .result-shell .head .identity { flex:1 1 auto; }
+  .result-shell .head .acts { flex-shrink:0; }
+  .result-shell .results { flex:1 1 0; min-height:0; }
 }
 @media (max-width:760px){.result-shell .badges {flex-wrap:wrap;}}
 </style>

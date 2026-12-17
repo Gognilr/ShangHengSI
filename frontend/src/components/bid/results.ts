@@ -16,7 +16,7 @@ export interface BidResultsContext {
   mark: (body: BidMarkInput) => Promise<boolean>
   dismiss: (key: string, dismissed: boolean) => Promise<void>
   /** 签章页标注；多页时一次请求（本家全部已盖章） */
-  markSigning: (pages: BidSigning[], mark: BidSignMark | null) => Promise<void>
+  markSigning: (pages: BidSigning[], mark: BidSignMark | null, batch?: boolean) => Promise<boolean>
   /** 大图查看原件页；loc 为要框出的命中节点 */
   openPage: (fileId: string, page: number, loc?: string | null) => void
   /** 投标人代号（A、B…） */

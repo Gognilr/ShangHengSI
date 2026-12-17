@@ -3,6 +3,8 @@ import { computed, inject, nextTick, ref, watch } from 'vue'
 import { bidGroupLabel, type BidCell, type BidCheck, type BidFinding, type BidProject } from '@/api/bid'
 import BidEvidence from './BidEvidence.vue'
 import { amount, scale, useWidth } from './charts/chart'
+import { bidderCoverageGap } from './bidCoverage'
+import { distinctRates, fileQuote, lowSide, moneyText, quoteCents, type TaxMode } from './pricingBasis'
 import { bidResultsKey } from './results'
 
 const props = defineProps<{ project: BidProject; bidder: string }>()
@@ -13,10 +15,30 @@ const bidders = computed(() => props.project.bidders.filter(b => !props.bidder |
 const critical = computed(() => (data.value?.requirements ?? []).filter(r => r.group === 'veto' || r.group === 'substantive'))
 const byCell = computed(() => new Map((data.value?.cells ?? []).map(c => [c.bidder_id + ':' + c.requirement_id, c])))
 const price = (id: string) => pricing.value?.bidders[id]
-const quote = (id: string) => price(id)?.manual_total ? price(id)?.file_total : price(id)?.total
+const taxMode=ref<TaxMode>('gross')
+const lotId=ref('')
+const lots=computed(() => pricing.value?.lots??[])
+const selectedLot=computed(()=>lots.value.find(l=>l.id===lotId.value))
+const mixedRates = computed(() => !selectedLot.value && !!pricing.value && (!pricing.value.quote_mode || pricing.value.quote_mode==='fixed') && distinctRates(Object.values(pricing.value.bidders)).length>1)
+const basisAvailable = computed(() => !selectedLot.value && !!pricing.value && (!pricing.value.quote_mode || pricing.value.quote_mode==='fixed') && Object.values(pricing.value.bidders).some(p=>quoteCents(p,'gross')!==null || quoteCents(p,'net')!==null))
+const useTaxBasis=ref(false)
+const basisActive=computed(()=>basisAvailable.value && (mixedRates.value||useTaxBasis.value))
+function switchBasis(mode:TaxMode){taxMode.value=mode;useTaxBasis.value=true}
+const lotCell = (id:string) => selectedLot.value?.bidders[id]
+const quote = (id: string) => {
+  const lot=lotCell(id)
+  if (selectedLot.value) return lot?.participation === 'not_bid' ? '—（未投本包）' : (lot?.[taxMode.value] || null)
+  return basisActive.value ? moneyText(quoteCents(price(id),taxMode.value)) : fileQuote(price(id))
+}
+function lowEvidence(id:string) {
+  if(!pricing.value || selectedLot.value) return ''
+  const guild=pricing.value.bidders
+  const gross=lowSide(guild,id,'gross'), net=lowSide(guild,id,'net')
+  return [guild[id]?.low_price ? '原检查已列低价线索' : '',gross?'含税低 '+gross : '',net?'不含税低 '+net : ''].filter(Boolean).join(' · ')
+}
 const multiple = (id: string) => (price(id)?.totals_found.length ?? 0) > 1
 const checks = new Set(['row_calc','sum_rows','sum_total','tax_calc','uppercase'])
-const gapKinds = new Set(['pending_scan','empty_scan','low_scan_confidence','unread_file','scan_limit'])
+
 const arithmetic = computed(() => {
   const map = new Map<string, BidFinding[]>()
   const items = new Map((data.value?.items ?? []).map(item => [String(item.id), item.type]))
@@ -27,13 +49,7 @@ const arithmetic = computed(() => {
   return map
 })
 function complete(id: string) {
-  const files = props.project.files.filter(f => f.bidder_id === id)
-  const summary = data.value?.conclusion.bidder_summaries[id]
-  const bid = props.project.bidders.find(b => b.id === id)
-  return data.value?.state === 'done' && !!summary && files.length > 0 &&
-    files.every(f => f.state === 'done' && !f.warnings?.length) &&
-    (!bid?.ocr || bid.ocr.done === bid.ocr.total) &&
-    !summary.manual_actions.some(a => gapKinds.has(a.type))
+  return data.value?.state === 'done' && !bidderCoverageGap(props.project,data.value?.conclusion,id)
 }
 const arithmeticState = (id: string) => arithmetic.value.get(id)?.length ? arithmetic.value.get(id)!.length + ' 条需核对' :
   complete(id) && !!quote(id) && !multiple(id) && data.value?.conclusion.bidder_summaries[id]?.checks.some(c => c.key === 'pricing' && c.state === 'clear') ? '✓' : '待核原件'
@@ -45,17 +61,28 @@ function state(id: string, c?: BidCell) {
 }
 const history = computed(() => bidders.value.flatMap(b => price(b.id)?.opening ? [{ b, entry:price(b.id)!.opening! }] : []))
 const mixed = computed(() => Object.values(pricing.value?.bidders ?? {}).some(p => p.manual_total))
-const showChart = computed(() => !mixed.value && (pricing.value?.compare?.n ?? 0) >= 2)
+const converted=computed(()=>{
+  const amounts=Object.entries(pricing.value?.bidders??{}).flatMap(([id,p])=>{const cents=quoteCents(p,taxMode.value);return p.currency && cents!==null ? [{id,currency:p.currency,cents}] : []})
+  return new Set(amounts.map(a=>a.currency)).size===1 ? amounts : []
+})
+const displayMean=computed(()=>{
+  if(!basisActive.value)return pricing.value?.compare?.mean
+  const list=converted.value
+  if(list.length<2)return null
+  return moneyText((list.reduce((n,row)=>n+row.cents,0n)+BigInt(list.length)/2n)/BigInt(list.length))
+})
+const showChart = computed(() => !selectedLot.value && (basisActive.value ? converted.value.length>=2 : !mixed.value && (pricing.value?.compare?.n ?? 0) >= 2))
 const chart = ref<HTMLElement>()
 const width = useWidth(chart)
 const points = computed(() => bidders.value.flatMap((b, i) => {
   const value = amount(quote(b.id)?.replace(/%/g, ''))
   const comparison = price(b.id)
-  return Number.isFinite(value) && comparison?.vs_mean && !comparison.not_compared && !multiple(b.id)
+  const included=basisActive.value ? converted.value.some(c=>c.id===b.id) : !!comparison?.vs_mean&&!comparison.not_compared
+  return Number.isFinite(value) && included && !multiple(b.id)
     ? [{ id: b.id, value, name: b.code + ' ' + (b.short || b.name), label: b.short || b.code, i }] : []
 }))
-const mean = computed(() => amount(pricing.value?.compare?.mean.replace(/%/g, '')))
-const thresholds = computed(() => [...new Set(bidders.value.flatMap(b => {
+const mean = computed(() => amount(displayMean.value?.replace(/%/g, '')))
+const thresholds = computed(() => basisActive.value ? [] : [...new Set(bidders.value.flatMap(b => {
   const sample = amount(price(b.id)?.low_price?.others_mean.replace(/%/g, ''))
   return Number.isFinite(sample) ? [sample * .8] : []
 }))])
@@ -107,6 +134,13 @@ function openQuote(id: string) {
 <template>
   <section class="matrix si-card" aria-label="报价与关键项横表">
     <header><div><h3>报价与关键项</h3><p>按材料录入顺序对照。仅提供原件核对线索，不作价格排序或推荐。</p></div></header>
+    <div v-if="basisAvailable || lots.length" class="tax-toolbar">
+      <p v-if="mixedRates" class="warn"><b>混合税率提醒</b> · 保留原检查与两种可比较口径的低价线索，不作静默免检。</p>
+      <p v-if="useTaxBasis && taxMode==='net'">当前为不含税内部试算口径，法定评标口径以招标文件为准。</p>
+      <div class="tax-buttons"><button type="button" :aria-pressed="taxMode==='gross' && basisActive" @click="switchBasis('gross')">按含税价看</button>
+        <button type="button" :aria-pressed="taxMode==='net'" @click="switchBasis('net')">按不含税试算</button></div>
+      <label v-if="lots.length">标段 <select v-model="lotId"><option value="">项目口径</option><option v-for="lot in lots" :key="lot.id" :value="lot.id">{{ lot.name }}</option></select></label>
+    </div>
     <div ref="chart" class="plot">
       <template v-if="showChart && points.length">
         <h4>书面报价分布</h4>
@@ -121,8 +155,9 @@ function openQuote(id: string) {
             <text :x="p.at" :y="13 + p.tier * 19" text-anchor="middle">{{ p.label }}</text>
           </g>
         </svg>
-        <p class="legend"><span>┄ 同口径均价 {{ pricing?.compare?.mean }}</span><span v-if="thresholds.length" class="warn">┄ 已触发提示者的其他家均价 × 80%</span></p>
+        <p class="legend"><span>┄ 同口径均价 {{ displayMean }}</span><span v-if="thresholds.length" class="warn">┄ 已触发提示者的其他家均价 × 80%</span></p>
       </template>
+      <p v-else-if="useTaxBasis || mixedRates">不同口径的金额不混入原比较标尺；未能确认总额或税率时不试算。</p>
       <p v-else-if="mixed" class="warn">旧项目的比较值含人工录入，不作为文件报价的分布或偏离依据。</p>
       <p v-else>未取得至少两家同口径书面报价的比较数据。</p>
     </div>
@@ -131,19 +166,21 @@ function openQuote(id: string) {
         <thead><tr><th scope="col">核对项</th><th v-for="b in bidders" :key="b.id" scope="col" :title="b.name">{{ b.code }} {{ b.short || b.name }}</th></tr></thead>
         <tbody>
           <tr><th scope="row">{{ pricing?.quote_mode && pricing.quote_mode !== 'fixed' ? '文件报价 / 费率' : '文件报价' }}</th><td v-for="b in bidders" :key="b.id">
-            <button v-if="price(b.id)?.source?.file_id && price(b.id)?.source?.page && ctx.renderable.value[price(b.id)!.source!.file_id!]" type="button"
+            <button v-if="!selectedLot && price(b.id)?.source?.file_id && price(b.id)?.source?.page && ctx.renderable.value[price(b.id)!.source!.file_id!]" type="button"
               class="link" @click="openQuote(b.id)">{{ quote(b.id) || '查看报价原件' }}<small> · 原件</small></button>
-            <strong v-else>{{ quote(b.id) || '未识别' }}</strong>
-            <small v-if="multiple(b.id)" class="danger">多处不同报价：{{ price(b.id)?.totals_found.join(' / ') }}</small>
+            <strong v-else>{{ quote(b.id) || (selectedLot ? '未识别报价（待核原件）' : '未识别') }}</strong>
+            <small v-if="!selectedLot && multiple(b.id)" class="danger">多处不同报价：{{ price(b.id)?.totals_found.join(' / ') }}</small>
             <small v-else-if="!quote(b.id)">请核对报价原件</small>
-            <small v-if="price(b.id)?.tax_basis || price(b.id)?.tax_rate || price(b.id)?.tax_pairs?.length">
+            <small v-if="!selectedLot && (price(b.id)?.tax_basis || price(b.id)?.tax_rate || price(b.id)?.tax_pairs?.length)">
               {{ price(b.id)?.tax_basis }} {{ price(b.id)?.tax_rate || [...new Set(price(b.id)?.tax_pairs?.map(p => p.rate))].join(' / ') }}
             </small>
           </td></tr>
           <tr><th scope="row">偏离均价</th><td v-for="b in bidders" :key="b.id">
-            <template v-if="!mixed && price(b.id)?.vs_mean">{{ price(b.id)?.vs_mean }}<small v-if="price(b.id)?.low_price" class="warn">已列低价核对线索</small></template>
+            <template v-if="!mixed && !mixedRates && !useTaxBasis && !selectedLot && price(b.id)?.vs_mean">{{ price(b.id)?.vs_mean }}<small v-if="price(b.id)?.low_price" class="warn">已列低价核对线索</small></template>
             <span v-else>未纳入比较</span>
           </td></tr>
+          <tr v-if="mixedRates || useTaxBasis"><th scope="row">异常低价线索（双口径）</th><td v-for="b in bidders" :key="b.id"><span :class="{warn:lowEvidence(b.id)}">{{ lowEvidence(b.id) || '本次未列出；不代表无风险' }}</span></td></tr>
+          <tr><th scope="row">材料覆盖完整性</th><td v-for="b in bidders" :key="b.id">{{ complete(b.id) ? '见检查范围' : '含未覆盖材料' }}</td></tr>
           <tr><th scope="row">报价算术与大小写</th><td v-for="b in bidders" :key="b.id">
             <button v-if="arithmetic.has(b.id)" class="link warn" type="button" @click="show('报价算术与大小写 · ' + (b.short || b.name), arithmetic.get(b.id)!)">{{ arithmeticState(b.id) }}</button>
             <span v-else-if="arithmeticState(b.id) === '✓'" class="quiet" aria-label="已覆盖范围未列异常">✓</span><span v-else class="warn">待核原件</span>
@@ -202,4 +239,11 @@ th small,td small,.clause { display:block; } .link small { display:inline; }
 .link.quiet { color:var(--si-ink-3); } .link.warn { color:var(--si-warn-ink); }
 .link:focus-visible,.scroll:focus-visible,summary:focus-visible { outline:2px solid var(--si-focus); outline-offset:-2px; }
 .drill { display:grid; gap:8px; } summary { cursor:pointer; } details[open] summary { margin-bottom:8px; }
+
+.tax-toolbar {display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;padding:8px 10px;border-block:1px solid var(--si-hair);background:var(--si-surface-2);}
+.tax-toolbar .warn {padding:4px 7px;background:var(--si-warn-soft);border-radius:var(--si-radius-tag);}
+.tax-buttons {display:inline-flex;gap:4px;margin-inline-start:auto;}
+.tax-buttons button {padding:3px 7px;border:1px solid var(--si-hair);border-radius:var(--si-radius-tag);background:var(--si-surface-1);color:var(--si-ink-2);cursor:pointer;}
+.tax-buttons button[aria-pressed=true] {background:var(--si-zone-l);color:var(--si-blue-ink);border-color:var(--si-brand);}
+@media(min-width:1024px){.matrix{display:flex;flex-direction:column;}.matrix .scroll{max-height:none;}.matrix > .scroll{flex:1 1 auto;min-height:6rem;}.drill,.matrix > details{flex:none;}}
 </style>

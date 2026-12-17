@@ -6,9 +6,11 @@ import BidEvidence from './BidEvidence.vue'
 import BidClauseSources from './BidClauseSources.vue'
 import BidModelCheck from './BidModelCheck.vue'
 import BidPageShot from './BidPageShot.vue'
+import BidReviewRow from './BidReviewRow.vue'
 import BidPricingMatrix from './BidPricingMatrix.vue'
 import BidSigningWall from './BidSigningWall.vue'
 import BidSigningMark from './BidSigningMark.vue'
+import { buildSignSlots, requiredPending } from './signingSlots'
 import { workdeskKey } from './workdeskKeys'
 import { bidResultsKey, checkStatus, findingSource, placeText, scopePlace, scopeStatus } from './results'
 import { manualQueue, pairQueue, type ReviewRow } from './reviewWorkspace'
@@ -31,6 +33,7 @@ const pricingCount = computed(() => (dataBidders.value).filter(b => {
 }).length)
 const dataBidders = computed(() => props.project.bidders.filter(b => !props.bidder || b.id === props.bidder))
 const signPages = computed(() => (ctx.data.value?.signing ?? []).filter(s => !props.bidder || s.bidder_id === props.bidder))
+const signGlobal=computed(()=>requiredPending(buildSignSlots(ctx.data.value?.requirements??[],ctx.data.value?.signing??[]),props.project.bidders.map(b=>b.id)))
 const unmarked = computed(() => signPages.value.filter(s => s.mark == null).length)
 const signMatch = computed(() => {
   const a = action.value
@@ -57,7 +60,7 @@ const buckets = computed(() => {
   for (const row of [...manual.value.main, ...manual.value.scans]) {
     const f=row.finding, a=row.action
     if (f?.review_state === 'dismissed') continue
-    if (a && gapTypes.has(a.type)) gaps.push(row)
+    if (a && gapTypes.has(a.type) && !priorityGapKeys.value.has(row.key)) gaps.push(row)
     else if (f?.level === 'severe') critical.push(row)
     else pending.push(row)
   }
@@ -65,7 +68,7 @@ const buckets = computed(() => {
 })
 const uncovered = computed(() => (summary.value?.checks ?? []).filter(r => ['insufficient','coverage_unknown'].includes(r.state)))
 const rows = computed<ReviewRow[]>(() => [
-  ...(lane.value === 'manual' ? [...buckets.value.critical,...buckets.value.pending, ...buckets.value.gaps.filter(r => showScans.value || priorityGapKeys.value.has(r.key))] :
+  ...(lane.value === 'manual' ? [...buckets.value.critical,...buckets.value.pending, ...(showScans.value ? buckets.value.gaps : [])] :
     [...crossRows.value.pairs.flatMap(p => p.rows), ...crossRows.value.references]),
   ...(showDismissed.value ? excluded.value : []),
 ])
@@ -78,16 +81,74 @@ const reviewInfo = computed(() => current.value?.finding ?? current.value?.actio
 const editor = ref(''), noteOpen = ref(false)
 const stateOf = (r?: ReviewRow): BidReviewState => r?.finding?.review_state ?? r?.action?.review_state ?? (r?.finding?.dismissed ? 'dismissed' : 'pending')
 const state = computed(() => stateOf(current.value))
-const words: Record<BidReviewState, string> = { pending:'未过目', confirmed:'已确认', clarify:'拟澄清', dismissed:'已排除' }
+const unread = computed(() => (lane.value === 'manual'
+  ? [...buckets.value.critical,...buckets.value.pending,...buckets.value.gaps]
+  : [...crossRows.value.pairs.flatMap(p=>p.rows),...crossRows.value.references]).filter(row=>stateOf(row)==='pending').length)
+let readTimer: ReturnType<typeof setTimeout> | undefined
+function cancelRead() { clearTimeout(readTimer); readTimer = undefined }
+watch([lane,selected,() => props.bidder,() => props.project.id,() => props.searchActive], cancelRead, {flush:'sync'})
+function canMark(row: ReviewRow) { return !!progress.value && (!!row.finding || !!row.action?.key) }
+function confirmRead(row = current.value) {
+  cancelRead()
+  if (!row || !canMark(row) || stateOf(row) !== 'pending' || busy.value || props.searchActive) return
+  busy.value = row.key
+  void ctx.mark({key:row.key,status:'confirmed'}).finally(() => { busy.value = '' })
+}
+function select(row: ReviewRow) {
+  selected.value = row.key
+  cancelRead()
+  if (!canMark(row) || stateOf(row)!=='pending') return
+  readTimer = setTimeout(() => {
+    if (selected.value === row.key && document.visibilityState === 'visible' && document.hasFocus()) confirmRead(row)
+  },1200)
+}
+function toggleRead(row: ReviewRow) {
+  cancelRead()
+  if (!canMark(row) || busy.value || !['pending','confirmed'].includes(stateOf(row))) return
+  if (stateOf(row)==='pending') { confirmRead(row); return }
+  busy.value = row.key
+  void ctx.mark({key:row.key,status:'pending'}).finally(() => { busy.value = '' })
+}
+function readInteraction(event: MouseEvent) {
+  const b = event.target instanceof Element ? event.target.closest('button') : null
+  if (b && /原件|上一处|下一处|放大/.test(b.getAttribute('aria-label') || b.textContent || '')) confirmRead()
+}
+function nextPending() {
+  const currentLane=lane.value
+  const unhandled=(row: ReviewRow)=>stateOf(row)==='pending' && row.key!==selected.value
+  const groups = {
+    manual:[...buckets.value.critical,...buckets.value.pending,...buckets.value.gaps],
+    cross:[...crossRows.value.pairs.flatMap(p=>p.rows),...crossRows.value.references]
+  }
+  const both = currentLane === 'cross' ? (['cross','manual'] as const) : (['manual','cross'] as const)
+  for(const next of both) {
+    const group=groups[next]
+    const at=group.findIndex(row=>row.key===selected.value)
+    const row=[...group.slice(at+1),...group.slice(0,at+1)].find(unhandled)
+    if(!row) continue
+    lane.value=next
+    void nextTick(() => {
+      if(next==='manual' && buckets.value.gaps.some(item=>item.key===row.key)) showScans.value=true
+      select(row)
+      void nextTick(() => root.value?.querySelector('.queue [aria-pressed="true"]')?.scrollIntoView({block:'nearest'}))
+    })
+    return
+  }
+  if (currentLane !== 'signing' && (unmarked.value || signGlobal.value.pending)) lane.value='signing'
+  if (lane.value==='signing') signingNext.value++
+}
+const signingNext = ref(0)
 watch([() => current.value?.key, () => props.project.id], () => {
   editor.value = reviewInfo.value?.note ?? ''; noteOpen.value = Boolean(editor.value)
 }, { immediate:true })
 function markCurrent(status?: BidReviewState) {
+  cancelRead()
   if (!current.value || busy.value) return
   if (!progress.value) {
     if (status === 'dismissed' && current.value.finding) void toggle(current.value.finding)
     return
   }
+  if (!canMark(current.value)) return
   const next = status === state.value ? 'pending' : status
   const body: BidMarkInput = {key:current.value.key}
   if (next) body.status = next
@@ -137,8 +198,11 @@ function checkCounts(r:BidScopeCheck) {
 }
 async function toggle(f:BidFinding) { if (busy.value) return; busy.value = f.id; try { await ctx.dismiss(f.id,!f.dismissed) } finally { busy.value = '' } }
 function keyboard(event: KeyboardEvent) {
-  if (props.searchActive || !root.value?.isConnected || (lane.value !== 'manual' && lane.value !== 'cross') || !workdeskKey(event)) return
+  if (props.searchActive || !root.value?.isConnected || !workdeskKey(event)) return
   const key = event.key.toLowerCase()
+  if (key === 'n' && !event.repeat) { event.preventDefault(); nextPending(); return }
+  if (lane.value !== 'manual' && lane.value !== 'cross') return
+  if (key === 'u' && current.value && state.value==='confirmed' && !event.repeat) { event.preventDefault(); toggleRead(current.value); return }
   if (key === 'z' && !event.repeat) { event.preventDefault(); wide.value = !wide.value }
   if (key === 'd' && current.value && !event.repeat && !busy.value) { event.preventDefault(); markCurrent('dismissed') }
   if ((key === 'c' || key === 'q') && current.value && progress.value && !event.repeat && !busy.value) { event.preventDefault(); markCurrent(key === 'c' ? 'confirmed' : 'clarify') }
@@ -147,22 +211,22 @@ function keyboard(event: KeyboardEvent) {
   const row = rows.value[Math.max(0, Math.min(rows.value.length - 1, i + (key === 'j' ? 1 : -1)))]
   if (!row) return
   event.preventDefault()
-  selected.value = row.key
+  select(row)
   void nextTick(() => root.value?.querySelector('.queue [aria-pressed="true"]')?.scrollIntoView({block:'nearest'}))
 }
-onMounted(() => window.addEventListener('keydown', keyboard))
-onBeforeUnmount(() => window.removeEventListener('keydown', keyboard))
+onMounted(() => { window.addEventListener('keydown', keyboard); window.addEventListener('blur',cancelRead) })
+onBeforeUnmount(() => { cancelRead(); window.removeEventListener('blur',cancelRead); window.removeEventListener('keydown', keyboard) })
 </script>
 <template>
   <section ref="root" class="workspace" aria-labelledby="workspace-title">
-    <header class="wh"><h2 class="sr-only" id="workspace-title">核查工作台</h2>
-      <p class="scope"><span v-if="progress" class="progress" role="status">已过目 {{ progress.done }} / {{ progress.total }}<template v-if="progress.clarify"> · 拟澄清 {{ progress.clarify }}</template></span>{{ scope }}<button v-if="bidder" class="link" type="button" @click="emit('clear')">返回全项目</button></p></header>
+    <div class="desk-tabs"><header class="wh"><h2 class="sr-only" id="workspace-title">核查工作台</h2>
+      <p class="scope"><span v-if="progress" class="progress" role="status">已过目 {{ progress.done }} / {{ progress.total }}<template v-if="progress.clarify"> · 拟澄清 {{ progress.clarify }}</template></span><button v-if="progress" class="link total-left" type="button" aria-keyshortcuts="N" @click="nextPending">待清零 {{ Math.max(0,progress.total-progress.done)+signGlobal.pending }} / {{ progress.total+signGlobal.total }}</button>{{ scope }}<button v-if="bidder" class="link" type="button" @click="emit('clear')">返回全项目</button></p></header>
       <div v-if="c" class="lanes" role="group" aria-label="核查视图">
         <button type="button" :aria-pressed="!searchActive && lane === 'manual'" @click="lane = 'manual'; if (searchActive) emit('exit-search')"><ClipboardList :size="20" /><span><b>人工核对</b><small>条款、日期、报价与原件</small></span><strong>{{ manualCount }} 项</strong></button>
         <button type="button" :aria-pressed="!searchActive && lane === 'cross'" @click="lane = 'cross'; if (searchActive) emit('exit-search')"><GitCompareArrows :size="20" /><span><b>跨家线索</b><small>对照两家材料中的相同或异常之处</small></span><strong>{{ crossBadge }}</strong></button>
         <button type="button" :aria-pressed="!searchActive && lane === 'pricing'" @click="lane = 'pricing'; if (searchActive) emit('exit-search')"><ReceiptText :size="19" /><span><b>报价与关键项</b><small>文件报价与关键条款</small></span><strong>{{ pricingCount ? '已识别 ' + pricingCount + ' 家' : '未识别' }}</strong></button>
         <button type="button" :aria-pressed="!searchActive && lane === 'signing'" @click="lane = 'signing'; if (searchActive) emit('exit-search')"><Stamp :size="19" /><span><b>签章快审</b><small>人工核对投标格式页</small></span><strong>{{ signPages.length && !unmarked ? '✓ ' : '' }}待标 {{ unmarked }} / 共 {{ signPages.length }} 页</strong></button>
-      </div>
+      </div><header class="desk-search"><slot name="search" /></header></div>
     <div class="workpane">
       <div v-show="searchActive" id="bid-original-search-results" />
       <div v-show="!searchActive" :inert="searchActive || undefined" class="workpane-content">
@@ -170,46 +234,49 @@ onBeforeUnmount(() => window.removeEventListener('keydown', keyboard))
     <template v-else>
       <p v-if="result?.note" class="notice"><Info :size="15" />{{ result.note }} <button v-if="result.state === 'failed'" type="button" class="link" @click="emit('refresh')">重试更新</button></p>
       <BidPricingMatrix v-if="lane === 'pricing'" :project="project" :bidder="bidder" />
-      <BidSigningWall v-else-if="lane === 'signing'" :project="project" :bidder="bidder" />
+      <BidSigningWall v-else-if="lane === 'signing'" :project="project" :bidder="bidder" :next-pending="signingNext" :active="!searchActive" />
       <div v-else class="columns" :class="{ wide }">
         <section v-if="!wide" class="queue si-card" :aria-label="lane === 'manual' ? '人工核对清单' : '跨家线索清单'">
-          <header class="section-h"><h3>{{ lane === 'manual' ? '待核对事项' : '直接关联的投标人' }}</h3>
+          <header class="section-h"><h3>{{ lane === 'manual' ? '待核对事项' : '直接关联的投标人' }} <small v-if="progress" class="unread">未核查 {{ unread }}</small></h3>
             <span>{{ lane === 'manual' ? (summary ? scopeStatus[summary.state] : '覆盖未知') : crossScope }}</span></header>
-          <template v-if="lane === 'manual'">
+          <div class="queue-scroll"><template v-if="lane === 'manual'">
             <section v-for="group in [{title:'红线线索',note:'系统标为严重，仍须核实',items:buckets.critical},{title:'人工核查',note:'待对照材料',items:buckets.pending}]" :key="group.title" class="bucket">
-              <h4 :class="{danger:group.title === '红线线索'}">{{ group.title }} <b>{{ group.items.length }}</b><small>{{ group.note }}</small></h4>
-              <button v-for="r in group.items" :key="r.key" type="button" class="row" :aria-pressed="selected === r.key" @click="selected = r.key"><i :class="{severe:r.finding?.level==='severe'}" aria-hidden="true"/><span><b>{{ label(r) }} <span v-if="progress" class="review-state" :class="stateOf(r)">{{ stateOf(r)==='pending' ? '○' : words[stateOf(r)] }}</span></b><small>{{ meta(r) }}</small></span><ChevronRight :size="15" /></button>
+              <h4 :class="group.title === '红线线索' ? 'danger' : 'manual'">{{ group.title }} <b>{{ group.items.length }}</b><small>{{ group.note }}</small></h4>
+              <BidReviewRow v-for="r in group.items" :key="r.key" :label="label(r)" :selected="selected === r.key" :state="stateOf(r)" :markable="canMark(r)" :important-scan="priorityGapKeys.has(r.key)" @select="select(r)" @read="toggleRead(r)">{{ meta(r) }}</BidReviewRow>
               <p v-if="!group.items.length" class="group-empty">本组未列出事项</p>
             </section>
-            <button type="button" class="fold bucket-toggle" :aria-expanded="showScans" @click="showScans = !showScans"><ChevronRight :size="15" :class="{rotate:showScans}"/>覆盖盲区 <b>{{ buckets.gaps.length }} 项</b><small v-if="uncovered.length">{{ uncovered.length }} 个检查范围受限</small></button>
-            <div class="bucket" v-if="showScans || priorityGapKeys.size">
-              <p v-if="!buckets.gaps.length && !uncovered.length" class="group-empty">{{ summary ? '未列出具体缺口，不代表全覆盖。' : '未取得本次覆盖记录。' }}</p>
-              <p v-for="check in (showScans ? uncovered : [])" :key="check.key" class="group-empty">{{ check.title }} · {{ check.basis }}</p>
-              <button v-for="r in buckets.gaps.filter(row => showScans || priorityGapKeys.has(row.key))" :key="r.key" type="button" class="row minor" :aria-pressed="selected === r.key" @click="selected = r.key"><span><b>{{ label(r) }}</b><small>{{ meta(r) }}</small></span></button>
-            </div>
+
           </template>
           <template v-else>
             <section v-for="p in crossRows.pairs" :key="p.key" class="pair-group">
               <h4>{{ who(p.ids) }}<span>{{ ['优先核对','待核对','仅供参考'][p.rank] }}</span></h4>
-              <button v-for="r in p.rows" :key="r.key" type="button" class="row" :aria-pressed="selected === r.key" @click="selected = r.key"><span><b>{{ label(r) }} <span v-if="progress" class="review-state" :class="stateOf(r)">{{ stateOf(r) === 'confirmed' ? '✓ 已确认' : stateOf(r) === 'pending' ? '○' : words[stateOf(r)] }}</span></b><small>{{ r.finding?.evidence?.length ?? 0 }} 条证据记录</small></span><ChevronRight :size="15" /></button>
+              <BidReviewRow v-for="r in p.rows" :key="r.key" :label="label(r)" :selected="selected === r.key" :state="stateOf(r)" :markable="canMark(r)" :important-scan="priorityGapKeys.has(r.key)" @select="select(r)" @read="toggleRead(r)">{{ r.finding?.evidence?.length ?? 0 }} 条证据记录</BidReviewRow>
             </section>
             <section v-if="crossRows.references.length" class="pair-group"><h4>项目参考<span>不归入两家关系</span></h4>
-              <button v-for="r in crossRows.references" :key="r.key" type="button" class="row" :aria-pressed="selected === r.key" @click="selected = r.key"><span><b>{{ label(r) }} <span v-if="progress" class="review-state" :class="stateOf(r)">{{ stateOf(r) === 'confirmed' ? '✓ 已确认' : stateOf(r) === 'pending' ? '○' : words[stateOf(r)] }}</span></b><small>{{ who(r.finding!.bidder_ids) }}</small></span><ChevronRight :size="15" /></button>
+              <BidReviewRow v-for="r in crossRows.references" :key="r.key" :label="label(r)" :selected="selected === r.key" :state="stateOf(r)" :markable="canMark(r)" :important-scan="priorityGapKeys.has(r.key)" @select="select(r)" @read="toggleRead(r)">{{ who(r.finding!.bidder_ids) }}</BidReviewRow>
             </section>
             <p v-if="!crossRows.pairs.length" class="empty" role="status">{{ noCross }}</p>
             <p v-if="cross?.coverage && cross.coverage !== 'complete'" class="explain">未比对或未读到的材料不在结论内。</p>
           </template>
+          </div><div class="queue-foot"><div v-if="lane === 'manual'">            <button type="button" class="fold bucket-toggle" :aria-expanded="showScans" @click="showScans = !showScans"><ChevronRight :size="15" :class="{rotate:showScans}"/>覆盖盲区 <b>{{ buckets.gaps.length }} 项</b><small v-if="uncovered.length">{{ uncovered.length }} 个检查范围受限</small></button>
+            <div class="bucket" v-if="showScans">
+              <p v-if="!buckets.gaps.length && !uncovered.length" class="group-empty">{{ summary ? '未列出具体缺口，不代表全覆盖。' : '未取得本次覆盖记录。' }}</p>
+              <p v-for="check in (showScans ? uncovered : [])" :key="check.key" class="group-empty">{{ check.title }} · {{ check.basis }}</p>
+              <BidReviewRow v-for="r in buckets.gaps" :key="r.key" :label="label(r)" :selected="selected === r.key" :state="stateOf(r)" :markable="canMark(r)" :important-scan="priorityGapKeys.has(r.key)" @select="select(r)" @read="toggleRead(r)">{{ meta(r) }}</BidReviewRow>
+            </div>
+</div>
           <button v-if="excluded.length || lane === 'manual'" type="button" class="fold bucket-toggle" :aria-expanded="showDismissed" @click="showDismissed = !showDismissed"><ChevronRight :size="15" :class="{ rotate: showDismissed }" />已排除 {{ excluded.length }} 项</button>
-          <template v-if="showDismissed"><p v-if="!excluded.length" class="group-empty">没有已排除的记录。</p><button v-for="r in excluded" :key="r.key" type="button" class="row minor" :aria-pressed="selected === r.key" @click="selected = r.key"><span><b>{{ label(r) }} <span v-if="progress" class="review-state" :class="stateOf(r)">{{ stateOf(r) === 'confirmed' ? '✓ 已确认' : stateOf(r) === 'pending' ? '○' : words[stateOf(r)] }}</span></b><small>{{ meta(r) }}</small></span></button></template>
+          <template v-if="showDismissed"><p v-if="!excluded.length" class="group-empty">没有已排除的记录。</p><BidReviewRow v-for="r in excluded" :key="r.key" :label="label(r)" :selected="selected === r.key" :state="stateOf(r)" :markable="canMark(r)" :important-scan="priorityGapKeys.has(r.key)" @select="select(r)" @read="toggleRead(r)">{{ meta(r) }}</BidReviewRow></template>
+</div>
         </section>
-        <div class="detail">
-          <div class="detail-tools"><button class="link" type="button" :aria-pressed="wide" @click="wide = !wide"><Maximize2 :size="14" />{{ wide ? '恢复清单（Z）' : '宽屏看原件（Z）' }}</button></div>
-          <template v-if="current?.finding"><BidEvidence :key="current.key" :entry="current.finding" />
+        <div class="detail si-card">
+          <div class="detail-tools"><b>{{ current?.finding?.requirement_id||rule ? '证据 · 条款与双原文' : '证据 · 核对材料' }}</b><button class="link" type="button" :aria-pressed="wide" @click="wide = !wide"><Maximize2 :size="14" />{{ wide ? '恢复清单（Z）' : '宽屏看原件（Z）' }}</button></div>
+          <div class="detail-scroll" @click="readInteraction"><template v-if="current?.finding"><BidEvidence :key="current.key" :entry="current.finding" @tender="emit('tender')" @files="emit('files',$event)" />
             <div v-if="!progress" class="decision"><span>{{ findingSource[current.finding.source] }} · 仅处理本项</span><button class="link" type="button" :disabled="busy === current.finding.id" @click="toggle(current.finding)">{{ current.finding.dismissed ? '撤销排除' : '不是问题' }}</button></div>
           </template>
           <section v-else-if="action" class="action si-card" aria-label="人工核对依据"><header class="section-h"><h3>核对依据</h3><span>原件与记录</span></header>
             <h4>{{ action.text }}</h4><p v-if="action.reason">{{ action.reason }}</p><p class="location">{{ meta(current!) }}</p><p v-if="rule">{{ '第 ' + rule.seq + ' 条：' + rule.text }}</p>
-            <BidClauseSources v-if="action.type === 'clause' && action.requirement_id && action.bidder_id" :requirement-id="action.requirement_id" :bidder-id="action.bidder_id" />
+            <BidClauseSources v-if="action.type === 'clause' && action.requirement_id && action.bidder_id" :requirement-id="action.requirement_id" :bidder-id="action.bidder_id" @tender="emit('tender')" @files="emit('files',$event)" />
             <template v-else-if="action.file_id && action.page && ctx.renderable.value[action.file_id]"><BidPageShot :project-id="ctx.projectId" :file-id="action.file_id" :page="action.page" :loc="action.loc" :alt="scopePlace(action,ctx.fileNames.value)" @zoom="ctx.openPage(action.file_id!,action.page!,action.loc)" /></template>
             <p v-else-if="!action.file_id || !action.page">未记录可预览的原件页，请核对原始材料。</p>
             <BidSigningMark v-if="signMatch" class="inline-mark" :entry="signMatch" />
@@ -218,12 +285,11 @@ onBeforeUnmount(() => window.removeEventListener('keydown', keyboard))
               <button v-else type="button" class="link" @click="emit('tender')">查看招标材料</button></aside>
           </section>
           <section v-else class="empty-detail si-card" aria-label="原文证据"><FileSearch :size="26" /><h3>原文证据</h3><p>{{ lane === 'manual' && manual.scans.length ? '展开低置信扫描页，选择一处核对原件。' : '选中一条记录后，在这里对照来源和原件。' }}</p></section>
-          <div v-if="progress && current" class="review-actions" aria-label="经办人核对标注">
+          </div><div v-if="progress && current" class="review-actions" aria-label="经办人核对标注">
             <div class="review-buttons">
-              <button type="button" :aria-pressed="state === 'confirmed'" :disabled="!!busy" @click="markCurrent('confirmed')">{{ state === 'confirmed' ? '撤销留存（C）' : '确认留存（C）' }}</button>
               <button type="button" :aria-pressed="state === 'clarify'" :disabled="!!busy" @click="markCurrent('clarify')">{{ state === 'clarify' ? '撤销拟澄清（Q）' : '列入拟澄清（Q）' }}</button>
               <button type="button" :aria-pressed="state === 'dismissed'" :disabled="!!busy" aria-keyshortcuts="D" @click="markCurrent('dismissed')">{{ state === 'dismissed' ? '撤销排除' : '不是问题' }}</button>
-              <button class="link" type="button" :aria-expanded="noteOpen" @click="noteOpen = !noteOpen">{{ noteOpen ? '收起备注' : reviewInfo?.note ? '编辑备注' : '添加备注' }}</button>
+              <button class="link" type="button" :aria-expanded="noteOpen" @click="if (!noteOpen) confirmRead(); noteOpen = !noteOpen">{{ noteOpen ? '收起备注' : reviewInfo?.note ? '编辑备注' : '添加备注' }}</button>
             </div>
             <form v-if="noteOpen" class="review-note" @submit.prevent="markCurrent()">
               <label for="bid-review-note">核对备注</label>
@@ -233,16 +299,17 @@ onBeforeUnmount(() => window.removeEventListener('keydown', keyboard))
           </div>
         </div>
       </div>
-      <details v-if="summary" class="coverage si-card"><summary>检查范围与限制 <span>{{ scope }}</span></summary>
-        <p v-if="summary.scans">纳入的扫描页：{{ summary.scans.done }} / {{ summary.scans.total }}</p>
-        <ul><li v-for="r in summary.checks" :key="r.key"><b>{{ r.title }}</b> · {{ r.key === 'comparison' ? crossScope : checkStatus[r.state] || '未知' }}<p>{{ r.basis }}</p><small>{{ checkCounts(r) }}</small>
-          <p v-if="r.baseline_removed?.sentences || r.baseline_removed?.images">已排除招标范本的相同句 {{ r.baseline_removed.sentences ?? 0 }} 句、图片 {{ r.baseline_removed.images ?? 0 }} 张。</p></li></ul>
-        <p v-for="n in notes" :key="n">{{ n }}</p></details>
-      <BidModelCheck v-if="project.policy === 'ai'" :project-id="project.id" :state-key="modelKey" :lookup="c.lookup ?? 0" @changed="emit('changed')" />
         </template>
       </div>
     </div>
-    <footer>系统只提供材料核查线索，不作否决、串通认定或中标推荐。</footer>
+    <footer><span>系统只提供材料核查线索，不作否决、串通认定或中标推荐。</span><div v-if="c" class="foot-tools">
+      <details v-if="summary" class="coverage si-card"><summary>检查范围与限制 <span>{{ scope }}</span></summary>
+        <div class="coverage-panel"><p v-if="summary.scans">纳入的扫描页：{{ summary.scans.done }} / {{ summary.scans.total }}</p>
+        <ul><li v-for="r in summary.checks" :key="r.key"><b>{{ r.title }}</b> · {{ r.key === 'comparison' ? crossScope : checkStatus[r.state] || '未知' }}<p>{{ r.basis }}</p><small>{{ checkCounts(r) }}</small>
+          <p v-if="r.baseline_removed?.sentences || r.baseline_removed?.images">已排除招标范本的相同句 {{ r.baseline_removed.sentences ?? 0 }} 句、图片 {{ r.baseline_removed.images ?? 0 }} 张。</p></li></ul>
+        <p v-for="n in notes" :key="n">{{ n }}</p></div></details>
+      <details v-if="project.policy === 'ai'" class="coverage si-card model-details"><summary>模型补查与状态</summary><div class="coverage-panel"><BidModelCheck :project-id="project.id" :state-key="modelKey" :lookup="c.lookup ?? 0" @changed="emit('changed')" /></div></details>
+    </div></footer>
   </section>
 </template>
 <style scoped>
@@ -300,7 +367,11 @@ aside { margin-top:16px; padding-top:10px; border-top:1px solid var(--si-hair); 
 .coverage { padding:10px 16px; } summary { cursor:pointer; font:var(--si-font-label); } summary span { margin-left:6px; font:var(--si-font-caption); color:var(--si-ink-3); }
 .coverage ul { margin:8px 0; padding:0; list-style:none; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
 .coverage li { padding-top:8px; border-top:1px solid var(--si-hair); }
-footer { padding:4px 0 0; }
+footer {display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px 8px;padding:4px 0 0;}
+.foot-tools {display:flex;align-items:center;gap:8px;}
+.foot-tools .coverage {position:relative;max-width:100%;padding:0;border:0;background:none;}
+.coverage[open] .coverage-panel {position:absolute;bottom:calc(100% + 6px);right:0;width:min(70vw,540px);max-height:44vh;overflow:auto;z-index:15;padding:10px 14px;border:1px solid var(--si-hair);border-radius:var(--si-radius-control);background:var(--si-surface-1);box-shadow:var(--si-shadow-pop);}
+
 .progress { display:inline-block; margin-inline-end:8px; color:var(--si-blue-ink); }
 .review-state { font:var(--si-font-caption); color:var(--si-ink-3); margin-inline-start:3px; white-space:nowrap; }
 .review-state.confirmed { color:var(--si-blue-ink); } .review-state.clarify { color:var(--si-warn-ink); }
@@ -321,4 +392,41 @@ footer { padding:4px 0 0; }
 .bucket h4.danger { color:var(--si-danger-ink); }.bucket h4 small { margin-left:auto; }
 .group-empty { color:var(--si-ink-3);font:var(--si-font-caption);margin:7px 16px; }
 @media(max-width:760px){.workspace{grid-template-columns:minmax(0,1fr);grid-template-areas:"views" "status" "body" "foot";}.wh{justify-content:flex-end;}}
+
+.desk-tabs { grid-area:1 / 1 / 2 / -1; display:flex; align-items:center; gap:8px; min-width:0; border-bottom:1px solid var(--si-hair); }
+.desk-tabs .lanes { order:0; flex:1; border:0; display:flex; overflow-x:auto; scrollbar-width:none; }
+.desk-tabs .lanes button { flex:none; white-space:nowrap; }
+.desk-search { order:1; min-width:0; flex:0 1 240px; }
+.desk-tabs .wh { order:2; }
+.total-left { margin-inline-end:8px; }
+.queue-scroll,.detail-scroll { min-width:0; }
+.queue-foot { border-top:1px solid var(--si-hair); }
+.queue-foot :deep(.review-row) { background:var(--si-surface-1); }
+.queue-foot :deep(.review-row):hover { background:var(--si-hover-bg); }
+.unread { color:var(--si-warn-ink); background:var(--si-warn-soft); border-radius:var(--si-radius-badge); padding:2px 6px; white-space:nowrap; }
+.bucket h4.danger { background:var(--si-danger-soft); }
+.bucket h4.manual { color:var(--si-warn-ink); background:var(--si-warn-soft); }
+.detail-tools { justify-content:space-between; margin:0; padding:10px 14px; border-bottom:1px solid var(--si-hair); }
+.detail {padding:0;}
+.detail-scroll :deep(.ev.si-card) { border:0; box-shadow:none; }
+.detail-scroll :deep(.ev-h:not(:has(button))) { display:none; }
+.detail-scroll :deep(.ev-h > b) { display:none; }
+.review-actions { padding:8px 12px; border-top:1px solid var(--si-hair); background:var(--si-surface-2); }
+.review-buttons { justify-content:flex-start; }
+@media(min-width:1024px) {
+  .workspace { grid-template-rows:auto minmax(0,1fr) auto; }
+  .workpane,.workpane-content,.columns,#bid-original-search-results { min-height:0; }
+  .workpane-content { height:100%; display:flex; flex-direction:column; gap:6px; }
+  .columns { flex:1 1 0; grid-template-columns:minmax(260px, min(32%,340px)) minmax(0,1fr); align-items:stretch; gap:12px; }
+  .columns.wide { grid-template-columns:minmax(0,1fr); }
+  .queue,.detail { display:flex; flex-direction:column; align-self:stretch; min-height:0; overflow:hidden; }
+  .queue-scroll,.detail-scroll { flex:1 1 0; min-height:0; overflow:auto; }
+  .queue-foot { max-height:40%; overflow:auto; }
+  .review-actions { flex:none; }
+  .workpane-content > :deep(.matrix),.workpane-content > :deep(.wall) { flex:1 1 0; min-height:0; overflow:auto; }
+  #bid-original-search-results { height:100%; overflow:auto; }
+  footer { padding:6px 0; }
+}
+@media (max-width:1190px) { .desk-search {flex-basis:172px;} .desk-tabs .lanes button {padding-inline:4px;} .desk-tabs .lanes strong {font-size:.7em;} }
+@media (max-width:900px) { .desk-tabs{flex-wrap:wrap;} .desk-tabs .wh{order:1;} .desk-search {order:2;flex-basis:min(100%,240px);} }
 </style>
