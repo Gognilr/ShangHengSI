@@ -57,6 +57,7 @@ const hasMergedChecks = computed(() => f.value.law_verification?.items.some(i =>
 const basisLabel = computed(() => {
   if (currentChecks.value.some(i => i.field === 'basis' && !i.flags.includes('source_uncertain'))) return '意见引用'
   if (legacy.value && (f.value.law_refs?.length || f.value.law_unverified)) return '意见原文'
+  if (basisSource.value === '依据' && currentChecks.value.some(i => i.field === 'law_refs')) return '意见原文'
   return basisSource.value
 })
 const lawNotice = computed(() => {

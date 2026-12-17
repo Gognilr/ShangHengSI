@@ -335,6 +335,9 @@ def _basis_label(finding) -> str:
         return '意见引用：'
     if (not evidence or evidence.get('legacy')) and (finding.law_refs or finding.law_unverified):
         return '意见原文：'
+    if (not {'business', 'company', 'project'}.intersection(evidence.get('sources', ()))
+            and any(i['field'] == 'law_refs' and not i.get('detached') for i in evidence.get('items', ()))):
+        return '意见原文：'
     return '依据：'
 
 

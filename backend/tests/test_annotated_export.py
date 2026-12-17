@@ -152,8 +152,9 @@ def test_r2_r4_merged_sources_survive_delta_and_word(case, login, db_sessionmake
     """同段去重 → 跨段 LAW1 重号 → 与上轮合并。验证真实保存、读取、报告及批注。"""
     from types import SimpleNamespace
     from app.db.models import LawArticle
-    from app.export.report_docx import _law_summary
+    from app.export.report_docx import _basis_label, _law_summary
     from app.laws.citations import snapshot, verify_findings
+    from app.review.delta import DeltaPlan, Prior
     from app.review.job import _save_delta
     from app.review.validate import ChunkOutcome, DocNodeView, _merge_duplicates, merge_reviews, validate_output
     from tests.test_law_citations import TITLE, add_law
@@ -167,8 +168,9 @@ def test_r2_r4_merged_sources_survive_delta_and_word(case, login, db_sessionmake
                                   ('第三条', rule), ('第四条', '补查正文不进入导出。'), ('第五条', '其他候选。')))
         sent = [snapshot(law, a) for a in db.scalars(select(LawArticle).where(
             LawArticle.law_id == law.id).order_by(LawArticle.seq))]
-        candidate = SimpleNamespace(law_refs=[sent[0]])
+        candidate = SimpleNamespace(law_refs=[sent[0]], basis='参见 [LAW1]')
         verify_findings(db, [candidate])
+        assert _basis_label(candidate) == '意见原文：'
         for include_sent_text in (False, True):
             summary = '\n'.join(_law_summary(candidate, include_sent_text=include_sent_text))
             assert '仅有参考候选' in summary and f'已发参考候选：《{TITLE}》第一条' in summary
@@ -196,9 +198,8 @@ def test_r2_r4_merged_sources_survive_delta_and_word(case, login, db_sessionmake
         b = chunk([sent[1], sent[4]], dict(basis=f'《{TITLE}》第二条'))
         merged = merge_reviews(context, [a, b])
         assert len(merged.findings) == 1
-        context.delta = SimpleNamespace(base_run=db.get(ReviewRun, rid),
-                                        priors=[SimpleNamespace(finding_id=prior.id, action='unchanged', locs=prior.locs)],
-                                        coverage=lambda: dict(base_run_no=1, no=2, prev_no=1, unchanged_clauses=1))
+        context.delta = DeltaPlan(available=True, base_run=db.get(ReviewRun, rid), total_clauses=1,
+                                  priors=[Prior(prior.id, prior.seq, 'unchanged', prior.locs)])
         run = ReviewRun(task_id=tid, run_no=2, status='running', stance='sales', source='outgoing',
                         main_doc_type='contract', created_by=user.id, scope='delta', base_run_id=rid, file_ids=[str(fid)])
         db.add(run)
@@ -209,6 +210,7 @@ def test_r2_r4_merged_sources_survive_delta_and_word(case, login, db_sessionmake
         assert current.carry == 'unchanged' and current.basis == citation and current.law_unverified
         assert [r['seq'] for r in current.law_refs] == [1, 3, 2, 5]
         assert [r['seq'] for r in current.law_verification['local_refs']] == [3, 4]
+        assert run.coverage['delta']['priors_unchanged'] == 1
         assert wrong not in json.dumps(current.law_verification, ensure_ascii=False)
         assert frozen == json.dumps(prior.law_verification, ensure_ascii=False, sort_keys=True)
         assert current.law_verification['checked_at'] == prior.law_verification['checked_at']

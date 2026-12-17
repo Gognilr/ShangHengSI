@@ -61,7 +61,7 @@ function boundaryCases() {
       law_verification: evidence(item, { ...item, quote_match: 'different', opinion_quote: undefined, detached: true }) },
     { ...common, id: 'conflict', seq: 2, title: '引用条号与候选不一致',
       law_verification: evidence(...[item, candidate].map(x => ({ ...x, flags: [...x.flags, 'source_conflict'] }))) },
-    { ...common, id: 'only', seq: 3, title: '未写明具体条款', basis: null, law_verification: evidence(candidate) },
+    { ...common, id: 'only', seq: 3, title: '未写明具体条款', basis: '参见 [LAW1]', law_verification: evidence(candidate) },
     { ...common, id: 'mixed', seq: 4, title: '核对转让约定', law_refs: [first, actual],
       law_verification: evidence(candidate, { ...item, origin: 'sent_ref', local_index: undefined, snapshot_index: 1 }) },
     { ...common, id: 'old', seq: 5, title: '历史记录', basis: '旧意见描述。', law_verification: null },
@@ -226,6 +226,7 @@ test('问题卡与法规库：双向独立、同版精确定位、变化拒绝�
       await shot(page, 'conflict-' + shell)
       const only = await expand('only')
       assert.match(await only.locator('.summary').innerText(), /仅有参考候选/)
+      assert.match(await only.locator('.basis').innerText(), /意见原文：参见 \[LAW1\]/)
       assert.doesNotMatch(await only.locator('.body').innerText(), /依据：|审查时依据|意见引用/)
       await row('old').locator('.head').click()
       await row('old').getByText('旧记录未保存核验信息').waitFor()
