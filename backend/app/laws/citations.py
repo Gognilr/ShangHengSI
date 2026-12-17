@@ -38,9 +38,15 @@ _VERSION = re.compile(r'[（(]([^()（）]{1,40})[）)]')
 _YEAR = re.compile(r'(?P<y>\d{4})(?:年|[-./])?(?:(?P<m>\d{1,2})(?:月|[-./])(?P<d>\d{1,2})日?)?')
 _REFERENCE = re.compile(r'(?<![A-Za-z0-9_])LAW[0-9０-９]+(?![A-Za-z0-9_])')
 _QUOTED = re.compile(r'“([^“”]*)”|"([^"\n]*)"|「([^「」]*)」|‘([^‘’]*)’')
-_LEAD = re.compile(r'\s*(?:[，,]?\s*(?:明确)?(?:规定|载明|指出|原文|条文|写明|要求|内容)(?:为|是|如下|中)?)?\s*[：:]?\s*')
+_LEAD = re.compile(r'\s*(?:[，,]?\s*(?:明确)?(?:规定|载明|指出|原文载明|原文|条文|写明|要求|内容)(?:为|是|如下|中)?)?\s*[：:]?\s*')
 _NEXT_QUOTE = re.compile(r'\s*(?:[、，,；;]|以及|及|和|与|并|另|(?=[“"「‘]))\s*')
-_DIRECT = re.compile(r'\s*(?:明确)?(?:原文(?:为|如下)?|规定如下|条文如下|原文载明)\s*[：:]\s*([^\r\n“”「」"]+)')
+_DIRECT = re.compile(r'\s*(?:明确)?(?:原文(?:为|如下)?|规定如下|条文如下|原文载明)\s*[：:]\s*')
+# 无外层引号时，不能把多句的第一句擅自当成全部引文，也不能把混排的审查意见报成字句错误。
+_UNCLEAR_DIRECT = re.compile(
+    r'[“”「」"‘’；;]|[。！？!?](?=.)|(?<!\d)[.．](?=.)|[.．](?=\D)|'
+    r'建议|请(?:注意|核对|核实|复核|确认|补充|修改)|(?:需|应)(?:人工)?(?:核对|复核|确认)|'
+    r'据此|审查意见|经审查|本合同|我方|甲方|乙方'
+)
 # 只查找数值的边界，不改写数值。逗号仅在后跟一组三位数字时属于同一数值。
 _MEASURE = re.compile(
     r'[+\-＋－−]?[零〇一二三四五六七八九十百千万亿两0-9]+'
@@ -131,9 +137,11 @@ def _quotes(tail: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
             end = m.end()
             break
         end = link.end()
-    if not values and (direct := _DIRECT.fullmatch(tail.strip())):
-        values.append(direct[1])
-        end = len(tail)
+    if not values and (direct := _DIRECT.match(tail)):
+        wording = tail[direct.end():].strip()
+        if not wording or '\n' in wording or '\r' in wording or _UNCLEAR_DIRECT.search(_compact(wording)):
+            return (), ('uncertain_quote',)
+        return (wording,), ()
     remaining = re.split(r'[；;。\n]', tail[end:], maxsplit=1)[0]
     if any(c in remaining for c in '“”"「」‘’'):
         return tuple(values), ('uncertain_quote',)
