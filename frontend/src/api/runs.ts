@@ -50,7 +50,7 @@ interface LawIdentity {
 export interface LawSnapshot extends LawIdentity { title: string; article_no: string | null; text: string }
 export interface LawCheck extends LawIdentity {
   field: string; ordinal: number; origin: 'sent_ref' | 'local_lookup' | 'unbound'
-  snapshot_index?: number; local_index?: number; ref?: string; label?: string; opinion_quote?: string
+  snapshot_index?: number; local_index?: number; ref?: string; label?: string; opinion_quote?: string; detached?: boolean
   requested_no?: string; level?: string; available_statuses?: string[]; checked_at?: string
   version_match: 'unique' | 'not_recorded' | 'ambiguous' | 'uncertain'
   article_match: 'found' | 'missing' | 'unchecked' | 'catalog_only' | 'level_uncertain' | 'unnumbered' | 'ambiguous'

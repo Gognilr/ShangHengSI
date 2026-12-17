@@ -64,7 +64,7 @@ function boundaryCases() {
     { ...common, id: 'only', seq: 3, title: '未写明具体条款', basis: null, law_verification: evidence(candidate) },
     { ...common, id: 'mixed', seq: 4, title: '核对转让约定', law_refs: [first, actual],
       law_verification: evidence(candidate, { ...item, origin: 'sent_ref', local_index: undefined, snapshot_index: 1 }) },
-    { ...common, id: 'old', seq: 5, title: '历史记录', basis: null, law_verification: null },
+    { ...common, id: 'old', seq: 5, title: '历史记录', basis: '旧意见描述。', law_verification: null },
   ]
 }
 async function shot(page, name) {
@@ -203,10 +203,10 @@ test('问题卡与法规库：双向独立、同版精确定位、变化拒绝�
       const folded = await Promise.all(['conflict', 'only', 'mixed', 'old'].map(id => row(id).locator('.head .cat').innerText()))
       const group = '来自合并前的另一条意见，当前文字无法对应'
       const mergedText = await merged.locator('.checks').innerText()
-      await merged.locator('.law-evidence').evaluate(el => el.scrollIntoView({ block: 'start' }))
+      await merged.locator('.law-evidence .summary').evaluate(el => el.scrollIntoView({ block: 'start' }))
       await shot(page, 'merged-' + shell)
       assert.deepEqual({
-        retainedFirst: mergedText.indexOf('引文字句相符') < mergedText.indexOf(group),
+        retainedFirst: mergedText.includes('引文字句相符') && mergedText.indexOf('引文字句相符') < mergedText.indexOf(group),
         separateRisk: mergedText.includes(group) && mergedText.indexOf(group) < mergedText.indexOf('引文不一致'),
         conflict: folded[0].includes('引用来源待核对'), only: folded[1].includes('仅有参考候选'),
         mixed: folded[2].includes('第三条'), old: folded[3].includes('旧记录未保存核验信息'),
@@ -215,19 +215,21 @@ test('问题卡与法规库：双向独立、同版精确定位、变化拒绝�
       assert.equal(await merged.locator('.sample').count(), 1)
       assert.match(await merged.locator('.summary').innerText(), /合并/)
       const conflict = await expand('conflict')
+      assert.match(await merged.locator('.head .cat').innerText(), /另有合并前的核验记录/)
       const detail = await conflict.locator('.law-evidence').innerText()
       assert.match(detail, /引用来源待核对/)
       assert.match(detail, /意见引用[\s\S]*第三条/)
       assert.match(detail, /已发参考候选[\s\S]*第一条/)
       assert.doesNotMatch(detail, /依据[： ]*《示例设备交付条例》第一条/)
       assert.ok(await conflict.locator('.law-evidence').evaluate(el => el.scrollWidth <= el.clientWidth + 1))
-      await conflict.locator('.law-evidence').evaluate(el => el.scrollIntoView({ block: 'start' }))
+      await conflict.locator('.law-evidence .summary').evaluate(el => el.scrollIntoView({ block: 'start' }))
       await shot(page, 'conflict-' + shell)
       const only = await expand('only')
       assert.match(await only.locator('.summary').innerText(), /仅有参考候选/)
       assert.doesNotMatch(await only.locator('.body').innerText(), /依据：|审查时依据|意见引用/)
       await row('old').locator('.head').click()
       await row('old').getByText('旧记录未保存核验信息').waitFor()
+      assert.match(await row('old').locator('.basis').innerText(), /意见原文：旧意见描述。/)
       assert.doesNotMatch(await row('old').locator('.body').innerText(), /依据：《|意见引用/)
       assert.equal(reads.length, before)
       assert.deepEqual(unexpected, [])
