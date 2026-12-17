@@ -908,6 +908,8 @@ class Finding(Base):
     cite_status: Mapped[str] = mapped_column(String(10), nullable=False)
     quote_model: Mapped[Optional[str]] = mapped_column(Text)
     law_refs: Mapped[Any] = _jsonb_list()
+    # NULL：旧轮次未做逐条核验。已执行但没有引用以 items=[] 区分，历史记录永不按现库回填。
+    law_verification: Mapped[Optional[dict]] = mapped_column(JSONB(none_as_null=True))
     law_unverified: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text('false'))
     source: Mapped[str] = mapped_column(String(10), nullable=False, server_default=text("'model'"))
     quote_snapshot_enc: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
