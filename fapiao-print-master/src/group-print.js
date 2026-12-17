@@ -53,6 +53,10 @@ function allGroupableFiles() {
   return S.files.filter(isGroupableFile);
 }
 
+function fitsGroupPaper(paper) {
+  return paper && validPaperMm(paper.w) && validPaperMm(paper.h) && paper.w <= 1000 && paper.h <= 1000;
+}
+
 function getGroupCustomPaper(groupKey) {
   var saved = customPaperOverrides.get(groupKey);
   if (saved && saved.width >= 10 && saved.height >= 10) return saved;
@@ -64,7 +68,9 @@ function resolveGroupPaperSpec(groupKey, paperKey) {
   if (!paperKey) return null;
   if (paperKey === 'custom') {
     var custom = getGroupCustomPaper(groupKey);
-    return { label: '自定义', width: custom.width, height: custom.height, custom: true };
+    var named = savedPaper(custom.presetId);
+    return { label: named ? named.name : '自定义', width: custom.width, height: custom.height, custom: true,
+      presetId: named?.id };
   }
   var preset = groupPapers[paperKey];
   if (!preset) return null;
@@ -126,8 +132,9 @@ function groupLayout(paperKey, settings, groupKey) {
 
 function mayUseAutoGroups() {
   // 原有手工纸型与相纸、报销单、粘贴单各自保留其工作流。
+  var ps = document.getElementById('paperSize').value;
   return !manualInvoiceLayout && !S.feat.photoMode && !S.feat.reimburse && !S.feat.pasteMode &&
-    document.getElementById('paperSize').value !== 'custom';
+    ps !== 'custom' && !savedPaper(ps);
 }
 
 function isAutoGroupsActive() {
@@ -460,16 +467,18 @@ function renderInvoiceGroups() {
       ' <span>' + group.files.length + '</span></button>';
   }).join('');
 
-  var customPaperInputs = selected.paper === 'custom'
+  var customPaperInputs = selected.paper === 'custom' && !format.presetId
     ? '<div class="auto-custom-paper">' +
-        '<input type="number" id="autoCustomW" data-focus="custom-w" aria-label="自定义宽度(mm)" title="自定义宽度(mm)" min="10" max="1000" step="1" value="' + format.width + '" onchange="setGroupCustomPaper()"' + (queued ? ' disabled' : '') + '>' +
+        '<input type="number" id="autoCustomW" data-focus="custom-w" aria-label="自定义宽度(mm)" title="自定义宽度(mm)" min="10" max="1000" step="any" required onchange="setGroupCustomPaper()"' + (queued ? ' disabled' : '') + '>' +
         '<span>×</span>' +
-        '<input type="number" id="autoCustomH" data-focus="custom-h" aria-label="自定义高度(mm)" title="自定义高度(mm)" min="10" max="1000" step="1" value="' + format.height + '" onchange="setGroupCustomPaper()"' + (queued ? ' disabled' : '') + '>' +
+        '<input type="number" id="autoCustomH" data-focus="custom-h" aria-label="自定义高度(mm)" title="自定义高度(mm)" min="10" max="1000" step="any" required onchange="setGroupCustomPaper()"' + (queued ? ' disabled' : '') + '>' +
         '<span>mm</span>' +
+        '<button type="button" class="btn btn-sm" data-focus="save-paper" onclick="openPaperPresetDialog(true)"' +
+        (queued ? ' disabled' : '') + '>保存为常用</button>' +
       '</div>'
     : '';
 
-  host.innerHTML =
+  var header =
     '<header class="auto-groups-head"><h2 id="autoGroupHeading" class="auto-group-sr">自动分组</h2>' +
     '<nav class="auto-group-tabs" aria-label="纸型分组">' + tabs + '</nav>' +
     (format ? '<div class="auto-group-controls"><div class="auto-paper-field"><label for="autoOutputPaper">输出纸型</label><select id="autoOutputPaper" data-focus="paper" onchange="setGroupOutputPaper(this.value)"' +
@@ -483,6 +492,22 @@ function renderInvoiceGroups() {
         ? '切换到具体纸型组，分别打印或另存 PDF' : '请在左侧为待确认票面选纸型') + '</p>') + '</header>' +
     (queued ? '<p class="auto-group-queued" role="status">本组已有作业提交到打印队列，尚未确认出纸。</p>' : '');
 
+  // 预览尺寸变化会再次刷新分组。控件没变时复用原输入框，不能吞掉刚输入的高度或焦点。
+  var editor = host.querySelector('.auto-custom-paper');
+  if (customPaperInputs && editor?.header === header && editor.catalog === savedPapers) return;
+  host.innerHTML = header;
+  if (customPaperInputs) {
+    editor = host.querySelector('.auto-custom-paper');
+    editor.header = header;
+    editor.catalog = savedPapers;
+    document.getElementById('autoCustomW').value = format.width;
+    document.getElementById('autoCustomH').value = format.height;
+  }
+  if (format) {
+    var output = document.getElementById('autoOutputPaper');
+    appendSavedPaperOptions(output, true);
+    if (format.presetId) output.value = format.presetId;
+  }
   if (cssFocus) {
     var replacement = host.querySelector('[data-focus="' + cssFocus + '"]');
     if (replacement) replacement.focus({ preventScroll: true });
@@ -527,13 +552,18 @@ function assignPendingInvoice(index, paper) {
 }
 
 function setGroupOutputPaper(paper) {
-  if ((paper !== 'custom' && !Object.hasOwn(groupPapers, paper)) || !detectedPaperOrder.includes(activeInvoiceGroup) ||
-      submittedGroupViews.has(activeInvoiceGroup)) return;
-  if (paper === 'custom' && !customPaperOverrides.has(activeInvoiceGroup)) {
+  if (!detectedPaperOrder.includes(activeInvoiceGroup) || submittedGroupViews.has(activeInvoiceGroup)) return;
+  var preset = savedPaper(paper);
+  if (preset) {
+    if (!fitsGroupPaper(preset)) return;
+    // 套用到本组时复制物理尺寸；删除常用项也不会改变已排好的版面和排队中的任务。
+    customPaperOverrides.set(activeInvoiceGroup, { width: preset.w, height: preset.h, presetId: preset.id });
+    paper = 'custom';
+  } else if (paper === 'custom') {
     var prevKey = outputPaperOverrides.get(activeInvoiceGroup) || activeInvoiceGroup;
-    var base = groupPapers[prevKey] || groupPapers.a4;
+    var base = customPaperOverrides.get(activeInvoiceGroup) || groupPapers[prevKey] || groupPapers.a4;
     customPaperOverrides.set(activeInvoiceGroup, { width: base.width, height: base.height });
-  }
+  } else if (!Object.hasOwn(groupPapers, paper)) return;
   outputPaperOverrides.set(activeInvoiceGroup, paper);
   renderInvoiceGroups();
   updatePreview();
@@ -544,12 +574,8 @@ function setGroupCustomPaper() {
   var wEl = document.getElementById('autoCustomW');
   var hEl = document.getElementById('autoCustomH');
   if (!wEl || !hEl) return;
-  var w = Math.max(10, Math.min(1000, parseFloat(wEl.value) || 210));
-  var h = Math.max(10, Math.min(1000, parseFloat(hEl.value) || 297));
-  wEl.value = w;
-  hEl.value = h;
-  customPaperOverrides.set(activeInvoiceGroup, { width: w, height: h });
-  renderInvoiceGroups();
+  if (!wEl.validity.valid || !hEl.validity.valid) return;
+  customPaperOverrides.set(activeInvoiceGroup, { width: wEl.valueAsNumber, height: hEl.valueAsNumber });
   updatePreview();
 }
 
@@ -561,6 +587,9 @@ function printActiveInvoiceGroup() {
 
 async function openGroupOutput(action) {
   if (!mayUseAutoGroups() || groupView || !isTauri || !invoke) return;
+  var invalid = document.querySelector('#autoGroupWorkspace:not([hidden]) .auto-custom-paper input:invalid');
+  if (invalid) { invalid.reportValidity(); return; }
+  if (document.activeElement.matches('.auto-custom-paper input')) setGroupCustomPaper(); // Ctrl+P 早于失焦
   var group = preparePaperGroups(invoiceGroupFiles()).find(function(item) { return item.key === activeInvoiceGroup; });
   if (!group || !group.paper) {
     toast('当前组没有已勾选的可打印票据');
@@ -618,7 +647,7 @@ function renderGroupOutput() {
   var paperSignature = view.paper === 'custom' ? ('custom:' + paper.width + 'x' + paper.height) : view.paper;
   document.getElementById('groupPrintHeading').textContent = view.action === 'save' ? '另存本组 PDF' : '打印本组';
   document.getElementById('groupBody').innerHTML =
-    '<div class="group-output-summary"><strong>' + groupTitle(view.key) + '</strong><span>输出：' + paper.label + ' · ' +
+    '<div class="group-output-summary"><strong>' + groupTitle(view.key) + '</strong><span>输出：' + escHtml(paper.label) + ' · ' +
     paper.width + ' × ' + paper.height + ' mm · ' + view.settings.rows + '×' + view.settings.cols + ' · ' + view.pdf.pages.length + ' 个排版页</span>' +
     (view.action === 'print' ? '<span>打印机：' + escHtml(view.settings.printerName || '未选择') + '</span>' : '') + '</div>' +
     '<div class="group-preview-actions"><label>预览第 <input id="groupPage" data-output-focus="page" type="number" min="1" max="' +

@@ -4224,7 +4224,12 @@ function getPaperUnit() {
   return el && el.value === 'px' ? 'px' : 'mm';
 }
 function paperMmToPx(mm) { return Math.round(mm * PDF_RENDER_DPI / 25.4); }
-function paperPxToMm(px) { return Math.round(px * 25.4 / PDF_RENDER_DPI * 10) / 10; }
+function paperPxToMm(px) {
+  // 毫米只留一位会令 300 DPI 下相邻的像素合并；原生驱动在提交时才按 0.1 mm 取整。
+  if (px === paperMmToPx(10)) return 10;
+  if (px === paperMmToPx(3276.7)) return 3276.7;
+  return Math.round(px * 25.4 / PDF_RENDER_DPI * 1000) / 1000;
+}
 function getPaperPx(p) {
   if (p.pxW && p.pxH) return { w: p.pxW, h: p.pxH };
   return { w: paperMmToPx(p.w), h: paperMmToPx(p.h) };
@@ -4267,12 +4272,15 @@ function renderPaperOptions() {
   PAPER_PHOTO_PAPER.forEach(function(id) { html += '<option value="' + id + '">' + getPaperOptionText(id) + '</option>'; });
   html += '</optgroup><option value="custom">自定义</option>';
   sel.innerHTML = html;
-  sel.value = (cur === 'custom' || PAPER[cur]) ? cur : 'A4';
+  appendSavedPaperOptions(sel, false);
+  sel.value = (cur === 'custom' || PAPER[cur] || savedPaper(cur)) ? cur : 'A4';
 }
 function paperDisplayLabel(ps) {
-  if (ps === 'custom' || ps === 'voucher') {
+  var preset = savedPaper(ps);
+  if (ps === 'custom' || ps === 'voucher' || preset) {
     var size = getPaperDimensions();
-    return (ps === 'voucher' ? '发票专用纸张' : '自定义') + ' ' + size.w + '×' + size.h + 'mm';
+    var name = preset ? preset.name : ps === 'voucher' ? '发票专用纸张' : '自定义';
+    return name + ' ' + size.w + '×' + size.h + 'mm';
   }
   var p = PAPER[ps];
   if (!p) return ps;
@@ -4289,21 +4297,27 @@ function customPaperInputs() {
 }
 function hasValidCustomPaper() {
   return customPaperInputs().every(function(input) {
-    return input.value !== '' && !input.validity.rangeUnderflow && !input.validity.rangeOverflow;
+    return input.value !== '' && input.validity.valid;
   });
 }
-function getCustomPaperMm() {
+// 像素只作显示，未改动的轴保留毫米原值；已改动的轴沿用 300 DPI 打印换算。
+var customPaperMm = null;
+function getCustomPaperMm(pxMode = getPaperUnit() === 'px') {
   var inputs = customPaperInputs();
-  var pxMode = getPaperUnit() === 'px';
-  return { w: pxMode ? paperPxToMm(Number(inputs[0].value)) : Number(inputs[0].value),
-    h: pxMode ? paperPxToMm(Number(inputs[1].value)) : Number(inputs[1].value) };
+  function axis(input, mm) {
+    var value = Number(input.value);
+    if (!pxMode) return value;
+    return validPaperMm(mm) && paperMmToPx(mm) === value ? mm : paperPxToMm(value);
+  }
+  return { w: axis(inputs[0], customPaperMm?.w), h: axis(inputs[1], customPaperMm?.h) };
 }
 function getPaperDimensions() {
   var ps = document.getElementById('paperSize').value;
   var landscape = document.getElementById('orientation').value === 'landscape';
-  if (ps === 'custom') {
-    if (!hasValidCustomPaper()) return landscape ? { w: 297, h: 210 } : { w: 210, h: 297 };
-    var custom = getCustomPaperMm();
+  var preset = savedPaper(ps);
+  if (ps === 'custom' || preset) {
+    if (!preset && !hasValidCustomPaper()) return landscape ? { w: 297, h: 210 } : { w: 210, h: 297 };
+    var custom = preset || getCustomPaperMm();
     var short = Math.min(custom.w, custom.h), long = Math.max(custom.w, custom.h);
     return landscape ? { w: long, h: short } : { w: short, h: long };
   }
@@ -4313,6 +4327,7 @@ function getPaperDimensions() {
 function onCustomPaperChange() {
   if (hasValidCustomPaper()) {
     var size = getCustomPaperMm();
+    if (getPaperUnit() === 'px') customPaperMm = size;
     if (size.w !== size.h) document.getElementById('orientation').value = size.w > size.h ? 'landscape' : 'portrait';
   }
   updatePreview();
@@ -4321,8 +4336,9 @@ function onCustomPaperChange() {
 function syncCustomPaperFields() {
   var inputs = customPaperInputs();
   var landscape = document.getElementById('orientation').value === 'landscape';
-  var width = Number(inputs[0].value), height = Number(inputs[1].value);
-  if (hasValidCustomPaper() && width !== height && (width > height) !== landscape) {
+  var size = getCustomPaperMm();
+  if (hasValidCustomPaper() && size.w !== size.h && (size.w > size.h) !== landscape) {
+    if (customPaperMm) customPaperMm = { w: size.h, h: size.w };
     var value = inputs[0].value;
     inputs[0].value = inputs[1].value;
     inputs[1].value = value;
@@ -4343,9 +4359,10 @@ function onPaperUnitChange() {
   var toPx = getPaperUnit() === 'px';
   var wEl = document.getElementById('customW');
   var hEl = document.getElementById('customH');
-  var w = parseFloat(wEl.value), h = parseFloat(hEl.value);
-  if (w > 0) wEl.value = toPx ? paperMmToPx(w) : paperPxToMm(w);
-  if (h > 0) hEl.value = toPx ? paperMmToPx(h) : paperPxToMm(h);
+  var size = getCustomPaperMm(!toPx);
+  customPaperMm = toPx ? size : null;
+  if (size.w > 0) wEl.value = toPx ? paperMmToPx(size.w) : size.w;
+  if (size.h > 0) hEl.value = toPx ? paperMmToPx(size.h) : size.h;
   syncPaperUnitUI();
   renderPaperOptions();
   updatePreview();
@@ -4359,7 +4376,16 @@ function onPaperChange() {
     var orEl = document.getElementById('orientation');
     if (orEl.value !== 'portrait') { orEl.value = 'portrait'; syncLayoutHighlight(); }
   }
+  var preset = savedPaper(ps);
+  if (preset) document.getElementById('orientation').value = preset.w > preset.h ? 'landscape' : 'portrait';
   document.getElementById('customPaperRow').style.display = ps === 'custom' ? 'flex' : 'none';
+  syncPaperPresetActions(ps);
+  var wasGrouped = !document.getElementById('autoGroupWorkspace').hidden;
+  if (S.files.length && wasGrouped !== isAutoGroupsActive()) {
+    setSelectedSlot(-1);
+    renderInvoiceGroups();
+    renderFileList();
+  }
   if (ps === 'custom') onCustomPaperChange();
   else { updatePreview(); syncLayoutHighlight(); }
 }
@@ -4555,7 +4581,7 @@ function getBaseSettings() {
   var photoMode = !!S.feat.photoMode;
   var photoSize = getPhotoSizeMm();
   return {
-    paperW: pw, paperH: ph, customPaper: ps === 'custom' || ps === 'voucher', cols: S.layout.cols, rows: S.layout.rows,
+    paperW: pw, paperH: ph, customPaper: ps === 'custom' || ps === 'voucher' || !!savedPaper(ps), cols: S.layout.cols, rows: S.layout.rows,
     reimburseMode: !!S.feat.reimburse,
     reimburseHeight: parseFloat(document.getElementById('reimburseHeight').value) || 120,
     // 报销单发票水平对齐：left / center / right（纵向始终贴段顶）
@@ -4738,18 +4764,17 @@ function updatePreview() {
       var groupPaperKey = outputPaperOverrides.get(activeInvoiceGroup) || activeInvoiceGroup;
       var groupPaperSpec = resolveGroupPaperSpec(activeInvoiceGroup, groupPaperKey);
       paperType = groupPaperSpec ? groupPaperSpec.label : 'A4';
-      dimensions = [settings.paperW, settings.paperH].map(function(mm) { return Number(mm.toFixed(1)); }).join(' × ') + ' mm';
+      dimensions = settings.paperW + ' × ' + settings.paperH + ' mm';
       paperDirection = settings.paperW > settings.paperH ? '横向' : '纵向';
       document.getElementById('stPaper').textContent = groupPaperKey === 'custom'
-        ? ('自定义 ' + settings.paperW + '\u00D7' + settings.paperH)
+        ? (paperType + ' ' + settings.paperW + '\u00D7' + settings.paperH)
         : paperType;
     }
   } else {
     paperDirection = document.getElementById('orientation').value === 'landscape' ? '横向' : '纵向';
     document.getElementById('stPaper').textContent = (invalidPaper ? '纸张尺寸无效' : paperDisplayLabel(ps)) + ' ' + paperDirection.charAt(0);
-    paperType = PAPER_STANDARD_NAMES[ps] || (ps === 'custom' ? '自定义' : (PAPER[ps] && PAPER[ps].name) || ps);
-    dimensions = invalidPaper ? '请检查纸张宽高' :
-      [settings.paperW, settings.paperH].map(function(mm) { return Number(mm.toFixed(1)); }).join(' × ') + ' mm';
+    paperType = savedPaper(ps)?.name || PAPER_STANDARD_NAMES[ps] || (ps === 'custom' ? '自定义' : (PAPER[ps] && PAPER[ps].name) || ps);
+    dimensions = invalidPaper ? '请检查纸张宽高' : settings.paperW + ' × ' + settings.paperH + ' mm';
   }
   document.getElementById('previewPaperType').textContent = paperType;
   document.getElementById('previewPaper').textContent = dimensions;
@@ -4990,16 +5015,24 @@ function updateSummaryBtn() { var btn = document.getElementById('summaryBtn'); i
 // =====================================================
 // Save settings & Preferences
 // =====================================================
-// 汇总当前全部持久化配置 — saveSettings 与「导出设置」共用同一份数据，保证导出内容 = 软件实际配置
-function collectSettings() {
-  var o = {
-    layout: { cols: S.layout.cols, rows: S.layout.rows },
+function collectPaperSettings() {
+  return {
     paperSize: document.getElementById('paperSize').value,
     paperUnit: document.getElementById('paperUnit').value,
     orientation: document.getElementById('orientation').value,
     customPaperAxes: 'width-height',
     customW: document.getElementById('customW').value,
     customH: document.getElementById('customH').value,
+    customPaperMm: getPaperUnit() === 'px' && hasValidCustomPaper() ? getCustomPaperMm() : undefined,
+    savedPapers: savedPapers
+  };
+}
+
+// 汇总当前全部持久化配置 — saveSettings 与「导出设置」共用同一份数据。
+function collectSettings() {
+  var o = {
+    layout: { cols: S.layout.cols, rows: S.layout.rows },
+    ...collectPaperSettings(),
     marginTop: document.getElementById('marginTop').value,
     marginBottom: document.getElementById('marginBottom').value,
     marginLeft: document.getElementById('marginLeft').value,
@@ -5151,13 +5184,26 @@ function loadSettings() {
   document.getElementById('quickLayoutMax').value = S.quickLayoutMax;
   renderQuickLayoutBar();
   if (o.paperUnit) document.getElementById('paperUnit').value = o.paperUnit === 'px' ? 'px' : 'mm';
+  savedPapers = loadSavedPapers(o.savedPapers);
+  customPaperMm = o.paperUnit === 'px' ? o.customPaperMm : null;
   renderPaperOptions();
   renderPhotoSizeOptions();
   syncPaperUnitUI();
-  if (o.paperSize) { document.getElementById('paperSize').value = o.paperSize; onPaperChange(); }
-  if (o.orientation) document.getElementById('orientation').value = o.orientation;
   if (o.customW != null) document.getElementById('customW').value = o.customW;
   if (o.customH != null) document.getElementById('customH').value = o.customH;
+  if (o.paperSize) {
+    var paperSelect = document.getElementById('paperSize');
+    paperSelect.value = o.paperSize;
+    if (!paperSelect.value && String(o.paperSize).startsWith('saved-')) {
+      // 无效或丢失的常用项不能按上一次自定义的尺寸或默认 A4 直接出纸。
+      paperSelect.value = 'custom';
+      customPaperMm = null;
+      customPaperInputs().forEach(function(input) { input.value = ''; });
+    }
+    if (!paperSelect.value) paperSelect.value = 'A4';
+    onPaperChange();
+  }
+  if (o.orientation === 'portrait' || o.orientation === 'landscape') document.getElementById('orientation').value = o.orientation;
   if (o.paperSize === 'custom' && !o.customPaperAxes && hasValidCustomPaper()) {
     var prior = getCustomPaperMm();
     var swap = document.getElementById('orientation').value === 'landscape';
@@ -5526,7 +5572,10 @@ async function importSettings() {
 function resetSettings(scope) {
   // scope='layout'：仅恢复「排版」页（纸张/行列/边距/间距/水印等），不动打印与偏好（issue #33）
   var layoutOnly = scope === 'layout';
-  if (!confirm(layoutOnly ? '仅恢复「排版」页默认设置（纸张/行列/边距/间距/水印等），不影响打印、OCR、主题等偏好？' : '确认恢复所有默认设置？')) return;
+  if (!confirm(layoutOnly ? '仅恢复版面设置？保留常用纸型、打印、OCR、主题等偏好。' :
+      savedPapers.length ? '确认恢复所有默认设置并删除已保存的常用纸型？' : '确认恢复所有默认设置？')) return;
+  customPaperMm = null;
+  if (!layoutOnly) savedPapers = [];
   var featDefaults = { cutline: true, number: false, border: false, trimWhite: false, trimPad: 3, watermark: false, footer: false, customFM: false, collate: true, duplex: false, pageNum: false, printDate: false, autoOpenPdf: true, ocrEnabled: false, pdfTextEnabled: true, slotAdjMemory: false, fileListMemory: false, autoDedup: false, reimburse: false, copyBadge: false, autoEnhance: false, compatFlat: false, pasteMode: false, pasteBindLine: true, pasteShowSig: true, photoMode: false };
   S.layout = { cols: 1, rows: 1 };
   if (layoutOnly) {
@@ -5546,6 +5595,7 @@ function resetSettings(scope) {
   renderPaperOptions();
   syncPaperUnitUI();
   document.getElementById('paperSize').value = 'A4';
+  syncPaperPresetActions('A4');
   document.getElementById('orientation').value = 'landscape';
   document.getElementById('customRows').value = 1;
   document.getElementById('customCols').value = 1;
@@ -5655,9 +5705,6 @@ function resetSettings(scope) {
   try { localStorage.removeItem('ticketchan-ocr-enabled'); } catch(e) {}
   try { localStorage.removeItem('ticketchan-ocr-precision'); } catch(e) {}
   try { localStorage.removeItem('ticketchan-pdf-text-enabled'); } catch(e) {}
-  try { localStorage.removeItem(_UPDATE_IGNORE_ALL_KEY); } catch(e) {}
-  syncUpdateChannelUI();
-  syncAutoUpdateCheckUI();
   try { localStorage.removeItem('ticketchan-settings'); } catch(e) {}
   try { localStorage.removeItem('ticketchan-print-mode'); } catch(e) {}
   _renameTemplate = ['amountTax', 'sellerName', 'invoiceNo'];
@@ -5688,7 +5735,7 @@ function resetSettings(scope) {
 // Keyboard shortcuts
 // =====================================================
 document.addEventListener('keydown', function(e) {
-  if (document.getElementById('groupPrintDialog').open) return;
+  if (document.querySelector('dialog[open]')) return;
   if (e.key === 'Escape') {
     var menu = e.target.closest('.copy-ctrl')?.querySelector('.copy-menu:not(.hidden)');
     if (menu && (menu.id === 'copyMenu' || menu.id === 'sortMenu')) {
@@ -5989,6 +6036,7 @@ var _renameSeparator = '_';
 // 锁必须活过那次防抖（1000ms）再解，否则等于没加。
 renderPaperOptions();
 renderPhotoSizeOptions();
+syncPaperUnitUI();
 _restoringSettings = true;
 loadSettings();
 updatePreview();

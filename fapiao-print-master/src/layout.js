@@ -540,7 +540,7 @@ function buildAllPagesGridHtml(pages, s, currentPage, containerWidth, onSelectFn
       '" onclick="focusAllPreviewPage(' + pi + ')" ondblclick="' + onSelectFnName + '(' + pi + ')"' +
       ' title="单击选中第 ' + (pi + 1) + ' 页，双击切回单页精看">' +
       '<div class="preview-grid-sheet">' + sheetHtml + '</div>' +
-      '<span class="preview-grid-label">第 ' + (pi + 1) + ' / ' + total + ' 页' + (item ? ' · ' + item.label : '') + '</span>' +
+      '<span class="preview-grid-label">第 ' + (pi + 1) + ' / ' + total + ' 页' + (item ? ' · ' + escHtml(item.label) : '') + '</span>' +
       '</button>';
   }).join('');
   return '<div class="preview-grid-all" style="grid-template-columns:' + gridColumnsCss + '">' + cards + '</div>';

@@ -389,7 +389,7 @@ function showPrintConfirm(files, s) {
   }
   var ps = document.getElementById('paperSize').value;
   var orient = document.getElementById('orientation').value === 'portrait' ? '纵向' : '横向';
-  var paper = ps === 'voucher' ? paperDisplayLabel(ps) : ps === 'custom' ? (s.paperW + '\u00D7' + s.paperH + 'mm')
+  var paper = ps === 'voucher' || savedPaper(ps) ? paperDisplayLabel(ps) : ps === 'custom' ? (s.paperW + '\u00D7' + s.paperH + 'mm')
     : (PAPER[ps] && PAPER[ps].name ? (PAPER[ps].name + ' ' + s.paperW + '\u00D7' + s.paperH + 'mm') : ps.toUpperCase());
   var copies = s.copies || 1;
   var colorMode = document.getElementById('colorMode').value;
@@ -419,7 +419,7 @@ function showPrintConfirm(files, s) {
   var html = row('打印机', escHtml(printerName))
     + row('引擎', engineSelect)
     + row('发票', activeCount + ' 张 \u00D7 ' + copies + ' 份 \u2192 ' + totalPages + ' 页', 'highlight')
-    + row('布局', layout + ' \u00B7 ' + paper + orient + ' \u00B7 ' + fitLabel + ' \u00B7 ' + rotLabel)
+    + row('布局', layout + ' \u00B7 ' + escHtml(paper) + orient + ' \u00B7 ' + fitLabel + ' \u00B7 ' + rotLabel)
     + row('边距', marginInfo)
     + row('选项', colorLabel + ' \u00B7 ' + (s.duplex ? '双面' : '单面') + ' \u00B7 ' + (s.cutline ? '切割线' : '无切割线')
       + (sepPages ? ' \u00B7 逐份隔离 +' + sepPages + ' 空白页' : ''));
