@@ -411,3 +411,125 @@ def test_validation_detects_body_and_other_part_changes(case):
                 target.writestr(name, data)
         with pytest.raises(annotated_docx.AnnotationValidationError):
             annotated_docx.validate(original, stream.getvalue())
+
+def test_l06_same_review_conditions_in_detail_report_and_annotation(login, make_user, db_sessionmaker):
+    """在一份虚构冻结记录上实取三路输出；选设见回执，可把同一记录交给浏览器和本机 Word。"""
+    import os
+    from app.db.models import LawArticle
+    from app.laws.citations import snapshot, verify_findings
+    from app.review.delta import DeltaPlan, Prior
+    from app.review.job import _save_delta
+    from app.review.validate import ValidatedReview
+    from tests.test_law_citations import add_law
+    from tests.test_law_conditions import CONTRACT, EXCEPTION, RULE, TITLE
+    from app.assistant import sources
+
+    user = make_user('condition-export-owner')
+    contract = CONTRACT.replace('清单', 'A𠀀清单')
+    rule = RULE.replace('清单', 'A𠀀清单')
+    doc = Document()
+    doc.add_paragraph('虚构设备供货合同')
+    doc.add_paragraph(contract)
+    encoded = io.BytesIO()
+    doc.save(encoded)
+    original = encoded.getvalue()
+
+    with db_sessionmaker() as db:
+        task = Task(owner_id=user.id, title='虚构设备供货合同', stance='sales', source='outgoing', policy='ai', status='reviewed')
+        db.add(task)
+        db.flush()
+        key, digest = storage.save_original(original)
+        file = TaskFile(task_id=task.id, seq=1, is_main=True, original_name='虚构设备供货合同.docx', ext='docx',
+                        size_bytes=len(original), sha256=digest, storage_key=key, doc_type='contract')
+        db.add(file)
+        db.flush()
+        parsed = parse_docx(original, 1).nodes
+        for node in parsed:
+            db.add(DocNode(task_id=task.id, file_id=file.id, loc=node.loc, ord=node.ord, kind=node.kind,
+                           part=node.part, text_enc=crypto.encrypt_text(node.text), clause_no=node.clause_no))
+        before = ReviewRun(task_id=task.id, run_no=1, status='completed', stance='sales', source='outgoing',
+                           main_doc_type='contract', created_by=user.id, file_ids=[str(file.id)])
+        db.add(before)
+        db.flush()
+        law = add_law(db, TITLE, texts=(('第1条', '候选条款原文但并未引用。'), ('第3条', rule),
+                                       ('第4条', rule + '\n' + EXCEPTION),
+                                       ('第5条', '虚构补查条款不会进入报告。')))
+        first, third, fourth, _ = [snapshot(law, a) for a in db.scalars(select(LawArticle).where(
+            LawArticle.law_id == law.id).order_by(LawArticle.seq))]
+        loc = next(n.loc for n in parsed if n.text == contract)
+        rows = []
+        for i, refs, no, label in ((1, [first, third], 3, '核对交付时限'), (2, [fourth], 4, '核对例外约定')):
+            f = Finding(task_id=task.id, run_id=before.id, seq=i, title=label, category='legal',
+                        severity='medium', locs=[loc], problem='对照文字后再人工决定', cite_status='verified',
+                        quote_model=contract, quote_snapshot_enc=crypto.encrypt_text(contract),
+                        quote_orig_enc=crypto.encrypt_text(contract), law_refs=refs,
+                        basis=f'《{TITLE}》第{no}条：“{rule}”；《{TITLE}》第5条。')
+            rows.append(f)
+        verify_findings(db, rows)
+        db.add_all(rows)
+        db.commit()
+        original_run = before.id
+
+        # 从真实增量保存方法沿用，哪怕正文位置文字相同，也不把上轮锚点当作本轮新证据。
+        from tests.test_law_refs import ctx
+        context = ctx(task)
+        context.delta = DeltaPlan(available=True, base_run=before, total_clauses=1,
+                                  priors=[Prior(f.id, f.seq, 'unchanged', f.locs) for f in rows])
+        delta = ReviewRun(task_id=task.id, run_no=2, status='running', stance='sales', source='outgoing',
+                          main_doc_type='contract', created_by=user.id, scope='delta', base_run_id=before.id,
+                          file_ids=[str(file.id)])
+        db.add(delta)
+        db.flush()
+        _save_delta(db, delta, task, context, ValidatedReview(None, [], [], None, []), 1, [])
+        delta_run, fid = delta.id, file.id
+        # 原来的助手来源不接触派生证据；仍是 L-05 已发列表契约。
+        from types import SimpleNamespace
+        msg = SimpleNamespace(task_id=task.id, finding_id=rows[0].id, extras={}, content_redacted='')
+        listed, links = sources.build(db, task, msg, f'《{TITLE}》第3条', {})
+        assert [x['ref'] for x in listed] == ['LAW2', 'LAW1'] and [x['ref'] for x in links] == ['LAW2']
+        assert 'condition_checks' not in repr(listed)
+
+    client, _ = login(user.username)
+    base = f'/api/v1/runs/{original_run}'
+    full = client.get(base)
+    assert full.status_code == 200
+    first, second = full.json()['findings']
+    timed, paused = first['condition_checks'][0], second['condition_checks'][0]
+    assert timed['evidence_index'] == 0 and first['law_verification']['items'][0]['snapshot_index'] == 1
+    assert timed['reasons'] == ['deadline'] and paused['reasons'] == ['exception', 'law_excerpt']
+    assert first['quote_excerpt'] == contract and first['law_refs'][1]['text'] == rule
+    carried = client.get(f'/api/v1/runs/{delta_run}').json()['findings']
+    assert all(f['carry'] == 'unchanged' and f['condition_checks'][0]['contract_span'] is None
+               and 'contract_source' in f['condition_checks'][0]['reasons'] for f in carried)
+    assert first['law_verification'] == carried[0]['law_verification']
+    assert full.json() == client.get(base).json()
+    bodies = {}
+    for name, path in [('report', '/report'), ('annotated', '/annotated?file_seq=1')]:
+        response = client.get(base + path)
+        assert response.status_code == 200, response.text
+        bodies[name] = response.content
+        output = Document(io.BytesIO(response.content))
+        if name == 'report':
+            text = '\n'.join(c.text for table in output.tables for r in table.rows for c in r.cells)
+            headings = [c.text for c in next(t for t in output.tables if t.cell(0, 0).text == '序号').rows[0].cells]
+            assert '引用状态' in headings and '条件核对' not in headings
+            assert '合同原句：' + contract in text and '审查时条文：' + rule in text
+        else:
+            annotated_docx.validate(original, response.content)
+            text = '\n'.join(c.text for c in output.comments)
+            assert contract not in text  # 批注只列关键维度，不重复整段合同
+        for expected in ('期限表述不同', '合同 十五日内', '条文 十日内', '条文或合同含适用前提或例外',
+                         '引文未覆盖完整条文，暂不直接比较', EXCEPTION, '适用性须人工判断'):
+            assert expected in text, (name, expected)
+        assert '引用状态：期限表述不同' not in text and '超期五日' not in text
+        assert '虚构补查条款不会进入报告' not in text
+    assert storage.load_original(_file(db_sessionmaker, fid).storage_key) == original
+    # 仅在验收者显式给定容器内输出目录时保存生成的虚构实物，普通测试无额外交付文件。
+    if proof_dir := os.getenv('SI_L06_PROOF_DIR'):
+        proof = Path(proof_dir)
+        proof.mkdir(parents=True, exist_ok=True)
+        (proof / 'L06-original.docx').write_bytes(original)
+        for name, content in bodies.items():
+            (proof / f'L06-{name}.docx').write_bytes(content)
+        (proof / 'L06-same-record.json').write_text(json.dumps(dict(timed=first, excepted=second), ensure_ascii=False),
+                                                   encoding='utf-8')

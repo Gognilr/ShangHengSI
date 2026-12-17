@@ -341,7 +341,74 @@ def _basis_label(finding) -> str:
     return '依据：'
 
 
-def _problem_lines(finding):
+_CONDITION_REASONS = {
+    'contract_source': '合同原句不足，请定位原文',
+    'law_excerpt': '引文未覆盖完整条文，暂不直接比较',
+    'exception': '条文或合同含适用前提或例外',
+    'cross_reference': '条文或合同引用其他规定，请核对',
+    'structure': '条款结构不明确，需人工核对',
+    'subject': '主体关系待确认',
+    'matter': '事项或对象不同，需核对',
+    'direction': '义务表述不同',
+    'start_missing': '缺少明确起算条件，暂不比较期限',
+    'start': '起算条件不同，期限暂不直接比较',
+    'deadline_missing': '两侧期限未写全，暂不比较',
+    'unit': '期限单位不同，暂不比较大小',
+    'limit': '期限限定词不同，暂不比较大小',
+    'deadline': '期限表述不同',
+    'listed_same': '所列文字一致',
+}
+_CONDITION_FIELDS = {
+    'subject': '主体', 'matter': '事项', 'direction': '义务', 'start': '起算', 'deadline': '期限',
+    'exception': '前提或例外', 'cross_reference': '引用其他规定',
+}
+
+
+def _condition_summary(finding, *, include_sources=False) -> list[str]:
+    """报告与批注读取同一结果和已授权片段，不重判、不按当前库补正文。"""
+    lines = []
+    evidence = getattr(finding, 'law_verification', None) or {}
+    items = evidence.get('items') or []
+    for check in getattr(finding, 'condition_checks', None) or ():
+        index = check['evidence_index']
+        if not 0 <= index < len(items):
+            continue
+        item = items[index]
+        snapshot_index = item.get('snapshot_index')
+        if (item['origin'] != 'sent_ref' or item['field'] not in FIELDS or item.get('detached')
+                or needs_review(item) or item['quote_match'] != 'equal'
+                or snapshot_index is None or not 0 <= snapshot_index < len(finding.law_refs)):
+            continue
+        row = finding.law_refs[snapshot_index]
+        contract, law = finding.quote_excerpt or '', row['text']
+
+        def excerpt(text, span):
+            if span and 0 <= span[0] < span[1] <= len(text):
+                return text[span[0]:span[1]]
+            return ''
+
+        why = '；'.join(_CONDITION_REASONS[code] for code in check['reasons'] if code in _CONDITION_REASONS)
+        lines.append(f"条件核对 · {snapshot_label(row)}：{why or '条件需确认'}")
+        if include_sources:
+            for label, text, key in (('合同原句', contract, 'contract_span'), ('审查时条文', law, 'law_span')):
+                if value := excerpt(text, check[key]):
+                    lines.append(f'{label}：{value}')
+        for dim in check['dimensions']:
+            label = _CONDITION_FIELDS.get(dim['key'])
+            if label is None or (not include_sources and dim['relation'] == 'same'):
+                continue
+            left, right = excerpt(contract, dim['contract_span']), excerpt(law, dim['law_span'])
+            if not left and not right:
+                continue
+            fragments = ([f'两侧均为 {left}'] if left == right and dim['relation'] == 'same' else
+                         [f'{source} {value}' for source, value in (('合同', left), ('条文', right)) if value])
+            lines.append(f"{label}：{'；'.join(fragments)}")
+    if lines:
+        lines.append('按已存快照辅助核对。仅比较所示文字，适用性须人工判断。')
+    return lines
+
+
+def _problem_lines(finding, *, include_conditions=False):
     problem = [_marked(finding.title, finding.marks.get('title', ())),
                _marked(finding.problem, finding.marks.get('problem', ()))]
     if finding.source == 'template':
@@ -351,6 +418,8 @@ def _problem_lines(finding):
         if value:
             problem.append([(label, False)] + _marked(value, finding.marks.get(field, ())))
     problem.extend([(_clean(line), False)] for line in _law_summary(finding, include_sent_text=True))
+    if include_conditions:
+        problem.extend([(_clean(line), False)] for line in _condition_summary(finding, include_sources=True))
     return problem
 
 
@@ -423,7 +492,7 @@ def build_run_report(db, run: ReviewRun, user: User) -> tuple[str, bytes]:
     _heading(doc, "四 问题清单")
     rows = []
     for finding in detail.findings:
-        problem = _problem_lines(finding)
+        problem = _problem_lines(finding, include_conditions=True)
         if finding.unresolved:
             problem.append([(f'注：本问题有 {finding.unresolved} 处文字未能还原（已标黄），请核对。', False)])
         suggestion = ([_marked(finding.suggestion, finding.marks.get('suggestion', ()))] if finding.suggestion else [])

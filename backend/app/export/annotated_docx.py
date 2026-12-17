@@ -13,7 +13,7 @@ from sqlalchemy import select
 from app.checks.service import list_findings
 from app.db.models import DocNode, Finding, Task, TaskFile
 from app.export.docx_anchor import AnchorMismatch, MISMATCH, load_anchors, split_runs
-from app.export.report_docx import CATEGORY, CHECKS, SEVERITY, _basis_label, _clean, _law_summary
+from app.export.report_docx import CATEGORY, CHECKS, SEVERITY, _basis_label, _clean, _condition_summary, _law_summary
 from app.redaction.engine import load_date_pairs, load_local_values, run_redaction_map
 from app.redaction.restore import restore, check
 from app.review.service import run_detail
@@ -122,6 +122,7 @@ def finding_text(f, run):
     if f.basis:
         lines.append(_basis_label(f) + f.basis)
     lines.extend(_law_summary(f))
+    lines.extend(_condition_summary(f))
     if f.unresolved:
         examples = list(dict.fromkeys(getattr(f, field)[mark.start:mark.end]
                                       for field, marks in f.marks.items() for mark in marks))[:3]
