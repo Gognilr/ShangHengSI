@@ -1,4 +1,4 @@
-"""法规库接口：浏览/阅读全文需 content.laws 或 sys.lawsync，导入、确认变更、开关与编辑替代需 sys.lawsync。"""
+"""法规库接口：浏览/阅读全文需 content.laws，导入、确认变更、开关与编辑替代需 sys.lawsync。"""
 import uuid
 from pathlib import PurePosixPath
 from typing import Literal
@@ -19,7 +19,7 @@ from app.security.permissions import require
 from app.security.errors import AppError, NotFoundError
 from app.security.sessions import client_ip
 
-_view = require("content.laws", "sys.lawsync")
+_view = require("content.laws")
 _manage = require("sys.lawsync")
 router = APIRouter(prefix='/admin')
 LawStatus = Literal['not_yet', 'valid', 'amended', 'repealed']
@@ -146,6 +146,17 @@ def discard_import(iid: uuid.UUID, request: Request, admin: User = Depends(_mana
     return import_dict(row, detail=True)
 
 
+@router.get('/laws/coverage', dependencies=[Depends(_manage)])
+def coverage(db: Session = Depends(get_db)):
+    # 每个版本只计一次，索引覆盖要求该版本的全部条文都已向量化。
+    indexed = select(LawArticle.law_id, func.bool_and(
+        LawArticle.embedding.is_not(None)).label('ready')).group_by(LawArticle.law_id).subquery()
+    rows = db.execute(select(Law.status, Law.category, func.count(), func.count(indexed.c.law_id),
+                      func.count().filter(indexed.c.ready)).outerjoin(indexed, indexed.c.law_id == Law.id)
+                      .group_by(Law.status, Law.category).order_by(Law.category))
+    return {'items': [dict(status=s, category=c, total=n, readable=r, indexed=i) for s,c,n,r,i in rows]}
+
+
 @router.get('/laws', dependencies=[Depends(_view)])
 def list_laws(q: str = Query('', max_length=300), category: str = Query('', max_length=60),
               status: LawStatus | None = None, fulltext: Literal['available', 'missing'] | None = None,
@@ -153,7 +164,9 @@ def list_laws(q: str = Query('', max_length=300), category: str = Query('', max_
               page_size: int = Query(20, ge=1, le=100), db: Session = Depends(get_db)):
     stmt = select(Law)
     if q:
-        stmt = stmt.where(Law.title.contains(q, autoescape=True))
+        in_text = Law.id.in_(select(LawArticle.law_id).where(
+            LawArticle.text.contains(q, autoescape=True) | LawArticle.article_no.contains(q, autoescape=True)))
+        stmt = stmt.where(Law.title.contains(q, autoescape=True) | in_text)
     if category:
         stmt = stmt.where(Law.category == category)
     if status:
@@ -174,6 +187,7 @@ def list_laws(q: str = Query('', max_length=300), category: str = Query('', max_
     page_rows = db.execute(stmt.add_columns(available).order_by(Law.title, Law.published_on.desc(), Law.id)
                            .offset((page-1)*page_size).limit(page_size))
     return {'items': [law_dict(row, has_text) for row, has_text in page_rows],
+            'categories': list(db.scalars(select(Law.category).distinct().order_by(Law.category))),
             'page': page, 'page_size': page_size, 'total': total, 'counts': counts, 'readable': readable}
 
 
@@ -182,9 +196,9 @@ def law_fulltext(law_id: int, db: Session = Depends(get_db)):
     law = db.get(Law, law_id)
     if law is None:
         raise NotFoundError()
-    articles = db.execute(select(LawArticle.seq, LawArticle.text)
+    articles = db.execute(select(LawArticle.seq, LawArticle.text, LawArticle.article_no)
                           .where(LawArticle.law_id == law_id).order_by(LawArticle.seq))
-    return {"articles": [{"seq": row.seq, "text": row.text} for row in articles]}
+    return {"articles": [{"seq": row.seq, "text": (f'{row.article_no}　{row.text}' if row.article_no and not row.text.startswith(row.article_no) else row.text)} for row in articles]}
 
 
 class LawPatch(BaseModel):

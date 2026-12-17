@@ -121,7 +121,8 @@ def test_t41_12_permissions(make_user, login, db_sessionmaker):
     user_client = login('user')
     assert upload(user_client).status_code == 403
     c, token = user_client
-    for path in ['/laws', '/law-imports', '/law-imports/'+str(uuid.uuid4()), '/settings/laws']:
+    assert c.get(ROOT+'/laws').status_code == 200
+    for path in ['/laws/coverage', '/law-imports', '/law-imports/'+str(uuid.uuid4()), '/settings/laws']:
         assert c.get(ROOT+path).status_code == 403
     assert action(user_client, str(uuid.uuid4()), 'apply').status_code == 403
     assert c.patch(ROOT+'/laws/1', json={'replaced_by': '示例'}, headers={'X-CSRF-Token': token}).status_code == 403
@@ -232,8 +233,21 @@ def test_fulltext_is_ordered_and_respects_law_permissions(admin, db_sessionmaker
     listed = {row['id']: row['has_fulltext'] for row in admin[0].get(ROOT+'/laws').json()['items']}
     assert listed[full] and not listed[empty]  # 旧库有条文、没有 fulltext_at 时仍须可读。
     path = f'{ROOT}/laws/{full}/fulltext'
+    assert admin[0].get(ROOT+'/laws', params={'q':'交付范围'}).json()['total'] == 1
     make_user('law_reader_without_permission', role='user')
+    from app.db.models import Role
+    with db_sessionmaker() as db:
+        saved = {role.id: role.permissions for role in db.scalars(select(Role))}
+        for role in db.scalars(select(Role)):
+            role.permissions = [p for p in role.permissions if p != 'content.laws']
+        db.commit()
     assert login('law_reader_without_permission')[0].get(path).status_code == 403
+    assert admin[0].get(path).status_code == 403
+    assert admin[0].get(ROOT+'/laws/coverage').status_code == 200
+    with db_sessionmaker() as db:
+        for rid, perms in saved.items():
+            db.get(Role, rid).permissions = perms
+        db.commit()
     assert admin[0].get(path).json()['articles'] == [
         {'seq': 1, 'text': '第一条 交付范围'}, {'seq': 2, 'text': '第二条 交付验收'}]
     assert admin[0].get(f'{ROOT}/laws/{empty}/fulltext').json() == {'articles': []}

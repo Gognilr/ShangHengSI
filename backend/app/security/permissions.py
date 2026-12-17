@@ -28,7 +28,7 @@ PERMISSIONS: list[tuple[str, str, str]] = [
     ("use.invoice_folder", "本机发票夹", "使用"),
     ("use.templates", "公司范本查阅", "使用"),
     ("use.kb", "知识库查阅", "使用"),
-    ("content.laws", "法规库", "使用"),
+    ("content.laws", "查阅公开法规", "使用"),
     ("content.requirements", "审核要求", "内容维护"),
     ("content.templates", "公司范本维护", "内容维护"),
     ("content.kb", "知识库维护", "内容维护"),
@@ -53,7 +53,7 @@ EXPLICIT_ONLY = frozenset({
     "use.invoice_folder", "content.invoice_audit_view", "content.invoice_audit", "sys.invoice_oa", "sys.ops",
 })
 _DEFAULT_CODES = [c for c in CODES if c not in EXPLICIT_ONLY]
-USE = [c for c in _DEFAULT_CODES if c.startswith("use.")]
+USE = [c for c in _DEFAULT_CODES if c.startswith("use.") or c == "content.laws"]
 CONTENT = [c for c in _DEFAULT_CODES if c.startswith("content.") or c.startswith("redaction.")]
 SYSTEM = [c for c in _DEFAULT_CODES if c.startswith("sys.")]
 
@@ -62,7 +62,7 @@ ROLE_USER, ROLE_BIZ, ROLE_SYS = "user", "biz_admin", "sys_admin"
 BUILTIN: dict[str, tuple[str, list[str]]] = {
     ROLE_USER: ("普通用户", [c for c in USE if c != "use.bid"]),
     ROLE_BIZ: ("业务管理员", CONTENT),
-    ROLE_SYS: ("系统管理员", SYSTEM),
+    ROLE_SYS: ("系统管理员", [*SYSTEM, "content.laws"]),
 }
 # V31-U5F-07 之前的单一角色 → 现在兼任的内置角色（迁移 0038 与测试工具共用）
 LEGACY_ROLES: dict[str, list[str]] = {

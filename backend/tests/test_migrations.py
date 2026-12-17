@@ -368,7 +368,10 @@ def test_u5f07_roles_migration_keeps_permissions():
                                     "WHERE ur.user_id = %s", (uid,)).fetchall()
                 assert sorted(b for b, _ in rows) == sorted(LEGACY_ROLES[role])
                 later = {"content.bid_categories", "use.invoice_batch", "use.templates", "use.kb", "sys.audit"}  # 0049/0076 后续加入
-                assert {p for _, perms in rows for p in perms} == {p for k in LEGACY_ROLES[role] for p in BUILTIN[k][1]} - later
+                expected = {p for k in LEGACY_ROLES[role] for p in BUILTIN[k][1]} - later
+                if 'biz_admin' not in LEGACY_ROLES[role]:  # 0079 之前仅业务管理员默认查阅
+                    expected.discard('content.laws')
+                assert {p for _, perms in rows for p in perms} == expected
         command.downgrade(cfg, "0037")
         with psycopg.connect(url, autocommit=True) as conn:
             back = dict(conn.execute("SELECT id::text, role FROM users").fetchall())
