@@ -1,6 +1,6 @@
 import type { InjectionKey, Ref } from 'vue'
 import { ApiError } from '@/api/http'
-import type { Bidder, BidCheck, BidConclusionEntry, BidFinding, BidItem, BidLevel, BidPlace, BidPricing, BidScopePlace, BidSigning, BidSignMark } from '@/api/bid'
+import type { Bidder, BidCheck, BidConclusionEntry, BidFinding, BidItem, BidLevel, BidMarkInput, BidPlace, BidPricing, BidScopePlace, BidSigning, BidSignMark } from '@/api/bid'
 
 /** 结果页各页签共用（V35-E-01）：数据、名称、“不是问题”、签章页标注与“查看原件页”。 */
 export interface BidResultsContext {
@@ -13,9 +13,10 @@ export interface BidResultsContext {
   /** 可显示页面图的文件（仍保留原件的 PDF 与图片） */
   renderable: Ref<Record<string, boolean>>
   /** “不是问题”：标记或撤销（可撤销） */
+  mark: (body: BidMarkInput) => Promise<boolean>
   dismiss: (key: string, dismissed: boolean) => Promise<void>
   /** 签章页标注；多页时一次请求（本家全部已盖章） */
-  markSigning: (pages: BidSigning[], mark: BidSignMark | null) => Promise<void>
+  markSigning: (pages: BidSigning[], mark: BidSignMark | null, batch?: boolean) => Promise<boolean>
   /** 大图查看原件页；loc 为要框出的命中节点 */
   openPage: (fileId: string, page: number, loc?: string | null) => void
   /** 投标人代号（A、B…） */

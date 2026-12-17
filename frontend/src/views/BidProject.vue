@@ -1,15 +1,15 @@
 <script setup lang="ts">
 import SiNotice from '@/components/ui/SiNotice.vue'
 // 标书初审项目页：检查中展示进度，检查完成后先显示结果。条款与各家文件在右侧抽屉里查看和修改。
-import { computed, nextTick, onBeforeUnmount, provide, reactive, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, provide, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { BookOpen, Calendar, ChevronLeft, ChevronRight, Download, FolderOpen, ListChecks, Lock, Play, Plus, RefreshCw, Sparkle, Tags, UploadCloud, Users } from '@lucide/vue'
+import { PanelLeftOpen, BookOpen, Calendar, ChevronLeft, ChevronRight, Download, FolderOpen, ListChecks, Lock, Play, Plus, RefreshCw, Sparkle, Tags, UploadCloud, Users } from '@lucide/vue'
 import { ApiError } from '@/api/http'
 import { reportApi } from '@/api/report'
 import { useAuthStore } from '@/stores/auth'
 import { bidTrip } from '@/utils/trip'
-import { bidApi, type BidCategory, type BidCheck, type BidFolder, type BidProject, type BidSettings, type BidSigning, type BidSignMark } from '@/api/bid'
+import { bidApi, type BidCategory, type BidCheck, type BidFolder, type BidMarkInput, type BidProject, type BidSettings, type BidSigning, type BidSignMark } from '@/api/bid'
 import RowMore from '@/components/RowMore.vue'
 import SiTrip from '@/components/ui/SiTrip.vue'
 import BidTenderFiles from '@/components/bid/BidTenderFiles.vue'
@@ -21,12 +21,18 @@ import { matchInvitee, nameKey } from '@/components/bid/invitees'
 import { folderPath } from '@/components/bid/folders'
 import BidSettingsDialog from '@/components/bid/BidSettingsDialog.vue'
 import BidRequirements from '@/components/bid/BidRequirements.vue'
+import { bidDeskShell } from '@/composables/bidDeskShell'
+import { workdeskKey } from '@/components/bid/workdeskKeys'
+import BidParallelSearch from '@/components/bid/BidParallelSearch.vue'
 import BidMaterialDesk from '@/components/bid/BidMaterialDesk.vue'
+import BidOnePage from '@/components/bid/BidOnePage.vue'
 import BidResults from '@/components/bid/BidResults.vue'
 import BidSentDrawer from '@/components/bid/BidSentDrawer.vue'
 
 const route = useRoute(), router = useRouter(), id = computed(() => String(route.params.id))
 const auth = useAuthStore()
+const onePage=ref(false)
+
 // 分类名与文件夹路径只用于页头显示（V34-B-01a）
 const categories = ref<BidCategory[]>([]), folderList = ref<BidFolder[]>([])
 void bidApi.categories().then(r => { categories.value = r.items }).catch(() => {})
@@ -36,6 +42,9 @@ const folderName = computed(() => project.value?.folder_id ? folderPath(folderLi
 const project = ref<BidProject>(), loading = ref(false), error = ref(''), pending = ref(false), percent = ref<number | null>(null)
 const check = ref<BidCheck>(), notice = ref('')  // 初审结果：结果栏、投标人卡片与抽屉里的签章页共用
 const phase = computed<'materials' | 'checking' | 'results'>(() => project.value?.stage === 'checked' ? 'results' : project.value?.stage === 'checking' ? 'checking' : 'materials')
+const deskShell = inject(bidDeskShell, null)
+watch([phase, id], ([mode]) => { if (deskShell) deskShell.hidden.value = mode === 'results' }, { immediate:true, flush:'sync' })
+onBeforeUnmount(() => { if (deskShell) deskShell.hidden.value = false })
 const locked = computed(() => phase.value !== 'materials')  // 开始检查后材料锁定
 const blocked = computed(() => pending.value || locked.value)  // 读取期间仍可继续加文件、改名称，新文件由同一次读取接着处理
 const tenderFiles = computed(() => project.value?.files.filter(f => !f.bidder_id) ?? [])
@@ -67,6 +76,7 @@ const grouped = ref<{ original: string; name: string; files: File[] }[]>([])
 let timer: ReturnType<typeof setTimeout> | undefined
 let generation = 0, edits = 0, readRequest = 0  // 轮询和修改只采纳当前项目的最新快照
 const statusUnknown = ref(false)
+const searchActive = ref(false), dismissSearch = ref(0)
 
 function resetTimer() { if (timer) clearTimeout(timer); timer = undefined }
 function accept(data: BidProject) {
@@ -93,7 +103,7 @@ async function load(initial: boolean) {
   } finally { if (current === generation && request === readRequest) loading.value = false }
 }
 watch(id, () => {
-  generation++; resetTimer(); project.value = undefined; check.value = undefined; error.value = ''
+  generation++; resetTimer(); onePage.value=false; searchActive.value = false; dismissSearch.value++; project.value = undefined; check.value = undefined; error.value = ''
   grouped.value = []; groupDialog.value = false; tenderOpen.value = false; bidderOpen.value = ''; selected.value = ''
   void load(true)
 }, { immediate: true })
@@ -142,7 +152,7 @@ const shorts = computed(() => shortNames(project.value?.bidders ?? []))
 const codes = computed(() => Object.fromEntries((project.value?.bidders ?? []).map(b => [b.id, b.code.replace(/[（）()]/g, '')])))
 const fileNames = computed(() => Object.fromEntries((project.value?.files ?? []).map(f => [f.id, f.name])))
 const renderable = computed(() => Object.fromEntries((project.value?.files ?? []).map(f => [f.id, !f.original_deleted && !f.needs_password && ['pdf', 'jpg', 'jpeg', 'png'].includes(f.ext)])))
-const ctx: BidResultsContext = { get projectId() { return id.value }, data: check, names, shorts, codes, fileNames, renderable, dismiss, markSigning, openPage }
+const ctx: BidResultsContext = { get projectId() { return id.value }, data: check, names, shorts, codes, fileNames, renderable, dismiss, mark, markSigning, openPage }
 provide(bidResultsKey, ctx)
 async function dismiss(key: string, dismissed: boolean) {
   if (pending.value) return
@@ -151,17 +161,36 @@ async function dismiss(key: string, dismissed: boolean) {
   catch (e) { notice.value = e instanceof ApiError ? e.message : '没有保存，请重试' }
   finally { saving-- }
 }
-async function markSigning(pages: BidSigning[], mark: BidSignMark | null) {
-  if (!pages.length || pending.value) return
+async function mark(body: BidMarkInput) {
+  if (pending.value || saving) return false
+  const taskId = id.value, scope = generation
+  notice.value = ''; saving++
+  try {
+    const updated = await bidApi.mark(taskId, body)
+    if (generation !== scope) return false
+    check.value = updated
+    return true
+  } catch (e) {
+    if (generation === scope) notice.value = e instanceof ApiError ? e.message : '没有保存，请重试'
+    return false
+  } finally { saving-- }
+}
+async function markSigning(pages: BidSigning[], mark: BidSignMark | null, batch=false) {
+  if (!pages.length || pending.value || saving) return false
+  const taskId = id.value
   const before = pages.map(s => [s, s.mark] as const)
   pages.forEach(s => { s.mark = mark }); notice.value = ''; saving++
   try {
-    if (pages.length === 1) await bidApi.sign(id.value, pages[0]!, mark)
-    else await bidApi.signBatch(id.value, pages.map(s => ({ file_id: s.file_id, page: s.page, loc: s.loc })), mark)
-    check.value = await bidApi.check(id.value)  // 缺章是严重问题，结论随之更新
+    if (!batch && pages.length === 1) await bidApi.sign(taskId, pages[0]!, mark)
+    else await bidApi.signBatch(taskId, pages.map(s => ({ file_id: s.file_id, page: s.page, loc: s.loc })), mark)
+    const result = await bidApi.check(taskId)  // 缺章是严重问题，结论随之更新
+    if (id.value !== taskId) return false
+    check.value = result
+    return true
   } catch (e) {
     before.forEach(([s, m]) => { s.mark = m })
-    notice.value = e instanceof ApiError ? e.message : '标注没有保存，已恢复，请重试'
+    if (id.value === taskId) notice.value = e instanceof ApiError ? e.message : '标注未确认保存，请重新查看'
+    return false
   } finally { saving-- }
 }
 // 查看原件页：大图对话框，可翻页；loc 只框在打开的那一页
@@ -170,6 +199,13 @@ const previewFailed = ref(false)
 watch(() => [page.value?.fileId, page.value?.page], () => { previewFailed.value = false }, {flush:'sync'})
 const pageCount = computed(() => project.value?.files.find(f => f.id === page.value?.fileId)?.page_count ?? 1)
 function openPage(fileId: string, n: number, loc?: string | null) { page.value = { fileId, page: n, loc: loc ?? null, first: n } }
+function pageKeys(event: KeyboardEvent) {
+  if (!page.value || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return
+  const dialog = (event.currentTarget as HTMLElement)?.closest<HTMLElement>('[role="dialog"],[aria-modal="true"]')
+  if (!workdeskKey(event, dialog)) return
+  event.preventDefault()
+  page.value.page = Math.min(pageCount.value, Math.max(1, page.value.page + (event.key === 'ArrowRight' ? 1 : -1)))
+}
 
 // 工具条（规范第二节）：本机四站；发起模型补查后接上遮住 · 复检 · 模型补查 · 还原。
 const trip = computed(() => {
@@ -188,7 +224,11 @@ const tripSeconds = computed(() => {
   return e ? Object.values(e).reduce((n, v) => n + v, 0) : null
 })
 // 补查等你确认或失败时，工具条上的按钮带到结果区的模型补查卡
-function toModelCheck() { document.querySelector('.bidp .ai-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }
+function toModelCheck() {
+  const card=document.querySelector<HTMLDetailsElement>('.bidp .model-details')
+  if (card) {card.open=true;card.querySelector('summary')?.focus({preventScroll:true});return}
+  document.querySelector('.bidp .ai-card')?.scrollIntoView({behavior:'smooth',block:'center'})
+}
 const conclusion = computed(() => phase.value === 'results' ? check.value?.conclusion : undefined)
 const preliminary = computed(() => ['scanning', 'updating', 'failed', 'expired'].includes(check.value?.ocr_result?.state ?? ''))
 
@@ -292,12 +332,12 @@ async function reopen() {
   catch { return }
   await mutate(() => bidApi.reopen(id.value), true)
 }
-async function exportReport(scope: 'full' | 'clues') {
+async function exportReport(scope: 'full' | 'clues' | 'pricing_xlsx' | 'clarify_docx') {
   if (exporting.value) return
   exporting.value = true
   try {
     if (await reportApi.bid(id.value, scope) === 'downloaded') {
-      ElMessage.info(`${scope === 'full' ? '问题清单' : '跨家线索'}已发起下载，请在下载记录中确认。`)
+      ElMessage.info(`${({ full:'问题清单', clues:'跨家线索', pricing_xlsx:'报价核对表', clarify_docx:'拟澄清事项草稿' } as const)[scope]}已发起下载，请在下载记录中确认。`)
     }
   } catch (e) { ElMessage.error(e instanceof ApiError ? e.message : '导出失败，请稍后重试') }
   finally { exporting.value = false }
@@ -409,8 +449,8 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
 </script>
 
 <template>
-  <div class="page bidp">
-    <nav class="crumb" aria-label="位置">
+  <div class="page bidp" :class="{ 'result-shell': phase === 'results' }">
+    <nav v-if="phase !== 'results'" class="crumb" aria-label="位置">
       <router-link to="/bid">标书初审</router-link>
       <template v-if="folderName"><ChevronRight :size="14" :stroke-width="1.75" aria-hidden="true" /><router-link :to="{ path: '/bid', query: { folder: project?.folder_id } }">{{ folderName }}</router-link></template>
     </nav>
@@ -418,38 +458,58 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
     <SiNotice v-if="error && !project" :title="error" type="error" :closable="false" />
     <template v-if="project">
       <header class="head">
-        <h1 :title="project.title">{{ project.title }}</h1>
+        <nav v-if="phase === 'results'" class="result-nav" aria-label="工作台导航">
+          <button v-if="deskShell" type="button" aria-controls="site-sidebar" :aria-expanded="!deskShell.hidden.value" :aria-label="deskShell.hidden.value ? '展开主导航' : '收起主导航'" :title="deskShell.hidden.value ? '展开主导航' : '收起主导航'" @click="deskShell.hidden.value = !deskShell.hidden.value"><PanelLeftOpen :size="17" /></button>
+          <router-link :to="project.folder_id ? {path:'/bid',query:{folder:project.folder_id}} : '/bid'" aria-label="返回标书项目列表" title="返回标书项目列表"><ChevronLeft :size="17" /></router-link>
+        </nav>
+        <div class="identity">
+          <h1 :title="project.title">{{ project.title }}</h1>
+          <div id="bid-head-metadata" />
+        </div>
         <div class="acts">
           <span v-if="startHint && phase === 'materials'" class="why">{{ startHint }}</span>
           <el-button v-if="phase === 'materials'" type="primary" :class="{ 'start-glow': startGlow }" :disabled="!canStart" @click="startCheck"><Play :size="16" :stroke-width="1.75" />开始检查</el-button>
           <template v-else-if="phase === 'results'">
-            <el-button v-if="project.policy === 'local_only'" class="ai-on" :disabled="pending" @click="enableModel"><Sparkle :size="16" :stroke-width="1.75" />开启模型补查</el-button>
-            <el-button :disabled="pending || reopenBlock" @click="recheck"><RefreshCw :size="16" :stroke-width="1.75" />重新检查</el-button>
-            <el-button type="primary" :loading="exporting" :disabled="!auth.can('use.export')" :title="auth.can('use.export') ? '' : '当前账号没有导出权限'" @click="exportReport('full')"><Download :size="16" :stroke-width="1.75" />导出问题清单</el-button>
+            <el-button v-if="project.policy === 'local_only'" size="small" class="ai-on" :disabled="pending" @click="enableModel"><Sparkle :size="16" :stroke-width="1.75" />开启模型补查</el-button>
+            <el-button size="small" :disabled="pending || reopenBlock" @click="recheck"><RefreshCw :size="16" :stroke-width="1.75" />重新检查</el-button>
+            <el-button type="primary" size="small" :loading="exporting" :disabled="!auth.can('use.export')" :title="auth.can('use.export') ? '' : '当前账号没有导出权限'" @click="exportReport('full')"><Download :size="16" :stroke-width="1.75" />导出问题清单</el-button>
           </template>
           <RowMore :disabled="pending">
+            <el-dropdown-item v-if="phase==='results'" @click="onePage=true">一页纸初审速览</el-dropdown-item>
             <el-dropdown-item @click="openSettings">项目设置</el-dropdown-item>
             <el-dropdown-item v-if="phase === 'results'" :disabled="reopenBlock" @click="reopen">返回修改材料</el-dropdown-item>
             <el-dropdown-item v-if="phase === 'results'" :disabled="exporting || !auth.can('use.export')" @click="exportReport('clues')">只导出跨家线索</el-dropdown-item>
             <el-dropdown-item v-else :disabled="blocked || !project.files.length" @click="reparse">重新读取全部文件</el-dropdown-item>
+            <el-dropdown-item v-if="phase === 'results'" :disabled="exporting || !auth.can('use.export')" @click="exportReport('pricing_xlsx')">导出报价核对表（Excel）</el-dropdown-item>
+            <el-dropdown-item v-if="phase === 'results'" :disabled="exporting || !auth.can('use.export')" @click="exportReport('clarify_docx')">导出拟澄清事项草稿（Word）</el-dropdown-item>
             <el-dropdown-item v-if="(project.sent_count ?? 0) > 0" @click="sentOpen = true">查看实际发送内容</el-dropdown-item>
             <el-dropdown-item divided class="danger-item" @click="removeProject">删除项目</el-dropdown-item>
           </RowMore>
         </div>
       </header>
+      <BidOnePage v-if="phase==='results'" v-model="onePage" :project="project" :check="check" :can-print="auth.can('use.export')" />
+      <Teleport to="#bid-head-metadata" :disabled="phase !== 'results'" defer>
       <div class="badges">
         <span class="si-badge is-line"><Calendar :size="13" :stroke-width="1.75" />任务开标日 {{ project.opening_date }}</span>
         <span class="si-badge is-line"><Users :size="13" :stroke-width="1.75" />{{ project.bidders.length }} 家投标人</span>
         <span v-if="categoryName" class="si-badge is-line"><Tags :size="13" :stroke-width="1.75" />{{ categoryName }}</span>
         <span v-if="project.policy === 'local_only'" class="si-badge is-brand"><Lock :size="13" :stroke-width="1.75" />只在本机处理</span>
-        <SiTrip v-if="trip" class="head-trip" :trip="trip" scale="bar" :since="phase === 'checking' ? project.last_activity_at : null" :seconds="tripSeconds" @act="toModelCheck" />
+        <el-popover v-if="trip && phase === 'results'" placement="bottom-start" trigger="click" :width="320">
+          <template #reference><button type="button" class="trip-more" aria-label="查看项目处理进度">处理进度</button></template>
+          <SiTrip :trip="trip" scale="bar" :seconds="tripSeconds" @act="toModelCheck" />
+        </el-popover>
+        <SiTrip v-else-if="trip" class="head-trip" :trip="trip" scale="bar" :since="phase === 'checking' ? project.last_activity_at : null" :seconds="tripSeconds" @act="toModelCheck" />
       </div>
+      </Teleport>
       <SiNotice v-if="error" class="alert" :title="error" type="error" @close="error = ''" />
       <SiNotice v-if="notice" class="alert" :title="notice" type="warning" @close="notice = ''" />
       <SiNotice v-if="project.check.state === 'failed'" class="alert" type="error" :closable="false" :title="`检查没有完成：${project.check.error ?? '请重新开始'}`" />
 
       <BidMaterialDesk v-if="phase === 'results'" :project="project" :conclusion="conclusion" :selected="selected" @tender="tenderOpen = true" @files="bidderOpen = $event" @bidder="selectBidder" @clear="selected = ''" />
-      <BidResults v-if="phase === 'results'" class="results" :project="project" :bidder="selected" :model-key="modelKey" @changed="load(false)" @refresh="refreshCheck" @clear="selected = ''" @tender="tenderOpen = true" @retry="loadCheck" @files="bidderOpen = $event" />
+      <BidResults v-if="phase === 'results'" class="results" :project="project" :bidder="selected" :model-key="modelKey" :search-active="searchActive" @exit-search="dismissSearch++" @changed="load(false)" @refresh="refreshCheck" @clear="selected = ''" @tender="tenderOpen = true" @retry="loadCheck" @files="bidderOpen = $event" >
+        <template #search><BidParallelSearch :dismiss="dismissSearch"
+          @visible="searchActive = $event" /></template>
+      </BidResults>
 
       <template v-if="phase !== 'results'">
       <p class="upload-scope">仅加入已获授权、可查阅的材料副本；未启封的正式投标文件不得上传。</p>
@@ -543,7 +603,7 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
       </template>
     </el-drawer>
 
-    <el-dialog :model-value="!!page" width="min(920px, 92vw)" append-to-body :title="page ? `${fileNames[page.fileId] ?? '原件'} · 第 ${page.page} 页` : ''" @update:model-value="(v: boolean) => { if (!v) page = null }">
+    <el-dialog :model-value="!!page" @keydown="pageKeys" width="min(920px, 92vw)" append-to-body :title="page ? `${fileNames[page.fileId] ?? '原件'} · 第 ${page.page} 页` : ''" @update:model-value="(v: boolean) => { if (!v) page = null }">
       <div v-if="page" class="page-view">
         <p v-if="previewFailed" class="hint" role="status">本页暂时无法预览，请核对原始文件。</p>
         <img v-else :key="`${page.fileId}:${page.page}`" :src="bidApi.pageUrl(id, page.fileId, page.page, 1100, page.page === page.first ? page.loc : null)" :alt="`第 ${page.page} 页`" @error="previewFailed = true">
@@ -591,6 +651,7 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
 .crumb a { color: var(--si-ink-3); text-decoration: none; }
 .crumb a:hover { color: var(--si-blue-ink); }
 .crumb svg { color: var(--si-ink-5); }
+.identity { flex:1; min-width:0; }
 .head { display: flex; align-items: center; gap: 16px; margin-top: 8px; }
 h1 { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--si-font-title); color: var(--si-ink-1); }
 .acts { flex: none; display: flex; align-items: center; gap: 8px; }
@@ -644,7 +705,21 @@ h1 { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis
 .result-wait { display: flex; align-items: center; gap: 16px; margin-top: 24px; padding: 24px; border-style: dashed; background: transparent; box-shadow: none; color: var(--si-ink-4); }
 .result-wait b { font: var(--si-font-h3); color: var(--si-ink-1); }
 .result-wait p { margin: 2px 0 0; font: var(--si-font-meta); color: var(--si-ink-3); }
-.results { margin-top: 24px; }
+.results { margin-top: 8px; }
+.bidp.result-shell { padding-block-start: 12px; }
+.result-shell .head { margin-top:2px; min-height:48px; gap:4px 12px; flex-wrap:wrap; }
+.result-shell h1 { font:var(--si-font-h2); }
+.result-shell .badges { margin-top:2px; gap:2px 5px; }
+.result-shell .badges .si-badge { padding-block:0; }
+.result-shell .head-trip { margin-inline-start:0; }
+.result-shell .acts { gap:4px; }
+.result-shell .acts :deep(.el-button) { margin-inline-start:0; }
+.result-shell :deep(.si-trip) { margin-block:0; }
+#bid-head-metadata:empty { display:none; }
+@media(max-width:680px) {
+  .result-shell .identity { flex-basis:100%; }
+  .result-shell .acts :deep(.el-button) { padding-inline:7px; }
+}
 .page-foot { margin-top: auto; padding-top: 48px; }
 .page-foot .hint { margin: 0; padding-top: 14px; border-top: 1px solid var(--si-hair); }
 
@@ -670,4 +745,33 @@ h1 { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis
 .folder span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .group-list .hint { text-align: right; }
 .error { margin: 12px 0 0; color: var(--si-danger-ink); font: var(--si-font-meta); }
+.bidp.result-shell { width:100%; max-width:none; padding:0 clamp(10px,1.3vw,24px) 20px; margin:0; }
+.result-shell .head { min-height:52px; margin:0; gap:4px 10px; }
+.result-nav { display:flex; gap:2px; align-items:center; }
+.result-nav :is(button,a) { width:28px;height:30px;display:grid;place-items:center; border:none; border-radius:var(--si-radius-sm);background:transparent;color:var(--si-ink-2);cursor:pointer; }
+.result-nav :is(button,a):hover { background:var(--si-hover-bg); }
+.result-nav :is(button,a):focus-visible { outline:2px solid var(--si-focus); }
+.result-shell .results { margin:0; }
+@media(max-width:1050px) { .result-shell .head { gap:3px 6px; } .result-shell .identity { flex:1 1 200px; } }
+.trip-more {border:0;background:none;color:var(--si-blue-ink);font:var(--si-font-caption);padding:1px 5px;cursor:pointer;white-space:nowrap;}
+.result-shell .badges { flex-wrap:nowrap; min-width:0; margin-top:0; }
+.result-shell .badges>.si-badge {white-space:nowrap;flex-shrink:0;}
+@media (min-width:761px) and (max-width:1120px) {
+  .result-shell .head { flex-wrap:nowrap; }
+  .result-shell .identity { flex:1 1 270px; position:relative; }
+  .result-shell .identity h1 { padding-inline-end:68px; }
+  .result-shell .trip-more { position:absolute; inset-inline-end:0; inset-block-start:2px; }
+  .result-shell .badges { flex-wrap:wrap; }
+  .result-shell .acts { flex-wrap:nowrap; }
+  .result-shell :deep(.lookup input) {width:86px;}
+  .result-shell .head .si-badge {font:var(--si-font-caption);padding-inline:3px;}
+}
+@media (min-width:1024px) {
+  .bidp.result-shell { height:100vh; min-height:0; box-sizing:border-box; display:flex; flex-direction:column; padding-bottom:0; overflow:hidden; background:var(--si-bg-canvas); }
+  .result-shell .head { flex-wrap:nowrap; min-height:48px; flex-shrink:0; }
+  .result-shell .head .identity { flex:1 1 auto; }
+  .result-shell .head .acts { flex-shrink:0; }
+  .result-shell .results { flex:1 1 0; min-height:0; }
+}
+@media (max-width:760px){.result-shell .badges {flex-wrap:wrap;}}
 </style>

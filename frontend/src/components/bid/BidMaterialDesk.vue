@@ -3,11 +3,14 @@ import { computed, inject, ref } from 'vue'
 import { BookOpen, Files, Layers, ChevronRight, FolderOpen } from '@lucide/vue'
 import type { BidFile, BidProject, BidConclusionData, BidManualAction } from '@/api/bid'
 import { bidResultsKey, scopeStatus } from './results'
+import { bidderCoverageGap } from './bidCoverage'
 import { fileReadState } from './materialState'
 
 const props = defineProps<{ project: BidProject; conclusion?: BidConclusionData; selected: string }>()
 const emit = defineEmits<{ tender: []; files: [id: string]; bidder: [id: string]; clear: [] }>()
-const expanded = ref(false)
+const onlyIssues = ref(false)
+const badges = computed(() => Object.fromEntries((props.conclusion?.bidders ?? []).map(b => [b.id, b])))
+const hasIssues = (id: string) => Boolean((badges.value[id]?.severe ?? 0) + (badges.value[id]?.hint ?? 0)) || bidderCoverageGap(props.project,props.conclusion,id)
 const tender = computed(() => props.project.files.filter(f => !f.bidder_id))
 const submitted = computed(() => props.project.files.filter(f => !!f.bidder_id))
 const ctx = inject(bidResultsKey)!
@@ -53,28 +56,31 @@ const coverageLabel = computed(() => {
   if (props.conclusion && props.conclusion.collusion?.coverage !== 'complete') return '跨家比对范围待核实'
   return scopeState.value ? scopeStatus[scopeState.value] ?? '检查状态待核对' : '以本次检查记录为准'
 })
+const scopeText=computed(() => (counts.value ? '已纳入 '+counts.value.files+' 份 · ' : '') + coverageLabel.value)
 const viewed = computed(() => props.project.bidders.find(b => b.id === props.selected))
-const visible = computed(() => expanded.value || props.project.bidders.length <= 4 ? props.project.bidders : props.project.bidders.slice(0, 4))
+const visible = computed(() => props.project.bidders.filter(b => !onlyIssues.value || hasIssues(b.id)))
+function toggleIssues() {
+  onlyIssues.value = !onlyIssues.value
+  if (onlyIssues.value && props.selected && !hasIssues(props.selected)) emit('clear')
+}
 </script>
 
 <template>
-  <section class="desk si-card" aria-labelledby="material-desk-title">
-    <header><h2 id="material-desk-title">材料桌</h2><span>仅核查已获准查阅的材料，不接收未启封的正式投标文件。</span></header>
+  <section class="desk" aria-labelledby="material-desk-title">
+    <h2 id="material-desk-title">材料桌</h2>
     <div class="sources">
       <button type="button" class="source source-link" @click="emit('tender')">
         <span class="label"><BookOpen :size="16" />招标依据<ChevronRight class="end" :size="15" /></span>
-        <b>{{ tender.length }} 份招标材料</b><span class="sub">{{ tender[0]?.name || '尚无招标文件' }}<template v-if="tender.length > 1"> 等</template></span>
+        <span class="sub" :title="tender[0]?.name">{{ tender.length }} 份<template v-if="!tender.length"> · 尚无招标文件</template></span>
       </button>
       <component :is="gaps.length ? 'button' : 'div'" class="source" :class="{ 'source-link': gaps.length }"
         :type="gaps.length ? 'button' : undefined" :aria-expanded="gaps.length ? showGaps : undefined"
         :aria-controls="gaps.length ? 'material-read-gaps' : undefined" @click="gaps.length && (showGaps = !showGaps)">
         <span class="label"><Files :size="16" />投标材料<ChevronRight v-if="gaps.length" class="end" :class="{ down: showGaps }" :size="15" /></span>
-        <b>{{ project.bidders.length }} 家 · {{ submitted.length }} 份文件</b>
-        <span class="sub read-summary">{{ readSummary }}</span>
+        <span class="sub read-summary" :title="readSummary">{{ readSummary }}</span>
       </component>
       <div class="source"><span class="label"><Layers :size="16" />本次检查范围</span>
-        <b>{{ counts ? '已纳入 ' + counts.files + ' 份文件' : conclusion ? '覆盖范围未知' : '正在读取范围' }}</b>
-        <span class="sub">{{ coverageLabel }}</span>
+        <span class="sub" :title="scopeText">{{ scopeText }}</span>
       </div>
     </div>
     <ul v-if="gaps.length" v-show="showGaps" id="material-read-gaps" class="gaps" aria-label="需核对读取状态的投标文件">
@@ -85,36 +91,39 @@ const visible = computed(() => expanded.value || props.project.bidders.length <=
         <span v-else>{{ f.original_deleted ? '原件已按保留期清理。' : '无可预览原件页' }}</span>
       </li>
     </ul>
-    <div class="filters" aria-label="投标人筛选">
-      <button type="button" :aria-pressed="!selected" @click="emit('clear')">全项目</button>
-      <button v-for="b in visible" :key="b.id" type="button" :aria-pressed="selected === b.id" :title="b.name" @click="emit('bidder', b.id)">
-        <span class="code">{{ b.code.replace(/[（）()]/g, '') }}</span>{{ b.short || b.name }}
-      </button>
-      <button v-if="project.bidders.length > 4" type="button" :aria-expanded="expanded" @click="expanded = !expanded">{{ expanded ? '收起' : '另 ' + (project.bidders.length - 4) + ' 家' }}</button>
-      <button v-if="viewed" type="button" class="files" @click="emit('files', viewed.id)"><FolderOpen :size="14" />查看{{ viewed.short || viewed.name }}的文件</button>
+    <div class="filters">
+      <div class="filter-scroll" role="group" aria-label="投标人筛选" :class="{ single: project.bidders.length > 4 }">
+        <button type="button" :aria-pressed="!selected" @click="emit('clear')">全项目</button>
+        <button v-for="b in visible" :key="b.id" type="button" :aria-pressed="selected === b.id" :title="b.name" :aria-label="b.code.replace(/[（）()]/g, '') + ' ' + (b.short || b.name)" :aria-describedby="hasIssues(b.id) ? 'bidder-counts-' + b.id : undefined" @click="emit('bidder', b.id)">
+          <span class="code">{{ b.code.replace(/[（）()]/g, '') }}</span>{{ b.short || b.name }}
+          <span v-if="hasIssues(b.id)" :id="'bidder-counts-' + b.id" class="counts"><span v-if="badges[b.id]?.severe" class="severity">严重 {{ badges[b.id]!.severe }}</span>
+            <span v-if="badges[b.id]?.hint" class="caution">提示 {{ badges[b.id]!.hint }}</span><span v-if="bidderCoverageGap(project,conclusion,b.id)" class="caution">有缺口</span></span>
+        </button>
+        <span v-if="onlyIssues && !visible.length" class="sub">已列清单中没有标为严重或提示的投标人。</span>
+      </div>
+      <div class="filter-actions">
+        <button type="button" :aria-pressed="onlyIssues" @click="toggleIssues">只看有异常</button>
+        <button v-if="viewed" type="button" class="files" @click="emit('files', viewed.id)"><FolderOpen :size="14" />查看{{ viewed.short || viewed.name }}的文件</button>
+      </div>
     </div>
   </section>
 </template>
 
 <style scoped>
-.desk { margin-top: 18px; padding: 14px 18px 10px; box-shadow: none; }
-header,.label,.filters,.filters button { display: flex; align-items: center; gap: 8px; }
-header { flex-wrap: wrap; gap: 4px 14px; }
-h2 { margin: 0; font: var(--si-font-h2); color: var(--si-ink-1); }
-header > span,.sub { font: var(--si-font-caption); color: var(--si-ink-3); }
-.sources { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); margin: 12px 0 10px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-control); overflow:hidden; }
-.source { min-width: 0; padding: 10px 16px; display: grid; gap: 2px; border: 0; text-align: start; background: var(--si-surface-1); }
+.desk { display:grid; grid-template-columns:auto minmax(0,1.4fr) minmax(0,1fr); gap:4px 7px; align-items:center; margin-top:0; padding:3px 8px; min-width:0; min-height:40px; box-sizing:border-box; border:1px solid var(--si-hair); border-radius:var(--si-radius-control); background:var(--si-surface-1); }
+.label, .filters, .filters button { display:flex; align-items:center; gap:4px; }
+h2 { margin:0; font:var(--si-font-label); color:var(--si-ink-1); white-space:nowrap; }
+.sub { font: var(--si-font-caption); color: var(--si-ink-3); overflow-wrap: anywhere; }
+.sources { display: grid; grid-template-columns: auto minmax(0,1fr) minmax(0,1.25fr); margin:0; }
+.source { min-width: 0; padding: 2px 5px; display: flex; min-height: 28px; align-items: center; flex-wrap: wrap; gap: 2px 8px; border: 0; text-align: start; background: transparent; }
 .source + .source { border-left: 1px solid var(--si-hair); }
 .source-link { cursor: pointer; }
 .source-link:hover { background: var(--si-hover-bg); }
-.label { font: var(--si-font-caption); color: var(--si-ink-3); }
-.label > svg { color: var(--si-blue-ink); }
-.end { margin-left: auto; }
-.source b { color: var(--si-ink-1); font: var(--si-font-h3); font-variant-numeric: tabular-nums; }
-.sub { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.sub.read-summary { white-space: normal; }
+.label { font: var(--si-font-label-sm); color: var(--si-ink-1); }
+.label > svg { color: var(--si-blue-ink); flex: none; }
+.end { color: var(--si-ink-3); }
 .down { transform: rotate(90deg); }
-.gaps { margin: 0 0 10px; padding: 0; list-style: none; }
+.gaps { grid-column:1/-1; max-height:24vh; overflow:auto; margin: 0 0 5px; padding: 0; list-style: none; }
 .gaps li { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; padding: 8px 4px; border-bottom: 1px solid var(--si-hair-faint); }
 .gaps li > div { min-width: 0; overflow-wrap: anywhere; }
 .gaps b { font: var(--si-font-label); color: var(--si-ink-1); margin-inline-end: 8px; }
@@ -122,12 +131,37 @@ header > span,.sub { font: var(--si-font-caption); color: var(--si-ink-3); }
 .gaps p { margin: 0; }
 .file-link { padding: 4px; border: 0; background: none; color: var(--si-blue-ink); font: var(--si-font-meta); cursor: pointer; }
 .file-link:hover { text-decoration: underline; }
-.filters { flex-wrap: wrap; gap: 4px; }
-.filters button { max-width:100%; padding:4px 8px; border:1px solid transparent; border-radius:var(--si-radius-sm); background:transparent; cursor:pointer; color:var(--si-ink-2); font:var(--si-font-meta); overflow-wrap:anywhere; }
+.filters { margin:0; grid-column:3; grid-row:1; gap:4px; min-width:0; }
+.filter-scroll, .filter-actions { display:flex; align-items:center; flex-wrap:wrap; gap: 2px; }
+.filter-scroll { flex:1; min-width:0; flex-wrap:nowrap; overflow-x:auto; scrollbar-width:thin; }
+.filter-scroll > button { flex:none; white-space:nowrap; }
+.filter-scroll.single { flex-wrap: nowrap; overflow-x: auto; }
+.filter-scroll.single button { flex: none; white-space: nowrap; }
+.counts { display:flex; gap:4px; }
+.severity,.caution { white-space: nowrap; font: var(--si-font-caption); }
+.severity { color: var(--si-danger-ink); }
+.caution { color: var(--si-warn-ink); }
+.filters button { max-width:100%; padding:3px 5px; border:1px solid transparent; border-radius:var(--si-radius-sm); background:transparent; cursor:pointer; color:var(--si-ink-2); font:var(--si-font-meta); overflow-wrap:anywhere; }
 .filters button[aria-pressed="true"] { border-color:var(--si-hair); color:var(--si-blue-ink); background:var(--si-select-bg); }
 .filters button:hover { background:var(--si-hover-bg); }
 .code { font:var(--si-font-code-sm); color:var(--si-ink-3); }
 .filters .files { margin-left:auto; color:var(--si-blue-ink); }
 button:focus-visible { outline: 2px solid var(--si-focus); outline-offset:-2px; }
-@media (max-width:780px) { .sources { grid-template-columns:minmax(0,1fr); } .source + .source { border-left:0; border-top:1px solid var(--si-hair); } }
+@media (max-width: 930px) {
+  .desk { grid-template-columns:auto minmax(0,1fr); }
+  .filters { grid-column:1/-1; grid-row:2; }
+  .gaps { grid-row:3; }
+}
+@media (max-width: 640px) {
+  .sources { grid-template-columns: minmax(0, 1fr); }
+  .source + .source { border-inline-start: 0; border-top: 1px solid var(--si-hair); }
+  .filters { align-items: start; flex-wrap: wrap; }
+}
+@media (min-width:931px) {
+  .desk { grid-template-columns:auto minmax(0,1.55fr) minmax(0,1fr); }
+  .source { flex-wrap:nowrap; }
+  .source .label { flex:none;white-space:nowrap; }
+  .source .sub { min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
+  .sources { grid-template-columns:auto minmax(0,.70fr) minmax(0,1.3fr); }
+}
 </style>

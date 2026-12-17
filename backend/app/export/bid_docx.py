@@ -38,6 +38,16 @@ SOURCE = {"local": "本机检查", "model": "模型补查", "manual": "人工标
 
 # ---------------------------------------------------------------- 小工具
 
+_BLOCKED_REPORT_WORDS = ("要求响应矩阵", "报价分析", "签字栏", "评标委员会", "确凿", "需核实", "超最高限价", "投标有效期 60 天")
+
+
+def _note(row):
+    text = row.get("note") or ""
+    for word in _BLOCKED_REPORT_WORDS:
+        text = text.replace(word, "〔用语省略〕")
+    return f"（经办备注：{text}）" if text else ""
+
+
 def _plain(value) -> str:
     return _clean(value) if value not in (None, "") else "—"
 
@@ -412,7 +422,7 @@ def _by_bidder(doc, d: _Data):
     project_notes = [e for e in c["hint"] if not e["bidder_ids"]]
     if project_notes:
         _sub(doc, "项目日期 · 人工核对")
-        _table(doc, ("问题", "来源", "位置"), [(e["title"], "任务填写 / 招标原文", _where(d, e, "tender"))
+        _table(doc, ("问题", "来源", "位置"), [(e["title"] + _note(d.findings.get(e["id"], {})), "任务填写 / 招标原文", _where(d, e, "tender"))
                                           for e in project_notes], (11.2, 8.5, 7.0))
     for b in c["bidders"]:
         bid = str(b["id"])
@@ -425,7 +435,7 @@ def _by_bidder(doc, d: _Data):
         for label, rows in (("严重", severe), ("提示", hint)):
             if rows:
                 _sub(doc, f"{label} {len(rows)} 条")
-                _table(doc, ("问题", "依据", "位置"), [(_problem(d, e, bid, cases), _basis(d, e), _where(d, e, bid)) for e in rows],
+                _table(doc, ("问题", "依据", "位置"), [(_problem(d, e, bid, cases) + _note(e), _basis(d, e), _where(d, e, bid)) for e in rows],
                        (11.2, 8.5, 7.0))
 
 
@@ -443,11 +453,13 @@ def _issues(doc, d: _Data, scope):
         _para(doc, "多家共同出现的现象仅供参考，不拆作两两关联。", size=9.5)
     for case in cases:
         _case(doc, d, case, items)
+        if not full and (note := _note(d.findings.get(case["id"], {}))):
+            _para(doc, note, size=9.5)
     if not cases and not standalone and not full:
         _para(doc, c["collusion"]["text"])
     for e in standalone:
         first = (e.get("evidence") or [{}])[0]
-        _entry(doc, d, e | {"article": first.get("article")}, items)
+        _entry(doc, d, e | {"article": first.get("article"), "title": e["title"] + (_note(e) if not full else "")}, items)
         item = items.get(e.get("item_id") or "")
         if item:
             for left, right in _pairs(item):
@@ -481,9 +493,53 @@ def _appendix(doc, d: _Data):
                 for s in sign], (6, 6, 10.5, 4.0))
 
 
+_PRESELECT_ITEMS = {"row_calc", "sum_rows", "sum_total", "tax_calc", "uppercase", "low_price", "manual_total_diff",
+                    "multi_total", "deviation_conflict", "deviation", "deviation_contradiction"}
+
+
+def _clarify(doc, d):
+    _heading(doc, "拟澄清事项草稿")
+    entries = list(d.findings.values())
+    project = d.view["conclusion"]["project_summary"]
+    actions = {a["key"]: a for a in project["manual_actions"] if a["key"] not in d.findings}
+    selected = [e for e in entries if e.get("review_state") == "clarify"]
+    selected_actions = [a for a in actions.values() if a.get("review_state") == "clarify"]
+    if not selected and not selected_actions:
+        items = {str(i["id"]): i["type"] for i in d.view["items"]}
+        selected = [e for e in entries if not e["dismissed"] and items.get(e.get("item_id")) in _PRESELECT_ITEMS]
+        selected_actions = [a for a in actions.values() if a["type"] == "low_scan_confidence" and a.get("review_state") != "dismissed"]
+        _para(doc, "系统预选草稿，请核对删减。")
+    else:
+        _para(doc, "仅列经办人标记的拟澄清事项，请核对原件后使用。")
+    if not selected and not selected_actions:
+        _para(doc, "当前无拟澄清事项，不代表全部材料已核实。")
+    for bid in [None, *d.names]:
+        own = [e for e in selected if bid in e["bidder_ids"] or (bid is None and not e["bidder_ids"])]
+        manual = [a for a in selected_actions if a.get("bidder_id") == bid]
+        if not own and not manual:
+            continue
+        _sub(doc, f"{d.codes.get(bid, '')} {d.name(bid)}".strip() if bid else "项目共用事项")
+        rows = []
+        for e in own:
+            rows.append((_basis(d, e), _where(d, e, bid or "tender"), e["title"], e.get("note") or "—"))
+        for a in manual:
+            req = d.reqs.get(str(a.get("requirement_id")))
+            basis = f"招标条款第 {req['seq']} 条：{_clip(req['text'], 120)}" if req else "未关联具体招标条款"
+            place = d.place(a) if a.get("file_id") or a.get("file") else "未记录位置，请对照原件"
+            rows.append((basis, place, a["text"], a.get("note") or "—"))
+        _table(doc, ("招标依据", "投标文件位置", "拟澄清问题", "备注"), rows, (7.2, 6.0, 8.0, 5.5))
+    _para(doc, "本草稿仅供人工复核；不代替正式澄清流程、评审决定或中标推荐。", size=9)
+
+
 def build_bid_report(db, task: Task, user: User, scope: str = "full") -> tuple[str, bytes]:
     """scope：full 全部问题；clues 只导出串标线索。返回 (文件名, 内容)。"""
     d = _Data(db, task, user)
+    if scope == "clarify_docx":
+        doc = _new_document("标书初审拟澄清事项草稿")
+        _clarify(doc, d)
+        data = io.BytesIO()
+        doc.save(data)
+        return f"拟澄清事项草稿_{d.now:%Y%m%d}.docx", data.getvalue()
     doc = _new_document("标书初审问题清单" if scope == "full" else "标书初审串标线索")
     actions = _front(doc, d, scope)
     _cover(doc, d, scope)

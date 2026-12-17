@@ -155,3 +155,9 @@ class SigningBatchInput(BaseModel):
     """签章页批量标注（本家全部已盖章）；一次事务，任一页不属于本项目则全部不改。"""
     signing: list[SignRef] = Field(min_length=1, max_length=500)
     mark: Literal["stamped", "missing", "unclear"] | None = None
+
+
+class MarkInput(BaseModel):
+    key: str = Field(min_length=1, max_length=300)
+    status: Literal["pending", "confirmed", "clarify", "dismissed"] | None = None
+    note: str | None = Field(None, max_length=200)

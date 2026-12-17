@@ -1,5 +1,6 @@
 import type { BidFinding, BidManualAction } from '@/api/bid'
 
+export interface OriginalSource {file?:string|null;file_id?:string|null;page?:number|null;loc?:string|null;renderable?:boolean;text?:string}
 export interface ReviewRow {
   key: string
   finding?: BidFinding
@@ -12,11 +13,12 @@ export function manualQueue(findings: BidFinding[], actions: BidManualAction[]) 
   const scans: ReviewRow[] = []
   const criticalPages = new Set(main.flatMap(r => (r.finding!.places ?? []).filter(p => p.page).map(p => JSON.stringify([p.file_id, p.page]))))
   for (const a of actions) if (a.type !== 'low_scan_confidence' && a.file_id && a.page) criticalPages.add(JSON.stringify([a.file_id, a.page]))
-  const known = new Set(main.map(r => r.key))
+  const known = new Set(findings.filter(f => f.kind !== "clue").map(r => r.id))
   for (const a of actions) {
     // 一条响应缺口可能既是 finding 又列在人工待办，两者有确切主键时只显示一次。
     if (a.type === 'clause' && a.requirement_id && a.bidder_id && known.has(`cell:${a.requirement_id}:${a.bidder_id}`)) continue
-    const key = JSON.stringify([a.type,a.file_id,a.page,a.image,a.loc,a.bidder_id,a.requirement_id,a.text,a.reason])
+    if (a.review_state === "dismissed") continue
+    const key = a.key || JSON.stringify([a.type,a.file_id,a.page,a.image,a.loc,a.bidder_id,a.requirement_id,a.text,a.reason])
     if (known.has(key)) continue
     known.add(key)
     const group = a.type === 'low_scan_confidence' && !criticalPages.has(JSON.stringify([a.file_id, a.page])) ? scans : main

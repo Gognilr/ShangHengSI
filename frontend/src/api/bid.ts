@@ -139,6 +139,8 @@ export interface BidPricing {
   items: { name: string; prices: Record<string, string | null>; fixed: boolean }[]
   pairs: { a: string; b: string; aligned: number; aligned_by: 'name' | 'row'; n?: number; mean_ratio?: string; cv?: string; level?: BidLevel; label?: string }[]
   aligned_by: Record<string, 'name' | 'row'>; base?: string
+  /** 可选的显式分包数据；旧接口未提供时不得推断谁未投。 */
+  lots?: { id:string;name:string;bidders:Record<string,{participation:'bid'|'not_bid'|'unknown';gross?:string|null;net?:string|null}> }[]
 }
 export type BidSignMark = 'stamped' | 'missing' | 'unclear'
 export interface BidSigning { bidder_id: string; file_id: string; file: string; page: number | null; loc: string; title: string; renderable: boolean; mark: BidSignMark | null }
@@ -150,14 +152,20 @@ export interface BidConclusionEntry {
   /** 出处（V35-F-05）：bidder_id 为 tender 时是招标文件 */
   places?: { bidder_id: string; file_id: string; page: number | null; loc: string | null }[]
 }
+export type BidReviewState = 'pending' | 'confirmed' | 'clarify' | 'dismissed'
+export interface BidMarkInput { key: string; status?: BidReviewState; note?: string | null }
+export interface BidSearchMatch { file_id: string; file: string; page: number | null; loc: string; excerpt: string; match_start: number; match_end: number; renderable: boolean; low_ocr: boolean }
+export interface BidSearchResult { groups: { bidder_id: string | null; name: string; total: number; matches: BidSearchMatch[] }[] }
 export interface BidScopePlace { file_id?: string | null; file?: string | null; page?: number | null; loc?: string | null; image?: number; excerpt?: string }
 export interface BidManualAction extends BidScopePlace {
   requirement_id?: string; check?: string
+  key?: string; review_state?: BidReviewState; note?: string | null
   bidder_id?: string | null; type: string; text: string; reason?: string
 }
 export interface BidFinding extends BidConclusionEntry {
   priority?: 'priority' | 'review' | 'reference'; next_action?: string
   kind: 'clue' | 'compliance' | 'other'; dismissed: boolean
+  review_state?: BidReviewState; note?: string | null
   evidence?: {
     title: string; type: string; value?: string; normal?: string | null; article?: string | null
     sides: Record<string, BidScopePlace & { text?: string; places: BidScopePlace[]; prices?: { name: string; value: string; place?: BidScopePlace }[] }>
@@ -175,6 +183,7 @@ export interface BidScopeSummary {
   state: string; counts: { files: number; bidders: number; tender_files: number; bid_files: number } | null
   checks: BidScopeCheck[]; manual_actions: BidManualAction[]
   finding_count: number; excluded_count?: number; first_finding_id: string | null; next_action: string | null
+  review_progress?: { done: number; total: number; clarify: number }
   coverage_note?: string; scans?: { done: number; total: number }
 }
 export interface BidCase {
@@ -198,9 +207,9 @@ export interface BidCheck {
   requirements: { id: string; group: BidGroup; text: string; method: BidMethod; seq: number }[]
   signing: BidSigning[]
 }
-export interface BidCellPlace { file_id: string; file: string; page: number | null; renderable: boolean; before: string; text: string; after: string }
+export interface BidCellPlace { loc?: string | null; file_id: string; file: string; page: number | null; renderable: boolean; before: string; text: string; after: string }
 export interface BidCellDetail {
-  requirement: { id: string; text: string; group: BidGroup; method: BidMethod; seq: number; sources: { file: string; text: string }[] }
+  requirement: { id: string; text: string; group: BidGroup; method: BidMethod; seq: number; sources: { file: string; text: string; file_id?: string; page?: number | null; loc?: string | null; renderable?: boolean }[] }
   bidder: { id: string; name: string }
   cell: { verdict: BidVerdict; source: 'local' | 'model'; cite: BidCell['cite']; reason: string | null } | null
   places: BidCellPlace[]
@@ -266,6 +275,8 @@ export const bidApi = {
   model: (id: string) => http.get<BidModelView>(`/bid/${id}/model`),
   /** “不是问题”：标记或撤销（V35-E-01） */
   dismiss: (id: string, key: string, dismissed: boolean) => http.put<BidCheck>(`/bid/${id}/dismissed`, { key, dismissed }),
+  mark: (id: string, body: BidMarkInput) => http.put<BidCheck>('/bid/' + id + '/marks', body),
+  search: (id: string, q: string) => http.get<BidSearchResult>('/bid/' + id + '/search?q=' + encodeURIComponent(q)),
   /** 唱标价：初审完成后返回检查结果（已重算报价），之前返回项目 */
   openingPrice: (id: string, bidder: string, body: BidOpeningPriceInput) => http.put<BidCheck>(`/bid/${id}/bidders/${bidder}/opening-price`, body),
   openingPriceBefore: (id: string, bidder: string, body: BidOpeningPriceInput) => http.put<BidProject>(`/bid/${id}/bidders/${bidder}/opening-price`, body),

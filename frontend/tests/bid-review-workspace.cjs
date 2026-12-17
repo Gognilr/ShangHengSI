@@ -42,14 +42,14 @@ const capture = async (page,name) => {
     let el=document.getElementById('workspace-title')
     while (el) { if(el.scrollTop>0) el.scrollTop=0; el=el.parentElement }
     await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))
-  }); await page.screenshot({path:path.join(dir,name+'.png')}) }
+  }); await page.mouse.move(3,3);await page.screenshot({path:path.join(dir,name+'.png')}) }
 }
 test('两条核查路径：关键原件、低置信折叠、独立证据对及覆盖边界', async () => {
   const browser = await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true,args:['--no-sandbox','--disable-dev-shm-usage','--disable-background-networking']})
   const ctx = await browser.newContext({viewport:{width:1440,height:900},serviceWorkers:'block'})
   const page = await ctx.newPage(), errors=[],seen=[]
   page.on('pageerror',e=>errors.push(e.message)); page.setDefaultTimeout(8000)
-  let data=payload(), project=p, fail=false, failPage=false
+  let data=payload(), project=p, fail=false, failPage=false, originalPair=null
   await ctx.addInitScript(()=>{ if (!localStorage.getItem('si.appearance')) localStorage.setItem('si.appearance',JSON.stringify({shell:'light',fx:'off',fs:'md'})) })
   await ctx.route('**/*',async r=>{
     const req=r.request(),u=new URL(req.url())
@@ -71,17 +71,88 @@ test('两条核查路径：关键原件、低置信折叠、独立证据对及�
     else if(sub===routePath+'/check' && fail) return r.fulfill({status:503,contentType:'application/json',body:'{"message":"虚构读取中断"}'})
     else if(sub===routePath+'/check') obj=data
     else if(sub===routePath+'/dismissed') { const {key,dismissed}=req.postDataJSON(); data.conclusion.findings=data.conclusion.findings.map(f=>f.id===key?{...f,dismissed}:f); obj=data }
-    else if(sub.includes('/page/')) return failPage ? r.fulfill({status:422,body:''}) : r.fulfill({contentType:'image/svg+xml',body:images})
+    else if(sub===routePath+'/search') {
+      assert.equal(u.searchParams.get('q'),'材质')
+      obj={groups:[{bidder_id:null,name:'招标文件',total:1,matches:[{...place('T',3,'p3'),excerpt:'所有材质均须复核。',match_start:2,match_end:4,renderable:true,low_ocr:false}]},
+        {bidder_id:'A',name:names.A,total:1,matches:[{...place('F1',null,'t2'),excerpt:'材质检验单',match_start:0,match_end:2,renderable:false,low_ocr:true}]},
+        {bidder_id:'B',name:names.B,total:0,matches:[]},{bidder_id:'C',name:names.C,total:0,matches:[]}]}
+    }
+    else if(sub===routePath+'/marks') {
+      const {key,status,note}=req.postDataJSON()
+      data.conclusion.findings=data.conclusion.findings.map(f=>f.id===key?{...f,review_state:status??f.review_state,dismissed:status?status==='dismissed':f.dismissed,note:note??f.note}:f)
+      let finds=data.conclusion.findings
+      data.conclusion.project_summary={...data.conclusion.project_summary,review_progress:{done:finds.filter(f=>f.review_state&&f.review_state!=='pending').length,total:finds.length,clarify:finds.filter(f=>f.review_state==='clarify').length}}
+      obj=data
+    }
+    else if(sub===routePath+'/cell' && originalPair) obj=originalPair
+    else if(sub===routePath+'/cell') obj={requirement:{id:'r1',seq:2,group:'veto',method:'local',text:'须提供泵组材质证明。',sources:[]},bidder:{id:'A',name:names.A},cell:{verdict:'yes',source:'local',cite:'verified',reason:null},places:[{...place('F1',2,'a2'),renderable:true,before:'',text:'原件中的材质证明',after:''}]}
+    else if(sub===routePath+'/signing'||sub===routePath+'/signing/batch') {
+      const msg=req.postDataJSON(), pages=msg.signing??[msg]
+      data.signing=data.signing.map(e=>pages.some(x=>x.file_id===e.file_id&&x.page===e.page)?{...e,mark:msg.mark}:e)
+      data.conclusion.project_summary={...data.conclusion.project_summary,manual_actions:data.conclusion.project_summary.manual_actions.filter(a=>a.type!=='signing'||!pages.some(x=>x.file_id===a.file_id&&x.page===a.page))}
+      obj={}
+    }
+    else if(sub.includes('/page/')) return failPage ? r.fulfill({status:422,body:''}) : r.fulfill({contentType:'image/svg+xml',body:
+      sub.match(/\/F1\/page\/(1|2|4)$/) && u.searchParams.get('width')==='520'
+        ? images.replace('</svg>','<circle cx="670" cy="110" r="37" fill="crimson"/></svg>') : images})
     return r.fulfill({contentType:'application/json',body:JSON.stringify(obj)})
   })
   try {
-    await page.goto(origin+routePath)
+    // Compare the actual compiled page to the independent template. All files and records below are fictional.
+    const fault = {...finding,id:'cell:r2:A',level:'severe',kind:'compliance',title:'未响应“交付不超过 60 天”（条款 3）',category:'否决',item_id:null,requirement_id:'r2',bidder_ids:['A'],places:[{bidder_id:'A',...place('F1',7,'a7')}]}
+    const excluded = {...finding,id:'item:other',title:'已人工核对的材料记录',review_state:'dismissed',dismissed:true}
+    data.conclusion.findings.push(fault,excluded)
+    data.conclusion.project_summary={...summary,review_progress:{done:1,total:8,clarify:0}}
+    data.requirements.push({id:'r2',seq:3,group:'veto',method:'local',text:'交付不超过 60 天'})
+    originalPair={requirement:{id:'r2',seq:3,group:'veto',method:'local',text:'交付不超过 60 天',sources:[
+      {...place('T',4,'t4'),renderable:true,text:'合同生效后，供货人须在六十个日历日内完成设备交付。'},
+      {...place('T',8,'t8'),renderable:true,text:'供货期以合同生效之日为起算日。'}]},bidder:{id:'A',name:names.A},
+      cell:{verdict:'no',source:'local',cite:null,reason:'投标响应列明七十五个日历日；请对照两侧原件核实范围与起算日。'},
+      places:[{...place('F1',7,'a7'),renderable:true,before:'',text:'我方计划在合同生效后七十五个日历日内完成本批设备交付。',after:''},
+      {...place('F1',10,'a10'),renderable:true,before:'',text:'附件：交货计划表的批次说明。',after:''}]}
+    await page.setViewportSize({width:1366,height:768});await page.goto(origin+routePath)
+    const pane=page.getByRole('region',{name:'条款双侧原文'}), l=pane.getByRole('article',{name:'招标原文'}), b=pane.getByRole('article',{name:'投标原文'})
+    await pane.waitFor();await l.getByText('合同生效后，供货人须在六十个日历日内完成设备交付。').waitFor()
+    assert.equal(await page.locator('#site-sidebar').isVisible(),false)
+    const outside=await page.locator('header.head').evaluate(el=>({left:el.getBoundingClientRect().left, heights:['.head','.desk','.lanes'].map(s=>Math.round(document.querySelector(s).getBoundingClientRect().height)), scroll:document.querySelector('.main').scrollWidth, width:document.querySelector('.main').clientWidth}))
+    console.log('1366 实测',JSON.stringify(outside));assert.ok(outside.left<32 && outside.scroll===outside.width);assert.ok(outside.heights[0]<=55 && outside.heights[1]<=42 && outside.heights[2]<=40,'常规字号三行不能挤占首屏')
+    for (const grp of ['红线线索','人工核查','覆盖盲区','已排除']) await page.getByRole('region',{name:'人工核对清单'}).getByText(grp,{exact:false}).first().waitFor()
+    await capture(page,'compare-1366-overview')
+    await l.getByRole('button',{name:'招标原文下一处'}).click()
+    await l.getByText('供货期以合同生效之日为起算日。').waitFor(); await b.getByText('我方计划在合同生效后七十五个日历日内完成本批设备交付。').waitFor()
+    await capture(page,'compare-1366-dual-original')
+    await l.getByRole('button',{name:'打开招标原文原件页'}).click();await page.getByRole('dialog',{name:'采购公告与补充说明.pdf · 第 8 页'}).waitFor();await page.keyboard.press('Escape')
+    await b.getByRole('button',{name:'打开投标原文原件页'}).click();await page.getByRole('dialog',{name:'白桦技术响应.pdf · 第 7 页'}).waitFor();await page.keyboard.press('Escape')
+    assert.ok(seen.some(s=>s.includes('/T/page/8?width=1100&loc=t8')) && seen.some(s=>s.includes('/F1/page/7?width=1100&loc=a7')))
+    await page.getByRole('button',{name:'展开主导航',exact:true}).click();assert.ok(await page.locator('#site-sidebar').isVisible());await page.getByRole('button',{name:'收起主导航',exact:true}).click()
+    await page.setViewportSize({width:1024,height:768});await page.evaluate(()=>localStorage.setItem('si.appearance',JSON.stringify({shell:'night',fx:'off',fs:'md'})));await page.reload();await l.getByText('合同生效后，供货人须在六十个日历日内完成设备交付。').waitFor()
+    assert.equal(await page.evaluate(()=>document.documentElement.dataset.shell),'night');assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth && document.querySelector('.main').scrollWidth===document.querySelector('.main').clientWidth))
+    const clearControls=await page.evaluate(()=>{const a=document.querySelector('.trip-more').getBoundingClientRect(),b=document.querySelector('header .lookup').getBoundingClientRect();return a.right<=b.left || a.bottom<=b.top || b.bottom<=a.top})
+    assert.ok(clearControls,'1024 夜间的处理进度入口不可被搜索框遮挡')
+    await capture(page,'compare-1024-night')
+    const boxes=await page.evaluate(()=>['.queue','.detail'].map(sel=>{const r=document.querySelector(sel).getBoundingClientRect();return [r.top,r.bottom]}))
+    assert.deepEqual(boxes[0],boxes[1], '桌面清单与证据外框上下等高')
+    assert.ok(boxes[0][1]>690 && boxes[0][1]<=768,'视图主卡延伸至窗口底部')
+    assert.equal(await pane.locator('.sides').evaluate(e=>getComputedStyle(e).gridTemplateColumns.split(' ').length),1)
+    await page.getByRole('button',{name:'宽屏看原件（Z）'}).click()
+    assert.equal(await pane.locator('.sides').evaluate(e=>getComputedStyle(e).gridTemplateColumns.split(' ').length),2)
+    await page.getByRole('button',{name:'恢复清单（Z）'}).click()
+    await page.setViewportSize({width:1366,height:768});await capture(page,'v40-1366-night-evidence')
+    await page.setViewportSize({width:1024,height:768});await page.evaluate(()=>localStorage.setItem('si.appearance',JSON.stringify({shell:'light',fx:'off',fs:'md'})));await page.reload();await l.getByText('合同生效后，供货人须在六十个日历日内完成设备交付。').waitFor()
+    await capture(page,'v40-1024-light-evidence')
+    await page.setViewportSize({width:1366,height:768});await capture(page,'v40-1366-light-evidence')
+    originalPair={...originalPair,requirement:{...originalPair.requirement,sources:[]},places:[]}
+    await page.reload();await l.getByText(/未记录招标原文/).waitFor();await b.getByText(/未记录投标原文/).waitFor();assert.equal(await pane.locator('blockquote').count(),0)
+    await page.getByRole('link',{name:'返回标书项目列表'}).click(); await page.waitForURL('**/bid'); await page.locator('#site-sidebar').waitFor({state:'visible'})
+    if (process.env.BID_COMPARE_SCREEN_ONLY==='1') {assert.deepEqual(errors,[]);return}
+    data=payload();originalPair=null; await page.evaluate(()=>localStorage.setItem('si.appearance',JSON.stringify({shell:'light',fx:'off',fs:'md'})))
+    await page.setViewportSize({width:1440,height:900});await page.goto(origin+routePath)
     const desk=page.getByRole('region',{name:'材料桌'})
     const manual=page.getByRole('region',{name:'人工核对清单'})
     const cross=page.getByRole('region',{name:'跨家线索清单'})
     const toCross=page.getByRole('button',{name:/^跨家线索 对照两家材料/})
     await manual.getByRole('button',{name:/任务开标日与招标原文不一致/}).waitFor()
-    assert.equal(await manual.getByRole('button',{name:/低置信扫描页/}).getAttribute('aria-expanded'),'false')
+    assert.equal(await manual.getByRole('button',{name:/覆盖盲区/}).getAttribute('aria-expanded'),'false')
     assert.equal(await manual.getByRole('button',{name:/识读置信度低/}).count(),1) // 关键日期所在页不折叠
     assert.equal(await manual.getByRole('button',{name:/核对第 2 条/}).count(),1)
     const layout=await page.evaluate(()=>[document.getElementById('material-desk-title').getBoundingClientRect().y,document.getElementById('workspace-title').getBoundingClientRect().y])
@@ -91,7 +162,7 @@ test('两条核查路径：关键原件、低置信折叠、独立证据对及�
     const source=page.getByRole('region',{name:'证据'}); await source.getByRole('button',{name:'原件页',exact:true}).click()
     await page.getByRole('dialog',{name:'采购公告与补充说明.pdf · 第 3 页'}).waitFor(); await page.keyboard.press('Escape')
     assert.ok(seen.some(x=>x.includes('/T/page/3?width=1100&loc=p3')))
-    await manual.getByRole('button',{name:/低置信扫描页/}).click()
+    await manual.getByRole('button',{name:/覆盖盲区/}).click()
     assert.equal(await manual.getByRole('button',{name:/识读置信度低/}).count(),2)
     await toCross.click()
     await cross.getByRole('heading',{name:/白桦机电 与 青松设备/}).waitFor()
@@ -163,6 +234,164 @@ test('两条核查路径：关键原件、低置信折叠、独立证据对及�
       const receipt=page.locator('.el-message').filter({hasText:label})
       assert.match(await receipt.innerText(),/已发起下载，请在下载记录中确认/)
     }
+    // P0 / 签章、报价及键盘使用真实 Vue，原有断言均保留。
+    data=payload(); project={...p,files:[...files,{...files[3],id:'unknown-C',state:'waiting'}]}
+    const signers=[{...place('F1',1,'a1'),title:'投标函',bidder_id:'A',renderable:true,mark:null},{...place('F1',2,'a2'),title:'承诺书',bidder_id:'A',renderable:true,mark:null},{...place('F1',4,'a4'),title:'报价书',bidder_id:'A',renderable:true,mark:null},{...place('F1',5,'a5'),title:'承诺书',bidder_id:'A',renderable:true,mark:null}]
+    data.signing=signers
+    data.requirements.push({id:'f1',seq:5,group:'format',method:'manual',text:'联合体协议书'},{id:'f2',seq:6,group:'format',method:'manual',text:'法定代表人身份证明'})
+    data.conclusion.project_summary={...summary,manual_actions:[...summary.manual_actions,...signers.map(a=>({...a,type:'signing',text:'核对签章 '+a.title}))]}
+    data.cells=[{requirement_id:'r1',bidder_id:'A',verdict:'yes',locs:[place('F1',2,'a2')],source:'local',cite:'verified'},
+      {requirement_id:'r1',bidder_id:'C',verdict:'yes',locs:[place('F3',2,'c2')],source:'local',cite:'verified'}]
+    const q=(total,file_id,mean)=>({total,totals_found:[total],currency:'CNY',tax_basis:'含税',tax_rate:'13%',table:null,over_ceiling:null,vs_mean:mean,source:{page:2,file_id,label:'报价'}})
+    data.pricing={quote_mode:'fixed',bidders:{A:q('1,600.00','F1','+14.29%'),B:{...q('1,000.00','F2','-28.57%'),tax_rate:'3%',low_price:{others_mean:'1,600.00',others:2,below_pct:'37.50%'}},C:q('1,600.00','F3','+14.29%')},
+      compare:{n:3,mean:'1,400.00'},items:[{name:'安装调试',prices:{A:'500.00',B:'800.00'},fixed:false}],pairs:[]}
+    await page.setViewportSize({width:1366,height:768})
+    await page.evaluate(()=>localStorage.setItem('si.appearance',JSON.stringify({shell:'light',fx:'off',fs:'md'})))
+    await page.reload(); await manual.waitFor()
+    await page.keyboard.press('j')
+    assert.match(await manual.locator('[aria-pressed="true"]').innerText(),/核对第 2 条/)
+    await page.keyboard.press('k'); assert.match(await manual.locator('[aria-pressed="true"]').innerText(),/开标日/)
+    await page.keyboard.press('z'); assert.equal(await manual.count(),0)
+    await page.keyboard.press('z'); await manual.waitFor()
+    await page.keyboard.press('d'); await manual.getByRole('button',{name:'已排除 1 项'}).waitFor()
+    await manual.getByRole('button',{name:/核对签章 投标函/}).click()
+    await page.getByRole('radio',{name:'看不清',exact:true}).click()
+    await page.getByRole('button',{name:/^签章快审/}).click()
+    const wall=page.getByRole('region',{name:'签章与证照快审'})
+    await wall.locator('article.picked').getByText(/第 1 页/).waitFor()
+    await page.keyboard.press('ArrowRight')
+    await wall.locator('article.picked').getByText(/第 2 页/).waitFor()
+    await page.keyboard.press('Space')
+    await page.getByRole('dialog',{name:'白桦技术响应.pdf · 第 2 页'}).waitFor()
+    await page.keyboard.press('Escape')
+    await wall.getByRole('button',{name:'只看落款区（L）'}).click()
+    assert.equal(await wall.locator('article.cropped').count(),3)
+    await capture(page,'08-p0-signing-wall-light')
+    const n=seen.filter(x=>x.startsWith('POST '+routePath+'/signing/batch')).length
+    await wall.getByRole('button',{name:'本家有红色提示页批量标注：A'}).click()
+    await page.getByRole('button',{name:'取消',exact:true}).click()
+    assert.equal(seen.filter(x=>x.startsWith('POST '+routePath+'/signing/batch')).length,n)
+    await wall.getByRole('button',{name:'本家有红色提示页批量标注：A'}).click()
+    await page.getByRole('button',{name:'已逐页核对并标注',exact:true}).click()
+    await page.getByRole('button',{name:/^签章快审/}).filter({hasText:'待标 2 / 共 4 页'}).waitFor()
+    assert.equal(seen.filter(x=>x.startsWith('POST '+routePath+'/signing/batch')).length,n+1)
+    assert.equal(data.signing.find(x=>x.page===5).mark,null,'未检出红色的同槽另一页不得批量标注')
+    assert.equal(data.signing.find(x=>x.page===4).mark,null,'虽有红色提示，但其他槽位不得混入')
+    await wall.getByRole('button',{name:'撤销批量盖章'}).click()
+    await page.getByRole('button',{name:/^签章快审/}).filter({hasText:'待标 3 / 共 4 页'}).waitFor()
+    assert.equal(data.signing.find(x=>x.page===1).mark,'unclear','撤销不覆盖原有人工标注')
+    await wall.getByRole('button',{name:'隐藏条件性模板页'}).click()
+    assert.equal(await wall.getByRole('rowheader',{name:/联合体/}).count(),0)
+    await wall.getByRole('button',{name:'显示条件性模板页'}).click()
+    await wall.getByRole('rowheader',{name:/联合体/}).waitFor()
+    await capture(page,'v40-1366-light-signing')
+    await page.setViewportSize({width:1024,height:768})
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+    await capture(page,'v40-1024-light-signing')
+    await page.setViewportSize({width:1366,height:768})
+    await page.getByRole('button',{name:/^报价与关键项/}).click()
+    const matrix=page.getByRole('region',{name:'报价与关键项横表'})
+    assert.deepEqual(await matrix.getByRole('columnheader').allTextContents(),['核对项','A 白桦机电','B 青松设备','C 云谷工程'])
+    await matrix.getByRole('button',{name:'云谷工程 第 2 条：待核原件'}).waitFor()
+    await matrix.getByRole('button',{name:/1,600.00 · 原件/}).first().click()
+    await page.getByRole('dialog',{name:'白桦技术响应.pdf · 第 2 页'}).waitFor()
+    await page.keyboard.press('ArrowRight')
+    await page.getByRole('dialog',{name:'白桦技术响应.pdf · 第 3 页'}).waitFor()
+    await page.keyboard.press('Escape')
+    await matrix.getByRole('button',{name:'白桦机电 第 2 条：✓'}).click()
+    await matrix.getByText('原件中的材质证明',{exact:true}).waitFor()
+    await capture(page,'07-p0-pricing-light')
+    await matrix.getByRole('button',{name:'收起原件与摘录'}).click()
+    await matrix.getByText('混合税率提醒').waitFor()
+    await matrix.getByRole('button',{name:'按不含税试算'}).click()
+    await matrix.getByRole('button',{name:/1,415.93 · 原件/}).first().waitFor()
+    await matrix.getByText(/法定评标口径以招标文件为准/).waitFor()
+    await matrix.getByRole('rowheader',{name:'不含税内部试算价'}).waitFor()
+    await matrix.getByText('原件口径：含税 13%',{exact:true}).first().waitFor()
+    await matrix.getByRole('rowheader',{name:'偏离试算同口径均价'}).waitFor()
+    await matrix.getByText(/原检查已列低价线索/).waitFor()
+    await capture(page,'v40-1366-light-pricing')
+    await page.setViewportSize({width:1024,height:768}); assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+    await capture(page,'09-p0-pricing-1024')
+    await page.locator('header.head').getByRole('button',{name:'更多操作'}).click()
+    await page.getByRole('menuitem',{name:'一页纸初审速览'}).click()
+    const quick=page.getByRole('dialog',{name:'一页纸初审速览'})
+    await quick.getByText('覆盖盲区',{exact:true}).waitFor()
+    await quick.getByRole('row',{name:/云谷工程/}).getByText('已读项 ✓（含未覆盖页）',{exact:true}).waitFor()
+    await capture(page,'v40-1024-light-overview')
+    await page.emulateMedia({media:'print'})
+    assert.equal(await page.locator('#app').evaluate(e=>getComputedStyle(e).display),'none')
+    await quick.getByRole('main',{name:'一页纸初审速览内容'}).waitFor()
+    await page.emulateMedia({media:'screen'})
+    await quick.getByRole('button',{name:'返回',exact:true}).click()
+    // P1 / 合成原件检索、三态与仅用明确菜单项导出。
+    data=payload(); project=p
+    data.conclusion.project_summary={...summary,review_progress:{done:0,total:data.conclusion.findings.length,clarify:0}}
+    await page.setViewportSize({width:1366,height:768}); await page.reload(); await manual.waitFor()
+    await manual.getByRole('button',{name:/^任务开标日与招标原文不一致/}).click()
+    await page.waitForTimeout(500)
+    assert.equal(await page.getByRole('status').filter({hasText:'已过目 0 / 3'}).count(),1)
+    await page.getByRole('status').filter({hasText:'已过目 1 / 3'}).waitFor()
+    await page.keyboard.press('u')
+    await page.getByRole('status').filter({hasText:'已过目 0 / 3'}).waitFor()
+    await page.keyboard.press('c')
+    await page.getByRole('status').filter({hasText:'已过目 1 / 3'}).waitFor()
+    await page.keyboard.press('q')
+    await page.getByRole('status').filter({hasText:'拟澄清 1'}).waitFor()
+    await page.getByRole('button',{name:'添加备注'}).click()
+    const note=page.getByRole('textbox',{name:'核对备注'})
+    await note.fill('虚构经办备注')
+    const markSave=page.waitForResponse(r=>r.request().method()==='PUT' && r.url().includes('/marks'))
+    await note.press('Enter'); await markSave
+    await capture(page,'11-p1-review-marks-light')
+    await page.keyboard.press('Escape'); await note.evaluate(e=>e.blur())
+    await page.keyboard.press('/')
+    const search=page.getByRole('textbox',{name:'全项目原件关键词'})
+    assert.ok(await search.evaluate(e=>e===document.activeElement))
+    const workTop = await page.locator('.workpane-content').evaluate(e=>e.getBoundingClientRect().top)
+    const selection = await manual.locator('[aria-pressed="true"]').innerText()
+    // V40 将同一个 ARIA 搜索字段从项目标题移到视图栏，不复制或改名。
+    assert.equal(await page.locator('header.desk-search').getByRole('textbox',{name:'全项目原件关键词'}).count(),1)
+    assert.equal(await page.locator('header.head').getByRole('textbox',{name:'全项目原件关键词'}).count(),0)
+    await search.fill('材质'); await search.press('Enter')
+    const lookup=page.getByRole('region',{name:'全项目原件检索结果'})
+    await lookup.getByRole('heading',{name:'招标文件命中'}).waitFor()
+    assert.equal(await lookup.locator('mark').first().textContent(),'材质')
+    assert.equal(await manual.isVisible(),false)
+    const searchTop=await lookup.evaluate(e=>e.getBoundingClientRect().top)
+    assert.ok(Math.abs(searchTop-workTop)<=1, '检索必须替换同一工作区：'+searchTop+' vs '+workTop)
+    assert.equal(await page.getByRole('group',{name:'核查视图'}).locator('[aria-pressed="true"]').count(),0)
+    await page.keyboard.press('d')
+    assert.equal(await page.getByRole('status').filter({hasText:'拟澄清 1'}).count(),1) // 查找原件时不触发隐藏核查动作
+    await lookup.getByRole('button',{name:/采购公告与补充说明.pdf/}).click()
+    await page.getByRole('dialog',{name:'采购公告与补充说明.pdf · 第 3 页'}).waitFor(); await page.keyboard.press('Escape')
+    await lookup.getByRole('button',{name:/白桦技术响应.pdf/}).click()
+    await lookup.getByRole('region',{name:'原件摘录详情'}).waitFor()
+    await capture(page,'10-p1-search-light')
+    await page.setViewportSize({width:1024,height:768})
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+    await search.press('Escape'); await lookup.waitFor({state:'hidden'})
+    assert.equal(await manual.locator('[aria-pressed="true"]').innerText(),selection)
+    assert.equal(await note.inputValue(),'虚构经办备注')
+    assert.equal(await page.getByRole('group',{name:'核查视图'}).locator('[aria-pressed="true"]').count(),1)
+    await search.fill('材质'); await search.press('Enter'); await lookup.waitFor()
+    await page.getByRole('button',{name:/^报价与关键项/}).click()
+    await lookup.waitFor({state:'hidden'})
+    await page.getByRole('region',{name:'报价与关键项横表'}).waitFor()
+    await page.evaluate(()=>{window.showSaveFilePicker=undefined})
+    for(const [scope,label] of [['pricing_xlsx','导出报价核对表（Excel）'],['clarify_docx','导出拟澄清事项草稿（Word）']]) {
+      const dl=page.waitForEvent('download')
+      await page.locator('header.head').getByRole('button',{name:'更多操作'}).click()
+      await page.getByRole('menuitem',{name:label}).click()
+      await dl; assert.ok(seen.includes('GET '+routePath+'/report?scope='+scope))
+    }
+    await page.evaluate(()=>localStorage.setItem('si.appearance',JSON.stringify({shell:'night',fx:'lite',fs:'md'})))
+    await page.reload(); await manual.waitFor()
+    assert.equal(await page.evaluate(()=>document.documentElement.dataset.shell),'night')
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+    await page.keyboard.press('/'); await search.fill('材质'); await search.press('Enter'); await lookup.waitFor()
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+    await capture(page,'12-refined-search-night-1024')
     assert.deepEqual(errors,[])
   } finally {await ctx.close();await browser.close()}
 })
