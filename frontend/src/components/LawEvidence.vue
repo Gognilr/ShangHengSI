@@ -61,14 +61,14 @@ const statesLabels: Record<string, string> = {
 
 function labels(item: LawCheck) {
   const values = []
-  if (item.article_match === 'found') values.push(quotesLabels[item.quote_match])
-  else if (item.article_match !== 'unchecked') values.push(articleLabels[item.article_match])
+  if (item.quote_match === 'different') values.push(quotesLabels.different)
+  if (item.article_match !== 'found' && item.article_match !== 'unchecked') values.push(articleLabels[item.article_match])
   if (item.version_match !== 'unique') values.push(versionLabels[item.version_match])
   for (const flag of item.flags) {
     if (flag === 'applicability_unchecked') continue
     values.push(flag === 'non_current' ? statesLabels[item.status_at_check ?? ''] : flagsLabels[flag])
   }
-  if (item.quote_match === 'uncertain') values.push(quotesLabels.uncertain)
+  if (item.article_match === 'found' || item.quote_match === 'uncertain') values.push(quotesLabels[item.quote_match])
   return [...new Set(values.filter(Boolean))]
 }
 
@@ -112,7 +112,7 @@ async function closeReader() {
   <section class="law-evidence" aria-label="法规引用" @click.stop>
     <button class="summary" type="button" :aria-expanded="expanded" @click="expanded = !expanded">
       <BookOpen :size="16" :stroke-width="1.75" aria-hidden="true" />
-      <strong>法规引用 {{ entries.length }}</strong>
+      <strong>{{ evidence.sources.includes('law') ? '法规引用' : '依据来源' }} {{ entries.length }}</strong>
       <span v-if="differences" class="difference">{{ differences }} 处不一致</span>
       <span v-if="pending" class="pending">{{ pending }} 处待核</span>
       <span v-if="!differences && !pending" class="muted">查看核对结果</span>
@@ -129,7 +129,7 @@ async function closeReader() {
         <p v-if="entry.other.length" class="pending">{{ entry.other.join(' · ') }}</p>
         <p class="muted">{{ fields[entry.item.field] }} · {{ origins[entry.item.origin] }} · {{ formatDateTimeMinute(entry.item.checked_at ?? evidence.checked_at) }}</p>
         <p v-if="entry.item.status_at_check" class="muted">
-          {{ LAW_STATUS[entry.item.status_at_check] ?? '状态不明' }} · 公布 {{ formatDate(entry.item.published_on) }} · 施行 {{ formatDate(entry.item.effective_on) }}
+          审查时{{ LAW_STATUS[entry.item.status_at_check] ?? '状态不明' }} · 公布 {{ formatDate(entry.item.published_on) }} · 施行 {{ formatDate(entry.item.effective_on) }}
           <template v-if="entry.item.repealed_on"> · 废止 {{ formatDate(entry.item.repealed_on) }}</template>
         </p>
         <p v-if="entry.versions" class="muted">库内记录：{{ entry.versions }}</p>
@@ -138,11 +138,11 @@ async function closeReader() {
           <summary>审查时依据<template v-if="entry.row.seq"> · 第 {{ entry.row.seq }} 段</template></summary>
           <p class="original">{{ entry.row.text }}</p>
         </details>
-        <p v-else-if="!canRead && entry.item.origin === 'local_lookup' && entry.item.version_match === 'unique'" class="muted">没有查阅法规原文的权限。</p>
         <button v-if="entry.location" type="button" class="locate" @click="locate($event, entry.location)">
           <FileSearch :size="16" :stroke-width="1.75" aria-hidden="true" />定位同版条文
         </button>
       </section>
+      <p v-if="!canRead" class="muted foot">没有查阅法规原文的权限。</p>
       <p class="muted foot">仅核对出处与字句，适用性须人工判断。</p>
     </div>
     <LawLibrary v-if="jump" :jump="jump" @close="closeReader" />

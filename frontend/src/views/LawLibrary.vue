@@ -52,6 +52,10 @@ async function openLaw(row: LawRow | null, jump?: LawLocation) {
     if (jump) {
       const { law, target } = result
       if (law?.id !== id) { textError.value = '未能确认法规版本，请重新打开。'; return }
+      if (jump.expected && !result.articles.length) {
+        textError.value = '库中版本已变化，此版本仅剩目录，请查看审查时依据。'
+        return
+      }
       if (result.articles.length) {
         const expected = jump.expected
         if (!target || target.law_id !== id || target.seq !== jump.seq ||

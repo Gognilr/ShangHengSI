@@ -269,6 +269,7 @@ async function copy(text: string) {
 .badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 /* 处理按钮固定在卡片可见区的底边（V321-E-05）：长卡片不用滚到最底下才能采纳或忽略 */
 .act { position: sticky; bottom: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 0 2px; border-top: 1px solid var(--si-hair-faint); background: var(--si-surface-1); }
+.body:has(.law-evidence) .act { box-shadow: 0 12px 0 var(--si-surface-1); }
 .act :deep(.el-button + .el-button) { margin-left: 0; }
 .act :deep(.el-button > span) { gap: 4px; }
 .note-btn { margin-left: auto !important; }

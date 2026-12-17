@@ -86,6 +86,7 @@ test('问题卡与法规库：双向独立、同版精确定位、变化拒绝�
         else if (p === '/admin/laws') json = { items: [], total: 0, counts: {} } // 定位对象不在列表第一页
         else if (p.endsWith('/fulltext')) {
           reads.push(p + url.search)
+          if (state === 'empty') return route.fulfill({ json: { law, target: null, articles: [] } })
           if (state === 'denied') return route.fulfill({ status: 403, json: { code: 'FORBIDDEN', message: '无权查阅' } })
           if (state === 'deleted') return route.fulfill({ status: 404, json: { code: 'NOT_FOUND', message: '版本已删除' } })
           const replaced = state === 'changed'
@@ -117,7 +118,7 @@ test('问题卡与法规库：双向独立、同版精确定位、变化拒绝�
       await shot(page, shell + '-' + width)
       const button = first.getByRole('button', { name: '定位同版条文' })
       const drawer = page.getByRole('dialog')
-      for (state of shell === 'light' ? ['same', 'changed', 'deleted', 'denied'] : ['same']) {
+      for (state of shell === 'light' ? ['same', 'changed', 'empty', 'deleted', 'denied'] : ['same']) {
         await button.focus()
         const previous = await button.evaluate(el => el.getBoundingClientRect().top)
         await button.press('Enter')
@@ -133,9 +134,10 @@ test('问题卡与法规库：双向独立、同版精确定位、变化拒绝�
           await drawer.getByRole('button', { name: '上一处' }).click()
           await drawer.getByText('1 / 7', { exact: true }).waitFor()
         } else {
-          await drawer.getByText({ changed: /库中版本已变化/, deleted: /此版本已删除/, denied: /没有查阅/ }[state]).waitFor()
+          await drawer.getByText({ changed: /库中版本已变化/, empty: /此版本仅剩目录/, deleted: /此版本已删除/, denied: /没有查阅/ }[state]).waitFor()
           assert.equal(await drawer.locator('.reader-text').count(), 0)
           assert.equal(await drawer.getByText(changed).count(), 0)
+          if (state === 'changed') await shot(page, 'history-changed')
           assert.match(await first.innerText(), /十日内交付清单/)
         }
         await page.keyboard.press('Escape')
