@@ -11,7 +11,6 @@ import FolderWatch from '@/components/invoice/FolderWatch.vue'
 import FolderLedger from '@/components/invoice/FolderLedger.vue'
 import FolderEvents from '@/components/invoice/FolderEvents.vue'
 import InvoiceModeTabs from '@/components/invoice/InvoiceModeTabs.vue'
-import InvoiceQuickCheck from '@/components/invoice/InvoiceQuickCheck.vue'
 
 const auth = useAuthStore()
 const route = useRoute()
@@ -108,8 +107,6 @@ onBeforeUnmount(() => {
       </div>
       <InvoiceModeTabs />
     </header>
-
-    <InvoiceQuickCheck v-if="own" :key="auth.user?.id" :scope="scope" />
 
     <div class="coverage-line" :class="{ incomplete: !busy && !complete }">
       <div class="scope-title" role="status">

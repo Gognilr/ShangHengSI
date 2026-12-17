@@ -258,7 +258,7 @@ function onOpenRisk(riskId: string) {
       <div v-else-if="!current && filter === 'all' && !range?.length && !offset" class="empty">
         <div class="si-illus m-inv"><IllusFolder /></div>
         <strong>还没有收录的发票</strong>
-        <p>只查一张？点击上方「核验一张发票」。{{ platform.isDesktop ? '需要自动收票，请切换到本机目录。' : '自动收票请使用 Windows 客户端。' }}</p>
+        <p>临时核验请切换到「发票报销核验」。{{ platform.isDesktop ? '需要自动收票，请切换到本机目录。' : '自动收票请使用 Windows 客户端。' }}</p>
       </div>
       <p v-else class="hint">
         {{ !current ? '没有符合条件的收录记录。' : rows.length ? '本页没有符合筛选的记录。' : '本页尚无可核对的文件，请将发票放入收票文件夹后刷新。' }}

@@ -32,8 +32,10 @@ function historyPage(params) {
   const inRange = history.filter(r => (!from || r.observed_at.slice(0,10)>=from) && (!to || r.observed_at.slice(0,10)<=to))
   const counts = {paid:0,closed:0,not_found:0,unknown:0}
   for (const row of inRange) counts[row.reimbursement]++
-  const hits = inRange.filter(r => !state || state === r.reimbursement)
-  return {coverage, items:hits.slice(offset,offset+limit), total:hits.length, counts, more:offset+limit<hits.length}
+  const parseFailed = params.get('parse_failed') === 'true'
+  const hits = inRange.filter(r => (!state || state === r.reimbursement) && (!parseFailed || r.reason === 'parse'))
+  const parse_failed_count = inRange.filter(r => r.reason === 'parse').length
+  return {coverage, items:hits.slice(offset,offset+limit), total:hits.length, counts, parse_failed_count, more:offset+limit<hits.length}
 }
 const risk = {
   id: eventId, risk_type: 'oa_paid', status: 'open', severity: 'high',
@@ -139,8 +141,11 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
           await bind.waitFor()
           if (process.env.LEDGER_SHOTS) await page.screenshot({path:process.env.LEDGER_SHOTS + '/desktop-first.png'})
         }
-        // 核验流程由 invoice-quick-browser.cjs 从发票管家首屏专项验证。此处只检查旧入口仍可用。
-        await page.getByRole('region',{name:'发票报销核验'}).getByRole('button',{name:'选择文件核验',exact:true}).waitFor()
+        // 企业发票夹只保留核验标签，不再挂载重复的上传卡。
+        const quickTab = page.getByRole('link',{name:'发票报销核验',exact:true})
+        await quickTab.waitFor()
+        assert.equal(await quickTab.getAttribute('href'), '/invoice/quick-check')
+        assert.equal(await page.getByRole('region',{name:'发票报销核验',exact:true}).count(),0)
         if (desktop) {
           assert.ok(await page.evaluate(()=>!window.__calls.some(x=>['desktop_invoice_bind','desktop_invoice_ledger'].includes(x.cmd))))
           await bind.click()
@@ -196,7 +201,7 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
         const nav = page.getByRole('navigation',{name:'发票清单翻页'})
         const next = nav.getByRole('button',{name:'下一页'})
         await page.getByText('共匹配 41 条',{exact:true}).waitFor()
-        assert.deepEqual(await filters.locator('b').allTextContents(), ['41','21','7','7','6'])
+        assert.deepEqual(await filters.locator('b').allTextContents(), ['41','21','7','7','6','0'])
         await filters.getByRole('button',{name:/^已报销/}).click()
         await page.getByText('共匹配 21 条',{exact:true}).waitFor()
         assert.equal(await list.getByRole('listitem').count(),20)
@@ -214,7 +219,7 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
         await setDay('2026-12-10')
         await page.getByText('共匹配 11 条',{exact:true}).waitFor()
         assert.equal(await list.getByRole('listitem').count(),11)
-        assert.deepEqual(await filters.locator('b').allTextContents(), ['21','11','3','4','3'])
+        assert.deepEqual(await filters.locator('b').allTextContents(), ['21','11','3','4','3','0'])
         await page.getByRole('button',{name:'清空筛选'}).click()
         await page.getByText('共匹配 41 条',{exact:true}).waitFor()
         await setDay('2026-12-12')
@@ -235,11 +240,11 @@ test('真实浏览器：工作台到证据、Web 权限与桌面适配命令使�
         await page.getByRole('button',{name:'刷新清单'}).click()
         await page.getByText('共匹配 6 条',{exact:true}).waitFor()
         assert.equal(await list.getByRole('listitem').count(),6)
-        await page.getByRole('button',{name:'收录记录',exact:true}).click()
         await Promise.all([
-          page.waitForResponse(resp => resp.url().includes('/invoice-folder/sources?') && resp.url().includes('parse_failed=true')),
-          page.getByRole('button',{name:'识别异常',exact:true}).click(),
+          page.waitForResponse(resp => resp.url().includes('/invoice-folder/ledger?') && resp.url().includes('parse_failed=true')),
+          filters.getByRole('button',{name:/^识别异常/}).click(),
         ])
+        await page.getByText('没有符合条件的收录记录。',{exact:true}).waitFor()
         assert.ok(req.includes('/invoice-folder/risks/' + eventId))
         assert.ok(!req.some(u=>u.startsWith('/invoice/batches') || u.startsWith('/invoice-folder/audit')))
         assert.deepEqual(otherOrigins,[])

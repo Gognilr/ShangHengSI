@@ -61,7 +61,9 @@ async function fixture(browser, permissions) {
     if (path === '/api/v1/auth/notice') return json({ip:null,at:null})
     if (path === '/api/v1/invoice-folder/coverage') return json(coverage)
     if (path === '/api/v1/invoice-folder/pending') return json({count:0,first_event_id:null})
-    if (path === '/api/v1/invoice-folder/ledger') return json({coverage, items:[],total:0,more:false})
+    if (path === '/api/v1/invoice-folder/ledger') return json({
+      coverage, items:[], total:0, more:false, counts:{paid:0,closed:0,not_found:0,unknown:0}, parse_failed_count:0,
+    })
     if (path === prefix && req.method() === 'POST') {
       const form = req.postDataBuffer().toString()
       const fields = Array.from(form.matchAll(/name="files"; filename="([^"]+)"/g), m=>m[1])
@@ -212,7 +214,12 @@ test('从发票管家打开核验首屏：同尺寸、三种上传入口、逐�
     await control('清空本批').click()
     await tabs.getByRole('link',{name:'企业发票夹'}).click()
     await page.waitForURL('**/invoice/folder')
+    await page.getByRole('heading',{name:'企业发票夹',exact:true}).waitFor()
     await page.locator('.invoice-check-page').waitFor({state:'detached'})
+    assert.equal(await quick.count(),0)
+    await page.getByText('临时核验请切换到「发票报销核验」。',{exact:false}).waitFor()
+    await tabs.getByRole('link',{name:'发票报销核验',exact:true}).click()
+    await page.waitForURL('**/invoice/quick-check')
     await upload.waitFor()
     assert.equal(await upload.count(),1)
     assert.ok(v.jobs.every(job => job.csrf === 'fixture-token'))
