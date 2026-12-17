@@ -41,6 +41,13 @@ _QUOTED = re.compile(r'“([^“”]*)”|"([^"\n]*)"|「([^「」]*)」|‘([^�
 _LEAD = re.compile(r'\s*(?:[，,]?\s*(?:明确)?(?:规定|载明|指出|原文|条文|写明|要求|内容)(?:为|是|如下|中)?)?\s*[：:]?\s*')
 _NEXT_QUOTE = re.compile(r'\s*(?:[、，,；;]|以及|及|和|与|并|另|(?=[“"「‘]))\s*')
 _DIRECT = re.compile(r'\s*(?:明确)?(?:原文(?:为|如下)?|规定如下|条文如下|原文载明)\s*[：:]\s*([^\r\n“”「」"]+)')
+# 只查找数值的边界，不改写数值。逗号仅在后跟一组三位数字时属于同一数值。
+_MEASURE = re.compile(
+    r'[+\-＋－−]?[零〇一二三四五六七八九十百千万亿两0-9]+'
+    r'(?:[,，][0-9]{3}(?![0-9]))*(?:[.．][0-9]+)?[十百千万亿]*'
+    r'(?:[%％‰‱]|人民币|美元|欧元|港元|日元|元|角|分钟|分|个?(?:工作日|自然日|日历日|月|季度)|'
+    r'年|周|天|日|小时|时|秒)?'
+)
 _LIMIT = 48  # 单字段遇到异常长的列举时，保留已经识别的项目并明确提示未全部核对。
 
 
@@ -189,6 +196,20 @@ def citations(text: str) -> list[Citation]:
     return out
 
 
+def _whole_matches(value: str, clean: str):
+    """按位置顺扫，不让引文的任一端切进金额、比例或期限（包括紧随其后的单位）。"""
+    measures = _MEASURE.finditer(value)
+    current = next(measures, None)
+    for match in re.finditer(re.escape(clean), value):
+        for edge in match.span():
+            while current and current.end() <= edge:
+                current = next(measures, None)
+            if current and current.start() < edge:
+                break
+        else:
+            yield match.start()
+
+
 def _quote_match(body: str, quote: str) -> str:
     clean = _compact(quote)
     if (len(clean) < 6 or not re.search(r'[\u4e00-\u9fffA-Za-z]', clean)
@@ -196,14 +217,7 @@ def _quote_match(body: str, quote: str) -> str:
         return 'uncertain'
     # 不作标点、字形、数值或同义改写。片段开头不能越过否定词或截去数字前缀。
     value = _compact(body)
-    # “比例为 12”不等于“比例为 120%”；数字截断、去掉小数或百分号也不能报相符。
-    numbers = '零〇一二三四五六七八九十百千万亿两0123456789'
-    starts = []
-    for match in re.finditer(re.escape(clean), value):
-        tail = value[match.end():]
-        if clean[-1] in numbers and tail and (tail[0] in numbers + '%％' or re.match(r'[.．]\d', tail)):
-            continue
-        starts.append(match.start())
+    starts = list(_whole_matches(value, clean))
     if not starts:
         return 'different'
     if any(not i or value[i-1] in '。；，：？！、：）)' for i in starts):
