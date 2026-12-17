@@ -39,7 +39,7 @@ _YEAR = re.compile(r'(?P<y>\d{4})(?:年|[-./])?(?:(?P<m>\d{1,2})(?:月|[-./])(?P
 _REFERENCE = re.compile(r'(?<![A-Za-z0-9_])LAW[0-9０-９]+(?![A-Za-z0-9_])')
 _QUOTED = re.compile(r'“([^“”]*)”|"([^"\n]*)"|「([^「」]*)」|‘([^‘’]*)’')
 _LEAD = re.compile(r'\s*(?:[，,]?\s*(?:明确)?(?:规定|载明|指出|原文|条文|写明|要求|内容)(?:为|是|如下|中)?)?\s*[：:]?\s*')
-_NEXT_QUOTE = re.compile(r'\s*(?:[、，,]|以及|及|和|与|并|另|、并)\s*')
+_NEXT_QUOTE = re.compile(r'\s*(?:[、，,；;]|以及|及|和|与|并|另|(?=[“"「‘]))\s*')
 _DIRECT = re.compile(r'\s*(?:明确)?(?:原文(?:为|如下)?|规定如下|条文如下|原文载明)\s*[：:]\s*([^\r\n“”「」"]+)')
 _LIMIT = 48  # 单字段遇到异常长的列举时，保留已经识别的项目并明确提示未全部核对。
 
@@ -138,6 +138,9 @@ def citations(text: str) -> list[Citation]:
     out = []
     books = list(_BOOK.finditer(text))
     for index, book in enumerate(books):
+        if len(out) >= _LIMIT:
+            out.append(Citation('', '', '', '', '', flags=('incomplete',)))
+            break
         title, edition, pos = _edition(book[1], text, book.end())
         if _PROJECT.search(title):
             continue
@@ -164,12 +167,16 @@ def citations(text: str) -> list[Citation]:
                 out.append(Citation(title, '', '', edition, book[0], flags=('incomplete',)))
             continue
         tail = text[pos:stop]
+        after = re.match(r'\s*[\[【［]\s*(LAW[0-9０-９]+)\s*[\]】］]', tail)
+        if after:
+            tail = tail[after.end():]
         quotes, flags = _quotes(tail)
+        if bound and after and bound[1] != after[1]:
+            flags += ('source_conflict',)
         if _RANGE.match(tail) or re.match(r'\s*第', tail) or re.match(r'\s*之\s*$', tail):
             flags += ('incomplete',)
         if len(parts) > 1 and quotes:
             quotes, flags = (), (*flags, 'uncertain_quote')
-        after = re.match(r'\s*[\[【［]\s*(LAW[0-9０-９]+)\s*[\]】］]', tail)
         ref = (bound or after)[1] if bound or after else ''
         for no, level, token in parts:
             out.append(Citation(title, no, level, edition, token, quotes, flags, ref))
@@ -189,7 +196,14 @@ def _quote_match(body: str, quote: str) -> str:
         return 'uncertain'
     # 不作标点、字形、数值或同义改写。片段开头不能越过否定词或截去数字前缀。
     value = _compact(body)
-    starts = [m.start() for m in re.finditer(re.escape(clean), value)]
+    # “比例为 12”不等于“比例为 120%”；数字截断、去掉小数或百分号也不能报相符。
+    numbers = '零〇一二三四五六七八九十百千万亿两0123456789'
+    starts = []
+    for match in re.finditer(re.escape(clean), value):
+        tail = value[match.end():]
+        if clean[-1] in numbers and tail and (tail[0] in numbers + '%％' or re.match(r'[.．]\d', tail)):
+            continue
+        starts.append(match.start())
     if not starts:
         return 'different'
     if any(not i or value[i-1] in '。；，：？！、：）)' for i in starts):
@@ -245,7 +259,7 @@ def _version_flags(info: dict, today: str) -> list[str]:
     state = info.get('status_at_check')
     published, effective, repealed = (info.get(k) for k in ('published_on', 'effective_on', 'repealed_on'))
     flags = [] if state == 'valid' else ['non_current' if state in ('amended', 'repealed', 'not_yet') else 'status_unknown']
-    if not published or not effective:
+    if not published or not effective or (state == 'repealed' and not repealed):
         flags.append('date_unknown')
     if (published and effective and published > effective or published and published > today
             or effective and ((state == 'valid' and effective > today) or (state == 'not_yet' and effective <= today))
@@ -326,8 +340,9 @@ class _Catalog:
     def locate(self, cite: Citation, item: dict) -> dict | None:
         versions = self.by_name[cite.title]
         if not versions:
-            item['version_match'] = 'not_recorded'
-            if not _LEGAL.search(cite.title):
+            if _LEGAL.search(cite.title):
+                item['version_match'] = 'not_recorded'
+            else:
                 item['flags'].append('source_uncertain')
             return None
         candidates = [v for v in versions if (edition_matches(v, cite.edition) if cite.edition
@@ -551,8 +566,8 @@ def present(finding, restored: dict, can_read: bool) -> dict | None:
     for previous in evidence['items']:
         item = dict(previous)
         output['items'].append(item)
-        if not can_read and 'local_index' in item:
-            item.pop('local_index')
+        if not can_read and item['origin'] == 'local_lookup':
+            item.pop('local_index', None)
             for key in ('law_id', 'seq', 'article_id', 'fingerprint'):
                 item.pop(key, None)
         field = item['field']
@@ -566,7 +581,9 @@ def present(finding, restored: dict, can_read: bool) -> dict | None:
         if i < 0 or i >= len(original) or len(original) != len(shown) or original[i] != shown[i]:
             continue
         if shown[i].token:
-            item['label'] = shown[i].token
+            token = shown[i].token
+            # 连写的后续条号只含顿号和条号；即使目录缺失，也需看得出属于哪部法规。
+            item['label'] = token if token.startswith('《') else f'《{shown[i].title}》{shown[i].number}{shown[i].level}'
         index = item.get('quote_index')
         if index is not None and 0 <= index < len(shown[i].quotes):
             item['opinion_quote'] = shown[i].quotes[index]

@@ -58,7 +58,7 @@ def build(db, task: Task, message: AssistantMessage, content: str, locations: di
     laws = _laws(db, task, message)
     # 同一个锚点文字可能在几处连写中指向不同条文；有歧义就只列依据，不贴错锚点。
     anchors: dict[str, set[str | None]] = {}
-    for item in citations(content):
+    for item in (citations(content) if laws else ()):
         if not item.key or not item.token:
             continue
         matches = [law for law in laws

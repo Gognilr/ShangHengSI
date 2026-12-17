@@ -285,7 +285,11 @@ def _law_summary(finding) -> list[str]:
         if item['quote_match'] == 'uncertain':
             codes.append('uncertain')
         reasons = '；'.join(dict.fromkeys(_LAW_TEXT[c] for c in codes if c in _LAW_TEXT)) or '待核对'
-        lines.append(f"法规引用（{origin[item['origin']]}）：{headline} · {reasons}")
+        if item.get('available_statuses'):
+            state = {'valid': '有效', 'amended': '已修改', 'repealed': '已废止', 'not_yet': '未施行'}
+            reasons += '；库内记录：' + '、'.join(state.get(s, '状态不明') for s in item['available_statuses'])
+        prefix = '依据来源' if 'source_uncertain' in item['flags'] else '法规引用'
+        lines.append(f"{prefix}（{origin[item['origin']]}）：{headline} · {reasons}")
     if items:
         lines.append('仅核对出处与字句，适用性须人工判断。')
     return lines
@@ -396,10 +400,10 @@ def build_run_report(db, run: ReviewRun, user: User) -> tuple[str, bytes]:
             row += (state + ("\n" + _clean(finding.carry_note) if finding.carry_note else ""),)
         rows.append(row)
     if rows and delta:
-        _table(doc, ("序号", "等级", "类别", "位置", "原文", "问题说明", "修改建议", "引用状态", "处理状态与备注", "本轮状态"),
+        _table(doc, ("序号", "等级", "类别", "位置", "原文", "问题说明", "修改建议", "原文定位", "处理状态与备注", "本轮状态"),
                rows, (1, 1, 1.3, 2.6, 4, 5, 4.6, 1.8, 2.6, 2.6))
     elif rows:
-        _table(doc, ("序号", "等级", "类别", "位置", "原文", "问题说明", "修改建议", "引用状态", "处理状态与备注"),
+        _table(doc, ("序号", "等级", "类别", "位置", "原文", "问题说明", "修改建议", "原文定位", "处理状态与备注"),
                rows, (1, 1, 1.5, 3, 4.5, 5.5, 5, 2.2, 3))
     else:
         doc.add_paragraph("本次没有列出问题条目。结果由 AI 生成，仅供参考，请以人工复核为准。")

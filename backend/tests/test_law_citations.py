@@ -73,6 +73,9 @@ def test_01_to_04_wording_numbering_and_binding(db_sessionmaker):
         assert opinions[7].law_unverified and items(opinions[8])[0]['quote_match'] == 'uncertain'
         assert [i['quote_match'] for i in items(opinions[9])] == ['equal', 'different']
         assert '三日' not in json.dumps(opinions[1].law_verification, ensure_ascii=False)
+        from app.laws.citations import _quote_match
+        assert _quote_match('应付价款比例为120%。', '应付价款比例为12') == 'different'
+        assert _quote_match('应付价款比例为12.5%。', '应付价款比例为１２.５%。') == 'equal'
 
 
 def test_05_06_versions_and_actual_articles(db_sessionmaker):
@@ -135,7 +138,9 @@ def test_07_09_11_refs_are_bound_per_chunk_and_frozen(db_sessionmaker):
         conflict = check(first, second.title, ['LAW1'], '约定交货')
         assert 'source_conflict' in items(conflict)[0]['flags']
         assert items(conflict)[0]['origin'] == 'local_lookup' and len(conflict.law_refs) == 1
-        assert not present(conflict, {'basis': conflict.basis}, False)['local_refs']
+        limited = present(conflict, {'basis': conflict.basis}, False)
+        assert not limited['local_refs']
+        assert not {'local_index', 'law_id', 'article_id', 'fingerprint', 'seq'}.intersection(limited['items'][0])
         assert present(conflict, {'basis': conflict.basis}, True)['local_refs'][0]['title'] == second.title
         original = b.law_verification['checked_at']
         article = db.get(LawArticle, b.law_refs[0]['article_id'])

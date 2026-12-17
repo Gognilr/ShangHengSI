@@ -135,6 +135,17 @@ def test_law_consistency_in_history_word_and_assistant(case, login, make_user, d
         assert not any(token in text for token in ('仅限补查阅读', '不可改写', 'None', 'null'))
     assert client.get(root).json()['findings'][0]['law_verification'] == before['law_verification']
     assert storage.load_original(_file(db_sessionmaker, fid).storage_key) == original
+    # 查阅授权被移除后，仍可看到本人的发送快照与结论，但没有补查正文或定位凭据。
+    from app.db.models import Role, UserRole
+    with db_sessionmaker() as db:
+        for role in db.scalars(select(Role).join(UserRole).where(UserRole.user_id == user.id)):
+            role.permissions = [p for p in role.permissions if p != 'content.laws']
+        db.commit()
+    limited = client.get(root).json()['findings'][0]
+    assert limited['law_refs'] == before['law_refs']
+    assert limited['law_verification']['local_refs'] == [] and '仅限补查阅读' not in json.dumps(limited, ensure_ascii=False)
+    local = next(x for x in limited['law_verification']['items'] if x['origin'] == 'local_lookup')
+    assert all(field not in local for field in ('law_id', 'article_id', 'local_index', 'fingerprint', 'seq'))
 
 
 def test_comments_restore_body_headers_and_audit(case, login, db_sessionmaker):
