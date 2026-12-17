@@ -568,20 +568,27 @@ def merge_evidence(target, other) -> None:
         local = [_add_snapshot(merged['local_refs'], r) for r in evidence['local_refs']]
         for previous in evidence['items']:
             item = dict(previous)
-            if origin is other:
-                if 'snapshot_index' in item:
-                    item['snapshot_index'] = remap[item['snapshot_index']]
-                field = item['field']
-                if field in FIELDS and getattr(target, field) != getattr(other, field):
-                    item['detached'] = True  # 主意见没有这段文字，不能拿主意见的同序号引文张冠李戴。
+            if origin is other and 'snapshot_index' in item:
+                item['snapshot_index'] = remap[item['snapshot_index']]
+            field = item['field']
+            if field == 'law_refs' and 'snapshot_index' in item:
+                # 仅候选的序号跟随快照；正文内第几次提及、未知 LAW 编号都不重排。
+                item['ordinal'] = item['snapshot_index'] + 1
             if 'local_index' in item:
                 item['local_index'] = local[item['local_index']]
             when = item.get('checked_at', evidence['checked_at'])
             if when != merged['checked_at']:
                 item['checked_at'] = when
+            if origin is other:
+                # 只保留归属标记。候选/未知编号没有对应的意见原句，不能随正文一起归到主意见。
+                if field == 'law_refs' and item not in merged['items'] or (
+                        field in FIELDS and getattr(target, field, None) != getattr(other, field, None)):
+                    item['detached'] = True
             if item not in merged['items']:
                 merged['items'].append(item)
     target.law_verification = merged
+    if any(i.get('detached') for i in merged['items']):
+        target.law_unverified = True
 
 
 def present(finding, restored: dict, can_read: bool) -> dict | None:
