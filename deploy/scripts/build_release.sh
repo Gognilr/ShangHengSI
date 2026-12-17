@@ -24,21 +24,25 @@ done
 [ -n "$models" ] && [ -d "$models" ] || die '必须提供 --models 离线模型目录'
 require_cmd git docker tar sha256sum
 
-# 只收录原发布清单列名且校验通过的四个企业包，保持安装包字节不变。
+# 只收录同一版本、清单校验通过的 OCR 安装包和便携包，沿用固定下载名。
 stage_windows_packages() {
   local release="$1" destination="$2" manifest prefix client_version suffix file stable digest
-  local -a setups=("$release"/windows/ShanghengInvoice_*_x64-setup.exe)
+  local -a setups=("$release"/windows/ShanghengInvoice_*_x64_ocr-setup.exe)
   manifest="$release/evidence/windows.sha256"
-  [ -f "$manifest" ] && [ "${#setups[@]}" -eq 1 ] && [ -f "${setups[0]}" ] || die 'Windows 客户端发布目录须含标准安装包及 evidence/windows.sha256'
+  [ -f "$manifest" ] && [ "${#setups[@]}" -eq 1 ] && [ -f "${setups[0]}" ] || die 'Windows 客户端发布目录须含唯一的 OCR 安装包及 evidence/windows.sha256'
   prefix="${setups[0]##*/}"
   client_version="${prefix#ShanghengInvoice_}"
-  client_version="${client_version%_x64-setup.exe}"
+  client_version="${client_version%_x64_ocr-setup.exe}"
   [[ "$client_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'Windows 客户端版本格式不正确'
   mkdir -p "$destination"
-  for suffix in '-setup.exe' '_portable.zip' '_ocr-setup.exe' '_ocr-portable.zip'; do
+  for suffix in '_ocr-setup.exe' '_ocr-portable.zip'; do
     file="ShanghengInvoice_${client_version}_x64$suffix"
     stable="ShanghengInvoice-x64${suffix//_/-}"
-    digest="$(tr -d '\r' < "$manifest" | awk -v file="$file" '$2 == file { print $1 }')"
+    # Git Bash 的 sha256sum 默认在二进制文件名前加 *，两种写法合计也只能命中一次。
+    digest="$(awk -v file="$file" '
+      { sub(/\r$/, "") }
+      $2 == file || $2 == ("*" file) { print (NF == 2 ? $1 : "-") }
+    ' "$manifest")"
     [[ "$digest" =~ ^[[:xdigit:]]{64}$ ]] || die "Windows 客户端校验清单缺少唯一的 SHA-256：$file"
     [ -f "$release/windows/$file" ] || die "Windows 客户端文件不存在：$file"
     cp "$release/windows/$file" "$destination/$stable"
@@ -47,7 +51,7 @@ stage_windows_packages() {
   printf '{"version":"%s"}\n' "$client_version" > "$destination/version.json"
 }
 
-# 收录正式桌面客户端签名更新通道产物（V39-A-03），绝不触碰独立发票四包，严禁收录任何私钥。
+# 收录正式桌面客户端签名更新通道产物（V39-A-03），独立于发票 OCR 双包，严禁收录任何私钥。
 stage_desktop_release() {
   local release="$1" destination="$2" installer digest
   [ -d "$release" ] || die "正式桌面客户端发布目录不存在：$release"
