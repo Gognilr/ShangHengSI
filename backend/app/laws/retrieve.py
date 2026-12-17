@@ -31,7 +31,7 @@ def search(db,vectors):
     for vector in vectors:
         distance=LawArticle.embedding.cosine_distance(vector)
         rows=db.execute(select(LawArticle,Law.title,(1-distance).label('score')).join(Law)
-            .where(Law.status=='valid',Law.category.in_(LAW_CATEGORIES+('司法解释',)),LawArticle.embedding.is_not(None),
+            .where(Law.status=='valid',Law.category.in_(LAW_CATEGORIES+('行政法规','司法解释')),LawArticle.embedding.is_not(None),
                    distance<=1-LAW_MIN_SCORE).order_by(distance,LawArticle.id).limit(5)).all()
         for article,title,score in rows:
             if article.id not in found or score>found[article.id]['score']:

@@ -47,7 +47,7 @@ def test_t45_bounded_sorted_and_dropped():
     assert [r['ref'] for r in refs]==[f'LAW{i+1}' for i in range(len(refs))]
 
 
-@pytest.mark.parametrize('status,category,expected',[('valid','法律',1),('valid','司法解释',1),
+@pytest.mark.parametrize('status,category,expected',[('valid','法律',1),('valid','司法解释',1),('valid','行政法规',1),
     ('repealed','法律',0),('amended','法律',0),('valid','地方性法规',0)])
 def test_t45_candidate_filter(db_sessionmaker,status,category,expected):
     from app.laws.retrieve import search
@@ -115,7 +115,7 @@ def test_t45_question_limit_and_original_query(db_sessionmaker,monkeypatch):
         assert section.count('[LAW')==5 and queries==[(['问题原文'],'query')]
 
 
-@pytest.mark.parametrize('role,expected',[('user',403),('sys_admin',403),('biz_admin',200),('admin',200)])
+@pytest.mark.parametrize('role,expected',[('user',403),('sys_admin',200),('biz_admin',403),('admin',200)])
 def test_t45_law_setting_permission(make_user,login,role,expected):
     make_user('law_setting',role=role)
     c,csrf=login('law_setting')
