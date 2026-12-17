@@ -159,3 +159,52 @@ def test_07_09_11_refs_are_bound_per_chunk_and_frozen(db_sessionmaker):
         verify_findings(db, [b])
         assert items(b)[0]['quote_match'] == 'equal' and 'library_changed' in items(b)[0]['flags']
         assert b.law_refs[0]['text'] == TEXT and b.law_unverified
+
+
+def test_r1_numeric_boundaries_are_not_punctuation(db_sessionmaker):
+    from app.laws.citations import _quote_match
+
+    lead = '供货人应支付违约金'
+    with db_sessionmaker() as db:
+        add_law(db, texts=(('第一条', lead + '10,000元。'), ('第二条', lead + '１０，０００元。')))
+        samples = [opinion(f'《{TITLE}》第{no}条：“{lead}{amount}”')
+                   for no, amount in [('一', '10'), ('一', '10,000元'), ('二', '10'), ('二', '10，000元')]]
+        verify_findings(db, samples)
+        assert [s.law_unverified for s in samples] == [True, False, True, False]
+        assert [items(s)[0]['quote_match'] for s in samples] == ['different', 'equal'] * 2
+    for value, cut in [('10,000元', '10,'), ('10,000元', '10,000'), ('10，000，000元', '10，000'),
+                       ('10,000.50元', '10,000'), ('10.5%', '10.5'), ('10‰', '10'), ('10万元', '10万')]:
+        assert _quote_match(lead + value, lead + cut) != 'equal'
+    assert _quote_match('供货人应在10个工作日内送达。', '供货人应在10') != 'equal'
+    assert _quote_match('数额为10，000元的违约金。', '000元的违约金。') != 'equal'
+    assert _quote_match(lead + '10，另付运费。', lead + '10') == 'equal'
+    assert _quote_match(lead + '10,000元。', lead + '10000元。') == 'different'
+
+
+def test_r3_only_compare_unambiguous_direct_quotes(db_sessionmaker):
+    from app.laws.citations import present
+
+    rule, wrong = '供货人不得转让合同。', '供货人可以转让合同。'
+    next_rule = '受让人应当书面确认。'
+    with db_sessionmaker() as db:
+        add_law(db, texts=(('第三条', rule), ('第四条', rule + next_rule)))
+        cases = [
+            ('三', '原文：' + rule, 'equal'), ('三', '规定如下：' + wrong, 'different'),
+            ('三', '原文：' + rule + '建议补充违约责任。', 'uncertain'),
+            ('三', '规定如下：' + rule + '请核对。', 'uncertain'),
+            ('三', '原文：供货人不得转让合同，建议补充违约责任。', 'uncertain'),
+            ('三', '原文：' + rule + '\n请复核。', 'uncertain'),
+            ('四', '原文：' + rule + next_rule, 'uncertain'),
+            ('四', '规定如下：' + rule + '受让人无须确认。', 'uncertain'),
+            ('三', f'原文：“{rule}”建议补充违约责任。', 'equal'),
+            ('四', f'规定如下：“{rule}{next_rule}”', 'equal'),
+            ('四', f'原文：“{rule}受让人无须确认。”', 'different'),
+        ]
+        opinions = [opinion(f'《{TITLE}》第{no}条{tail}') for no, tail, _ in cases]
+        verify_findings(db, opinions)
+        for sample, (_, tail, expected) in zip(opinions, cases):
+            assert items(sample)[0]['quote_match'] == expected, tail
+            assert sample.law_unverified == (expected != 'equal')
+            if expected == 'uncertain':
+                assert 'uncertain_quote' in items(sample)[0]['flags']
+                assert 'opinion_quote' not in present(sample, {'basis': sample.basis}, True)['items'][0]

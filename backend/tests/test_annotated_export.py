@@ -148,6 +148,90 @@ def test_law_consistency_in_history_word_and_assistant(case, login, make_user, d
     assert all(field not in local for field in ('law_id', 'article_id', 'local_index', 'fingerprint', 'seq'))
 
 
+def test_r2_r4_merged_sources_survive_delta_and_word(case, login, db_sessionmaker):
+    """同段去重 → 跨段 LAW1 重号 → 与上轮合并。验证真实保存、读取、报告及批注。"""
+    from types import SimpleNamespace
+    from app.db.models import LawArticle
+    from app.laws.citations import snapshot, verify_findings
+    from app.review.job import _save_delta
+    from app.review.validate import ChunkOutcome, DocNodeView, _merge_duplicates, merge_reviews, validate_output
+    from tests.test_law_citations import TITLE, add_law
+    from tests.test_law_refs import ctx
+
+    user, tid, rid, fid, original = case
+    rule, wrong = '供货人不得转让合同。', '供货人可以转让合同。'
+    citation = f'《{TITLE}》第三条：“{rule}”'
+    with db_sessionmaker() as db:
+        law = add_law(db, texts=(('第一条', '交付时附清单。'), ('第二条', '移交时应登记。'),
+                                  ('第三条', rule), ('第四条', '补查正文不进入导出。'), ('第五条', '其他候选。')))
+        sent = [snapshot(law, a) for a in db.scalars(select(LawArticle).where(
+            LawArticle.law_id == law.id).order_by(LawArticle.seq))]
+        prior = db.scalar(select(Finding).where(Finding.run_id == rid, Finding.seq == 1))
+        prior.law_refs, prior.basis = [sent[0]], citation
+        verify_findings(db, [prior])
+        frozen = json.dumps(prior.law_verification, ensure_ascii=False, sort_keys=True)
+        context = ctx(db.get(Task, tid))
+
+        def chunk(rows, *opinions):
+            context.law_refs = [dict(row, ref=f'LAW{i}') for i, row in enumerate(rows, 1)]
+            raw = [dict(title=prior.title, category='法律', severity='中', locs=prior.locs, problem='核对约定',
+                        law_refs=[r['ref'] for r in context.law_refs], **fields) for fields in opinions]
+            review = validate_output(json.dumps(dict(findings=raw, requirement_results=[])), context,
+                                     {'F1-P1': DocNodeView('F1-P1', '交货', '交货')}, defer_merge=True)
+            verify_findings(db, review.findings)
+            review.findings = _merge_duplicates(review.findings)
+            assert len(review.findings) == 1
+            return ChunkOutcome(None, review)
+
+        a = chunk([sent[2]], dict(basis=citation), dict(basis=citation.replace(rule, wrong), impact=f'《{TITLE}》第四条'))
+        b = chunk([sent[1], sent[4]], dict(basis=f'《{TITLE}》第二条'))
+        merged = merge_reviews(context, [a, b])
+        assert len(merged.findings) == 1
+        context.delta = SimpleNamespace(base_run=db.get(ReviewRun, rid),
+                                        priors=[SimpleNamespace(finding_id=prior.id, action='unchanged', locs=prior.locs)],
+                                        coverage=lambda: dict(base_run_no=1, no=2, prev_no=1, unchanged_clauses=1))
+        run = ReviewRun(task_id=tid, run_no=2, status='running', stance='sales', source='outgoing',
+                        main_doc_type='contract', created_by=user.id, scope='delta', base_run_id=rid, file_ids=[str(fid)])
+        db.add(run)
+        db.flush()
+        _save_delta(db, run, context.task, context, merged, 2, [])
+        assert run.status == 'completed'
+        current = db.scalar(select(Finding).where(Finding.run_id == run.id))
+        assert current.carry == 'unchanged' and current.basis == citation and current.law_unverified
+        assert [r['seq'] for r in current.law_refs] == [1, 3, 2, 5]
+        assert [r['seq'] for r in current.law_verification['local_refs']] == [3, 4]
+        assert wrong not in json.dumps(current.law_verification, ensure_ascii=False)
+        assert frozen == json.dumps(prior.law_verification, ensure_ascii=False, sort_keys=True)
+        assert current.law_verification['checked_at'] == prior.law_verification['checked_at']
+        for item in current.law_verification['items']:
+            row = (current.law_refs[item['snapshot_index']] if item['origin'] == 'sent_ref'
+                   else current.law_verification['local_refs'][item['local_index']])
+            assert row['fingerprint'] == item['fingerprint']
+            if item['seq'] == 5:
+                assert item['ordinal'] == 4 and item['detached'] and 'candidate_only' in item['flags']
+        root = f'/api/v1/runs/{run.id}'
+    client, _ = login(user.username)
+    detail = client.get(root).json()['findings'][0]['law_verification']
+    separated = [i for i in detail['items'] if i.get('detached')]
+    assert any(i['quote_match'] == 'different' for i in separated)
+    assert all('opinion_quote' not in i for i in separated)
+    for path in ['/report', '/annotated?file_seq=1']:
+        response = client.get(root + path)
+        assert response.status_code == 200
+        doc = Document(io.BytesIO(response.content))
+        if path == '/report':
+            text = '\n'.join(c.text for t in doc.tables for r in t.rows for c in r.cells)
+            assert '交付时附清单。' in text and f'依据：《{TITLE}》第一条' not in text
+        else:
+            annotated_docx.validate(original, response.content)
+            text = '\n'.join(c.text for c in doc.comments)
+        retained, marker, detached = text.partition('来自合并前的另一条意见，当前文字无法对应')
+        assert marker and '引文字句相符' in retained and '引文不一致' not in retained
+        assert '引用来源待核对' in retained and '已发参考候选' in retained and '意见引用' in retained
+        assert '引文不一致' in detached and '第五条' in detached
+        assert wrong not in text and '补查正文不进入导出' not in text
+
+
 def test_comments_restore_body_headers_and_audit(case, login, db_sessionmaker):
     user, tid, rid, fid, original = case
     client, _ = login(user.username)

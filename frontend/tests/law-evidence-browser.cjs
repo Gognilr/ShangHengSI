@@ -44,6 +44,29 @@ function run(granted) {
   return { ...task.latest_run, task_id: task.id, started_at: stamp, queued_at: stamp, finished_at: stamp,
     model_label: '虚构样本', model_name: 'mock', findings, requirement_results: [], file_ids: [doc.id], scope: 'full' }
 }
+// 审查时发了第一条，意见写第三条；相似意见的另一段文字没有重复入库。
+function boundaryCases() {
+  const first = { ...identity, seq: 1, article_id: 101, article_no: '第一条', text: '供货人应支付违约金10,000元。' }
+  const third = { ...identity, seq: 3, article_id: 103, article_no: '第三条', fingerprint: '3'.repeat(64) }
+  const actual = { ...third, text: '供货人不得转让合同。' }
+  const item = { ...third, field: 'basis', ordinal: 1, origin: 'local_lookup', local_index: 0,
+    version_match: 'unique', article_match: 'found', quote_match: 'equal', opinion_quote: actual.text, flags: ['applicability_unchecked'] }
+  const candidate = { ...first, text: undefined, field: 'law_refs', ordinal: 1, origin: 'sent_ref', snapshot_index: 0,
+    version_match: 'unique', article_match: 'found', quote_match: 'absent', flags: ['applicability_unchecked', 'candidate_only'] }
+  const evidence = (...items) => ({ schema: 1, checked_at: stamp, items, local_refs: [actual], sources: ['law'] })
+  const common = { ...run(true).findings[0], title: '转让限制需核对', problem: '请核对合同转让条件。', suggestion: null,
+    basis: '《' + title + '》第三条：“' + actual.text + '”', law_refs: [first] }
+  return [
+    { ...common, id: 'merged', seq: 1, law_refs: [],
+      law_verification: evidence(item, { ...item, quote_match: 'different', opinion_quote: undefined, detached: true }) },
+    { ...common, id: 'conflict', seq: 2, title: '引用条号与候选不一致',
+      law_verification: evidence(...[item, candidate].map(x => ({ ...x, flags: [...x.flags, 'source_conflict'] }))) },
+    { ...common, id: 'only', seq: 3, title: '未写明具体条款', basis: null, law_verification: evidence(candidate) },
+    { ...common, id: 'mixed', seq: 4, title: '核对转让约定', law_refs: [first, actual],
+      law_verification: evidence(candidate, { ...item, origin: 'sent_ref', local_index: undefined, snapshot_index: 1 }) },
+    { ...common, id: 'old', seq: 5, title: '历史记录', basis: null, law_verification: null },
+  ]
+}
 async function shot(page, name) {
   if (!process.env.LAW_PROOF_DIR) return
   await page.evaluate(() => document.fonts.ready)
@@ -78,7 +101,7 @@ test('问题卡与法规库：双向独立、同版精确定位、变化拒绝�
         else if (p === '/auth/announcements/next' || p.endsWith('/runs/outbound-block')) json = null
         else if (p === '/tasks/sample') json = task
         else if (p.endsWith('/runs')) json = { items: [task.latest_run] }
-        else if (p === '/runs/round') json = run(granted)
+        else if (p === '/runs/round') json = state === 'boundary' ? { ...run(true), findings: boundaryCases() } : run(granted)
         else if (p.endsWith('/nodes')) json = { text_available: true, items: clauses.map((text, i) => ({
           loc: 'F1-P' + (i + 1), kind: 'paragraph', part: 'body', ord: i + 1, text, page: 1 })) }
         else if (p.endsWith('/redaction')) json = { summary: {}, items: [], suspects: [] }
@@ -162,6 +185,50 @@ test('问题卡与法规库：双向独立、同版精确定位、变化拒绝�
       await card.getByText('没有查阅法规原文的权限。').waitFor()
       assert.equal(await card.getByRole('button', { name: '定位同版条文' }).count(), 0)
       assert.match(await first.innerText(), /十日内交付清单/)
+      assert.equal(reads.length, before)
+      // 在同一生产构建复核 R2/R4 的折叠摘要、明细归属和警告，不能由候选数组顺序决定。
+      granted = true
+      state = 'boundary'
+      await page.goto(route)
+      const row = id => page.locator('[data-finding="' + id + '"]')
+      const expand = async id => {
+        const current = row(id)
+        if (!await current.locator('.selected').count()) await current.locator('.head').click()
+        await current.locator('.law-evidence .summary').press('Enter')
+        await current.locator('.entry').first().waitFor()
+        return current
+      }
+      await row('merged').waitFor()
+      const merged = await expand('merged')
+      const folded = await Promise.all(['conflict', 'only', 'mixed', 'old'].map(id => row(id).locator('.head .cat').innerText()))
+      const group = '来自合并前的另一条意见，当前文字无法对应'
+      const mergedText = await merged.locator('.checks').innerText()
+      await merged.locator('.law-evidence').evaluate(el => el.scrollIntoView({ block: 'start' }))
+      await shot(page, 'merged-' + shell)
+      assert.deepEqual({
+        retainedFirst: mergedText.indexOf('引文字句相符') < mergedText.indexOf(group),
+        separateRisk: mergedText.includes(group) && mergedText.indexOf(group) < mergedText.indexOf('引文不一致'),
+        conflict: folded[0].includes('引用来源待核对'), only: folded[1].includes('仅有参考候选'),
+        mixed: folded[2].includes('第三条'), old: folded[3].includes('旧记录未保存核验信息'),
+        inferred: folded.some(line => line.includes('第一条')),
+      }, { retainedFirst: true, separateRisk: true, conflict: true, only: true, mixed: true, old: true, inferred: false })
+      assert.equal(await merged.locator('.sample').count(), 1)
+      assert.match(await merged.locator('.summary').innerText(), /合并/)
+      const conflict = await expand('conflict')
+      const detail = await conflict.locator('.law-evidence').innerText()
+      assert.match(detail, /引用来源待核对/)
+      assert.match(detail, /意见引用[\s\S]*第三条/)
+      assert.match(detail, /已发参考候选[\s\S]*第一条/)
+      assert.doesNotMatch(detail, /依据[： ]*《示例设备交付条例》第一条/)
+      assert.ok(await conflict.locator('.law-evidence').evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+      await conflict.locator('.law-evidence').evaluate(el => el.scrollIntoView({ block: 'start' }))
+      await shot(page, 'conflict-' + shell)
+      const only = await expand('only')
+      assert.match(await only.locator('.summary').innerText(), /仅有参考候选/)
+      assert.doesNotMatch(await only.locator('.body').innerText(), /依据：|审查时依据|意见引用/)
+      await row('old').locator('.head').click()
+      await row('old').getByText('旧记录未保存核验信息').waitFor()
+      assert.doesNotMatch(await row('old').locator('.body').innerText(), /依据：《|意见引用/)
       assert.equal(reads.length, before)
       assert.deepEqual(unexpected, [])
       await page.close()
