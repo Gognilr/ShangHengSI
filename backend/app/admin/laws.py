@@ -1,4 +1,4 @@
-"""法规库接口：浏览/阅读全文需 content.laws 或 sys.lawsync，导入、确认变更、开关与编辑替代需 sys.lawsync。"""
+"""法规库接口：浏览/阅读全文需 content.laws，导入、确认变更、开关与编辑替代需 sys.lawsync。"""
 import uuid
 from pathlib import PurePosixPath
 from typing import Literal
@@ -14,12 +14,13 @@ from app.db import jobs
 from app.db.models import LAW_STATUSES, Law, LawArticle, LawImport, LawImportFile, User
 from app.db.session import get_db
 from app.laws import imports
+from app.laws.citations import snapshot
 from app.security import crypto
 from app.security.permissions import require
 from app.security.errors import AppError, NotFoundError
 from app.security.sessions import client_ip
 
-_view = require("content.laws", "sys.lawsync")
+_view = require("content.laws")
 _manage = require("sys.lawsync")
 router = APIRouter(prefix='/admin')
 LawStatus = Literal['not_yet', 'valid', 'amended', 'repealed']
@@ -58,6 +59,8 @@ def import_dict(row, *, detail=False):
     if detail:
         fields.append('diff')
     result = {k: getattr(row, k) for k in fields}
+    if detail and row.kind == 'sync' and row.diff:
+        result['diff'] = {k: v for k, v in row.diff.items() if k != '_remaining'}
     # 历史预览也可统计。列表只附数量，不下发差异明细或暂存条文。
     if row.kind == 'sync' and row.diff:
         matched = row.diff.get('fulltext')
@@ -144,6 +147,17 @@ def discard_import(iid: uuid.UUID, request: Request, admin: User = Depends(_mana
     return import_dict(row, detail=True)
 
 
+@router.get('/laws/coverage', dependencies=[Depends(_manage)])
+def coverage(db: Session = Depends(get_db)):
+    # 每个版本只计一次，索引覆盖要求该版本的全部条文都已向量化。
+    indexed = select(LawArticle.law_id, func.bool_and(
+        LawArticle.embedding.is_not(None)).label('ready')).group_by(LawArticle.law_id).subquery()
+    rows = db.execute(select(Law.status, Law.category, func.count(), func.count(indexed.c.law_id),
+                      func.count().filter(indexed.c.ready)).outerjoin(indexed, indexed.c.law_id == Law.id)
+                      .group_by(Law.status, Law.category).order_by(Law.category))
+    return {'items': [dict(status=s, category=c, total=n, readable=r, indexed=i) for s,c,n,r,i in rows]}
+
+
 @router.get('/laws', dependencies=[Depends(_view)])
 def list_laws(q: str = Query('', max_length=300), category: str = Query('', max_length=60),
               status: LawStatus | None = None, fulltext: Literal['available', 'missing'] | None = None,
@@ -151,7 +165,9 @@ def list_laws(q: str = Query('', max_length=300), category: str = Query('', max_
               page_size: int = Query(20, ge=1, le=100), db: Session = Depends(get_db)):
     stmt = select(Law)
     if q:
-        stmt = stmt.where(Law.title.contains(q, autoescape=True))
+        in_text = Law.id.in_(select(LawArticle.law_id).where(
+            LawArticle.text.contains(q, autoescape=True) | LawArticle.article_no.contains(q, autoescape=True)))
+        stmt = stmt.where(Law.title.contains(q, autoescape=True) | in_text)
     if category:
         stmt = stmt.where(Law.category == category)
     if status:
@@ -172,17 +188,34 @@ def list_laws(q: str = Query('', max_length=300), category: str = Query('', max_
     page_rows = db.execute(stmt.add_columns(available).order_by(Law.title, Law.published_on.desc(), Law.id)
                            .offset((page-1)*page_size).limit(page_size))
     return {'items': [law_dict(row, has_text) for row, has_text in page_rows],
+            'categories': list(db.scalars(select(Law.category).distinct().order_by(Law.category))),
             'page': page, 'page_size': page_size, 'total': total, 'counts': counts, 'readable': readable}
 
 
 @router.get('/laws/{law_id}/fulltext', dependencies=[Depends(_view)])
-def law_fulltext(law_id: int, db: Session = Depends(get_db)):
-    law = db.get(Law, law_id)
-    if law is None:
+def law_fulltext(law_id: int, seq: int | None = Query(None, ge=1), db: Session = Depends(get_db)):
+    # 版本及正文必须取自同一次读取；不能在两次查询之间混入新确认的版本。
+    rows = db.execute(select(Law, LawArticle.id, LawArticle.seq, LawArticle.text, LawArticle.article_no)
+                      .outerjoin(LawArticle, LawArticle.law_id == Law.id)
+                      .where(Law.id == law_id).order_by(LawArticle.seq)).all()
+    if not rows:
         raise NotFoundError()
-    articles = db.execute(select(LawArticle.seq, LawArticle.text)
-                          .where(LawArticle.law_id == law_id).order_by(LawArticle.seq))
-    return {"articles": [{"seq": row.seq, "text": row.text} for row in articles]}
+    law = rows[0][0]
+    articles = []
+    target = None
+    for row in rows:
+        if row.id is None:
+            continue
+        if row.seq == seq:
+            target = snapshot(law, row)
+            del target['text']
+        prefix = f'{row.article_no}　' if row.article_no and not row.text.startswith(row.article_no) else ''
+        articles.append(dict(seq=row.seq, text=prefix + row.text))
+    if seq is None:
+        return {'articles': articles}
+    if target is None and articles:
+        raise NotFoundError('LAW_SECTION_MISSING', '该版本未找到指定条文')
+    return dict(articles=articles, law=law_dict(law, bool(articles)), target=target)
 
 
 class LawPatch(BaseModel):

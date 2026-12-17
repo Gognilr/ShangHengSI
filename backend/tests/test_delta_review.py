@@ -67,6 +67,7 @@ def model(monkeypatch, env):
             findings = [_finding(_loc(text, "付款方式"), "付款期限过长", "付款方式", req=reqs[:1]),
                             _finding(_loc(text, "交货期限"), "交货期限未约定起算", "交货期限", req=reqs[:1]),
                             _finding(None, "缺少验收条款", None, missing=True, req=reqs[:1])]
+            findings[1]["basis"] = "《虚构交付核对条例》第十二条"
         results = [{"req_id": r, "verdict": "issue" if findings and r == reqs[0] else "ok", "note": "模拟"} for r in reqs]
         return _reply(json.dumps({"doc_summary": "设备采购合同", "requirement_results": results, "findings": findings,
                                   "sanctions": {"level": "无明显风险", "reasons": []}}, ensure_ascii=False), tokens)
@@ -167,6 +168,10 @@ def test_delta_review_three_drafts(files_dir, session_client, db_sessionmaker, m
     assert preview["text"].split("\n", 1)[1] in sent
     assert "【本地校验摘要】" not in sent and "【本地财务比率】" not in sent
     d2 = c.get(f"{API_PREFIX}/runs/{second}").json()
+    def frozen(detail):
+        return next(f['law_verification'] for f in detail['findings'] if f['title'] == '交货期限未约定起算')
+    assert frozen(d1)['items'][0]['version_match'] == 'not_recorded'
+    assert frozen(d2) == frozen(d1)  # 沿用同一核验时间和结果，不按新库重算
     carry = {f["title"]: f["carry"] for f in d2["findings"]}
     assert carry == {"付款期限过长": "resolved", "交货期限未约定起算": "unchanged", "缺少验收条款": "persists",
                      "质量保证期起算不明": "new"}

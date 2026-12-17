@@ -1,5 +1,4 @@
 """本地法条检索、消息级预检与引用核实；不记录查询、向量或正文。"""
-import re
 import threading
 from types import SimpleNamespace
 
@@ -8,7 +7,8 @@ from sqlalchemy import select
 from app.admin.settings_store import get_setting
 from app.db.models import DocNode, Law, LawArticle, Task, TaskClauseVector
 from app.embedding import engine
-from app.laws.index import canonical, PREFIX, LAW_CATEGORIES
+from app.laws.citations import snapshot, verify_findings  # 兼容已有调用入口
+from app.laws.index import LAW_CATEGORIES
 from app.redaction.outbound import escape_document_tags
 from app.redaction.recheck import recheck, recheck_context
 from app.review.clauses import first_level
@@ -17,7 +17,6 @@ from app.security.errors import NotFoundError
 LAW_MIN_SCORE = 0.56
 _cache_lock = threading.Lock()
 _requirement_cache = {}
-_CITATION = re.compile(r'《([^》]{1,300})》(第[零〇一二三四五六七八九十百千万\d]+条(?:之[一二三四五六七八九十]+)?)')
 
 
 def require_owner(db,task_id,user_id):
@@ -30,12 +29,12 @@ def search(db,vectors):
     found={}
     for vector in vectors:
         distance=LawArticle.embedding.cosine_distance(vector)
-        rows=db.execute(select(LawArticle,Law.title,(1-distance).label('score')).join(Law)
-            .where(Law.status=='valid',Law.category.in_(LAW_CATEGORIES+('司法解释',)),LawArticle.embedding.is_not(None),
+        rows=db.execute(select(LawArticle,Law,(1-distance).label('score')).join(Law)
+            .where(Law.status=='valid',Law.category.in_(LAW_CATEGORIES+('行政法规','司法解释')),LawArticle.embedding.is_not(None),
                    distance<=1-LAW_MIN_SCORE).order_by(distance,LawArticle.id).limit(5)).all()
-        for article,title,score in rows:
+        for article,law,score in rows:
             if article.id not in found or score>found[article.id]['score']:
-                found[article.id]=dict(id=article.id,title=title,article_no=article.article_no,text=article.text,score=score)
+                found[article.id] = dict(id=article.id, score=score, **snapshot(law, article))
     return sorted(found.values(),key=lambda r:(-r['score'],r['id']))
 
 
@@ -92,20 +91,3 @@ def question_refs(db,task,question):
     if task.policy!='ai' or not get_setting(db,'laws.refs_enabled'): return ''
     refs,_=select_refs(search(db,engine.embed([question],'query')),recheck_context(db,task.id),5)
     return section(refs)
-
-
-def verify_findings(db,findings):
-    for finding in findings:
-        citations=_CITATION.findall('\n'.join(v or '' for v in (finding.problem,finding.basis,finding.suggestion)))
-        for title,article in citations:
-            name=canonical(title)
-            versions=db.scalars(select(Law).where(Law.title.in_([name,PREFIX+name]),
-                Law.status.in_(['valid','amended','not_yet'])).order_by(Law.published_on.desc().nullslast(),Law.id.desc())).all()
-            if not versions:
-                finding.law_unverified=True
-                continue
-            valid=next((v for v in versions if v.status=='valid'),None)
-            if valid is not None and valid.fulltext_at is not None:
-                if not db.scalar(select(LawArticle.id).where(LawArticle.law_id==valid.id,
-                                                           LawArticle.article_no==article).limit(1)):
-                    finding.law_unverified=True

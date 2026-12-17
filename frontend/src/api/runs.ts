@@ -42,8 +42,41 @@ export interface RequirementResult {
 
 export type HandlingStatus = 'pending' | 'adopted' | 'ignored'
 
+interface LawIdentity {
+  law_id?: number; article_id?: number; seq?: number; fingerprint?: string
+  title?: string; article_no?: string | null; status_at_check?: string
+  published_on?: string | null; effective_on?: string | null; repealed_on?: string | null
+}
+export interface LawSnapshot extends LawIdentity { title: string; article_no: string | null; text: string }
+export interface LawCheck extends LawIdentity {
+  field: string; ordinal: number; origin: 'sent_ref' | 'local_lookup' | 'unbound'
+  snapshot_index?: number; local_index?: number; ref?: string; label?: string; opinion_quote?: string; detached?: boolean
+  requested_no?: string; level?: string; available_statuses?: string[]; checked_at?: string
+  version_match: 'unique' | 'not_recorded' | 'ambiguous' | 'uncertain'
+  article_match: 'found' | 'missing' | 'unchecked' | 'catalog_only' | 'level_uncertain' | 'unnumbered' | 'ambiguous'
+  quote_match: 'equal' | 'different' | 'absent' | 'uncertain'
+  flags: string[]
+}
+export interface LawVerification {
+  schema: number; checked_at: string; items: LawCheck[]; local_refs: LawSnapshot[]; sources: string[]; legacy?: boolean
+}
+export type ConditionSpan = readonly [number, number] // Unicode 码点，下标左闭右开
+type ConditionRelation = 'same' | 'different' | 'pending'
+export interface ConditionCheck {
+  evidence_index: number
+  status: ConditionRelation
+  reasons: string[]
+  contract_span: ConditionSpan | null
+  law_span: ConditionSpan | null
+  dimensions: {
+    key: string; relation: ConditionRelation
+    contract_span: ConditionSpan | null; law_span: ConditionSpan | null
+  }[]
+}
 export interface Finding {
-  law_refs: { title: string; article_no: string | null; text: string }[]
+  condition_checks?: ConditionCheck[] | null
+  law_refs: LawSnapshot[]
+  law_verification?: LawVerification | null
   law_unverified: boolean
   source: string
   id: string

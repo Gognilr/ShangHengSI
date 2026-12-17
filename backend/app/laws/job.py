@@ -17,11 +17,13 @@ logger = logging.getLogger(__name__)
 
 def finalize_interrupted(db):
     """进程中断且队列已用完重试时收尾，避免永久占住唯一待处理导入。"""
-    failed_ids = select(Job.payload['import_id'].astext).where(Job.type == 'law_import', Job.status == 'failed')
+    failed_ids = select(Job.payload['import_id'].astext).where(Job.type.in_(['law_import', 'law_sync']), Job.status == 'failed')
     rows = db.scalars(select(LawImport).where(LawImport.status == 'parsing',
                        LawImport.id.cast(String).in_(failed_ids)).with_for_update(skip_locked=True)).all()
     for row in rows:
         row.status, row.error = 'failed', '目录导入中断，请重新上传'
+        if row.kind == 'sync':
+            row.error, row.diff = '法规同步中断，请重新同步', None
         db.execute(delete(LawImportFile).where(LawImportFile.import_id == row.id))
         db.execute(delete(LawImportArticle).where(LawImportArticle.import_id == row.id))
     db.commit()

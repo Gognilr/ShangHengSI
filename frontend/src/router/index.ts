@@ -50,6 +50,7 @@ export const router = createRouter({
         // 会议纪要与翻译是侧栏独立菜单（V31-U5），底层沿用助手会话
         { path: 'meeting', name: 'meeting', component: () => import('@/views/Meeting.vue'), meta: { perms: ['use.meeting'] } },
         { path: 'meeting/:sessionId', name: 'meeting-session', component: () => import('@/views/Meeting.vue') },
+        { path: 'laws', name: 'laws', component: () => import('@/views/LawLibrary.vue'), meta: { perms: ['content.laws'] } },
         { path: 'translate', name: 'translate', component: () => import('@/views/Translate.vue') },
         { path: 'translate/:sessionId', name: 'translate-session', component: () => import('@/views/Translate.vue') },
         // 同一工具入口，但批量打印与企业发票夹分别校验；无导出权限不挂载旧批次页面。
@@ -119,6 +120,7 @@ router.beforeEach(async (to) => {
   const tab = to.path.startsWith('/settings/') ? SETTING_TABS.find(t => to.path === `/settings/${t.name}`) : undefined
   const perms = tab?.perms ?? to.meta.perms ?? []
   if (!auth.can(...perms)) {
+    if (tab?.name === 'laws' && auth.can('content.laws')) return { path: '/laws' }
     if (tab) return { path: '/settings/personal' }
     return { path: homeFor(auth.can) }
   }

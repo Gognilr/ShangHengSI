@@ -5,7 +5,8 @@ import type { Perm } from '@/utils/permissions'
 
 export interface LawsyncSettings {
   enabled: boolean; interval: 'monthly' | 'weekly'; last_run_at: string | null
-  last_status: { ok: boolean; at: string; reason?: string } | null
+  last_status: { ok: boolean; at: string; reason?: string; unchanged?: boolean } | null
+  progress?: { total: number; matched: number; failed: number }
   running: boolean; queue_state?: 'queued' | 'running'
 }
 export const lawsyncApi = {

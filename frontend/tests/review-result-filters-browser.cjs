@@ -116,9 +116,9 @@ test('审核结果按本轮覆盖展示处理进度，保留筛选、顺序、�
         await status.press('Enter')
         await page.getByRole('option', { name: '已采纳 1', exact: true }).click()
         await cards.first().getByRole('button', { name: /虚构问题 1/ }).click()
-        const both = cards.first().getByText('引用已校验 · 法规库未核实', { exact: true })
-        await both.waitFor()
-        assert.equal(await cards.first().getByText('引用未经法规库核实', { exact: true }).count(), 0)
+        await cards.first().getByText('文件原文定位 · 引用已校验', { exact: true }).waitFor()
+        await cards.first().getByText('引用未经法规库核实', { exact: true }).waitFor()
+        await cards.first().getByText('旧记录未保存核验信息', { exact: true }).waitFor()
         await cards.first().getByText('范本对照', { exact: true }).waitFor()
 
         const layout = await page.locator('.filter-row').evaluate(el => {

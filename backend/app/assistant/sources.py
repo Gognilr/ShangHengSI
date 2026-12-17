@@ -5,44 +5,26 @@ sources 是本条回复可点的依据；cites 是回复正文（已还原）里
 """
 import re
 
+from sqlalchemy import select
+
 from app.db.models import AssistantMessage, Finding, KbChunk, KbDoc, Task
+from app.laws.citations import article_key, citations, edition_matches, snapshot_label
 from app.laws.index import canonical
 from app.redaction.restore import _LOCATION
 from app.security.crypto import decrypt_text
 from app.security.errors import NotFoundError
 
 _TAG = re.compile(r'[\[［【]\s*(KB)\s*(\d{1,3})\s*[\]］】]')
-_NO = r'第[零〇一二三四五六七八九十百千\d]+条(?:之[一二三四五六七八九十]+)?'
-_CITATION = re.compile(rf'《([^》\n]{{1,60}})》\s*({_NO})((?:\s*[、和及与]\s*{_NO})*)')
-_MORE = re.compile(rf'\s*[、和及与]\s*({_NO})')
-_DIGITS = {c: i for i, c in enumerate('零一二三四五六七八九')} | {'〇': 0, '两': 2}
-_UNITS = {'十': 10, '百': 100, '千': 1000}
 
 
-def _number(text: str) -> int | None:
-    if text.isdigit():
-        return int(text)
-    total = digit = 0
-    for char in text:
-        if char in _DIGITS:
-            digit = _DIGITS[char]
-        elif char in _UNITS:
-            total += (digit or 1) * _UNITS[char]
-            digit = 0
-        else:
-            return None
-    return total + digit
-
-
-def _article(no: str) -> tuple | None:
-    m = re.fullmatch(r'第([零〇一二三四五六七八九十百千\d]+)条(?:之([一二三四五六七八九十]+))?', no or '')
-    return (_number(m[1]), m[2] or '') if m else None
-
-
-def _laws(db, message: AssistantMessage) -> list[dict]:
-    finding = db.get(Finding, message.finding_id) if message.finding_id else None
-    return [{'ref': f'LAW{i}', **r} for i, r in enumerate(finding.law_refs if finding else [], 1)
-            if r.get('title') and r.get('article_no')]
+def _laws(db, task: Task, message: AssistantMessage) -> list[dict]:
+    """只读当前任务、当前意见当时的发送快照。过滤无效行不能重排历史 LAW 序号。"""
+    if not message.finding_id or message.task_id != task.id:
+        return []
+    refs = db.scalar(select(Finding.law_refs)
+                     .where(Finding.id == message.finding_id, Finding.task_id == task.id))
+    return [{**row, 'ref': f'LAW{i}'} for i, row in enumerate(refs or (), 1)
+            if row.get('title') and row.get('text')]
 
 
 def build(db, task: Task, message: AssistantMessage, content: str, locations: dict[str, str]) -> tuple[list, list]:
@@ -73,19 +55,25 @@ def build(db, task: Task, message: AssistantMessage, content: str, locations: di
         doc = db.get(KbDoc, chunk.doc_id) if chunk else None
         label = f'公司知识库 · {decrypt_text(doc.name_enc)}' if doc else '公司知识库 · 片段已删除'
         sources.append({'ref': ref, 'kind': 'kb', 'label': label, 'cited': ref in used})
-    laws = _laws(db, message)
+    laws = _laws(db, task, message)
+    # 同一个锚点文字可能在几处连写中指向不同条文；有歧义就只列依据，不贴错锚点。
+    anchors: dict[str, set[str | None]] = {}
+    for item in (citations(content) if laws else ()):
+        if not item.key or not item.token:
+            continue
+        matches = [law for law in laws
+                   if (canonical(law['title']), article_key(law.get('article_no'))) == (item.title, item.key)
+                   and edition_matches(law, item.edition) and (not item.ref or item.ref == law['ref'])]
+        ref = matches[0]['ref'] if len(matches) == 1 and 'incomplete' not in item.flags else None
+        anchors.setdefault(item.token, set()).add(ref)
     cited_laws = set()
-    for m in _CITATION.finditer(content):
-        title = canonical(m[1].strip())
-        # 连写的条号（《民法典》第六百二十条、第六百二十一条）：首条连书名号作锚点，后续条连分隔符作锚点（V33-B-02）
-        parts = [(m.group(0)[:m.end(2) - m.start(0)], m[2])] + [(x.group(0), x[1]) for x in _MORE.finditer(m[3] or '')]
-        for token, no in parts:
-            law = next((r for r in laws if (canonical(r['title']), _article(r['article_no'])) == (title, _article(no))), None)
-            if law:
-                cite(token.strip(), law['ref'])
-                cited_laws.add(law['ref'])
+    for token, candidates in anchors.items():
+        if len(candidates) == 1 and None not in candidates:
+            ref = next(iter(candidates))
+            cite(token, ref)
+            cited_laws.add(ref)
     for law in sorted(laws, key=lambda r: r['ref'] not in cited_laws):
-        sources.append({'ref': law['ref'], 'kind': 'law', 'label': f'《{law["title"]}》{law["article_no"]}',
+        sources.append({'ref': law['ref'], 'kind': 'law', 'label': snapshot_label(law),
                         'cited': law['ref'] in cited_laws})
     return sources, cites
 
@@ -94,10 +82,10 @@ def detail(db, task: Task, message: AssistantMessage, ref: str) -> dict:
     """依据原文：只放行本条回复登记过的 ref。"""
     missing = NotFoundError('SOURCE_NOT_FOUND', '依据不存在或已删除')
     if ref.startswith('LAW'):
-        law = next((r for r in _laws(db, message) if r['ref'] == ref), None)
+        law = next((r for r in _laws(db, task, message) if r['ref'] == ref), None)
         if law is None:
             raise missing
-        return {'kind': 'law', 'title': f'《{law["title"]}》{law["article_no"]}', 'text': law.get('text') or ''}
+        return {'kind': 'law', 'title': snapshot_label(law), 'text': law.get('text') or ''}
     item = next((r for r in message.extras.get('refs', []) if r['ref'] == ref and r.get('kind') == 'kb'), None)
     chunk = db.get(KbChunk, item['chunk_id']) if item else None
     doc = db.get(KbDoc, chunk.doc_id) if chunk else None

@@ -40,8 +40,8 @@ def check_schedule(db):
 @job_handler('law_sync')
 def handle_sync(db,payload):
     from app.lawsync.sync import run
-    if get_setting(db,'lawsync.enabled'):
-        run(db)
+    run(db, continuous=True, continuation=payload if payload.get('import_id') else None,
+        enabled=get_setting(db,'lawsync.enabled'))
 
 
 register_periodic('law_sync',check_schedule,3600)

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import LawEvidence from '@/components/LawEvidence.vue'
 import SiBadge from '@/components/ui/SiBadge.vue'
 import { ElMessage, type InputInstance } from 'element-plus'
 import { BookOpen, Check, Copy, FileDiff, MapPin, MessageSquare, Undo2 } from '@lucide/vue'
@@ -27,12 +28,11 @@ const emit = defineEmits<{
 }>()
 
 const f = computed(() => props.finding)
-// 原文定位校验和法规库核实是两件事，不把没有警告误说成法规已核实。
-const citationBadge = computed(() => {
-  const label = citeStatusLabel(f.value.cite_status)
-  if (!f.value.law_unverified) return { label, tone: CITE_TAG[f.value.cite_status] ?? 'info' }
-  const quote = f.value.cite_status === 'unverified' ? '原文引用待核实' : label
-  return { label: `${quote} · 法规库未核实`, tone: 'warning' as const }
+// 旧记录没有逐项数据时仍显示当时保存的警告，不能从 false 推断法规已通过。
+const legacy = computed(() => !f.value.law_verification || f.value.law_verification.legacy)
+const basisSource = computed(() => {
+  const sources: Record<string, string> = { project: '项目约定', company: '公司要求', business: '商务建议', uncertain: '依据待确认' }
+  return (f.value.law_verification?.sources ?? []).map(key => sources[key]).filter(Boolean).join(' · ') || '依据'
 })
 const auth = useAuthStore()
 const sharing = ref(false)
@@ -51,15 +51,35 @@ async function changeSharing() {
   } catch (e) { ElMessage.error(e instanceof ApiError ? e.message : '操作失败，请重试') }
   finally { sharing.value = false }
 }
-const basisShort = computed(() => {
-  const law = f.value.law_refs?.[0]
-  if (law) return `《${law.title}》${law.article_no ?? ''}`
-  const chars = Array.from(f.value.basis ?? '')
-  return chars.length > 20 ? `${chars.slice(0, 20).join('')}…` : chars.join('')
+// 快照是发出的参考材料，不代表意见确实引用。合并前的另一条意见也不能充当本条摘要。
+const currentChecks = computed(() => (f.value.law_verification?.items ?? []).filter(i => !i.detached))
+const hasMergedChecks = computed(() => f.value.law_verification?.items.some(i => i.detached))
+const basisLabel = computed(() => {
+  if (currentChecks.value.some(i => i.field === 'basis' && !i.flags.includes('source_uncertain'))) return '意见引用'
+  if (legacy.value && (f.value.law_refs?.length || f.value.law_unverified)) return '意见原文'
+  if (basisSource.value === '依据' && currentChecks.value.some(i => i.field === 'law_refs')) return '意见原文'
+  return basisSource.value
 })
-const basisLine = computed(() => {
-  const laws = (f.value.law_refs ?? []).map(l => `《${l.title}》${l.article_no ?? ''}`)
-  return laws.length ? laws.join('；') : basisShort.value
+const lawNotice = computed(() => {
+  const checks = currentChecks.value
+  if (checks.some(i => i.flags.includes('source_conflict'))) return '引用来源待核对'
+  if (checks.length && checks.every(i => i.flags.includes('candidate_only'))) return '仅有参考候选'
+  return ''
+})
+const basisShort = computed(() => {
+  if (lawNotice.value) return lawNotice.value
+  const cited = currentChecks.value.filter(i => i.field !== 'law_refs' && !i.flags.includes('candidate_only'))
+  const first = cited.find(i => i.quote_match === 'different') ?? cited[0]
+  if (first) {
+    const label = first.label || (first.title ? '《' + first.title + '》' + (first.requested_no || first.article_no || '') + (first.level || '') : '')
+    const note = first.quote_match === 'different' ? '引文不一致' : f.value.law_unverified ? '引用待核对' : '意见引用'
+    return label ? note + ' ' + label : '引用来源待核对'
+  }
+  if (currentChecks.value.length) return '引用来源待核对'
+  if (hasMergedChecks.value) return ''
+  if (f.value.law_refs?.length || f.value.law_unverified) return '旧记录未保存核验信息'
+  const chars = Array.from(f.value.basis ?? '')
+  return chars.length ? basisSource.value + ' ' + chars.slice(0, 20).join('') + (chars.length > 20 ? '…' : '') : ''
 })
 
 const status = ref<HandlingStatus>(props.finding.handling_status)
@@ -140,7 +160,7 @@ async function copy(text: string) {
       <b class="title"><MarkedText :text="f.title" :marks="f.marks.title" /><span v-if="f.unresolved > 0" class="unresolved">{{ f.unresolved }} 处未能还原</span></b>
       <p v-if="f.carry_note" class="carry-note">{{ f.carry === 'resolved' ? '已解决的依据' : '说明' }}：{{ f.carry_note }}</p>
       <p v-if="!selected" class="brief"><MarkedText :text="f.problem" :marks="f.marks.problem" /></p>
-      <span v-if="!selected" class="cat">{{ categoryLabel(f.category) }}<template v-if="basisShort"> · 依据 {{ basisShort }}</template></span>
+      <span v-if="!selected" class="cat">{{ categoryLabel(f.category) }}<template v-if="basisShort"> · {{ basisShort }}</template><template v-if="hasMergedChecks"> · 另有合并前的核验记录</template></span>
     </div>
 
     <div v-if="selected" class="body">
@@ -148,9 +168,15 @@ async function copy(text: string) {
       <div v-if="f.impact" class="row"><span class="label">对我方的影响</span><MarkedText class="text" :text="f.impact" :marks="f.marks.impact" /></div>
       <blockquote v-if="f.quote_excerpt || f.quote" class="quote">{{ f.quote_excerpt || f.quote }}</blockquote>
       <p v-else class="muted">缺失型问题，没有对应的原文</p>
-      <div v-if="basisLine || f.basis" class="basis"><BookOpen :size="14" :stroke-width="1.75" /><span>依据：<MarkedText v-if="f.basis" :text="f.basis" :marks="f.marks.basis" /><template v-else>{{ basisLine }}</template></span></div>
-      <el-collapse v-if="f.law_refs?.length" class="laws">
-        <el-collapse-item v-for="(law, index) in f.law_refs" :key="index" :name="index" :title="`《${law.title}》${law.article_no ?? ''} 原文`">
+      <div class="citation"><SiBadge :tone="CITE_TAG[f.cite_status] ?? 'info'" plain :icon="MapPin">文件原文定位 · {{ citeStatusLabel(f.cite_status) }}</SiBadge></div>
+      <div v-if="f.basis" class="basis"><BookOpen :size="14" :stroke-width="1.75" /><span>{{ basisLabel }}：<MarkedText :text="f.basis" :marks="f.marks.basis" /></span></div>
+      <LawEvidence v-if="f.law_verification?.items.length" :key="f.id" :evidence="f.law_verification" :sent="f.law_refs ?? []" :notice="lawNotice" :conditions="f.condition_checks ?? []" :contract="f.quote_excerpt" />
+      <div v-if="legacy && (f.law_refs?.length || f.law_unverified)" class="legacy">
+        <SiBadge v-if="f.law_unverified" tone="warn" plain :icon="BookOpen">引用未经法规库核实</SiBadge>
+        <span>旧记录未保存核验信息</span>
+      </div>
+      <el-collapse v-if="legacy && f.law_refs?.length" class="laws">
+        <el-collapse-item v-for="(law, index) in f.law_refs" :key="index" :name="index" :title="`历史快照 · 《${law.title}》${law.article_no ?? ''} 原文`">
           <p class="text">{{ law.text }}</p>
         </el-collapse-item>
       </el-collapse>
@@ -186,7 +212,6 @@ async function copy(text: string) {
       <el-button v-if="f.shared && !f.suggested_text && !f.discussed_text && auth.can('use.review')" text size="small"
         :loading="sharing" @click.stop="changeSharing">撤回沉淀</el-button>
       <div class="badges">
-        <SiBadge :tone="citationBadge.tone" plain>{{ citationBadge.label }}</SiBadge>
         <SiBadge v-if="f.source === 'template'" tone="info" plain>范本对照</SiBadge>
         <span class="cat">{{ categoryLabel(f.category) }}</span>
       </div>
@@ -240,13 +265,15 @@ async function copy(text: string) {
 .title { color: var(--si-ink-1); font: var(--si-font-h3); font-size: calc(16px * var(--si-fs)); line-height: 1.45; overflow-wrap: anywhere; }
 .unresolved { margin-left: 6px; font: var(--si-font-label-sm); color: var(--si-warn-ink); }
 .brief { margin: 0; color: var(--si-ink-2); font: var(--si-font-body); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.cat { color: var(--si-ink-4); font: var(--si-font-caption); }
+.cat { color: var(--si-ink-3); font: var(--si-font-caption); overflow-wrap: anywhere; }
 .body { display: flex; flex-direction: column; gap: 10px; padding: 0 14px 12px 16px; margin-top: -4px; }
 .text { color: var(--si-ink-2); font: var(--si-font-body); white-space: pre-wrap; overflow-wrap: anywhere; }
 .quote { margin: 0; padding: 6px 12px; border-left: 3px solid var(--sev); border-radius: 0 8px 8px 0; background: var(--sev-soft); color: var(--si-ink-2); font: var(--si-font-meta); white-space: pre-wrap; overflow-wrap: anywhere; }
 .row { display: flex; flex-direction: column; gap: 2px; }
 .label { font: var(--si-font-label-sm); color: var(--si-ink-3); }
 .basis { display: flex; align-items: flex-start; gap: 6px; color: var(--si-ink-3); font: var(--si-font-meta); }
+.basis > span { min-width: 0; overflow-wrap: anywhere; }
+.legacy { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--si-ink-3); font: var(--si-font-meta); }
 .basis svg { flex: none; margin-top: 3px; }
 .laws { margin-top: -4px; }
 .sugg { padding: 10px 12px; border: 1px solid var(--si-hair-faint); border-radius: var(--si-radius-md); background: var(--si-card-2); }
@@ -262,6 +289,7 @@ async function copy(text: string) {
 .badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 /* 处理按钮固定在卡片可见区的底边（V321-E-05）：长卡片不用滚到最底下才能采纳或忽略 */
 .act { position: sticky; bottom: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 0 2px; border-top: 1px solid var(--si-hair-faint); background: var(--si-surface-1); }
+.body:has(.law-evidence) .act { box-shadow: 0 12px 0 var(--si-surface-1); }
 .act :deep(.el-button + .el-button) { margin-left: 0; }
 .act :deep(.el-button > span) { gap: 4px; }
 .note-btn { margin-left: auto !important; }

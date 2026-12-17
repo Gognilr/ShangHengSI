@@ -121,7 +121,8 @@ def test_t41_12_permissions(make_user, login, db_sessionmaker):
     user_client = login('user')
     assert upload(user_client).status_code == 403
     c, token = user_client
-    for path in ['/laws', '/law-imports', '/law-imports/'+str(uuid.uuid4()), '/settings/laws']:
+    assert c.get(ROOT+'/laws').status_code == 200
+    for path in ['/laws/coverage', '/law-imports', '/law-imports/'+str(uuid.uuid4()), '/settings/laws']:
         assert c.get(ROOT+path).status_code == 403
     assert action(user_client, str(uuid.uuid4()), 'apply').status_code == 403
     assert c.patch(ROOT+'/laws/1', json={'replaced_by': '示例'}, headers={'X-CSRF-Token': token}).status_code == 403
@@ -232,12 +233,40 @@ def test_fulltext_is_ordered_and_respects_law_permissions(admin, db_sessionmaker
     listed = {row['id']: row['has_fulltext'] for row in admin[0].get(ROOT+'/laws').json()['items']}
     assert listed[full] and not listed[empty]  # 旧库有条文、没有 fulltext_at 时仍须可读。
     path = f'{ROOT}/laws/{full}/fulltext'
+    assert admin[0].get(ROOT+'/laws', params={'q':'交付范围'}).json()['total'] == 1
     make_user('law_reader_without_permission', role='user')
+    from app.db.models import Role
+    with db_sessionmaker() as db:
+        saved = {role.id: role.permissions for role in db.scalars(select(Role))}
+        for role in db.scalars(select(Role)):
+            role.permissions = [p for p in role.permissions if p != 'content.laws']
+        db.commit()
     assert login('law_reader_without_permission')[0].get(path).status_code == 403
+    assert admin[0].get(path).status_code == 403
+    assert admin[0].get(path, params={'seq': 2}).status_code == 403
+    assert admin[0].get(ROOT+'/laws/coverage').status_code == 200
+    with db_sessionmaker() as db:
+        for rid, perms in saved.items():
+            db.get(Role, rid).permissions = perms
+        db.commit()
     assert admin[0].get(path).json()['articles'] == [
         {'seq': 1, 'text': '第一条 交付范围'}, {'seq': 2, 'text': '第二条 交付验收'}]
     assert admin[0].get(f'{ROOT}/laws/{empty}/fulltext').json() == {'articles': []}
     assert admin[0].get(f'{ROOT}/laws/0/fulltext').status_code == 404
+    assert admin[0].get(f'{ROOT}/laws/{empty}/fulltext?seq=2').json()['target'] is None
+    reader, token = login('law_reader_without_permission')  # 角色的查阅权限已恢复
+    view = reader.get(path, params={'seq': 2}).json()
+    assert view['law']['id'] == full and view['target']['seq'] == 2
+    assert view['target']['article_no'] is None and 'text' not in view['target']
+    assert reader.patch(f'{ROOT}/laws/{full}', json={'replaced_by': '虚构'},
+                        headers={'X-CSRF-Token': token}).status_code == 403
+    with db_sessionmaker() as db:
+        db.get(LawArticle, view['target']['article_id']).text = '第二条 新的交付验收'
+        db.add(LawArticle(law_id=empty, seq=7, text='另一版本的段落'))
+        db.commit()
+    assert reader.get(path + '?seq=2').json()['target']['fingerprint'] != view['target']['fingerprint']
+    absent = reader.get(path + '?seq=7')
+    assert absent.status_code == 404 and '交付' not in absent.text
 
 
 def test_sync_timeline_counts_preview_without_publishing_text(admin, db_sessionmaker):

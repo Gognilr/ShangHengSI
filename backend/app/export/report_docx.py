@@ -15,6 +15,7 @@ from sqlalchemy import select
 
 from app.checks.service import list_findings
 from app.db.models import ReviewRun, Task, TaskFile, User
+from app.laws.citations import FIELDS, needs_review, snapshot_label
 from app.review.coverage import ai_instruction_notice
 from app.review.prompt import DOC_TYPE_LABELS, SOURCE_LABELS, STANCE_LABELS
 from app.review.service import run_detail
@@ -224,19 +225,201 @@ def _run_files(db, run):
     return task, files, main
 
 
-def _problem_lines(finding):
+_LAW_TEXT = {
+    'level_uncertain': '仅核对到条，款项待确认',
+    'missing': '暂未找到该条',
+    'catalog_only': '该版本仅有目录',
+    'unnumbered': '正文无明确条号',
+    'ambiguous': '条号对应多段，待确认',
+    'not_recorded': '法规库暂未收录',
+    'unknown_ref': '引用编号未绑定',
+    'source_conflict': '标注来源与文字不一致',
+    'version_conflict': '标注版本与库中版本不一致',
+    'version_ambiguous': '版本待确认',
+    'source_uncertain': '来源待辨别',
+    'incomplete': '条号或引用范围待确认',
+    'uncertain_quote': '引文无法可靠比对',
+    'status_unknown': '效力状态待确认',
+    'date_unknown': '版本日期不完整',
+    'date_conflict': '版本日期与状态冲突',
+    'split_uncertain': '正文分段待确认',
+    'candidate_only': '仅附带候选，意见未明确引用',
+    'snapshot_incomplete': '审查时依据不完整',
+    'library_changed': '库中版本已变化',
+    'different': '引文不一致',
+    'equal': '引文字句相符',
+    'uncertain': '引文无法可靠比对',
+    'absent': '条号存在，未比对引文',
+    'amended': '审查时该版已修改',
+    'repealed': '审查时该版已废止',
+    'not_yet': '审查时该版未施行',
+}
+
+
+def _law_line(item: dict) -> str:
+    headline = item.get('label') or item.get('ref') or ''
+    if item.get('title'):
+        headline = f"《{item['title']}》{item.get('requested_no') or item.get('article_no') or ''}"
+        if item.get('level'):
+            headline += item['level']
+    if not headline:
+        headline = item.get('requested_no') or '引用来源'
+    if item.get('published_on'):
+        headline += f"（{item['published_on']} 公布）"
+    if item.get('seq'):
+        headline += f" · 第 {item['seq']} 段"
+    origin = {'sent_ref': '审查时已发送', 'local_lookup': '本地核对', 'unbound': '未绑定编号'}
+    codes = [item['quote_match'] if item['article_match'] == 'found' else item['article_match']]
+    if item['version_match'] in ('not_recorded', 'ambiguous'):
+        codes.append('version_ambiguous' if item['version_match'] == 'ambiguous' else 'not_recorded')
+    codes.extend(item.get('status_at_check') if flag == 'non_current' else flag for flag in item['flags'])
+    if item['quote_match'] == 'uncertain':
+        codes.append('uncertain')
+    reasons = '；'.join(dict.fromkeys(_LAW_TEXT[c] for c in codes if c in _LAW_TEXT)) or '待核对'
+    if item.get('available_statuses'):
+        state = {'valid': '有效', 'amended': '已修改', 'repealed': '已废止', 'not_yet': '未施行'}
+        reasons += '；库内记录：' + '、'.join(state.get(s, '状态不明') for s in item['available_statuses'])
+    if 'candidate_only' in item['flags']:
+        prefix = '已发参考候选'
+    else:
+        role = '意见引用' if item.get('field') in FIELDS and 'source_uncertain' not in item['flags'] else '引用来源'
+        prefix = f"{role}（{origin[item['origin']]}）"
+    return f"{prefix}：{headline} · {reasons}"
+
+
+def _law_summary(finding, *, include_sent_text=False) -> list[str]:
+    """报告、问题清单和批注同一归属；只有前两者列出已发送的原文，不导出本地补查正文。"""
+    evidence = getattr(finding, 'law_verification', None) or {}
+    items = evidence.get('items') or []
+    lines = []
+    if finding.law_unverified:
+        lines.append('引用未经法规库核实')
+    if (not evidence or evidence.get('legacy')) and (finding.law_refs or finding.law_unverified):
+        lines.append('旧记录未保存核验信息')
+    shown = set()
+    for detached in (False, True):
+        group = [i for i in items if bool(i.get('detached')) == detached]
+        if not group:
+            continue
+        if detached:
+            lines.append('来自合并前的另一条意见，当前文字无法对应')
+        if any('source_conflict' in i['flags'] for i in group):
+            lines.append('引用来源待核对')
+        elif all('candidate_only' in i['flags'] for i in group):
+            lines.append('仅有参考候选')
+        for item in sorted(group, key=lambda i: ('candidate_only' in i['flags'], i['quote_match'] != 'different',
+                                                 not needs_review(i))):
+            lines.append(_law_line(item))
+            index = item.get('snapshot_index')
+            if (item['origin'] == 'sent_ref' and isinstance(index, int)
+                    and 0 <= index < len(finding.law_refs) and index not in shown):
+                shown.add(index)
+                if include_sent_text:
+                    lines.append('审查时原文：' + finding.law_refs[index]['text'])
+    # 旧轮次没有可用的关联索引。保留原始快照，但不能根据数组位置推断引用关系。
+    for index, ref in enumerate(finding.law_refs):
+        if index not in shown:
+            lines.append('历史快照，无法确认是否为意见依据：' + snapshot_label(ref))
+            if include_sent_text:
+                lines.append(ref['text'])
+    if items:
+        lines.append('仅核对出处与字句，适用性须人工判断。')
+    return lines
+
+
+def _basis_label(finding) -> str:
+    """有依据栏原话也不等于核实过出处。历史记录保留文字，不认定快照与文字对应。"""
+    evidence = getattr(finding, 'law_verification', None) or {}
+    if any(i['field'] == 'basis' and not i.get('detached') and 'source_uncertain' not in i['flags']
+           for i in evidence.get('items', ())):
+        return '意见引用：'
+    if (not evidence or evidence.get('legacy')) and (finding.law_refs or finding.law_unverified):
+        return '意见原文：'
+    if (not {'business', 'company', 'project'}.intersection(evidence.get('sources', ()))
+            and any(i['field'] == 'law_refs' and not i.get('detached') for i in evidence.get('items', ()))):
+        return '意见原文：'
+    return '依据：'
+
+
+_CONDITION_REASONS = {
+    'contract_source': '合同原句不足，请定位原文',
+    'law_excerpt': '引文未覆盖完整条文，暂不直接比较',
+    'exception': '条文或合同含适用前提或例外',
+    'cross_reference': '条文或合同引用其他规定，请核对',
+    'structure': '条款结构不明确，需人工核对',
+    'subject': '主体关系待确认',
+    'matter': '事项或对象不同，需核对',
+    'direction': '义务表述不同',
+    'start_missing': '缺少明确起算条件，暂不比较期限',
+    'start': '起算条件不同，期限暂不直接比较',
+    'deadline_missing': '两侧期限未写全，暂不比较',
+    'unit': '期限单位不同，暂不比较大小',
+    'limit': '期限限定词不同，暂不比较大小',
+    'deadline': '期限表述不同',
+    'listed_same': '所列文字一致',
+}
+_CONDITION_FIELDS = {
+    'subject': '主体', 'matter': '事项', 'direction': '义务', 'start': '起算', 'deadline': '期限',
+    'exception': '前提或例外', 'cross_reference': '引用其他规定',
+}
+
+
+def _condition_summary(finding, *, include_sources=False) -> list[str]:
+    """报告与批注读取同一结果和已授权片段，不重判、不按当前库补正文。"""
+    lines = []
+    evidence = getattr(finding, 'law_verification', None) or {}
+    items = evidence.get('items') or []
+    for check in getattr(finding, 'condition_checks', None) or ():
+        index = check['evidence_index']
+        if not 0 <= index < len(items):
+            continue
+        item = items[index]
+        snapshot_index = item.get('snapshot_index')
+        if (item['origin'] != 'sent_ref' or item['field'] not in FIELDS or item.get('detached')
+                or needs_review(item) or item['quote_match'] != 'equal'
+                or snapshot_index is None or not 0 <= snapshot_index < len(finding.law_refs)):
+            continue
+        row = finding.law_refs[snapshot_index]
+        contract, law = finding.quote_excerpt or '', row['text']
+
+        def excerpt(text, span):
+            if span and 0 <= span[0] < span[1] <= len(text):
+                return text[span[0]:span[1]]
+            return ''
+
+        why = '；'.join(_CONDITION_REASONS[code] for code in check['reasons'] if code in _CONDITION_REASONS)
+        lines.append(f"条件核对 · {snapshot_label(row)}：{why or '条件需确认'}")
+        if include_sources:
+            for label, text, key in (('合同原句', contract, 'contract_span'), ('审查时条文', law, 'law_span')):
+                if value := excerpt(text, check[key]):
+                    lines.append(f'{label}：{value}')
+        for dim in check['dimensions']:
+            label = _CONDITION_FIELDS.get(dim['key'])
+            if label is None or (not include_sources and dim['relation'] == 'same'):
+                continue
+            left, right = excerpt(contract, dim['contract_span']), excerpt(law, dim['law_span'])
+            if not left and not right:
+                continue
+            fragments = ([f'两侧均为 {left}'] if left == right and dim['relation'] == 'same' else
+                         [f'{source} {value}' for source, value in (('合同', left), ('条文', right)) if value])
+            lines.append(f"{label}：{'；'.join(fragments)}")
+    if lines:
+        lines.append('按已存快照辅助核对。仅比较所示文字，适用性须人工判断。')
+    return lines
+
+
+def _problem_lines(finding, *, include_conditions=False):
     problem = [_marked(finding.title, finding.marks.get('title', ())),
                _marked(finding.problem, finding.marks.get('problem', ()))]
     if finding.source == 'template':
         problem.insert(0, [('范本对照', False)])
-    for field, label in (('impact', '对我方的影响：'), ('basis', '依据：')):
+    for field, label in (('impact', '对我方的影响：'), ('basis', _basis_label(finding))):
         value = getattr(finding, field)
         if value:
             problem.append([(label, False)] + _marked(value, finding.marks.get(field, ())))
-    for ref in finding.law_refs:
-        problem.append([(f"依据：《{_clean(ref['title'])}》{_clean(ref.get('article_no') or '')}\n{_clean(ref['text'])}", False)])
-    if finding.law_unverified:
-        problem.append([('引用未经法规库核实', False)])
+    problem.extend([(_clean(line), False)] for line in _law_summary(finding, include_sent_text=True))
+    if include_conditions:
+        problem.extend([(_clean(line), False)] for line in _condition_summary(finding, include_sources=True))
     return problem
 
 
@@ -309,7 +492,7 @@ def build_run_report(db, run: ReviewRun, user: User) -> tuple[str, bytes]:
     _heading(doc, "四 问题清单")
     rows = []
     for finding in detail.findings:
-        problem = _problem_lines(finding)
+        problem = _problem_lines(finding, include_conditions=True)
         if finding.unresolved:
             problem.append([(f'注：本问题有 {finding.unresolved} 处文字未能还原（已标黄），请核对。', False)])
         suggestion = ([_marked(finding.suggestion, finding.marks.get('suggestion', ()))] if finding.suggestion else [])

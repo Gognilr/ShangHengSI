@@ -21,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
+from app.laws.citations import merge_evidence
 from app.llm import gateway, usage
 from app.llm.gateway import load_model
 from app.db import jobs
@@ -163,7 +164,7 @@ def _save(db: Session, run_id: uuid.UUID, ctx: ReviewContext, review: ValidatedR
             quote_orig_enc=crypto.encrypt_text(f.quote_original) if f.quote_original is not None else None,
             problem=f.problem, impact=f.impact, suggestion=f.suggestion, suggested_text=f.suggested_text,
             basis=f.basis,
-            law_refs=f.law_refs, law_unverified=f.law_unverified,
+            law_refs=f.law_refs, law_unverified=f.law_unverified, law_verification=f.law_verification,
             source=f.source,
         ))
     high = sum(1 for f in review.findings if f.severity == "high")
@@ -196,7 +197,7 @@ def _save(db: Session, run_id: uuid.UUID, ctx: ReviewContext, review: ValidatedR
 
 
 _CARRIED = ("title", "category", "severity", "req_ids", "missing", "cite_status", "quote_model", "quote_snapshot_enc",
-            "quote_orig_enc", "problem", "impact", "suggestion", "suggested_text", "basis", "law_refs", "law_unverified",
+            "quote_orig_enc", "problem", "impact", "suggestion", "suggested_text", "basis", "law_refs", "law_unverified", "law_verification",
             "source", "handling_status", "discussed_text", "discussed_message_id", "discussed_at", "use_discussed",
             "handling_note_enc")
 _VERDICT_NOTE_RESOLVED = "上轮问题已解决"
@@ -235,8 +236,7 @@ def _save_delta(db: Session, run: ReviewRun, task: Task, ctx: ReviewContext, rev
         if same is not None:
             same.req_ids = list(dict.fromkeys([*(same.req_ids or []), *f.req_ids]))
             same.locs = list(dict.fromkeys([*(same.locs or []), *f.locs]))
-            same.law_refs = [*(same.law_refs or []), *(ref for ref in f.law_refs if ref not in (same.law_refs or []))]
-            same.law_unverified = same.law_unverified or f.law_unverified
+            merge_evidence(same, f)
             if _SEVERITY_RANK[f.severity] > _SEVERITY_RANK[same.severity]:
                 same.severity = f.severity
             continue
@@ -246,7 +246,8 @@ def _save_delta(db: Session, run: ReviewRun, task: Task, ctx: ReviewContext, rev
             quote_snapshot_enc=crypto.encrypt_text(f.quote_snapshot) if f.quote_snapshot is not None else None,
             quote_orig_enc=crypto.encrypt_text(f.quote_original) if f.quote_original is not None else None,
             problem=f.problem, impact=f.impact, suggestion=f.suggestion, suggested_text=f.suggested_text,
-            basis=f.basis, law_refs=f.law_refs, law_unverified=f.law_unverified, source=f.source, carry="new"))
+            basis=f.basis, law_refs=f.law_refs, law_unverified=f.law_unverified,
+            law_verification=f.law_verification, source=f.source, carry="new"))
     live = _ordered(db, task.id, [r for r in rows if r.carry != "resolved"])
     done = _ordered(db, task.id, [r for r in rows if r.carry == "resolved"])
     for seq, row in enumerate(live + done, start=1):
@@ -561,7 +562,8 @@ def _send_chunks(db: Session, run_id: uuid.UUID, prepared: list[tuple[Chunk, Rev
                     quote_snapshot_enc=crypto.encrypt_text(f.quote_snapshot) if f.quote_snapshot is not None else None,
                     quote_orig_enc=crypto.encrypt_text(f.quote_original) if f.quote_original is not None else None,
                     problem=f.problem, impact=f.impact, suggestion=f.suggestion, suggested_text=f.suggested_text,
-                    basis=f.basis, law_refs=f.law_refs, law_unverified=f.law_unverified, source=f.source)
+                    basis=f.basis, law_refs=f.law_refs, law_unverified=f.law_unverified,
+                    law_verification=f.law_verification, source=f.source)
                 temp.add(item)
                 temp.flush()
                 provisional_ids.append(item.id)

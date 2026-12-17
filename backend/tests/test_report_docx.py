@@ -74,7 +74,7 @@ def test_t45_report_law_snapshot(report_case,db_sessionmaker):
         _,data=build_run_report(db,db.get(ReviewRun,run.id),user)
     _,text=contents(data)
     assert '依据：《示例供货法》第三条' in text and '历史条文全文。' in text
-    assert '引用未经法规库核实' in text
+    assert '引用未经法规库核实' in text and '旧记录未保存核验信息' in text
 
 
 def test_report_sections_restore_snapshot_and_layout(report_case, db_sessionmaker):
