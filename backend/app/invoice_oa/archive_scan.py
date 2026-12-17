@@ -93,5 +93,16 @@ def metrics(db, ids):
     ).outerjoin(InvoiceOAOrder, (InvoiceOAOrder.template_id == Item.template_id) &
                 (InvoiceOAOrder.flow_id == Item.flow_id))
       .where(Item.template_id.in_(ids), Item.due_at.is_not(None)).group_by(Item.template_id))
-    return {tid: {"waiting": total - files, "attachments": files, "retry": retry}
-            for tid, total, files, retry in rows}
+    result = {tid: {"waiting": total - files, "attachments": files, "retry": retry}
+              for tid, total, files, retry in rows}
+    for tid, first, history, remaining, retry_at in db.execute(
+        select(Item.template_id,
+               func.count().filter(Item.priority == 1, Item.due_at.is_not(None)),
+               func.count().filter(Item.priority > 1),
+               func.count().filter(Item.priority > 1, Item.due_at.is_not(None)),
+               func.min(Item.due_at).filter(Item.attempts > 0))
+        .where(Item.template_id.in_(ids)).group_by(Item.template_id)
+    ):
+        stats = result.setdefault(tid, {"waiting": 0, "attachments": 0, "retry": 0})
+        stats.update(first_pending=first, history_total=history, history_pending=remaining, retry_at=retry_at)
+    return result

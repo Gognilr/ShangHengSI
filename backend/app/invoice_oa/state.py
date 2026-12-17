@@ -175,9 +175,10 @@ def switch_sync(db, body: SyncSwitch, user_id: UUID):
 def _metrics(db, ids, now):
     if not ids:
         return {}, {}
-    totals = {tid: (orders, invoices) for tid, orders, invoices in db.execute(
+    totals = {tid: (orders, invoices, active) for tid, orders, invoices, active in db.execute(
         select(InvoiceOAOrder.template_id, func.count(InvoiceOAOrder.id.distinct()),
-               func.count(InvoiceOrderLink.identity_id.distinct()))
+               func.count(InvoiceOrderLink.identity_id.distinct()),
+               func.count(InvoiceOAOrder.id.distinct()).filter(InvoiceOAOrder.flow_state == 3))
         .outerjoin(InvoiceOrderLink, InvoiceOrderLink.order_id == InvoiceOAOrder.id)
         .where(InvoiceOAOrder.template_id.in_(ids), InvoiceOAOrder.flow_state.is_distinct_from(5))
         .group_by(InvoiceOAOrder.template_id)
@@ -293,7 +294,7 @@ def admin_view(db: Session) -> dict:
     backlog = metrics(db, ids)
     items = []
     for template, conn, state in rows:
-        orders, invoices = totals.get(template.id, (0, 0))
+        orders, invoices, active = totals.get(template.id, (0, 0, 0))
         progress = _cursor(state)
         scan = (state.archive_scan or {}) if state else {}
         unresolved = counts.get(template.id, 0)
@@ -324,6 +325,7 @@ def admin_view(db: Session) -> dict:
             "last_backfill_at": state.last_backfill_at if state else None,
             "archive_progress": {
                 "next_page": scan.get("next"), "read": scan.get("read", 0), "added": scan.get("added", 0),
+                "active": active, "first_pending": 0, "history_total": 0, "history_pending": 0, "retry_at": None,
                 **backlog.get(template.id, {"waiting": 0, "attachments": 0, "retry": 0}),
             },
             "last_tracking_at": state.last_tracking_at if state else None,

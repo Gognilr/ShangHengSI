@@ -43,6 +43,11 @@ export interface SyncTemplate extends Coverage {
     next_page: number | null
     read: number
     added: number
+    active?: number
+    first_pending?: number
+    history_total?: number
+    history_pending?: number
+    retry_at?: string | null
     waiting: number
     attachments: number
     retry: number

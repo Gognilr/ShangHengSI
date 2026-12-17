@@ -268,7 +268,11 @@ def test_archive_burst_resume_overlap_and_backfill(world, monkeypatch, db_sessio
     with db_sessionmaker() as db:
         assert _count(db, InvoiceArchiveItem) == 205
         item = next(t for t in state.admin_view(db)["templates"] if t["template_id"] == str(a))
-        assert item["archive_progress"]["waiting"] == 205
+        progress = item["archive_progress"]
+        assert progress["waiting"] == 205
+        assert progress["first_pending"] + progress["history_pending"] == 205
+        assert progress["history_total"] == progress["history_pending"] > 0
+        assert progress["active"] == 0 and progress["retry_at"] is None
         assert "boundary" not in item["archive_progress"]
     # 第一页已知仍多看一页，随后由独立补扫捕获深页后补记录。
     mock.archive_rows["900"] = "900"

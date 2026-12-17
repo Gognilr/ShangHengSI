@@ -7,6 +7,7 @@ import InvoiceOaAttachmentDrawer from '@/components/invoice/InvoiceOaAttachmentD
 import SettingSection from '@/components/SettingSection.vue'
 import SiBadge from '@/components/ui/SiBadge.vue'
 import SiCardSkeleton from '@/components/ui/SiCardSkeleton.vue'
+import OaParameterHelp from './OaParameterHelp.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
 
 const data = ref<SyncView | null>(null)
@@ -289,29 +290,44 @@ function openAttachments(t: SyncTemplate) {
   drawerOpen.value = true
 }
 
+function manual(reason: SyncIssueReason) {
+  return ['authorization', 'mapping', 'review'].includes(reason)
+}
+
+function enabled(t: SyncTemplate) {
+  return !!(data.value?.live_allowed && t.enabled && !t.paused && t.history_start && !t.archived && !readError.value)
+}
+
+function historyPct(p: NonNullable<SyncTemplate['archive_progress']>) {
+  return p.history_total ? Math.floor(100 * (p.history_total - (p.history_pending ?? 0)) / p.history_total) : 0
+}
+
 function status(t: SyncTemplate) {
   if (readError.value) return '上次记录'
   if (!t.enabled) return '连接或来源未启用'
   if (!t.history_start) return '待设起始日'
   if (!data.value?.live_allowed) return '未开启'
+  if (t.issues?.some(i => manual(i.reason))) return t.paused ? '已暂停 · 请人工检查' : '请人工检查'
   if (t.paused) return '已暂停'
   if (data.value.blocked_reason && !t.tasks?.length) return '请核对配置'
-  if (t.monitored && t.archive_progress?.retry) return '在途记录待重试'
-  if (t.monitored && t.archive_progress?.next_page) return '目录查新未完成'
-  if (t.monitored && (t.archive_progress?.waiting || t.archive_progress?.attachments)) return '在途记录待处理'
+  if (t.unresolved_attachments > 0) return '附件需人工核对'
+  if (t.tasks?.some(j => j.status === 'stale')) return '任务心跳超时'
+  if (t.issues?.length) return '等待自动重试'
+  if (t.monitored && t.archive_progress?.next_page) return '正在扫描目录'
+  if (t.monitored && t.archive_progress?.history_pending) return '历史目录自动核对中'
+  if (t.monitored && t.archive_progress?.retry) return '等待自动重试'
+  if (t.monitored && (t.archive_progress?.waiting || t.archive_progress?.attachments)) return '后台自动处理中'
   if (t.archived) return '历史已归档完成'
   if (t.tasks?.length) return t.tasks.map(task => modes[task.mode] + phases[task.status]).join(' · ')
-  if (t.issues?.length) return '同步受阻 · 等待重试'
-  if (t.unresolved_attachments > 0) return '有附件待核对'
   if (t.covered_to && data.value?.today && t.covered_to >= data.value.today) return '已补齐至今日'
   return t.next_retry_at ? '等待重试' : '同步推进中'
 }
 
 function badgeTone(t: SyncTemplate) {
-  if (t.monitored && t.archive_progress?.retry) return 'warn'
-  if (t.monitored && (t.archive_progress?.next_page || t.archive_progress?.waiting || t.archive_progress?.attachments))
-    return t.paused || !t.enabled || !data.value?.live_allowed ? 'neutral' : 'brand'
-  if (t.issues?.length || t.unresolved_attachments > 0 || t.tasks?.some(j => j.status === 'stale')) return 'warn'
+  if (readError.value) return 'neutral'
+  if (t.issues?.some(i => manual(i.reason)) || t.unresolved_attachments > 0 || t.tasks?.some(j => j.status === 'stale')) return 'warn'
+  if (!enabled(t) && !t.archived) return 'neutral'
+  if (t.issues?.length || (t.monitored && (t.archive_progress?.next_page || t.archive_progress?.waiting || t.archive_progress?.attachments))) return 'brand'
   if (t.archived || (t.covered_to && data.value?.today && t.covered_to >= data.value.today && !t.paused && data.value.live_allowed && t.enabled)) return 'ok'
   if (!readError.value && !t.paused && data.value?.live_allowed && t.enabled) return 'brand'
   return 'neutral'
@@ -432,7 +448,7 @@ function companyProgress(g: CompanyGroup) {
             </div>
             <div v-if="g.summary?.covered_from && g.summary?.covered_to" class="progress-box">
               <div class="progress-meta">
-                <span>公司合并连续覆盖：<strong>{{ g.summary.covered_from }} 至 {{ g.summary.covered_to }}</strong></span>
+                <span><OaParameterHelp label="办结单连续覆盖" hint="进度按公司已连续核对的办结单日期范围计算。达到 100% 后，后台仍会核对预归档目录中的历史事项。"/> <strong>{{ g.summary.covered_from }} 至 {{ g.summary.covered_to }}</strong></span>
                 <strong>{{ companyProgress(g) }}%</strong>
               </div>
               <div class="bar-track" role="progressbar" :aria-valuenow="companyProgress(g)" aria-valuemin="0" aria-valuemax="100">
@@ -495,26 +511,47 @@ function companyProgress(g: CompanyGroup) {
               </div>
             </dl>
 
-            <div v-if="t.monitored && t.archive_progress" class="archive-summary">
-              <strong>在途监控</strong>
-              <span>待核对流程 {{ t.archive_progress.waiting }} 条</span>
-              <span>附件未读完 {{ t.archive_progress.attachments }} 单</span>
-              <SiBadge v-if="t.archive_progress.retry" tone="warn">其中 {{ t.archive_progress.retry }} 条待重试</SiBadge>
-              <el-button v-if="t.archive_progress.retry && !t.paused && t.enabled && data.live_allowed && !t.issues?.length"
-                text size="small" :disabled="!!writing || reading || !!readError" @click="retryNow(t)">立即重试</el-button>
-              <span v-if="t.archive_progress.next_page">待查第 {{ t.archive_progress.next_page }} 页</span>
-              <span class="meta">最近完成目录查新 {{ t.last_archive_at ? formatDateTimeMinute(t.last_archive_at) : '尚未完成' }}</span>
-            </div>
+            <section v-if="t.monitored && t.archive_progress" class="monitor">
+              <div class="archive-summary">
+                <strong><OaParameterHelp label="在途监控" hint="正在审批只统计已确认在途的单据。首页待处理按首次发现的位置统计，可能包含旧单。附件待读取按报销单计，后台会自动续读。"/></strong>
+                <span>正在审批 <b>{{ t.archive_progress.active ?? '—' }}</b> 单</span>
+                <span>首页待处理 <b>{{ t.archive_progress.first_pending ?? '—' }}</b> 条</span>
+                <span>附件待读取 <b>{{ t.archive_progress.attachments }}</b> 单</span>
+                <span class="meta">最近完成查新 {{ t.last_archive_at ? formatDateTimeMinute(t.last_archive_at) : '尚未完成' }}</span>
+              </div>
+              <span v-if="t.archive_progress.next_page" class="meta">目录待查第 {{ t.archive_progress.next_page }} 页，登记总数可能增加。</span>
+              <div v-if="t.archive_progress.history_pending" class="progress-box">
+                <div class="progress-meta">
+                  <strong><OaParameterHelp label="历史目录自动核对" hint="统计首次在第 2 页及以后发现的记录，包括旧模板和已办结流程。进度按已处理数占已登记数计算，和上方办结单的日期覆盖分开统计。核对完成后自动收起。"/></strong>
+                  <span>已处理 {{ (t.archive_progress.history_total ?? 0) - t.archive_progress.history_pending }} / {{ t.archive_progress.history_total }} 条 · {{ historyPct(t.archive_progress) }}%</span>
+                </div>
+                <div class="bar-track" role="progressbar" aria-label="历史目录自动核对进度" :aria-valuenow="historyPct(t.archive_progress)">
+                  <div class="bar-fill" :style="{ width: historyPct(t.archive_progress) + '%' }"></div>
+                </div>
+                <span class="meta">剩余 {{ t.archive_progress.history_pending }} 条，{{ enabled(t) ? '后台分批处理，无需逐条操作。' : '当前未运行，请查看同步状态。' }}</span>
+              </div>
+              <div v-if="t.archive_progress.retry" class="archive-summary">
+                <strong><OaParameterHelp label="自动重试" hint="重试数已包含在首页或历史待处理数中。到达重试时间后系统自动排队。立即重试会提前重试该流程的异常任务，通常无需点击。"/></strong>
+                <span>{{ t.archive_progress.retry }} 条{{ enabled(t) ? '等待系统重试' : '待恢复后重试' }}</span>
+                <span v-if="enabled(t) && t.archive_progress.retry_at" class="meta">最早重试 {{ formatDateTimeMinute(t.archive_progress.retry_at) }}</span>
+                <el-button v-if="enabled(t) && !t.issues?.length" text size="small"
+                  :disabled="!!writing || reading || !!editing || !!readError" @click="retryNow(t)">立即重试</el-button>
+              </div>
+            </section>
 
-            <!-- 故障提醒：说清原因 + 立即重试 -->
-            <SiNotice v-for="issue in t.issues" :key="issue.mode" type="error"
-              :title="`${modes[issue.mode]}受阻${issue.attempts && issue.attempts > 1 ? `（已尝试 ${issue.attempts} 次）` : ''}`"
-              :description="`${issueLabels[issue.reason]}${t.next_retry_at ? `。下次自动重试：${formatDateTimeMinute(t.next_retry_at)}` : ''}`">
-              <template v-if="issue.reason !== 'authorization' && !t.paused && data.live_allowed && t.enabled" #actions>
-                <el-button type="primary" size="small" :loading="writing === t.template_id"
-                  :disabled="!!writing || !!editing || !!readError" @click="retryNow(t)">立即重试</el-button>
-              </template>
-            </SiNotice>
+            <template v-for="human in [false, true]" :key="String(human)">
+              <strong v-if="human && (t.unresolved_attachments > 0 || t.issues?.some(i => manual(i.reason)))" class="manual-title">
+                <OaParameterHelp label="需要人工处理" hint="请核实未识别或部分识别的附件、流程归属、字段映射或连接授权。按提示处理后再检查覆盖范围。历史目录排队和临时重试无需逐条处理。"/>
+              </strong>
+              <SiNotice v-for="issue in (t.issues ?? []).filter(i => manual(i.reason) === human)" :key="issue.mode" :type="manual(issue.reason) ? 'warning' : 'info'"
+                :title="modes[issue.mode] + (manual(issue.reason) ? '需核对' : enabled(t) ? '等待自动重试' : '待恢复')"
+                :description="issueLabels[issue.reason] + (!human && enabled(t) && t.next_retry_at ? '。流程最早重试时间为 ' + formatDateTimeMinute(t.next_retry_at) : '')">
+                <template v-if="issue.reason !== 'authorization' && !t.paused && data.live_allowed && t.enabled" #actions>
+                  <el-button type="primary" size="small" :loading="writing === t.template_id"
+                    :disabled="!!writing || !!editing || !!readError" @click="retryNow(t)">立即重试</el-button>
+                </template>
+              </SiNotice>
+            </template>
 
             <!-- 待核对附件缺口提醒 -->
             <SiNotice v-if="t.unresolved_attachments > 0" type="warning"
@@ -645,6 +682,11 @@ function companyProgress(g: CompanyGroup) {
 .metrics dd { margin: 4px 0 0; font: var(--si-font-body); color: var(--si-ink-1); overflow-wrap: anywhere; }
 @container (max-width: 780px) { .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @container (max-width: 460px) { .metrics { grid-template-columns: 1fr; } }
+.manual-title { display: inline-flex; align-items: center; }
+.monitor { display: grid; gap: 12px; border-top: 1px solid var(--si-hair); padding-top: 12px; font-variant-numeric: tabular-nums; }
+.monitor strong { display: inline-flex; align-items: center; }
+.monitor .progress-box { padding: 10px 12px; background: var(--si-card-2); border-radius: var(--si-radius-control); }
+.monitor .bar-track { height: 5px; }
 .archive-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; font: var(--si-font-body); }
 .scan-detail { padding: 10px 12px; border-radius: var(--si-radius-control); background: var(--si-card-2); display: grid; gap: 4px; }
 .policy-form { padding: 12px; border-radius: var(--si-radius-control); background: var(--si-card-2); border: 1px solid var(--si-hair); }

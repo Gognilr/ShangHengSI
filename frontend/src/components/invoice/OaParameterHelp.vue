@@ -1,5 +1,5 @@
 <script setup lang="ts">
-defineProps<{ label: string }>()
+defineProps<{ label: string; hint?: string }>()
 const descriptions: Record<string, string> = {
   '服务器名称': '给这台 OA 起一个容易区分的名称。多台服务器时，按此名称选择报销流程所属的服务器。',
   'OA 基础地址': '填商衡服务器能访问的 OA 入口地址，包含协议、主机、端口和 /seeyon。去掉后面的页面路径和查询参数。使用 HTTP 需单独确认内网传输。',
@@ -30,9 +30,9 @@ const descriptions: Record<string, string> = {
 
 <template>
   <span>{{ label }}</span>
-  <el-popover trigger="click" placement="top-start" :width="320" :title="label" :content="descriptions[label]">
+  <el-popover trigger="click" placement="top-start" :width="320" :title="label" :content="hint || descriptions[label]">
     <template #reference>
-      <button type="button" class="help" :aria-label="label + '填写说明'" @click.stop.prevent>?</button>
+      <button type="button" class="help" :aria-label="label + (hint ? '说明' : '填写说明')" @click.stop.prevent>?</button>
     </template>
   </el-popover>
 </template>
