@@ -18,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import DocNode, RedactionItem, ReviewRun, TaskFile
+from app.laws.citations import bind_refs, merge_evidence, verify_findings
 from app.llm.gateway import call_model
 from app.parsing.model import with_clause_no
 from app.redaction.quotes import QuoteTable, summary_text
@@ -107,6 +108,8 @@ class FindingView:
     law_refs: list[dict] = field(default_factory=list)
     law_unverified: bool = False
     source: str = 'model'
+    law_verification: dict | None = None
+    ref_bindings: dict[str, int | None] = field(default_factory=dict, repr=False)  # 仅当前包，不落库
 
 
 @dataclass
@@ -274,8 +277,7 @@ def _merge_duplicates(findings: list[FindingView]) -> list[FindingView]:
             continue
         same.req_ids += [r for r in f.req_ids if r not in same.req_ids]
         same.locs += [loc for loc in f.locs if loc not in same.locs]
-        same.law_refs += [r for r in f.law_refs if r not in same.law_refs]
-        same.law_unverified = same.law_unverified or f.law_unverified
+        merge_evidence(same, f)
         if f.source=='template':same.source='template'
         if _SEVERITY_RANK[f.severity] > _SEVERITY_RANK[same.severity]:
             same.severity = f.severity
@@ -306,15 +308,14 @@ def _merge_cross_group(findings: list[FindingView], requirements) -> list[Findin
             out[i], f, same = f, same, f
         same.req_ids += [r for r in f.req_ids if r not in same.req_ids]
         same.locs += [loc for loc in f.locs if loc not in same.locs]
-        same.law_refs += [r for r in f.law_refs if r not in same.law_refs]
-        same.law_unverified = same.law_unverified or f.law_unverified
+        merge_evidence(same, f)
         if _SEVERITY_RANK[f.severity] > _SEVERITY_RANK[same.severity]:
             same.severity = f.severity
     return out
 
 
 def validate_output(raw: str, ctx: ReviewContext, nodes: dict[str, DocNodeView],
-                    chunk: Chunk | None = None) -> ValidatedReview:
+                    chunk: Chunk | None = None, *, defer_merge=False) -> ValidatedReview:
     """按 11.4 校验并整理模型输出。nodes 为本任务的正文节点（loc → 视图，含报价明细表汇总行）。
 
     chunk 不为 None 时，第 3 条只保留本段内的位置编号。
@@ -375,15 +376,14 @@ def validate_output(raw: str, ctx: ReviewContext, nodes: dict[str, DocNodeView],
             quote_original=original,
             problem=f.problem, impact=f.impact, suggestion=f.suggestion, suggested_text=f.suggested_text,
             basis=f.basis,
-            law_refs=[{k:r[k] for k in ('title','article_no','text')} for r in ctx.law_refs
-                      if r['ref'] in f.law_refs],
             source='template' if f.source=='范本对照' else 'model',
         ))
+        bind_refs(findings[-1], f.law_refs, ctx.law_refs)
     sanctions = out.sanctions
     return ValidatedReview(
         doc_summary=out.doc_summary,
         requirement_results=results,
-        findings=_merge_duplicates(findings),  # 第 7 条
+        findings=findings if defer_merge else _merge_duplicates(findings),  # 第 7 条
         sanctions_level=map_sanctions(sanctions.level) if sanctions else None,
         sanctions_reasons=list(sanctions.reasons) if sanctions else [],
         prior=prior,
@@ -593,6 +593,14 @@ def review_once(db: Session, ctx: ReviewContext, *, run: ReviewRun, user_id: uui
     tokens_in = tokens_out = 0
     call_ids: list[int] = []
     stream = None
+
+    def checked_review(raw):
+        # 单段内也可能有多条相似意见。先核对，再合并，否则保留下来的文字会覆盖另一条矛盾证据。
+        review = validate_output(raw, ctx, nodes, chunk, defer_merge=True)
+        verify_findings(db, review.findings)
+        review.findings = _merge_duplicates(review.findings)
+        return review
+
     def reset_stream():
         nonlocal stream
         if on_reset is not None:
@@ -602,12 +610,11 @@ def review_once(db: Session, ctx: ReviewContext, *, run: ReviewRun, user_id: uui
     def emit_finding(item):
         try:
             raw = json.dumps({"requirement_results": [], "findings": [item]}, ensure_ascii=False)
-            finding = validate_output(raw, ctx, nodes, chunk).findings[0]
-        except (OutputError, IndexError):
+            review = checked_review(raw)
+        except OutputError:
             return
-        from app.laws.retrieve import verify_findings
-        verify_findings(db, [finding])
-        on_finding(finding)
+        if review.findings:
+            on_finding(review.findings[0])
 
     def feed_stream(piece):
         if stream is not None:
@@ -622,9 +629,7 @@ def review_once(db: Session, ctx: ReviewContext, *, run: ReviewRun, user_id: uui
         tokens_out += result.tokens_out
         call_ids.append(result.llm_call_id)
         try:
-            review = validate_output(result.content, ctx, nodes, chunk)
-            from app.laws.retrieve import verify_findings
-            verify_findings(db,review.findings)
+            review = checked_review(result.content)
         except OutputError as exc:
             if attempt == 1:
                 exc.tokens_in, exc.tokens_out, exc.llm_call_ids = tokens_in, tokens_out, call_ids

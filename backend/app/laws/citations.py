@@ -494,3 +494,70 @@ def verify_findings(db, findings):
     now = utcnow()
     for finding, fields in parsed:
         _check(finding, fields, catalog, now)
+
+
+def merge_evidence(target, other) -> None:
+    """包内 LAW1 不跨包复用；沿用的证据保留各自的时间。只建新列表，不改历史行的 JSON。"""
+    refs = list(target.law_refs or [])
+    remap = [_add_snapshot(refs, r) for r in other.law_refs or []]
+    target.law_refs = refs
+    target.law_unverified = target.law_unverified or other.law_unverified
+    first, second = target.law_verification, other.law_verification
+    if not first and not second:
+        return
+    merged = dict(first or second, items=[], local_refs=[], sources=[])
+    if not first or not second or first.get('legacy') or second.get('legacy'):
+        merged['legacy'] = True
+    for origin, evidence in ((target, first), (other, second)):
+        if not evidence:
+            continue
+        merged['sources'] = sorted(set(merged['sources']) | set(evidence['sources']))
+        local = [_add_snapshot(merged['local_refs'], r) for r in evidence['local_refs']]
+        for previous in evidence['items']:
+            item = dict(previous)
+            if origin is other:
+                if 'snapshot_index' in item:
+                    item['snapshot_index'] = remap[item['snapshot_index']]
+                field = item['field']
+                if field in FIELDS and getattr(target, field) != getattr(other, field):
+                    item['detached'] = True  # 主意见没有这段文字，不能拿主意见的同序号引文张冠李戴。
+            if 'local_index' in item:
+                item['local_index'] = local[item['local_index']]
+            when = item.get('checked_at', evidence['checked_at'])
+            if when != merged['checked_at']:
+                item['checked_at'] = when
+            if item not in merged['items']:
+                merged['items'].append(item)
+    target.law_verification = merged
+
+
+def present(finding, restored: dict, can_read: bool) -> dict | None:
+    """只读保存的事实。引语由已有授权字段即时提取；还原或合并使对应关系不可靠时只显示字段。"""
+    evidence = finding.law_verification
+    if not evidence:
+        return None
+    output = dict(evidence, items=[], local_refs=evidence['local_refs'] if can_read else [])
+    by_field = {}
+    for previous in evidence['items']:
+        item = dict(previous)
+        output['items'].append(item)
+        if not can_read and 'local_index' in item:
+            item.pop('local_index')
+            for key in ('law_id', 'seq', 'article_id', 'fingerprint'):
+                item.pop(key, None)
+        field = item['field']
+        if field not in FIELDS or item.get('detached') or not restored.get(field):
+            continue
+        if field not in by_field:
+            # 还原前后分别匹配，不拿模型偏移切割已经还原的意见。
+            by_field[field] = citations(getattr(finding, field) or ''), citations(restored[field])
+        original, shown = by_field[field]
+        i = item['ordinal'] - 1
+        if i < 0 or i >= len(original) or len(original) != len(shown) or original[i] != shown[i]:
+            continue
+        if shown[i].token:
+            item['label'] = shown[i].token
+        index = item.get('quote_index')
+        if index is not None and 0 <= index < len(shown[i].quotes):
+            item['opinion_quote'] = shown[i].quotes[index]
+    return output

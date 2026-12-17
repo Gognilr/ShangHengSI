@@ -36,6 +36,7 @@ from app.db.models import (
     TaskFile,
     User,
 )
+from app.laws.citations import present as present_law_check
 from app.models_api import select_model
 from app.llm.gateway import describe_reasons
 from app.llm import gateway, usage
@@ -128,6 +129,7 @@ class FindingOut(BaseModel):
     basis: str | None
     law_refs: list[dict] = []
     law_unverified: bool = False
+    law_verification: dict | None = None
     source: str = 'model'
     handling_status: str
     handling_note: str | None
@@ -655,6 +657,7 @@ class _View:
         self.dates = load_date_pairs(db, task_id)
         self.locals = {}
         self.shared_findings = None
+        self.can_read_laws = None
         # invented：模型写出的、合乎代号文法但对照表里没有的代号（V36-R-04，单列以便比较各模型改写代号的程度）
         self.restore_stats = dict(restored=0, marked=0, invented=0)
         self.file_names = dict(db.execute(select(TaskFile.seq, TaskFile.original_name)
@@ -739,6 +742,11 @@ class _View:
                    for key in ('title', 'problem', 'impact', 'suggestion', 'suggested_text', 'basis', 'discussed_text')}
         marks = {key: list(value.marks) for key, value in checked.items() if value.marks}
         values = {key: value.text if getattr(f, key) is not None else None for key, value in checked.items()}
+        if (f.law_verification or {}).get('local_refs') and self.can_read_laws is None:
+            # 调用入口已限制为任务本人；补查正文仍须独立的实时查阅权限，不能从维护或导出权限推导。
+            from app.security.permissions import user_permissions
+            owner = self.db.scalar(select(Task.owner_id).where(Task.id == self.task_id))
+            self.can_read_laws = bool(owner) and 'content.laws' in user_permissions(self.db, owner)
         return FindingOut(
             id=f.id, seq=f.seq, category=f.category, severity=f.severity,
             req_ids=[str(x) for x in (f.req_ids or [])], locs=locs,
@@ -748,6 +756,7 @@ class _View:
             handling_status=f.handling_status, handling_note=f.handling_note, shared=f.id in self.shared_findings,
             discussed_at=f.discussed_at, discussed_message_id=f.discussed_message_id if f.discussed_text else None, use_discussed=bool(f.use_discussed and f.discussed_text),
             law_refs=f.law_refs, law_unverified=f.law_unverified,
+            law_verification=present_law_check(f, values, bool(self.can_read_laws)),
             source=f.source, carry=f.carry, carry_note=self.text(f.carry_note),
         )
 

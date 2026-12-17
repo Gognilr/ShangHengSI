@@ -99,3 +99,51 @@ def test_05_06_versions_and_actual_articles(db_sessionmaker):
         assert out[6]['article_match'] == 'ambiguous'
         assert out[7]['quote_match'] == 'equal' and out[7]['status_at_check'] == 'amended'
         assert out[7]['published_on'] == DAY.isoformat()
+
+
+def test_07_09_11_refs_are_bound_per_chunk_and_frozen(db_sessionmaker):
+    from sqlalchemy import select
+    from app.laws.citations import merge_evidence, present, snapshot
+    from app.review.validate import DocNodeView, validate_output
+    from tests.test_law_refs import ctx
+
+    with db_sessionmaker() as db:
+        first, second = add_law(db), add_law(db, '虚构手续办法')
+        def check(law, name, codes, excerpt):
+            article = db.scalar(select(LawArticle).where(LawArticle.law_id == law.id))
+            context = ctx()
+            context.law_refs = [dict(snapshot(law, article), ref='LAW1')]
+            raw = dict(title='交付手续', problem='资料有待复核', severity='低', category='商务',
+                       basis=f'《{name}》第十二条：“{TEXT}”', locs=['F1-P1'], quote=excerpt, law_refs=codes,
+                       law_verification={'schema': 1, 'items': []}, law_id=-1)
+            result = validate_output(json.dumps(dict(requirement_results=[], findings=[raw])), context,
+                                     {'F1-P1': DocNodeView('F1-P1', '约定交货', '约定交货')})
+            verify_findings(db, result.findings)
+            return result.findings[0]
+
+        a = check(first, TITLE, ['LAW1', 'LAW99', {'text': '伪造证据'}], '约定交货')
+        b = check(second, second.title, ['LAW1'], '原文没有')
+        assert a.cite_status == 'verified' and a.law_unverified
+        assert b.cite_status == 'unverified' and not b.law_unverified
+        assert len(a.law_refs) == 1 and a.law_refs[0]['law_id'] == first.id
+        assert '伪造证据' not in json.dumps(a.law_verification, ensure_ascii=False)
+        assert any(i.get('ref') == 'LAW99' and i['origin'] == 'unbound' for i in items(a))
+        merge_evidence(a, b)
+        assert [r['title'] for r in a.law_refs] == [TITLE, second.title]
+        assert items(a)[-1]['snapshot_index'] == 1 and items(a)[-1]['detached']
+        assert 'opinion_quote' not in present(a, {'basis': a.basis}, True)['items'][-1]
+        conflict = check(first, second.title, ['LAW1'], '约定交货')
+        assert 'source_conflict' in items(conflict)[0]['flags']
+        assert items(conflict)[0]['origin'] == 'local_lookup' and len(conflict.law_refs) == 1
+        assert not present(conflict, {'basis': conflict.basis}, False)['local_refs']
+        assert present(conflict, {'basis': conflict.basis}, True)['local_refs'][0]['title'] == second.title
+        original = b.law_verification['checked_at']
+        article = db.get(LawArticle, b.law_refs[0]['article_id'])
+        article.text = '同版替换后的文字。'
+        db.flush()
+        assert 'library_changed' not in items(b)[0]['flags']
+        assert b.law_verification['checked_at'] == original
+        # 同一分块的候选已送达后换库，仍应比对当时发送的原文并警示变化。
+        verify_findings(db, [b])
+        assert items(b)[0]['quote_match'] == 'equal' and 'library_changed' in items(b)[0]['flags']
+        assert b.law_refs[0]['text'] == TEXT and b.law_unverified

@@ -42,7 +42,16 @@ class FindingOut(_Model):
     law_refs: list[str] = []
     source: str | None = None
 
-    @field_validator("req_ids", "locs", "law_refs", mode="before")
+    @field_validator("law_refs", mode="before")
+    @classmethod
+    def _refs(cls, value):
+        # 单个错号或模型自报的“快照”只触发来源待核，不得令整段重试或接受附带字段。
+        values = _as_list(value)
+        if not isinstance(values, list):
+            values = [values]
+        return [v if isinstance(v, str) else '' for v in values]
+
+    @field_validator("req_ids", "locs", mode="before")
     @classmethod
     def _lists(cls, value):
         return _as_list(value)

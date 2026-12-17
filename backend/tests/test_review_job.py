@@ -51,6 +51,7 @@ def test_t45_review_refs_snapshot_and_dropped(db_sessionmaker,owner,ready_task,l
     with db_sessionmaker() as db:
         f=db.scalar(select(Finding).where(Finding.run_id==run.id))
         assert f.law_refs==[dict(title='示例供货法',article_no='第三条',text='应依约交付。')]
+        assert f.law_unverified and any(i.get('ref') == 'LAW99' for i in f.law_verification['items'])
         assert db.get(ReviewRun,run.id).coverage['law_refs']==dict(enabled=True,sent=1,dropped=1,chars=len('《示例供货法》第三条：应依约交付。'))
         assert service.run_detail(db,db.get(ReviewRun,run.id)).findings[0].law_refs==f.law_refs
 
@@ -954,6 +955,8 @@ def test_streamed_finding_is_readonly_then_replaced_by_final(db_sessionmaker, ow
                 assert current.status == 'running' and temp.seq < 0
                 detail = service.run_detail(db, current)
                 assert len(detail.findings) == 1 and detail.findings[0].id != temp.id
+                assert temp.law_verification['items'][0]['version_match'] == 'not_recorded'
+                assert detail.findings[0].law_unverified
                 with pytest.raises(AppError) as exc:
                     service.update_finding(db, temp, owner, service.FindingPatch(handling_status='adopted'))
                 assert exc.value.status == 409
@@ -964,6 +967,7 @@ def test_streamed_finding_is_readonly_then_replaced_by_final(db_sessionmaker, ow
     def handler(request):
         _, payload = build_reply(json.loads(request.content))
         output = json.loads(payload['choices'][0]['message']['content'])
+        output['findings'][0]['basis'] = '《虚构未收录法》第十二条'
         return httpx.Response(200, headers={'content-type': 'text/event-stream'}, stream=Stream(output))
     llm(handler=handler)
     run_job(db_sessionmaker, run.id)
@@ -972,6 +976,7 @@ def test_streamed_finding_is_readonly_then_replaced_by_final(db_sessionmaker, ow
         result = list(db.scalars(select(Finding).where(Finding.run_id == run.id)))
         assert current.status == 'completed' and len(result) == 1
         assert seen and result[0].seq == 1 and result[0].id != seen[0]
+        assert result[0].law_verification['items'][0]['version_match'] == 'not_recorded'
 
 
 def test_format_retry_removes_previous_streamed_findings(db_sessionmaker, owner, ready_task, llm):
@@ -990,6 +995,7 @@ def test_format_retry_removes_previous_streamed_findings(db_sessionmaker, owner,
             with db_sessionmaker() as db:
                 row = db.scalar(select(Finding).where(Finding.run_id == run.id))
                 assert row and row.seq < 0
+                assert bool(row.law_verification['items']) == (self.attempt == 1)
                 attempts.append(row.id)
             yield b'data: [DONE]\n\n'
     calls = []
@@ -997,6 +1003,7 @@ def test_format_retry_removes_previous_streamed_findings(db_sessionmaker, owner,
         _, payload = build_reply(json.loads(request.content))
         output = json.loads(payload['choices'][0]['message']['content'])
         calls.append(1)
+        output['findings'][0]['basis'] = '《虚构未收录法》第十二条' if len(calls) == 1 else '通行商业惯例'
         return httpx.Response(200, headers={'content-type': 'text/event-stream'}, stream=Stream(output, len(calls)))
     llm(handler=handler)
     run_job(db_sessionmaker, run.id)
@@ -1004,4 +1011,5 @@ def test_format_retry_removes_previous_streamed_findings(db_sessionmaker, owner,
         rows = list(db.scalars(select(Finding).where(Finding.run_id == run.id)))
         assert len(attempts) == 2 and attempts[0] != attempts[1]
         assert len(rows) == 1 and rows[0].seq == 1 and rows[0].id not in attempts
+        assert rows[0].law_verification['items'] == [] and not rows[0].law_unverified
         assert db.get(ReviewRun, run.id).status == 'completed'
