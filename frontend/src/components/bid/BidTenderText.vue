@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { Plus } from '@lucide/vue'
 import { ApiError } from '@/api/http'
 import { bidApi, type BidLoc, type BidTender } from '@/api/bid'
@@ -14,13 +14,25 @@ const emit = defineEmits<{ add: [loc: BidLoc, text: string] }>()
 const data = ref<BidTender>(), error = ref(''), loading = ref(false)
 const body = ref<HTMLElement>(), picked = ref<{ loc: BidLoc; text: string; top: number } | null>(null)
 
-async function load() {
-  loading.value = true; error.value = ''
-  try { data.value = await bidApi.tender(props.projectId, props.view) }
-  catch (e) { error.value = e instanceof ApiError ? e.message : '招标文件读取失败' }
-  finally { loading.value = false }
-}
-watch(() => [props.projectId, props.view, props.reloadKey], () => { picked.value = null; void load() }, { immediate: true })
+watch(() => [props.projectId, props.view, props.reloadKey], async (_, __, onCleanup) => {
+  let active = true
+  onCleanup(() => { active = false })
+  picked.value = null
+  data.value = undefined
+  loading.value = true
+  error.value = ''
+  try {
+    const result = await bidApi.tender(props.projectId, props.view)
+    if (active) data.value = result
+  } catch (e) {
+    if (active) error.value = e instanceof ApiError ? e.message : '招标文件读取失败'
+  } finally { if (active) loading.value = false }
+}, { immediate: true })
+const target = computed(() => {
+  const loc = props.focus
+  if (!loc || props.view !== 'original') return
+  return data.value?.nodes.find(node => node.loc === loc.loc && node.file_id === loc.file_id)
+})
 
 interface Seg { text: string; cls: string }
 const marksByLoc = computed(() => {
@@ -28,7 +40,7 @@ const marksByLoc = computed(() => {
   const push = (loc: string, start: number, end: number, cls: string) => { if (!map.has(loc)) map.set(loc, []); map.get(loc)!.push({ start, end, cls }) }
   for (const m of data.value?.markers ?? []) push(m.loc, m.start, m.end, m.kind)
   for (const c of props.covered) push(c.loc, c.start, c.end, 'covered')
-  if (props.focus) push(props.focus.loc, props.focus.start, props.focus.end, 'focus')
+  if (props.focus && target.value) push(props.focus.loc, props.focus.start, props.focus.end, 'focus')
   return map
 })
 // 按边界切分，每段带上覆盖它的全部类别
@@ -63,11 +75,13 @@ const groups = computed(() => {
   return out
 })
 
-watch(() => props.focus, async loc => {
-  if (!loc) return
-  await nextTick()
-  body.value?.querySelector<HTMLElement>(`[data-loc="${CSS.escape(loc.loc)}"]`)?.scrollIntoView({ block: 'center', behavior: 'smooth' })
-})
+// 首次定位时画布是在点击之后才挂载，需等当前原文请求返回再定位。
+watch(() => [target.value, props.focus], () => {
+  const node = target.value, canvas = body.value
+  if (!node || !canvas) return
+  const match = canvas.querySelector<HTMLElement>(`[data-loc="${CSS.escape(node.loc)}"][data-file="${CSS.escape(node.file_id)}"]`)
+  if (match) canvas.scrollTop += match.getBoundingClientRect().top - canvas.getBoundingClientRect().top - canvas.clientHeight / 3
+}, { flush: 'post' })
 
 function onSelect() {
   picked.value = null
@@ -93,6 +107,7 @@ function add() { if (picked.value) { emit('add', picked.value.loc, picked.value.
     <p v-if="loading && !data" class="hint" role="status">正在读取招标文件…</p>
     <p v-else-if="error" class="hint" role="alert">{{ error }}</p>
     <p v-else-if="!data?.nodes.length" class="hint">{{ view === 'ai' ? '招标文件尚未在本机脱敏' : '招标文件解析后在这里显示原文' }}</p>
+    <p v-if="focus && data && view === 'original' && !target" class="unlocated" role="status">未能在当前招标文件中定位此条款，请核对文件版本或手动查阅原件。</p>
     <template v-for="g in groups" :key="g.fileId">
       <h3 class="file">{{ g.name }}</h3>
       <div v-for="b in g.blocks" :key="b.key" :class="b.row ? 'row' : 'block'">
@@ -105,6 +120,7 @@ function add() { if (picked.value) { emit('add', picked.value.loc, picked.value.
 
 <style scoped>
 .canvas { position: relative; height: 100%; overflow: auto; padding: 4px 20px 24px 0; font: var(--si-font-body); color: var(--si-text-reading); }
+.unlocated { padding: 6px; background: var(--si-warn-soft); color: var(--si-warn-ink); font: var(--si-font-meta); }
 .file { position: sticky; top: 0; z-index: 1; margin: 0 0 8px; padding: 8px 0; background: var(--si-bg-canvas); font: var(--si-font-label); color: var(--si-ink-3); border-bottom: 1px solid var(--si-hair); }
 .node { margin: 0 0 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .node.heading { margin-top: 18px; font-weight: 600; color: var(--si-ink-1); }

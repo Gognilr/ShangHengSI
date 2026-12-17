@@ -55,6 +55,9 @@ function drop(event: DragEvent) { over.value = false; emit('drop', event) }
 /* 抽屉里（V35-F-05）：不再套一层卡片 */
 .bidder.flat { padding: 0; }
 .bidder.flat .name { white-space: normal; overflow-wrap: anywhere; }
+.bidder.flat .head { flex-wrap: wrap; gap: 6px 8px; }
+.bidder.flat .name { flex: 1 1 120px; }
+.bidder.flat .count { margin-inline-start: 0; }
 .bidder.over { border-color: var(--si-brand); background: var(--si-blue-tint); }
 .head { display: flex; align-items: center; gap: 10px; min-height: 32px; }
 .code { flex: none; width: 28px; height: 28px; display: grid; place-items: center; border-radius: 50%; background: var(--si-surface-2); font: var(--si-font-code); color: var(--si-ink-2); }

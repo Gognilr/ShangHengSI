@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import SiNotice from '@/components/ui/SiNotice.vue'
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Check, Pencil, Plus, RotateCcw, Sparkles, Trash2 } from '@lucide/vue'
+import { Check, ChevronDown, FileSearch, FolderOpen, Plus, RotateCcw, Sparkles } from '@lucide/vue'
 import { ApiError } from '@/api/http'
 import { sharedContentApi } from '@/api/sharedContent'
 import {
   bidApi, bidGroupLabel, bidMethodLabel, bidParamLabel, bidSourceLabel,
   type BidGroup, type BidLoc, type BidMethod, type BidParam, type BidRequirement, type BidRequirements,
 } from '@/api/bid'
+import RowMore from '@/components/RowMore.vue'
 import SiSegmented from '@/components/ui/SiSegmented.vue'
 import BidStatus from './BidStatus.vue'
 import BidSentDrawer from './BidSentDrawer.vue'
@@ -16,15 +17,20 @@ import BidTenderText from './BidTenderText.vue'
 import BidInvitees from './BidInvitees.vue'
 
 /** 招标文件与条款抽屉（V35-F-05）：受邀单位、条款清单与完整性计数（V35-E-01：关键参数撤下，★ / 否决条款上带比对参数）。快捷键：J / K 上下、X 停用、E 改文字。 */
-const props = defineProps<{ projectId: string; policy: 'ai' | 'local_only'; disabled: boolean; confirmBlock: string; tenderKey: string }>()
+const props = defineProps<{
+  projectId: string; policy: 'ai' | 'local_only'; disabled: boolean; confirmBlock: string; tenderKey: string
+  tenderCount: number; tenderLimit: number; tenderPending: number
+}>()
 const emit = defineEmits<{ changed: []; confirmed: [] }>()
 
 const data = ref<BidRequirements>(), error = ref(''), saving = ref(false), reading = ref(true)
 const sharing = ref<string | null>(null)
 const paramEdit = ref<string | null>(null), paramDraft = ref<BidParam>({})
 const view = ref<'original' | 'ai'>('original'), focus = ref<BidLoc | null>(null)
+const sourceOpen = ref(false), sourcePanel = ref<HTMLElement>()
+const sourceTrigger = ref<HTMLButtonElement>()
 const current = ref<string | null>(null), editing = ref<string | null>(null), draft = ref('')
-const sentOpen = ref(false)
+const sentOpen = ref(false), assistPanel = ref<HTMLElement>()
 const adding = ref<{ group: BidGroup; text: string; method: BidMethod; locs: BidLoc[] } | null>(null)
 const showMissing = ref<'star' | 'veto' | null>(null)
 let timer: ReturnType<typeof setTimeout> | undefined, generation = 0
@@ -36,6 +42,13 @@ const covered = computed(() => (data.value?.items ?? []).filter(i => i.enabled).
 const extracting = computed(() => data.value?.extract_state === 'redacting' || data.value?.extract_state === 'extracting')
 const locked = computed(() => props.disabled || saving.value || extracting.value)
 const canConfirm = computed(() => !locked.value && !reading.value && !props.confirmBlock && !!data.value?.extracted)
+const confirmHint = computed(() => props.confirmBlock || (reading.value ? '正在读取条款清单…'
+  : !data.value?.extracted ? '请先生成条款清单。' : saving.value ? '正在保存，请稍候。'
+  : extracting.value ? '模型补充未结束，请稍候。' : props.disabled ? '当前不能确认清单。' : ''))
+const missingCount = computed(() => (['star', 'veto'] as const).reduce((count, type) => {
+  const row = data.value?.counts[type]
+  return count + (row ? Math.max(0, row.total - row.covered) : 0)
+}, 0))
 const viewOptions: { label: string; value: 'original' | 'ai' }[] = [{ label: '原文', value: 'original' }, { label: 'AI 视野', value: 'ai' }]
 function accept(d: BidRequirements) {
   data.value = d
@@ -141,7 +154,30 @@ async function confirmList() {
   if (await act(() => bidApi.confirm(props.projectId))) emit('confirmed')
 }
 
-function locate(item: BidRequirement) { current.value = item.id; focus.value = item.locs[0] ?? null }
+function locate(item: BidRequirement) {
+  current.value = item.id
+  if (sourceOpen.value && view.value === 'original') focus.value = item.locs[0] ? { ...item.locs[0] } : null
+}
+async function openSource(loc: BidLoc | null = null, event?: Event, tab: 'original' | 'ai' = 'original') {
+  if (event?.currentTarget instanceof HTMLButtonElement) sourceTrigger.value = event.currentTarget
+  view.value = tab
+  focus.value = loc ? { ...loc } : null
+  sourceOpen.value = true
+  await nextTick()
+  sourcePanel.value?.focus({ preventScroll: true })
+  sourcePanel.value?.scrollIntoView({ block: 'nearest' })
+}
+function closeSource() {
+  sourceOpen.value = false
+  focus.value = null
+  if (view.value === 'ai') view.value = 'original'
+  if (sourceTrigger.value?.isConnected) sourceTrigger.value.focus()
+}
+function showClauseSource(item: BidRequirement, event: Event) {
+  current.value = item.id
+  if (item.locs[0]) void openSource(item.locs[0], event)
+}
+function pickCanvas(next: 'original' | 'ai') { if (next === 'ai') focus.value = null; view.value = next }
 function onKey(event: KeyboardEvent) {
   if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing || editing.value || adding.value
     || (event.target as HTMLElement | null)?.closest('input, textarea, .el-select, [contenteditable="true"]')) return
@@ -176,71 +212,65 @@ const notEnough = computed(() => {
 
 <template>
   <div class="reqs" @keydown="onKey">
-    <SiNotice v-if="error" class="alert" :title="error" type="error" @close="error = ''" />
-    <template v-if="data">
-      <section class="params">
-        <BidInvitees :items="data.invitees" :edited="data.invitees_edited" :disabled="locked" @save="saveInvitees" @locate="(l: BidLoc) => { focus = l }" />
-      </section>
-
-      <!-- 条款清单：左原文，右清单 -->
-      <div class="section-head list-head">
-        <h2 class="si-overline">条款清单（★、否决、必须 / 不得） <span class="num">{{ data.items.filter(i => i.enabled).length }} / {{ data.items.length }}</span></h2>
-        <div class="list-tools">
-          <SiSegmented v-if="data.extract_state === 'awaiting'" v-model="view" :options="viewOptions" size="small" ariaLabel="画布视图" />
-          <el-button size="small" text :disabled="locked" @click="reextract"><RotateCcw :size="14" :stroke-width="1.75" />重新抽取</el-button>
-          <el-button size="small" :disabled="locked" @click="startAdd()"><Plus :size="14" :stroke-width="1.75" />添加条款</el-button>
+    <div class="scroll-shell">
+      <SiNotice v-if="error" class="alert" :title="error" type="error" @close="error = ''" />
+      <SiNotice v-if="confirmBlock" class="alert" :title="confirmBlock" type="warning" />
+      <template v-if="data">
+        <div v-if="data.extract_state === 'awaiting' || data.extract_state === 'failed' || extracting" class="assist-alert">
+          <span>{{ data.extract_state === 'awaiting' ? '模型补充待确认发送' : data.extract_state === 'failed' ? '模型补充未完成' : '模型补充处理中' }}</span>
+          <el-button link type="primary" @click="assistPanel?.focus()">查看模型补充</el-button>
         </div>
-      </div>
-      <p v-if="data.tender_changed" class="notice">招标文件有变化（加入或移除了文件）。需要时点“重新抽取”，手工加入的条款会保留。</p>
-
-      <div class="split">
-        <BidTenderText class="left" :project-id="projectId" :view="view" :reload-key="`${tenderKey}:${data.extract_state}`" :focus="focus" :covered="covered" @add="(loc, text) => startAdd(loc, text)" />
-        <div class="right">
-          <section v-if="data.company_checks?.length" class="company-checks">
-            <h3>公司补充要求 · 人工核对</h3>
-            <ul><li v-for="text in data.company_checks" :key="text">{{ text }}</li></ul>
-          </section>
-          <!-- 完整性计数器：用户只处理差额 -->
-          <ul class="counter" aria-label="完整性计数">
+        <section class="coverage-check" :class="{ 'has-gap': missingCount }" aria-label="条款完整性">
+          <strong v-if="missingCount">有 {{ missingCount }} 处原文线索尚未纳入清单</strong>
+          <ul class="counter">
             <li v-for="kind in (['star', 'veto'] as const)" :key="kind">
-              <Check v-if="data.counts[kind].covered === data.counts[kind].total" :size="14" :stroke-width="2" class="ok" aria-hidden="true" />
-              <span v-else class="dot warn" aria-hidden="true" />
+              <Check v-if="data.counts[kind].total > 0 && data.counts[kind].covered === data.counts[kind].total" :size="14" :stroke-width="2" class="ok" aria-hidden="true" />
+              <span v-else-if="data.counts[kind].covered < data.counts[kind].total" class="dot warn" aria-hidden="true" />
               <span>{{ countLine(kind) }}</span>
-              <button v-if="data.counts[kind].missing.length" type="button" class="link" @click="showMissing = showMissing === kind ? null : kind">{{ showMissing === kind ? '收起' : '查看' }}</button>
+              <button v-if="data.counts[kind].missing.length" type="button" class="link" :aria-expanded="showMissing === kind"
+                @click="showMissing = showMissing === kind ? null : kind">{{ showMissing === kind ? '收起' : '查看未纳入' }}</button>
             </li>
           </ul>
           <ul v-if="showMissing" class="missing">
             <li v-for="m in data.counts[showMissing].missing" :key="`${m.loc}:${m.start}`">
-              <button type="button" class="quote" @click="focus = m">{{ m.text }}</button>
+              <button type="button" class="quote" @click="openSource(m, $event)">{{ m.text }}</button>
               <el-button size="small" text :disabled="locked" @click="startAdd(m, m.text)">加入</el-button>
             </li>
           </ul>
-
-          <!-- 模型补充（只做抽取，不做判断） -->
-          <div v-if="policy === 'ai' || (data.sent_count ?? 0) > 0" class="assist">
-            <template v-if="policy !== 'ai'">
-              <p>本项目当前只做本地检查，存在历史外发或拦截记录。</p>
-            </template>
-            <template v-else-if="!data.extract_state || data.extract_state === 'failed'">
-              <Sparkles :size="16" :stroke-width="1.75" aria-hidden="true" />
-              <p>{{ data.extract_state === 'failed' ? `模型补充未完成：${data.extract_error}` : '可让模型在脱敏后的招标文件中归类、补漏（只抽取，不判断）。' }}</p>
-              <el-button size="small" :disabled="locked" @click="assist('start')">{{ data.extract_state === 'failed' ? '重新开始' : '让模型补充' }}</el-button>
-            </template>
-            <template v-else-if="data.extract_state === 'redacting'"><BidStatus tone="run" label="正在本机脱敏招标文件…" /></template>
-            <template v-else-if="data.extract_state === 'awaiting' && data.receipt">
-              <p>将发送脱敏后的招标文件约 <b class="num">{{ data.receipt.chars }}</b> 字，已在本机保护 <b class="num">{{ data.receipt.protected }}</b> 项；本次 <b class="num">{{ data.receipt.calls }}</b> 次调用（{{ remainingText }}）。不发送：原件、投标文件、文件名。可切到“AI 视野”核对。</p>
-              <div class="assist-actions">
-                <el-button size="small" text :disabled="locked" @click="assist('cancel')">不发送</el-button>
-                <el-button size="small" type="primary" :disabled="locked || notEnough" @click="assist('confirm')">确认并发送</el-button>
-              </div>
-              <p v-if="notEnough" class="error">剩余调用次数不足，请联系管理员。</p>
-            </template>
-            <template v-else-if="data.extract_state === 'extracting'"><BidStatus tone="run" label="模型补充中，结果会标为“模型提取 · 请核对”" /></template>
-            <template v-else-if="data.extract_state === 'done'"><BidStatus tone="ok" :label="`模型补充已完成，新增 ${data.items.filter(i => i.source === 'model').length} 条，请核对`" /><el-button size="small" text :disabled="locked" @click="assist('cancel')">关闭</el-button></template>
-            <el-button v-if="(data.sent_count ?? 0) > 0 || data.extract_state === 'done' || data.extract_state === 'failed'" text size="small" @click="sentOpen = true">查看实际发送内容</el-button>
+        </section>
+      </template>
+      <div class="material-summary">
+        <details>
+          <summary><FolderOpen :size="16" aria-hidden="true" /><b>招标文件</b><span>{{ tenderCount }} / {{ tenderLimit }} 份</span>
+            <span v-if="tenderPending" class="pending-label">{{ tenderPending }} 份未解析完成</span>
+            <span v-else-if="tenderCount">{{ tenderCount }} 份已解析</span>
+            <ChevronDown :size="14" class="fold-icon" aria-hidden="true" />
+          </summary>
+          <div class="summary-body"><slot name="tender" /></div>
+        </details>
+        <details v-if="data">
+          <summary><b>受邀投标单位</b><span>{{ data.invitees.length }} 家</span>
+            <span v-if="data.invitees.some(i => i.source === 'scan')" class="pending-label">含扫描识别</span>
+            <ChevronDown :size="14" class="fold-icon" aria-hidden="true" />
+          </summary>
+          <div class="summary-body">
+            <BidInvitees :items="data.invitees" :edited="data.invitees_edited" :disabled="locked" @save="saveInvitees" @locate="loc => openSource(loc)" />
           </div>
+        </details>
+      </div>
 
-          <BidSentDrawer v-model="sentOpen" :project-id="projectId" />
+      <template v-if="data">
+        <p v-if="data.tender_changed" class="notice">招标文件有变化（加入或移除了文件）。需要时点“重新抽取”，手工加入的条款会保留。</p>
+        <div class="split" :class="{ 'with-source': sourceOpen }">
+          <section class="right" aria-labelledby="reqs-title">
+            <header class="section-head">
+              <h2 id="reqs-title" class="si-overline">核对条款 <span class="num">{{ data.items.filter(i => i.enabled).length }} / {{ data.items.length }} 条启用</span></h2>
+              <div class="list-tools">
+                <button v-if="!sourceOpen" type="button" class="link" @click="openSource(null, $event)"><FileSearch :size="14" aria-hidden="true" />查看原文</button>
+                <el-button size="small" text :disabled="locked" @click="reextract"><RotateCcw :size="14" :stroke-width="1.75" />重新抽取</el-button>
+                <el-button size="small" :disabled="locked" @click="startAdd()"><Plus :size="14" :stroke-width="1.75" />添加条款</el-button>
+              </div>
+            </header>
           <div v-if="adding" class="add-form">
             <el-input v-model="adding.text" type="textarea" :autosize="{ minRows: 2, maxRows: 6 }" maxlength="2000" placeholder="条款文字" aria-label="新条款文字" autofocus />
             <div class="add-row">
@@ -273,62 +303,125 @@ const notEnough = computed(() => {
                   <p class="meta">
                     <span :class="['source', item.source]">{{ bidSourceLabel[item.source] }}</span>
                     <span v-if="item.file" class="file" :title="item.file">{{ item.file }}</span>
+                    <button v-if="item.locs.length" type="button" class="link" @click.stop="showClauseSource(item, $event)">定位原文</button>
+                    <span v-else>无可定位原文</span>
                     <el-select :model-value="item.method" size="small" class="method" :disabled="locked" aria-label="检查方式" @click.stop @update:model-value="(v: BidMethod) => patch(item, { method: v })">
                       <el-option v-for="(label, m) in bidMethodLabel" :key="m" :label="label" :value="m" :disabled="m === 'model' && policy === 'local_only'" />
                     </el-select>
-                    <el-button v-if="(item.shared || item.group !== 'format' && item.source !== 'default') && editing !== item.id" link type="primary" size="small"
-                      :loading="sharing === item.id" :disabled="saving || (sharing !== null && sharing !== item.id)"
-                      @click.stop="changeSharing(item)">{{ item.shared ? '撤回沉淀' : '沉淀为公司补充要求' }}</el-button>
                   </p>
                 </div>
-                <div class="row-actions">
-                  <button type="button" class="icon" :disabled="locked" aria-label="修改文字" title="修改文字（E）" @click.stop="startEdit(item)"><Pencil :size="14" :stroke-width="1.75" /></button>
-                  <button type="button" class="icon" :disabled="locked" aria-label="删除" title="删除" @click.stop="remove(item)"><Trash2 :size="14" :stroke-width="1.75" /></button>
+                <div class="row-actions" @click.stop>
+                  <RowMore :disabled="locked">
+                    <el-dropdown-item :disabled="locked" @click="startEdit(item)">修改文字</el-dropdown-item>
+                    <el-dropdown-item v-if="(item.shared || item.group !== 'format' && item.source !== 'default') && editing !== item.id"
+                      :disabled="saving || sharing !== null" @click="changeSharing(item)">{{ item.shared ? '撤回沉淀' : '沉淀为公司补充要求' }}</el-dropdown-item>
+                    <el-dropdown-item class="danger-item" divided :disabled="locked" @click="remove(item)">删除条款</el-dropdown-item>
+                  </RowMore>
                 </div>
               </li>
             </ul>
           </section>
-          <p class="hint keys">J / K 上下 · X 停用 · E 改文字 · 在左侧原文中划选可加入清单</p>
+          <details v-if="data.company_checks?.length" class="company-checks">
+            <summary>公司补充要求 · 人工核对（{{ data.company_checks.length }} 项）</summary>
+            <ul><li v-for="text in data.company_checks" :key="text">{{ text }}</li></ul>
+          </details>
+          <details class="key-help"><summary>键盘操作</summary><p class="hint keys">J / K 上下 · X 停用 · E 改文字 · 可在原文中划选后加入清单</p></details>
+          </section>
+          <aside v-if="sourceOpen" ref="sourcePanel" tabindex="-1" class="source-panel" aria-labelledby="source-title">
+            <div class="source-head">
+              <h3 id="source-title">{{ view === 'ai' ? 'AI 视野' : '招标原文' }}</h3>
+              <SiSegmented v-if="data.extract_state === 'awaiting'" :model-value="view" :options="viewOptions" size="small" ariaLabel="画布视图" @update:model-value="pickCanvas" />
+              <el-button size="small" @click="closeSource">收起原文</el-button>
+            </div>
+            <BidTenderText class="source-content" :project-id="projectId" :view="view" :reload-key="`${tenderKey}:${data.extract_state}`" :focus="focus" :covered="covered" @add="(loc, text) => startAdd(loc, text)" />
+          </aside>
         </div>
-      </div>
+          <!-- 模型补充（只做抽取，不做判断） -->
+          <div v-if="policy === 'ai' || (data.sent_count ?? 0) > 0" ref="assistPanel" class="assist" tabindex="-1">
+            <template v-if="policy !== 'ai'">
+              <p>本项目当前只做本地检查，存在历史外发或拦截记录。</p>
+            </template>
+            <template v-else-if="!data.extract_state || data.extract_state === 'failed'">
+              <Sparkles :size="16" :stroke-width="1.75" aria-hidden="true" />
+              <p>{{ data.extract_state === 'failed' ? `模型补充未完成：${data.extract_error}` : '可让模型在脱敏后的招标文件中归类、补漏（只抽取，不判断）。' }}</p>
+              <el-button size="small" :disabled="locked" @click="assist('start')">{{ data.extract_state === 'failed' ? '重新开始' : '让模型补充' }}</el-button>
+            </template>
+            <template v-else-if="data.extract_state === 'redacting'"><BidStatus tone="run" label="正在本机脱敏招标文件…" /></template>
+            <template v-else-if="data.extract_state === 'awaiting' && data.receipt">
+              <p>将发送脱敏后的招标文件约 <b class="num">{{ data.receipt.chars }}</b> 字，已在本机保护 <b class="num">{{ data.receipt.protected }}</b> 项；本次 <b class="num">{{ data.receipt.calls }}</b> 次调用（{{ remainingText }}）。不发送：原件、投标文件、文件名。可切到“AI 视野”核对。</p>
+              <div class="assist-actions">
+                <el-button size="small" text :disabled="locked" @click="assist('cancel')">不发送</el-button>
+                <el-button size="small" type="primary" :disabled="locked || notEnough" @click="assist('confirm')">确认并发送</el-button>
+              </div>
+              <p v-if="notEnough" class="error">剩余调用次数不足，请联系管理员。</p>
+            </template>
+            <template v-else-if="data.extract_state === 'extracting'"><BidStatus tone="run" label="模型补充中，结果会标为“模型提取 · 请核对”" /></template>
+            <template v-else-if="data.extract_state === 'done'"><BidStatus tone="ok" :label="`模型补充已完成，新增 ${data.items.filter(i => i.source === 'model').length} 条，请核对`" /><el-button size="small" text :disabled="locked" @click="assist('cancel')">关闭</el-button></template>
+            <el-button v-if="data.extract_state === 'awaiting' && !sourceOpen" size="small" text @click="openSource(null, $event, 'ai')">查看 AI 视野</el-button>
+            <el-button v-if="(data.sent_count ?? 0) > 0 || data.extract_state === 'done' || data.extract_state === 'failed'" text size="small" @click="sentOpen = true">查看实际发送内容</el-button>
+          </div>
 
-      <footer class="foot">
-        <span v-if="confirmBlock || reading || !data.extracted" class="hint">{{ confirmBlock || (reading ? '正在读取条款清单…' : '请先生成条款清单。') }}</span>
-        <BidStatus v-else-if="data.stage !== 'preparing'" tone="ok" label="清单已确认，项目待开标；之后仍可修改" />
-        <span v-else class="hint">确认后项目进入“待开标”。</span>
-        <el-button type="primary" :disabled="!canConfirm" @click="confirmList">{{ data.stage === 'preparing' ? '确认清单' : '重新确认' }}</el-button>
-      </footer>
-    </template>
-    <p v-else-if="!error" class="hint" role="status">正在读取条款清单…</p>
+          <BidSentDrawer v-model="sentOpen" :project-id="projectId" />
+      </template>
+      <p v-else-if="!error" class="hint" role="status">正在读取条款清单…</p>
+    </div>
+    <footer class="foot">
+      <span v-if="confirmHint" class="hint" role="status">{{ confirmHint }}</span>
+      <BidStatus v-else-if="data?.stage !== 'preparing'" tone="ok" label="清单已确认，项目待开标；之后仍可修改" />
+      <span v-else class="hint">确认后项目进入“待开标”。系统只定位条款，不作否决认定。</span>
+      <el-button type="primary" :disabled="!canConfirm" @click="confirmList">{{ data && data.stage !== 'preparing' ? '重新确认' : '确认清单' }}</el-button>
+    </footer>
   </div>
 </template>
 
 <style scoped>
-.alert { margin-bottom: 16px; }
-.section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding-bottom: 10px; margin-bottom: 12px; border-bottom: 1px solid var(--si-hair-strong); }
-.section-head .si-overline { margin: 0; }
-.params { margin-bottom: 32px; }
+.reqs { display: flex; flex: 1; min-height: 0; flex-direction: column; }
+.scroll-shell { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 18px 16px; container-type: inline-size; }
+.alert { margin-bottom: 12px; }
+.coverage-check { display: grid; gap: 2px 12px; margin: 0 0 10px; padding: 8px 12px; background: var(--si-surface-2); border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); }
+.coverage-check.has-gap { background: var(--si-warn-soft); border-color: var(--si-warn-line); }
+.coverage-check strong { color: var(--si-warn-ink); font: var(--si-font-label); }
+.material-summary { display: grid; align-items: start; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
+.material-summary details { border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-surface-1); }
+.material-summary summary { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-height: 38px; padding-inline: 10px; cursor: pointer; list-style: none; }
+.material-summary summary::-webkit-details-marker { display: none; }
+.material-summary summary span { color: var(--si-ink-3); font: var(--si-font-meta); }
+.material-summary summary .pending-label { color: var(--si-warn-ink); }
+.fold-icon { margin-inline-start: auto; color: var(--si-ink-3); }
+details[open] summary .fold-icon { transform: rotate(180deg); }
+.summary-body { padding: 8px 12px; border-top: 1px solid var(--si-hair); }
+.summary-body :deep(.invitees) { margin-top: 0; border-top: 0; padding-top: 0; }
+.section-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; padding: 10px 12px; margin: 0 -12px 8px; border-bottom: 1px solid var(--si-hair); }
+.section-head .si-overline { margin: 0; font: var(--si-font-h3); letter-spacing: 0; }
+.section-head .num { margin-left: 5px; color: var(--si-ink-3); font: var(--si-font-meta); }
 .param-edit { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; margin-top: 6px; }
 .param-edit label { display: flex; flex-direction: column; gap: 4px; width: 150px; font: var(--si-font-meta); color: var(--si-ink-3); }
-.list-head .si-overline .num { margin-left: 6px; color: var(--si-ink-4); }
-.list-tools { display: flex; align-items: center; gap: 8px; }
+.list-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.list-tools .el-button { margin: 0; }
 .list-tools .el-button svg { margin-right: 4px; }
 .notice { margin: 0 0 12px; font: var(--si-font-meta); color: var(--si-warn-ink); }
-.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 32px; height: min(72vh, 820px); }
-.left { min-height: 0; border-right: 1px solid var(--si-hair); }
-.right { min-height: 0; overflow: auto; padding-right: 4px; }
-.counter { margin: 0 0 8px; padding: 0; list-style: none; }
-.counter li { display: flex; align-items: center; gap: 8px; padding: 4px 0; font: var(--si-font-body); color: var(--si-ink-1); }
-.company-checks { margin: 0 0 12px; padding: 0 0 10px; border-bottom: 1px solid var(--si-hair); }
-.company-checks h3 { margin: 0 0 4px; font: var(--si-font-label); color: var(--si-ink-2); }
-.company-checks ul { margin: 0; padding-left: 1.5em; font: var(--si-font-body); overflow-wrap: anywhere; }
+.split { display: grid; align-items: start; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.split.with-source { grid-template-columns: minmax(0, 1.16fr) minmax(0, 1fr); }
+.right, .source-panel { min-width: 0; border: 1px solid var(--si-hair); background: var(--si-surface-1); border-radius: var(--si-radius-md); }
+.right { padding: 0 12px 8px; }
+.source-panel { align-self: start; position: sticky; top: 0; padding: 0 10px; scroll-margin: 8px; }
+.source-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin: 0 -10px; padding: 8px 10px; border-bottom: 1px solid var(--si-hair); }
+.source-head h3 { margin: 0; font: var(--si-font-label); }
+.source-content { height: min(50dvh, 480px); min-height: 160px; }
+.counter { display: flex; flex-wrap: wrap; gap: 2px 16px; margin: 0; padding: 0; list-style: none; }
+.counter li { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 3px 0; font: var(--si-font-meta); color: var(--si-ink-2); }
+.company-checks, .key-help { margin: 6px 0; color: var(--si-ink-2); font: var(--si-font-meta); }
+.company-checks ul { margin: 6px 0; padding-left: 1.5em; font: var(--si-font-body); overflow-wrap: anywhere; }
+:where(summary, .link, .quote, .group li, .source-panel):focus-visible { outline: 2px solid var(--si-focus); outline-offset: 2px; }
+summary { cursor: pointer; }
 .ok { color: var(--si-ok-ink); }
 .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
 .dot.warn { background: var(--si-warn); }
-.link { border: 0; background: none; padding: 0; color: var(--si-brand); font: var(--si-font-meta); cursor: pointer; }
-.missing { margin: 0 0 12px 15px; padding: 0; list-style: none; }
+.link { display: inline-flex; align-items: center; gap: 4px; border: 0; background: none; padding: 0; color: var(--si-brand); font: var(--si-font-meta); cursor: pointer; }
+.missing { margin: 0; padding: 3px 0 0; list-style: none; }
 .missing li { display: flex; align-items: flex-start; gap: 8px; padding: 4px 0; }
 .quote { flex: 1; min-width: 0; text-align: left; border: 0; background: none; padding: 0; font: var(--si-font-meta); color: var(--si-ink-2); cursor: pointer; }
+.assist-alert { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin: 0 0 8px; color: var(--si-ai-ink); font: var(--si-font-meta); }
 .assist { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; margin: 8px 0 16px; padding: 10px 0; border-top: 1px solid var(--si-hair); border-bottom: 1px solid var(--si-hair); font: var(--si-font-meta); color: var(--si-ink-2); }
 .assist p { flex: 1; min-width: 200px; margin: 0; }
 .assist-actions { display: flex; gap: 6px; margin-left: auto; }
@@ -339,7 +432,7 @@ const notEnough = computed(() => {
 .group h3 { display: flex; align-items: baseline; gap: 8px; margin: 0 0 4px; font: var(--si-font-label); color: var(--si-ink-2); }
 .group h3 .num { color: var(--si-ink-4); font-weight: 400; }
 .group ul { margin: 0; padding: 0; list-style: none; }
-.group li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; align-items: start; padding: 8px 6px; border-bottom: 1px solid var(--si-hair-faint); border-radius: 4px; cursor: pointer; outline: none; }
+.group li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; align-items: start; padding: 8px 6px; border-bottom: 1px solid var(--si-hair-faint); border-radius: 4px; cursor: pointer; }
 .group li:hover { background: var(--si-hover-bg); }
 .group li.current { background: var(--si-select-bg); }
 .group li.off .text { color: var(--si-ink-4); text-decoration: line-through; }
@@ -348,12 +441,18 @@ const notEnough = computed(() => {
 .source.model { color: var(--si-warn-ink); }
 .file { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .method { width: 96px; }
-.row-actions { display: flex; gap: 2px; opacity: 0; }
-.group li:hover .row-actions, .group li.current .row-actions { opacity: 1; }
-.icon { display: grid; place-items: center; width: 26px; height: 26px; border: 0; border-radius: 4px; background: none; color: var(--si-ink-3); cursor: pointer; }
-.icon:hover:not(:disabled) { background: var(--si-hover-bg); color: var(--si-ink-1); }
+.row-actions { display: flex; align-items: center; }
 .keys { margin: 8px 0 0; }
-.foot { display: flex; align-items: center; justify-content: flex-end; gap: 16px; margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--si-hair); }
+.foot { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 18px; background: var(--si-surface-1); border-top: 1px solid var(--si-hair); }
+.foot .el-button { flex: none; }
 .error { margin: 8px 0 0; color: var(--si-danger-ink); font: var(--si-font-meta); }
-@media (max-width: 1100px) { .split { grid-template-columns: minmax(0, 1fr); height: auto; } .left { height: 50vh; border-right: 0; } }
+@container (max-width: 800px) {
+  .split.with-source { grid-template-columns: minmax(0, 1fr); }
+  .source-panel { position: static; }
+}
+@container (max-width: 510px) {
+  .material-summary { grid-template-columns: minmax(0, 1fr); }
+  .add-row { flex-wrap: wrap; }
+  .assist p { min-width: 0; }
+}
 </style>

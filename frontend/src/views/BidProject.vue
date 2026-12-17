@@ -12,7 +12,7 @@ import { bidTrip } from '@/utils/trip'
 import { bidApi, type BidCategory, type BidCheck, type BidFolder, type BidProject, type BidSettings, type BidSigning, type BidSignMark } from '@/api/bid'
 import RowMore from '@/components/RowMore.vue'
 import SiTrip from '@/components/ui/SiTrip.vue'
-import BidFiles from '@/components/bid/BidFiles.vue'
+import BidTenderFiles from '@/components/bid/BidTenderFiles.vue'
 import BidderCard from '@/components/bid/BidderCard.vue'
 import BidderTile from '@/components/bid/BidderTile.vue'
 import BidSignSheets from '@/components/bid/BidSignSheets.vue'
@@ -505,22 +505,31 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
     <input ref="folders" type="file" class="file-input" multiple webkitdirectory @change="pickedFolders">
     <BidSentDrawer v-if="project" v-model="sentOpen" :project-id="id" />
 
-    <!-- 招标文件与条款：右侧抽屉 -->
-    <el-drawer v-if="project" v-model="tenderOpen" size="min(1180px, 94vw)" append-to-body title="招标文件与条款" class="bid-drawer">
-      <section class="d-sec">
+    <!-- 核对清单优先；没有可核对原文时先显示已有材料。 -->
+    <el-drawer v-if="project" v-model="tenderOpen" size="min(1180px, 100vw)" append-to-body
+      title="招标文件与条款" class="bid-drawer bid-terms-drawer">
+      <BidRequirements v-if="tenderKey" :project-id="id" :policy="project.policy" :disabled="blocked"
+        :confirm-block="confirmBlock" :tender-key="`${tenderKey}:${materialsReading}`"
+        :tender-count="tenderFiles.length" :tender-limit="project.limits.tender_files"
+        :tender-pending="tenderFiles.filter(file => file.state !== 'done').length"
+        @changed="load(false)" @confirmed="termsConfirmed">
+        <template #tender>
+          <BidTenderFiles :project-id="id" :files="tenderFiles" :disabled="blocked" :busy="project.busy" :row-errors="rowErrors"
+          :can-add="!locked && tenderFiles.length < project.limits.tender_files"
+          @remove="removeFile" @password="setPassword" @pick="choose()" @drop="drop($event)" />
+        </template>
+      </BidRequirements>
+      <div v-else class="tender-fallback">
         <div class="d-head"><h3>招标文件</h3><span class="hint num">{{ tenderFiles.length }} / {{ project.limits.tender_files }}</span></div>
-        <BidFiles v-if="tenderFiles.length" :project-id="id" :files="tenderFiles" :disabled="blocked" :busy="project.busy" :row-errors="rowErrors" @remove="removeFile" @password="setPassword" />
-        <div v-if="!locked && tenderFiles.length < project.limits.tender_files" class="si-drop slim" :aria-disabled="blocked" role="button" tabindex="0"
-          @click="choose()" @keydown.enter.self.prevent="choose()" @keydown.space.self.prevent="choose()" @dragover.prevent @drop.prevent="drop($event)">
-          <UploadCloud :size="18" :stroke-width="1.75" /><p class="si-drop-title">{{ tenderFiles.length ? '加入发标单位一览表、答疑或补遗文件' : '拖入招标文件，或点击选择' }}</p>
-        </div>
-      </section>
-      <BidRequirements v-if="tenderKey" :project-id="id" :policy="project.policy" :disabled="blocked" :confirm-block="confirmBlock" :tender-key="`${tenderKey}:${materialsReading}`" @changed="load(false)" @confirmed="termsConfirmed" />
-      <p v-else class="hint d-wait">{{ project.busy ? '正在读取招标文件…读取完后自动列出 ★、否决与“必须 / 不得”条款。' : '加入招标文件后，系统自动列出 ★、否决与“必须 / 不得”条款，由你核对确认。' }}</p>
+        <BidTenderFiles :project-id="id" :files="tenderFiles" :disabled="blocked" :busy="project.busy" :row-errors="rowErrors"
+          :can-add="!locked && tenderFiles.length < project.limits.tender_files"
+          @remove="removeFile" @password="setPassword" @pick="choose()" @drop="drop($event)" />
+        <p class="hint d-wait">{{ project.busy ? '正在读取招标文件…读取完后自动列出 ★、否决与“必须 / 不得”条款。' : '加入招标文件后，系统自动列出 ★、否决与“必须 / 不得”条款，由你核对确认。' }}</p>
+      </div>
     </el-drawer>
 
     <!-- 一家投标人：文件明细、密码、加文件、改名、删除；结果出来后另有签章页 -->
-    <el-drawer v-if="project" :model-value="!!drawerBidder" size="480px" append-to-body :title="drawerBidder ? `${drawerBidder.code.replace(/[（）()]/g, '')}　${drawerBidder.short || drawerBidder.name}` : ''" class="bid-drawer" @update:model-value="(v: boolean) => { if (!v) bidderOpen = '' }">
+    <el-drawer v-if="project" :model-value="!!drawerBidder" size="min(520px, 100vw)" append-to-body :title="drawerBidder ? `${drawerBidder.code.replace(/[（）()]/g, '')}　${drawerBidder.short || drawerBidder.name}` : ''" class="bid-drawer" @update:model-value="(v: boolean) => { if (!v) bidderOpen = '' }">
       <template v-if="drawerBidder">
         <BidderCard :key="drawerBidder.id" flat :project-id="id" :bidder="drawerBidder" :files="filesOf(drawerBidder.id)" :disabled="blocked" :busy="project.busy" :row-errors="rowErrors" :suggest="suggestions[drawerBidder.id]"
           @rename="name => renameBidder(drawerBidder!.id, name)" @remove="removeBidder(drawerBidder!.id)" @pick="choose(drawerBidder!.id)" @drop="e => drop(e, drawerBidder!.id)"
@@ -642,8 +651,9 @@ h1 { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis
 .d-sec { margin-bottom: 24px; }
 .d-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
 .d-head h3 { margin: 0; font: var(--si-font-h3); color: var(--si-ink-1); }
-.d-sec .si-drop.slim { flex-direction: row; justify-content: center; gap: 10px; margin-top: 12px; padding: 14px 16px; }
-.d-sec .si-drop.slim .si-drop-title { margin: 0; font: var(--si-font-label); color: var(--si-ink-2); }
+.tender-fallback { min-height: 0; overflow-y: auto; padding: 16px; }
+:global(.bid-terms-drawer .el-drawer__header) { flex: none; margin-bottom: 0; padding-bottom: 14px; border-bottom: 1px solid var(--si-hair); }
+:global(.bid-terms-drawer .el-drawer__body) { min-height: 0; display: flex; flex-direction: column; overflow: hidden; padding: 0; }
 .d-wait { margin: 0; }
 .d-lock { margin: 16px 0 0; }
 .sign { margin-top: 28px; }
