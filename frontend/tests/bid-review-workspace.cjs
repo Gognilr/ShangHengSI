@@ -71,9 +71,22 @@ test('两条核查路径：关键原件、低置信折叠、独立证据对及�
     else if(sub===routePath+'/check' && fail) return r.fulfill({status:503,contentType:'application/json',body:'{"message":"虚构读取中断"}'})
     else if(sub===routePath+'/check') obj=data
     else if(sub===routePath+'/dismissed') { const {key,dismissed}=req.postDataJSON(); data.conclusion.findings=data.conclusion.findings.map(f=>f.id===key?{...f,dismissed}:f); obj=data }
+    else if(sub===routePath+'/search') {
+      assert.equal(u.searchParams.get('q'),'材质')
+      obj={groups:[{bidder_id:null,name:'招标文件',total:1,matches:[{...place('T',3,'p3'),excerpt:'所有材质均须复核。',match_start:2,match_end:4,renderable:true,low_ocr:false}]},
+        {bidder_id:'A',name:names.A,total:1,matches:[{...place('F1',null,'t2'),excerpt:'材质检验单',match_start:0,match_end:2,renderable:false,low_ocr:true}]},
+        {bidder_id:'B',name:names.B,total:0,matches:[]},{bidder_id:'C',name:names.C,total:0,matches:[]}]}
+    }
+    else if(sub===routePath+'/marks') {
+      const {key,status,note}=req.postDataJSON()
+      data.conclusion.findings=data.conclusion.findings.map(f=>f.id===key?{...f,review_state:status??f.review_state,dismissed:status?status==='dismissed':f.dismissed,note:note??f.note}:f)
+      let finds=data.conclusion.findings
+      data.conclusion.project_summary={...data.conclusion.project_summary,review_progress:{done:finds.filter(f=>f.review_state&&f.review_state!=='pending').length,total:finds.length,clarify:finds.filter(f=>f.review_state==='clarify').length}}
+      obj=data
+    }
     else if(sub===routePath+'/cell') obj={requirement:{id:'r1',seq:2,group:'veto',method:'local',text:'须提供泵组材质证明。',sources:[]},bidder:{id:'A',name:names.A},cell:{verdict:'yes',source:'local',cite:'verified',reason:null},places:[{...place('F1',2,'a2'),renderable:true,before:'',text:'原件中的材质证明',after:''}]}
     else if(sub===routePath+'/signing'||sub===routePath+'/signing/batch') {
-      const msg=req.postDataJSON(), pages=msg.pages??[msg]
+      const msg=req.postDataJSON(), pages=msg.signing??[msg]
       data.signing=data.signing.map(e=>pages.some(x=>x.file_id===e.file_id&&x.page===e.page)?{...e,mark:msg.mark}:e)
       data.conclusion.project_summary={...data.conclusion.project_summary,manual_actions:data.conclusion.project_summary.manual_actions.filter(a=>a.type!=='signing'||!pages.some(x=>x.file_id===a.file_id&&x.page===a.page))}
       obj={}
@@ -178,8 +191,8 @@ test('两条核查路径：关键原件、低置信折叠、独立证据对及�
     data.cells=[{requirement_id:'r1',bidder_id:'A',verdict:'yes',locs:[place('F1',2,'a2')],source:'local',cite:'verified'},
       {requirement_id:'r1',bidder_id:'C',verdict:'yes',locs:[place('F3',2,'c2')],source:'local',cite:'verified'}]
     const q=(total,file_id,mean)=>({total,totals_found:[total],currency:'CNY',tax_basis:'含税',tax_rate:'13%',table:null,over_ceiling:null,vs_mean:mean,source:{page:2,file_id,label:'报价'}})
-    data.pricing={quote_mode:'fixed',bidders:{A:q('1,600.00','F1','+23.08%'),B:{...q('1,000.00','F2','-23.08%'),low_price:{others_mean:'1,600.00',others:2,below_pct:'37.50%'}}},
-      compare:{n:2,mean:'1,300.00'},items:[{name:'安装调试',prices:{A:'500.00',B:'800.00'},fixed:false}],pairs:[]}
+    data.pricing={quote_mode:'fixed',bidders:{A:q('1,600.00','F1','+14.29%'),B:{...q('1,000.00','F2','-28.57%'),low_price:{others_mean:'1,600.00',others:2,below_pct:'37.50%'}},C:q('1,600.00','F3','+14.29%')},
+      compare:{n:3,mean:'1,400.00'},items:[{name:'安装调试',prices:{A:'500.00',B:'800.00'},fixed:false}],pairs:[]}
     await page.setViewportSize({width:1366,height:768})
     await page.evaluate(()=>localStorage.setItem('si.appearance',JSON.stringify({shell:'light',fx:'off',fs:'md'})))
     await page.reload(); await manual.waitFor()
@@ -193,6 +206,9 @@ test('两条核查路径：关键原件、低置信折叠、独立证据对及�
     await page.getByRole('radio',{name:'看不清',exact:true}).click()
     await page.getByRole('button',{name:/^签章快审/}).click()
     const wall=page.getByRole('region',{name:'签章与证照快审'})
+    await page.keyboard.press('ArrowRight'); await page.keyboard.press('Space')
+    await page.getByRole('dialog',{name:'白桦技术响应.pdf · 第 2 页'}).waitFor()
+    await page.keyboard.press('Escape')
     await wall.getByRole('button',{name:'只看落款区（L）'}).click()
     assert.equal(await wall.locator('article.cropped').count(),3)
     await capture(page,'08-p0-signing-wall-light')
@@ -208,7 +224,7 @@ test('两条核查路径：关键原件、低置信折叠、独立证据对及�
     const matrix=page.getByRole('region',{name:'报价与关键项横表'})
     assert.deepEqual(await matrix.getByRole('columnheader').allTextContents(),['核对项','A 白桦机电','B 青松设备','C 云谷工程'])
     await matrix.getByRole('button',{name:'云谷工程 第 2 条：待核原件'}).waitFor()
-    await matrix.getByRole('button',{name:/1,600.00 · 原件/}).click()
+    await matrix.getByRole('button',{name:/1,600.00 · 原件/}).first().click()
     await page.getByRole('dialog',{name:'白桦技术响应.pdf · 第 2 页'}).waitFor()
     await page.keyboard.press('ArrowRight')
     await page.getByRole('dialog',{name:'白桦技术响应.pdf · 第 3 页'}).waitFor()
@@ -218,6 +234,43 @@ test('两条核查路径：关键原件、低置信折叠、独立证据对及�
     await capture(page,'07-p0-pricing-light')
     await page.setViewportSize({width:1024,height:768}); assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
     await capture(page,'09-p0-pricing-1024')
+    // P1 / 合成原件检索、三态与仅用明确菜单项导出。
+    data=payload(); project=p
+    data.conclusion.project_summary={...summary,review_progress:{done:0,total:data.conclusion.findings.length,clarify:0}}
+    await page.setViewportSize({width:1366,height:768}); await page.reload(); await manual.waitFor()
+    await page.keyboard.press('c')
+    await page.getByRole('status').filter({hasText:'已过目 1 / 3'}).waitFor()
+    await page.keyboard.press('q')
+    await page.getByRole('status').filter({hasText:'拟澄清 1'}).waitFor()
+    await page.getByRole('button',{name:'添加备注'}).click()
+    const note=page.getByRole('textbox',{name:'核对备注'})
+    await note.fill('虚构经办备注')
+    const markSave=page.waitForResponse(r=>r.request().method()==='PUT' && r.url().includes('/marks'))
+    await note.press('Enter'); await markSave
+    await capture(page,'11-p1-review-marks-light')
+    await page.keyboard.press('Escape'); await note.evaluate(e=>e.blur())
+    await page.keyboard.press('/')
+    const search=page.getByRole('textbox',{name:'全项目原件关键词'})
+    assert.ok(await search.evaluate(e=>e===document.activeElement))
+    await search.fill('材质'); await search.press('Enter')
+    const lookup=page.getByRole('region',{name:'全项目原件检索结果'})
+    await lookup.getByRole('heading',{name:'招标文件命中'}).waitFor()
+    assert.equal(await lookup.locator('mark').first().textContent(),'材质')
+    await lookup.getByRole('button',{name:/采购公告与补充说明.pdf/}).click()
+    await page.getByRole('dialog',{name:'采购公告与补充说明.pdf · 第 3 页'}).waitFor(); await page.keyboard.press('Escape')
+    await lookup.getByRole('button',{name:/白桦技术响应.pdf/}).click()
+    await lookup.getByRole('region',{name:'原件摘录详情'}).waitFor()
+    await capture(page,'10-p1-search-light')
+    await page.setViewportSize({width:1024,height:768})
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+    await search.press('Escape'); await lookup.waitFor({state:'hidden'})
+    await page.evaluate(()=>{window.showSaveFilePicker=undefined})
+    for(const [scope,label] of [['pricing_xlsx','导出报价核对表（Excel）'],['clarify_docx','导出拟澄清事项草稿（Word）']]) {
+      const dl=page.waitForEvent('download')
+      await page.locator('header.head').getByRole('button',{name:'更多操作'}).click()
+      await page.getByRole('menuitem',{name:label}).click()
+      await dl; assert.ok(seen.includes('GET '+routePath+'/report?scope='+scope))
+    }
     assert.deepEqual(errors,[])
   } finally {await ctx.close();await browser.close()}
 })

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ChevronRight, ClipboardList, GitCompareArrows, FileSearch, Info, ReceiptText, Stamp, Maximize2 } from '@lucide/vue'
-import type { BidFinding, BidProject, BidScopeCheck } from '@/api/bid'
+import type { BidFinding, BidMarkInput, BidProject, BidReviewState, BidScopeCheck } from '@/api/bid'
 import BidEvidence from './BidEvidence.vue'
 import BidModelCheck from './BidModelCheck.vue'
 import BidPageShot from './BidPageShot.vue'
@@ -37,7 +37,17 @@ const signMatch = computed(() => {
   const found = signPages.value.filter(s => s.file_id === a.file_id && s.bidder_id === a.bidder_id && s.page === (a.page ?? null) && (!a.loc || s.loc === a.loc))
   return found.length === 1 ? found[0] : undefined
 })
-const excluded = computed(() => mine.value.filter(f => f.dismissed && (lane.value === 'cross') === (f.kind === 'clue')).map(f => ({key:f.id, finding:f})))
+const excluded = computed<ReviewRow[]>(() => {
+  const list: ReviewRow[] = mine.value.filter(f => f.dismissed && (lane.value === 'cross') === (f.kind === 'clue')).map(f => ({key:f.id, finding:f}))
+  if (lane.value === 'manual') {
+    const known = new Set(list.map(r => r.key))
+    for (const a of summary.value?.manual_actions ?? []) {
+      if (a.review_state !== 'dismissed' || !a.key || known.has(a.key)) continue
+      list.push({key:a.key, action:a}); known.add(a.key)
+    }
+  }
+  return list
+})
 const rows = computed<ReviewRow[]>(() => [
   ...(lane.value === 'manual' ? [...manual.value.main, ...(showScans.value ? manual.value.scans : [])] :
     [...crossRows.value.pairs.flatMap(p => p.rows), ...crossRows.value.references]),
@@ -47,6 +57,28 @@ watch([lane, () => props.project.id, () => props.bidder], () => { selected.value
 watch(rows, list => { if (!list.some(r => r.key === selected.value)) selected.value = list[0]?.key || '' }, {immediate:true})
 const current = computed(() => rows.value.find(r => r.key === selected.value))
 const action = computed(() => current.value?.action)
+const progress = computed(() => c.value?.project_summary.review_progress)
+const reviewInfo = computed(() => current.value?.finding ?? current.value?.action)
+const editor = ref(''), noteOpen = ref(false)
+const stateOf = (r?: ReviewRow): BidReviewState => r?.finding?.review_state ?? r?.action?.review_state ?? (r?.finding?.dismissed ? 'dismissed' : 'pending')
+const state = computed(() => stateOf(current.value))
+const words: Record<BidReviewState, string> = { pending:'未过目', confirmed:'已确认', clarify:'拟澄清', dismissed:'已排除' }
+watch([() => current.value?.key, () => props.project.id], () => {
+  editor.value = reviewInfo.value?.note ?? ''; noteOpen.value = Boolean(editor.value)
+}, { immediate:true })
+function markCurrent(status?: BidReviewState) {
+  if (!current.value || busy.value) return
+  if (!progress.value) {
+    if (status === 'dismissed' && current.value.finding) void toggle(current.value.finding)
+    return
+  }
+  const next = status === state.value ? 'pending' : status
+  const body: BidMarkInput = {key:current.value.key}
+  if (next) body.status = next
+  else body.note = editor.value
+  busy.value = body.key
+  void ctx.mark(body).finally(() => { busy.value = '' })
+}
 const rule = computed(() => ctx.data.value?.requirements.find(r => String(r.id) === String(action.value?.requirement_id)))
 const result = computed(() => ctx.data.value?.ocr_result ?? props.project.check.ocr_result)
 const manualCount = computed(() => manual.value.main.length + manual.value.scans.length)
@@ -92,7 +124,8 @@ function keyboard(event: KeyboardEvent) {
   if (!root.value?.isConnected || (lane.value !== 'manual' && lane.value !== 'cross') || !workdeskKey(event)) return
   const key = event.key.toLowerCase()
   if (key === 'z' && !event.repeat) { event.preventDefault(); wide.value = !wide.value }
-  if (key === 'd' && current.value?.finding && !event.repeat && !busy.value) { event.preventDefault(); void toggle(current.value.finding) }
+  if (key === 'd' && current.value && !event.repeat && !busy.value) { event.preventDefault(); markCurrent('dismissed') }
+  if ((key === 'c' || key === 'q') && current.value && progress.value && !event.repeat && !busy.value) { event.preventDefault(); markCurrent(key === 'c' ? 'confirmed' : 'clarify') }
   if (key !== 'j' && key !== 'k') return
   const i = rows.value.findIndex(row => row.key === selected.value)
   const row = rows.value[Math.max(0, Math.min(rows.value.length - 1, i + (key === 'j' ? 1 : -1)))]
@@ -107,7 +140,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', keyboard))
 <template>
   <section ref="root" class="workspace" aria-labelledby="workspace-title">
     <header class="wh"><div><p class="eyebrow">材料核查</p><h2 id="workspace-title">核查工作台</h2></div>
-      <p class="scope">{{ scope }}<button v-if="bidder" class="link" type="button" @click="emit('clear')">返回全项目</button></p></header>
+      <p class="scope"><span v-if="progress" class="progress" role="status">已过目 {{ progress.done }} / {{ progress.total }}<template v-if="progress.clarify"> · 拟澄清 {{ progress.clarify }}</template></span>{{ scope }}<button v-if="bidder" class="link" type="button" @click="emit('clear')">返回全项目</button></p></header>
     <div v-if="!c" class="notice" role="status">尚未取得本次结果。<button type="button" class="link" @click="emit('retry')">重新读取</button></div>
     <template v-else>
       <div class="lanes" role="group" aria-label="核查视图">
@@ -125,29 +158,29 @@ onBeforeUnmount(() => window.removeEventListener('keydown', keyboard))
             <span>{{ lane === 'manual' ? (summary ? scopeStatus[summary.state] : '覆盖未知') : crossScope }}</span></header>
           <template v-if="lane === 'manual'">
             <button v-for="r in manual.main" :key="r.key" type="button" class="row" :aria-pressed="selected === r.key" @click="selected = r.key">
-              <i :class="{ severe: r.finding?.level === 'severe' }" aria-hidden="true" /><span><b>{{ label(r) }}</b><small>{{ meta(r) }}</small></span><ChevronRight :size="15" /></button>
+              <i :class="{ severe: r.finding?.level === 'severe' }" aria-hidden="true" /><span><b>{{ label(r) }} <span v-if="progress" class="review-state" :class="stateOf(r)">{{ stateOf(r) === 'confirmed' ? '✓ 已确认' : stateOf(r) === 'pending' ? '○' : words[stateOf(r)] }}</span></b><small>{{ meta(r) }}</small></span><ChevronRight :size="15" /></button>
             <p v-if="!manual.main.length" class="empty">{{ manual.scans.length ? '其余待核对内容在下方扫描页清单。' : '当前清单没有待核对事项，请结合检查范围阅读。' }}</p>
             <button v-if="manual.scans.length" type="button" class="fold" :aria-expanded="showScans" @click="showScans = !showScans"><ChevronRight :size="15" :class="{ rotate: showScans }" />低置信扫描页 <b>{{ manual.scans.length }} 处</b><small>{{ showScans ? '收起' : '展开' }}</small></button>
-            <template v-if="showScans"><button v-for="r in manual.scans" :key="r.key" type="button" class="row minor" :aria-pressed="selected === r.key" @click="selected = r.key"><span><b>{{ label(r) }}</b><small>{{ meta(r) }}</small></span></button></template>
+            <template v-if="showScans"><button v-for="r in manual.scans" :key="r.key" type="button" class="row minor" :aria-pressed="selected === r.key" @click="selected = r.key"><span><b>{{ label(r) }} <span v-if="progress" class="review-state" :class="stateOf(r)">{{ stateOf(r) === 'confirmed' ? '✓ 已确认' : stateOf(r) === 'pending' ? '○' : words[stateOf(r)] }}</span></b><small>{{ meta(r) }}</small></span></button></template>
           </template>
           <template v-else>
             <section v-for="p in crossRows.pairs" :key="p.key" class="pair-group">
               <h4>{{ who(p.ids) }}<span>{{ ['优先核对','待核对','仅供参考'][p.rank] }}</span></h4>
-              <button v-for="r in p.rows" :key="r.key" type="button" class="row" :aria-pressed="selected === r.key" @click="selected = r.key"><span><b>{{ label(r) }}</b><small>{{ r.finding?.evidence?.length ?? 0 }} 条证据记录</small></span><ChevronRight :size="15" /></button>
+              <button v-for="r in p.rows" :key="r.key" type="button" class="row" :aria-pressed="selected === r.key" @click="selected = r.key"><span><b>{{ label(r) }} <span v-if="progress" class="review-state" :class="stateOf(r)">{{ stateOf(r) === 'confirmed' ? '✓ 已确认' : stateOf(r) === 'pending' ? '○' : words[stateOf(r)] }}</span></b><small>{{ r.finding?.evidence?.length ?? 0 }} 条证据记录</small></span><ChevronRight :size="15" /></button>
             </section>
             <section v-if="crossRows.references.length" class="pair-group"><h4>项目参考<span>不归入两家关系</span></h4>
-              <button v-for="r in crossRows.references" :key="r.key" type="button" class="row" :aria-pressed="selected === r.key" @click="selected = r.key"><span><b>{{ label(r) }}</b><small>{{ who(r.finding!.bidder_ids) }}</small></span><ChevronRight :size="15" /></button>
+              <button v-for="r in crossRows.references" :key="r.key" type="button" class="row" :aria-pressed="selected === r.key" @click="selected = r.key"><span><b>{{ label(r) }} <span v-if="progress" class="review-state" :class="stateOf(r)">{{ stateOf(r) === 'confirmed' ? '✓ 已确认' : stateOf(r) === 'pending' ? '○' : words[stateOf(r)] }}</span></b><small>{{ who(r.finding!.bidder_ids) }}</small></span><ChevronRight :size="15" /></button>
             </section>
             <p v-if="!crossRows.pairs.length" class="empty" role="status">{{ noCross }}</p>
             <p v-if="cross?.coverage && cross.coverage !== 'complete'" class="explain">未比对或未读到的材料不在结论内。</p>
           </template>
           <button v-if="excluded.length" type="button" class="fold" :aria-expanded="showDismissed" @click="showDismissed = !showDismissed"><ChevronRight :size="15" :class="{ rotate: showDismissed }" />已排除 {{ excluded.length }} 项</button>
-          <template v-if="showDismissed"><button v-for="r in excluded" :key="r.key" type="button" class="row minor" :aria-pressed="selected === r.key" @click="selected = r.key"><span><b>{{ label(r) }}</b><small>{{ meta(r) }}</small></span></button></template>
+          <template v-if="showDismissed"><button v-for="r in excluded" :key="r.key" type="button" class="row minor" :aria-pressed="selected === r.key" @click="selected = r.key"><span><b>{{ label(r) }} <span v-if="progress" class="review-state" :class="stateOf(r)">{{ stateOf(r) === 'confirmed' ? '✓ 已确认' : stateOf(r) === 'pending' ? '○' : words[stateOf(r)] }}</span></b><small>{{ meta(r) }}</small></span></button></template>
         </section>
         <div class="detail">
           <div class="detail-tools"><button class="link" type="button" :aria-pressed="wide" @click="wide = !wide"><Maximize2 :size="14" />{{ wide ? '恢复清单（Z）' : '宽屏看原件（Z）' }}</button></div>
           <template v-if="current?.finding"><BidEvidence :key="current.key" :entry="current.finding" />
-            <div class="decision"><span>{{ findingSource[current.finding.source] }} · 仅处理本项</span><button class="link" type="button" :disabled="busy === current.finding.id" @click="toggle(current.finding)">{{ current.finding.dismissed ? '撤销排除' : '不是问题' }}</button></div>
+            <div v-if="!progress" class="decision"><span>{{ findingSource[current.finding.source] }} · 仅处理本项</span><button class="link" type="button" :disabled="busy === current.finding.id" @click="toggle(current.finding)">{{ current.finding.dismissed ? '撤销排除' : '不是问题' }}</button></div>
           </template>
           <section v-else-if="action" class="action si-card" aria-label="人工核对依据"><header class="section-h"><h3>核对依据</h3><span>原件与记录</span></header>
             <h4>{{ action.text }}</h4><p v-if="action.reason">{{ action.reason }}</p><p class="location">{{ meta(current!) }}</p><p v-if="rule">{{ '第 ' + rule.seq + ' 条：' + rule.text }}</p>
@@ -159,6 +192,19 @@ onBeforeUnmount(() => window.removeEventListener('keydown', keyboard))
               <button v-else type="button" class="link" @click="emit('tender')">查看招标材料</button></aside>
           </section>
           <section v-else class="empty-detail si-card" aria-label="原文证据"><FileSearch :size="26" /><h3>原文证据</h3><p>{{ lane === 'manual' && manual.scans.length ? '展开低置信扫描页，选择一处核对原件。' : '选中一条记录后，在这里对照来源和原件。' }}</p></section>
+          <div v-if="progress && current" class="review-actions" aria-label="经办人核对标注">
+            <div class="review-buttons">
+              <button type="button" :aria-pressed="state === 'confirmed'" :disabled="!!busy" @click="markCurrent('confirmed')">{{ state === 'confirmed' ? '撤销留存（C）' : '确认留存（C）' }}</button>
+              <button type="button" :aria-pressed="state === 'clarify'" :disabled="!!busy" @click="markCurrent('clarify')">{{ state === 'clarify' ? '撤销拟澄清（Q）' : '列入拟澄清（Q）' }}</button>
+              <button type="button" :aria-pressed="state === 'dismissed'" :disabled="!!busy" aria-keyshortcuts="D" @click="markCurrent('dismissed')">{{ state === 'dismissed' ? '撤销排除' : '不是问题' }}</button>
+              <button class="link" type="button" :aria-expanded="noteOpen" @click="noteOpen = !noteOpen">{{ noteOpen ? '收起备注' : reviewInfo?.note ? '编辑备注' : '添加备注' }}</button>
+            </div>
+            <form v-if="noteOpen" class="review-note" @submit.prevent="markCurrent()">
+              <label for="bid-review-note">核对备注</label>
+              <input id="bid-review-note" v-model="editor" maxlength="200" placeholder="记录本项核对事由（200 字以内）" />
+              <button type="submit" :disabled="!!busy || editor.trim() === (reviewInfo?.note ?? '')">保存备注</button>
+            </form>
+          </div>
         </div>
       </div>
       <details v-if="summary" class="coverage si-card"><summary>检查范围与限制 <span>{{ scope }}</span></summary>
@@ -221,6 +267,16 @@ aside { margin-top:16px; padding-top:10px; border-top:1px solid var(--si-hair); 
 .coverage ul { margin:8px 0; padding:0; list-style:none; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
 .coverage li { padding-top:8px; border-top:1px solid var(--si-hair); }
 footer { padding:4px 0 0; }
+.progress { display:inline-block; margin-inline-end:8px; color:var(--si-blue-ink); }
+.review-state { font:var(--si-font-caption); color:var(--si-ink-3); margin-inline-start:3px; white-space:nowrap; }
+.review-state.confirmed { color:var(--si-blue-ink); } .review-state.clarify { color:var(--si-warn-ink); }
+.review-actions { display:grid; gap:6px; padding:6px 0; }
+.review-buttons,.review-note { display:flex; align-items:center; flex-wrap:wrap; gap:5px; }
+.review-buttons button:not(.link),.review-note button,.review-note input { background:var(--si-surface-1); border:1px solid var(--si-hair); border-radius:var(--si-radius-control); padding:5px 7px; color:var(--si-ink-2); font:var(--si-font-meta); }
+.review-buttons button { cursor:pointer; } .review-buttons button[aria-pressed="true"] { background:var(--si-zone-l); color:var(--si-blue-ink); }
+.review-note label { color:var(--si-ink-3); font:var(--si-font-meta); }
+.review-note input { flex:1; min-width:min(100%,180px); }
+.review-note button:disabled { color:var(--si-ink-3); }
 @media(max-width:1100px) { .lanes { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media(max-width:1050px) { .columns { grid-template-columns:minmax(215px,.8fr) minmax(0,1.25fr); } }
 @media(max-width:790px) { .columns,.coverage ul { grid-template-columns:minmax(0,1fr); } .lanes button { flex-wrap:wrap; padding:8px; } .lanes small { display:none; } }

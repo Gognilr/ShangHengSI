@@ -43,6 +43,7 @@ function state(id: string, c?: BidCell) {
   if (c.verdict === 'yes') return complete(id) && c.cite === 'verified' && c.locs.length ? '✓' : '待核原件'
   return ({ no: '疑似未响应', missing: '本机未找到', unclear: '待核原件', manual: '人工核对' } as const)[c.verdict]
 }
+const history = computed(() => bidders.value.flatMap(b => price(b.id)?.opening ? [{ b, entry:price(b.id)!.opening! }] : []))
 const mixed = computed(() => Object.values(pricing.value?.bidders ?? {}).some(p => p.manual_total))
 const showChart = computed(() => !mixed.value && (pricing.value?.compare?.n ?? 0) >= 2)
 const chart = ref<HTMLElement>()
@@ -51,7 +52,7 @@ const points = computed(() => bidders.value.flatMap((b, i) => {
   const value = amount(quote(b.id)?.replace(/%/g, ''))
   const comparison = price(b.id)
   return Number.isFinite(value) && comparison?.vs_mean && !comparison.not_compared && !multiple(b.id)
-    ? [{ id: b.id, value, name: b.code + ' ' + (b.short || b.name), label: b.code, i }] : []
+    ? [{ id: b.id, value, name: b.code + ' ' + (b.short || b.name), label: b.short || b.code, i }] : []
 }))
 const mean = computed(() => amount(pricing.value?.compare?.mean.replace(/%/g, '')))
 const thresholds = computed(() => [...new Set(bidders.value.flatMap(b => {
@@ -60,8 +61,20 @@ const thresholds = computed(() => [...new Set(bidders.value.flatMap(b => {
 }))])
 const x = computed(() => {
   const values = [mean.value, ...points.value.map(p => p.value), ...thresholds.value].filter(Number.isFinite)
-  return scale(Math.min(...values), Math.max(...values), 23, Math.max(24, width.value - 23))
+  return scale(Math.min(...values), Math.max(...values), 36, Math.max(37, width.value - 36))
 })
+// Preserve bidder order when placing labels, but stack close points on individual rows.
+const chartPoints = computed(() => {
+  const levels: number[][] = []
+  return points.value.map(p => {
+    const at = x.value(p.value)
+    let tier = levels.findIndex(row => row.every(q => Math.abs(q-at) >= 78))
+    if (tier < 0) { tier = levels.length; levels.push([]) }
+    levels[tier]!.push(at)
+    return { ...p, tier, at }
+  })
+})
+const axisY = computed(() => Math.max(54, 36 + 19 * Math.max(...chartPoints.value.map(p=>p.tier),0)))
 const aligned = computed(() => pricing.value?.items.slice(0,300) ?? [])
 const pairs = computed(() => (pricing.value?.pairs ?? []).filter(p => bidders.value.some(b => b.id === p.a) || bidders.value.some(b => b.id === p.b)))
 const detail = ref<{ title: string; findings: BidFinding[] }>()
@@ -87,7 +100,7 @@ function showClause(bid: string, r: BidCheck['requirements'][number]) {
 function openQuote(id: string) {
   const row = price(id)
   const source = row?.source
-  if (!row?.manual_total && source?.file_id && source.page && ctx.renderable.value[source.file_id]) ctx.openPage(source.file_id,source.page)
+  if (source?.file_id && source.page && ctx.renderable.value[source.file_id]) ctx.openPage(source.file_id,source.page)
 }
 </script>
 
@@ -97,15 +110,15 @@ function openQuote(id: string) {
     <div ref="chart" class="plot">
       <template v-if="showChart && points.length">
         <h4>书面报价分布</h4>
-        <svg :viewBox="'0 0 ' + width + ' 97'" :height="97" role="img" aria-label="各家文件报价位置、同口径均价和已触发异常低价提示对应参考线">
-          <line :x1="23" :x2="width-23" y1="66" y2="66" class="axis" />
-          <line v-if="Number.isFinite(mean)" :x1="x(mean)" :x2="x(mean)" y1="20" y2="75" class="mean" />
-          <line v-for="v in thresholds" :key="v" :x1="x(v)" :x2="x(v)" y1="20" y2="75" class="threshold" />
-          <g v-for="p in points" :key="p.id">
+        <svg :viewBox="'0 0 ' + (width) + ' ' + (axisY + 13)" :height="axisY + 13" role="img" aria-label="各家文件报价位置、同口径均价和已触发异常低价提示对应参考线">
+          <line :x1="23" :x2="width-23" :y1="axisY" :y2="axisY" class="axis" />
+          <line v-if="Number.isFinite(mean)" :x1="x(mean)" :x2="x(mean)" y1="14" :y2="axisY + 5" class="mean" />
+          <line v-for="v in thresholds" :key="v" :x1="x(v)" :x2="x(v)" y1="14" :y2="axisY + 5" class="threshold" />
+          <g v-for="p in chartPoints" :key="p.id">
             <title>{{ p.name }}：{{ quote(p.id) }}</title>
-            <line :x1="x(p.value)" :x2="x(p.value)" :y1="30 + (p.i % 3)*12" y2="66" class="tick" />
-            <circle :cx="x(p.value)" :cy="30 + (p.i % 3)*12" r="3.5" />
-            <text :x="x(p.value)" :y="22 + (p.i % 3)*12" text-anchor="middle">{{ p.label }}</text>
+            <line :x1="p.at" :x2="p.at" :y1="20 + p.tier * 19" :y2="axisY" class="tick" />
+            <circle :cx="p.at" :cy="20 + p.tier * 19" r="3.5" />
+            <text :x="p.at" :y="13 + p.tier * 19" text-anchor="middle">{{ p.label }}</text>
           </g>
         </svg>
         <p class="legend"><span>┄ 同口径均价 {{ pricing?.compare?.mean }}</span><span v-if="thresholds.length" class="warn">┄ 已触发提示者的其他家均价 × 80%</span></p>
@@ -118,7 +131,7 @@ function openQuote(id: string) {
         <thead><tr><th scope="col">核对项</th><th v-for="b in bidders" :key="b.id" scope="col" :title="b.name">{{ b.code }} {{ b.short || b.name }}</th></tr></thead>
         <tbody>
           <tr><th scope="row">{{ pricing?.quote_mode && pricing.quote_mode !== 'fixed' ? '文件报价 / 费率' : '文件报价' }}</th><td v-for="b in bidders" :key="b.id">
-            <button v-if="!price(b.id)?.manual_total && price(b.id)?.source?.file_id && price(b.id)?.source?.page && ctx.renderable.value[price(b.id)!.source!.file_id!]" type="button"
+            <button v-if="price(b.id)?.source?.file_id && price(b.id)?.source?.page && ctx.renderable.value[price(b.id)!.source!.file_id!]" type="button"
               class="link" @click="openQuote(b.id)">{{ quote(b.id) || '查看报价原件' }}<small> · 原件</small></button>
             <strong v-else>{{ quote(b.id) || '未识别' }}</strong>
             <small v-if="multiple(b.id)" class="danger">多处不同报价：{{ price(b.id)?.totals_found.join(' / ') }}</small>
@@ -148,6 +161,11 @@ function openQuote(id: string) {
       <header><h4>{{ detail.title }}</h4><button class="link" type="button" @click="detail = undefined">收起原件与摘录</button></header>
       <BidEvidence v-for="item in detail.findings" :key="item.id" :entry="item" />
     </section>
+    <details v-if="history.length">
+      <summary>历史人工录入报价（只读）</summary>
+      <p>与书面报价分开展示，仅供追溯，不参与本页的文件报价分布。</p>
+      <ul class="pairs"><li v-for="{b,entry} in history" :key="b.id">{{ b.code }} {{ b.short || b.name }} · {{ entry.amount }}<template v-if="entry.upper"> · {{ entry.upper }}</template><template v-if="entry.note"> · {{ entry.note }}</template></li></ul>
+    </details>
     <details v-if="aligned.length || pairs.length">
       <summary>分项报价对齐明细</summary>
       <p v-if="pricing && pricing.items.length > 300">仅显示前 300 条分项。</p>

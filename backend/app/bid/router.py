@@ -2,15 +2,18 @@
 import json
 from datetime import date, timedelta
 from zoneinfo import ZoneInfo
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from sqlalchemy import delete as sql_delete, func, select, update as sql_update
 from sqlalchemy.orm import Session
 
 from app import content_drafts
 from app.audit import service as audit
 from app.bid import folders, service
-from app.bid.schemas import (BidderInput, DismissInput, FolderInput, FolderPatch, InviteesInput, OpeningPriceInput, PlaceInput,
+from app.bid.schemas import (BidderInput, DismissInput, FolderInput, FolderPatch, InviteesInput, MarkInput, OpeningPriceInput, PlaceInput,
                              PasswordInput, ProjectInput, RequirementInput, RequirementPatch, SigningBatchInput, SigningInput)
 from app.db.base import utcnow
 from app.db.models import BidItem, BidProject, BidRequirement, Task, TaskFile, User
@@ -19,12 +22,35 @@ from app.parsing.pdf import PdfPasswordError, _open
 from app.parsing.model import ParseError
 from app.security import crypto
 from app.security.deps import load_owned_task
-from app.security.errors import AppError, NotFoundError
+from app.security.errors import AppError, NotFoundError, error_response
 from app.security.permissions import require
 from app.security.sessions import client_ip
 from app.tasks import service as tasks, storage
 
-router = APIRouter(prefix="/bid", dependencies=[Depends(require("use.bid"))])
+class _SensitiveBidRead(APIRoute):
+    """Original excerpts, passwords and reports must not be cached, even on denied reads."""
+    endpoints = {"search", "tender_text", "cell_detail", "sent", "model_view", "check_result", "page_image",
+                 "reveal_password", "report", "requirements_view"}
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+        if self.endpoint.__name__ not in self.endpoints or "GET" not in self.methods:
+            return handler
+
+        async def confidential(request):
+            try:
+                response = await handler(request)
+            except AppError as exc:
+                response = error_response(exc.status, exc.code, exc.message)
+            except RequestValidationError:
+                response = error_response(422, "VALIDATION_ERROR", "请求参数不正确")
+            response.headers["Cache-Control"] = "no-store"
+            return response
+
+        return confidential
+
+
+router = APIRouter(prefix="/bid", dependencies=[Depends(require("use.bid"))], route_class=_SensitiveBidRead)
 
 
 def owned(id: str, user: User = Depends(require("use.bid")), db: Session = Depends(get_db)):
@@ -371,8 +397,9 @@ def _changed(db, task):
 
 
 @router.get("/{id}/tender")
-def tender_text(view: str = Query("original", pattern="^(original|ai)$"), task: Task = Depends(owned), db: Session = Depends(get_db)):
+def tender_text(response: Response, view: str = Query("original", pattern="^(original|ai)$"), task: Task = Depends(owned), db: Session = Depends(get_db)):
     """招标文件文字画布；AI 视野只给脱敏后的文字，未脱敏的行不返回内容。"""
+    response.headers["Cache-Control"] = "no-store"
     from app.bid.requirements import markers, tender_nodes
     from app.db.models import DocNode
     files = {str(f.id): f.original_name for f in db.scalars(select(TaskFile).where(TaskFile.task_id == task.id, TaskFile.bidder_id.is_(None)).order_by(TaskFile.seq))}
@@ -567,30 +594,40 @@ def refresh_check(task: Task = Depends(owned), db: Session = Depends(get_db)):
 
 
 @router.get("/{id}/check")
-def check_result(task: Task = Depends(owned), db: Session = Depends(get_db)):
+def check_result(response: Response, task: Task = Depends(owned), db: Session = Depends(get_db)):
     """初审结果：严重 / 提示两档的问题清单、条目、单元格、条款、签章页速览与覆盖说明。"""
     from app.bid import results
+    response.headers["Cache-Control"] = "no-store"
     return results.check_view(db, task)
 
 
 @router.get("/{id}/report", dependencies=[Depends(require("use.export"))])
-def report(scope: str = Query("full", pattern="^(full|clues)$"), task: Task = Depends(owned),
+def report(scope: str = Query("full", pattern="^(full|clues|pricing_xlsx|clarify_docx)$"), task: Task = Depends(owned),
            user: User = Depends(require("use.bid")), db: Session = Depends(get_db)):
-    """Word 问题清单（服务器内存生成、不留存）：full 全部，clues 只含串标线索。初审完成后可导出。"""
+    """初审完成后导出问题清单 / 拟澄清草稿 / 报价表；仅内存生成。"""
     from app.export.bid_docx import build_bid_report
     from app.export.router import _response
     if db.get(BidProject, task.id).stage != "checked":
         raise AppError(409, "REPORT_UNAVAILABLE", "初审完成后才能导出报告")
-    filename, content = build_bid_report(db, task, user, scope)
+    if scope == "pricing_xlsx":
+        from app.export.bid_xlsx import build_pricing_xlsx
+        filename, content = build_pricing_xlsx(db, task, user)
+        response = Response(content, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            headers={"Content-Disposition": f"attachment; filename=\"pricing.xlsx\"; filename*=UTF-8''{quote(filename, safe='')}"})
+    else:
+        filename, content = build_bid_report(db, task, user, scope)
+        response = _response(filename, content)
+    response.headers["Cache-Control"] = "no-store"
     audit.record(db, "report_export", user_id=user.id, target_type="task", target_id=str(task.id), detail={"kind": "bid", "scope": scope})
     db.commit()
-    return _response(filename, content)
+    return response
 
 
 @router.get("/{id}/cell")
-def cell_detail(requirement_id: str, bidder_id: str, task: Task = Depends(owned), db: Session = Depends(get_db)):
+def cell_detail(response: Response, requirement_id: str, bidder_id: str, task: Task = Depends(owned), db: Session = Depends(get_db)):
     """条款证据：条款原文与出处、该家对应片段（含上下文）与判断理由。"""
     from app.bid import results
+    response.headers["Cache-Control"] = "no-store"
     return results.cell_detail(db, task, requirement_id, bidder_id)
 
 
@@ -686,6 +723,27 @@ def dismiss(body: DismissInput, task: Task = Depends(owned), db: Session = Depen
     return results.check_view(db, task)
 
 
+@router.get("/{id}/search")
+def search(response: Response, q: str = Query(..., min_length=1, max_length=60),
+           task: Task = Depends(owned), db: Session = Depends(get_db)):
+    from app.bid import results
+    response.headers["Cache-Control"] = "no-store"
+    return results.search_originals(db, task, q)
+
+
+@router.put("/{id}/marks")
+def mark(body: MarkInput, response: Response, task: Task = Depends(owned), db: Session = Depends(get_db)):
+    from app.bid import results
+    task = _lock_owned(db, task)
+    if db.get(BidProject, task.id, populate_existing=True).stage != "checked":
+        raise AppError(409, "NOT_CHECKED", "请等待本地检查完成")
+    results.mark_review(db, task, body)
+    task.last_activity_at = utcnow()
+    db.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return results.check_view(db, task)
+
+
 @router.get("/{id}/sent")
 def sent(response: Response, task: Task = Depends(owned), db: Session = Depends(get_db)):
     from app.bid import results
@@ -693,9 +751,10 @@ def sent(response: Response, task: Task = Depends(owned), db: Session = Depends(
     return results.sent_view(db, task)
 
 @router.get("/{id}/model")
-def model_view(task: Task = Depends(owned), db: Session = Depends(get_db)):
+def model_view(response: Response, task: Task = Depends(owned), db: Session = Depends(get_db)):
     """片段确认页：将发送的片段（原文与 AI 视野）、条款与回执。"""
     from app.bid import model
+    response.headers["Cache-Control"] = "no-store"
     return model.view(db, task)
 
 

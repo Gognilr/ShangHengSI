@@ -6,6 +6,7 @@ import uuid
 
 from sqlalchemy import delete, func, select
 
+from app.bid import review_marks
 from app.bid.service import _ocr, file as project_file, ocr_result, require_originals
 from app.db.models import BidBidder, BidCell, BidImage, BidItem, BidProject, BidRequirement, DocNode, LlmCall, TaskFile
 from app.security import crypto
@@ -101,24 +102,84 @@ def _uuid(raw):
 
 
 def load_conclusion(project) -> dict:
-    """项目结论的人工处理：{"dismissed": [条目键]}。"""
-    return json.loads(crypto.decrypt_text(project.conclusion_enc)) if project.conclusion_enc else {}
+    """兼容旧项目的 dismissed-only 密文；读取本身不改数据库。"""
+    return review_marks.clean_record(json.loads(crypto.decrypt_text(project.conclusion_enc)) if project.conclusion_enc else {})
+
+
+def _save_review(project, state):
+    project.conclusion_enc = crypto.encrypt_text(json.dumps(state, ensure_ascii=False, sort_keys=True))
 
 
 def dismiss(db, task, key, dismissed):
-    """“不是问题”（可撤销）：条目键须是本项目结论中出现过的事项。不提交。"""
+    """旧接口原样保留；撤销 “不是问题” 不会擦掉未排除条目的新状态。"""
     project = db.get(BidProject, task.id, populate_existing=True, with_for_update=True)
     state = load_conclusion(project)
-    keys = set(state.get("dismissed", []))
     if dismissed:
         c = check_view(db, task)["conclusion"]
         if key not in {e["id"] for level in ("severe", "hint", "dismissed") for e in c[level]}:
             raise NotFoundError("NOT_FOUND", "事项不存在，请刷新页面")
-        keys.add(key)
-    else:
-        keys.discard(key)
-    state["dismissed"] = sorted(keys)
-    project.conclusion_enc = crypto.encrypt_text(json.dumps(state, ensure_ascii=False, sort_keys=True))
+        review_marks.update(state, key, status="dismissed")
+    elif key in state["dismissed"]:
+        review_marks.update(state, key, status="pending")
+    _save_review(project, state)
+
+
+def mark_review(db, task, body):
+    """只接受本项目目前投影的键；路由已锁任务，继续锁结论防交叉覆盖。"""
+    project = db.get(BidProject, task.id, populate_existing=True, with_for_update=True)
+    result = check_view(db, task)["conclusion"]
+    keys = {e["id"] for e in result["findings"]} | {a["key"] for a in result["project_summary"]["manual_actions"]}
+    if body.key not in keys:
+        raise NotFoundError("NOT_FOUND", "事项不存在，请刷新页面")
+    record = load_conclusion(project)
+    review_marks.update(record, body.key, status=body.status, note=body.note, writes_note="note" in body.model_fields_set)
+    _save_review(project, record)
+
+
+def search_originals(db, task, query: str):
+    """只查本任务解析正文/文本框；逐批读密文，返回前五处原文与总命中次数。"""
+    from app.parsing.model import LOW_OCR_CONF
+    from app.redaction.normalize import normalize_value, normalize_with_map
+
+    term = normalize_value(query.strip())
+    if not term.strip():
+        raise AppError(422, "VALIDATION_ERROR", "请输入有效的检索词")
+    bidders = db.execute(select(BidBidder.id, BidBidder.name_enc).where(
+        BidBidder.task_id == task.id).order_by(BidBidder.seq, BidBidder.id)).all()
+    groups = {None: {"bidder_id": None, "name": "招标文件", "total": 0, "matches": []}}
+    for id, name in bidders:
+        groups[id] = {"bidder_id": str(id), "name": crypto.decrypt_text(name), "total": 0, "matches": []}
+    stmt = (select(TaskFile.bidder_id, TaskFile.id, TaskFile.original_name, TaskFile.ext, TaskFile.original_deleted_at,
+                   DocNode.page, DocNode.loc, DocNode.text_enc, DocNode.ocr_conf, DocNode.low_conf_spans)
+            .select_from(DocNode).join(TaskFile, TaskFile.id == DocNode.file_id)
+            .where(DocNode.task_id == task.id, TaskFile.task_id == task.id, TaskFile.parser_version.is_not(None),
+                   TaskFile.parse_error.is_(None), DocNode.part.in_(("body", "textbox")), DocNode.text_enc.is_not(None))
+            .order_by(TaskFile.seq, DocNode.ord))
+    for row in db.execute(stmt.execution_options(yield_per=128)):
+        if row.bidder_id not in groups:
+            continue
+        group = groups[row.bidder_id]
+        text = crypto.decrypt_text(row.text_enc)
+        norm = normalize_with_map(text)
+        group["total"] += norm.text.count(term)
+        start = 0
+        while len(group["matches"]) < 5:
+            at = norm.text.find(term, start)
+            if at == -1:
+                break
+            stop = at + len(term)
+            first, last = norm.index_map[at], norm.index_map[stop - 1] + 1
+            left, right = max(0, first - 52), min(len(text), last + 70)
+            before = ("…" if left else "") + text[left:first]
+            hit = text[first:last]
+            after = text[last:right] + ("…" if right < len(text) else "")
+            group["matches"].append({"file_id": str(row.id), "file": row.original_name, "page": row.page,
+                                     "loc": row.loc, "excerpt": before + hit + after,
+                                     "match_start": len(before), "match_end": len(before) + len(hit),
+                                     "renderable": bool(row.page and renderable(row)),
+                                     "low_ocr": bool(row.low_conf_spans or (row.ocr_conf is not None and row.ocr_conf < LOW_OCR_CONF))})
+            start = stop
+    return {"groups": list(groups.values())}
 
 
 # ---------------------------------------------------------------- 单元格详情
@@ -381,8 +442,10 @@ def check_view(db, task):
             item["level"] = "hint"  # 只改读取投影，保留原记录、条目 ID 与来源定位。
     bidders = {str(b.id): crypto.decrypt_text(b.name_enc) for b in db.scalars(
         select(BidBidder).where(BidBidder.task_id == task.id).order_by(BidBidder.seq))}
+    review = load_conclusion(project)
     view["conclusion"] = conclusion.build(
         view, bidders, local_only=task.policy == "local_only", model_state=project.model_state,
-        baseline=summary.get("baseline"), dismissed=load_conclusion(project).get("dismissed", []))
+        baseline=summary.get("baseline"), dismissed=review["dismissed"])
     conclusion.add_scope(view, summary.get("materials"), files, stage=project.stage, baseline=summary.get("baseline"))
+    review_marks.project_review(view["conclusion"], review)
     return view

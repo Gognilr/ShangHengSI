@@ -9,7 +9,7 @@ import { ApiError } from '@/api/http'
 import { reportApi } from '@/api/report'
 import { useAuthStore } from '@/stores/auth'
 import { bidTrip } from '@/utils/trip'
-import { bidApi, type BidCategory, type BidCheck, type BidFolder, type BidProject, type BidSettings, type BidSigning, type BidSignMark } from '@/api/bid'
+import { bidApi, type BidCategory, type BidCheck, type BidFolder, type BidMarkInput, type BidProject, type BidSettings, type BidSigning, type BidSignMark } from '@/api/bid'
 import RowMore from '@/components/RowMore.vue'
 import SiTrip from '@/components/ui/SiTrip.vue'
 import BidTenderFiles from '@/components/bid/BidTenderFiles.vue'
@@ -22,6 +22,7 @@ import { folderPath } from '@/components/bid/folders'
 import BidSettingsDialog from '@/components/bid/BidSettingsDialog.vue'
 import BidRequirements from '@/components/bid/BidRequirements.vue'
 import { workdeskKey } from '@/components/bid/workdeskKeys'
+import BidParallelSearch from '@/components/bid/BidParallelSearch.vue'
 import BidMaterialDesk from '@/components/bid/BidMaterialDesk.vue'
 import BidResults from '@/components/bid/BidResults.vue'
 import BidSentDrawer from '@/components/bid/BidSentDrawer.vue'
@@ -143,7 +144,7 @@ const shorts = computed(() => shortNames(project.value?.bidders ?? []))
 const codes = computed(() => Object.fromEntries((project.value?.bidders ?? []).map(b => [b.id, b.code.replace(/[（）()]/g, '')])))
 const fileNames = computed(() => Object.fromEntries((project.value?.files ?? []).map(f => [f.id, f.name])))
 const renderable = computed(() => Object.fromEntries((project.value?.files ?? []).map(f => [f.id, !f.original_deleted && !f.needs_password && ['pdf', 'jpg', 'jpeg', 'png'].includes(f.ext)])))
-const ctx: BidResultsContext = { get projectId() { return id.value }, data: check, names, shorts, codes, fileNames, renderable, dismiss, markSigning, openPage }
+const ctx: BidResultsContext = { get projectId() { return id.value }, data: check, names, shorts, codes, fileNames, renderable, dismiss, mark, markSigning, openPage }
 provide(bidResultsKey, ctx)
 async function dismiss(key: string, dismissed: boolean) {
   if (pending.value) return
@@ -151,6 +152,20 @@ async function dismiss(key: string, dismissed: boolean) {
   try { check.value = await bidApi.dismiss(id.value, key, dismissed) }
   catch (e) { notice.value = e instanceof ApiError ? e.message : '没有保存，请重试' }
   finally { saving-- }
+}
+async function mark(body: BidMarkInput) {
+  if (pending.value || saving) return false
+  const taskId = id.value, scope = generation
+  notice.value = ''; saving++
+  try {
+    const updated = await bidApi.mark(taskId, body)
+    if (generation !== scope) return false
+    check.value = updated
+    return true
+  } catch (e) {
+    if (generation === scope) notice.value = e instanceof ApiError ? e.message : '没有保存，请重试'
+    return false
+  } finally { saving-- }
 }
 async function markSigning(pages: BidSigning[], mark: BidSignMark | null) {
   if (!pages.length || pending.value || saving) return
@@ -302,12 +317,12 @@ async function reopen() {
   catch { return }
   await mutate(() => bidApi.reopen(id.value), true)
 }
-async function exportReport(scope: 'full' | 'clues') {
+async function exportReport(scope: 'full' | 'clues' | 'pricing_xlsx' | 'clarify_docx') {
   if (exporting.value) return
   exporting.value = true
   try {
     if (await reportApi.bid(id.value, scope) === 'downloaded') {
-      ElMessage.info(`${scope === 'full' ? '问题清单' : '跨家线索'}已发起下载，请在下载记录中确认。`)
+      ElMessage.info(`${({ full:'问题清单', clues:'跨家线索', pricing_xlsx:'报价核对表', clarify_docx:'拟澄清事项草稿' } as const)[scope]}已发起下载，请在下载记录中确认。`)
     }
   } catch (e) { ElMessage.error(e instanceof ApiError ? e.message : '导出失败，请稍后重试') }
   finally { exporting.value = false }
@@ -442,6 +457,8 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
             <el-dropdown-item v-if="phase === 'results'" :disabled="reopenBlock" @click="reopen">返回修改材料</el-dropdown-item>
             <el-dropdown-item v-if="phase === 'results'" :disabled="exporting || !auth.can('use.export')" @click="exportReport('clues')">只导出跨家线索</el-dropdown-item>
             <el-dropdown-item v-else :disabled="blocked || !project.files.length" @click="reparse">重新读取全部文件</el-dropdown-item>
+            <el-dropdown-item v-if="phase === 'results'" :disabled="exporting || !auth.can('use.export')" @click="exportReport('pricing_xlsx')">导出报价核对表（Excel）</el-dropdown-item>
+            <el-dropdown-item v-if="phase === 'results'" :disabled="exporting || !auth.can('use.export')" @click="exportReport('clarify_docx')">导出拟澄清事项草稿（Word）</el-dropdown-item>
             <el-dropdown-item v-if="(project.sent_count ?? 0) > 0" @click="sentOpen = true">查看实际发送内容</el-dropdown-item>
             <el-dropdown-item divided class="danger-item" @click="removeProject">删除项目</el-dropdown-item>
           </RowMore>
@@ -458,7 +475,10 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
       <SiNotice v-if="notice" class="alert" :title="notice" type="warning" @close="notice = ''" />
       <SiNotice v-if="project.check.state === 'failed'" class="alert" type="error" :closable="false" :title="`检查没有完成：${project.check.error ?? '请重新开始'}`" />
 
-      <BidMaterialDesk v-if="phase === 'results'" :project="project" :conclusion="conclusion" :selected="selected" @tender="tenderOpen = true" @files="bidderOpen = $event" @bidder="selectBidder" @clear="selected = ''" />
+      <BidMaterialDesk v-if="phase === 'results'" :project="project" :conclusion="conclusion" :selected="selected" @tender="tenderOpen = true" @files="bidderOpen = $event" @bidder="selectBidder" @clear="selected = ''">
+        <template #search><BidParallelSearch /></template>
+      </BidMaterialDesk>
+      <div v-if="phase === 'results'" id="bid-original-search-results" />
       <BidResults v-if="phase === 'results'" class="results" :project="project" :bidder="selected" :model-key="modelKey" @changed="load(false)" @refresh="refreshCheck" @clear="selected = ''" @tender="tenderOpen = true" @retry="loadCheck" @files="bidderOpen = $event" />
 
       <template v-if="phase !== 'results'">

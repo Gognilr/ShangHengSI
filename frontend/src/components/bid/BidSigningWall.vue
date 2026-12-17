@@ -27,7 +27,9 @@ async function select(s?: BidSigning, reveal = false) {
   activeKey.value = key(s)
   if (reveal) {
     await nextTick()
-    root.value?.querySelector('.picked')?.scrollIntoView({ block: 'nearest' })
+    const card = root.value?.querySelector<HTMLElement>('.picked')
+    card?.scrollIntoView({ block: 'nearest' })
+    card?.focus({ preventScroll:true })
   }
 }
 async function mark(s: BidSigning, next: BidSignMark) {
@@ -111,7 +113,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', keys))
         <span v-else-if="pending.length > 500" class="hint">超过 500 页，请逐页标注。</span>
       </header>
       <div class="tiles">
-        <article v-for="s in visible" :key="key(s)" :class="{ picked: activeKey === key(s), cropped, missing: s.mark === 'missing' }" @focusin="select(s)">
+        <article tabindex="-1" v-for="s in visible" :key="key(s)" :class="{ picked: activeKey === key(s), cropped, missing: s.mark === 'missing' }" @focusin="select(s)">
           <button v-if="canPreview(s)" type="button" class="preview" :aria-label="`看大图：${s.file} 第 ${s.page} 页`" @click="select(s); show(s)">
             <img :src="bidApi.pageUrl(ctx.projectId, s.file_id, s.page!, 520)" :alt="`${s.file} 第 ${s.page} 页`" loading="lazy" @error="(event: Event) => { (event.target as HTMLImageElement).hidden = true }">
             <span class="preview-fallback">无法显示页图时请查阅原件</span>
