@@ -1013,3 +1013,143 @@ def test_format_retry_removes_previous_streamed_findings(db_sessionmaker, owner,
         assert len(rows) == 1 and rows[0].seq == 1 and rows[0].id not in attempts
         assert rows[0].law_verification['items'] == [] and not rows[0].law_unverified
         assert db.get(ReviewRun, run.id).status == 'completed'
+
+def test_l06_conditions_only_on_final_owner_projection(db_sessionmaker, owner, ready_task, llm, monkeypatch, login, make_user):
+    """真实审核流、冻结证据、详情与单条返回；不启用真实模型，不查询当前法规正文。"""
+    import io
+    from datetime import date
+    from docx import Document
+    from sqlalchemy import event
+    from app.db.models import LawArticle, Role, TaskFile, UserRole
+    from app.laws import retrieve
+    from app.laws.citations import snapshot
+    from tests.test_law_citations import add_law
+    from tests.test_law_conditions import CONTRACT, RULE, TITLE
+
+    doc = Document()
+    doc.add_paragraph('虚构设备供货合同')
+    doc.add_paragraph(CONTRACT)
+    contents = io.BytesIO()
+    doc.save(contents)
+    task = ready_task(owner, [('虚构设备合同.docx', contents.getvalue())])
+    with db_sessionmaker() as db:
+        file = db.scalar(select(TaskFile).where(TaskFile.task_id == task.id))
+        file.doc_type = 'contract'
+        target = db.scalar(select(DocNode).where(DocNode.file_id == file.id, DocNode.ord == 2))
+        loc = target.loc
+        law = add_law(db, TITLE, published=date(2025, 3, 1), texts=(('第3条', RULE), ('第4条', '供货人应保存虚构补查附件。')))
+        article = db.scalar(select(LawArticle).where(LawArticle.law_id == law.id, LawArticle.seq == 1))
+        sent = dict(snapshot(law, article), id=article.id, score=0.9)
+        article_id, file_id = article.id, file.id
+        settings_store.set_setting(db, 'laws.refs_enabled', True, None)
+        db.commit()
+
+    monkeypatch.setattr(retrieve.engine, 'embed', lambda texts, kind: [[1.0] + [0.0] * 1023 for _ in texts])
+    monkeypatch.setattr(retrieve, 'search', lambda *args: [sent])
+    run = new_run(db_sessionmaker, task, owner)
+    provisional = []
+
+    class Stream(httpx.SyncByteStream):
+        def __init__(self, output):
+            self.output = output
+
+        def __iter__(self):
+            text = json.dumps(self.output.pop('findings'), ensure_ascii=False)
+            tail = ',' + json.dumps(self.output, ensure_ascii=False)[1:]
+
+            def piece(value):
+                return ('data: ' + json.dumps({'choices': [{'delta': {'content': value}}]}, ensure_ascii=False) + '\n\n').encode()
+
+            yield piece('{"findings":' + text)
+            with db_sessionmaker() as db:
+                current = db.get(ReviewRun, run.id)
+                detail = service.run_detail(db, current)
+                assert current.status == 'running' and detail.findings[0].law_verification['items'][0]['quote_match'] == 'equal'
+                assert not detail.findings[0].condition_checks
+                provisional.append(detail.findings[0].id)
+            yield piece(tail)
+            yield b'data: [DONE]\n\n'
+
+    def handler(request):
+        body = json.loads(request.content)
+        _, payload = build_reply(body)
+        output = json.loads(payload['choices'][0]['message']['content'])
+        assert '[LAW1]' in body['messages'][1]['content']
+        output['findings'] = [dict(title='期限需核对', problem='请人工核对所示期限', severity='中', category='法律',
+                                   locs=[loc], quote=CONTRACT, law_refs=['LAW1'],
+                                   basis=f'《{TITLE}》第3条：“{RULE}”；《{TITLE}》第4条。')]
+        return httpx.Response(200, headers={'content-type': 'text/event-stream'}, stream=Stream(output))
+
+    requests = llm(handler=handler)
+    run_job(db_sessionmaker, run.id)
+    assert len(requests) == 1 and provisional
+    sent_prompt = requests[0].content
+    route = f'/api/v1/runs/{run.id}'
+    client, csrf = login(owner.username)
+    with db_sessionmaker() as db:
+        row = db.scalar(select(Finding).where(Finding.run_id == run.id))
+        rid, fid = run.id, row.id
+        assert row.quote_orig_enc and row.cite_status == 'verified' and row.id not in provisional
+        saved = json.dumps(row.law_verification, ensure_ascii=False, sort_keys=True)
+        assert 'condition_checks' not in saved
+        assert db.scalar(select(func.count()).select_from(LlmCall).where(LlmCall.run_id == run.id)) == 1
+        # 复制一条测试批量取锚。B 层必须按轮次而不是按问题执行新增的锚点查询。
+        db.add(Finding(run_id=rid, task_id=task.id, seq=2, title='另一处核对', problem=row.problem,
+                       basis=row.basis, severity=row.severity, category=row.category, locs=row.locs, cite_status='verified',
+                       quote_orig_enc=row.quote_orig_enc, quote_snapshot_enc=row.quote_snapshot_enc,
+                       law_refs=row.law_refs, law_verification=row.law_verification, law_unverified=row.law_unverified))
+        db.commit()
+        statements = []
+        engine = db.get_bind()
+
+        def observe(conn, cursor, sql, parameters, context, executemany):
+            statements.append(sql.lower())
+        event.listen(engine, 'before_cursor_execute', observe)
+        try:
+            both = service.run_detail(db, db.get(ReviewRun, rid)).findings
+        finally:
+            event.remove(engine, 'before_cursor_execute', observe)
+        assert len(both) == 2 and all(f.condition_checks[0]['reasons'] == ['deadline'] for f in both)
+        assert sum('select doc_nodes.loc, doc_nodes.text_enc, doc_nodes.clause_no' in sql for sql in statements) == 1
+        assert not any(' from law_articles' in sql.replace('\n', ' ') for sql in statements)
+
+    response = client.get(route)
+    assert response.status_code == 200
+    item = next(f for f in response.json()['findings'] if f['id'] == str(fid))
+    checks = item['condition_checks']
+    assert checks[0]['reasons'] == ['deadline'] and item['severity'] == 'medium' and item['cite_status'] == 'verified'
+    assert item['law_verification']['local_refs'] and item['law_verification']['items'][checks[0]['evidence_index']]['origin'] == 'sent_ref'
+    patch = client.patch(f'/api/v1/findings/{fid}', headers={'X-CSRF-Token': csrf}, json={'handling_status': 'adopted'})
+    assert patch.status_code == 200 and patch.json()['condition_checks'] == checks
+
+    with db_sessionmaker() as db:
+        db.get(LawArticle, article_id).text = '今天的新法规不是审查时原文。'
+        for role in db.scalars(select(Role).join(UserRole).where(UserRole.user_id == owner.id)):
+            role.permissions = list(dict.fromkeys([p for p in role.permissions if p != 'content.laws'] + ['sys.lawsync']))
+        db.commit()
+    after = next(f for f in client.get(route).json()['findings'] if f['id'] == str(fid))
+    assert after['condition_checks'] == checks and not after['law_verification']['local_refs']
+    assert after['law_refs'][0]['text'] == RULE and '虚构补查附件' not in str(after)
+    another, token = login(make_user('unrelated-law-owner', role='admin').username)
+    assert another.get(route).status_code == 404
+    assert another.patch(f'/api/v1/findings/{fid}', headers={'X-CSRF-Token': token}, json={'handling_status': 'adopted'}).status_code == 404
+
+    with db_sessionmaker() as db:
+        row = db.get(Finding, fid)
+        original_locs = row.locs
+        row.locs = [*original_locs, 'F1-P1']
+        db.flush()
+        wide = next(f for f in service.run_detail(db, db.get(ReviewRun, rid)).findings if f.id == fid)
+        assert wide.condition_checks[0]['reasons'] == ['contract_source'] and wide.condition_checks[0]['contract_span'] is None
+        row.locs = original_locs
+        ref = db.get(TaskFile, file_id)
+        ref.original_deleted_at = db.get(ReviewRun, rid).finished_at
+        db.commit()
+
+    final = next(f for f in client.get(route).json()['findings'] if f['id'] == str(fid))
+    assert final['condition_checks'][0]['reasons'] == ['contract_source']
+    assert final['condition_checks'][0]['contract_span'] is None
+    with db_sessionmaker() as db:
+        assert saved == json.dumps(db.get(Finding, fid).law_verification, ensure_ascii=False, sort_keys=True)
+        assert db.scalar(select(func.count()).select_from(LlmCall).where(LlmCall.run_id == run.id)) == 1
+    assert len(requests) == 1 and sent_prompt == requests[0].content and b'condition_checks' not in sent_prompt

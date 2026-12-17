@@ -37,7 +37,9 @@ from app.db.models import (
     User,
 )
 from app.laws.citations import present as present_law_check
+from app.laws.conditions import ConditionCheck, compare_conditions, may_have_conditions
 from app.models_api import select_model
+from app.parsing.model import LOW_OCR_CONF, with_clause_no
 from app.llm.gateway import describe_reasons
 from app.llm import gateway, usage
 from app.redaction.engine import (build_outbound, learn_confirmed_names, load_redaction_map, load_date_pairs,
@@ -130,6 +132,8 @@ class FindingOut(BaseModel):
     law_refs: list[dict] = []
     law_unverified: bool = False
     law_verification: dict | None = None
+    # 只在已完成合同审查且有明确已发来源时，按可见快照即时投影；不落库。
+    condition_checks: list[ConditionCheck] | None = None
     source: str = 'model'
     handling_status: str
     handling_note: str | None
@@ -658,6 +662,8 @@ class _View:
         self.locals = {}
         self.shared_findings = None
         self.can_read_laws = None
+        self.condition_run = run if run is not None and run.status == "completed" and run.main_doc_type == "contract" else None
+        self.condition_anchors: dict[str, tuple[str, str | None]] = {}
         # invented：模型写出的、合乎代号文法但对照表里没有的代号（V36-R-04，单列以便比较各模型改写代号的程度）
         self.restore_stats = dict(restored=0, marked=0, invented=0)
         self.file_names = dict(db.execute(select(TaskFile.seq, TaskFile.original_name)
@@ -677,7 +683,50 @@ class _View:
         self.restore_stats['invented'] += sum(mark.kind == 'unknown' for mark in result.marks)
         return result
 
+    @staticmethod
+    def _condition_loc(f: Finding) -> str | None:
+        # verified 可能来自模糊核对或第二个位置。沿用问题也不证明当前稿的同一锚点。
+        if (f.seq > 0 and not f.missing and f.cite_status == "verified" and f.carry in (None, "new")
+                and f.prev_finding_id is None and len(f.locs or ()) == 1 and f.quote_orig_enc and f.quote_snapshot_enc):
+            return f.locs[0]
+        return None
+
+    def _load_condition_anchors(self, findings: list[Finding]) -> None:
+        if self.condition_run is None:
+            return
+        locs = {loc for f in findings if may_have_conditions(f.law_verification)
+                and (loc := self._condition_loc(f)) is not None}
+        if not locs:
+            return
+        # 一轮一次。仅查询候选原文位置，不能为了比对唤醒临时原件或读取整份附件。
+        rows = (select(DocNode.loc, DocNode.text_enc, DocNode.clause_no, DocNode.ocr_conf, DocNode.low_conf_spans)
+                .join(TaskFile, TaskFile.id == DocNode.file_id).join(Task, Task.id == TaskFile.task_id)
+                .where(DocNode.task_id == self.task_id, TaskFile.task_id == self.task_id, DocNode.loc.in_(locs),
+                       Task.kind.in_(("review", "assistant")), Task.status.not_in(("parsing", "parse_failed")),
+                       TaskFile.doc_type == "contract", TaskFile.original_deleted_at.is_(None), TaskFile.parse_error.is_(None),
+                       DocNode.part == "body", DocNode.kind.in_(("paragraph", "list_item", "ocr_block")),
+                       DocNode.text_enc.is_not(None)))
+        if self.condition_run.file_ids is not None:
+            rows = rows.where(TaskFile.id.in_([uuid.UUID(str(i)) for i in self.condition_run.file_ids]))
+        for row in self.db.execute(rows):
+            if row.low_conf_spans or (row.ocr_conf is not None and row.ocr_conf < LOW_OCR_CONF):
+                continue
+            try:
+                self.condition_anchors[row.loc] = (crypto.decrypt_text(row.text_enc), row.clause_no)
+            except (crypto.DecryptionError, UnicodeDecodeError):
+                # 源节点已不可读时保持现有历史视图，不把备份快照冒充当前可定位原句。
+                continue
+
+    def _condition_quote(self, f: Finding, quote: str | None, excerpt: str | None) -> str | None:
+        loc = self._condition_loc(f)
+        if not loc or loc not in self.condition_anchors or not excerpt:
+            return None
+        text, number = self.condition_anchors[loc]
+        # 满足唯一正文位置、当轮整段快照一致、引用覆盖完整单节点。只输出原本可见的 quote_excerpt。
+        return excerpt if quote == with_clause_no(text, number) and excerpt.strip() == text.strip() else None
+
     def locations(self, findings: list[Finding], *, include_pages=False) -> dict[str, str]:
+        self._load_condition_anchors(findings)
         return self.readable({f.locs[0] for f in findings if f.locs}, include_pages=include_pages)
 
     def readable(self, locs, *, include_pages=False) -> dict[str, str]:
@@ -736,6 +785,7 @@ class _View:
             from app.content_drafts import shared_sources
             self.shared_findings = shared_sources(self.db, "template", select(Finding.id).where(Finding.task_id == self.task_id))
         quote = crypto.decrypt_text(f.quote_snapshot_enc) if f.quote_snapshot_enc is not None else None
+        excerpt = crypto.decrypt_text(f.quote_orig_enc) if f.quote_orig_enc is not None else None
         locs = [str(x) for x in (f.locs or [])]
         checked = {key: self.checked(getattr(f, key), clause=key in ('suggested_text', 'discussed_text'),
                                      loc=locs[0] if locs else None)
@@ -747,16 +797,20 @@ class _View:
             from app.security.permissions import user_permissions
             owner = self.db.scalar(select(Task.owner_id).where(Task.id == self.task_id))
             self.can_read_laws = bool(owner) and 'content.laws' in user_permissions(self.db, owner)
+        law_verification = present_law_check(f, values, bool(self.can_read_laws))
+        conditions = None
+        if self.condition_run is not None and f.run_id == self.condition_run.id and f.seq > 0:
+            conditions = compare_conditions(law_verification, f.law_refs or [], self._condition_quote(f, quote, excerpt)) or None
         return FindingOut(
             id=f.id, seq=f.seq, category=f.category, severity=f.severity,
             req_ids=[str(x) for x in (f.req_ids or [])], locs=locs,
             location=locations.get(locs[0]) if locs else None, missing=f.missing, cite_status=f.cite_status,
-            quote=quote, quote_excerpt=crypto.decrypt_text(f.quote_orig_enc) if f.quote_orig_enc is not None else None,
+            quote=quote, quote_excerpt=excerpt,
             **values, marks=marks, unresolved=sum(len(v) for v in marks.values()),
             handling_status=f.handling_status, handling_note=f.handling_note, shared=f.id in self.shared_findings,
             discussed_at=f.discussed_at, discussed_message_id=f.discussed_message_id if f.discussed_text else None, use_discussed=bool(f.use_discussed and f.discussed_text),
             law_refs=f.law_refs, law_unverified=f.law_unverified,
-            law_verification=present_law_check(f, values, bool(self.can_read_laws)),
+            law_verification=law_verification, condition_checks=conditions,
             source=f.source, carry=f.carry, carry_note=self.text(f.carry_note),
         )
 
