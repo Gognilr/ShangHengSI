@@ -45,7 +45,7 @@ _DIRECT = re.compile(r'\s*(?:明确)?(?:原文(?:为|如下)?|规定如下|条�
 _UNCLEAR_DIRECT = re.compile(
     r'[“”「」"‘’；;]|[。！？!?](?=.)|(?<!\d)[.．](?=.)|[.．](?=\D)|'
     r'建议|请(?:注意|核对|核实|复核|确认|补充|修改)|(?:需|应)(?:人工)?(?:核对|复核|确认)|'
-    r'据此|审查意见|经审查|本合同|我方|甲方|乙方'
+    r'据此|审查意见|经审查|本合同|我方|甲方|乙方|现有约定|与之不符|(?:存在|构成)[^。；]{0,14}风险'
 )
 # 只查找数值的边界，不改写数值。逗号仅在后跟一组三位数字时属于同一数值。
 _MEASURE = re.compile(
@@ -581,7 +581,7 @@ def merge_evidence(target, other) -> None:
                 item['checked_at'] = when
             if origin is other:
                 # 只保留归属标记。候选/未知编号没有对应的意见原句，不能随正文一起归到主意见。
-                if field == 'law_refs' and item not in merged['items'] or (
+                if (field == 'law_refs' and item not in merged['items']) or (
                         field in FIELDS and getattr(target, field, None) != getattr(other, field, None)):
                     item['detached'] = True
             if item not in merged['items']:

@@ -193,6 +193,8 @@ def test_r3_only_compare_unambiguous_direct_quotes(db_sessionmaker):
             ('三', '原文：' + rule + '建议补充违约责任。', 'uncertain'),
             ('三', '规定如下：' + rule + '请核对。', 'uncertain'),
             ('三', '原文：供货人不得转让合同，建议补充违约责任。', 'uncertain'),
+            ('三', '规定如下：供货人不得转让合同，存在违约风险。', 'uncertain'),
+            ('三', '原文：供货人不得转让合同，现有约定与之不符。', 'uncertain'),
             ('三', '原文：' + rule + '\n请复核。', 'uncertain'),
             ('四', '原文：' + rule + next_rule, 'uncertain'),
             ('四', '规定如下：' + rule + '受让人无须确认。', 'uncertain'),
