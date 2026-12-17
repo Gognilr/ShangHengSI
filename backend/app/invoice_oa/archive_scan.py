@@ -17,6 +17,12 @@ def _digest(ids):
 def _register(db, t, s, affairs, now, priority):
     if not affairs:
         return 0
+    # 正在识别的旧行可能处于未提交更新中，直接 ON CONFLICT 会等它释放事务锁。
+    existing = set(db.scalars(select(Item.affair_id).where(
+        Item.template_id == t.id, Item.affair_id.in_(affairs))))
+    affairs = [aid for aid in affairs if aid not in existing]
+    if not affairs:
+        return 0
     known = set(db.scalars(select(InvoiceOAOrder.affair_id).where(
         InvoiceOAOrder.template_id == t.id, InvoiceOAOrder.affair_id.in_(affairs),
         InvoiceOAOrder.attachment_pending.is_(False))))

@@ -398,7 +398,8 @@ def test_default_worker_thread_groups(monkeypatch):
     assert [t['args'][-1] for t in threads].count(('transcribe',)) == 1
     assert [t['args'][-1] for t in threads].count(('translate',)) == 1
     assert [t["args"][-1] for t in threads].count(("invoice_oa_sync",)) == 1
-    assert len({t["args"][1] for t in threads}) == 20
+    assert [t["args"][-1] for t in threads].count(("invoice_oa_archive",)) == 1
+    assert len({t["args"][1] for t in threads}) == 21
 
 
 def test_eight_reviews_with_gateway_sessions_and_heartbeats(handlers, db_sessionmaker, monkeypatch):

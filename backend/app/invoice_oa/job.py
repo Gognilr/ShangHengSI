@@ -65,7 +65,7 @@ def handle(db, payload):
                 Job.type == JOB, Job.status.in_(statuses), Job.payload["template_id"].astext == str(tid),
                 Job.payload["mode"].astext == next_mode))):
             jobs.enqueue(db, JOB, {"template_id": str(tid), "mode": next_mode},
-                         run_after=now + timedelta(seconds=1 if next_mode == "archive" else 2))
+                         run_after=None if next_mode == "archive" else now + timedelta(seconds=2))
     db.commit()
 
 

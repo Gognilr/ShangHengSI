@@ -42,7 +42,14 @@ def enqueue(db: Session, type: str, payload: dict, *, run_after: datetime | None
 
 def claim(db: Session, worker_id: str, types: tuple[str, ...], *, bid_ocr: bool | None = None) -> Job | None:
     """按类型取一条到期的 queued 任务：置 running、更新锁与心跳，并提交。"""
+    # 独立查新线程只认已有 OA 任务的 archive 模式，不引入新的数据库任务类型。
+    archive_lane = types == ("invoice_oa_archive",)
+    if archive_lane:
+        types = ("invoice_oa_sync",)
     queued = select(Job).where(Job.status == "queued", Job.run_after <= func.now(), Job.type.in_(types))
+    if types == ("invoice_oa_sync",):
+        discovery = Job.payload["mode"].astext == "archive"
+        queued = queued.where(discovery if archive_lane else discovery.is_not(True))
     if bid_ocr is not None:
         is_ocr = (Job.type == "bid") & (Job.payload["stage"].astext == "ocr")
         queued = queued.where(is_ocr if bid_ocr else is_ocr.is_not(True))

@@ -19,6 +19,18 @@ _TERMINAL = {"recognized", "ignored", "manual_ignored", "unrecognized", "partial
 _AUTO_IGNORE_EXTS = frozenset({"xls", "xlsx", "csv", "et", "txt"})
 
 
+def image_extension(extension, data=None):
+    """仅纠正已许可图片类型。后续仍执行文件头、大小和解码检查。"""
+    ext = (extension or "").lower().lstrip(".")
+    if ext in ("jfif", "jpeg"):
+        ext = "jpg"
+    if data is not None and ext in ("jpg", "png"):
+        for kind in ("jpg", "png"):
+            if intake._sniff(kind, data):
+                return kind
+    return ext
+
+
 class AttachmentRetry(Exception):
     """可重试的固定类别，不泄露文件名、单号、原文或 URL。"""
 
@@ -109,7 +121,7 @@ def _recognize_archive(db, archive_ext: str, data: bytes, allow_ocr: bool) -> tu
     budget = service.MAX_OCR_PAGES
     saw_non_invoice = False
     for idx, (_member_name, member_ext, body) in enumerate(members, start=1):
-        raw_ext = member_ext.lower().lstrip(".")
+        raw_ext = image_extension(member_ext, body)
         if raw_ext in _AUTO_IGNORE_EXTS:
             saw_non_invoice = True
             continue
@@ -148,7 +160,7 @@ def process_attachment(db, client, order, matched_ref, *, allow_ocr=True):
         attachment.file_name_enc = crypto.encrypt_text(matched_ref.filename)
     if attachment.parse_status in _TERMINAL:
         return attachment.parse_status
-    raw_ext = matched_ref.extension.lower().lstrip(".") if matched_ref.extension else ""
+    raw_ext = image_extension(matched_ref.extension)
     if raw_ext in _AUTO_IGNORE_EXTS:
         attachment.parse_status = "ignored"
         return attachment.parse_status
@@ -172,6 +184,8 @@ def process_attachment(db, client, order, matched_ref, *, allow_ocr=True):
             return attachment.parse_status
         raise AttachmentRetry("download_failed") from None
     digest = hashlib.sha256(data).hexdigest()
+    if attachment.file_sha256 and attachment.file_sha256 != digest:
+        raise AttachmentRetry("attachment_changed")
     if is_archive:
         result, arc_err = _recognize_archive(db, ext, data, allow_ocr)
         if arc_err is not None or result is None:

@@ -5,7 +5,7 @@ import uuid
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import delete, func, or_, select, text
 
 from app.db.models import (
     InvoiceOAConnection, InvoiceOATemplate, InvoiceOAOrder, InvoiceOAAttachment,
@@ -480,8 +480,14 @@ def _drain(db, client, t, s, now):
         except (OAError, mapper.MappingError, AttachmentRetry) as exc:
             if exc.code in _BLOCKING:
                 raise
+            if exc.code == "archive_mismatch_template" and not entry.flow_id:
+                # 仅在事项一致且两个内部模板字段一致时归为范围外。重新配置会清空旧范围。
+                entry.due_at = None
+                entry.attempts = 0
+                continue
             _retry_item(entry, now)
     db.flush()
+    db.refresh(s, ["next_drain_at"], with_for_update=True)
     s.next_drain_at = db.scalar(select(func.min(item.due_at)).where(*pending))
     more = s.next_drain_at is not None and s.next_drain_at <= now
     # 首轮历史存量可能很大。整批仅命中深页旧单时交回定时器，避免连续打满 OA。
@@ -566,8 +572,9 @@ def run_template(db, template_id, *, now=None, client_factory=None, kind="auto")
     now = now or datetime.now(UTC)
     if now.tzinfo is None or kind not in ("auto", *_MODES):
         raise ValueError("invalid_sync_request")
-    # 范围是事务而非进程：多 worker 或多次排队仍只有一个 OA 下载在途。
-    if not db.scalar(text("SELECT pg_try_advisory_xact_lock(1936289908, 3903)")) or not db.scalar(
+    # 查新只读取目录，独占自己的锁。其余模式仍串行下载。
+    lock_key = 3905 if kind == "archive" else 3903
+    if not db.scalar(text("SELECT pg_try_advisory_xact_lock(1936289908, :key)"), {"key": lock_key}) or not db.scalar(
             text("SELECT pg_try_advisory_xact_lock_shared(1936289908, 3902)")):
         db.rollback()
         return _result("deferred", "busy")
@@ -575,7 +582,8 @@ def run_template(db, template_id, *, now=None, client_factory=None, kind="auto")
     if not state.live_allowed(db):
         db.rollback()
         return _result("disabled", "field_gate_closed")
-    s = db.scalar(select(InvoiceSyncState).where(InvoiceSyncState.template_id == template_id).with_for_update())
+    query = select(InvoiceSyncState).where(InvoiceSyncState.template_id == template_id)
+    s = db.scalar(query.with_for_update() if kind in ("archive", "backfill", "auto") else query)
     t = db.get(InvoiceOATemplate, template_id)
     c = db.get(InvoiceOAConnection, t.connection_id) if t else None
     if not (s and t and c and c.enabled and t.enabled and not s.paused and s.history_start):
@@ -613,13 +621,16 @@ def run_template(db, template_id, *, now=None, client_factory=None, kind="auto")
                     result = _payments(db, client, t, s, mode, now)
     except (OAError, mapper.MappingError, AttachmentRetry, AppError) as exc:
         code = exc.code
+        db.refresh(s, ["failures", "next_retry_at"], with_for_update=True)
         _failure(s, mode, code, now)
         result = _result("deferred" if code == "ocr_deferred" else "failed", code, mode)
     except Exception:
         # 包括库/解析异常；不写可能附带 URL、票面值或凭据的异常消息。
+        db.refresh(s, ["failures", "next_retry_at"], with_for_update=True)
         _failure(s, mode, "sync_internal", now)
         result = _result("failed", "sync_internal", mode)
     else:
+        db.refresh(s, ["failures", "next_retry_at"], with_for_update=True)
         if result["code"] in ("archive_review", "flow_review"):
             _set_failure(s, mode, {"mode": mode, "code": result["code"], "attempts": 1,
                                    "retry_at": (now + _INTERVAL[mode]).isoformat()})
@@ -656,7 +667,8 @@ def fetch_attachment_content(db, attachment_id: uuid.UUID, *, client_factory=Non
             if target_ref is None:
                 raise AppError(409, "OA_ATTACHMENT_MISSING", "OA 报销单中已找不到该附件，请核对后选择忽略")
             from app.invoice import intake
-            ext = intake.EXTS.get((target_ref.extension or "").lower().lstrip("."))
+            from app.invoice_oa.attachments import image_extension
+            ext = intake.EXTS.get(image_extension(target_ref.extension))
             if ext not in ("pdf", "jpg", "png", "zip", "rar", "7z"):
                 raise AppError(422, "OA_PREVIEW_UNSUPPORTED", "该附件格式不支持在线预览，请核对 OA 原单")
             data = client.download(target_ref.file_id, ext, expected_size=target_ref.size)
@@ -703,7 +715,7 @@ def reparse_attachment(db, attachment_id: uuid.UUID, *, client_factory=None) -> 
                 InvoiceSource.identity_id.is_(None),
             ))
             attachment.parse_status = "pending"
-            attachment.file_sha256 = None
+            # 保留既有摘要，阻止同一引用的文件内容被替换后沿用旧票据关联。
             db.flush()
             process_attachment(db, client, order, target_ref, allow_ocr=True)
             refresh_oa_order(db, order)

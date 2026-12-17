@@ -175,6 +175,68 @@ def _monitor(db_sessionmaker, tid, monkeypatch):
                            archive_id="-17", oa_template_id="19")
 
 
+def test_archive_lane_and_foreign_template(world, monkeypatch, db_sessionmaker):
+    from sqlalchemy import text
+    from app.db import jobs
+    (a, _), mock, now, _ = world
+    _monitor(db_sessionmaker, a, monkeypatch)
+    mock.archive_rows = {"23": FLOW_A}
+    with db_sessionmaker.begin() as db:
+        t = db.get(InvoiceOATemplate, a)
+        t.field_map = dict(t.field_map, oa_template_id="20")
+        for mode in ("drain", "archive"):
+            jobs.enqueue(db, "invoice_oa_sync", {"mode": mode})
+    with db_sessionmaker() as db:
+        assert jobs.claim(db, "scan", ("invoice_oa_archive",)).payload["mode"] == "archive"
+        assert jobs.claim(db, "files", ("invoice_oa_sync",)).payload["mode"] == "drain"
+        db.execute(text("SELECT pg_advisory_xact_lock(1936289908, 3903)"))
+        assert _tick(db_sessionmaker, a, now, mock, kind="archive")["status"] == "done"
+    _tick(db_sessionmaker, a, now, mock, kind="drain")
+    with db_sessionmaker() as db:
+        item = db.get(InvoiceArchiveItem, (a, "23"))
+        assert item.due_at is None and item.attempts == 0 and not mock.downloads
+
+
+def test_scan_during_download_and_reparse(world, monkeypatch, db_sessionmaker):
+    (a, _), mock, now, _ = world
+    _monitor(db_sessionmaker, a, monkeypatch)
+    mock.archive_rows = {"23": FLOW_A}
+    mock.states = {FLOW_A: 3}
+    _tick(db_sessionmaker, a, now, mock, kind="archive")
+    original = sync.process_attachment
+    results = []
+
+    def during(*args, **kwargs):
+        if not results:
+            mock.archive_rows["24"] = FLOW_B
+            from sqlalchemy import text
+            with db_sessionmaker() as reader:
+                reader.execute(text("SET LOCAL lock_timeout='2s'"))
+                results.append(sync.run_template(reader, a, now=now + timedelta(minutes=3),
+                                                 client_factory=mock.factory, kind="archive"))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(sync, "process_attachment", during)
+    _tick(db_sessionmaker, a, now, mock, kind="drain")
+    assert results[0]["status"] == "done"
+    with db_sessionmaker() as db:
+        assert db.get(InvoiceArchiveItem, (a, "24")).due_at is not None
+        att = db.scalar(select(InvoiceOAAttachment))
+        count = _count(db, InvoiceSource)
+        att.parse_status = "partial"
+        db.flush()
+        saved, _ = sync.reparse_attachment(db, att.id, client_factory=mock.factory)
+        assert saved.parse_status == "recognized" and _count(db, InvoiceSource) == count
+
+
+def test_image_formats():
+    from app.invoice_oa.attachments import image_extension
+    assert image_extension("jfif") == "jpg"
+    assert image_extension("png", b"\xff\xd8\xfftest") == "jpg"
+    assert image_extension("png", b"garbage") == "png"
+    assert image_extension("exe", b"\xff\xd8\xff") == "exe"
+
+
 def test_archive_burst_resume_overlap_and_backfill(world, monkeypatch, db_sessionmaker):
     from app.invoice_oa import state
 

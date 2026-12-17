@@ -262,11 +262,14 @@ class OAClient:
         try:
             business = result["data"]["businessData"]
             summary = business["summary"]
-            if (_id(business["urlParam"]["affairId"]) != key
-                    or _id(summary["templateId"]) != _id(template_id)
-                    or _id(business["template"]["id"]) != _id(template_id)):
+            flow = _id(summary["id"])
+            actual = _id(summary["templateId"])
+            if (_id(business["urlParam"]["affairId"]) != key or actual in ("0", "-1")
+                    or actual != _id(business["template"]["id"])):
                 raise OAError("archive_mismatch")
-            return _id(summary["id"])
+            if actual != _id(template_id):
+                raise OAError("archive_mismatch_template")
+            return flow
         except (KeyError, TypeError):
             raise OAError("format") from None
 

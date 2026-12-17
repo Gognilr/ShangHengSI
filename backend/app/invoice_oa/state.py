@@ -446,7 +446,7 @@ def _preview_kind(file_name: str | None) -> str | None:
     if not file_name or "." not in file_name:
         return None
     ext = file_name.rsplit(".", 1)[-1].lower()
-    if ext in ("jpg", "jpeg", "png"):
+    if ext in ("jpg", "jpeg", "jfif", "png"):
         return "image"
     if ext == "pdf":
         return "pdf"
@@ -654,7 +654,7 @@ def preview_attachment_info(db: Session, attachment_id: UUID, user_id: UUID, *, 
         members = []
         for idx, (m_name, m_ext, m_body) in enumerate(raw_members, start=1):
             norm_ext = m_ext.lower().lstrip(".")
-            if norm_ext in ("jpg", "jpeg", "png"):
+            if norm_ext in ("jpg", "jpeg", "jfif", "png"):
                 pkind, pages = "image", 1
             elif norm_ext == "pdf":
                 pages = _pdf_page_count(m_body)
@@ -700,7 +700,7 @@ def preview_attachment_page(db: Session, attachment_id: UUID, user_id: UUID, *,
     elif member is not None:
         raise AppError(422, "OA_PREVIEW_UNSUPPORTED", "非压缩包附件不支持指定成员序号")
 
-    if target_ext in ("jpg", "jpeg", "png"):
+    if target_ext in ("jpg", "jpeg", "jfif", "png"):
         jpeg = _render_image_jpeg(target_bytes)
     elif target_ext == "pdf":
         jpeg = _render_pdf_jpeg(target_bytes, page)
