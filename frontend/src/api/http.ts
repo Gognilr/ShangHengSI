@@ -204,7 +204,7 @@ export const http = {
   getBlob: async (path: string) => (await requestDownload(path)).blob,
   getDownload: (path: string) => requestDownload(path),
   postDownload: (path: string, body?: unknown) => requestDownload(path, { method: 'POST', body }),
-  get: <T>(path: string, query?: RequestOptions['query'], opts?: Pick<RequestOptions, 'silent401'>) =>
+  get: <T>(path: string, query?: RequestOptions['query'], opts?: Pick<RequestOptions, 'silent401' | 'signal'>) =>
     request<T>('GET', path, { query, ...opts }),
   post: <T>(path: string, body?: unknown, opts?: Pick<RequestOptions, 'silent401'>) =>
     request<T>('POST', path, { body, ...opts }),
@@ -215,5 +215,5 @@ export const http = {
   putChunk: <T>(path: string, raw: Blob, uploadOffset: number, signal?: AbortSignal) => request<T>('PUT', path, {raw, uploadOffset, signal}),
   deleteConfirmed: <T>(path: string) => request<T>('DELETE', path, {body:{confirm:true}}),
   patch: <T>(path: string, body?: unknown) => request<T>('PATCH', path, { body }),
-  delete: <T>(path: string, opts?: Pick<RequestOptions, 'keepalive'>) => request<T>('DELETE', path, { ...opts }),
+  delete: <T>(path: string, opts?: Pick<RequestOptions, 'keepalive' | 'silent401'>) => request<T>('DELETE', path, { ...opts }),
 }

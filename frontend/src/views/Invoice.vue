@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { useRoute } from 'vue-router'
+import { batchPage } from '@/utils/permissions'
 import InvoiceModeTabs from '@/components/invoice/InvoiceModeTabs.vue'
 // 本页持有一批原件和排版状态。浏览器只记服务器批次 ID，供刷新后查询清单。
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
@@ -28,6 +30,7 @@ import { formatClock } from '@/utils/time'
 import { invoiceTrip } from '@/utils/trip'
 
 const auth = useAuthStore()
+const route = useRoute()
 const fx = useFx()
 const windowsVersion = ref('')
 const engine = useInvoicePrint()
@@ -227,7 +230,7 @@ onMounted(() => {
   }
   else if (id) remember(null)
 })
-usePasteFiles(files => void start(files, workspaceMode.value), () => canAdd.value)
+usePasteFiles(files => void start(files, workspaceMode.value), () => route.path === batchPage.path && canAdd.value)
 
 /* ================= 收票：明确选择上传，或只做本机排版 ================= */
 const picker = ref<HTMLInputElement>()
@@ -362,6 +365,7 @@ function onDragEnter(e: DragEvent) { if (!e.dataTransfer?.types.includes('Files'
 function onDragLeave() { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) dragging.value = false }
 function onDrop(e: DragEvent) {
   dragDepth = 0; dragging.value = false
+  if (route.path !== batchPage.path) return
   const files = transferFiles(e.dataTransfer)
   if (files.length) void start(files, workspaceMode.value)
 }
@@ -601,7 +605,7 @@ const folder = ref<HTMLElement>()
     <SiNotice v-if="error" class="note" type="error" :title="error">
       <template v-if="retryableUpload" #actions><el-button @click="retryRecognition">重试识别</el-button></template>
     </SiNotice>
-    <div ref="folder" class="folder si-hov" :class="{ drag: dragging, busy: drops.length > 0 }" role="button" tabindex="0"
+    <div ref="folder" class="folder invoice-drop-surface si-hov" :class="{ drag: dragging, busy: drops.length > 0 }" role="button" tabindex="0"
       aria-label="上传发票到公司服务器识别，也可以拖入或按 Ctrl+V 粘贴" @click="chooseFiles('server')"
       @keydown.enter.self="chooseFiles('server')" @keydown.space.self.prevent="chooseFiles('server')">
       <div class="clip-wrap">
@@ -771,7 +775,7 @@ const folder = ref<HTMLElement>()
 /* ---- 入口：票夹（内容宽 1040） ---- */
 .invoice-work-modes { padding: 12px 16px; }
 .note { margin-bottom: 16px; }
-.folder { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; height: 340px; padding: 0 24px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-sheet); background: var(--si-surface-1); box-shadow: var(--si-shadow-1); cursor: pointer; transition: transform var(--si-d3) var(--si-ease-out), box-shadow var(--si-d3) var(--si-ease-out), border-color var(--si-d3) var(--si-ease-out); }
+.folder { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; cursor: pointer; transition: transform var(--si-d3) var(--si-ease-out), box-shadow var(--si-d3) var(--si-ease-out), border-color var(--si-d3) var(--si-ease-out); }
 .folder:hover { box-shadow: var(--si-shadow-2); }
 .folder:focus-visible { outline: 3px solid var(--si-ring); outline-offset: 2px; }
 .folder.drag { border-color: var(--si-m-inv); box-shadow: 0 0 0 4px var(--si-m-inv-soft), var(--si-shadow-2); transform: scale(1.01); }

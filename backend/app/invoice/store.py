@@ -118,6 +118,8 @@ def list_dirs() -> list[tuple[str, float]]:
     now = time.time()
     out = []
     for p in base.iterdir():
+        if p.name == "quick-check-v1":  # 独立临时核验有自己的过期与中断清理
+            continue
         try:
             out.append((p.name, now - p.stat().st_mtime))
         except OSError:

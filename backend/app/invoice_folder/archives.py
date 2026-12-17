@@ -42,14 +42,15 @@ def _has_ascii_ctrl(text: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
 
 
-def _zip_display_name(info) -> str:
+def _zip_display_name(info, *, path=False) -> str:
     raw = info.orig_filename
     if not (info.flag_bits & 0x800):
         try:
             raw = raw.encode("cp437").decode("gbk")
         except (UnicodeEncodeError, UnicodeDecodeError):
             pass
-    return posixpath.basename(raw.replace("\\", "/").rstrip("/")) or "未命名"
+    decoded = raw.replace("\\", "/").rstrip("/")
+    return (decoded if path else posixpath.basename(decoded)) or "未命名"
 
 
 @lru_cache(maxsize=1)
@@ -117,7 +118,7 @@ def _is_archive_body(ext: str, body: bytes) -> bool:
 
 
 def _iter_libarchive_entries(arc_ext: str, data: bytes, remaining_bytes: int, remaining_entries: int, *,
-                             skip_junk: bool = False, max_depth: int = 1, _budget: list[int] | None = None):
+                             skip_junk: bool = False, max_depth: int = 1, _budget: list[int] | None = None, keep_path: bool = False):
     if not _is_archive_body(arc_ext, data):
         raise _bad()
     lib = _libarchive()
@@ -196,16 +197,17 @@ def _iter_libarchive_entries(arc_ext: str, data: bytes, remaining_bytes: int, re
                 if not _is_archive_body(ext, body):
                     raise _bad()
                 for sub_key, sub_name, sub_ext, sub_body in _iter_archive_entries(
-                    ext, body, budget[0], budget[1], skip_junk=skip_junk, max_depth=max_depth - 1, _budget=budget,
+                    ext, body, budget[0], budget[1], skip_junk=skip_junk, max_depth=max_depth - 1, _budget=budget, keep_path=keep_path,
                 ):
                     yielded = True
-                    yield f"{key}/{sub_key}", sub_name, sub_ext, sub_body
+                    display = f"{path}/{sub_name}" if keep_path else sub_name
+                    yield f"{key}/{sub_key}", display, sub_ext, sub_body
                 continue
             if ((body.startswith(b"PK\x03\x04") and ext != "ofd")
                     or _is_archive_body("rar", body) or _is_archive_body("7z", body)):
                 raise _bad()
             yielded = True
-            display = posixpath.basename(path) or "未命名"
+            display = (path if keep_path else posixpath.basename(path)) or "未命名"
             yield key, display, ext, body
         if not yielded:
             raise _bad()
@@ -214,7 +216,7 @@ def _iter_libarchive_entries(arc_ext: str, data: bytes, remaining_bytes: int, re
 
 
 def _iter_entries(data: bytes, remaining_bytes: int, remaining_entries: int, *, skip_junk: bool = False,
-                  max_depth: int = 1, _budget: list[int] | None = None):
+                  max_depth: int = 1, _budget: list[int] | None = None, keep_path: bool = False):
     # ZipFile 构造时会为所有中央目录条目分配对象；先限制普通单卷 ZIP 的目录长度和数量。
     budget = _budget if _budget is not None else [min(remaining_bytes, MAX_BYTES), min(remaining_entries, MAX_MEMBERS)]
     pos = data.rfind(b"PK\x05\x06", max(0, len(data) - 65557))
@@ -269,15 +271,16 @@ def _iter_entries(data: bytes, remaining_bytes: int, remaining_entries: int, *, 
                     if not _is_archive_body(ext, body):
                         raise _bad()
                     for sub_key, sub_name, sub_ext, sub_body in _iter_archive_entries(
-                        ext, body, budget[0], budget[1], skip_junk=skip_junk, max_depth=max_depth - 1, _budget=budget,
+                        ext, body, budget[0], budget[1], skip_junk=skip_junk, max_depth=max_depth - 1, _budget=budget, keep_path=keep_path,
                     ):
                         yielded = True
-                        yield f"{key}/{sub_key}", sub_name, sub_ext, sub_body
+                        display = f"{_zip_display_name(info, path=True)}/{sub_name}" if keep_path else sub_name
+                        yield f"{key}/{sub_key}", display, sub_ext, sub_body
                     continue
                 if (body.startswith(b"PK\x03\x04") and ext != "ofd") or _is_archive_body("rar", body):
                     raise _bad()
                 yielded = True
-                yield key, _zip_display_name(info), ext, body
+                yield key, _zip_display_name(info, path=keep_path), ext, body
             if not yielded:
                 raise _bad()
     except (BadZipFile, zlib.error, OSError, EOFError, ValueError, RuntimeError, NotImplementedError):
@@ -285,12 +288,12 @@ def _iter_entries(data: bytes, remaining_bytes: int, remaining_entries: int, *, 
 
 
 def _iter_archive_entries(ext: str, data: bytes, remaining_bytes: int, remaining_entries: int, *,
-                          skip_junk: bool = False, max_depth: int = 1, _budget: list[int] | None = None):
+                          skip_junk: bool = False, max_depth: int = 1, _budget: list[int] | None = None, keep_path: bool = False):
     if ext in ("rar", "7z"):
         return _iter_libarchive_entries(ext, data, remaining_bytes, remaining_entries, skip_junk=skip_junk,
-                                        max_depth=max_depth, _budget=_budget)
+                                        max_depth=max_depth, _budget=_budget, keep_path=keep_path)
     return _iter_entries(data, remaining_bytes, remaining_entries, skip_junk=skip_junk,
-                         max_depth=max_depth, _budget=_budget)
+                         max_depth=max_depth, _budget=_budget, keep_path=keep_path)
 
 
 def expand(data, outer, remaining_bytes, remaining_entries, *, ext: str = "zip"):
@@ -309,6 +312,13 @@ def expand_oa_archive(data: bytes, ext: str = "zip") -> list[tuple[str, str, byt
     """OA 压缩包（ZIP / RAR / 7Z）只读内存展开；自动跳过系统元数据，受控支持三层嵌套，返回 (文件名, 扩展名, 内容)。"""
     return [(name, sub_ext, body) for _, name, sub_ext, body in _iter_archive_entries(
         ext, data, MAX_BYTES, MAX_MEMBERS, skip_junk=True, max_depth=3,
+    )]
+
+
+def quick_members(data: bytes, ext: str, budget: list[int]) -> list[tuple[str, str, bytes]]:
+    """临时核验复用 OA 安全展开。整包先验证，再返回带嵌套路径的成员；不落盘。"""
+    return [(name, sub_ext, body) for _, name, sub_ext, body in _iter_archive_entries(
+        ext, data, budget[0], budget[1], skip_junk=True, max_depth=3, _budget=budget, keep_path=True,
     )]
 
 

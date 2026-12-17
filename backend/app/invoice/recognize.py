@@ -20,6 +20,7 @@ TEXT_PAGE_MIN_CHARS = 20
 MSG_PDF_PASSWORD = "PDF 设有打开密码，请取消密码后再传"
 MSG_PDF_BAD = "PDF 无法读取，可能已损坏"
 MSG_TOO_MANY_PAGES = f"PDF 超过 {MAX_PDF_PAGES} 页"
+MSG_QUICK_PAGE_BUDGET = "本批剩余的核验页数不足"
 MSG_IMAGE_BAD = "图片无法读取"
 MSG_NOT_INVOICE = "认不出是发票"
 MSG_NON_INVOICE = "确认是非发票辅助材料"
@@ -102,14 +103,15 @@ class FileResult:
 
 
 def recognize(name: str, ext: str, data: bytes, *, ocr_budget: int, source_id: str | None = None,
-              continue_ocr=None, single=False) -> FileResult:
+              continue_ocr=None, single=False, quick_multi=False, page_budget=None) -> FileResult:
     if ext == "xml":
         return _single(name, structured.read_xml(data, single=single), source_id)
     if ext == "ofd":
         return _single(name, structured.read_ofd(data, single=single), source_id)
     if ext == "pdf":
-        return _read_pdf(name, data, ocr_budget, source_id, continue_ocr=continue_ocr, single=single)
-    return _read_photo(name, data, ocr_budget, source_id, single=single)
+        return _read_pdf(name, data, ocr_budget, source_id, continue_ocr=continue_ocr, single=single,
+                         quick_multi=quick_multi, page_budget=page_budget)
+    return _read_photo(name, data, ocr_budget, source_id, single=single, quick_multi=quick_multi)
 
 
 def _single(name: str, got: Invoice | str, source_id: str | None) -> FileResult:
@@ -188,12 +190,17 @@ def _ocr_segs(img) -> list[Seg]:
 # ---------------------------------------------------------------- 一页 → 票
 
 def _page_invoices(name: str, segs: list[Seg], qrs, width: float, source: str,
-                   page: int, source_id: str | None, res: FileResult, *, single=False) -> None:
+                   page: int, source_id: str | None, res: FileResult, *, single=False, quick_multi=False) -> None:
     groups = layout.split_page(segs, width)
     if groups is None or (single and (len(groups) > 1 or len(qrs) > 1)):
         res.failures.append((page, MSG_MULTI))
         return
-    for group, code in zip(groups, layout.assign_qr(groups, qrs)):
+    codes = layout.assign_qr(groups, qrs)
+    if quick_multi and len(qrs) > sum(code is not None for code in codes):
+        # 同页看到不同的二维码却不能逐一归属：不能只认首张，更不能将票面与另一张二维码拼接。
+        res.failures.append((page, MSG_MULTI))
+        return
+    for group, code in zip(groups, codes):
         rows = layout.build_rows(group)
         inv = layout.read_invoice(rows, source=source, low_conf=LOW_OCR_CONF)
         if not inv.number:
@@ -201,6 +208,8 @@ def _page_invoices(name: str, segs: list[Seg], qrs, width: float, source: str,
             if body and _is_summary_sheet(body):
                 res.failures.append((page, MSG_NON_INVOICE))
             elif layout.looks_like_invoice(rows):
+                res.failures.append((page, MSG_NO_NUMBER))
+            elif quick_multi and len(groups) > 1:
                 res.failures.append((page, MSG_NO_NUMBER))
             elif len(groups) == 1:
                 # OA 仅在无二维码、无税务发票特征且有明确非票据证据时记“自动忽略”；拿不准的一律留待核验。
@@ -217,11 +226,11 @@ def _page_invoices(name: str, segs: list[Seg], qrs, width: float, source: str,
 
 
 def _ocr_with_rotation(name: str, img, qrs, source: str, page: int, source_id: str | None,
-                       res: FileResult, *, single: bool = False) -> None:
+                       res: FileResult, *, single: bool = False, quick_multi=False) -> None:
     """对扫描页/照片执行 OCR；若正向 0° 未读出发票，自动按 90°/270°/180° 转正重试。"""
     base_segs = _ocr_segs(img)
     base = FileResult()
-    _page_invoices(name, base_segs, qrs, float(img.width), source, page, source_id, base, single=single)
+    _page_invoices(name, base_segs, qrs, float(img.width), source, page, source_id, base, single=single, quick_multi=quick_multi)
     if base.invoices or any(reason in (MSG_MULTI, MSG_NON_INVOICE) for _, reason in base.failures):
         res.invoices.extend(base.invoices)
         res.failures.extend(base.failures)
@@ -235,7 +244,7 @@ def _ocr_with_rotation(name: str, img, qrs, source: str, page: int, source_id: s
         rot_segs = _ocr_segs(rot)
         rot_qrs = qr.decode(rot)
         cand = FileResult()
-        _page_invoices(name, rot_segs, rot_qrs, float(rot.width), source, page, source_id, cand, single=single)
+        _page_invoices(name, rot_segs, rot_qrs, float(rot.width), source, page, source_id, cand, single=single, quick_multi=quick_multi)
         if cand.invoices:
             res.invoices.extend(cand.invoices)
             res.failures.extend(cand.failures)
@@ -254,7 +263,8 @@ def _render(pdfium_doc, i: int, dpi: int):
         page.close()
 
 
-def _read_pdf(name: str, data: bytes, budget: int, source_id: str | None, *, continue_ocr=None, single=False) -> FileResult:
+def _read_pdf(name: str, data: bytes, budget: int, source_id: str | None, *, continue_ocr=None, single=False,
+              quick_multi=False, page_budget=None) -> FileResult:
     import pdfplumber
     import pypdfium2
     from pdfminer.pdfdocument import PDFPasswordIncorrect
@@ -271,6 +281,8 @@ def _read_pdf(name: str, data: bytes, budget: int, source_id: str | None, *, con
             return FileResult(failures=[(None, MSG_PDF_BAD)])
         if n > MAX_PDF_PAGES:
             return FileResult(failures=[(None, MSG_TOO_MANY_PAGES)])
+        if page_budget is not None and n > page_budget:
+            return FileResult(failures=[(None, MSG_QUICK_PAGE_BUDGET)], page_count=0)
         res.page_count = n
         doc = pypdfium2.PdfDocument(data)
         summary_sheet_pdf = False
@@ -296,7 +308,7 @@ def _read_pdf(name: str, data: bytes, budget: int, source_id: str | None, *, con
                         qrs = qr.decode(img, scale)
                         if qrs:
                             break
-                    _page_invoices(name, segs, qrs, float(page.width), "text", i + 1, source_id, res, single=single)
+                    _page_invoices(name, segs, qrs, float(page.width), "text", i + 1, source_id, res, single=single, quick_multi=quick_multi)
                     continue
                 if res.ocr_pages >= budget:
                     res.failures.append((i + 1, MSG_OCR_FULL))
@@ -307,7 +319,7 @@ def _read_pdf(name: str, data: bytes, budget: int, source_id: str | None, *, con
                 if not qrs:
                     big, k = _render(doc, i, QR_DPI[1])
                     qrs = qr.decode(big, k / scale)
-                _ocr_with_rotation(name, img, qrs, "scan", i + 1, source_id, res, single=single)
+                _ocr_with_rotation(name, img, qrs, "scan", i + 1, source_id, res, single=single, quick_multi=quick_multi)
         finally:
             doc.close()
     finally:
@@ -321,7 +333,7 @@ def _read_pdf(name: str, data: bytes, budget: int, source_id: str | None, *, con
     return res
 
 
-def _read_photo(name: str, data: bytes, budget: int, source_id: str | None, *, single=False) -> FileResult:
+def _read_photo(name: str, data: bytes, budget: int, source_id: str | None, *, single=False, quick_multi=False) -> FileResult:
     from PIL import Image
 
     from app.parsing.image import _open
@@ -338,7 +350,7 @@ def _read_photo(name: str, data: bytes, budget: int, source_id: str | None, *, s
         img = img.resize((max(1, math.floor(img.width * k)), max(1, math.floor(img.height * k))), Image.LANCZOS)
     img = straighten(img)
     res = FileResult(ocr_pages=1)
-    _ocr_with_rotation(name, img, qr.decode(img), "photo", 1, source_id, res, single=single)
+    _ocr_with_rotation(name, img, qr.decode(img), "photo", 1, source_id, res, single=single, quick_multi=quick_multi)
     if not res.invoices and not res.failures:
         res.failures.append((1, MSG_NOT_INVOICE))
     return res

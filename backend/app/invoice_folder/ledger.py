@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.audit import service as audit_service
 from app.db.models import (
-    InvoiceIdentity, InvoiceOAOrder, InvoiceOrderLink, InvoiceRiskEvent, InvoiceSource,
+    InvoiceIdentity, InvoiceOAOrder, InvoiceOATemplate, InvoiceOrderLink, InvoiceRiskEvent, InvoiceSource,
 )
 from app.invoice_folder import preview, service
 from app.invoice_folder.schemas import Digest
@@ -73,20 +73,77 @@ def _reimbursement(scope, issued, count, paid):
     return "not_found", None
 
 
-def quick_check(db, extension, data):
-    """单票只读。只取本次输入的尾号和已同步的 OA 聚合状态，不查他人来源或共享票面。"""
+def quick_order_view(orders, audit: bool):
+    """临时核验普通权限不等于跨公司查询内部表单明细；完整编号只给既有 OA 证据审计权限。"""
+    if audit:
+        return orders
+    out = []
+    for o in orders:
+        number = o["order_number"]
+        suffix = number[-min(4, len(number) - 1):] if number and len(number) > 1 else ""
+        out.append({"company": "", "flow_name": None, "order_number": "••••" + suffix if number else None,
+                    "order_number_masked": bool(number), "payment_status": o["payment_status"],
+                    "declared_date": None, "paid_date": None})
+    return out
+
+
+def _quick_orders(db, identity_id):
+    rows = db.execute(
+        select(InvoiceOAOrder, InvoiceOATemplate.flow_name, func.count().over(),
+               func.bool_or(InvoiceOAOrder.payment_status == "paid").over())
+        .join(InvoiceOrderLink, InvoiceOrderLink.order_id == InvoiceOAOrder.id)
+        .join(InvoiceOATemplate, InvoiceOATemplate.id == InvoiceOAOrder.template_id)
+        .where(InvoiceOrderLink.identity_id == identity_id)
+        .order_by((InvoiceOAOrder.payment_status == "paid").desc(),
+                  InvoiceOAOrder.paid_at.desc().nullslast(),
+                  InvoiceOAOrder.declared_at.desc().nullslast(), InvoiceOAOrder.id)
+        .limit(50)
+    ).all()
+    out = [{
+        "company": o.company,
+        "flow_name": name,
+        "order_number": crypto.decrypt_text(o.order_number_enc) if o.order_number_enc else None,
+        "order_number_masked": False,
+        "payment_status": o.payment_status,
+        "declared_date": service._business_date(o.declared_at),
+        "paid_date": service._business_date(o.paid_at),
+    } for o, name, _, _ in rows]
+    return (rows[0][2], rows[0][3], out) if rows else (0, False, out)
+
+
+def _quick_empty(*, details):
+    v = {"reimbursement": "unknown", "reason": "parse", "number_hint": None,
+         "covered_from": None, "covered_to": None}
+    if details:
+        v.update(issued_on=None, seller_name=None, total=None, orders=[], orders_total=0)
+    return v
+
+
+def quick_check(db, extension, data, *, details=False, audit=False):
+    """单票仍只接受一份完整发票。默认保留既有五字段，详情须在请求中显式选择。"""
     parsed = service._parse(extension, data, service.MAX_OCR_PAGES, single=True)
     valid, failures = service._classify(parsed)
-    result = {"reimbursement": "unknown", "reason": "parse", "number_hint": None,
-              "covered_from": None, "covered_to": None}
+    result = _quick_empty(details=details)
     # 收录会对复印件去重；临时核验不能用去重后的张数掩盖多张、残页和部分识别失败。
     if len(parsed.invoices) > 1 or any(msg == service.recognize.MSG_MULTI for _, msg in parsed.failures):
         return {**result, "reason": "multiple"}
     if failures or len(valid) != 1:
         return result
     norm, invoice = valid[0]
+    result = quick_ticket(db, norm, invoice, folder_coverage(db), details=details)
+    if details:
+        result["orders"] = quick_order_view(result["orders"], audit)
+    return result
+
+
+def quick_ticket(db, norm, invoice, scope, *, details=True):
+    """只核对上传票的确定身份及已同步聚合证据，不查他人来源或共享票面。"""
+    result = _quick_empty(details=details)
     result["number_hint"] = service._short(norm.number)
-    scope = folder_coverage(db)
+    issued = _issued(invoice.date)
+    if details:
+        result.update(issued_on=issued, seller_name=invoice.seller_name or None,
+                      total=str(norm.total) if norm.total is not None else None)
     if not scope["live_allowed"]:
         return {**result, "reason": "disabled"}
     if scope["ready"] and not scope["failure_count"]:
@@ -96,9 +153,13 @@ def quick_check(db, extension, data):
     count, paid = 0, False
     if identity:
         if identity.confidence != "verified":
-            return result
-        count, paid, _ = _payments(db, [identity.id]).get(identity.id, (0, False, None))
-    state, reason = _reimbursement(scope, _issued(invoice.date), count, paid)
+            return {**result, "reason": "identity_unverified"} if details else result
+        if details:
+            count, paid, orders = _quick_orders(db, identity.id)
+            result.update(orders=orders, orders_total=count)
+        else:
+            count, paid, _ = _payments(db, [identity.id]).get(identity.id, (0, False, None))
+    state, reason = _reimbursement(scope, issued, count, paid)
     if reason == "outside_syncing":
         reason = "coverage"
     return {**result, "reimbursement": state, "reason": reason}

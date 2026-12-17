@@ -277,3 +277,29 @@ const REDACTION_KIND_OF: Record<string, RedactionKind> = {
 }
 export const redactionKind = (category: string): RedactionKind => REDACTION_KIND_OF[category] ?? 'other'
 export const REDACTION_KINDS: [RedactionKind, string][] = [['org', '单位'], ['person', '人名'], ['contact', '联系方式'], ['id', '证件与账号'], ['addr', '地址'], ['amount', '金额'], ['other', '其他']]
+
+export const QUICK_CHECK_LABELS = {
+  paid: '已报销', closed: '支付待确认', not_found: '范围内未查到', unknown: '待核验', failed: '核验失败',
+} as const
+
+// 核验只解释已知结果，不显示未识别的服务端异常或内部状态码。
+export const QUICK_CHECK_REASONS: Dict = {
+  disabled: 'OA 同步尚未开启，请联系管理员。',
+  coverage: 'OA 记录覆盖不完整，请核对同步状态。',
+  outside: '开票日不在已同步范围，请另查对应时段的 OA 记录。',
+  outside_syncing: '开票日晚于当前覆盖期，请等待 OA 同步。',
+  no_date: '未读到开票日期，请核对原件。',
+  identity_unverified: '发票身份待确认，请核对原件。',
+  multiple: '多张票无法可靠区分，请分别上传清晰原件。',
+  unsupported_format: '文件格式不支持，请更换原件。',
+  archive_invalid: '无法解压，请检查压缩包或改传原件。',
+  limit: '已达核验上限，未核验的部分请拆分后再传。',
+  parse: '未能识别，请换用清晰原件。',
+  timeout: '核验超时，请稍后重试。',
+  internal: '暂时无法核验，请稍后重试。',
+  empty: '文件为空，请更换原件。',
+  file_size: '单个文件不能超过 20 MiB。',
+  archive_size: '单个压缩包不能超过 32 MiB。',
+  interrupted: '处理已中断，请重试该文件。',
+  canceled: '本文件未核验完。',
+}

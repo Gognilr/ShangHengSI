@@ -5,7 +5,7 @@ import { useAuthStore } from '@/stores/auth'
 import Assistant from '@/views/Assistant.vue'
 import Login from '@/views/Login.vue'
 import NotFound from '@/views/NotFound.vue'
-import { SETTING_TABS, batchPage, folderPage, homeFor, invoicePerms, loginTarget, type Perm } from '@/utils/permissions'
+import { SETTING_TABS, batchPage, folderPage, quickCheckPage, homeFor, invoicePerms, loginTarget, type Perm } from '@/utils/permissions'
 // 首屏只带登录页、主布局与工作台首页（工作台引用了页面不存在页，一并带上），其余页面按路由懒加载（V31Q-114）
 
 declare module 'vue-router' {
@@ -55,6 +55,7 @@ export const router = createRouter({
         // 同一工具入口，但批量打印与企业发票夹分别校验；无导出权限不挂载旧批次页面。
         { path: batchPage.path, name: 'invoice', component: () => import('@/views/Invoice.vue'), meta: { perms: invoicePerms },
           beforeEnter: () => useAuthStore().can(...batchPage.perms) ? true : { name: 'invoice-folder', replace: true } },
+        { path: quickCheckPage.path, name: 'invoice-quick-check', component: () => import('@/views/InvoiceCheck.vue'), meta: { perms: quickCheckPage.perms } },
         { path: folderPage.path, name: 'invoice-folder', component: () => import('@/views/InvoiceFolder.vue'), meta: { perms: folderPage.perms } },
         {
           path: 'settings',
