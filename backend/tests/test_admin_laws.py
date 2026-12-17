@@ -243,6 +243,7 @@ def test_fulltext_is_ordered_and_respects_law_permissions(admin, db_sessionmaker
         db.commit()
     assert login('law_reader_without_permission')[0].get(path).status_code == 403
     assert admin[0].get(path).status_code == 403
+    assert admin[0].get(path, params={'seq': 2}).status_code == 403
     assert admin[0].get(ROOT+'/laws/coverage').status_code == 200
     with db_sessionmaker() as db:
         for rid, perms in saved.items():
@@ -252,6 +253,20 @@ def test_fulltext_is_ordered_and_respects_law_permissions(admin, db_sessionmaker
         {'seq': 1, 'text': '第一条 交付范围'}, {'seq': 2, 'text': '第二条 交付验收'}]
     assert admin[0].get(f'{ROOT}/laws/{empty}/fulltext').json() == {'articles': []}
     assert admin[0].get(f'{ROOT}/laws/0/fulltext').status_code == 404
+    assert admin[0].get(f'{ROOT}/laws/{empty}/fulltext?seq=2').json()['target'] is None
+    reader, token = login('law_reader_without_permission')  # 角色的查阅权限已恢复
+    view = reader.get(path, params={'seq': 2}).json()
+    assert view['law']['id'] == full and view['target']['seq'] == 2
+    assert view['target']['article_no'] is None and 'text' not in view['target']
+    assert reader.patch(f'{ROOT}/laws/{full}', json={'replaced_by': '虚构'},
+                        headers={'X-CSRF-Token': token}).status_code == 403
+    with db_sessionmaker() as db:
+        db.get(LawArticle, view['target']['article_id']).text = '第二条 新的交付验收'
+        db.add(LawArticle(law_id=empty, seq=7, text='另一版本的段落'))
+        db.commit()
+    assert reader.get(path + '?seq=2').json()['target']['fingerprint'] != view['target']['fingerprint']
+    absent = reader.get(path + '?seq=7')
+    assert absent.status_code == 404 and '交付' not in absent.text
 
 
 def test_sync_timeline_counts_preview_without_publishing_text(admin, db_sessionmaker):

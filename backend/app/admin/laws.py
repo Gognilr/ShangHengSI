@@ -14,6 +14,7 @@ from app.db import jobs
 from app.db.models import LAW_STATUSES, Law, LawArticle, LawImport, LawImportFile, User
 from app.db.session import get_db
 from app.laws import imports
+from app.laws.citations import snapshot
 from app.security import crypto
 from app.security.permissions import require
 from app.security.errors import AppError, NotFoundError
@@ -192,13 +193,29 @@ def list_laws(q: str = Query('', max_length=300), category: str = Query('', max_
 
 
 @router.get('/laws/{law_id}/fulltext', dependencies=[Depends(_view)])
-def law_fulltext(law_id: int, db: Session = Depends(get_db)):
-    law = db.get(Law, law_id)
-    if law is None:
+def law_fulltext(law_id: int, seq: int | None = Query(None, ge=1), db: Session = Depends(get_db)):
+    # 版本及正文必须取自同一次读取；不能在两次查询之间混入新确认的版本。
+    rows = db.execute(select(Law, LawArticle.id, LawArticle.seq, LawArticle.text, LawArticle.article_no)
+                      .outerjoin(LawArticle, LawArticle.law_id == Law.id)
+                      .where(Law.id == law_id).order_by(LawArticle.seq)).all()
+    if not rows:
         raise NotFoundError()
-    articles = db.execute(select(LawArticle.seq, LawArticle.text, LawArticle.article_no)
-                          .where(LawArticle.law_id == law_id).order_by(LawArticle.seq))
-    return {"articles": [{"seq": row.seq, "text": (f'{row.article_no}　{row.text}' if row.article_no and not row.text.startswith(row.article_no) else row.text)} for row in articles]}
+    law = rows[0][0]
+    articles = []
+    target = None
+    for row in rows:
+        if row.id is None:
+            continue
+        if row.seq == seq:
+            target = snapshot(law, row)
+            del target['text']
+        prefix = f'{row.article_no}　' if row.article_no and not row.text.startswith(row.article_no) else ''
+        articles.append(dict(seq=row.seq, text=prefix + row.text))
+    if seq is None:
+        return {'articles': articles}
+    if target is None and articles:
+        raise NotFoundError('LAW_SECTION_MISSING', '该版本未找到指定条文')
+    return dict(articles=articles, law=law_dict(law, bool(articles)), target=target)
 
 
 class LawPatch(BaseModel):
