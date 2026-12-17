@@ -277,6 +277,8 @@ async function listReleases(){
   finally{if(n===epoch)releaseBusy.value=''}
   if(sole && n===epoch)await checkRelease(sole)
 }
+const archiveInput = ref<HTMLInputElement | null>(null)
+const sigInput = ref<HTMLInputElement | null>(null)
 function pickRelease(event:Event, sig:boolean) {
   const file=(event.target as HTMLInputElement).files?.[0] ?? null
   if(sig)localSignature.value=file;else localArchive.value=file
@@ -434,8 +436,26 @@ onBeforeUnmount(()=>{ ++epoch; releaseReset(); discard() })
           <p class="muted">选择服务器包与 Ed25519 配套 .sig；不是 Windows 代码签名，不上传密钥。上限 {{ bytes(limits.max) }}。此处不解压或运行更新包。</p>
           <fieldset :key="inputKey" class="release-input" :disabled="!!releaseBusy">
             <legend class="sr-only">选择离线发布材料</legend>
-            <label>离线发布包<input type="file" accept=".tar.gz,.tgz" aria-label="离线发布包" @change="pickRelease($event,false)"></label>
-            <label v-if="!resumeId">配套签名文件<input type="file" accept=".sig" aria-label="配套签名文件" @change="pickRelease($event,true)"></label>
+            <div class="file-field">
+              <span class="file-label">离线发布包</span>
+              <div class="file-picker">
+                <input ref="archiveInput" class="sr-only" type="file" accept=".tar.gz,.tgz" aria-label="离线发布包" @change="pickRelease($event,false)">
+                <el-button size="small" :disabled="!!releaseBusy" @click="archiveInput?.click()">{{ localArchive ? '重新选择' : '选择发布包' }}</el-button>
+                <span class="file-name" :class="{ empty: !localArchive }">
+                  {{ localArchive ? `${localArchive.name}（${bytes(localArchive.size)}）` : '未选择文件（.tar.gz / .tgz）' }}
+                </span>
+              </div>
+            </div>
+            <div v-if="!resumeId" class="file-field">
+              <span class="file-label">配套签名文件</span>
+              <div class="file-picker">
+                <input ref="sigInput" class="sr-only" type="file" accept=".sig" aria-label="配套签名文件" @change="pickRelease($event,true)">
+                <el-button size="small" :disabled="!!releaseBusy" @click="sigInput?.click()">{{ localSignature ? '重新选择' : '选择签名文件' }}</el-button>
+                <span class="file-name" :class="{ empty: !localSignature }">
+                  {{ localSignature ? `${localSignature.name}（${bytes(localSignature.size)}）` : '未选择文件（.sig）' }}
+                </span>
+              </div>
+            </div>
           </fieldset>
           <div class="ctrls"><el-button type="primary" :disabled="!canUpload" @click="uploadRelease">{{ resumeId ? '继续上传' : '暂存更新包' }}</el-button>
             <el-button v-if="resumeId" :disabled="!!releaseBusy" link @click="clearPicks">改选新包</el-button>
@@ -528,7 +548,12 @@ dt {color:var(--si-ink-3);font:var(--si-font-caption)}dd {margin:5px 0 0;font:va
 .rows {padding:0;list-style:none}.rows li,.check-row {display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;padding:10px 0;border-bottom:1px solid var(--si-hair);overflow-wrap:anywhere}
 .rows li:last-child,.check-row:last-child {border-bottom:0}.rows b {min-width:6em}.model {display:grid;gap:3px;min-width:10em}
 fieldset {min-width:0;padding:0;margin:8px 0 16px;border:0}.check-row>div {flex:1;min-width:10em}.check-row input {accent-color:var(--si-brand)}
-.release-input {display:flex;align-items:flex-start;flex-wrap:wrap;gap:16px}.release-input label,.package-meta {display:grid;gap:4px}
+.release-input {display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;max-width:680px}.package-meta {display:grid;gap:4px}
+.file-field {display:grid;gap:6px;padding:10px 12px;border:1px solid var(--si-hair);border-radius:var(--si-radius-md);background:var(--si-card-2)}
+.file-label {font:var(--si-font-caption);font-weight:600;color:var(--si-ink-2)}
+.file-picker {display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0}
+.file-name {flex:1;min-width:0;font-size:13px;color:var(--si-ink-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.file-name.empty {color:var(--si-ink-3)}
 .package-meta {min-width:12em;flex:1}.package-meta span {color:var(--si-ink-3);font:var(--si-font-caption)}
 .release-announcement {white-space:pre-line;overflow-wrap:anywhere}.preflight {margin:20px 0}details {margin:8px 0}summary {cursor:pointer;color:var(--si-brand)}
 .handoff {padding-inline-start:1.5em}.handoff li {margin:8px 0}.package-meta code {overflow-wrap:anywhere}

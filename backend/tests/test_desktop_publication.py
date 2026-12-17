@@ -60,6 +60,69 @@ def test_windows_publication_checks_password_signature_and_replay(env, ops_user,
     assert operator.post(native, headers=published, content=installer).status_code == 409
 
 
+def test_server_staged_windows_publication_signs_and_publishes_with_password(env, ops_user, login, make_user, monkeypatch, tmp_path):
+    operator, csrf = ops_user
+    regular, ordinary_csrf = login(make_user("synthetic_staged_reader").username)
+    root = tmp_path / "published"
+    staging = tmp_path / "staging"
+    root.mkdir()
+    staging.mkdir()
+    key = ec.generate_private_key(ec.SECP256R1())
+    public_key_path = tmp_path / "desktop-update.pub"
+    private_key_path = tmp_path / "desktop-update.key"
+    public_key_path.write_bytes(
+        key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    )
+    private_key_path.write_bytes(
+        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    )
+    monkeypatch.setenv("DESKTOP_RELEASE_PUBLIC_KEY", str(public_key_path))
+    monkeypatch.setenv("DESKTOP_RELEASE_PRIVATE_KEY", str(private_key_path))
+    monkeypatch.setenv("DESKTOP_PUBLISHED_DIR", str(root))
+    monkeypatch.setenv("DESKTOP_STAGING_DIR", str(staging))
+
+    installer_name = "ShanghengSI-3.2612.4-x64-setup.exe"
+    installer_bytes = b"MZ synthetic staged installer payload"
+    installer_sha = hashlib.sha256(installer_bytes).hexdigest()
+    (staging / installer_name).write_bytes(installer_bytes)
+    (staging / "ignore-me.txt").write_text("not an installer", encoding="utf-8")
+
+    listing = operator.get("/api/v1/admin/ops/windows-release/staged")
+    assert listing.status_code == 200, listing.text
+    body = listing.json()
+    assert body["available"] is True
+    assert body["signing_ready"] is True
+    assert body["staging_ready"] is True
+    assert len(body["items"]) == 1
+    assert body["items"][0]["filename"] == installer_name
+    assert body["items"][0]["version"] == "3.2612.4"
+    assert body["items"][0]["sha256"] == installer_sha
+    assert body["items"][0]["publishable"] is True
+
+    endpoint = "/api/v1/admin/ops/windows-release/publish-staged"
+    payload = {"filename": installer_name, "sha256": installer_sha, "notes": "自动签名测试", "password": DEFAULT_PASSWORD}
+    assert regular.post(endpoint, json=payload, headers={"X-CSRF-Token": ordinary_csrf}).status_code == 403
+    assert operator.post(endpoint, json=payload).status_code == 403
+    assert operator.post(endpoint, json=payload | {"password": "wrong"}, headers={"X-CSRF-Token": csrf}).status_code == 401
+    assert operator.post(endpoint, json=payload | {"sha256": "0" * 64}, headers={"X-CSRF-Token": csrf}).status_code == 409
+
+    published = operator.post(endpoint, json=payload, headers={"X-CSRF-Token": csrf})
+    assert published.status_code == 201, published.text
+    assert published.json()["version"] == "3.2612.4"
+
+    # 验证服务端自动签出的 latest.json.sig 与安装包签名均可被公钥验签通过
+    raw_manifest = (root / "current" / "latest.json").read_bytes()
+    manifest_sig = base64.b64decode((root / "current" / "latest.json.sig").read_text(encoding="ascii"))
+    key.public_key().verify(manifest_sig, raw_manifest, ec.ECDSA(hashes.SHA256()))
+    parsed = json.loads(raw_manifest)
+    pkg_sig = base64.b64decode(parsed["package"]["signature"])
+    key.public_key().verify(pkg_sig, installer_bytes, ec.ECDSA(hashes.SHA256()))
+    assert (root / "installers" / installer_name).read_bytes() == installer_bytes
+
+    # 同一版本不可重复发布
+    assert operator.post(endpoint, json=payload, headers={"X-CSRF-Token": csrf}).status_code == 409
+
+
 def test_announcement_reaches_each_account_and_records_read_state(env, ops_user, login, make_user):
     sender, csrf = ops_user
     recipient, read_csrf = login(make_user("synthetic_notice_recipient").username)

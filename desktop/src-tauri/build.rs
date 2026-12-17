@@ -80,6 +80,20 @@ fn main() {
     if enterprise && default_ca_pem.contains("PRIVATE KEY") {
         panic!("企业根仅允许公开证书");
     }
+    if !default_ca_pem.trim().is_empty() {
+        let begin = "-----BEGIN CERTIFICATE-----";
+        let end = "-----END CERTIFICATE-----";
+        let Some(start) = default_ca_pem.find(begin) else {
+            panic!("SHANGHENG_SITE_CA_PATH 不是合法的 X.509 PEM 证书（缺少 BEGIN CERTIFICATE）");
+        };
+        let after = &default_ca_pem[start + begin.len()..];
+        let Some(stop) = after.find(end) else {
+            panic!("SHANGHENG_SITE_CA_PATH 不是合法的 X.509 PEM 证书（缺少 END CERTIFICATE）");
+        };
+        if after[..stop].trim().is_empty() {
+            panic!("SHANGHENG_SITE_CA_PATH 证书内容为空");
+        }
+    }
 
     let updater_pubkey_pem = match env::var("SHANGHENG_UPDATER_PUBKEY_PATH") {
         Ok(path) if !path.trim().is_empty() => {

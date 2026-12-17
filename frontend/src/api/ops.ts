@@ -53,10 +53,29 @@ export interface UpdateAssertions {snapshot_confirmed:true;window_confirmed:true
 export interface UpdateIdentity {job_id:string;package_id:string;from_version:string;to_version:string;sha256:string}
 export interface UpdatePreparation extends UpdateIdentity {expires_at:string;preview_token:string;caddy_review:boolean}
 export interface UpdateJob extends UpdateIdentity { state:'unconfirmed'|'queued'|'running'|'manual_caddy'|'succeeded'|'failed'|'interrupted';code:string }
+export interface StagedDesktopInstaller {
+  filename: string
+  version: string
+  size: number
+  sha256: string
+  modified_at: string
+  publishable: boolean
+  reason: string | null
+}
+export interface StagedDesktopList {
+  available: boolean
+  signing_ready: boolean
+  staging_ready: boolean
+  current_version: string | null
+  items: StagedDesktopInstaller[]
+}
 const base = '/admin/ops'
 const releases=base+'/updates/packages'
 export const opsApi = {
   desktopRelease: () => http.get<{ available: boolean; version: string | null }>(base + '/windows-release'),
+  stagedDesktopReleases: () => http.get<StagedDesktopList>(base + '/windows-release/staged'),
+  publishStagedDesktopRelease: (body: { filename: string; sha256: string; notes: string; password: string }) =>
+    http.post<{ version: string; filename: string; sha256: string }>(base + '/windows-release/publish-staged', body, { silent401: true }),
   authorizeDesktopRelease: (body: { version: string; size: number; sha256: string; notes: string; password: string }) =>
     http.post<{ ticket: string }>(base + '/windows-release/authorize', body, { silent401: true }),
   updateCapability:()=>http.get<{available:boolean}>(base+'/updates/capability'),

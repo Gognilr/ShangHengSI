@@ -16,41 +16,40 @@ pub struct CertPreview {
     pub sha256: String,
 }
 
-/// 解析一个或多个 X.509 PEM 证书块为 DER 字节序列（拒绝私钥与非法块）。
+/// 解析一个或多个 X.509 PEM 证书块为 DER 字节序列（拒绝私钥与非法块，兼容单行或无换行 PEM）。
 pub fn parse_pem_certs(pem: &str) -> Result<Vec<Vec<u8>>, String> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
     if pem.contains("PRIVATE KEY") {
         return Err("禁止导入私钥文件，请仅导入公开根证书（root.crt）".into());
     }
     let mut certs = Vec::new();
-    let mut in_block = false;
-    let mut b64 = String::new();
-    for raw_line in pem.lines() {
-        let line = raw_line.trim();
-        if line == "-----BEGIN CERTIFICATE-----" {
-            in_block = true;
-            b64.clear();
-            continue;
+    let mut rest = pem;
+    while let Some(start) = rest.find(BEGIN) {
+        let after_begin = &rest[start + BEGIN.len()..];
+        let Some(end) = after_begin.find(END) else {
+            return Err("证书 PEM 格式错误".into());
+        };
+        let b64: String = after_begin[..end]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if b64.is_empty() {
+            return Err("证书 PEM 格式错误".into());
         }
-        if line == "-----END CERTIFICATE-----" {
-            if !in_block {
-                return Err("证书 PEM 格式错误".into());
-            }
-            in_block = false;
-            let der = BASE64
-                .decode(b64.as_bytes())
-                .map_err(|_| "证书 Base64 解码失败，请检查 root.crt 是否完整".to_string())?;
-            if der.len() < 32 {
-                return Err("证书内容长度异常".into());
-            }
-            certs.push(der);
-            b64.clear();
-            continue;
+        let der = BASE64
+            .decode(b64.as_bytes())
+            .map_err(|_| "证书 Base64 解码失败，请检查 root.crt 是否完整".to_string())?;
+        if der.len() < 32 {
+            return Err("证书内容长度异常".into());
         }
-        if in_block && !line.is_empty() {
-            b64.push_str(line);
-        }
+        certs.push(der);
+        rest = &after_begin[end + END.len()..];
     }
-    if in_block || certs.is_empty() {
+    if rest.contains(END) {
+        return Err("证书 PEM 格式错误".into());
+    }
+    if certs.is_empty() {
         return Err("未在内容中找到有效的 X.509 CERTIFICATE 证书块".into());
     }
     Ok(certs)
@@ -395,6 +394,16 @@ mod tests {
         let priv_key = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----";
         assert!(parse_pem_certs(priv_key).is_err());
         assert!(parse_pem_certs("not a pem").is_err());
+        assert!(parse_pem_certs("-----END CERTIFICATE-----").is_err());
+    }
+
+    #[test]
+    fn parse_pem_accepts_single_line_certificate_block() {
+        let payload = BASE64.encode([0x30u8; 40]);
+        let single_line = format!("-----BEGIN CERTIFICATE-----{payload}-----END CERTIFICATE-----");
+        let certs = parse_pem_certs(&single_line).unwrap();
+        assert_eq!(certs.len(), 1);
+        assert_eq!(certs[0], vec![0x30u8; 40]);
     }
 
     #[test]
