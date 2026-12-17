@@ -67,7 +67,7 @@ function boundaryCases() {
     { ...common, id: 'old', seq: 5, title: '历史记录', basis: '旧意见描述。', law_verification: null },
   ]
 }
-const timedRule = '供货人应自收到验收通知之日起十日内提交A𠀀清单。'
+const timedRule = '供货人应自收到验收通知之日起十日内提交A𠮷清单。'
 const timedContract = timedRule.replace('十日', '十五日')
 const exception = '当事人另有约定的除外。'
 const span = (text, piece) => [Array.from(text.slice(0, text.indexOf(piece))).length,
@@ -81,7 +81,7 @@ function conditionCases(granted) {
   const lawItem = (row, index) => ({ ...check, ...row, text: undefined, snapshot_index: index, quote_match: 'equal',
     opinion_quote: timedRule })
   const dims = [
-    ['subject', 'same', '供货人', '供货人'], ['matter', 'same', '提交A𠀀清单', '提交A𠀀清单'],
+    ['subject', 'same', '供货人', '供货人'], ['matter', 'same', '提交A𠮷清单', '提交A𠮷清单'],
     ['direction', 'same', '应', '应'], ['start', 'same', '自收到验收通知之日起', '自收到验收通知之日起'],
     ['deadline', 'different', '十五日内', '十日内'],
   ].map(([key, relation, contract, law]) => ({ key, relation, contract_span: span(timedContract, contract),
@@ -295,7 +295,7 @@ test('问题卡与法规库：双向独立、同版精确定位、变化拒绝�
       await cardSection.getByText('合同原句', { exact: true }).waitFor()
       assert.equal(await cardSection.getByText(timedContract, { exact: true }).count(), 1)
       assert.equal(await cardSection.getByText(timedRule, { exact: true }).count(), 1)
-      assert.match(await cardSection.locator('.dimensions').innerText(), /A𠀀清单/)
+      assert.match(await cardSection.locator('.dimensions').innerText(), /A𠮷清单/)
       assert.match(await cardSection.innerText(), /十五日内[\s\S]*十日内[\s\S]*适用性须人工判断/)
       assert.doesNotMatch(await cardSection.innerText(), /超期|违法|合规|无风险/)
       assert.equal(await cardSection.locator('..').getByRole('button', { name: '定位同版条文' }).count(), granted ? 1 : 0)

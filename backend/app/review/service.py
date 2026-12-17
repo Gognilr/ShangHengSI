@@ -662,7 +662,8 @@ class _View:
         self.locals = {}
         self.shared_findings = None
         self.can_read_laws = None
-        self.condition_run = run if run is not None and run.status == "completed" and run.main_doc_type == "contract" else None
+        self.condition_run = (run if run is not None and run.task_id == task_id
+                              and run.status == "completed" and run.main_doc_type == "contract" else None)
         self.condition_anchors: dict[str, tuple[str, str | None]] = {}
         # invented：模型写出的、合乎代号文法但对照表里没有的代号（V36-R-04，单列以便比较各模型改写代号的程度）
         self.restore_stats = dict(restored=0, marked=0, invented=0)
@@ -707,7 +708,11 @@ class _View:
                        DocNode.part == "body", DocNode.kind.in_(("paragraph", "list_item", "ocr_block")),
                        DocNode.text_enc.is_not(None)))
         if self.condition_run.file_ids is not None:
-            rows = rows.where(TaskFile.id.in_([uuid.UUID(str(i)) for i in self.condition_run.file_ids]))
+            try:
+                scoped = [uuid.UUID(str(i)) for i in self.condition_run.file_ids]
+            except (TypeError, ValueError):
+                return  # 历史文件范围无法核对；不影响原有审查记录读取。
+            rows = rows.where(TaskFile.id.in_(scoped))
         for row in self.db.execute(rows):
             if row.low_conf_spans or (row.ocr_conf is not None and row.ocr_conf < LOW_OCR_CONF):
                 continue

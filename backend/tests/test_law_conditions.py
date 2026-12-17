@@ -84,8 +84,8 @@ def test_05_06_partial_l05_match_never_authorizes_direct_comparison(tail, quote,
 
 
 def test_07_to_10_bound_sent_items_only_with_unicode_ranges_and_dedup():
-    law_text = RULE.replace('清单', 'A𠀀清单')
-    contract = CONTRACT.replace('清单', 'A𠀀清单')
+    law_text = RULE.replace('清单', 'A𠮷清单')
+    contract = CONTRACT.replace('清单', 'A𠮷清单')
     row, item = fixture(law_text, index=2)
     second, two = fixture('供货人可以提交清单。', article=4, ident=2, index=1)
     candidate, only = fixture('候选原句不参与。', article=1, ident=3, index=0, field='law_refs',
@@ -100,8 +100,8 @@ def test_07_to_10_bound_sent_items_only_with_unicode_ranges_and_dedup():
     assert [x['evidence_index'] for x in out] == [1, 4]
     dims = {x['key']: x for x in out[0]['dimensions']}
     assert out[0]['reasons'] == ['deadline'] and dims['matter']['relation'] == 'same'
-    assert fragments(contract, dims['matter']['contract_span']) == '提交A𠀀清单'
-    assert fragments(law_text, dims['matter']['law_span']) == '提交A𠀀清单'
+    assert fragments(contract, dims['matter']['contract_span']) == '提交A𠮷清单'
+    assert fragments(law_text, dims['matter']['law_span']) == '提交A𠮷清单'
     assert '候选原句' not in repr(out) and '补查原文' not in repr(out)
     assert compare_conditions(verification, [row, second, candidate], contract)[0]['evidence_index'] == 4
     assert compare_conditions(dict(schema=1, items=[item, dict(only, flags=['candidate_only', 'source_conflict'])]),

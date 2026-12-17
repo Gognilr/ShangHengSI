@@ -425,8 +425,8 @@ def test_l06_same_review_conditions_in_detail_report_and_annotation(login, make_
     from app.assistant import sources
 
     user = make_user('condition-export-owner')
-    contract = CONTRACT.replace('清单', 'A𠀀清单')
-    rule = RULE.replace('清单', 'A𠀀清单')
+    contract = CONTRACT.replace('清单', 'A𠮷清单')
+    rule = RULE.replace('清单', 'A𠮷清单')
     doc = Document()
     doc.add_paragraph('虚构设备供货合同')
     doc.add_paragraph(contract)
