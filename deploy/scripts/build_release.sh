@@ -196,7 +196,7 @@ cp "$ROOT/caddy/"{development.global,development.tls,custom.global,custom.tls,st
 cp "$ROOT/scripts/"{lib.sh,install.sh,upgrade.sh,backup_now.sh,restore.sh,rotate_key.sh} "$package/scripts/"
 # 可选宿主执行器只打包源码和人工安装说明；常规安装/升级绝不注册或启用 systemd 单元。
 mkdir -p "$package/ops-agent"
-cp "$ROOT/ops-agent/"{ops_agent.py,aireview-ops.service,install_ops_agent.sh,README.md,upgrade_agent.py,aireview-upgrade.service,install_upgrade_agent.sh} "$package/ops-agent/"
+cp "$ROOT/ops-agent/"{ops_agent.py,aireview-ops.service,install_ops_agent.sh,README.md,upgrade_agent.py,aireview-upgrade.service,install_upgrade_agent.sh,server_upgrade_runner.py,aireview-server-upgrade.service,install_server_upgrade.sh} "$package/ops-agent/"
 # 保持容器和可选宿主使用同一签名/归档解析器；只携带源码，不安装执行器，不附信任密钥。
 cp "$repo/backend/app/ops/release_package.py" "$package/ops-agent/release_package.py"
 
@@ -215,9 +215,9 @@ if [ -n "$desktop_release" ]; then stage_desktop_release "$desktop_release" "$pa
 # M8-05：归档内属主统一为 root，避免以 root 解包时保留开发机的 uid（脚本会以 root 执行）。
 tar --format=gnu -czf "$package.tar.gz" --owner=0 --group=0 --numeric-owner --mode='a-s,a-t,go-w' -C "$out" "$package_name"
 if [ -n "$signing_key" ]; then
-  "${py[@]}" "$(host_path "$ROOT/scripts/sign_server_release.py")" "$(host_path "$package.tar.gz")" --key "$(host_path "$signing_key")" || die '离线签名失败，此包不能通过系统运维预检'
+  "${py[@]}" "$(host_path "$ROOT/scripts/sign_server_release.py")" "$(host_path "$package.tar.gz")" --key "$(host_path "$signing_key")" || die '离线签名失败'
   info '已生成独立服务器签名（.tar.gz.sig）；不要上传或分发私钥'
 else
-  info '此包未签名，不能通过系统运维更新包预检'
+  info '已生成服务器发布包（内网无需签名，可直接放入 deploy/server-staging/ 在设置页升级或通过 SSH 执行 upgrade.sh）'
 fi
 info "发布包完成：$package.tar.gz"

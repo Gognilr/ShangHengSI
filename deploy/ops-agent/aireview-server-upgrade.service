@@ -1,0 +1,24 @@
+[Unit]
+Description=ShangHeng SI local server upgrade runner
+After=local-fs.target docker.service
+RequiresMountsFor=/data/apps/aireview
+ConditionPathIsSocket=/var/run/docker.sock
+
+[Service]
+Type=simple
+User=root
+Group=aireview
+ExecStart=/usr/bin/python3 -I -B /usr/lib/aireview-server-upgrade/server_upgrade_runner.py
+WorkingDirectory=/data/apps/aireview
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=AIREVIEW_DEPLOY_DIR=/data/apps/aireview
+Environment=AIREVIEW_UPGRADE_SOCK=/data/apps/aireview/.ops-socket/server-upgrade.sock
+Environment=AIREVIEW_UPGRADE_WORK=/data/aireview-updates
+Restart=always
+RestartSec=3s
+TimeoutStopSec=20s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

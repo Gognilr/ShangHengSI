@@ -69,6 +69,38 @@ export interface StagedDesktopList {
   current_version: string | null
   items: StagedDesktopInstaller[]
 }
+export interface StagedServerPackage {
+  filename: string
+  version: string
+  base_version: string | null
+  incremental: boolean
+  size: number
+  sha256: string
+  modified_at: string
+  upgradable: boolean
+  reason: string | null
+}
+export interface ServerUpgradeJob {
+  job_id: string
+  filename: string
+  from_version: string
+  to_version: string
+  sha256: string
+  state: 'running' | 'succeeded' | 'failed' | 'interrupted'
+  stage: string
+  message: string
+  started_at: string
+  finished_at: string | null
+}
+export interface StagedServerList {
+  available: boolean
+  staging_ready: boolean
+  runner_ready: boolean
+  current_version: string | null
+  items: StagedServerPackage[]
+  active_job: ServerUpgradeJob | null
+  recent_jobs: ServerUpgradeJob[]
+}
 const base = '/admin/ops'
 const releases=base+'/updates/packages'
 export const opsApi = {
@@ -78,6 +110,11 @@ export const opsApi = {
     http.post<{ version: string; filename: string; sha256: string }>(base + '/windows-release/publish-staged', body, { silent401: true }),
   authorizeDesktopRelease: (body: { version: string; size: number; sha256: string; notes: string; password: string }) =>
     http.post<{ ticket: string }>(base + '/windows-release/authorize', body, { silent401: true }),
+  stagedServerReleases: () => http.get<StagedServerList>(base + '/server-release/staged'),
+  startServerUpgrade: (body: { filename: string; sha256: string; password: string }) =>
+    http.post<ServerUpgradeJob>(base + '/server-release/upgrade', body, { silent401: true }),
+  serverUpgradeJob: (jobId: string) =>
+    http.get<ServerUpgradeJob>(base + '/server-release/jobs/' + encodeURIComponent(jobId)),
   updateCapability:()=>http.get<{available:boolean}>(base+'/updates/capability'),
   updateJobs:()=>http.get<{items:UpdateJob[]}>(base+'/updates/jobs'),
   updateJob:(id:string)=>http.get<UpdateJob>(base+'/updates/jobs/'+encodeURIComponent(id)),
