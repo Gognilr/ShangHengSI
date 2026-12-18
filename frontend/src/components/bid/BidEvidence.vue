@@ -92,13 +92,25 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
       </template>
     </header>
 
-    <!-- 事项本身与依据 -->
-    <div class="what">
-      <p class="what-t" :class="entry.level">{{ entry.title }}</p>
-      <p class="basis">{{ findingSource[entry.source] }}</p>
-      <p v-if="requirement" class="basis"><span class="k">条款清单</span>{{ bidGroupLabel[requirement.group] }} 第 {{ requirement.seq }} 条：{{ requirement.text }}</p>
-      <p v-if="basis" class="basis"><span class="k">依据</span>{{ basis }}</p>
+    <!-- 第一层：核心结论简报卡（带语义色条 + 大标题 + 独立核心指标块） -->
+    <div class="hero" :class="entry.level">
+      <div class="hero-main">
+        <div class="hero-meta">
+          <span class="lv-pill" :class="entry.level">{{ entry.level === 'severe' ? '红线线索' : entry.kind === 'clue' ? '跨家线索' : '人工核查' }}</span>
+          <span v-if="entry.category" class="cat-pill">{{ entry.category }}</span>
+          <span v-for="bid in entry.bidder_ids" :key="bid" class="who-pill">
+            <b v-if="ctx.codes.value[bid]">{{ ctx.codes.value[bid] }}</b>{{ ctx.names.value[bid] || ctx.shorts.value[bid] || '未记录名称' }}
+          </span>
+        </div>
+        <h3 class="what-t" :class="entry.level">{{ entry.title }}</h3>
+        <p v-if="requirement" class="req"><span class="req-k">{{ bidGroupLabel[requirement.group] }} · 第 {{ requirement.seq }} 条</span>{{ requirement.text }}</p>
+      </div>
+      <div v-if="!dateSources && step?.value" class="kpi">
+        <span class="kpi-l">{{ step.label && step.label !== entry.title && kind === 'item' ? step.label : (step.sides.length > 1 || step.pair ? '比对值' : '核查值') }}</span>
+        <strong class="num">{{ step.value }}</strong>
+      </div>
     </div>
+    <p v-if="!dateSources && !step?.value && step?.label && step.label !== entry.title && kind === 'item'" class="fact">{{ step.label }}</p>
 
     <BidClauseSources v-if="cellKeys" :requirement-id="cellKeys.rid" :bidder-id="cellKeys.bidder" @tender="emit('tender')" @files="emit('files',$event)" />
 
@@ -114,8 +126,6 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
       <aside class="follow"><b>下一步</b><p>对照原文及正式补遗确认适用日期。核实前不以冲突日期判定证书失效，不自动修改任务。</p></aside>
     </template>
     <template v-else-if="step">
-      <p v-if="step.label && step.label !== entry.title && kind === 'item'" class="fact">{{ step.label }}</p>
-      <p v-if="step.value" class="same"><span class="k">{{ step.sides.length > 1 || step.pair ? '比对值' : '核查值' }}</span><mark>{{ step.value }}</mark></p>
 
       <!-- 两段原文并排：相同处高亮 -->
       <div v-if="step.pair && !findingPair" class="pair">
@@ -169,6 +179,10 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
       <ul class="normal"><li v-for="r in normal" :key="r">{{ r }}</li></ul></details>
     </template>
     <aside v-if="entry.kind === 'clue'" class="follow"><b>先排除共同来源</b><p>{{ normal.join('；') || '核对是否使用同一招标范本、厂家资料或公开规范。' }}</p><b>下一步</b><p>{{ entry.next_action || '逐一核对双方原件、引用位置与资料来源，不能单凭此线索认定串通。' }}</p></aside>
+    <footer class="src">
+      <span class="src-item"><b>检查来源</b>{{ findingSource[entry.source] }}</span>
+      <span v-if="basis" class="src-item"><b>法条依据</b>{{ basis }}</span>
+    </footer>
   </section>
 </template>
 
@@ -183,18 +197,65 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
 .follow { margin-top:14px; padding-top:12px; border-top:1px solid var(--si-hair); }
 .follow b { font:var(--si-font-label-sm); color:var(--si-ink-1); }
 .follow p { margin:2px 0 8px; font:var(--si-font-meta); color:var(--si-ink-2); }
-.ev { padding: 16px 18px 18px; min-width: 0; }
-.ev-h { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.ev { padding: 18px 20px 24px; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+.ev-h { display: flex; align-items: center; gap: 10px; margin: 0; }
 .ev-h b { font: var(--si-font-h3); color: var(--si-ink-1); }
-.count { font: var(--si-font-meta); color: var(--si-ink-3); }
+.count { font: var(--si-font-label-sm); color: var(--si-ink-2); font-variant-numeric: tabular-nums; }
 .nav { display: inline-flex; gap: 4px; margin-left: auto; }
 .ibtn { display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 1px solid var(--si-hair); border-radius: var(--si-radius-sm); background: var(--si-surface-1); color: var(--si-ink-2); cursor: pointer; transition: background-color var(--si-d2) var(--si-ease-out); }
 .ibtn:hover:not(:disabled) { background: var(--si-hover-bg); color: var(--si-ink-1); }
 .ibtn:active:not(:disabled) { transform: scale(.97); }
 .ibtn:disabled { color: var(--si-ink-5); cursor: default; }
-.what { display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; margin-bottom: 14px; border-radius: var(--si-radius-md); background: var(--si-card-2); border: 1px solid var(--si-hair-faint); }
-.what-t { margin: 0; font: var(--si-font-body); font-weight: 600; color: var(--si-ink-1); overflow-wrap: anywhere; }
+.hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px 20px;
+  padding: 18px 20px;
+  border: 1px solid var(--si-hair);
+  border-inline-start: 4px solid var(--si-warn);
+  border-radius: var(--si-radius-card);
+  background: var(--si-surface-1);
+  box-shadow: var(--si-shadow-1);
+}
+.hero.severe { border-inline-start-color: var(--si-danger); }
+.hero-main { flex: 1 1 320px; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.hero-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.lv-pill { padding: 2px 8px; border-radius: var(--si-radius-badge); background: var(--si-warn-soft); color: var(--si-warn-ink); font: var(--si-font-badge); font-weight: 600; }
+.lv-pill.severe { background: var(--si-danger-soft); color: var(--si-danger-ink); }
+.cat-pill { padding: 2px 8px; border-radius: var(--si-radius-badge); background: var(--si-surface-2); color: var(--si-ink-2); font: var(--si-font-badge); }
+.who-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: var(--si-radius-badge); background: var(--si-blue-tint); color: var(--si-blue-ink); font: var(--si-font-badge); }
+.who-pill b { font: var(--si-font-badge); font-weight: 600; }
+.what-t { margin: 0; font: var(--si-font-title); color: var(--si-ink-1); overflow-wrap: anywhere; }
 .what-t.severe { color: var(--si-danger-ink); }
+.req { margin: 4px 0 0; padding: 10px 12px; border-radius: var(--si-radius-sm); background: var(--si-surface-2); font: var(--si-font-body); color: var(--si-ink-2); overflow-wrap: anywhere; white-space: pre-wrap; }
+.req-k { display: block; margin-bottom: 3px; font: var(--si-font-badge); color: var(--si-ink-3); }
+.kpi {
+  flex: none;
+  min-width: 170px;
+  padding: 12px 18px;
+  border-radius: var(--si-radius-md);
+  background: var(--si-surface-2);
+  border: 1px solid var(--si-hair-faint);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.kpi-l { font: var(--si-font-badge); color: var(--si-ink-3); }
+.kpi strong { font: var(--si-font-stat); font-variant-numeric: tabular-nums; color: var(--si-ink-1); overflow-wrap: anywhere; }
+.src {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  padding: 12px 16px;
+  border-radius: var(--si-radius-control);
+  background: var(--si-surface-2);
+  font: var(--si-font-meta);
+  color: var(--si-ink-2);
+}
+.src-item { display: inline-flex; align-items: baseline; gap: 8px; }
+.src-item b { font: var(--si-font-badge); color: var(--si-ink-4); }
 .basis { margin: 0; font: var(--si-font-meta); color: var(--si-ink-2); overflow-wrap: anywhere; white-space: pre-wrap; }
 .k { display: inline-block; margin-right: 8px; font: var(--si-font-badge); color: var(--si-ink-4); }
 .verdict { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-bottom: 14px; font: var(--si-font-body); color: var(--si-ink-1); }

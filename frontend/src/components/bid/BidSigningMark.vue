@@ -25,10 +25,11 @@ async function mark(next: BidSignMark) {
 </template>
 
 <style scoped>
-.marks { display: flex; flex-wrap: wrap; gap: 4px; }
-.marks button { padding: 5px 9px; min-height: 30px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-control); background: var(--si-surface-1); color: var(--si-ink-2); cursor: pointer; font: var(--si-font-meta); }
-.marks button[aria-checked=true] { color: var(--si-blue-ink); border-color: var(--si-brand-line); background: var(--si-blue-tint); }
+.marks { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
+.marks button { padding: 5px 6px; min-height: 30px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-sm); background: var(--si-surface-1); color: var(--si-ink-2); cursor: pointer; font: var(--si-font-badge); font-weight: 500; transition: background-color .14s ease, border-color .14s ease; }
+.marks button:hover:not(:disabled) { background: var(--si-surface-2); }
+.marks button[aria-checked=true] { color: var(--si-ok-ink); border-color: var(--si-ok); background: var(--si-ok-soft); font-weight: 600; }
 .marks button.missing[aria-checked=true] { color: var(--si-danger-ink); border-color: var(--si-danger); background: var(--si-danger-soft); }
-.marks button.unclear[aria-checked=true] { color: var(--si-warn-ink); border-color: var(--si-warn-line); background: var(--si-warn-soft); }
+.marks button.unclear[aria-checked=true] { color: var(--si-warn-ink); border-color: var(--si-warn); background: var(--si-warn-soft); }
 .marks button:focus-visible { outline: 2px solid var(--si-focus); outline-offset: 2px; }
 </style>

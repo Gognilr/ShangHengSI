@@ -57,6 +57,7 @@ const coverageLabel = computed(() => {
   return scopeState.value ? scopeStatus[scopeState.value] ?? '检查状态待核对' : '以本次检查记录为准'
 })
 const scopeText=computed(() => (counts.value ? '已纳入 '+counts.value.files+' 份 · ' : '') + coverageLabel.value)
+const coverageWarn = computed(() => !!props.conclusion && props.conclusion.collusion?.coverage !== 'complete')
 const viewed = computed(() => props.project.bidders.find(b => b.id === props.selected))
 const visible = computed(() => props.project.bidders.filter(b => !onlyIssues.value || hasIssues(b.id)))
 function toggleIssues() {
@@ -80,7 +81,7 @@ function toggleIssues() {
         <span class="sub read-summary" :title="readSummary">{{ readSummary }}</span>
       </component>
       <div class="source"><span class="label"><Layers :size="16" />本次检查范围</span>
-        <span class="sub" :title="scopeText">{{ scopeText }}</span>
+        <span class="sub" :class="{ warn: coverageWarn }" :title="scopeText"><i v-if="coverageWarn" class="dot" aria-hidden="true" />{{ scopeText }}</span>
       </div>
     </div>
     <ul v-if="gaps.length" v-show="showGaps" id="material-read-gaps" class="gaps" aria-label="需核对读取状态的投标文件">
@@ -110,17 +111,19 @@ function toggleIssues() {
 </template>
 
 <style scoped>
-.desk { display:grid; grid-template-columns:auto minmax(0,1.4fr) minmax(0,1fr); gap:4px 7px; align-items:center; margin-top:0; padding:3px 8px; min-width:0; min-height:40px; box-sizing:border-box; border:1px solid var(--si-hair); border-radius:var(--si-radius-control); background:var(--si-surface-1); }
+.desk { display:grid; grid-template-columns:auto minmax(0,1.4fr) minmax(0,1fr); gap:4px 8px; align-items:center; margin-top:0; padding:4px 10px; min-width:0; min-height:38px; box-sizing:border-box; border:1px solid var(--si-hair); border-radius:var(--si-radius-control); background:var(--si-surface-2); }
 .label, .filters, .filters button { display:flex; align-items:center; gap:4px; }
 h2 { margin:0; font:var(--si-font-label); color:var(--si-ink-1); white-space:nowrap; }
 .sub { font: var(--si-font-caption); color: var(--si-ink-3); overflow-wrap: anywhere; }
+.sub.warn { color: var(--si-warn-ink); }
+.dot { display:inline-block; width:6px; height:6px; margin-inline-end:5px; border-radius:50%; background:var(--si-warn); vertical-align:middle; }
 .sources { display: grid; grid-template-columns: auto minmax(0,1fr) minmax(0,1.25fr); margin:0; }
 .source { min-width: 0; padding: 2px 5px; display: flex; min-height: 28px; align-items: center; flex-wrap: wrap; gap: 2px 8px; border: 0; text-align: start; background: transparent; }
 .source + .source { border-left: 1px solid var(--si-hair); }
 .source-link { cursor: pointer; }
 .source-link:hover { background: var(--si-hover-bg); }
-.label { font: var(--si-font-label-sm); color: var(--si-ink-1); }
-.label > svg { color: var(--si-blue-ink); flex: none; }
+.label { font: var(--si-font-label-sm); color: var(--si-ink-2); }
+.label > svg { color: var(--si-ink-3); flex: none; }
 .end { color: var(--si-ink-3); }
 .down { transform: rotate(90deg); }
 .gaps { grid-column:1/-1; max-height:24vh; overflow:auto; margin: 0 0 5px; padding: 0; list-style: none; }
@@ -142,7 +145,7 @@ h2 { margin:0; font:var(--si-font-label); color:var(--si-ink-1); white-space:now
 .severity { color: var(--si-danger-ink); }
 .caution { color: var(--si-warn-ink); }
 .filters button { max-width:100%; padding:3px 5px; border:1px solid transparent; border-radius:var(--si-radius-sm); background:transparent; cursor:pointer; color:var(--si-ink-2); font:var(--si-font-meta); overflow-wrap:anywhere; }
-.filters button[aria-pressed="true"] { border-color:var(--si-hair); color:var(--si-blue-ink); background:var(--si-select-bg); }
+.filters button[aria-pressed="true"] { border-color:var(--si-brand-line); color:var(--si-blue-ink); background:var(--si-surface-1); font-weight:600; box-shadow:var(--si-shadow-1); }
 .filters button:hover { background:var(--si-hover-bg); }
 .code { font:var(--si-font-code-sm); color:var(--si-ink-3); }
 .filters .files { margin-left:auto; color:var(--si-blue-ink); }

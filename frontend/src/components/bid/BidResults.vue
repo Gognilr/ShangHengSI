@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ChevronRight, ClipboardList, GitCompareArrows, FileSearch, Info, ReceiptText, Stamp, Maximize2 } from '@lucide/vue'
-import type { BidFinding, BidMarkInput, BidProject, BidReviewState, BidScopeCheck } from '@/api/bid'
+import type { BidFinding, BidMarkInput, BidProject, BidReviewState, BidScopeCheck, BidScopePlace } from '@/api/bid'
 import BidEvidence from './BidEvidence.vue'
 import BidClauseSources from './BidClauseSources.vue'
 import BidModelCheck from './BidModelCheck.vue'
@@ -12,7 +12,7 @@ import BidSigningWall from './BidSigningWall.vue'
 import BidSigningMark from './BidSigningMark.vue'
 import { buildSignSlots, requiredPending } from './signingSlots'
 import { workdeskKey } from './workdeskKeys'
-import { bidResultsKey, checkStatus, findingSource, placeText, scopePlace, scopeStatus } from './results'
+import { bidResultsKey, checkStatus, findingSource, placeText, scopePlace } from './results'
 import { manualQueue, pairQueue, type ReviewRow } from './reviewWorkspace'
 
 const props = defineProps<{ project: BidProject; bidder: string; modelKey: string; searchActive?: boolean }>()
@@ -33,7 +33,8 @@ const pricingCount = computed(() => (dataBidders.value).filter(b => {
 }).length)
 const dataBidders = computed(() => props.project.bidders.filter(b => !props.bidder || b.id === props.bidder))
 const signPages = computed(() => (ctx.data.value?.signing ?? []).filter(s => !props.bidder || s.bidder_id === props.bidder))
-const signGlobal=computed(()=>requiredPending(buildSignSlots(ctx.data.value?.requirements??[],ctx.data.value?.signing??[]),props.project.bidders.map(b=>b.id)))
+const signSlots=computed(()=>buildSignSlots(ctx.data.value?.requirements??[],ctx.data.value?.signing??[]))
+const signGlobal=computed(()=>requiredPending(signSlots.value,props.project.bidders.map(b=>b.id)))
 const unmarked = computed(() => signPages.value.filter(s => s.mark == null).length)
 const signMatch = computed(() => {
   const a = action.value
@@ -180,6 +181,31 @@ const noCross = computed(() => cross.value?.coverage === 'complete' && cross.val
   props.bidder && cross.value?.state === 'found' ? '当前投标人的清单未列出直接线索，可切回全项目查看。' : '当前没有可展示的直接线索，不能据此排除未覆盖材料。')
 function label(r:ReviewRow) { return r.finding?.title || r.action?.text || '待核对事项' }
 function who(ids: string[]) { return ids.map(id => ctx.shorts.value[id] || '未记录名称').join(' 与 ') }
+function pagePart(p?: BidScopePlace | null) { return !p ? '' : p.page ? `P${p.page}` : p.image ? `图${p.image}` : '' }
+const actionCat: Record<string, string> = {
+  clause: '条款', quote: '报价', signing: '签章',
+  unread_file: '未读文件', pending_scan: '扫描中', empty_scan: '空白页', low_scan_confidence: '低置信扫描', scan_limit: '扫描上限',
+}
+function rowParts(r: ReviewRow) {
+  const f = r.finding, a = r.action
+  if (f) {
+    const list = f.places ?? []
+    const p = (props.bidder && list.find(x => x.bidder_id === props.bidder)) || list.find(x => x.bidder_id !== 'tender') || list[0]
+    return {
+      bidder: who(f.bidder_ids),
+      category: f.kind === 'clue' ? '材料比对' : f.category,
+      page: pagePart(p),
+    }
+  }
+  if (a) {
+    return {
+      bidder: a.bidder_id ? (ctx.shorts.value[a.bidder_id] || '本家') : '项目材料',
+      category: actionCat[a.type] ?? '人工核对',
+      page: pagePart(a),
+    }
+  }
+  return { bidder: '', category: '', page: '' }
+}
 function meta(r:ReviewRow) {
   const f = r.finding, a = r.action
   return f ? [f.kind === 'clue' ? '材料比对' : f.category, who(f.bidder_ids), placeText(f,ctx.fileNames.value,props.bidder || undefined)].filter(Boolean).join(' · ') :
@@ -220,7 +246,7 @@ onBeforeUnmount(() => { cancelRead(); window.removeEventListener('blur',cancelRe
 <template>
   <section ref="root" class="workspace" aria-labelledby="workspace-title">
     <div class="desk-tabs"><header class="wh"><h2 class="sr-only" id="workspace-title">核查工作台</h2>
-      <p class="scope"><span v-if="progress" class="progress" role="status">已过目 {{ progress.done }} / {{ progress.total }}<template v-if="progress.clarify"> · 拟澄清 {{ progress.clarify }}</template></span><button v-if="progress" class="link total-left" type="button" aria-keyshortcuts="N" @click="nextPending">待清零 {{ Math.max(0,progress.total-progress.done)+signGlobal.pending }} / {{ progress.total+signGlobal.total }}</button>{{ scope }}<button v-if="bidder" class="link" type="button" @click="emit('clear')">返回全项目</button></p></header>
+      <p class="scope"><span v-if="progress" class="progress" role="status">已过目 {{ progress.done }} / {{ progress.total }}<template v-if="progress.clarify"> · 拟澄清 {{ progress.clarify }}</template></span><button v-if="progress" class="next-pill" type="button" aria-keyshortcuts="N" @click="nextPending">待清零 {{ Math.max(0,progress.total-progress.done)+signGlobal.pending }}<kbd>N</kbd></button><button v-if="bidder" class="link" type="button" @click="emit('clear')">返回全项目</button></p></header>
       <div v-if="c" class="lanes" role="group" aria-label="核查视图">
         <button type="button" :aria-pressed="!searchActive && lane === 'manual'" @click="lane = 'manual'; if (searchActive) emit('exit-search')"><ClipboardList :size="20" /><span><b>人工核对</b><small>条款、日期、报价与原件</small></span><strong>{{ manualCount }} 项</strong></button>
         <button type="button" :aria-pressed="!searchActive && lane === 'cross'" @click="lane = 'cross'; if (searchActive) emit('exit-search')"><GitCompareArrows :size="20" /><span><b>跨家线索</b><small>对照两家材料中的相同或异常之处</small></span><strong>{{ crossBadge }}</strong></button>
@@ -237,14 +263,21 @@ onBeforeUnmount(() => { cancelRead(); window.removeEventListener('blur',cancelRe
       <BidSigningWall v-else-if="lane === 'signing'" :project="project" :bidder="bidder" :next-pending="signingNext" :active="!searchActive" />
       <div v-else class="columns" :class="{ wide }">
         <section v-if="!wide" class="queue si-card" :aria-label="lane === 'manual' ? '人工核对清单' : '跨家线索清单'">
-          <header class="section-h"><h3>{{ lane === 'manual' ? '待核对事项' : '直接关联的投标人' }} <small v-if="progress" class="unread">未核查 {{ unread }}</small></h3>
-            <span>{{ lane === 'manual' ? (summary ? scopeStatus[summary.state] : '覆盖未知') : crossScope }}</span></header>
+          <header class="section-h">
+            <div class="qh-left">
+              <h3>{{ lane === 'manual' ? '待核对事项' : '跨家关联线索' }}</h3>
+              <span v-if="progress" class="unread-badge" :class="{ zero: !unread }">{{ unread ? `未核 ${unread}` : '已全部过目' }}</span>
+            </div>
+            <button v-if="unread" type="button" class="qh-next" aria-keyshortcuts="N" @click="nextPending">下一条<kbd>N</kbd></button>
+          </header>
           <div class="queue-scroll"><template v-if="lane === 'manual'">
-            <section v-for="group in [{title:'红线线索',note:'系统标为严重，仍须核实',items:buckets.critical},{title:'人工核查',note:'待对照材料',items:buckets.pending}]" :key="group.title" class="bucket">
-              <h4 :class="group.title === '红线线索' ? 'danger' : 'manual'">{{ group.title }} <b>{{ group.items.length }}</b><small>{{ group.note }}</small></h4>
-              <BidReviewRow v-for="r in group.items" :key="r.key" :label="label(r)" :selected="selected === r.key" :state="stateOf(r)" :markable="canMark(r)" :important-scan="priorityGapKeys.has(r.key)" @select="select(r)" @read="toggleRead(r)">{{ meta(r) }}</BidReviewRow>
-              <p v-if="!group.items.length" class="group-empty">本组未列出事项</p>
-            </section>
+            <template v-for="group in [{title:'红线线索',note:'严重项',tone:'danger',items:buckets.critical},{title:'需人工核实',note:'按序核查',tone:'warn',items:buckets.pending}]" :key="group.title">
+              <section v-if="group.items.length" class="bucket">
+                <h4><i class="dot" :class="group.tone" aria-hidden="true" /><span>{{ group.title }}</span><b class="cnt">{{ group.items.length }}</b><small>{{ group.note }}</small></h4>
+                <BidReviewRow v-for="r in group.items" :key="r.key" :label="label(r)" :level="r.finding?.level" :bidder="rowParts(r).bidder" :category="rowParts(r).category" :page="rowParts(r).page" :selected="selected === r.key" :state="stateOf(r)" :markable="canMark(r)" :important-scan="priorityGapKeys.has(r.key)" @select="select(r)" @read="toggleRead(r)" />
+              </section>
+              <p v-else class="group-none">{{ group.title }} 0 项</p>
+            </template>
 
           </template>
           <template v-else>
@@ -262,11 +295,11 @@ onBeforeUnmount(() => { cancelRead(); window.removeEventListener('blur',cancelRe
             <div class="bucket" v-if="showScans">
               <p v-if="!buckets.gaps.length && !uncovered.length" class="group-empty">{{ summary ? '未列出具体缺口，不代表全覆盖。' : '未取得本次覆盖记录。' }}</p>
               <p v-for="check in (showScans ? uncovered : [])" :key="check.key" class="group-empty">{{ check.title }} · {{ check.basis }}</p>
-              <BidReviewRow v-for="r in buckets.gaps" :key="r.key" :label="label(r)" :selected="selected === r.key" :state="stateOf(r)" :markable="canMark(r)" :important-scan="priorityGapKeys.has(r.key)" @select="select(r)" @read="toggleRead(r)">{{ meta(r) }}</BidReviewRow>
+              <BidReviewRow v-for="r in buckets.gaps" :key="r.key" :label="label(r)" :bidder="rowParts(r).bidder" :category="rowParts(r).category" :page="rowParts(r).page" :selected="selected === r.key" :state="stateOf(r)" :markable="canMark(r)" :important-scan="priorityGapKeys.has(r.key)" @select="select(r)" @read="toggleRead(r)" />
             </div>
 </div>
           <button v-if="excluded.length || lane === 'manual'" type="button" class="fold bucket-toggle" :aria-expanded="showDismissed" @click="showDismissed = !showDismissed"><ChevronRight :size="15" :class="{ rotate: showDismissed }" />已排除 {{ excluded.length }} 项</button>
-          <template v-if="showDismissed"><p v-if="!excluded.length" class="group-empty">没有已排除的记录。</p><BidReviewRow v-for="r in excluded" :key="r.key" :label="label(r)" :selected="selected === r.key" :state="stateOf(r)" :markable="canMark(r)" :important-scan="priorityGapKeys.has(r.key)" @select="select(r)" @read="toggleRead(r)">{{ meta(r) }}</BidReviewRow></template>
+          <template v-if="showDismissed"><p v-if="!excluded.length" class="group-empty">没有已排除的记录。</p><BidReviewRow v-for="r in excluded" :key="r.key" :label="label(r)" :bidder="rowParts(r).bidder" :category="rowParts(r).category" :page="rowParts(r).page" :selected="selected === r.key" :state="stateOf(r)" :markable="canMark(r)" :important-scan="priorityGapKeys.has(r.key)" @select="select(r)" @read="toggleRead(r)" /></template>
 </div>
         </section>
         <div class="detail si-card">
@@ -287,9 +320,12 @@ onBeforeUnmount(() => { cancelRead(); window.removeEventListener('blur',cancelRe
           <section v-else class="empty-detail si-card" aria-label="原文证据"><FileSearch :size="26" /><h3>原文证据</h3><p>{{ lane === 'manual' && manual.scans.length ? '展开低置信扫描页，选择一处核对原件。' : '选中一条记录后，在这里对照来源和原件。' }}</p></section>
           </div><div v-if="progress && current" class="review-actions" aria-label="经办人核对标注">
             <div class="review-buttons">
-              <button type="button" :aria-pressed="state === 'clarify'" :disabled="!!busy" @click="markCurrent('clarify')">{{ state === 'clarify' ? '撤销拟澄清（Q）' : '列入拟澄清（Q）' }}</button>
-              <button type="button" :aria-pressed="state === 'dismissed'" :disabled="!!busy" aria-keyshortcuts="D" @click="markCurrent('dismissed')">{{ state === 'dismissed' ? '撤销排除' : '不是问题' }}</button>
+              <span class="verdict-k">我的判断</span>
+              <button type="button" :aria-pressed="state === 'confirmed'" :disabled="!!busy" aria-keyshortcuts="C" @click="markCurrent('confirmed')">{{ state === 'confirmed' ? '✓ 已核对' : '已核对' }}<kbd>C</kbd></button>
+              <button type="button" :aria-pressed="state === 'clarify'" :disabled="!!busy" aria-keyshortcuts="Q" @click="markCurrent('clarify')">{{ state === 'clarify' ? '⚑ 已列入拟澄清' : '列入拟澄清' }}<kbd>Q</kbd></button>
+              <button type="button" :aria-pressed="state === 'dismissed'" :disabled="!!busy" aria-keyshortcuts="D" @click="markCurrent('dismissed')">{{ state === 'dismissed' ? '× 已排除' : '不是问题' }}<kbd>D</kbd></button>
               <button class="link" type="button" :aria-expanded="noteOpen" @click="if (!noteOpen) confirmRead(); noteOpen = !noteOpen">{{ noteOpen ? '收起备注' : reviewInfo?.note ? '编辑备注' : '添加备注' }}</button>
+              <button type="button" class="next" aria-keyshortcuts="N" @click="nextPending">下一条<kbd>N</kbd></button>
             </div>
             <form v-if="noteOpen" class="review-note" @submit.prevent="markCurrent()">
               <label for="bid-review-note">核对备注</label>
@@ -325,13 +361,15 @@ onBeforeUnmount(() => { cancelRead(); window.removeEventListener('blur',cancelRe
 .lanes { min-width:0; display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); border-bottom:1px solid var(--si-hair); }
 .lanes button { gap:5px; min-width:0; min-height:37px; border:0; border-bottom:2px solid transparent; padding:4px 6px; background:none; color:var(--si-ink-2); cursor:pointer; text-align:start; }
 .lanes button:hover { background:var(--si-hover-bg); }
-.lanes button[aria-pressed="true"] { border-bottom-color:var(--si-brand); color:var(--si-blue-ink); }
+.lanes button[aria-pressed="true"] { border-bottom-color:var(--si-brand); color:var(--si-blue-ink); background:var(--si-blue-tint); border-radius:var(--si-radius-sm) var(--si-radius-sm) 0 0; }
 .lanes button > span { flex:0 1 auto; min-width:0; overflow-wrap:anywhere; }
 .row > span { display:grid; gap:2px; min-width:0; flex:1; }
 .lanes small { position:absolute; width:1px; height:1px; padding:0; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
 .lanes svg { flex:none; inline-size:15px; block-size:15px; }
 .lanes b { font:var(--si-font-label); }
-.lanes strong { font:var(--si-font-caption); font-variant-numeric:tabular-nums; }
+.lanes button[aria-pressed="true"] b { font-weight:600; }
+.lanes strong { padding:1px 6px; border-radius:var(--si-radius-badge); background:var(--si-surface-2); color:var(--si-ink-3); font:var(--si-font-badge); font-variant-numeric:tabular-nums; }
+.lanes button[aria-pressed="true"] strong { background:var(--si-surface-1); color:var(--si-blue-ink); }
 .columns { display:grid; grid-template-columns:minmax(260px,.88fr) minmax(0,1.45fr); align-items:start; gap:14px; }
 .columns.wide { grid-template-columns:minmax(0,1fr); }
 .detail-tools { display:flex; justify-content:flex-end; margin:0 0 5px; }
@@ -378,7 +416,7 @@ footer {display:flex;flex-wrap:wrap;align-items:center;justify-content:space-bet
 .review-actions { display:grid; gap:6px; padding:6px 0; }
 .review-buttons,.review-note { display:flex; align-items:center; flex-wrap:wrap; gap:5px; }
 .review-buttons button:not(.link),.review-note button,.review-note input { background:var(--si-surface-1); border:1px solid var(--si-hair); border-radius:var(--si-radius-control); padding:5px 7px; color:var(--si-ink-2); font:var(--si-font-meta); }
-.review-buttons button { cursor:pointer; } .review-buttons button[aria-pressed="true"] { background:var(--si-zone-l); color:var(--si-blue-ink); }
+.review-buttons button { cursor:pointer; } .review-buttons button[aria-pressed="true"] { background:var(--si-select-bg); border-color:var(--si-brand); color:var(--si-blue-ink); }
 .review-note label { color:var(--si-ink-3); font:var(--si-font-meta); }
 .review-note input { flex:1; min-width:min(100%,180px); }
 .review-note button:disabled { color:var(--si-ink-3); }
@@ -388,31 +426,50 @@ footer {display:flex;flex-wrap:wrap;align-items:center;justify-content:space-bet
 .sr-only { position:absolute; width:1px;height:1px; overflow:hidden; clip-path:inset(50%); }
 .workspace { grid-template-areas:"views status" "body body" "foot foot";grid-template-columns:minmax(0,1fr) auto; gap:0 10px; }
 .wh { grid-area:status;white-space:nowrap; } .lanes { grid-area:views; } .workpane { grid-area:body; margin-top:10px; } footer{grid-area:foot;}
-.bucket h4,.bucket-toggle { display:flex;align-items:center;gap:7px; background:var(--si-surface-2);padding:7px 14px; margin:0; font:var(--si-font-label); border-top:1px solid var(--si-hair); }
-.bucket h4.danger { color:var(--si-danger-ink); }.bucket h4 small { margin-left:auto; }
-.group-empty { color:var(--si-ink-3);font:var(--si-font-caption);margin:7px 16px; }
+.bucket h4,.bucket-toggle { display:flex;align-items:center;gap:6px; background:none;padding:10px 12px 6px; margin:0; font:var(--si-font-label-sm); color:var(--si-ink-2); }
+.bucket-toggle { padding:10px 14px; color:var(--si-ink-2); background:var(--si-surface-1); }
+.bucket h4 .cnt { padding:0 6px; border-radius:var(--si-radius-badge); background:var(--si-surface-1); border:1px solid var(--si-hair); font:var(--si-font-badge); color:var(--si-ink-2); font-variant-numeric:tabular-nums; }
+.bucket h4 small { margin-left:auto; font:var(--si-font-badge); color:var(--si-ink-4); }
+.group-empty { color:var(--si-ink-3);font:var(--si-font-caption);margin:7px 14px; }
+.group-none { margin:0; padding:8px 14px 2px; color:var(--si-ink-4); font:var(--si-font-badge); }
+.dot { flex:none; display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--si-ink-4); }
+.dot.danger { background:var(--si-danger); } .dot.warn { background:var(--si-warn); }
 @media(max-width:760px){.workspace{grid-template-columns:minmax(0,1fr);grid-template-areas:"views" "status" "body" "foot";}.wh{justify-content:flex-end;}}
 
 .desk-tabs { grid-area:1 / 1 / 2 / -1; display:flex; align-items:center; gap:8px; min-width:0; border-bottom:1px solid var(--si-hair); }
-.desk-tabs .lanes { order:0; flex:1; border:0; display:flex; overflow-x:auto; scrollbar-width:none; }
-.desk-tabs .lanes button { flex:none; white-space:nowrap; }
+.desk-tabs .lanes { order:0; flex:1; border:0; display:flex; gap:4px; overflow-x:auto; scrollbar-width:none; }
+.desk-tabs .lanes button { flex:none; white-space:nowrap; padding:6px 10px; }
 .desk-search { order:1; min-width:0; flex:0 1 240px; }
 .desk-tabs .wh { order:2; }
-.total-left { margin-inline-end:8px; }
-.queue-scroll,.detail-scroll { min-width:0; }
-.queue-foot { border-top:1px solid var(--si-hair); }
-.queue-foot :deep(.review-row) { background:var(--si-surface-1); }
-.queue-foot :deep(.review-row):hover { background:var(--si-hover-bg); }
-.unread { color:var(--si-warn-ink); background:var(--si-warn-soft); border-radius:var(--si-radius-badge); padding:2px 6px; white-space:nowrap; }
-.bucket h4.danger { background:var(--si-danger-soft); }
-.bucket h4.manual { color:var(--si-warn-ink); background:var(--si-warn-soft); }
-.detail-tools { justify-content:space-between; margin:0; padding:10px 14px; border-bottom:1px solid var(--si-hair); }
-.detail {padding:0;}
-.detail-scroll :deep(.ev.si-card) { border:0; box-shadow:none; }
+.next-pill { display:inline-flex; align-items:center; gap:4px; margin-inline-start:6px; padding:2px 8px; border:1px solid var(--si-brand-line); border-radius:var(--si-radius-badge); background:var(--si-blue-tint); color:var(--si-blue-ink); font:var(--si-font-badge); cursor:pointer; }
+.next-pill:hover { background:var(--si-select-bg); }
+.queue { background:var(--si-surface-2); border-color:var(--si-hair); }
+.queue-scroll { padding:4px 0 8px; min-width:0; }
+.detail-scroll { min-width:0; background:var(--si-bg-canvas); }
+.queue-foot { border-top:1px solid var(--si-hair); background:var(--si-surface-1); }
+.queue-foot .bucket { padding-top:4px; background:var(--si-surface-2); }
+kbd { margin-inline-start:6px; padding:0 4px; border:1px solid var(--si-hair); border-radius:4px; font:var(--si-font-badge); color:var(--si-ink-3); background:var(--si-surface-1); }
+.queue .section-h { padding:11px 14px; background:var(--si-surface-1); border-bottom:1px solid var(--si-hair); }
+.qh-left { display:flex; align-items:center; gap:8px; }
+.unread-badge { padding:2px 8px; border-radius:var(--si-radius-badge); background:var(--si-warn-soft); color:var(--si-warn-ink); font:var(--si-font-badge); font-variant-numeric:tabular-nums; }
+.unread-badge.zero { background:var(--si-ok-soft); color:var(--si-ok-ink); }
+.qh-next { display:inline-flex; align-items:center; padding:3px 9px; border:1px solid var(--si-brand-line); border-radius:var(--si-radius-control); background:var(--si-surface-1); color:var(--si-blue-ink); font:var(--si-font-badge); cursor:pointer; }
+.qh-next:hover { background:var(--si-blue-tint); }
+.detail-tools { justify-content:space-between; margin:0; padding:10px 18px; background:var(--si-surface-1); border-bottom:1px solid var(--si-hair); }
+.detail-tools > b { font:var(--si-font-label-sm); color:var(--si-ink-2); }
+.detail { padding:0; border-color:var(--si-hair); }
+.detail-scroll :deep(.ev.si-card) { border:0; box-shadow:none; background:transparent; }
 .detail-scroll :deep(.ev-h:not(:has(button))) { display:none; }
 .detail-scroll :deep(.ev-h > b) { display:none; }
-.review-actions { padding:8px 12px; border-top:1px solid var(--si-hair); background:var(--si-surface-2); }
-.review-buttons { justify-content:flex-start; }
+.review-actions { padding:12px 18px; border-top:1px solid var(--si-hair); background:var(--si-surface-1); box-shadow:0 -4px 14px -8px rgba(15, 23, 42, .08); }
+.review-buttons { justify-content:flex-start; gap:8px; }
+.review-buttons .verdict-k { font:var(--si-font-badge); color:var(--si-ink-4); margin-inline-end:4px; }
+.review-buttons button:not(.link):not(.next) { display:inline-flex; align-items:center; min-height:34px; padding:6px 12px; font:var(--si-font-label-sm); transition:background-color .14s ease, border-color .14s ease; }
+.review-buttons button:not(.link):not(.next):hover { background:var(--si-surface-2); }
+.review-buttons button[aria-pressed="true"] { background:var(--si-blue-tint); border-color:var(--si-brand); color:var(--si-blue-ink); font-weight:600; }
+.review-buttons .next { margin-inline-start:auto; display:inline-flex; align-items:center; min-height:34px; padding:6px 14px; border:1px solid var(--si-brand); border-radius:var(--si-radius-control); background:var(--si-brand); color:var(--si-white); font:var(--si-font-label-sm); font-weight:600; cursor:pointer; box-shadow:var(--si-btn-shadow); }
+.review-buttons .next:hover { background:var(--si-blue-press); }
+.review-buttons .next kbd { background:rgba(255,255,255,.18); border-color:rgba(255,255,255,.35); color:var(--si-white); }
 @media(min-width:1024px) {
   .workspace { grid-template-rows:auto minmax(0,1fr) auto; }
   .workpane,.workpane-content,.columns,#bid-original-search-results { min-height:0; }

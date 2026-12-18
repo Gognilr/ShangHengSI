@@ -23,6 +23,13 @@ const flat=computed(()=>bidders.value.flatMap(b=>all.value.filter(p=>p.bidder_id
 const active=computed(()=>flat.value.find(s=>key(s)===activeKey.value))
 const activeSlot=computed(()=>slots.value.find(r=>r.signing.some(p=>key(p)===activeKey.value)))
 const cellKey=(slot:string,id:string)=>JSON.stringify([slot,id])
+// 表头每家一行状态：先看出哪家还差什么
+const tallies=computed(()=>Object.fromEntries(bidders.value.map(b=>{
+  const pages=all.value.filter(p=>p.bidder_id===b.id)
+  const absent=slots.value.filter(s=>s.tender&&!s.conditional&&!s.signing.some(p=>p.bidder_id===b.id)).length
+  return [b.id,{todo:pages.filter(p=>p.mark==null).length,missing:pages.filter(p=>p.mark==='missing').length,absent}]
+})))
+const tally=(id:string)=>tallies.value[id]??{todo:0,missing:0,absent:0}
 function fullCell(slot:typeof displayed.value[number],bid:string){
   const id=cellKey(slot.id,bid)
   const pages=slot.signing.filter(s=>s.bidder_id===bid && (!pendingOnly.value || s.mark==null))
@@ -146,20 +153,29 @@ onBeforeUnmount(()=>{live=false;window.removeEventListener('keydown',keys)})
 <template>
   <section ref="root" class="wall si-card" aria-label="签章与证照快审">
     <header class="tools">
-      <h3>动态签章槽位</h3>
-      <button type="button" :aria-pressed="pendingOnly" @click="pendingOnly=!pendingOnly">{{ pendingOnly?'显示全部页':'仅看待标' }}</button>
-      <button type="button" :aria-pressed="cropped" @click="cropped=!cropped">{{ cropped?'看整页':'只看落款区（L）' }}</button>
-      <button type="button" :aria-pressed="hideConditional" @click="hideConditional=!hideConditional">{{ hideConditional?'显示条件性模板页':'隐藏条件性模板页' }}</button>
+      <span class="tools-k">显示</span>
+      <button type="button" :aria-pressed="pendingOnly" @click="pendingOnly=!pendingOnly">仅看待标</button>
+      <button type="button" :aria-pressed="cropped" @click="cropped=!cropped">只看落款区<kbd>L</kbd></button>
+      <button type="button" :aria-pressed="hideConditional" @click="hideConditional=!hideConditional">隐藏条件性模板页</button>
       <label><input v-model="noRedFirst" type="checkbox">未检出红色提示排前（仅辅助）</label>
     </header>
-    <p class="hint">按招标格式页标题与各家实际定位页建槽。仅记录人工核对，不依据颜色判定公章。批量只写入当前选中槽位<template v-if="activeSlot">「{{ activeSlot.title }}」</template>。</p>
     <p v-if="status" class="hint status" role="status">{{ status }} <button v-if="undo?.keys.length" type="button" :disabled="busy" @click="undoBatch">撤销批量盖章</button></p>
     <div v-if="displayed.length" class="sign-scroll" tabindex="0" role="region" aria-label="动态签章槽位矩阵">
       <table>
-        <thead><tr><th scope="col">动态签章槽位</th><th v-for="b in bidders" :key="b.id" scope="col">
-          <span>{{ b.code }} {{ b.short||b.name }}</span><button type="button" :aria-label="'本家有红色提示页批量标注：'+b.code" :disabled="busy||active?.bidder_id!==b.id||!activeSlot?.signing.some(p=>p.bidder_id===b.id&&p.mark===null&&canPreview(p))" @click="markAll(b.id)">本家有红色提示页批量标注</button>
+        <thead><tr><th scope="col">格式页</th><th v-for="b in bidders" :key="b.id" scope="col">
+          <div class="bh">
+            <span class="bcode">{{ b.code.replace(/[（）()]/g, '') }}</span>
+            <span class="bn">{{ b.short||b.name }}</span>
+          </div>
+          <div class="bs">
+            <span v-if="tally(b.id).todo" class="pill warn">待标 {{ tally(b.id).todo }}</span>
+            <span v-if="tally(b.id).missing" class="pill danger">缺章 {{ tally(b.id).missing }}</span>
+            <span v-if="tally(b.id).absent" class="pill muted">未定位 {{ tally(b.id).absent }}</span>
+            <span v-if="!tally(b.id).todo && !tally(b.id).missing && !tally(b.id).absent" class="pill ok">✓ 已标完</span>
+          </div>
+          <button v-if="active?.bidder_id===b.id && activeSlot?.signing.some(p=>p.bidder_id===b.id&&p.mark===null&&canPreview(p))" type="button" class="batch" :aria-label="'本家有红色提示页批量标注：'+b.code" :disabled="busy" @click="markAll(b.id)">本槽红章页批量标已盖章</button>
         </th></tr></thead>
-        <tbody><tr v-for="row in displayed" :key="row.id"><th scope="row">{{ row.title }}<small>{{ row.conditional?'条件性模板':row.tender?'招标文件格式页':'各家已定位页并集' }}</small></th>
+        <tbody><tr v-for="row in displayed" :key="row.id"><th scope="row">{{ row.title }}<small v-if="row.conditional || row.tender">{{ row.conditional?'条件性模板':'招标文件要求' }}</small></th>
           <td v-for="b in bidders" :key="b.id">
             <template v-for="c in [fullCell(row,b.id)]" :key="c.id">
               <article v-if="c.page" tabindex="-1" :class="{picked:activeKey===key(c.page),cropped,missing:c.page.mark==='missing'}" @focusin.self="select(c.page)">
@@ -180,7 +196,7 @@ onBeforeUnmount(()=>{live=false;window.removeEventListener('keydown',keys)})
                 <BidSigningMark :entry="c.page" :disabled="busy" managed @request="mark(c.page!,$event)"/>
               </article>
               <div v-else class="empty" tabindex="-1" :class="{required:row.tender&&!row.conditional&&!row.signing.some(p=>p.bidder_id===b.id)}">
-                {{ row.conditional?'未定位（按需提供）':row.signing.some(p=>p.bidder_id===b.id)?'该槽已标注':row.tender?'应核实：未定位所需页':'其余 '+new Set(row.signing.map(p=>p.bidder_id)).size+' 家有此页，本家未定位' }}
+                <i v-if="row.tender&&!row.conditional&&!row.signing.some(p=>p.bidder_id===b.id)" class="dot warn" aria-hidden="true" />{{ row.conditional?'未定位（按需提供）':row.signing.some(p=>p.bidder_id===b.id)?'该槽已标注':row.tender?'应核实：未定位所需页':'其余 '+new Set(row.signing.map(p=>p.bidder_id)).size+' 家有此页，本家未定位' }}
               </div>
             </template>
           </td>
@@ -188,29 +204,54 @@ onBeforeUnmount(()=>{live=false;window.removeEventListener('keydown',keys)})
       </table>
     </div>
     <p v-else class="hint">当前范围未记录可用签章槽位，请结合原件核对。</p>
+    <p class="hint foot">按招标格式页标题与各家实际定位页建槽。仅记录人工核对，不依据颜色判定公章。批量只写入当前选中槽位<template v-if="activeSlot">「{{ activeSlot.title }}」</template>。</p>
   </section>
 </template>
 <style scoped>
-.wall{min-width:0;display:flex;flex-direction:column;gap:0;overflow:hidden;}
-.tools,.card-head,.stepper {display:flex;align-items:center;gap:5px;flex-wrap:wrap;}
-.tools {background:var(--si-surface-2);padding:8px 12px;border-bottom:1px solid var(--si-hair);}
+.wall{min-width:0;display:flex;flex-direction:column;gap:0;overflow:hidden;background:var(--si-bg-canvas);}
+.tools,.card-head,.stepper {display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
+.tools {padding:9px 14px;background:var(--si-surface-1);border-bottom:1px solid var(--si-hair);}
+.tools-k {font:var(--si-font-badge);color:var(--si-ink-4);margin-inline-end:2px;}
 .tools label {margin-inline-start:auto;color:var(--si-ink-3);font:var(--si-font-meta);}
-h3,p {margin:0;} h3{font:var(--si-font-h3);margin-inline-end:6px;}
-button {padding:3px 7px;border:1px solid var(--si-hair);border-radius:var(--si-radius-tag);background:var(--si-surface-1);color:var(--si-blue-ink);cursor:pointer;font:var(--si-font-meta);}
-button[aria-pressed=true]{background:var(--si-zone-l);border-color:var(--si-brand);}
+kbd{margin-inline-start:4px;padding:0 4px;border:1px solid var(--si-hair);border-radius:4px;font:var(--si-font-badge);color:var(--si-ink-3);}
+h3,p {margin:0;}
+button {padding:4px 9px;border:1px solid var(--si-hair);border-radius:var(--si-radius-sm);background:var(--si-surface-1);color:var(--si-ink-2);cursor:pointer;font:var(--si-font-meta);}
+button:hover:not(:disabled){background:var(--si-surface-2);}
+button[aria-pressed=true]{background:var(--si-blue-tint);border-color:var(--si-brand);color:var(--si-blue-ink);font-weight:600;}
 button:disabled{color:var(--si-ink-4);cursor:default;} button:focus-visible,.sign-scroll:focus-visible{outline:2px solid var(--si-focus);outline-offset:-2px;}
-.hint{color:var(--si-ink-3);font:var(--si-font-meta);padding:6px 12px;} .status{background:var(--si-zone-l);}
+.hint{color:var(--si-ink-3);font:var(--si-font-caption);padding:8px 14px;} .status{background:var(--si-blue-tint);color:var(--si-blue-ink);}
+.hint.foot{flex:none;background:var(--si-surface-1);border-top:1px solid var(--si-hair);}
 .sign-scroll{flex:1 1 auto;min-height:0;max-width:100%;overflow:auto;}
 table{width:100%;border-spacing:0;font:var(--si-font-meta);}
-th,td{min-width:160px;padding:7px 9px;border-bottom:1px solid var(--si-hair);vertical-align:top;text-align:start;}
-th{background:var(--si-surface-2);}thead th{position:sticky;top:0;z-index:2;} thead th:first-child, tbody th{position:sticky;left:0;z-index:1;min-width:134px;}
-thead th:first-child{z-index:3;}thead th button{display:block;}
-article{padding:7px;border:1px solid var(--si-hair);border-radius:var(--si-radius-control);display:grid;gap:4px;}
-article.picked{border-color:var(--si-brand);}article.missing{border-color:var(--si-danger);}
-.card-head{justify-content:space-between;} .stepper{font-variant-numeric:tabular-nums;}
-.preview{position:relative;min-height:92px;height:92px;width:100%;overflow:hidden;background:var(--si-paper);padding:0;}
-.preview span{color:var(--si-ink-3);} .preview img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:var(--si-paper);}
-.preview img[hidden]{display:none;}small{display:block;color:var(--si-ink-3);font:var(--si-font-caption);overflow-wrap:anywhere;}
-.empty{padding:7px;border:1px dashed var(--si-hair-strong);border-radius:var(--si-radius-control);color:var(--si-ink-3);}
-.empty.required{border-color:var(--si-danger);color:var(--si-danger-ink);background:var(--si-danger-soft);}
+th,td{min-width:210px;padding:12px;border-bottom:1px solid var(--si-hair);vertical-align:top;text-align:start;}
+th{background:var(--si-surface-1);font:var(--si-font-h4);color:var(--si-ink-1);}
+tbody th{background:var(--si-surface-1);border-inline-end:1px solid var(--si-hair-faint);}
+tbody th small{display:inline-block;margin-top:6px;padding:1px 6px;border-radius:var(--si-radius-tag);background:var(--si-surface-2);color:var(--si-ink-3);font:var(--si-font-badge);font-weight:400;}
+thead th{position:sticky;top:0;z-index:2;border-bottom:1px solid var(--si-hair);box-shadow:0 1px 0 var(--si-hair);}
+thead th:first-child, tbody th{position:sticky;left:0;z-index:1;min-width:150px;width:170px;}
+thead th:first-child{z-index:3;color:var(--si-ink-3);font:var(--si-font-badge);vertical-align:middle;}
+.bh{display:flex;align-items:center;gap:7px;}
+.bcode{display:grid;place-items:center;width:22px;height:22px;border-radius:var(--si-radius-tag);background:var(--si-m-bid-soft);color:var(--si-m-bid);font:var(--si-font-badge);font-weight:600;flex:none;}
+.bn{font:var(--si-font-h4);color:var(--si-ink-1);}
+.bs{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px;}
+.pill{padding:1px 7px;border-radius:var(--si-radius-badge);font:var(--si-font-badge);font-weight:500;}
+.pill.warn{background:var(--si-warn-soft);color:var(--si-warn-ink);}
+.pill.danger{background:var(--si-danger-soft);color:var(--si-danger-ink);}
+.pill.ok{background:var(--si-ok-soft);color:var(--si-ok-ink);}
+.pill.muted{background:var(--si-surface-2);color:var(--si-ink-3);}
+.batch{display:inline-block;margin-top:7px;border-color:var(--si-brand-line);background:var(--si-blue-tint);color:var(--si-blue-ink);font:var(--si-font-badge);font-weight:600;}
+.dot{flex:none;display:inline-block;width:6px;height:6px;border-radius:50%;margin-inline-end:5px;vertical-align:middle;} .dot.warn{background:var(--si-warn);}
+article{padding:11px;border:1px solid var(--si-hair);border-radius:var(--si-radius-card);display:grid;gap:8px;background:var(--si-surface-1);box-shadow:var(--si-shadow-1);transition:border-color .14s ease, box-shadow .14s ease;}
+article.picked{border-color:var(--si-brand);box-shadow:0 0 0 2px var(--si-brand-line), var(--si-shadow-1);}
+article.missing{border-color:var(--si-danger);}
+.card-head{justify-content:space-between;} .card-head strong{font:var(--si-font-label);font-weight:600;color:var(--si-ink-1);} .stepper{font-variant-numeric:tabular-nums;font:var(--si-font-badge);color:var(--si-ink-3);}
+.stepper button{padding:1px 7px;}
+.preview{position:relative;min-height:168px;height:168px;width:100%;overflow:hidden;border-radius:var(--si-radius-sm);background:var(--si-sunken);padding:6px;border:1px solid var(--si-hair-faint);}
+article.picked .preview{height:230px;}
+.preview span{color:var(--si-ink-3);font:var(--si-font-badge);}
+.preview img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:var(--si-paper);}
+.preview img[hidden]{display:none;}
+small{display:block;color:var(--si-ink-3);font:var(--si-font-badge);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.empty{padding:12px 10px;color:var(--si-ink-4);font:var(--si-font-badge);}
+.empty.required{padding:12px 14px;border:1px dashed var(--si-warn-line);border-radius:var(--si-radius-control);background:var(--si-warn-soft);color:var(--si-warn-ink);font:var(--si-font-label-sm);}
 </style>
