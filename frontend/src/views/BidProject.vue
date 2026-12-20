@@ -4,7 +4,7 @@ import SiNotice from '@/components/ui/SiNotice.vue'
 import { computed, inject, nextTick, onBeforeUnmount, provide, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { PanelLeftOpen, BookOpen, Calendar, ChevronLeft, ChevronRight, Download, FolderOpen, ListChecks, Lock, Play, Plus, RefreshCw, Sparkle, Tags, UploadCloud, Users } from '@lucide/vue'
+import { ArrowLeft, PanelLeftOpen, BookOpen, Calendar, ChevronRight, Download, FolderOpen, ListChecks, Lock, Play, Plus, RefreshCw, Sparkle, Tags, UploadCloud, Users } from '@lucide/vue'
 import { ApiError } from '@/api/http'
 import { reportApi } from '@/api/report'
 import { useAuthStore } from '@/stores/auth'
@@ -22,10 +22,10 @@ import { folderPath } from '@/components/bid/folders'
 import BidSettingsDialog from '@/components/bid/BidSettingsDialog.vue'
 import BidRequirements from '@/components/bid/BidRequirements.vue'
 import { bidDeskShell } from '@/composables/bidDeskShell'
-import { workdeskKey } from '@/components/bid/workdeskKeys'
 import BidParallelSearch from '@/components/bid/BidParallelSearch.vue'
 import BidMaterialDesk from '@/components/bid/BidMaterialDesk.vue'
 import BidOnePage from '@/components/bid/BidOnePage.vue'
+import BidOriginalReader, { type ReaderRequest } from '@/components/bid/BidOriginalReader.vue'
 import BidResults from '@/components/bid/BidResults.vue'
 import BidSentDrawer from '@/components/bid/BidSentDrawer.vue'
 
@@ -53,6 +53,7 @@ const filesOf = (bidder: string) => project.value?.files.filter(f => f.bidder_id
 const rowErrors = reactive<Record<string, string>>({})  // 密码错误等提示显示在对应文件行，不只在页顶
 const sentOpen = ref(false), exporting = ref(false)
 const tenderOpen = ref(false), bidderOpen = ref(''), selected = ref('')
+const reader = ref<ReaderRequest | null>(null)
 const picker = ref<HTMLInputElement>(), folders = ref<HTMLInputElement>(), target = ref<string>(), targetName = ref<string>()
 // 受邀单位名单（V34-B-01b）：名单中尚无分组的单位显示为虚线卡，拖入文件时才建分组；已有分组只是简称时提示改用全称
 const invitees = computed(() => project.value?.invitees ?? [])
@@ -103,7 +104,7 @@ async function load(initial: boolean) {
   } finally { if (current === generation && request === readRequest) loading.value = false }
 }
 watch(id, () => {
-  generation++; resetTimer(); onePage.value=false; searchActive.value = false; dismissSearch.value++; project.value = undefined; check.value = undefined; error.value = ''
+  generation++; resetTimer(); onePage.value=false; reader.value = null; searchActive.value = false; dismissSearch.value++; project.value = undefined; check.value = undefined; error.value = ''
   grouped.value = []; groupDialog.value = false; tenderOpen.value = false; bidderOpen.value = ''; selected.value = ''
   void load(true)
 }, { immediate: true })
@@ -193,18 +194,34 @@ async function markSigning(pages: BidSigning[], mark: BidSignMark | null, batch=
     return false
   } finally { saving-- }
 }
-// 查看原件页：大图对话框，可翻页；loc 只框在打开的那一页
-const page = ref<{ fileId: string; page: number; loc: string | null; first: number } | null>(null)
-const previewFailed = ref(false)
-watch(() => [page.value?.fileId, page.value?.page], () => { previewFailed.value = false }, {flush:'sync'})
-const pageCount = computed(() => project.value?.files.find(f => f.id === page.value?.fileId)?.page_count ?? 1)
-function openPage(fileId: string, n: number, loc?: string | null) { page.value = { fileId, page: n, loc: loc ?? null, first: n } }
-function pageKeys(event: KeyboardEvent) {
-  if (!page.value || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return
-  const dialog = (event.currentTarget as HTMLElement)?.closest<HTMLElement>('[role="dialog"],[aria-modal="true"]')
-  if (!workdeskKey(event, dialog)) return
-  event.preventDefault()
-  page.value.page = Math.min(pageCount.value, Math.max(1, page.value.page + (event.key === 'ArrowRight' ? 1 : -1)))
+// 宽屏原文预览阅读器：招标文件与企业文件共用同一套阅读器，关闭后回到原审核位置
+function openTenderReader(fileId?: string | null, pageNum?: number | null, loc?: string | null) {
+  reader.value = {
+    mode: 'tender',
+    title: '招标文件 · 原文预览',
+    files: tenderFiles.value,
+    initialFileId: fileId ?? null,
+    initialPage: pageNum ?? 1,
+    loc: loc ?? null,
+  }
+}
+function openBidderReader(bidderId: string, fileId?: string | null, pageNum?: number | null, loc?: string | null) {
+  const b = project.value?.bidders.find(item => item.id === bidderId)
+  const label = b ? `${b.code.replace(/[（）()]/g, '')} ${b.short || b.name}` : '投标企业'
+  reader.value = {
+    mode: 'bidder',
+    title: `${label} · 原文预览`,
+    files: filesOf(bidderId),
+    initialFileId: fileId ?? null,
+    initialPage: pageNum ?? 1,
+    loc: loc ?? null,
+    bidderId,
+  }
+}
+function openPage(fileId: string, n: number, loc?: string | null) {
+  const f = project.value?.files.find(item => item.id === fileId)
+  if (!f || !f.bidder_id) openTenderReader(fileId, n, loc)
+  else openBidderReader(f.bidder_id, fileId, n, loc)
 }
 
 // 工具条（规范第二节）：本机四站；发起模型补查后接上遮住 · 复检 · 模型补查 · 还原。
@@ -460,7 +477,8 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
       <header class="head">
         <nav v-if="phase === 'results'" class="result-nav" aria-label="工作台导航">
           <button v-if="deskShell" type="button" aria-controls="site-sidebar" :aria-expanded="!deskShell.hidden.value" :aria-label="deskShell.hidden.value ? '展开主导航' : '收起主导航'" :title="deskShell.hidden.value ? '展开主导航' : '收起主导航'" @click="deskShell.hidden.value = !deskShell.hidden.value"><PanelLeftOpen :size="17" /></button>
-          <router-link :to="project.folder_id ? {path:'/bid',query:{folder:project.folder_id}} : '/bid'" aria-label="返回标书项目列表" title="返回标书项目列表"><ChevronLeft :size="17" /></router-link>
+          <span v-if="deskShell" class="nav-sep" aria-hidden="true" />
+          <router-link :to="project.folder_id ? {path:'/bid',query:{folder:project.folder_id}} : '/bid'" class="nav-back" aria-label="返回标书项目列表" title="返回标书项目列表"><ArrowLeft :size="16" /><span>列表</span></router-link>
         </nav>
         <div class="identity">
           <h1 :title="project.title">{{ project.title }}</h1>
@@ -505,8 +523,8 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
       <SiNotice v-if="notice" class="alert" :title="notice" type="warning" @close="notice = ''" />
       <SiNotice v-if="project.check.state === 'failed'" class="alert" type="error" :closable="false" :title="`检查没有完成：${project.check.error ?? '请重新开始'}`" />
 
-      <BidMaterialDesk v-if="phase === 'results'" :project="project" :conclusion="conclusion" :selected="selected" @tender="tenderOpen = true" @files="bidderOpen = $event" @bidder="selectBidder" @clear="selected = ''" />
-      <BidResults v-if="phase === 'results'" class="results" :project="project" :bidder="selected" :model-key="modelKey" :search-active="searchActive" @exit-search="dismissSearch++" @changed="load(false)" @refresh="refreshCheck" @clear="selected = ''" @tender="tenderOpen = true" @retry="loadCheck" @files="bidderOpen = $event" >
+      <BidMaterialDesk v-if="phase === 'results'" :project="project" :conclusion="conclusion" :selected="selected" @tender="tenderOpen = true" @tender-reader="openTenderReader()" @files="bidderOpen = $event" @bidder-reader="openBidderReader($event)" @bidder="selectBidder" @clear="selected = ''" />
+      <BidResults v-if="phase === 'results'" class="results" :project="project" :bidder="selected" :model-key="modelKey" :search-active="searchActive" @exit-search="dismissSearch++" @changed="load(false)" @refresh="refreshCheck" @clear="selected = ''" @tender="openTenderReader()" @retry="loadCheck" @files="openBidderReader($event)" >
         <template #search><BidParallelSearch :dismiss="dismissSearch"
           @visible="searchActive = $event" /></template>
       </BidResults>
@@ -603,19 +621,14 @@ const drawerSigning = computed(() => (check.value?.signing ?? []).filter(s => s.
       </template>
     </el-drawer>
 
-    <el-dialog :model-value="!!page" @keydown="pageKeys" width="min(920px, 92vw)" append-to-body :title="page ? `${fileNames[page.fileId] ?? '原件'} · 第 ${page.page} 页` : ''" @update:model-value="(v: boolean) => { if (!v) page = null }">
-      <div v-if="page" class="page-view">
-        <p v-if="previewFailed" class="hint" role="status">本页暂时无法预览，请核对原始文件。</p>
-        <img v-else :key="`${page.fileId}:${page.page}`" :src="bidApi.pageUrl(id, page.fileId, page.page, 1100, page.page === page.first ? page.loc : null)" :alt="`第 ${page.page} 页`" @error="previewFailed = true">
-      </div>
-      <template #footer>
-        <div v-if="page" class="pager">
-          <el-button :disabled="page.page <= 1" @click="page.page--"><ChevronLeft :size="16" :stroke-width="1.75" />上一页</el-button>
-          <span class="num">{{ page.page }} / {{ pageCount }}</span>
-          <el-button :disabled="page.page >= pageCount" @click="page.page++">下一页<ChevronRight :size="16" :stroke-width="1.75" /></el-button>
-        </div>
-      </template>
-    </el-dialog>
+    <BidOriginalReader
+      v-if="project"
+      :project-id="id"
+      :request="reader"
+      @close="reader = null"
+      @terms="reader = null; tenderOpen = true"
+      @manage-files="bid => { reader = null; bidderOpen = bid }"
+    />
 
     <el-dialog v-model="groupDialog" title="核对投标人分组" width="600px" :close-on-click-modal="!pending" append-to-body>
       <p class="dialog-lede">每个文件夹对应一家投标人。请把名称改成投标函上的全称；同名的已有投标人会把文件并入该卡片。<template v-if="invitees.length">能对上受邀名单的已预填全称。</template></p>
@@ -747,9 +760,12 @@ h1 { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis
 .error { margin: 12px 0 0; color: var(--si-danger-ink); font: var(--si-font-meta); }
 .bidp.result-shell { width:100%; max-width:none; padding:0 clamp(10px,1.3vw,24px) 20px; margin:0; }
 .result-shell .head { min-height:52px; margin:0; gap:4px 10px; }
-.result-nav { display:flex; gap:2px; align-items:center; }
-.result-nav :is(button,a) { width:28px;height:30px;display:grid;place-items:center; border:none; border-radius:var(--si-radius-sm);background:transparent;color:var(--si-ink-2);cursor:pointer; }
-.result-nav :is(button,a):hover { background:var(--si-hover-bg); }
+.result-nav { display:flex; gap:4px; align-items:center; }
+.result-nav :is(button,a) { height:30px; display:inline-flex; align-items:center; justify-content:center; gap:4px; border:none; border-radius:var(--si-radius-sm); background:transparent; color:var(--si-ink-2); cursor:pointer; text-decoration:none; }
+.result-nav button { width:28px; }
+.result-nav .nav-sep { width:1px; height:16px; background:var(--si-hair); margin:0 2px; }
+.result-nav .nav-back { padding:0 6px; font:var(--si-font-meta); }
+.result-nav :is(button,a):hover { background:var(--si-hover-bg); color:var(--si-ink-1); }
 .result-nav :is(button,a):focus-visible { outline:2px solid var(--si-focus); }
 .result-shell .results { margin:0; }
 @media(max-width:1050px) { .result-shell .head { gap:3px 6px; } .result-shell .identity { flex:1 1 200px; } }
