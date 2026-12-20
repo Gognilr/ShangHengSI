@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, ref, watch } from 'vue'
-import { ChevronDown, ChevronUp, Info } from '@lucide/vue'
+import { ChevronDown, ChevronUp } from '@lucide/vue'
 import { bidGroupLabel, type BidFinding, type BidSignMark } from '@/api/bid'
 import BidOriginalSides from './BidOriginalSides.vue'
 import type { OriginalSource } from './reviewWorkspace'
@@ -92,25 +92,22 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
       </template>
     </header>
 
-    <!-- 第一层：核心结论简报卡（带语义色条 + 大标题 + 独立核心指标块） -->
-    <div class="hero" :class="entry.level">
-      <div class="hero-main">
-        <div class="hero-meta">
-          <span class="lv-pill" :class="entry.level">{{ entry.level === 'severe' ? '红线线索' : entry.kind === 'clue' ? '跨家线索' : '人工核查' }}</span>
-          <span v-if="entry.category" class="cat-pill">{{ entry.category }}</span>
-          <span v-for="bid in entry.bidder_ids" :key="bid" class="who-pill">
-            <b v-if="ctx.codes.value[bid]">{{ ctx.codes.value[bid] }}</b>{{ ctx.names.value[bid] || ctx.shorts.value[bid] || '未记录名称' }}
-          </span>
-        </div>
+    <!-- 校对纸头部：第一行直接亮出具体差异/结论，不套重卡片、不放抢眼的独立大数字块 -->
+    <header class="proof-head" :class="entry.level">
+      <div class="proof-title-row">
+        <span class="lv-dot" :class="entry.level" aria-hidden="true" />
         <h3 class="what-t" :class="entry.level">{{ entry.title }}</h3>
-        <p v-if="requirement" class="req"><span class="req-k">{{ bidGroupLabel[requirement.group] }} · 第 {{ requirement.seq }} 条</span>{{ requirement.text }}</p>
+        <span v-if="!dateSources && step?.value" class="inline-val num">{{ step.value }}</span>
       </div>
-      <div v-if="!dateSources && step?.value" class="kpi">
-        <span class="kpi-l">{{ step.label && step.label !== entry.title && kind === 'item' ? step.label : (step.sides.length > 1 || step.pair ? '比对值' : '核查值') }}</span>
-        <strong class="num">{{ step.value }}</strong>
+      <div class="proof-meta">
+        <span class="lv-text" :class="entry.level">{{ entry.level === 'severe' ? '红线线索' : entry.kind === 'clue' ? '跨家线索' : '人工核实' }}</span>
+        <span v-if="entry.category">{{ entry.category }}</span>
+        <span v-for="bid in entry.bidder_ids" :key="bid" class="who-inline">
+          <template v-if="ctx.codes.value[bid]">{{ ctx.codes.value[bid] }} </template>{{ ctx.names.value[bid] || ctx.shorts.value[bid] || '未记录名称' }}
+        </span>
       </div>
-    </div>
-    <p v-if="!dateSources && !step?.value && step?.label && step.label !== entry.title && kind === 'item'" class="fact">{{ step.label }}</p>
+      <p v-if="!dateSources && !step?.value && step?.label && step.label !== entry.title && kind === 'item'" class="fact">{{ step.label }}</p>
+    </header>
 
     <BidClauseSources v-if="cellKeys" :requirement-id="cellKeys.rid" :bidder-id="cellKeys.bidder" @tender="emit('tender')" @files="emit('files',$event)" />
 
@@ -173,16 +170,41 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
       <button v-for="m in marks" :key="m.value" type="button" role="radio" :aria-checked="sign.mark === m.value" :class="[m.value, { on: sign.mark === m.value }]" @click="ctx.markSigning([sign], sign.mark === m.value ? null : m.value)">{{ m.label }}</button>
     </div>
 
-    <p v-if="kase && (kase.baseline.sentences || kase.baseline.images)" class="note"><Info :size="14" :stroke-width="1.75" />已剔除与招标文件相同的句子 {{ kase.baseline.sentences ?? 0 }} 句、图片 {{ kase.baseline.images ?? 0 }} 张。相同处用琥珀色标出。</p>
-    <template v-if="normal.length && entry.kind !== 'clue'">
-      <details><summary class="fold">常见的正常原因</summary>
-      <ul class="normal"><li v-for="r in normal" :key="r">{{ r }}</li></ul></details>
-    </template>
-    <aside v-if="entry.kind === 'clue'" class="follow"><b>先排除共同来源</b><p>{{ normal.join('；') || '核对是否使用同一招标范本、厂家资料或公开规范。' }}</p><b>下一步</b><p>{{ entry.next_action || '逐一核对双方原件、引用位置与资料来源，不能单凭此线索认定串通。' }}</p></aside>
-    <footer class="src">
-      <span class="src-item"><b>检查来源</b>{{ findingSource[entry.source] }}</span>
-      <span v-if="basis" class="src-item"><b>法条依据</b>{{ basis }}</span>
-    </footer>
+    <div v-if="entry.kind === 'clue'" class="focus-banner">
+      <b>先核共同来源</b>
+      <span>{{ normal.join('；') || '查两家是否引用同一招标范本、设备原厂公开白皮书或行业标准规范，不把相似当串通。' }}</span>
+    </div>
+    <div v-else-if="entry.next_action || requirement" class="focus-banner">
+      <b>核实重点</b>
+      <span>{{ entry.next_action || '先核对双方原件的起算口径与适用范围，确认是否与招标补遗一致后再决定是否列入拟澄清。' }}</span>
+    </div>
+
+    <div class="ev-folds">
+      <details v-if="entry.kind === 'clue'" class="ev-fold-item">
+        <summary>
+          <span>查看比对范围与排除记录<template v-if="kase && (kase.baseline.sentences || kase.baseline.images)">（已剔除招标相同句 {{ kase.baseline.sentences ?? 0 }} 句、图片 {{ kase.baseline.images ?? 0 }} 张）</template></span>
+          <span class="fold-note">相同措辞不等于串通</span>
+        </summary>
+        <div class="follow">
+          <b>下一步</b><p>{{ entry.next_action || '逐一核对双方原件、引用位置与资料来源，不能单凭此线索认定串通。' }}</p>
+          <footer class="src">
+            <span class="src-item"><b>检查来源</b>{{ findingSource[entry.source] }}</span>
+            <span v-if="basis" class="src-item"><b>法条依据</b>{{ basis }}</span>
+          </footer>
+        </div>
+      </details>
+      <details v-else class="ev-fold-item">
+        <summary><span>查看完整依据</span><span class="fold-note">条款全文 · 规则来源</span></summary>
+        <div class="follow">
+          <p v-if="requirement" class="req"><b>{{ bidGroupLabel[requirement.group] }} · 第 {{ requirement.seq }} 条</b>：{{ requirement.text }}</p>
+          <ul v-if="normal.length" class="normal"><li v-for="r in normal" :key="r">{{ r }}</li></ul>
+          <footer class="src">
+            <span class="src-item"><b>检查来源</b>{{ findingSource[entry.source] }}</span>
+            <span v-if="basis" class="src-item"><b>法条依据</b>{{ basis }}</span>
+          </footer>
+        </div>
+      </details>
+    </div>
   </section>
 </template>
 
@@ -206,50 +228,57 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
 .ibtn:hover:not(:disabled) { background: var(--si-hover-bg); color: var(--si-ink-1); }
 .ibtn:active:not(:disabled) { transform: scale(.97); }
 .ibtn:disabled { color: var(--si-ink-5); cursor: default; }
-.hero {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px 20px;
-  padding: 18px 20px;
-  border: 1px solid var(--si-hair);
-  border-inline-start: 4px solid var(--si-warn);
-  border-radius: var(--si-radius-card);
-  background: var(--si-surface-1);
-  box-shadow: var(--si-shadow-1);
-}
-.hero.severe { border-inline-start-color: var(--si-danger); }
-.hero-main { flex: 1 1 320px; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
-.hero-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.lv-pill { padding: 2px 8px; border-radius: var(--si-radius-badge); background: var(--si-warn-soft); color: var(--si-warn-ink); font: var(--si-font-badge); font-weight: 600; }
-.lv-pill.severe { background: var(--si-danger-soft); color: var(--si-danger-ink); }
-.cat-pill { padding: 2px 8px; border-radius: var(--si-radius-badge); background: var(--si-surface-2); color: var(--si-ink-2); font: var(--si-font-badge); }
-.who-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: var(--si-radius-badge); background: var(--si-blue-tint); color: var(--si-blue-ink); font: var(--si-font-badge); }
-.who-pill b { font: var(--si-font-badge); font-weight: 600; }
-.what-t { margin: 0; font: var(--si-font-title); color: var(--si-ink-1); overflow-wrap: anywhere; }
-.what-t.severe { color: var(--si-danger-ink); }
-.req { margin: 4px 0 0; padding: 10px 12px; border-radius: var(--si-radius-sm); background: var(--si-surface-2); font: var(--si-font-body); color: var(--si-ink-2); overflow-wrap: anywhere; white-space: pre-wrap; }
-.req-k { display: block; margin-bottom: 3px; font: var(--si-font-badge); color: var(--si-ink-3); }
-.kpi {
-  flex: none;
-  min-width: 170px;
-  padding: 12px 18px;
-  border-radius: var(--si-radius-md);
-  background: var(--si-surface-2);
-  border: 1px solid var(--si-hair-faint);
+.proof-head {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 6px;
+  padding: 0 0 12px;
+  border-bottom: 1px solid var(--si-hair);
 }
-.kpi-l { font: var(--si-font-badge); color: var(--si-ink-3); }
-.kpi strong { font: var(--si-font-stat); font-variant-numeric: tabular-nums; color: var(--si-ink-1); overflow-wrap: anywhere; }
+.proof-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.lv-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--si-warn);
+  transform: translateY(-2px);
+}
+.lv-dot.severe { background: var(--si-danger); }
+.what-t { margin: 0; font: var(--si-font-h2); color: var(--si-ink-1); overflow-wrap: anywhere; flex: 1; min-width: 0; }
+.what-t.severe { color: var(--si-danger-ink); }
+.inline-val { flex: none; font: var(--si-font-label); font-weight: 600; color: var(--si-ink-1); font-variant-numeric: tabular-nums; padding: 1px 8px; border-radius: var(--si-radius-tag); background: var(--si-surface-2); }
+.proof-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font: var(--si-font-caption); color: var(--si-ink-3); }
+.lv-text { font-weight: 600; color: var(--si-warn-ink); }
+.lv-text.severe { color: var(--si-danger-ink); }
+.who-inline { color: var(--si-ink-2); }
+.clue-aside { margin-inline-start: auto; color: var(--si-ink-3); font-style: normal; }
+.req-fold { margin-top: 2px; }
+.req-fold summary { cursor: pointer; font: var(--si-font-caption); color: var(--si-ink-3); }
+.req-fold summary:hover { color: var(--si-blue-ink); }
+.req { margin: 6px 0 0; padding: 8px 12px; border-inline-start: 2px solid var(--si-hair-strong); background: var(--si-surface-2); font: var(--si-font-meta); color: var(--si-ink-2); overflow-wrap: anywhere; white-space: pre-wrap; }
+.focus-banner { display: flex; align-items: baseline; gap: 10px; padding: 10px 14px; border-radius: var(--si-radius-control); background: var(--si-zone-l); font: var(--si-font-meta); color: var(--si-ink-2); }
+.focus-banner b { flex: none; color: var(--si-blue-ink); font-weight: 600; }
+.ev-folds { margin-top: 4px; display: flex; flex-direction: column; }
+.ev-fold-item { border-top: 1px solid var(--si-hair-faint); }
+.ev-fold-item summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 2px; cursor: pointer; font: var(--si-font-meta); color: var(--si-blue-ink); list-style: none; }
+.ev-fold-item summary::before { content: "›"; margin-inline-end: 6px; font-weight: 600; }
+.ev-fold-item[open] summary::before { content: "⌄"; }
+.ev-fold-item summary > span:first-child { margin-inline-end: auto; }
+.fold-note { font: var(--si-font-caption); color: var(--si-ink-4); }
+.src-fold, .clue-more { border-top: 1px solid var(--si-hair-faint); padding-top: 6px; }
 .src {
   display: flex;
   flex-wrap: wrap;
   gap: 8px 24px;
-  padding: 12px 16px;
-  border-radius: var(--si-radius-control);
+  margin-top: 6px;
+  padding: 8px 12px;
+  border-radius: var(--si-radius-sm);
   background: var(--si-surface-2);
   font: var(--si-font-meta);
   color: var(--si-ink-2);
@@ -264,13 +293,13 @@ function hitParts(text: string) { return text.split('\u0000').map((t, i) => [t, 
 .fact { margin: 0 0 8px; font: var(--si-font-label); color: var(--si-ink-2); }
 .same { margin: 0 0 10px; font: var(--si-font-body); color: var(--si-ink-1); overflow-wrap: anywhere; }
 mark { background: color-mix(in srgb, var(--si-warn) 26%, transparent); color: inherit; border-radius: 2px; box-shadow: inset 0 -2px 0 var(--si-warn); }
-.pair, .cols { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 12px; border-radius: var(--si-radius-md); background: var(--si-sunken); }
+.pair, .cols { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 0; background: transparent; }
 .pair, .cols.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .price-sides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 @media (max-width: 680px) {
   .pair, .cols.two, .price-sides { grid-template-columns: minmax(0, 1fr); }
 }
-.paper { background: var(--si-paper); border-radius: var(--si-radius-tag); box-shadow: var(--si-paper-shadow); overflow: hidden; min-width: 0; }
+.paper { background: var(--si-paper); border: 1px solid var(--si-hair); border-top: 2px solid var(--si-brand-2); border-radius: var(--si-radius-control); overflow: hidden; min-width: 0; }
 .col { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .paper-h { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; padding: 8px 12px; font: var(--si-font-caption); color: var(--si-ink-3); }
 .paper .paper-h { border-bottom: 1px solid var(--si-hair-faint); }
