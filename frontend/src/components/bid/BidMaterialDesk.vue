@@ -7,7 +7,7 @@ import { bidderCoverageGap } from './bidCoverage'
 import { fileReadState } from './materialState'
 
 const props = defineProps<{ project: BidProject; conclusion?: BidConclusionData; selected: string }>()
-const emit = defineEmits<{ tender: []; files: [id: string]; bidder: [id: string]; clear: [] }>()
+const emit = defineEmits<{ tender: []; tenderReader: []; files: [id: string]; bidderReader: [id: string]; bidder: [id: string]; clear: [] }>()
 const onlyIssues = ref(false)
 const badges = computed(() => Object.fromEntries((props.conclusion?.bidders ?? []).map(b => [b.id, b])))
 const hasIssues = (id: string) => Boolean((badges.value[id]?.severe ?? 0) + (badges.value[id]?.hint ?? 0)) || bidderCoverageGap(props.project,props.conclusion,id)
@@ -70,16 +70,14 @@ function toggleIssues() {
   <section class="desk" aria-labelledby="material-desk-title">
     <h2 id="material-desk-title">材料桌</h2>
     <div class="sources">
-      <button type="button" class="source source-link" @click="emit('tender')">
-        <span class="label"><BookOpen :size="16" />招标依据<ChevronRight class="end" :size="15" /></span>
+      <button type="button" class="source source-link" @click="emit('tenderReader')">
+        <span class="label"><BookOpen :size="16" />招标文件<ChevronRight class="end" :size="15" /></span>
         <span class="sub" :title="tender[0]?.name">{{ tender.length }} 份<template v-if="!tender.length"> · 尚无招标文件</template></span>
       </button>
-      <component :is="gaps.length ? 'button' : 'div'" class="source" :class="{ 'source-link': gaps.length }"
-        :type="gaps.length ? 'button' : undefined" :aria-expanded="gaps.length ? showGaps : undefined"
-        :aria-controls="gaps.length ? 'material-read-gaps' : undefined" @click="gaps.length && (showGaps = !showGaps)">
-        <span class="label"><Files :size="16" />投标材料<ChevronRight v-if="gaps.length" class="end" :class="{ down: showGaps }" :size="15" /></span>
+      <button type="button" class="source source-link" @click="viewed ? emit('bidderReader', viewed.id) : gaps.length ? (showGaps = !showGaps) : submitted.length && emit('bidderReader', submitted[0]!.bidder_id!)">
+        <span class="label"><Files :size="16" />企业文件<ChevronRight class="end" :class="{ down: !viewed && showGaps }" :size="15" /></span>
         <span class="sub read-summary" :title="readSummary">{{ readSummary }}</span>
-      </component>
+      </button>
       <div class="source"><span class="label"><Layers :size="16" />本次检查范围</span>
         <span class="sub" :class="{ warn: coverageWarn }" :title="scopeText"><i v-if="coverageWarn" class="dot" aria-hidden="true" />{{ scopeText }}</span>
       </div>
@@ -104,7 +102,7 @@ function toggleIssues() {
       </div>
       <div class="filter-actions">
         <button type="button" :aria-pressed="onlyIssues" @click="toggleIssues">只看有异常</button>
-        <button v-if="viewed" type="button" class="files" @click="emit('files', viewed.id)"><FolderOpen :size="14" />查看{{ viewed.short || viewed.name }}的文件</button>
+        <button v-if="viewed" type="button" class="files" @click="emit('bidderReader', viewed.id)"><FolderOpen :size="14" />预览{{ viewed.short || viewed.name }}原文</button>
       </div>
     </div>
   </section>

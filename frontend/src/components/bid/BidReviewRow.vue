@@ -22,20 +22,22 @@ const emit = defineEmits<{ select: []; read: [] }>()
       type="button"
       class="circle"
       :class="state"
-      :aria-label="state === 'pending' ? '标为已读：' + label : '标回未读：' + label"
+      :aria-label="state === 'pending' ? '标为已过目：' + label : '标回未过目：' + label"
       @click="emit('read')"
     >{{ state === 'confirmed' ? '✓' : '' }}</button>
     <span v-else class="circle" :class="state" aria-hidden="true">{{ state === 'dismissed' ? '×' : state === 'clarify' ? '⚑' : '' }}</span>
     <button type="button" class="row-body" :aria-pressed="selected" @click="emit('select')">
-      <span v-if="bidder || category || page || importantScan || state === 'clarify'" class="row-top">
+      <span class="title-line">
+        <b class="title">{{ label }}</b>
+        <span v-if="state === 'clarify'" class="status-tag clarify">拟澄清</span>
+        <span v-else-if="importantScan" class="status-tag warn">低置信</span>
+      </span>
+      <span v-if="bidder || category || page" class="row-sub">
         <span v-if="bidder" class="who">{{ bidder }}</span>
         <span v-if="category" class="cat">{{ category }}</span>
-        <span v-if="importantScan" class="tag warn">关键页低置信</span>
-        <span v-if="state === 'clarify'" class="tag clarify">待澄清</span>
         <span v-if="page" class="pg">{{ page }}</span>
       </span>
-      <b class="title">{{ label }}</b>
-      <small v-if="$slots.default && !bidder && !category && !page" class="fallback"><slot /></small>
+      <small v-else-if="$slots.default" class="fallback"><slot /></small>
     </button>
   </div>
 </template>
@@ -43,43 +45,36 @@ const emit = defineEmits<{ select: []; read: [] }>()
 .review-row {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
-  padding: 11px 12px;
-  margin: 0 8px 6px;
-  border: 1px solid var(--si-hair-faint);
-  border-inline-start: 3px solid transparent;
-  border-radius: var(--si-radius-control);
-  background: var(--si-surface-1);
-  transition: background-color .14s ease, border-color .14s ease, box-shadow .14s ease;
+  gap: 9px;
+  padding: 10px 14px 10px 12px;
+  margin: 0;
+  border: 0;
+  border-bottom: 1px solid var(--si-hair-faint);
+  border-inline-start: 2px solid transparent;
+  background: transparent;
+  transition: background-color .14s ease, border-color .14s ease;
 }
 .review-row:hover {
-  border-color: var(--si-hair);
-  box-shadow: var(--si-shadow-1);
+  background: var(--si-hover-bg);
 }
 .review-row.severe {
-  border-inline-start-color: var(--si-danger);
+  border-inline-start-color: var(--si-danger-line);
 }
 .review-row.selected {
-  border-color: var(--si-brand-line);
   border-inline-start-color: var(--si-brand);
   background: var(--si-blue-tint);
-  box-shadow: var(--si-shadow-1);
 }
 .review-row.confirmed,
 .review-row.dismissed {
-  background: transparent;
-  border-color: transparent;
-  opacity: .72;
+  opacity: .68;
 }
 .review-row.confirmed:hover,
 .review-row.dismissed:hover {
-  background: var(--si-surface-1);
-  opacity: .95;
+  opacity: .94;
 }
 .review-row.confirmed.selected,
 .review-row.dismissed.selected {
   background: var(--si-blue-tint);
-  border-color: var(--si-brand-line);
   border-inline-start-color: var(--si-brand);
   opacity: 1;
 }
@@ -127,51 +122,49 @@ button.circle:hover { border-color: var(--si-brand); color: var(--si-brand); }
   text-align: start;
   cursor: pointer;
 }
-.row-top {
+.title-line {
   display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
   min-width: 0;
 }
-.who {
-  display: inline-block;
-  padding: 1px 6px;
-  border-radius: var(--si-radius-tag);
-  background: var(--si-surface-2);
-  color: var(--si-ink-2);
+.row-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
   font: var(--si-font-badge);
-  max-width: 120px;
+  color: var(--si-ink-3);
+}
+.who {
+  color: var(--si-ink-2);
+  max-width: 130px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .selected .who {
-  background: var(--si-surface-1);
   color: var(--si-blue-ink);
 }
 .cat {
-  font: var(--si-font-badge);
-  color: var(--si-ink-3);
+  color: var(--si-ink-4);
 }
 .pg {
   margin-inline-start: auto;
-  font: var(--si-font-badge);
   color: var(--si-ink-4);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.tag {
-  padding: 1px 6px;
+.status-tag {
+  flex: none;
+  padding: 0 5px;
   border-radius: var(--si-radius-tag);
   font: var(--si-font-badge);
   white-space: nowrap;
 }
-.tag.warn {
-  background: var(--si-warn-soft);
-  color: var(--si-warn-ink);
-}
-.tag.clarify {
+.status-tag.warn,
+.status-tag.clarify {
   background: var(--si-warn-soft);
   color: var(--si-warn-ink);
 }

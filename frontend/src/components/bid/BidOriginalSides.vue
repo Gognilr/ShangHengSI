@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, ref, watch } from 'vue'
-import { ChevronLeft, ChevronRight, ExternalLink } from '@lucide/vue'
+import { ChevronLeft, ChevronRight } from '@lucide/vue'
 import { bidResultsKey, scopePlace } from './results'
 import type { OriginalSource } from './reviewWorkspace'
 
@@ -45,7 +45,7 @@ function segments(text:string, other?:string) {
             <button type="button" :disabled="panel.n+1===panel.entries.length" :aria-label="panel.title+'下一处'" @click="positions[panel.i]=panel.n+1"><ChevronRight :size="14"/></button>
           </nav>
           <button v-if="panel.source?.file_id && panel.source.page && panel.source.renderable && ctx.renderable.value[panel.source.file_id]" type="button" class="open-btn"
-            :aria-label="'打开'+panel.title+'原件页'" @click="ctx.openPage(panel.source.file_id,panel.source.page,panel.source.loc)"><ExternalLink :size="13"/>查看原件页</button>
+            :aria-label="'打开'+panel.title+'原件页'" @click="ctx.openPage(panel.source.file_id,panel.source.page,panel.source.loc)">原件页 ↗</button>
         </header>
         <div class="source-content" v-if="panel.source">
           <b class="origin">{{ scopePlace(panel.source,ctx.fileNames.value) || '未记录来源位置' }}</b>
@@ -67,23 +67,23 @@ function segments(text:string, other?:string) {
 </template>
 <style scoped>
 .sides-shell { container-type: inline-size; display: flex; flex-direction: column; gap: 10px; }
-.sides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.sides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .sides.solo { grid-template-columns: minmax(0, 1fr); }
-.slim { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0; padding: 9px 14px; border: 1px dashed var(--si-hair); border-radius: var(--si-radius-control); background: var(--si-surface-1); color: var(--si-ink-3); font: var(--si-font-meta); }
-article { min-width: 0; border: 1px solid var(--si-hair); border-radius: var(--si-radius-card); background: var(--si-paper); box-shadow: var(--si-shadow-1); overflow: hidden; }
+.slim { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0; padding: 8px 12px; border: 1px dashed var(--si-hair); border-radius: var(--si-radius-control); background: var(--si-surface-1); color: var(--si-ink-3); font: var(--si-font-meta); }
+article { min-width: 0; border: 1px solid var(--si-hair); border-top: 2px solid var(--si-hair-strong); border-radius: var(--si-radius-control); background: var(--si-paper); overflow: hidden; }
+article.bidder { border-top-color: var(--si-brand-2); }
 header, nav, button { display: flex; align-items: center; gap: 5px; }
-header { padding: 11px 16px; background: var(--si-surface-2); border-bottom: 1px solid var(--si-hair-faint); flex-wrap: wrap; }
-.bidder header { background: var(--si-zone-l); }
+header { padding: 11px 16px 8px; background: transparent; border-bottom: 1px solid var(--si-hair-faint); flex-wrap: wrap; }
 h4 { margin: 0 auto 0 0; color: var(--si-ink-1); font: var(--si-font-h4); }
-h4 small { display: inline-block; margin-inline-start: 8px; padding: 1px 8px; color: var(--si-blue-ink); background: var(--si-surface-1); border-radius: var(--si-radius-badge); font: var(--si-font-badge); font-weight: 500; }
-.source-content { padding: 16px 18px 18px; }
+h4 small { display: inline-block; margin-inline-start: 8px; color: var(--si-blue-ink); font: var(--si-font-caption); font-weight: 500; }
+.source-content { padding: 12px 16px 16px; }
 .absent, .origin, nav { color: var(--si-ink-3); font: var(--si-font-meta); }
-.origin { display: block; margin-bottom: 10px; overflow-wrap: anywhere; font-weight: 500; color: var(--si-ink-3); }
-.sides blockquote { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding: 12px 14px; border-radius: var(--si-radius-sm); background: var(--si-card-2); font: var(--si-font-reading); color: var(--si-paper-ink); }
-mark { background: var(--si-warn-soft); color: var(--si-warn-ink); padding: 0 2px; border-radius: 3px; box-shadow: inset 0 -2px var(--si-warn); }
-button { min-height: 26px; border: 1px solid var(--si-hair); padding: 3px 9px; border-radius: var(--si-radius-sm); background: var(--si-surface-1); color: var(--si-blue-ink); cursor: pointer; font: var(--si-font-badge); }
-button:hover:not(:disabled) { background: var(--si-blue-tint); border-color: var(--si-brand-line); }
-.open-btn { border-color: var(--si-brand-line); background: var(--si-surface-1); font-weight: 600; }
+.origin { display: block; margin-bottom: 8px; overflow-wrap: anywhere; font-weight: 400; color: var(--si-ink-3); font: var(--si-font-caption); }
+.sides blockquote { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding: 2px 0; background: transparent; font: var(--si-font-reading); color: var(--si-paper-ink); }
+mark { background: var(--si-warn-soft); color: var(--si-warn-ink); padding: 1px 4px; border-radius: 3px; font-weight: 600; }
+button { min-height: 24px; border: 0; padding: 2px 4px; border-radius: var(--si-radius-sm); background: transparent; color: var(--si-blue-ink); cursor: pointer; font: var(--si-font-caption); font-weight: 500; }
+button:hover:not(:disabled) { text-decoration: underline; }
+.open-btn { font-weight: 500; }
 button:disabled { color: var(--si-ink-4); cursor: default; } button:focus-visible { outline: 2px solid var(--si-focus); }
 nav { white-space: nowrap; font-variant-numeric: tabular-nums; }
 @container (width < 700px) { .sides { grid-template-columns: minmax(0, 1fr); } }

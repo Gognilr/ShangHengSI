@@ -246,7 +246,7 @@ onBeforeUnmount(() => { cancelRead(); window.removeEventListener('blur',cancelRe
 <template>
   <section ref="root" class="workspace" aria-labelledby="workspace-title">
     <div class="desk-tabs"><header class="wh"><h2 class="sr-only" id="workspace-title">核查工作台</h2>
-      <p class="scope"><span v-if="progress" class="progress" role="status">已过目 {{ progress.done }} / {{ progress.total }}<template v-if="progress.clarify"> · 拟澄清 {{ progress.clarify }}</template></span><button v-if="progress" class="next-pill" type="button" aria-keyshortcuts="N" @click="nextPending">待清零 {{ Math.max(0,progress.total-progress.done)+signGlobal.pending }}<kbd>N</kbd></button><button v-if="bidder" class="link" type="button" @click="emit('clear')">返回全项目</button></p></header>
+      <p class="scope"><span v-if="progress" class="progress" role="status">已过目 {{ progress.done }} / {{ progress.total }}<template v-if="progress.clarify"> · 拟澄清 {{ progress.clarify }}</template><template v-if="Math.max(0,progress.total-progress.done)+signGlobal.pending"> · 待处理 {{ Math.max(0,progress.total-progress.done)+signGlobal.pending }} 项</template></span><button v-if="bidder" class="link" type="button" @click="emit('clear')">返回全项目</button></p></header>
       <div v-if="c" class="lanes" role="group" aria-label="核查视图">
         <button type="button" :aria-pressed="!searchActive && lane === 'manual'" @click="lane = 'manual'; if (searchActive) emit('exit-search')"><ClipboardList :size="20" /><span><b>人工核对</b><small>条款、日期、报价与原件</small></span><strong>{{ manualCount }} 项</strong></button>
         <button type="button" :aria-pressed="!searchActive && lane === 'cross'" @click="lane = 'cross'; if (searchActive) emit('exit-search')"><GitCompareArrows :size="20" /><span><b>跨家线索</b><small>对照两家材料中的相同或异常之处</small></span><strong>{{ crossBadge }}</strong></button>
@@ -266,9 +266,8 @@ onBeforeUnmount(() => { cancelRead(); window.removeEventListener('blur',cancelRe
           <header class="section-h">
             <div class="qh-left">
               <h3>{{ lane === 'manual' ? '待核对事项' : '跨家关联线索' }}</h3>
-              <span v-if="progress" class="unread-badge" :class="{ zero: !unread }">{{ unread ? `未核 ${unread}` : '已全部过目' }}</span>
+              <span v-if="progress" class="unread-badge" :class="{ zero: !unread }">{{ unread ? `未过目 ${unread}` : '已全部过目' }}</span>
             </div>
-            <button v-if="unread" type="button" class="qh-next" aria-keyshortcuts="N" @click="nextPending">下一条<kbd>N</kbd></button>
           </header>
           <div class="queue-scroll"><template v-if="lane === 'manual'">
             <template v-for="group in [{title:'红线线索',note:'严重项',tone:'danger',items:buckets.critical},{title:'需人工核实',note:'按序核查',tone:'warn',items:buckets.pending}]" :key="group.title">
@@ -320,8 +319,8 @@ onBeforeUnmount(() => { cancelRead(); window.removeEventListener('blur',cancelRe
           <section v-else class="empty-detail si-card" aria-label="原文证据"><FileSearch :size="26" /><h3>原文证据</h3><p>{{ lane === 'manual' && manual.scans.length ? '展开低置信扫描页，选择一处核对原件。' : '选中一条记录后，在这里对照来源和原件。' }}</p></section>
           </div><div v-if="progress && current" class="review-actions" aria-label="经办人核对标注">
             <div class="review-buttons">
-              <span class="verdict-k">我的判断</span>
-              <button type="button" :aria-pressed="state === 'confirmed'" :disabled="!!busy" aria-keyshortcuts="C" @click="markCurrent('confirmed')">{{ state === 'confirmed' ? '✓ 已核对' : '已核对' }}<kbd>C</kbd></button>
+              <span class="verdict-k">记录状态</span>
+              <button type="button" :aria-pressed="state === 'confirmed'" :disabled="!!busy" aria-keyshortcuts="C" title="停留 1.2 秒自动记为已过目，可手动切换" @click="markCurrent('confirmed')">{{ state === 'confirmed' ? '✓ 已过目' : '标为已过目' }}<kbd>C</kbd></button>
               <button type="button" :aria-pressed="state === 'clarify'" :disabled="!!busy" aria-keyshortcuts="Q" @click="markCurrent('clarify')">{{ state === 'clarify' ? '⚑ 已列入拟澄清' : '列入拟澄清' }}<kbd>Q</kbd></button>
               <button type="button" :aria-pressed="state === 'dismissed'" :disabled="!!busy" aria-keyshortcuts="D" @click="markCurrent('dismissed')">{{ state === 'dismissed' ? '× 已排除' : '不是问题' }}<kbd>D</kbd></button>
               <button class="link" type="button" :aria-expanded="noteOpen" @click="if (!noteOpen) confirmRead(); noteOpen = !noteOpen">{{ noteOpen ? '收起备注' : reviewInfo?.note ? '编辑备注' : '添加备注' }}</button>
@@ -443,9 +442,9 @@ footer {display:flex;flex-wrap:wrap;align-items:center;justify-content:space-bet
 .desk-tabs .wh { order:2; }
 .next-pill { display:inline-flex; align-items:center; gap:4px; margin-inline-start:6px; padding:2px 8px; border:1px solid var(--si-brand-line); border-radius:var(--si-radius-badge); background:var(--si-blue-tint); color:var(--si-blue-ink); font:var(--si-font-badge); cursor:pointer; }
 .next-pill:hover { background:var(--si-select-bg); }
-.queue { background:var(--si-surface-2); border-color:var(--si-hair); }
-.queue-scroll { padding:4px 0 8px; min-width:0; }
-.detail-scroll { min-width:0; background:var(--si-bg-canvas); }
+.queue { background:var(--si-surface-1); border-color:var(--si-hair); }
+.queue-scroll { padding:0 0 8px; min-width:0; }
+.detail-scroll { min-width:0; background:var(--si-surface-1); }
 .queue-foot { border-top:1px solid var(--si-hair); background:var(--si-surface-1); }
 .queue-foot .bucket { padding-top:4px; background:var(--si-surface-2); }
 kbd { margin-inline-start:6px; padding:0 4px; border:1px solid var(--si-hair); border-radius:4px; font:var(--si-font-badge); color:var(--si-ink-3); background:var(--si-surface-1); }
@@ -461,15 +460,15 @@ kbd { margin-inline-start:6px; padding:0 4px; border:1px solid var(--si-hair); b
 .detail-scroll :deep(.ev.si-card) { border:0; box-shadow:none; background:transparent; }
 .detail-scroll :deep(.ev-h:not(:has(button))) { display:none; }
 .detail-scroll :deep(.ev-h > b) { display:none; }
-.review-actions { padding:12px 18px; border-top:1px solid var(--si-hair); background:var(--si-surface-1); box-shadow:0 -4px 14px -8px rgba(15, 23, 42, .08); }
+.review-actions { padding:12px 18px; border-top:1px solid var(--si-hair); background:var(--si-surface-1); box-shadow:var(--si-shadow-1); }
 .review-buttons { justify-content:flex-start; gap:8px; }
 .review-buttons .verdict-k { font:var(--si-font-badge); color:var(--si-ink-4); margin-inline-end:4px; }
 .review-buttons button:not(.link):not(.next) { display:inline-flex; align-items:center; min-height:34px; padding:6px 12px; font:var(--si-font-label-sm); transition:background-color .14s ease, border-color .14s ease; }
 .review-buttons button:not(.link):not(.next):hover { background:var(--si-surface-2); }
 .review-buttons button[aria-pressed="true"] { background:var(--si-blue-tint); border-color:var(--si-brand); color:var(--si-blue-ink); font-weight:600; }
-.review-buttons .next { margin-inline-start:auto; display:inline-flex; align-items:center; min-height:34px; padding:6px 14px; border:1px solid var(--si-brand); border-radius:var(--si-radius-control); background:var(--si-brand); color:var(--si-white); font:var(--si-font-label-sm); font-weight:600; cursor:pointer; box-shadow:var(--si-btn-shadow); }
-.review-buttons .next:hover { background:var(--si-blue-press); }
-.review-buttons .next kbd { background:rgba(255,255,255,.18); border-color:rgba(255,255,255,.35); color:var(--si-white); }
+.review-buttons button.next { margin-inline-start:auto; display:inline-flex; align-items:center; min-height:34px; padding:6px 14px; border:1px solid var(--si-brand); border-radius:var(--si-radius-control); background:var(--si-brand); color:var(--si-white); font:var(--si-font-label-sm); font-weight:600; cursor:pointer; box-shadow:var(--si-btn-shadow); }
+.review-buttons button.next:hover { background:var(--si-blue-press); }
+.review-buttons button.next kbd { background:color-mix(in srgb, var(--si-white) 18%, transparent); border-color:color-mix(in srgb, var(--si-white) 35%, transparent); color:var(--si-white); }
 @media(min-width:1024px) {
   .workspace { grid-template-rows:auto minmax(0,1fr) auto; }
   .workpane,.workpane-content,.columns,#bid-original-search-results { min-height:0; }

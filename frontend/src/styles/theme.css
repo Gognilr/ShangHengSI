@@ -136,6 +136,17 @@
   --si-cap-ink: #05695B;
   --si-code-bg: #EEF2F6;
   --si-code-ink: #0E1726;
+  /* 报价横表三色分列（A 浅雾蓝 / B 浅灰紫 / C 浅雾绿，只区分公司不代表好坏） */
+  --si-bid-col-a: #EEF4FA;
+  --si-bid-col-a-hd: #E3EDF7;
+  --si-bid-col-a-hi: #DCE9F5;
+  --si-bid-col-b: #F2F0F8;
+  --si-bid-col-b-hd: #E8E4F4;
+  --si-bid-col-b-hi: #DFD9F0;
+  --si-bid-col-c: #ECF6F1;
+  --si-bid-col-c-hd: #E0F0E8;
+  --si-bid-col-c-hi: #D4E9DF;
+  --si-bid-col-gap: #E2E7EE;
   /* 两种外壳相同的取值 */
   --si-white: #FFFFFF;
 }
@@ -253,6 +264,17 @@ html[data-shell="night"], html[data-shell="night"] .si-paper {
   --si-cap-ink: #5ED6BF;
   --si-code-bg: #1A222C;
   --si-code-ink: #EDF1F6;
+  /* 夜幕报价横表三色分列（以明暗与微弱色相区分列区） */
+  --si-bid-col-a: #131C26;
+  --si-bid-col-a-hd: #172330;
+  --si-bid-col-a-hi: #1C2C3D;
+  --si-bid-col-b: #181825;
+  --si-bid-col-b-hd: #1F1E2F;
+  --si-bid-col-b-hi: #26253A;
+  --si-bid-col-c: #121E1B;
+  --si-bid-col-c-hd: #162622;
+  --si-bid-col-c-hi: #1C312C;
+  --si-bid-col-gap: #0A0E13;
 }
 
 /* 字号档（第五节）：标准 / 较大 / 特大，存本浏览器，写在 html[data-fs] */

@@ -284,6 +284,7 @@ async function onCommand(cmd: string) {
 
 .brand .brand-expand { width: 40px; height: 40px; }
 .brand { flex: none; display: flex; align-items: center; height: 40px; padding: 0 0 0 10px; margin-bottom: 12px; }
+.brand :deep(.wordmark) { font-size: 22px; }
 .collapse { margin-left: auto; }
 .collapsed .brand { justify-content: center; padding: 0; }
 .block { flex: none; }
