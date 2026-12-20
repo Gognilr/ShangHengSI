@@ -250,10 +250,10 @@ const tripAria = STOPS.map((s, i) => `第 ${i + 1} 站 ${s.title}`).join('，')
                 <el-button type="primary" native-type="submit" :loading="submitting" class="submit">登录</el-button>
               </el-form>
               <nav class="login-downloads" aria-label="下载">
-                <a v-if="desktopDownloadUrl" :href="desktopDownloadUrl" download><MonitorDown :size="16" :stroke-width="1.75" /><span>下载桌面客户端</span></a>
-                <a v-if="!platform.isDesktop" href="/downloads/windows/ShanghengInvoice-x64-ocr-setup.exe" download><ReceiptText :size="16" :stroke-width="1.75" /><span>下载发票管家</span></a>
-                <a href="/manual.pdf" download="系统使用说明书.pdf"><BookOpen :size="16" :stroke-width="1.75" /><span>下载使用说明</span></a>
-                <a v-if="!platform.isDesktop" :href="certUrl" target="_blank" rel="noopener"><ShieldCheck :size="16" :stroke-width="1.75" /><span>下载根证书</span></a>
+                <a v-if="desktopDownloadUrl" :href="desktopDownloadUrl" download><MonitorDown :size="14" :stroke-width="1.75" /><span>下载桌面客户端</span></a>
+                <a v-if="!platform.isDesktop" href="/downloads/windows/ShanghengInvoice-x64-ocr-setup.exe" download><ReceiptText :size="14" :stroke-width="1.75" /><span>下载发票管家</span></a>
+                <a href="/manual.pdf" download="系统使用说明书.pdf"><BookOpen :size="14" :stroke-width="1.75" /><span>下载使用说明</span></a>
+                <a v-if="!platform.isDesktop" :href="certUrl" target="_blank" rel="noopener" class="cert-link"><ShieldCheck :size="14" :stroke-width="1.75" /><span>下载根证书</span></a>
               </nav>
             </div>
             <div v-else key="s2" class="step">
@@ -299,9 +299,9 @@ const tripAria = STOPS.map((s, i) => `第 ${i + 1} 站 ${s.title}`).join('，')
 /* 以现场 PNG 的可见标志对齐，裁去透明画布的占位，不修改原图。 */
 .company-logo { position: relative; flex: none; height: 84px; aspect-ratio: 1727 / 658; overflow: hidden; }
 .company-logo img { position: absolute; left: -11.06%; top: -57.75%; width: 125.71%; height: auto; }
-/* 标志 96 加字标“商衡SI”：深色品牌区里字标用浅色，SI 用衡青 */
+/* 标志 96 加字标“商衡SI”：深色品牌区里字标用浅色，SI 用衡青；字号放大一档略加重，图形与星点不动 */
 .brand-copy .brand-mark { flex-direction: row; align-items: center; gap: 20px; margin-bottom: 4px; }
-.brand-mark :deep(.wordmark) { color: var(--si-island-ink); }
+.brand-mark :deep(.wordmark) { color: var(--si-island-ink); font-size: 40px; font-weight: 700; }
 .brand-mark :deep(.wordmark em) { color: var(--si-brand-2); }
 h2 { font: var(--si-font-display); margin: 32px 0 16px; color: var(--si-island-ink); }
 .brand-description { margin: 0; max-width: 560px; font: var(--si-font-reading); font-size: calc(16px * var(--si-fs)); color: color-mix(in srgb, var(--si-island-ink) 70%, transparent); }
@@ -332,6 +332,7 @@ html[data-fx="full"] .lt-labels > div { animation: lt-rise 400ms var(--si-ease-o
 .server-corner { position: absolute; right: 20px; bottom: 16px; display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border: 0; border-radius: var(--si-radius-control); background: transparent; color: var(--si-ink-3); font: var(--si-font-meta); cursor: pointer; transition: color var(--si-d1) var(--si-ease-out), background var(--si-d1) var(--si-ease-out); }
 .server-corner:hover { color: var(--si-ink-1); background: var(--si-hover); }
 .pane-brand { display: none; gap: 16px; }
+.pane-brand :deep(.wordmark) { font-size: 26px; font-weight: 700; }
 .pane-brand .company-logo { height: 38px; }
 .login-form { width: 400px; max-width: 100%; padding: 36px 36px 28px; overflow: hidden; border-radius: var(--si-radius-sheet); box-shadow: var(--si-shadow-2); box-sizing: border-box; }
 h1 { font: var(--si-font-title-lg); margin: 0 0 6px; }
@@ -341,11 +342,14 @@ h1 { font: var(--si-font-title-lg); margin: 0 0 6px; }
 .remember-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; column-gap: 8px; margin: -4px 0 20px; }
 .submit { width: 100%; height: 44px; }
 .session-notice { margin: 0 0 16px; padding: 8px 12px; border-radius: var(--si-radius-control); color: var(--si-warn-ink); background: var(--si-warn-soft); font: var(--si-font-body); }
-.login-downloads { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--si-hair); }
-.login-downloads a { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 6px 10px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-control); color: var(--si-blue-ink); font: var(--si-font-label); text-decoration: none; }
-.login-downloads svg { flex: none; }
-.login-downloads a:hover { background: var(--si-blue-tint); }
-.login-downloads a:focus-visible { outline: 2px solid var(--si-focus); outline-offset: 2px; }
+.login-downloads { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 14px; margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--si-hair); }
+.login-downloads a { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 3px 2px; border: 0; border-radius: 0; background: transparent; color: var(--si-ink-2); font: var(--si-font-meta); text-decoration: none; transition: color var(--si-d1) var(--si-ease-out); }
+.login-downloads a.cert-link { color: var(--si-blue-ink); font-weight: 500; }
+.login-downloads svg { flex: none; color: var(--si-ink-3); }
+.login-downloads a.cert-link svg { color: var(--si-blue-ink); }
+.login-downloads a:hover { color: var(--si-blue-ink); text-decoration: underline; }
+.login-downloads a:hover svg { color: var(--si-blue-ink); }
+.login-downloads a:focus-visible { outline: 2px solid var(--si-focus); outline-offset: 2px; border-radius: 2px; }
 
 /* 第二步 */
 .steps { display: flex; align-items: center; gap: 0; margin: 0 0 20px; padding: 0; list-style: none; font: var(--si-font-label-sm); color: var(--si-ink-3); }
