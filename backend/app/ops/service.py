@@ -14,10 +14,12 @@ from sqlalchemy import func, select, text
 from app.admin.data import _disk_usage
 from app.config import get_settings
 from app.db.base import utcnow
-from app.db.models import AuditLog, Job
+from app.db.models import AuditLog, Job, User
+from app.db.models import Session as UserSession
 from app.ops import agent_client
 from app.security import crypto
 from app.security.errors import AppError
+from app.security.sessions import ONLINE_WINDOW
 from app.audit import service as audit
 from app.local_models import inspect_models
 
@@ -142,6 +144,35 @@ def _model_service(name, rows, prefix):
     return _service(name, "unavailable", "NO_RECENT_EVIDENCE")
 
 
+def _online_summary(db, now):
+    """按近 2 分钟在线心跳汇总活跃用户数与终端分布（同一人同时登录双端各计 1，总人数去重）。"""
+    cutoff = now - ONLINE_WINDOW
+    total_active = db.scalar(select(func.count()).select_from(User).where(User.status == "active")) or 0
+    rows = db.execute(
+        select(UserSession.user_id, UserSession.device_session_id)
+        .join(User, User.id == UserSession.user_id)
+        .where(
+            User.status == "active",
+            UserSession.expires_at > now,
+            UserSession.last_heartbeat_at.is_not(None),
+            UserSession.last_heartbeat_at >= cutoff,
+        )
+    ).all()
+    online_ids, web_ids, win_ids = set(), set(), set()
+    for uid, dev_id in rows:
+        online_ids.add(uid)
+        if dev_id is not None:
+            win_ids.add(uid)
+        else:
+            web_ids.add(uid)
+    return {
+        "online_users": len(online_ids),
+        "web_users": len(web_ids),
+        "windows_users": len(win_ids),
+        "total_active_users": total_active,
+    }
+
+
 def status(db):
     s, now = get_settings(), utcnow()
     counts = dict(db.execute(select(Job.status, func.count()).where(Job.status.in_(("queued", "running")))
@@ -169,7 +200,7 @@ def status(db):
                                          _disk("backup", s.backup_dir)],
             "queue": {k: counts.get(k, 0) for k in ("queued", "running")}, "services": services,
             "host": host, "host_services": host_services, "diagnostics": diagnostics,
-            "models": models, "models_available": ok}
+            "models": models, "models_available": ok, "online_summary": _online_summary(db, now)}
 
 
 # 宿主维护的请求由本应用留审计，结果由独立宿主持久保存。断线只能查询，不重发。

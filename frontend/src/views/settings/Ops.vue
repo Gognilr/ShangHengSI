@@ -249,7 +249,17 @@ onBeforeUnmount(()=>{ ++epoch; discard() })
       <p v-if="loading && !status" role="status">正在读取状态…</p>
       <template v-if="status">
         <p class="muted">采样时间（北京时间）：{{ formatDateTime(status.observed_at) }}</p>
-        <dl class="metrics"><div v-for="[label,val] in values" :key="label"><dt>{{ label }}</dt><dd>{{ val }}</dd></div></dl>
+        <dl class="metrics">
+          <div v-if="status.online_summary">
+            <dt>当前在线人员</dt>
+            <dd>
+              {{ status.online_summary.online_users }} / {{ status.online_summary.total_active_users }} 人
+            </dd>
+            <p class="metric-sub">Web {{ status.online_summary.web_users }} · 客户端 {{ status.online_summary.windows_users }}</p>
+            <router-link v-if="auth.can('sys.accounts')" to="/settings/users?online=1" class="metric-link">查看在线人员</router-link>
+          </div>
+          <div v-for="[label,val] in values" :key="label"><dt>{{ label }}</dt><dd>{{ val }}</dd></div>
+        </dl>
         <ul v-if="status.disks?.length" class="rows"><li v-for="d in status.disks" :key="d.key"><b>{{ disks[d.key] ?? '存储卷' }}</b><span>可用 {{ bytes(d.free_bytes) }} / 总计 {{ bytes(d.total_bytes) }}</span></li></ul>
         <p class="muted"><template v-if="!hostOn">未取得宿主机指标；</template>以上是应用和容器数据，不代表整台服务器。挂载同一磁盘的容量不能相加。</p>
       </template>
@@ -383,6 +393,9 @@ onBeforeUnmount(()=>{ ++epoch; discard() })
 .metrics {display:grid;grid-template-columns:repeat(auto-fit,minmax(156px,1fr));gap:12px;margin:12px 0}
 .metrics div {padding:12px;border:1px solid var(--si-hair);border-radius:var(--si-radius-md);background:var(--si-card-2)}
 dt {color:var(--si-ink-3);font:var(--si-font-caption)}dd {margin:5px 0 0;font:var(--si-font-h3);font-variant-numeric:tabular-nums}
+.metric-sub {margin:4px 0 0;color:var(--si-ink-3);font:var(--si-font-meta);font-variant-numeric:tabular-nums}
+.metric-link {display:inline-block;margin-top:4px;color:var(--si-brand);font:var(--si-font-meta);text-decoration:none}
+.metric-link:hover {text-decoration:underline}
 .rows {padding:0;list-style:none}.rows li,.check-row {display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;padding:10px 0;border-bottom:1px solid var(--si-hair);overflow-wrap:anywhere}
 .rows li:last-child,.check-row:last-child {border-bottom:0}.rows b {min-width:6em}.model {display:grid;gap:3px;min-width:10em}
 fieldset {min-width:0;padding:0;margin:8px 0 16px;border:0}.check-row>div {flex:1;min-width:10em}.check-row input {accent-color:var(--si-brand)}

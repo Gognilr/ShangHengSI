@@ -321,12 +321,16 @@ class DeviceSession(Base):
 
 class Session(Base):
     __tablename__ = "sessions"
+    __table_args__ = (
+        Index("ix_sessions_user_id_last_heartbeat_at", "user_id", text("last_heartbeat_at DESC")),
+    )
 
     token_hash: Mapped[str] = mapped_column(CHAR(64), primary_key=True)
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=False, index=True)
     csrf_token: Mapped[str] = mapped_column(CHAR(64), nullable=False)
     created_at: Mapped[datetime] = _ts_now()
     last_seen_at: Mapped[datetime] = _ts_now()
+    last_heartbeat_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ, nullable=True)
     expires_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, nullable=False)
     ip: Mapped[Optional[str]] = mapped_column(INET)
     # 登录设备（V31-U5F-07）：对外引用会话只用 id，不暴露令牌哈希

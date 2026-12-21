@@ -22,6 +22,12 @@ export function knownAction(value: string): value is OpsAction { return Object.h
 export function localAllow(id: OpsTarget, action: OpsAction) {
   return id !== 'db' && (action === 'restart' || id === 'transcriber' || id === 'translator')
 }
+export interface OnlineSummary {
+  online_users: number
+  web_users: number
+  windows_users: number
+  total_active_users: number
+}
 export interface OpsStatus {
   version: string; observed_at: string; uptime_seconds: number | null
   process: { cpu_seconds: number | null; cpu_percent: number | null; rss_bytes: number | null }
@@ -34,6 +40,7 @@ export interface OpsStatus {
   models_available: boolean
   models: { id:string; purpose:string; version:string; status:string; verification:string }[]
   diagnostics: { state:string; reason:string }
+  online_summary?: OnlineSummary
 }
 export interface HostService { id: string; state: string; health: string | null; actions: string[] }
 export interface LogSummary { target_id: string; sampled_lines: number; errors: number; warnings: number; other: number; truncated: boolean }

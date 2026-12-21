@@ -104,6 +104,11 @@ class NoticeOut(BaseModel):
     at: Optional[datetime] = None
 
 
+class HeartbeatOut(BaseModel):
+    ok: bool = True
+    has_unread_feedback_reply: bool = False
+
+
 class LoginOut(BaseModel):
     user: UserOut
     csrf_token: str

@@ -3,7 +3,8 @@ import SiBadge from '@/components/ui/SiBadge.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
-import { accountDirectoryApi, adminRolesApi, adminUsersApi, type AccountCompany, type RoleRow, type UserPatchBody, type UserRow } from '@/api/admin'
+import { useRoute } from 'vue-router'
+import { accountDirectoryApi, adminRolesApi, adminUsersApi, type AccountCompany, type ActiveClient, type RoleRow, type UserPatchBody, type UserRow } from '@/api/admin'
 import AccountDirectory from '@/components/settings/AccountDirectory.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import RowMore from '@/components/RowMore.vue'
@@ -16,7 +17,9 @@ import { ArrowLeft, Plus, Search } from '@lucide/vue'
 type Scope = { companyId: string; departmentId?: string }
 type Filters = Scope & { query: string; pending: boolean }
 type Drawer = '' | 'detail' | 'create' | 'edit' | 'assign'
+type PresenceFilter = 'all' | 'online' | 'offline' | 'web' | 'windows'
 const auth = useAuthStore()
+const route = useRoute()
 const items = ref<UserRow[]>([])
 const companies = ref<AccountCompany[]>([])
 const roles = ref<RoleRow[]>([])
@@ -28,24 +31,70 @@ const pageRef = ref<HTMLElement>()
 const companyFilter = ref('')
 const deptFilter = ref('')
 const pendingOnly = ref(false)
+const presenceFilter = ref<PresenceFilter>(route.query.online === '1' ? 'online' : 'all')
+const onlineCount = computed(() => items.value.filter(row => row.is_online).length)
 const pending = computed(() => items.value.filter(row => !row.organization).length)
 const companyInScope = computed(() => companies.value.find(c => c.id === companyFilter.value))
 const departments = computed(() => companyInScope.value?.departments ?? [])
 const departmentInScope = computed(() => departments.value.find(d => d.id === deptFilter.value))
+const matchesPresence = (row: UserRow) => {
+  if (presenceFilter.value === 'online') return row.is_online
+  if (presenceFilter.value === 'offline') return !row.is_online
+  if (presenceFilter.value === 'web') return row.active_clients.some(c => c.kind === 'web')
+  if (presenceFilter.value === 'windows') return row.active_clients.some(c => c.kind === 'windows')
+  return true
+}
 const matchesScope = (row: UserRow) => pendingOnly.value ? !row.organization :
   (!companyFilter.value || row.organization?.company_id === companyFilter.value) &&
   (!deptFilter.value || row.organization?.department_id === deptFilter.value)
 const visible = computed(() => {
   const q = query.value.trim().toLowerCase()
-  return items.value.filter(row => matchesScope(row) &&
+  return items.value.filter(row => matchesScope(row) && matchesPresence(row) &&
     (!q || row.display_name.toLowerCase().includes(q) || row.username.toLowerCase().includes(q)))
 })
 const moved = ref<{ name: string; action: string; label: string; scope: Scope } | null>(null)
 const directoryReturn = ref<Filters | null>(null)
 
+watch(() => route.query.online, val => {
+  if (val === '1') {
+    activeTab.value = 'people'
+    presenceFilter.value = 'online'
+  }
+})
+
 function clearFilters() {
   query.value = companyFilter.value = deptFilter.value = ''
   pendingOnly.value = false
+  presenceFilter.value = 'all'
+}
+
+function clientBadges(row: UserRow): { key: string; label: string; kind: 'web' | 'windows' }[] {
+  const badges: { key: string; label: string; kind: 'web' | 'windows' }[] = []
+  if (row.active_clients.some(c => c.kind === 'web')) {
+    badges.push({ key: 'web', label: 'Web', kind: 'web' })
+  }
+  const win = row.active_clients.find(c => c.kind === 'windows')
+  if (win) {
+    badges.push({
+      key: 'windows',
+      label: win.client_version ? `Windows v${win.client_version}` : 'Windows',
+      kind: 'windows',
+    })
+  }
+  return badges
+}
+
+function relativeActive(value: string | null): string {
+  if (!value) return '未记录'
+  const hasZone = /(Z|[+-]\d{2}:?\d{2})$/i.test(value)
+  const d = new Date(hasZone ? value : value + 'Z')
+  if (Number.isNaN(d.getTime())) return '未记录'
+  const diffSec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000))
+  if (diffSec < 60) return '刚刚活跃'
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`
+  if (diffSec < 86400 * 30) return `${Math.floor(diffSec / 86400)} 天前`
+  return formatDateTimeMinute(value)
 }
 
 function setScope(target: Scope) {
@@ -115,6 +164,10 @@ async function load() {
     items.value = users.items
     roles.value = roleList.items
     normalizeScope()
+    if (editing.value) {
+      const updated = items.value.find(row => row.id === editing.value?.id)
+      if (updated) editing.value = updated
+    }
   } catch (e) {
     error.value = e instanceof ApiError ? '加载失败：' + e.message : '加载失败，请重新加载'
   } finally {
@@ -322,7 +375,29 @@ async function toggleStatus(row: UserRow) {
   }
 }
 
-// ---- 强制下线（V31-U5F 7.2） ----
+// ---- 强制下线（V31-U5F 7.2）与单会话踢出（V3261213-02） ----
+const kickingId = ref('')
+async function kickClient(row: UserRow, client: ActiveClient) {
+  const kindLabel = client.kind === 'windows' ? `Windows 客户端${client.device_name ? '（' + client.device_name + '）' : ''}` : 'Web 浏览器'
+  try {
+    await ElMessageBox.confirm(
+      `下线后「${row.display_name}」在 ${kindLabel} 上的登录将立即失效，客户端需重新登录。`,
+      '下线此终端',
+      { type: 'warning', confirmButtonText: '确认下线', cancelButtonText: '取消' },
+    )
+  } catch { return }
+  kickingId.value = client.session_id
+  try {
+    await adminUsersApi.kickSession(row.id, client.session_id)
+    ElMessage.success('已下线该终端')
+    await load()
+  } catch (e) {
+    ElMessage.error(errText(e, '下线失败，请稍后重试'))
+  } finally {
+    kickingId.value = ''
+  }
+}
+
 async function forceLogout(row: UserRow) {
   try {
     await ElMessageBox.confirm(`「${row.display_name}」在所有设备上的登录将立即失效，需要重新登录。`, '强制下线',
@@ -405,6 +480,14 @@ async function submitReset() {
             </el-button>
           </div>
 
+          <div class="presence-bar" role="tablist" aria-label="按在线状态筛选">
+            <button type="button" role="tab" :aria-selected="presenceFilter === 'all'" :class="{ active: presenceFilter === 'all' }" @click="presenceFilter = 'all'">全部</button>
+            <button type="button" role="tab" :aria-selected="presenceFilter === 'online'" :class="{ active: presenceFilter === 'online' }" @click="presenceFilter = 'online'">在线（{{ onlineCount }}）</button>
+            <button type="button" role="tab" :aria-selected="presenceFilter === 'offline'" :class="{ active: presenceFilter === 'offline' }" @click="presenceFilter = 'offline'">离线</button>
+            <button type="button" role="tab" :aria-selected="presenceFilter === 'web'" :class="{ active: presenceFilter === 'web' }" @click="presenceFilter = 'web'">Web 端</button>
+            <button type="button" role="tab" :aria-selected="presenceFilter === 'windows'" :class="{ active: presenceFilter === 'windows' }" @click="presenceFilter = 'windows'">Windows 客户端</button>
+          </div>
+
           <div class="list-meta">
             <span role="status">{{ visible.length }} 个账号<span v-if="visible.length !== items.length"> · 共 {{ items.length }} 个</span>
               <span v-if="pendingOnly && (companyFilter || deptFilter)"> · 待分配不按公司或部门筛选</span>
@@ -429,6 +512,7 @@ async function submitReset() {
               <span role="columnheader">人员 / 账号</span>
               <span role="columnheader">公司 / 部门</span>
               <span role="columnheader" class="role-column">角色</span>
+              <span role="columnheader" class="presence-column">在线与终端</span>
               <span role="columnheader" class="login-column">最近登录</span>
               <span role="columnheader">账号状态</span>
               <span role="columnheader" class="actions-column">操作</span>
@@ -455,6 +539,19 @@ async function submitReset() {
                 <SiBadge v-if="row.role_ids.length" class="role-badge">{{ prominentRole(row.role_ids) }}</SiBadge>
                 <SiBadge v-if="row.role_ids.length > 1" :aria-label="'另有 ' + (row.role_ids.length - 1) + ' 个角色'">+{{ row.role_ids.length - 1 }}</SiBadge>
                 <span v-if="!row.role_ids.length" class="username">无</span>
+              </div>
+              <div role="cell" class="presence-column">
+                <div v-if="row.is_online" class="presence-online">
+                  <span class="presence-dot is-online" aria-hidden="true" />
+                  <span class="presence-text">在线</span>
+                  <span class="client-tags">
+                    <SiBadge v-for="b in clientBadges(row)" :key="b.key" :tone="b.kind === 'windows' ? 'brand' : 'neutral'" plain>{{ b.label }}</SiBadge>
+                  </span>
+                </div>
+                <div v-else class="presence-offline">
+                  <span class="presence-dot" aria-hidden="true" />
+                  <span class="login-time">{{ relativeActive(row.last_active_at) }}</span>
+                </div>
               </div>
               <div role="cell" class="login-column">
                 <span class="login-time">{{ row.last_login_at ? formatDateTimeMinute(row.last_login_at) : '未记录' }}</span>
@@ -590,7 +687,27 @@ async function submitReset() {
           <div><dt>最近登录</dt><dd>{{ editing.last_login_at ? formatDateTime(editing.last_login_at) : '未记录' }}</dd></div>
           <div><dt>登录 IP</dt><dd>{{ editing.last_login_ip || '未记录' }}</dd></div>
           <div><dt>在线会话</dt><dd>{{ editing.online }} 处</dd></div>
+          <div><dt>最近活跃</dt><dd>{{ relativeActive(editing.last_active_at) }}</dd></div>
         </dl>
+        <div class="active-clients">
+          <h4>当前在线终端</h4>
+          <p v-if="!editing.active_clients.length" class="drawer-hint">当前无近 2 分钟内的活跃终端。</p>
+          <ul v-else class="client-list">
+            <li v-for="c in editing.active_clients" :key="c.session_id" class="client-item">
+              <div class="client-meta">
+                <div class="client-head">
+                  <SiBadge :tone="c.kind === 'windows' ? 'brand' : 'neutral'" plain>
+                    {{ c.kind === 'windows' ? 'Windows 客户端' : 'Web 浏览器' }}
+                  </SiBadge>
+                  <strong v-if="c.device_name">{{ c.device_name }}</strong>
+                  <span v-if="c.client_version" class="client-sub">v{{ c.client_version }}</span>
+                </div>
+                <span class="client-sub">IP：{{ c.ip || '未记录' }} · 心跳：{{ formatDateTime(c.last_heartbeat_at) }}</span>
+              </div>
+              <el-button link type="danger" size="small" :loading="kickingId === c.session_id" @click="kickClient(editing, c)">下线</el-button>
+            </li>
+          </ul>
+        </div>
       </details>
 
       <template #footer>
@@ -631,7 +748,7 @@ async function submitReset() {
 :global(body:has(.users-page)) { min-width: 0; }
 .users-page {
   container: accounts / inline-size;
-  --columns: minmax(0, 1.2fr) minmax(0, 1.35fr) minmax(0, .85fr) minmax(106px, .8fr) max-content minmax(112px, max-content);
+  --columns: minmax(0, 1.1fr) minmax(0, 1.2fr) minmax(0, .75fr) minmax(116px, .95fr) minmax(106px, .8fr) max-content minmax(112px, max-content);
   min-width: 0;
 }
 .account-toolbar { display: grid; }
@@ -644,7 +761,24 @@ async function submitReset() {
 .account-tabs :deep(.el-tabs__content) { overflow: visible; }
 .account-tabs :deep(.el-tabs__header) { margin-bottom: 20px; }
 .load-error, .setup-note { margin: 0 0 16px; }
-.filters { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 2fr) auto; gap: 8px; align-items: start; margin-bottom: 4px; }
+.filters { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 2fr) auto; gap: 8px; align-items: start; margin-bottom: 8px; }
+.presence-bar { display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 3px; margin-bottom: 4px; border-radius: var(--si-radius-control); background: var(--si-surface-2); border: 1px solid var(--si-hair-faint); }
+.presence-bar button { padding: 4px 10px; border: 0; border-radius: var(--si-radius-sm); background: transparent; color: var(--si-ink-2); font: var(--si-font-meta); cursor: pointer; transition: background-color var(--si-d1) var(--si-ease-out), color var(--si-d1) var(--si-ease-out); }
+.presence-bar button:hover { color: var(--si-ink-1); }
+.presence-bar button.active { background: var(--si-surface-1); color: var(--si-ink-1); font-weight: 600; box-shadow: var(--si-shadow-1); }
+.presence-column { min-width: 0; }
+.presence-online, .presence-offline { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.presence-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--si-ink-4); }
+.presence-dot.is-online { background: var(--si-ok); }
+.presence-text { color: var(--si-ink-1); font: var(--si-font-meta); font-weight: 600; }
+.client-tags { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.active-clients { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--si-hair-faint); }
+.active-clients h4 { margin: 0 0 8px; font: var(--si-font-h4); color: var(--si-ink-1); }
+.client-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
+.client-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: var(--si-radius-control); background: var(--si-card-2); border: 1px solid var(--si-hair-faint); }
+.client-meta { display: grid; gap: 3px; min-width: 0; }
+.client-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font: var(--si-font-body); color: var(--si-ink-1); }
+.client-sub { color: var(--si-ink-3); font: var(--si-font-meta); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .organization-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0; }
 .filters :deep(.el-select) { width: 100%; min-width: 0; }
 .pending-toggle.is-selected { border-color: var(--si-brand-line); color: var(--si-blue-ink); background: var(--si-zone-l); }
@@ -703,9 +837,13 @@ async function submitReset() {
 .values + .org-note { margin-top: 8px; }
 .drawer-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .drawer-actions :deep(.el-button + .el-button) { margin-left: 0; }
-@container accounts (max-width: 820px) {
-  .row-head, .urow { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1.35fr) minmax(0, .8fr) max-content minmax(108px, max-content); }
+@container accounts (max-width: 960px) {
+  .row-head, .urow { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1.25fr) minmax(0, .8fr) minmax(110px, .9fr) max-content minmax(108px, max-content); }
   .login-column { display: none; }
+}
+@container accounts (max-width: 720px) {
+  .row-head, .urow { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1.35fr) minmax(0, .8fr) max-content minmax(108px, max-content); }
+  .presence-column { display: none; }
 }
 @container accounts (max-width: 580px) {
   .row-head { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; padding: 0; white-space: nowrap; }

@@ -22,13 +22,13 @@ from sqlalchemy.orm import Session as DbSession
 from app.admin import organization as org
 from app.audit import service as audit
 from app.db.base import utcnow
-from app.db.models import Role, User, UserRole
+from app.db.models import DeviceSession, Role, User, UserRole
 from app.db.models import Session as UserSession
 from app.db.session import get_db
 from app.security import permissions as P
 from app.security.errors import AppError, NotFoundError
 from app.security.passwords import MAX_LENGTH, hash_password, validate_password_strength
-from app.security.sessions import client_ip, delete_user_sessions
+from app.security.sessions import ONLINE_WINDOW, client_ip, delete_device_session, delete_user_sessions
 
 _perm = P.require("sys.accounts")
 router = APIRouter(prefix="/admin", dependencies=[Depends(_perm)])
@@ -42,6 +42,15 @@ Text30 = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, m
 RoleIds = Annotated[list[int], Field(min_length=1, max_length=20)]
 
 
+class ActiveClient(BaseModel):
+    session_id: uuid.UUID
+    kind: Literal["web", "windows"]
+    device_name: Optional[str] = None
+    client_version: Optional[str] = None
+    ip: Optional[str] = None
+    last_heartbeat_at: datetime
+
+
 class UserRow(BaseModel):
     id: uuid.UUID
     username: str
@@ -53,6 +62,9 @@ class UserRow(BaseModel):
     last_login_at: Optional[datetime]
     last_login_ip: Optional[str]
     online: int
+    is_online: bool
+    last_active_at: Optional[datetime]
+    active_clients: list[ActiveClient]
     created_at: datetime
 
 
@@ -62,18 +74,80 @@ class UserList(BaseModel):
 
 def _rows(db: DbSession, users: list[User]) -> list[UserRow]:
     ids = [u.id for u in users]
+    if not ids:
+        return []
+    now = utcnow()
+    cutoff = now - ONLINE_WINDOW
     by_department = org.assignments(db, {u.department_id for u in users if u.department_id})
     links: dict = {}
     for uid, rid in db.execute(select(UserRole.user_id, UserRole.role_id).where(UserRole.user_id.in_(ids))
                                .order_by(UserRole.role_id)):
         links.setdefault(uid, []).append(rid)
-    online = dict(db.execute(select(UserSession.user_id, func.count()).where(
-        UserSession.user_id.in_(ids), UserSession.expires_at > utcnow()).group_by(UserSession.user_id)).all())
-    return [UserRow(id=u.id, username=u.username, display_name=u.display_name, role_ids=links.get(u.id, []),
-                    organization=by_department.get(u.department_id),
-                    status=u.status, must_change_password=u.must_change_password, last_login_at=u.last_login_at,
-                    last_login_ip=str(u.last_login_ip) if u.last_login_ip else None, online=online.get(u.id, 0),
-                    created_at=u.created_at) for u in users]
+
+    # 最近活跃时间：取所有会话中 GREATEST(last_heartbeat_at, last_seen_at) 的最大值，无会话回退 last_login_at
+    last_active: dict[uuid.UUID, datetime] = dict(
+        db.execute(
+            select(UserSession.user_id, func.max(func.greatest(UserSession.last_heartbeat_at, UserSession.last_seen_at)))
+            .where(UserSession.user_id.in_(ids))
+            .group_by(UserSession.user_id)
+        ).all()
+    )
+
+    # 近 2 分钟在线活跃会话及终端信息（device_session_id 非空判定为 Windows 客户端）
+    active_map: dict[uuid.UUID, list[ActiveClient]] = {}
+    active_rows = db.execute(
+        select(
+            UserSession.user_id,
+            UserSession.id,
+            UserSession.device_session_id,
+            UserSession.ip,
+            UserSession.last_heartbeat_at,
+            DeviceSession.device_name,
+            DeviceSession.client_version,
+        )
+        .outerjoin(DeviceSession, DeviceSession.id == UserSession.device_session_id)
+        .where(
+            UserSession.user_id.in_(ids),
+            UserSession.expires_at > now,
+            UserSession.last_heartbeat_at.is_not(None),
+            UserSession.last_heartbeat_at >= cutoff,
+        )
+        .order_by(UserSession.last_heartbeat_at.desc())
+    ).all()
+    for uid, sid, dev_id, ip, hb_at, dev_name, cli_ver in active_rows:
+        active_map.setdefault(uid, []).append(
+            ActiveClient(
+                session_id=sid,
+                kind="windows" if dev_id is not None else "web",
+                device_name=dev_name if dev_id is not None else None,
+                client_version=cli_ver if dev_id is not None else None,
+                ip=str(ip) if ip else None,
+                last_heartbeat_at=hb_at,
+            )
+        )
+
+    result: list[UserRow] = []
+    for u in users:
+        clients = active_map.get(u.id, [])
+        result.append(
+            UserRow(
+                id=u.id,
+                username=u.username,
+                display_name=u.display_name,
+                role_ids=links.get(u.id, []),
+                organization=by_department.get(u.department_id),
+                status=u.status,
+                must_change_password=u.must_change_password,
+                last_login_at=u.last_login_at,
+                last_login_ip=str(u.last_login_ip) if u.last_login_ip else None,
+                online=len(clients),
+                is_online=bool(clients),
+                last_active_at=last_active.get(u.id) or u.last_login_at,
+                active_clients=clients,
+                created_at=u.created_at,
+            )
+        )
+    return result
 
 
 class UserCreateIn(BaseModel):
@@ -285,6 +359,46 @@ def force_logout(uid: str, request: Request, admin: User = Depends(_perm), db: D
     delete_user_sessions(db, user.id, keep_token_hash=keep)
     audit.record(db, "session_end", user_id=admin.id, target_type="user", target_id=str(user.id),
                  detail={"scope": "forced"}, ip=client_ip(request))
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.delete("/users/{uid}/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
+def kick_session(
+    uid: str,
+    session_id: str,
+    request: Request,
+    admin: User = Depends(_perm),
+    db: DbSession = Depends(get_db),
+) -> Response:
+    """单设备踢出：若关联桌面设备会话则连带删除 DeviceSession，防止自动免密恢复。"""
+    user = _load_user(db, uid)
+    try:
+        sid = uuid.UUID(session_id)
+    except ValueError:
+        raise NotFoundError("SESSION_NOT_FOUND", "在线会话不存在") from None
+    row = db.scalar(select(UserSession).where(UserSession.id == sid, UserSession.user_id == user.id))
+    if row is None:
+        raise NotFoundError("SESSION_NOT_FOUND", "在线会话不存在")
+    current = request.state.auth.session
+    if row.token_hash == current.token_hash or (
+        row.device_session_id is not None and row.device_session_id == current.device_session_id
+    ):
+        raise AppError(409, "SELF_SESSION_KICK", "不能下线自己当前正在使用的会话")
+    kind = "windows" if row.device_session_id is not None else "web"
+    if row.device_session_id is not None:
+        delete_device_session(db, row.device_session_id)
+    else:
+        db.delete(row)
+    audit.record(
+        db,
+        "admin_kick_session",
+        user_id=admin.id,
+        target_type="user",
+        target_id=str(user.id),
+        detail={"session_id": str(sid), "kind": kind},
+        ip=client_ip(request),
+    )
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

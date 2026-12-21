@@ -35,11 +35,15 @@ DEVICE_TOKEN_PATHS = frozenset({
 })
 
 
+# 仍严格校验 CSRF，但读取会话时不顺延空闲过期（避免心跳让 8 小时空闲登出失效）
+NO_TOUCH_PATHS = frozenset({"/api/v1/auth/heartbeat"})
+
+
 def csrf_guard(request: Request, db: DbSession = Depends(get_db)) -> None:
     if request.method not in UNSAFE_METHODS or request.url.path in EXEMPT_PATHS or request.url.path in DEVICE_TOKEN_PATHS:
         return
     # 修改类请求必须已登录；未登录返回 401
-    ctx = resolve_auth(request, db)
+    ctx = resolve_auth(request, db, touch=request.url.path not in NO_TOUCH_PATHS)
     sent = request.headers.get(CSRF_HEADER, "")
     if not hmac.compare_digest(sent.encode("utf-8"), ctx.session.csrf_token.encode("utf-8")):
         raise AppError(403, "CSRF_FAILED", "请求校验失败，请刷新页面后重试")

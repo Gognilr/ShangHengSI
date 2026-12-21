@@ -18,6 +18,7 @@ import SplitHandle, { readStoredWidth } from '@/components/SplitHandle.vue'
 import SiLogo from '@/components/brand/SiLogo.vue'
 import { usePendingStore } from '@/stores/pending'
 import type { Waiting } from '@/api/assistant'
+import { authApi } from '@/api/auth'
 import { ApiError } from '@/api/http'
 import { useAppearanceStore } from '@/stores/appearance'
 import { useAuthStore } from '@/stores/auth'
@@ -123,10 +124,18 @@ let waitTimer: number | undefined
 watch(() => pending.scope, () => { pending.clear(); pending.refresh() }, { immediate: true, flush: 'sync' })
 watch(() => route.path, () => pending.refresh())
 onBeforeUnmount(() => pending.clear())
-// 近期会话：别处（另一台电脑）的增删改靠这里同步——每分钟看一次，切回本页时立即看一次
+// 近期会话与在线心跳：每分钟与切回本页时同步一次；心跳失败静默忽略，不影响主业务
+function sendHeartbeat() {
+  if (!document.hidden && auth.user) void authApi.heartbeat().catch(() => {})
+}
 function syncSessions() { if (!document.hidden && auth.can('use.assistant', 'use.review')) void sessions.refresh() }
-function onVisible() { if (!document.hidden) { syncSessions(); pending.refresh() } }
-onMounted(() => { waitTimer = window.setInterval(() => { if (!document.hidden) { pending.refresh(); syncSessions() } }, 60000); document.addEventListener('visibilitychange', onVisible); window.addEventListener('focus', onVisible) })
+function onVisible() { if (!document.hidden) { sendHeartbeat(); syncSessions(); pending.refresh() } }
+onMounted(() => {
+  sendHeartbeat()
+  waitTimer = window.setInterval(() => { if (!document.hidden) { sendHeartbeat(); pending.refresh(); syncSessions() } }, 60000)
+  document.addEventListener('visibilitychange', onVisible)
+  window.addEventListener('focus', onVisible)
+})
 onBeforeUnmount(() => { window.clearInterval(waitTimer); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('focus', onVisible) })
 
 // 全局搜索：侧栏按钮或 Ctrl+K（Mac 为 ⌘K）打开

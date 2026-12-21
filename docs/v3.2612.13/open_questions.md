@@ -11,3 +11,4 @@
 ## 执行中新增记录
 
 - **V3261213Q-06（图片清理调度与格式，`V3261213-01`）**：为不破坏 `retention.run_retention` 既有返回字典契约与 `test_retention.py` 断言，`cleanup_expired_ops_images` 通过独立定时任务 `register_periodic("ops_image_retention", ..., 3600)` 每小时轻扫一次（走 `expires_at` 索引，不依赖 5 个业务保留期层配置）；通知附图统一经 Pillow 修正 EXIF 方向并重编码为无元数据 WebP（`quality=85`，支持透明通道）。
+- **V3261213Q-07（心跳 CSRF 与不顺延守卫，`V3261213-02`）**：全局 `csrf_guard` 默认调用 `resolve_auth(..., touch=True)` 会顺延会话空闲过期；为在保持严格 CSRF 校验的同时满足心跳 `touch=False` 红线，在 `backend/app/security/csrf.py` 新增 `NO_TOUCH_PATHS = frozenset({"/api/v1/auth/heartbeat"})` 并为 `resolve_auth` 增加可选 `touch` 参数。

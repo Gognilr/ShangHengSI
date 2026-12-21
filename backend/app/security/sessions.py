@@ -26,6 +26,7 @@ from app.security.errors import AppError
 
 SESSION_COOKIE = "aireview_session"
 IDLE_TIMEOUT = timedelta(hours=8)
+ONLINE_WINDOW = timedelta(seconds=120)
 DEVICE_TICKET_TTL = timedelta(seconds=60)
 DESKTOP_SESSION_MIN_DAYS = 7
 DESKTOP_SESSION_MAX_DAYS = 90
@@ -105,6 +106,7 @@ def new_session(
         csrf_token=secrets.token_hex(32),
         created_at=now,
         last_seen_at=now,
+        last_heartbeat_at=now,
         expires_at=now + IDLE_TIMEOUT,
         ip=ip,
         user_agent=(user_agent or "")[:300] or None,
@@ -287,12 +289,15 @@ def load_device_session(
     return DeviceAuthContext(user=user, device_session=row)
 
 
-def resolve_auth(request: Request, db: DbSession) -> AuthContext:
-    """取当前请求的登录信息，同一请求内只查一次。未登录时返回 401。"""
+def resolve_auth(request: Request, db: DbSession, *, touch: bool = True) -> AuthContext:
+    """取当前请求的登录信息，同一请求内只查一次。未登录时返回 401。
+
+    touch=False 只查不顺延（用于 /auth/heartbeat 的 CSRF 校验等不延长空闲过期的场景）。
+    """
     cached = getattr(request.state, "auth", None)
     if cached is not None:
         return cached
-    ctx = load_session(db, request.cookies.get(SESSION_COOKIE))
+    ctx = load_session(db, request.cookies.get(SESSION_COOKIE), touch=touch)
     if ctx is None:
         raise AppError(401, "UNAUTHORIZED", "请先登录")
     request.state.auth = ctx

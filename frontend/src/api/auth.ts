@@ -29,6 +29,11 @@ export interface Device {
 /** 新 IP 登录提醒；没有时 ip 为 null */
 export interface LoginNotice { ip: string | null; at: string | null }
 
+export interface HeartbeatResult {
+  ok: boolean
+  has_unread_feedback_reply: boolean
+}
+
 /** 管理员提醒（SPEC 6.7）：code 为 BACKUP_FAILED / BACKUP_SPACE_LOW / CALL_CAP_NEAR，界面只显示 message。 */
 export interface AdminAlert {
   code?: string
@@ -68,6 +73,7 @@ export const authApi = {
   // 定时查询，不触发全局 401 跳转（过期由下一次正常请求处理）
   notice: () => http.get<LoginNotice>('/auth/notice', undefined, { silent401: true }),
   dismissNotice: () => http.post<void>('/auth/notice/dismiss'),
+  heartbeat: () => http.post<HeartbeatResult>('/auth/heartbeat', undefined, { silent401: true }),
   // 桌面持久设备会话（V39-A-01）：仅传输 60 秒一次性票据，设备令牌绝不经过 JS
   createDeviceBindCode: () => http.post<{ bind_code: string; expires_in: number }>('/auth/device/bind-code'),
   resumeWithTicket: (ticket: string) =>

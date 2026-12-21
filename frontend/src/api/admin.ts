@@ -33,6 +33,15 @@ export const accountDirectoryApi = {
     http.delete<void>(`${org}/${kind}/${id}`),
 }
 
+export interface ActiveClient {
+  session_id: string
+  kind: 'web' | 'windows'
+  device_name: string | null
+  client_version: string | null
+  ip: string | null
+  last_heartbeat_at: string
+}
+
 export interface UserRow {
   organization: AccountAssignment | null
   id: string
@@ -43,8 +52,11 @@ export interface UserRow {
   must_change_password: boolean
   last_login_at: string | null
   last_login_ip: string | null
-  /** 在线会话数 */
+  /** 近 2 分钟在线活跃会话数 */
   online: number
+  is_online: boolean
+  last_active_at: string | null
+  active_clients: ActiveClient[]
   created_at: string
 }
 
@@ -70,6 +82,8 @@ export const adminUsersApi = {
   resetPassword: (id: string, newPassword: string) =>
     http.post<void>(`/admin/users/${id}/reset-password`, { new_password: newPassword }),
   forceLogout: (id: string) => http.post<void>(`/admin/users/${id}/logout`),
+  kickSession: (userId: string, sessionId: string) =>
+    http.delete<void>(`/admin/users/${userId}/sessions/${sessionId}`),
 }
 
 // ---- 角色（设置 - 角色，V31-U5F-07） ----

@@ -4,7 +4,7 @@ import re
 import uuid
 
 from fastapi import APIRouter, Depends, Request, Response, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session as DbSession
 
@@ -21,6 +21,7 @@ from app.auth.schemas import (
     DevicePingOut,
     DeviceResumeIn,
     DeviceResumeTicketOut,
+    HeartbeatOut,
     LoginIn,
     LoginOut,
     MeOut,
@@ -461,6 +462,21 @@ def end_other_sessions(request: Request, ctx: AuthContext = Depends(auth_context
                  detail={"scope": "others"}, ip=client_ip(request))
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/heartbeat", response_model=HeartbeatOut)
+def heartbeat(request: Request, db: DbSession = Depends(get_db)) -> HeartbeatOut:
+    """页面可见时的在线心跳；严格只更新 last_heartbeat_at，绝不顺延 last_seen_at 或 expires_at。"""
+    ctx = load_session(db, request.cookies.get(SESSION_COOKIE), touch=False)
+    if ctx is None:
+        raise AppError(401, "UNAUTHORIZED", "请先登录")
+    db.execute(
+        update(UserSession)
+        .where(UserSession.token_hash == ctx.session.token_hash)
+        .values(last_heartbeat_at=utcnow())
+    )
+    db.commit()
+    return HeartbeatOut(ok=True, has_unread_feedback_reply=False)
 
 
 @router.get("/notice", response_model=NoticeOut)

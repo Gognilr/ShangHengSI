@@ -66,7 +66,7 @@ def test_list_sorted_by_created_and_has_fields(admin, make_user):
     assert [i["username"] for i in items] == ["boss", "zed"]
     assert set(items[0]) == {
         "id", "username", "display_name", "role_ids", "status", "must_change_password", "last_login_at",
-        "last_login_ip", "online", "created_at", "organization",
+        "last_login_ip", "online", "is_online", "last_active_at", "active_clients", "created_at", "organization",
     }
     assert "password_hash" not in items[0]
     assert items[0]["organization"] is None
