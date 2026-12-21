@@ -13,10 +13,17 @@ import { ApiError } from '@/api/http'
  * 招标 Word 提供结构化阅读并标明非原版版式；其余非页图格式列出并标明暂不支持原样预览。
  * 招标模式将「文件预览」与「核对条款」分开。
  */
+export interface ReaderGroup {
+  id: string
+  label: string
+  files: BidFile[]
+}
+
 export interface ReaderRequest {
   mode: 'tender' | 'bidder'
   title: string
   files: BidFile[]
+  groups?: ReaderGroup[]
   initialFileId?: string | null
   initialPage?: number | null
   loc?: string | null
@@ -52,7 +59,9 @@ const WORD_EXTS = new Set(['docx', 'doc', 'wps', 'rtf'])
 const ZOOM_STEPS = [75, 100, 125, 150, 175, 200]
 
 const files = computed(() => props.request?.files ?? [])
+const groups = computed(() => props.request?.groups ?? [])
 const activeFile = computed(() => files.value.find(f => f.id === activeFileId.value) ?? files.value[0] ?? null)
+const manageBidderId = computed(() => props.request?.bidderId || activeFile.value?.bidder_id || null)
 const isRenderable = (f: BidFile) => !f.original_deleted && !f.needs_password && IMAGE_EXTS.has(f.ext.toLowerCase())
 const isTenderWord = (f: BidFile) => props.request?.mode === 'tender' && WORD_EXTS.has(f.ext.toLowerCase()) && f.state === 'done'
 const totalPages = computed(() => Math.max(1, activeFile.value?.page_count ?? 1))
@@ -211,7 +220,7 @@ function formatBadge(f: BidFile) {
           <BookOpen :size="18" :stroke-width="1.75" class="head-ic" />
           <div class="head-titles">
             <h2>{{ request.title }}</h2>
-            <span class="sub">共 {{ files.length }} 份材料 · 关闭后回到原审核位置</span>
+            <span class="sub"><template v-if="groups.length">共 {{ groups.length }} 家 · </template>共 {{ files.length }} 份材料 · 关闭后回到原审核位置</span>
           </div>
         </div>
         <div v-if="request.mode === 'tender'" class="mode-switch" role="tablist" aria-label="招标文件视图">
@@ -222,8 +231,8 @@ function formatBadge(f: BidFile) {
             <ListChecks :size="14" />核对条款
           </button>
         </div>
-        <div v-else-if="request.bidderId" class="head-extra">
-          <button type="button" class="ghost-btn" @click="emit('manageFiles', request.bidderId)">管理文件与签章页</button>
+        <div v-else-if="manageBidderId" class="head-extra">
+          <button type="button" class="ghost-btn" @click="emit('manageFiles', manageBidderId)">管理当前企业文件与签章页</button>
         </div>
         <button type="button" class="close-btn" aria-label="关闭阅读器" @click="emit('close')">
           <X :size="18" />
@@ -233,7 +242,33 @@ function formatBadge(f: BidFile) {
       <div class="reader-body">
         <aside class="file-list" aria-label="文件清单">
           <div class="list-head">文件列表（{{ files.length }}）</div>
-          <ul v-if="files.length">
+          <div v-if="groups.length" class="group-scroll">
+            <section v-for="g in groups" :key="g.id" class="file-group" :aria-label="g.label">
+              <div class="group-title">
+                <span :title="g.label">{{ g.label }}</span>
+                <small>{{ g.files.length }} 份</small>
+              </div>
+              <ul v-if="g.files.length">
+                <li v-for="f in g.files" :key="f.id">
+                  <button
+                    type="button"
+                    class="file-item"
+                    :class="{ active: activeFile?.id === f.id, unsupported: !isRenderable(f) && !isTenderWord(f) }"
+                    :aria-current="activeFile?.id === f.id ? 'true' : undefined"
+                    @click="selectFile(f)"
+                  >
+                    <span class="fname" :title="f.name">{{ f.name }}</span>
+                    <span class="fmeta">
+                      <span>{{ formatBadge(f) }}</span>
+                      <span>{{ formatSize(f.size_bytes) }}</span>
+                    </span>
+                  </button>
+                </li>
+              </ul>
+              <p v-else class="group-empty">暂无文件</p>
+            </section>
+          </div>
+          <ul v-else-if="files.length">
             <li v-for="f in files" :key="f.id">
               <button
                 type="button"
@@ -366,7 +401,14 @@ function formatBadge(f: BidFile) {
 .reader-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 268px minmax(0, 1fr); }
 .file-list { display: flex; flex-direction: column; min-height: 0; background: var(--si-surface-1); border-right: 1px solid var(--si-hair); }
 .list-head { flex: none; padding: 10px 14px; font: var(--si-font-badge); color: var(--si-ink-3); border-bottom: 1px solid var(--si-hair-faint); }
-.file-list ul { flex: 1; min-height: 0; overflow: auto; list-style: none; margin: 0; padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+.file-list > ul { flex: 1; min-height: 0; overflow: auto; list-style: none; margin: 0; padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+.group-scroll { flex: 1; min-height: 0; overflow: auto; padding: 6px; display: flex; flex-direction: column; gap: 10px; }
+.file-group { display: flex; flex-direction: column; gap: 4px; }
+.group-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 8px; border-radius: var(--si-radius-sm); background: var(--si-surface-2); font: var(--si-font-caption); font-weight: 600; color: var(--si-ink-2); }
+.group-title span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.group-title small { flex: none; font: var(--si-font-badge); color: var(--si-ink-3); font-weight: 400; }
+.file-group ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.group-empty { margin: 2px 10px 4px; font: var(--si-font-caption); color: var(--si-ink-4); }
 .file-item { width: 100%; display: flex; flex-direction: column; gap: 3px; padding: 9px 10px; border: 1px solid transparent; border-inline-start: 2px solid transparent; border-radius: var(--si-radius-sm); background: transparent; text-align: start; cursor: pointer; color: var(--si-ink-2); }
 .file-item:hover { background: var(--si-hover-bg); }
 .file-item.active { background: var(--si-blue-tint); border-inline-start-color: var(--si-brand); color: var(--si-ink-1); }

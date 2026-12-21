@@ -24,9 +24,12 @@ let live = true
 
 const all = computed(() => ctx.data.value?.signing ?? [])
 const bidders = computed(() => props.project.bidders.filter(b => !props.bidder || b.id === props.bidder))
+const bidderSet = computed(() => new Set(bidders.value.map(b => b.id)))
+const scopedSigning = computed(() => all.value.filter(p => bidderSet.value.has(p.bidder_id)))
 const slots = computed(() => buildSignSlots(ctx.data.value?.requirements ?? [], all.value))
+const hasConditional = computed(() => slots.value.some(s => s.conditional))
 const displayed = computed(() => slots.value.filter(s => (!hideConditional.value || !s.conditional)
-  && (!pendingOnly.value || s.signing.some(p => p.mark == null) || (s.tender && !s.conditional && bidders.value.some(b => !s.signing.some(p => p.bidder_id === b.id))))))
+  && (!pendingOnly.value || s.signing.some(p => bidderSet.value.has(p.bidder_id) && p.mark == null) || (s.tender && !s.conditional && bidders.value.some(b => !s.signing.some(p => p.bidder_id === b.id))))))
 const flat = computed(() => bidders.value.flatMap(b => all.value.filter(p => p.bidder_id === b.id
   && displayed.value.some(r => r.signing.some(s => key(s) === key(p))) && (!pendingOnly.value || p.mark == null))))
 const active = computed(() => flat.value.find(s => key(s) === activeKey.value))
@@ -34,9 +37,28 @@ const activeSlot = computed(() => slots.value.find(r => r.signing.some(p => key(
 const activeBidder = computed(() => props.project.bidders.find(b => b.id === active.value?.bidder_id))
 const cellKey = (slot: string, id: string) => JSON.stringify([slot, id])
 
+const stats = computed(() => {
+  let todo = 0, missing = 0, unclear = 0, stamped = 0
+  for (const s of scopedSigning.value) {
+    if (s.mark === 'missing') missing++
+    else if (s.mark === 'unclear') unclear++
+    else if (s.mark === 'stamped') stamped++
+    else todo++
+  }
+  return { todo, missing, unclear, stamped, total: scopedSigning.value.length }
+})
+
 const activeCellInfo = computed(() => {
   if (!active.value || !activeSlot.value) return null
   return fullCell(activeSlot.value, active.value.bidder_id)
+})
+
+const activeStateText = computed(() => {
+  const m = active.value?.mark
+  if (m === 'stamped') return '已标为已盖章'
+  if (m === 'missing') return '已标为缺章'
+  if (m === 'unclear') return '已标为看不清'
+  return '待人工标注'
 })
 
 const canBatchActive = computed(() => {
@@ -44,20 +66,39 @@ const canBatchActive = computed(() => {
   return activeSlot.value.signing.some(p => p.bidder_id === active.value!.bidder_id && p.mark === null && canPreview(p))
 })
 
+function priorityIndex(pages: BidSigning[]) {
+  const byMark = (m: BidSignMark | null) => pages.findIndex(p => p.mark === m)
+  for (const target of ['missing', 'unclear', null] as const) {
+    const idx = byMark(target)
+    if (idx >= 0) return idx
+  }
+  return 0
+}
+
 function fullCell(slot: typeof displayed.value[number], bid: string) {
   const id = cellKey(slot.id, bid)
   const pages = slot.signing.filter(s => s.bidder_id === bid && (!pendingOnly.value || s.mark == null))
   const ordered = noRedFirst.value ? [...pages].sort((a, b) => Number(!!red.value[key(a)]) - Number(!!red.value[key(b)])) : pages
-  const n = Math.min(positions.value[id] ?? 0, Math.max(0, ordered.length - 1))
+  const saved = positions.value[id]
+  const n = saved == null
+    ? priorityIndex(ordered)
+    : Math.min(saved, Math.max(0, ordered.length - 1))
   return { id, pages: ordered, n, page: ordered[n] }
 }
 
 function cellLabel(s: BidSigning) {
-  const p = s.page ? ` P${s.page}` : ''
-  if (s.mark === 'stamped') return `已标${p}`
-  if (s.mark === 'missing') return `缺章${p}`
-  if (s.mark === 'unclear') return `看不清${p}`
-  return `待标${p}`
+  const p = s.page ? `P${s.page}` : ''
+  if (s.mark === 'stamped') return p ? `✓ ${p}` : '✓ 已标'
+  if (s.mark === 'missing') return p ? `缺章 ${p}` : '缺章'
+  if (s.mark === 'unclear') return p ? `看不清 ${p}` : '看不清'
+  return p ? `待标 ${p}` : '待标'
+}
+
+function pageChipState(s: BidSigning) {
+  if (s.mark === 'stamped') return '已标'
+  if (s.mark === 'missing') return '缺章'
+  if (s.mark === 'unclear') return '看不清'
+  return '待标'
 }
 
 function canPreview(s: BidSigning) { return s.renderable && Boolean(s.page) && !!ctx.renderable.value[s.file_id] }
@@ -105,7 +146,12 @@ function jumpNextPending() {
   if (next) void select(next, true)
 }
 
-watch(flat, list => { if (!active.value) void select(list[0]) }, { immediate: true })
+watch(flat, list => {
+  if (!active.value) {
+    const firstTodo = list.find(p => p.mark == null) ?? list[0]
+    void select(firstTodo)
+  }
+}, { immediate: true })
 watch(() => props.nextPending, async value => {
   if (!value) return
   jumpNextPending()
@@ -201,6 +247,17 @@ function keys(e: KeyboardEvent) {
 onMounted(() => window.addEventListener('keydown', keys))
 onBeforeUnmount(() => { live = false; window.removeEventListener('keydown', keys) })
 
+const zoomStyle = computed(() => {
+  if (!cropped.value || !active.value) return undefined
+  const hint = red.value[key(active.value)]
+  const ox = hint ? Math.min(88, Math.max(12, hint.x)) : 50
+  const oy = hint ? Math.min(92, Math.max(12, hint.y)) : 84
+  return {
+    'transform-origin': `${ox}% ${oy}%`,
+    transform: 'scale(2.1)',
+  }
+})
+
 const markOpts: { value: BidSignMark; label: string; keyHint: string }[] = [
   { value: 'stamped', label: '已盖章', keyHint: '1' },
   { value: 'missing', label: '缺章', keyHint: '2' },
@@ -210,85 +267,144 @@ const markOpts: { value: BidSignMark; label: string; keyHint: string }[] = [
 
 <template>
   <section ref="root" class="wall si-card" aria-label="签章与证照快审">
-    <header class="sign-head">
-      <div class="head-eyebrow">签章快审 / {{ bidder ? (ctx.shorts.value[bidder] || '本家') : '全项目' }}</div>
-      <h3 v-if="active">
-        {{ activeBidder ? `${activeBidder.code.replace(/[（）()]/g, '')} ${activeBidder.short || activeBidder.name}` : '' }}
-        · {{ active.title }}<template v-if="active.page"> 第 {{ active.page }} 页</template>
-      </h3>
-      <h3 v-else>签章快审</h3>
-      <p>待人工标注 · 红色仅辅助定位，不代表已盖章</p>
-    </header>
-
     <p v-if="status" class="status-bar" role="status">
       {{ status }}
       <button v-if="undo?.keys.length" type="button" class="link" :disabled="busy" @click="undoBatch">撤销批量盖章</button>
     </p>
 
     <div v-if="displayed.length" class="sign-split">
-      <!-- 左侧：极简格式页索引矩阵 -->
-      <aside class="sign-left" aria-label="格式页索引矩阵">
-        <div class="idx-scroll">
-          <table class="idx-table">
-            <thead>
-              <tr>
-                <th scope="col">格式页索引</th>
-                <th v-for="b in bidders" :key="b.id" scope="col" :title="b.name">
-                  {{ b.code.replace(/[（）()]/g, '') }} {{ b.short || b.name }}
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="row in displayed" :key="row.id">
-                <th scope="row">
-                  <span>{{ row.title }}</span>
-                  <small v-if="row.conditional">条件性</small>
-                </th>
-                <td v-for="b in bidders" :key="b.id">
-                  <template v-for="c in [fullCell(row, b.id)]" :key="c.id">
-                    <button
-                      v-if="c.page"
-                      type="button"
-                      class="cell-btn"
-                      :class="[c.page.mark || 'todo', { picked: activeKey === key(c.page) }]"
-                      :aria-pressed="activeKey === key(c.page)"
-                      @click="select(c.page)"
-                    >{{ cellLabel(c.page) }}<template v-if="c.pages.length > 1"> ({{ c.pages.length }})</template></button>
-                    <span v-else class="cell-empty" :class="{ required: row.tender && !row.conditional && !row.signing.some(p => p.bidder_id === b.id) }">
-                      {{ row.conditional ? '按需提供' : row.signing.some(p => p.bidder_id === b.id) ? '已标注' : '未定位' }}
-                    </span>
-                  </template>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div class="left-tools">
-          <div class="filter-links">
-            <button type="button" class="toggle-link" :aria-pressed="pendingOnly" @click="pendingOnly = !pendingOnly">仅看待标</button>
-            <button type="button" class="toggle-link" :aria-pressed="hideConditional" @click="hideConditional = !hideConditional">隐藏条件性模板页</button>
-            <label class="red-opt"><input v-model="noRedFirst" type="checkbox">无红章提示排前</label>
+      <!-- 左侧：浅灰工作区 + 顶部进度筛选 + 卡片矩阵 + 当前槽位页明细 -->
+      <aside class="sign-left" aria-label="格式页索引与进度">
+        <header class="left-head">
+          <div class="left-title-row">
+            <h3>格式页索引</h3>
+            <span class="scope-pill">{{ bidder ? (ctx.shorts.value[bidder] || '本家') : '全项目' }}</span>
           </div>
-          <details class="batch-fold">
-            <summary><span>当前公司与槽位的批量标注</span><span class="sub">仅对已核红章提示页</span></summary>
-            <div class="batch-inner">
+          <div class="stat-strip" role="status" aria-label="签章核对统计">
+            <span class="stat-item" :class="{ focus: stats.todo > 0 }">
+              <i v-if="stats.todo > 0" class="dot brand" aria-hidden="true" />待标 <b class="num">{{ stats.todo }}</b>
+            </span>
+            <span v-if="stats.missing > 0" class="stat-item danger">
+              <i class="dot danger" aria-hidden="true" />缺章 <b class="num">{{ stats.missing }}</b>
+            </span>
+            <span v-if="stats.unclear > 0" class="stat-item warn">
+              <i class="dot warn" aria-hidden="true" />看不清 <b class="num">{{ stats.unclear }}</b>
+            </span>
+            <span class="stat-item done">已标 <b class="num">{{ stats.stamped }}</b> / {{ stats.total }}</span>
+          </div>
+          <div class="left-filter-bar">
+            <div class="seg" role="group" aria-label="显示范围">
+              <button type="button" :aria-pressed="!pendingOnly" @click="pendingOnly = false">全部</button>
+              <button type="button" :aria-pressed="pendingOnly" @click="pendingOnly = true">仅看待标</button>
+            </div>
+            <label class="red-opt"><input v-model="noRedFirst" type="checkbox">无红章排前</label>
+            <button v-if="hasConditional" type="button" class="toggle-link" :aria-pressed="hideConditional" @click="hideConditional = !hideConditional">隐藏条件性</button>
+          </div>
+        </header>
+
+        <div class="left-body">
+          <div class="matrix-card">
+            <div class="idx-scroll">
+              <table class="idx-table">
+                <thead>
+                  <tr>
+                    <th scope="col">格式页</th>
+                    <th v-for="b in bidders" :key="b.id" scope="col" :title="b.name">
+                      {{ b.code.replace(/[（）()]/g, '') }} {{ b.short || b.name }}
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="row in displayed" :key="row.id" :class="{ 'row-active': activeSlot?.id === row.id }">
+                    <th scope="row">
+                      <span>{{ row.title }}</span>
+                      <small v-if="row.conditional">条件性</small>
+                    </th>
+                    <td v-for="b in bidders" :key="b.id">
+                      <template v-for="c in [fullCell(row, b.id)]" :key="c.id">
+                        <button
+                          v-if="c.page"
+                          type="button"
+                          class="cell-btn"
+                          :class="[c.page.mark || 'todo', { picked: activeKey === key(c.page) || (activeSlot?.id === row.id && active?.bidder_id === b.id) }]"
+                          :aria-pressed="activeKey === key(c.page)"
+                          @click="select(c.page)"
+                        >
+                          <i v-if="c.page.mark === 'missing'" class="dot danger" aria-hidden="true" />
+                          <i v-else-if="c.page.mark === 'unclear'" class="dot warn" aria-hidden="true" />
+                          <span>{{ cellLabel(c.page) }}</span>
+                          <span v-if="c.pages.length > 1" class="cell-cnt num">({{ c.pages.length }})</span>
+                        </button>
+                        <span v-else class="cell-empty" :class="{ required: row.tender && !row.conditional && !row.signing.some(p => p.bidder_id === b.id) }">
+                          {{ row.conditional ? '按需' : row.signing.some(p => p.bidder_id === b.id) ? '已标注' : '未定位' }}
+                        </span>
+                      </template>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <section v-if="active && activeSlot && activeCellInfo" class="slot-card" aria-label="当前槽位页码明细">
+            <header class="slot-card-head">
+              <div class="slot-card-title">
+                <b>{{ activeBidder ? `${activeBidder.code.replace(/[（）()]/g, '')} ${activeBidder.short || activeBidder.name}` : '' }} · {{ activeSlot.title }}</b>
+                <span class="num">共 {{ activeCellInfo.pages.length }} 页</span>
+              </div>
               <button
-                v-if="active && canBatchActive"
+                v-if="canBatchActive"
                 type="button"
                 class="batch-btn"
                 :disabled="busy"
                 @click="markAll(active.bidder_id)"
-              >将「{{ activeSlot?.title }}」有红色提示的待标页批量标为已盖章</button>
-              <p v-else class="quiet">当前槽位没有可批量标注的待标页。</p>
+              >批量标红章页</button>
+            </header>
+            <div class="page-chips" role="list">
+              <button
+                v-for="p in activeCellInfo.pages"
+                :key="key(p)"
+                type="button"
+                role="listitem"
+                class="page-chip"
+                :class="[p.mark || 'todo', { on: activeKey === key(p) }]"
+                :aria-current="activeKey === key(p) ? 'true' : undefined"
+                @click="select(p)"
+              >
+                <i v-if="p.mark === 'missing'" class="dot danger" aria-hidden="true" />
+                <i v-else-if="p.mark === 'unclear'" class="dot warn" aria-hidden="true" />
+                <span class="num">{{ p.page ? `P${p.page}` : '未分页' }}</span>
+                <small>{{ pageChipState(p) }}</small>
+              </button>
             </div>
-          </details>
+          </section>
         </div>
       </aside>
 
       <!-- 右侧：当前页大图预览舞台 -->
       <div class="sign-right" aria-label="当前签章页预览">
         <template v-if="active">
+          <header class="stage-head">
+            <div class="stage-title">
+              <div class="stage-title-main">
+                <h3>
+                  {{ activeBidder ? `${activeBidder.code.replace(/[（）()]/g, '')} ${activeBidder.short || activeBidder.name}` : '' }}
+                  · {{ active.title }}<template v-if="active.page"> 第 {{ active.page }} 页</template>
+                </h3>
+                <span class="state-tag" :class="active.mark || 'todo'">{{ activeStateText }}</span>
+              </div>
+              <p>红色仅辅助定位，不代表已盖章</p>
+            </div>
+            <div class="stage-head-acts">
+              <button v-if="canPreview(active)" type="button" class="stage-act" :aria-pressed="cropped" @click="cropped = !cropped">
+                {{ cropped ? '还原全页' : '放大落款' }} <kbd>L</kbd>
+              </button>
+              <button v-if="canPreview(active)" type="button" class="stage-act primary" @click="show(active)">
+                打开原件<template v-if="active.page"> · P{{ active.page }}</template> ↗
+              </button>
+            </div>
+          </header>
+
           <div class="stage-box">
             <p v-if="!canPreview(active)" class="stage-empty">该格式无可预览页图，请直接核对原始文件。</p>
             <p v-else-if="imgFailed" class="stage-empty">本页暂时无法显示页图，请核对原件。</p>
@@ -297,27 +413,20 @@ const markOpts: { value: BidSignMark; label: string; keyHint: string }[] = [
                 :key="key(active)"
                 :src="url(active, 1100)"
                 :alt="`${active.file} 第 ${active.page} 页`"
-                :style="cropped && red[key(active)] ? { 'transform-origin': red[key(active)]!.x + '% ' + red[key(active)]!.y + '%', transform: 'scale(1.85)' } : undefined"
+                :style="zoomStyle"
                 @load="e => readImage(e.target as HTMLImageElement, active!)"
                 @error="e => imageFailed(e, active!)"
               >
             </div>
           </div>
+
           <div class="stage-bar">
-            <div class="stage-left">
-              <button v-if="canPreview(active)" type="button" class="link" @click="show(active)">
-                打开原件<template v-if="active.page"> · 第 {{ active.page }} 页</template> ↗
-              </button>
-              <span class="file-sub" :title="active.file">{{ active.file }}</span>
-              <span v-if="activeCellInfo && activeCellInfo.pages.length > 1" class="stepper">
-                <button type="button" :disabled="activeCellInfo.n === 0" @click="step(activeCellInfo, -1)">‹ 上一页</button>
-                <span class="num">{{ activeCellInfo.n + 1 }} / {{ activeCellInfo.pages.length }}</span>
-                <button type="button" :disabled="activeCellInfo.n + 1 >= activeCellInfo.pages.length" @click="step(activeCellInfo, 1)">下一页 ›</button>
-              </span>
-            </div>
-            <button v-if="canPreview(active)" type="button" class="zoom-link" :aria-pressed="cropped" @click="cropped = !cropped">
-              {{ cropped ? '还原全页' : '放大落款' }} <kbd>L</kbd>
-            </button>
+            <span class="file-sub" :title="active.file">{{ active.file }}</span>
+            <span v-if="activeCellInfo && activeCellInfo.pages.length > 1" class="stepper">
+              <button type="button" :disabled="activeCellInfo.n === 0" @click="step(activeCellInfo, -1)">‹ 上一页</button>
+              <span class="num">{{ activeCellInfo.n + 1 }} / {{ activeCellInfo.pages.length }}</span>
+              <button type="button" :disabled="activeCellInfo.n + 1 >= activeCellInfo.pages.length" @click="step(activeCellInfo, 1)">下一页 ›</button>
+            </span>
           </div>
         </template>
         <div v-else class="stage-box">
@@ -351,47 +460,102 @@ const markOpts: { value: BidSignMark; label: string; keyHint: string }[] = [
 
 <style scoped>
 .wall { min-width: 0; display: flex; flex-direction: column; overflow: hidden; background: var(--si-surface-1); }
-.sign-head { flex: none; padding: 14px 22px 12px; border-bottom: 1px solid var(--si-hair-faint); }
-.head-eyebrow { font: var(--si-font-caption); color: var(--si-ink-3); }
-.sign-head h3 { margin: 2px 0 3px; font: var(--si-font-h2); color: var(--si-ink-1); }
-.sign-head p { margin: 0; font: var(--si-font-meta); color: var(--si-ink-3); }
-.status-bar { flex: none; margin: 0; padding: 7px 22px; background: var(--si-blue-tint); color: var(--si-blue-ink); font: var(--si-font-meta); display: flex; align-items: center; gap: 10px; }
+.status-bar { flex: none; margin: 0; padding: 7px 18px; background: var(--si-blue-tint); color: var(--si-blue-ink); font: var(--si-font-meta); display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--si-brand-line); }
 
-.sign-split { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(320px, 38%) minmax(0, 1fr); }
-.sign-left { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-right: 1px solid var(--si-hair); padding: 12px 16px; gap: 12px; }
-.idx-scroll { flex: 1; min-height: 0; overflow: auto; }
+.sign-split { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(340px, 42%) minmax(0, 1fr); }
+
+/* 左侧微灰工作腔 */
+.sign-left { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--si-card-2); border-right: 1px solid var(--si-hair); }
+.left-head { flex: none; padding: 12px 14px 10px; display: flex; flex-direction: column; gap: 8px; border-bottom: 1px solid var(--si-hair-faint); }
+.left-title-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.left-title-row h3 { margin: 0; font: var(--si-font-h3); color: var(--si-ink-1); }
+.scope-pill { padding: 1px 8px; border-radius: var(--si-radius-sm); background: var(--si-surface-2); color: var(--si-ink-3); font: var(--si-font-badge); }
+
+.stat-strip { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; font: var(--si-font-caption); color: var(--si-ink-3); }
+.stat-item { display: inline-flex; align-items: center; gap: 4px; }
+.stat-item b { font-weight: 600; color: var(--si-ink-2); }
+.stat-item.focus { color: var(--si-ink-1); }
+.stat-item.focus b { color: var(--si-blue-ink); }
+.stat-item.danger, .stat-item.danger b { color: var(--si-danger-ink); }
+.stat-item.warn, .stat-item.warn b { color: var(--si-warn-ink); }
+.stat-item.done { margin-inline-start: auto; }
+.dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; flex: none; }
+.dot.brand { background: var(--si-brand); }
+.dot.danger { background: var(--si-danger); }
+.dot.warn { background: var(--si-warn); }
+
+.left-filter-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.seg { display: inline-flex; padding: 2px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-sm); background: var(--si-surface-2); gap: 2px; }
+.seg button { padding: 2px 9px; border: 0; border-radius: var(--si-radius-sm); background: transparent; color: var(--si-ink-2); font: var(--si-font-caption); cursor: pointer; }
+.seg button[aria-pressed="true"] { background: var(--si-surface-1); color: var(--si-blue-ink); font-weight: 600; box-shadow: var(--si-shadow-1); }
+.red-opt { display: inline-flex; align-items: center; gap: 4px; color: var(--si-ink-3); font: var(--si-font-caption); cursor: pointer; }
+.toggle-link { border: 0; padding: 2px 4px; background: none; color: var(--si-ink-3); font: var(--si-font-caption); cursor: pointer; margin-inline-start: auto; }
+.toggle-link[aria-pressed="true"] { color: var(--si-blue-ink); font-weight: 600; }
+
+.left-body { flex: 1; min-height: 0; overflow: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 12px; }
+.matrix-card { background: var(--si-surface-1); border: 1px solid var(--si-hair); border-radius: var(--si-radius-control); overflow: hidden; box-shadow: var(--si-shadow-1); }
+.idx-scroll { overflow-x: auto; }
 .idx-table { width: 100%; border-collapse: collapse; font: var(--si-font-meta); }
-.idx-table thead th { position: sticky; top: 0; z-index: 1; padding: 7px 6px; text-align: left; background: var(--si-surface-1); border-bottom: 1px solid var(--si-hair); font: var(--si-font-caption); font-weight: 600; color: var(--si-ink-3); white-space: nowrap; }
-.idx-table tbody th, .idx-table tbody td { padding: 9px 6px; border-bottom: 1px solid var(--si-hair-faint); text-align: left; vertical-align: middle; }
+.idx-table thead th { padding: 8px 8px; text-align: left; background: var(--si-surface-2); border-bottom: 1px solid var(--si-hair); font: var(--si-font-caption); font-weight: 600; color: var(--si-ink-2); white-space: nowrap; }
+.idx-table tbody tr.row-active { background: var(--si-card-2); }
+.idx-table tbody th, .idx-table tbody td { padding: 8px 8px; border-bottom: 1px solid var(--si-hair-faint); text-align: left; vertical-align: middle; }
+.idx-table tbody tr:last-child th, .idx-table tbody tr:last-child td { border-bottom: 0; }
 .idx-table tbody th { font-weight: 500; color: var(--si-ink-1); }
 .idx-table tbody th small { display: block; font: var(--si-font-badge); color: var(--si-ink-4); font-weight: 400; }
 
-.cell-btn { display: inline-flex; align-items: center; padding: 3px 8px; border: 0; border-radius: var(--si-radius-sm); background: transparent; color: var(--si-ink-1); font: var(--si-font-caption); font-variant-numeric: tabular-nums; cursor: pointer; white-space: nowrap; }
+.cell-btn { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border: 1px solid transparent; border-radius: var(--si-radius-sm); background: transparent; color: var(--si-ink-1); font: var(--si-font-caption); font-variant-numeric: tabular-nums; cursor: pointer; white-space: nowrap; }
 .cell-btn:hover { background: var(--si-hover-bg); }
-.cell-btn.todo { font-weight: 500; color: var(--si-ink-1); }
-.cell-btn.stamped { color: var(--si-ink-3); }
-.cell-btn.missing { background: var(--si-danger-soft); color: var(--si-danger-ink); font-weight: 600; }
-.cell-btn.unclear { background: var(--si-warn-soft); color: var(--si-warn-ink); font-weight: 600; }
-.cell-btn.picked { background: var(--si-blue-tint); color: var(--si-blue-ink); font-weight: 600; box-shadow: inset 2px 0 0 var(--si-brand); }
+.cell-btn.todo { border-color: var(--si-hair-strong); background: var(--si-surface-1); color: var(--si-ink-1); font-weight: 600; }
+.cell-btn.stamped { color: var(--si-ink-3); font-weight: 400; }
+.cell-btn.missing { color: var(--si-danger-ink); font-weight: 600; }
+.cell-btn.unclear { color: var(--si-warn-ink); font-weight: 600; }
+.cell-btn.picked { border-color: var(--si-brand-line); background: var(--si-blue-tint); color: var(--si-blue-ink); font-weight: 600; box-shadow: inset 2px 0 0 var(--si-brand); }
+.cell-cnt { color: var(--si-ink-3); font-weight: 400; }
+.cell-btn.picked .cell-cnt { color: var(--si-blue-ink); }
 .cell-empty { font: var(--si-font-caption); color: var(--si-ink-4); white-space: nowrap; }
 .cell-empty.required { color: var(--si-warn-ink); font-weight: 500; }
 
-.left-tools { flex: none; display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid var(--si-hair-faint); }
-.filter-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font: var(--si-font-meta); }
-.toggle-link { border: 0; padding: 2px 0; background: none; color: var(--si-ink-2); font: inherit; cursor: pointer; }
-.toggle-link[aria-pressed="true"] { color: var(--si-blue-ink); font-weight: 600; text-decoration: underline; }
-.red-opt { display: inline-flex; align-items: center; gap: 4px; color: var(--si-ink-3); font: var(--si-font-caption); cursor: pointer; }
-.batch-fold { border-top: 1px solid var(--si-hair-faint); padding-top: 8px; }
-.batch-fold summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; font: var(--si-font-meta); color: var(--si-blue-ink); list-style: none; }
-.batch-fold summary::before { content: "›"; margin-inline-end: 5px; font-weight: 600; }
-.batch-fold[open] summary::before { content: "⌄"; }
-.batch-fold summary > span:first-child { margin-inline-end: auto; }
-.batch-fold .sub { font: var(--si-font-caption); color: var(--si-ink-4); }
-.batch-inner { padding-top: 8px; }
-.batch-btn { padding: 5px 10px; border: 1px solid var(--si-brand-line); border-radius: var(--si-radius-sm); background: var(--si-blue-tint); color: var(--si-blue-ink); font: var(--si-font-caption); font-weight: 600; cursor: pointer; }
-.quiet { margin: 0; font: var(--si-font-caption); color: var(--si-ink-3); }
+/* 当前槽位页明细卡片 */
+.slot-card { background: var(--si-surface-1); border: 1px solid var(--si-hair); border-radius: var(--si-radius-control); padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; box-shadow: var(--si-shadow-1); }
+.slot-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.slot-card-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.slot-card-title b { font: var(--si-font-label-sm); color: var(--si-ink-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.slot-card-title span { font: var(--si-font-badge); color: var(--si-ink-3); flex: none; }
+.batch-btn { padding: 3px 8px; border: 1px solid var(--si-brand-line); border-radius: var(--si-radius-sm); background: var(--si-blue-tint); color: var(--si-blue-ink); font: var(--si-font-badge); font-weight: 600; cursor: pointer; }
+.batch-btn:hover:not(:disabled) { border-color: var(--si-brand); }
+.batch-btn:disabled { opacity: .6; cursor: default; }
 
-.sign-right { min-width: 0; min-height: 0; display: flex; flex-direction: column; padding: 14px 22px 12px; gap: 10px; }
+.page-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.page-chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-sm); background: var(--si-surface-1); color: var(--si-ink-2); font: var(--si-font-caption); cursor: pointer; }
+.page-chip:hover { background: var(--si-hover-bg); }
+.page-chip small { font: var(--si-font-badge); color: var(--si-ink-3); }
+.page-chip.todo { border-color: var(--si-hair-strong); color: var(--si-ink-1); font-weight: 600; }
+.page-chip.todo small { color: var(--si-ink-2); }
+.page-chip.stamped { background: var(--si-card-2); color: var(--si-ink-3); }
+.page-chip.missing { border-color: var(--si-danger-line); color: var(--si-danger-ink); font-weight: 600; }
+.page-chip.missing small { color: var(--si-danger-ink); }
+.page-chip.unclear { border-color: var(--si-warn-line); color: var(--si-warn-ink); font-weight: 600; }
+.page-chip.unclear small { color: var(--si-warn-ink); }
+.page-chip.on { border-color: var(--si-brand); background: var(--si-blue-tint); color: var(--si-blue-ink); font-weight: 600; }
+.page-chip.on small { color: var(--si-blue-ink); }
+
+/* 右侧预览舞台 */
+.sign-right { min-width: 0; min-height: 0; display: flex; flex-direction: column; padding: 12px 18px; gap: 10px; background: var(--si-surface-1); }
+.stage-head { flex: none; display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.stage-title { min-width: 0; }
+.stage-title-main { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.stage-title h3 { margin: 0; font: var(--si-font-h3); color: var(--si-ink-1); }
+.stage-title p { margin: 2px 0 0; font: var(--si-font-caption); color: var(--si-ink-3); }
+.state-tag { padding: 1px 7px; border-radius: var(--si-radius-sm); font: var(--si-font-badge); font-weight: 600; }
+.state-tag.todo { background: var(--si-surface-2); color: var(--si-ink-2); }
+.state-tag.stamped { background: var(--si-blue-tint); color: var(--si-blue-ink); }
+.state-tag.missing { background: var(--si-danger-soft); color: var(--si-danger-ink); }
+.state-tag.unclear { background: var(--si-warn-soft); color: var(--si-warn-ink); }
+.stage-head-acts { display: flex; align-items: center; gap: 6px; flex: none; }
+.stage-act { display: inline-flex; align-items: center; padding: 4px 9px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-sm); background: var(--si-surface-1); color: var(--si-ink-2); font: var(--si-font-caption); cursor: pointer; }
+.stage-act:hover { background: var(--si-surface-2); color: var(--si-ink-1); }
+.stage-act[aria-pressed="true"], .stage-act.primary { border-color: var(--si-brand-line); background: var(--si-blue-tint); color: var(--si-blue-ink); font-weight: 600; }
+
 .stage-box { flex: 1; min-height: 260px; background: var(--si-sunken); border-radius: var(--si-radius-control); display: flex; align-items: center; justify-content: center; overflow: hidden; padding: 14px; }
 .paper-stage { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; overflow: hidden; cursor: zoom-in; }
 .paper-stage.cropped { cursor: zoom-out; }
@@ -399,17 +563,14 @@ const markOpts: { value: BidSignMark; label: string; keyHint: string }[] = [
 .stage-empty { margin: 0; font: var(--si-font-meta); color: var(--si-ink-3); }
 
 .stage-bar { flex: none; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 14px; font: var(--si-font-meta); }
-.stage-left { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; min-width: 0; }
-.file-sub { color: var(--si-ink-4); font: var(--si-font-caption); max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-sub { color: var(--si-ink-3); font: var(--si-font-caption); max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .stepper { display: inline-flex; align-items: center; gap: 6px; font: var(--si-font-caption); color: var(--si-ink-2); }
 .stepper button { padding: 2px 7px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-sm); background: var(--si-surface-1); color: var(--si-ink-2); cursor: pointer; font: inherit; }
 .stepper button:disabled { color: var(--si-ink-4); cursor: default; }
-.link, .zoom-link { border: 0; padding: 0; background: none; color: var(--si-blue-ink); font: var(--si-font-meta); font-weight: 500; cursor: pointer; }
-.zoom-link { color: var(--si-ink-2); }
-.zoom-link[aria-pressed="true"] { color: var(--si-blue-ink); font-weight: 600; }
-.link:hover, .zoom-link:hover { text-decoration: underline; }
+.link { border: 0; padding: 0; background: none; color: var(--si-blue-ink); font: var(--si-font-meta); font-weight: 500; cursor: pointer; }
+.link:hover { text-decoration: underline; }
 
-.sign-foot { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 22px; border-top: 1px solid var(--si-hair); background: var(--si-surface-1); }
+.sign-foot { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 18px; border-top: 1px solid var(--si-hair); background: var(--si-surface-1); }
 .mark-group { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .mark-btn { display: inline-flex; align-items: center; min-height: 34px; padding: 0 14px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-control); background: var(--si-surface-1); color: var(--si-ink-2); font: var(--si-font-label-sm); cursor: pointer; }
 .mark-btn:hover:not(:disabled) { background: var(--si-surface-2); }
@@ -425,6 +586,6 @@ button:focus-visible { outline: 2px solid var(--si-focus); outline-offset: -2px;
 
 @media (max-width: 960px) {
   .sign-split { grid-template-columns: minmax(0, 1fr); }
-  .sign-left { border-right: 0; border-bottom: 1px solid var(--si-hair); max-height: 280px; }
+  .sign-left { border-right: 0; border-bottom: 1px solid var(--si-hair); max-height: 320px; }
 }
 </style>
