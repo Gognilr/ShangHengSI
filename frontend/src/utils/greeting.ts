@@ -55,23 +55,65 @@ const LUNAR_FESTIVALS: Record<string, string> = {
   '2028-01-25': '除夕安康', '2028-01-26': '新春大吉', '2028-02-09': '元宵喜乐', '2028-05-28': '端午安康', '2028-10-03': '中秋团圆',
 }
 
-// 公历节日与代表性节气
-const SOLAR_SPECIALS: Record<string, string> = {
+// 公历固定节日
+const SOLAR_FIXED_FESTIVALS: Record<string, string> = {
   '01-01': '元旦安康',
-  '02-04': '立春安好',
-  '04-04': '清明安康',
-  '04-05': '清明安康',
   '05-01': '五一顺心',
-  '05-05': '立夏安好',
-  '06-21': '夏至安好',
-  '08-07': '立秋安好',
-  '09-23': '秋分安好',
   '10-01': '国庆安康',
   '10-02': '国庆安康',
   '10-03': '国庆安康',
-  '11-07': '立冬安好',
-  '12-21': '冬至安康',
-  '12-22': '冬至安康',
+}
+
+// 代表性节气（太阳视黄经度数与大致月日，按北京时间动态计算当年准确交节日期）
+const SOLAR_TERMS: Array<{ lon: number; approxMonth: number; approxDay: number; word: string }> = [
+  { lon: 315, approxMonth: 2, approxDay: 4, word: '立春安好' },
+  { lon: 15, approxMonth: 4, approxDay: 5, word: '清明安康' },
+  { lon: 45, approxMonth: 5, approxDay: 5, word: '立夏安好' },
+  { lon: 90, approxMonth: 6, approxDay: 21, word: '夏至安好' },
+  { lon: 135, approxMonth: 8, approxDay: 7, word: '立秋安好' },
+  { lon: 180, approxMonth: 9, approxDay: 23, word: '秋分安好' },
+  { lon: 225, approxMonth: 11, approxDay: 7, word: '立冬安好' },
+  { lon: 270, approxMonth: 12, approxDay: 22, word: '冬至安康' },
+]
+
+const DEG2RAD = Math.PI / 180
+const solarTermCache = new Map<number, Record<string, string>>()
+
+function sunApparentLongitude(jde: number): number {
+  const T = (jde - 2451545.0) / 36525.0
+  const L0 = (280.46646 + 36000.76983 * T + 0.0003032 * T * T) % 360
+  const M = ((357.52911 + 35999.05029 * T - 0.0001537 * T * T) % 360) * DEG2RAD
+  const C =
+    (1.914602 - 0.004817 * T - 0.000014 * T * T) * Math.sin(M)
+    + (0.019993 - 0.000101 * T) * Math.sin(2 * M)
+    + 0.000289 * Math.sin(3 * M)
+  const omega = (125.04 - 1934.136 * T) * DEG2RAD
+  return (((L0 + C - 0.00569 - 0.00478 * Math.sin(omega)) % 360) + 360) % 360
+}
+
+function calcSolarTermBJTMD(year: number, targetLon: number, approxMonth: number, approxDay: number): string {
+  const approxUtcMs = Date.UTC(year, approxMonth - 1, approxDay)
+  let jde = approxUtcMs / 86400000 + 2440587.5
+  for (let i = 0; i < 8; i++) {
+    const lon = sunApparentLongitude(jde)
+    const diff = (((targetLon - lon + 540) % 360) + 360) % 360 - 180
+    jde += diff / 0.9856474
+    if (Math.abs(diff) < 1e-6) break
+  }
+  // 力学时 TT 转 UTC（约 -69s），再加 8 小时得北京时间对应公历日期
+  const bjtDate = new Date((jde - 2440587.5) * 86400000 - 69000 + 8 * 3600000)
+  return `${pad2(bjtDate.getUTCMonth() + 1)}-${pad2(bjtDate.getUTCDate())}`
+}
+
+function getSolarTermMap(year: number): Record<string, string> {
+  const cached = solarTermCache.get(year)
+  if (cached) return cached
+  const map: Record<string, string> = {}
+  for (const term of SOLAR_TERMS) {
+    map[calcSolarTermBJTMD(year, term.lon, term.approxMonth, term.approxDay)] = term.word
+  }
+  solarTermCache.set(year, map)
+  return map
 }
 
 const SLOT_WORDS: Record<'dawn' | 'morning' | 'noon' | 'afternoon' | 'evening' | 'night', string[]> = {
@@ -105,7 +147,7 @@ export function buildGreetingTitle(ctx: GreetingContext): string {
   const md = `${pad2(month)}-${pad2(day)}`
   const dayKey = year * 400 + month * 32 + day + (ctx.seed ?? 0)
 
-  let word = LUNAR_FESTIVALS[ymd] || SOLAR_SPECIALS[md]
+  let word = LUNAR_FESTIVALS[ymd] || SOLAR_FIXED_FESTIVALS[md] || getSolarTermMap(year)[md]
   if (!word) {
     const slot =
       hour < 5 || hour >= 23 ? 'night'
