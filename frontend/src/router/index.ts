@@ -76,6 +76,7 @@ export const router = createRouter({
             { path: 'redaction', name: 'settings-redaction', component: () => import('@/views/settings/Redaction.vue') },
             { path: 'invoice-oa', name: 'settings-invoice-oa', component: () => import('@/views/settings/InvoiceOa.vue') },
             { path: 'ops', name: 'settings-ops', component: () => import('@/views/settings/Ops.vue'), meta: { perms: ['sys.ops', 'sys.data'] } },
+            { path: 'feedback', name: 'settings-feedback', component: () => import('@/views/settings/Feedback.vue') },
             { path: 'data', name: 'settings-data', component: () => import('@/views/settings/Data.vue') },
             { path: 'release-notes', name: 'settings-release-notes', component: () => import('@/components/settings/ReleaseHistory.vue') },
           ],

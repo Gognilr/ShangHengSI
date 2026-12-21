@@ -2,12 +2,13 @@
 import { computed, provide, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { ArrowUpCircle, BookOpen, ClockFading, FileSearch, FileStack, GitCompareArrows, House, Info, KeyRound, Languages, LogOut, Mic, Moon, Palette, PanelLeftClose, Plus, ReceiptText, Search, Settings, Sun } from '@lucide/vue'
+import { ArrowUpCircle, BookOpen, ClockFading, FileSearch, FileStack, GitCompareArrows, House, Info, KeyRound, Languages, LogOut, MessageSquarePlus, Mic, Moon, Palette, PanelLeftClose, Plus, ReceiptText, Search, Settings, Sun } from '@lucide/vue'
 import AboutDialog from '@/components/AboutDialog.vue'
 import AlertList from '@/components/AlertList.vue'
 import AppearanceDialog from '@/components/AppearanceDialog.vue'
 import ChangePasswordDialog from '@/components/ChangePasswordDialog.vue'
 import DesktopUpdateNotice from '@/components/DesktopUpdateNotice.vue'
+import FeedbackDialog from '@/components/FeedbackDialog.vue'
 import GlobalSearch from '@/components/GlobalSearch.vue'
 import LoginNotice from '@/components/LoginNotice.vue'
 import AdminAnnouncement from '@/components/AdminAnnouncement.vue'
@@ -19,6 +20,7 @@ import SiLogo from '@/components/brand/SiLogo.vue'
 import { usePendingStore } from '@/stores/pending'
 import type { Waiting } from '@/api/assistant'
 import { authApi } from '@/api/auth'
+import { hasUnreadFeedbackReply, openFeedbackCount } from '@/api/feedback'
 import { ApiError } from '@/api/http'
 import { useAppearanceStore } from '@/stores/appearance'
 import { useAuthStore } from '@/stores/auth'
@@ -40,6 +42,7 @@ const router = useRouter()
 const appearanceOpen = ref(false)
 const pwdOpen = ref(false)
 const aboutOpen = ref(false)
+const feedbackOpen = ref(false)
 const updateNoticeRef = ref<InstanceType<typeof DesktopUpdateNotice> | null>(null)
 const hasDesktopUpdate = computed(() => Boolean(updateNoticeRef.value?.hasNewVersion))
 
@@ -126,7 +129,16 @@ watch(() => route.path, () => pending.refresh())
 onBeforeUnmount(() => pending.clear())
 // 近期会话与在线心跳：每分钟与切回本页时同步一次；心跳失败静默忽略，不影响主业务
 function sendHeartbeat() {
-  if (!document.hidden && auth.user) void authApi.heartbeat().catch(() => {})
+  if (!document.hidden && auth.user) {
+    void authApi.heartbeat()
+      .then((res) => {
+        hasUnreadFeedbackReply.value = Boolean(res?.has_unread_feedback_reply)
+        if (typeof res?.open_feedback_count === 'number') {
+          openFeedbackCount.value = res.open_feedback_count
+        }
+      })
+      .catch(() => {})
+  }
 }
 function syncSessions() { if (!document.hidden && auth.can('use.assistant', 'use.review')) void sessions.refresh() }
 function onVisible() { if (!document.hidden) { sendHeartbeat(); syncSessions(); pending.refresh() } }
@@ -161,6 +173,8 @@ async function createSession() {
 // 换了登录用户后重新取近期会话（须改密的会话停在登录卡第二步，进不了主框架，见路由守卫）
 watch(() => auth.user?.id, id => {
   sessions.clear()
+  hasUnreadFeedbackReply.value = false
+  openFeedbackCount.value = 0
   if (id && auth.can('use.assistant', 'use.review')) void sessions.refresh()
 }, { immediate: true })
 
@@ -253,6 +267,12 @@ async function onCommand(cmd: string) {
             <button type="button" class="menu-item" @click="onCommand('logout')"><LogOut :size="16" :stroke-width="1.75" />退出</button>
           </div>
         </el-popover>
+        <el-tooltip content="反馈问题或建议" placement="top">
+          <button type="button" class="toggle feedback-btn" :aria-label="hasUnreadFeedbackReply ? '反馈（有新回复）' : '反馈'" @click="feedbackOpen = true">
+            <MessageSquarePlus :size="18" :stroke-width="1.75" />
+            <i v-if="hasUnreadFeedbackReply" class="fb-dot" aria-hidden="true" />
+          </button>
+        </el-tooltip>
         <el-tooltip :content="`切换到${shellNext}`" placement="top">
           <button type="button" class="toggle" :aria-label="`切换到${shellNext}主题`" @click="toggleShell">
             <Sun v-if="appearance.shell === 'night'" :size="18" :stroke-width="1.75" /><Moon v-else :size="18" :stroke-width="1.75" />
@@ -278,6 +298,7 @@ async function onCommand(cmd: string) {
     <AppearanceDialog v-model="appearanceOpen" />
     <ChangePasswordDialog v-model="pwdOpen" />
     <AboutDialog v-model="aboutOpen" />
+    <FeedbackDialog v-model="feedbackOpen" />
   </div>
 </template>
 
@@ -372,6 +393,8 @@ html[data-fx="full"] .item:hover .icon { transform: scale(1.08); }
 .who span { font: var(--si-font-meta); color: var(--si-ink-3); }
 .toggle { flex: none; display: grid; place-items: center; width: 34px; height: 34px; padding: 0; border: 0; border-radius: var(--si-radius-control); background: transparent; color: var(--si-ink-3); cursor: pointer; transition: background-color var(--si-d2) var(--si-ease-out), color var(--si-d2) var(--si-ease-out); }
 .toggle:hover { background: var(--si-hover-bg); color: var(--si-ink-1); }
+.feedback-btn { position: relative; }
+.fb-dot { position: absolute; top: 5px; right: 5px; width: 7px; height: 7px; border-radius: 50%; background: var(--si-danger); border: 1.5px solid var(--si-bg-side); }
 
 /* 收起为 68px 窄栏：只留图标，文字由悬停提示与 aria-label 提供 */
 .collapsed .label { display: none; }

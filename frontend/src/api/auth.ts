@@ -32,6 +32,7 @@ export interface LoginNotice { ip: string | null; at: string | null }
 export interface HeartbeatResult {
   ok: boolean
   has_unread_feedback_reply: boolean
+  open_feedback_count?: number
 }
 
 /** 管理员提醒（SPEC 6.7）：code 为 BACKUP_FAILED / BACKUP_SPACE_LOW / CALL_CAP_NEAR，界面只显示 message。 */

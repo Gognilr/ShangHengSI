@@ -107,6 +107,7 @@ class NoticeOut(BaseModel):
 class HeartbeatOut(BaseModel):
     ok: bool = True
     has_unread_feedback_reply: bool = False
+    open_feedback_count: Optional[int] = None
 
 
 class LoginOut(BaseModel):

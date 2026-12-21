@@ -464,7 +464,7 @@ def end_other_sessions(request: Request, ctx: AuthContext = Depends(auth_context
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.post("/heartbeat", response_model=HeartbeatOut)
+@router.post("/heartbeat", response_model=HeartbeatOut, response_model_exclude_none=True)
 def heartbeat(request: Request, db: DbSession = Depends(get_db)) -> HeartbeatOut:
     """页面可见时的在线心跳；严格只更新 last_heartbeat_at，绝不顺延 last_seen_at 或 expires_at。"""
     ctx = load_session(db, request.cookies.get(SESSION_COOKIE), touch=False)
@@ -476,7 +476,16 @@ def heartbeat(request: Request, db: DbSession = Depends(get_db)) -> HeartbeatOut
         .values(last_heartbeat_at=utcnow())
     )
     db.commit()
-    return HeartbeatOut(ok=True, has_unread_feedback_reply=False)
+    from app.feedback.router import has_unread_feedback_reply, open_feedback_count
+
+    unread = has_unread_feedback_reply(db, ctx.user.id)
+    perms = user_permissions(db, ctx.user.id)
+    pending_count = open_feedback_count(db) if "sys.ops" in perms else None
+    return HeartbeatOut(
+        ok=True,
+        has_unread_feedback_reply=unread,
+        open_feedback_count=pending_count,
+    )
 
 
 @router.get("/notice", response_model=NoticeOut)

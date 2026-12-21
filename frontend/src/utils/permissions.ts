@@ -23,6 +23,7 @@ export const SETTING_TABS: { name: string; label: string; search?: string; perms
   { name: 'data', label: '数据', perms: ['sys.data', 'sys.audit'] },
   { name: 'invoice-oa', label: '发票与 OA', search: '发票与 OA（只读连接、报销模板、分步诊断）', perms: ['sys.invoice_oa'] },
   { name: 'ops', label: '系统运维', search: '系统运维（公司服务器、服务状态、模型校验、缓存清理）', perms: ['sys.ops', 'sys.data'] },
+  { name: 'feedback', label: '用户反馈', search: '用户反馈（BUG 反馈、功能需求、截图查看）', perms: ['sys.ops'] },
   { name: 'release-notes', label: '版本更新', search: '版本更新（更新记录、当前服务器版本）', perms: [] },
 ]
 

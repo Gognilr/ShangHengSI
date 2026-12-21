@@ -4,15 +4,16 @@ import { settingSectionsKey, type SettingAnchor } from '@/utils/settingSections'
 import { useFx } from '@/utils/motion'
 import { useRoute } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
-import { Activity, ClockFading, Cpu, Database, EyeOff, FileStack, LibraryBig, List, ListChecks, ReceiptText, Scale, ShieldCheck, Tags, UserRound, Users } from '@lucide/vue'
+import { Activity, ClockFading, Cpu, Database, EyeOff, FileStack, LibraryBig, List, ListChecks, MessageSquareWarning, ReceiptText, Scale, ShieldCheck, Tags, UserRound, Users } from '@lucide/vue'
+import { openFeedbackCount } from '@/api/feedback'
 import { SETTING_TABS } from '@/utils/permissions'
 
 // 设置页导航与路由一一对应，分页按权限点显示，路由守卫再校验（V31-U5F-07）。
 const auth = useAuthStore()
-const ICONS = { personal: UserRound, users: Users, roles: ShieldCheck, model: Cpu, requirements: ListChecks, laws: Scale, templates: FileStack, knowledge: LibraryBig, 'bid-categories': Tags, redaction: EyeOff, data: Database, 'invoice-oa': ReceiptText, ops: Activity } as Record<string, typeof List>
+const ICONS = { personal: UserRound, users: Users, roles: ShieldCheck, model: Cpu, requirements: ListChecks, laws: Scale, templates: FileStack, knowledge: LibraryBig, 'bid-categories': Tags, redaction: EyeOff, data: Database, 'invoice-oa': ReceiptText, ops: Activity, feedback: MessageSquareWarning } as Record<string, typeof List>
 const tabs = computed(() => SETTING_TABS.filter(t => auth.can(...t.perms)).map(t => ({ ...t, icon: ICONS[t.name] ?? List })))
 // 导航分两组：个人、管理（澄明 8.9）；没有可见项的组不显示
-const GROUPS = [{ label: '个人', names: ['personal'] }, { label: '管理', names: ['users', 'roles', 'model', 'requirements', 'laws', 'templates', 'knowledge', 'bid-categories', 'redaction', 'data', 'invoice-oa', 'ops'] }]
+const GROUPS = [{ label: '个人', names: ['personal'] }, { label: '管理', names: ['users', 'roles', 'model', 'requirements', 'laws', 'templates', 'knowledge', 'bid-categories', 'redaction', 'data', 'invoice-oa', 'ops', 'feedback'] }]
 const release = computed(() => tabs.value.find(t => t.name === 'release-notes'))
 const groups = computed(() => GROUPS.map(g => ({ label: g.label, items: g.names.flatMap(n => tabs.value.filter(t => t.name === n)) })).filter(g => g.items.length))
 
@@ -58,6 +59,7 @@ const activeTab = computed(() => {
           <p class="nav-group">{{ g.label }}</p>
           <router-link v-for="t in g.items" :key="t.name" :to="`/settings/${t.name}`" class="nav-item" :class="{ selected: activeTab === t.name }" :aria-current="activeTab === t.name ? 'page' : undefined">
             <component :is="t.icon" :size="16" :stroke-width="1.75" /><span>{{ t.label }}</span>
+            <span v-if="t.name === 'feedback' && openFeedbackCount > 0" class="nav-badge num">{{ openFeedbackCount > 99 ? '99+' : openFeedbackCount }}</span>
           </router-link>
         </template>
         <router-link v-if="release" :to="`/settings/${release.name}`" class="nav-item release-tab"
@@ -90,6 +92,7 @@ const activeTab = computed(() => {
 .nav-item:hover { background: var(--si-hover-bg); color: var(--si-ink-1); }
 .nav-item.selected { background: var(--si-blue-tint); color: var(--si-blue-ink); font-weight: 600; }
 .nav-item.selected svg { color: var(--si-brand-2); }
+.nav-badge { margin-left: auto; min-width: 20px; height: 18px; padding: 0 6px; box-sizing: border-box; border-radius: var(--si-radius-badge); background: var(--si-warn-soft); color: var(--si-warn-ink); font: var(--si-font-badge); font-weight: 600; line-height: 18px; text-align: center; font-variant-numeric: tabular-nums; }
 .nav-item:focus-visible { outline-offset: -2px; }
 .settings-content { min-width: 0; overflow-y: auto; padding: 2px 4px 8px 2px; }
 .settings-body { padding: 0; }

@@ -282,6 +282,51 @@ class AdminAnnouncementImage(Base):
     expires_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, nullable=False, index=True)
 
 
+# ---- 用户快捷 BUG / 功能需求反馈（V3261213-03） ----
+FEEDBACK_CATEGORIES = ["bug", "feature"]
+FEEDBACK_STATUSES = ["open", "in_progress", "resolved", "wontfix"]
+
+
+class UserFeedback(Base):
+    __tablename__ = "user_feedbacks"
+    __table_args__ = (
+        enum_check("category", FEEDBACK_CATEGORIES),
+        enum_check("status", FEEDBACK_STATUSES),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=False, index=True)
+    category: Mapped[str] = mapped_column(String(16), nullable=False)
+    title: Mapped[str] = mapped_column(String(100), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="open", default="open", index=True)
+    context_json: Mapped[Optional[dict]] = mapped_column(JSONB(none_as_null=True))
+    admin_reply: Mapped[Optional[str]] = mapped_column(Text)
+    admin_note: Mapped[Optional[str]] = mapped_column(Text)
+    handled_by: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("users.id"))
+    replied_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
+    user_read_reply_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
+    created_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, nullable=False, default=utcnow, index=True)
+    updated_at: Mapped[datetime] = _ts_updated()
+
+
+class UserFeedbackImage(Base):
+    __tablename__ = "user_feedback_images"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    feedback_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("user_feedbacks.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    sort_order: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=0)
+    content_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    width: Mapped[int] = mapped_column(Integer, nullable=False)
+    height: Mapped[int] = mapped_column(Integer, nullable=False)
+    storage_path: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = _ts_now()
+    expires_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, nullable=False, index=True)
+
+
 # ---- 角色与权限点（V31-U5F-07）：权限点固定在 app/security/permissions.py ----
 class Role(Base):
     __tablename__ = "roles"

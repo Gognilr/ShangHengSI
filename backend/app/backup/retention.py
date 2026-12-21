@@ -31,6 +31,7 @@ from app.db.models import (
     Task,
     TaskClauseVector,
     TaskFile,
+    UserFeedbackImage,
 )
 from app.files import image_store
 from app.tasks import storage
@@ -284,7 +285,7 @@ def cleanup_expired_ops_images(db: Session, now: datetime | None = None, *, limi
     remaining = limit
     removed = 0
     # 后续任务（如 V3261213-03 UserFeedbackImage）只需在此列表追加对应模型即可复用。
-    for model in (AdminAnnouncementImage,):
+    for model in (AdminAnnouncementImage, UserFeedbackImage):
         if remaining <= 0:
             break
         rows = list(
