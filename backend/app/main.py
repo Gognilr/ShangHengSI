@@ -14,6 +14,7 @@ from app.admin.bid_categories import router as admin_bid_categories_router
 from app.admin.data import router as admin_data_router
 from app.admin.redaction import router as admin_redaction_router
 from app.admin.requirements import router as admin_requirements_router
+from app.admin.usage import router as admin_usage_router
 from app.admin.users import router as admin_users_router
 from app.auth.router import client_router, router as auth_router
 from app.assistant.router import router as assistant_router
@@ -72,6 +73,7 @@ def build_api_router() -> APIRouter:
     router.include_router(export_router)
     router.include_router(chat_router)
     router.include_router(admin_users_router)
+    router.include_router(admin_usage_router)
     router.include_router(admin_model_router)
     router.include_router(models_router)
     router.include_router(admin_requirements_router)

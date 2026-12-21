@@ -20,6 +20,7 @@ export const SETTING_TABS: { name: string; label: string; search?: string; perms
   { name: 'knowledge', label: '知识库', perms: ['use.kb', 'content.kb'] },
   { name: 'bid-categories', label: '标书分类', perms: ['content.bid_categories'] },
   { name: 'redaction', label: '脱敏', perms: ['redaction.names', 'redaction.words', 'redaction.parties', 'content.terms'] },
+  { name: 'usage', label: '使用统计', search: '使用统计（任务量、Token、费用、图表排行）', perms: ['sys.data', 'sys.audit'] },
   { name: 'data', label: '数据', perms: ['sys.data', 'sys.audit'] },
   { name: 'invoice-oa', label: '发票与 OA', search: '发票与 OA（只读连接、报销模板、分步诊断）', perms: ['sys.invoice_oa'] },
   { name: 'ops', label: '系统运维', search: '系统运维（公司服务器、服务状态、模型校验、缓存清理）', perms: ['sys.ops', 'sys.data'] },
