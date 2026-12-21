@@ -176,6 +176,44 @@ impl Queue {
         Ok(q)
     }
 
+    pub fn has_manifest(app_data: &Path, instance: &str, owner: &str) -> bool {
+        if instance.is_empty() || owner.is_empty() { return false; }
+        let scope = id(&["invoice-folder", instance, owner]);
+        app_data.join("invoice-folder-v1").join(scope).join("queue.dpapi").is_file()
+    }
+
+    /// 升级迁移：从同一账号/服务器实例的旧命名空间平滑迁移绑定与待提交密文，不丢配置与未提交票据。
+    pub fn migrate_from(app_data: &Path, old_instance: &str, new_instance: &str, owner: &str) -> Result<Self, String> {
+        if old_instance == new_instance {
+            return Self::open(app_data, new_instance, owner);
+        }
+        let old = Self::open(app_data, old_instance, owner)?;
+        let mut target = Self::open(app_data, new_instance, owner)?;
+        if target.state.root.is_some() || !target.state.pending.is_empty() {
+            return Ok(target);
+        }
+        let mut next = old.state.clone();
+        let mut blobs = Vec::with_capacity(next.pending.len());
+        for p in &mut next.pending {
+            let clear = old.bytes(p)?;
+            let new_blob = id(&[&target.scope, &p.instance_id, &p.file_sha256, &p.directory_digest]);
+            p.blob = new_blob.clone();
+            blobs.push((new_blob, clear));
+        }
+        let result = (|| {
+            for (blob, clear) in blobs {
+                let cipher = seal(&tag(&target.scope, &blob), &clear)?;
+                atomic_cipher(&target.blob_path(&blob)?, &cipher)?;
+            }
+            target.persist(next)
+        })();
+        if result.is_err() {
+            let _ = target.gc();
+            return Err(result.unwrap_err());
+        }
+        Ok(target)
+    }
+
     pub fn state(&self) -> &QueueState { &self.state }
 
 
@@ -535,5 +573,32 @@ mod tests {
         assert!(remembered_owner(app, "mock-b", "fake-token").unwrap().is_none());
         a.discard_unbound_baseline().unwrap();
         assert!(a.state.root.is_none() && a.state.pending.is_empty());
+    }
+
+    #[test]
+    fn migrate_from_preserves_binding_and_pending_blobs_across_namespace_change() {
+        let sandbox = Sandbox::new();
+        let app = &sandbox.0;
+        let mut old_q = Queue::open(app, "legacy-origin-with-ca", "owner-a").unwrap();
+        let bound_root = app.join("synthetic-folder");
+        old_q.bind(bound_root.clone(), true).unwrap();
+        let item = sample();
+        old_q.commit_scan(WatchIndex::default(), std::slice::from_ref(&item), 42).unwrap();
+        old_q.finish_baseline_scan().unwrap();
+        old_q.confirm_baseline("binding-gen-1".into()).unwrap();
+        drop(old_q);
+
+        assert!(Queue::has_manifest(app, "legacy-origin-with-ca", "owner-a"));
+        assert!(!Queue::has_manifest(app, "stable-origin-only", "owner-a"));
+
+        let migrated = Queue::migrate_from(app, "legacy-origin-with-ca", "stable-origin-only", "owner-a").unwrap();
+        assert_eq!(migrated.state().root.as_ref(), Some(&bound_root));
+        assert_eq!(migrated.state().binding_id.as_deref(), Some("binding-gen-1"));
+        assert_eq!(migrated.state().pending.len(), 1);
+        assert_eq!(migrated.bytes(&migrated.state().pending[0]).unwrap(), item.data);
+
+        let reopened = Queue::open(app, "stable-origin-only", "owner-a").unwrap();
+        assert_eq!(reopened.state().root.as_ref(), Some(&bound_root));
+        assert_eq!(reopened.state().pending.len(), 1);
     }
 }

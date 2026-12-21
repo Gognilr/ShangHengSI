@@ -161,7 +161,7 @@ def register(router, read_files, slots):
             manifest = manifest.model_copy(update={"files": metas})
             return await run_in_threadpool(service.ingest_local, db, ctx.user, manifest, files,
                                            allow_baseline=True, observed_not_before=min(ctx.device_session.created_at, row.expires_at - timedelta(days=30)),
-                                           binding_key=str(row.id))
+                                           binding_key=str(row.id), current_root_digest=row.root_digest)
         finally:
             files.clear()
             slots.release()

@@ -232,7 +232,8 @@ def test_sync_empty_ref_zip_extraction_and_attachment_closure(actor, monkeypatch
         ("a_copy.xml", _xml(num1, "100.00", day)),  # 同票自动去重
         ("b.xml", _xml(num2, "200.00", day)),
     ])
-    bad_docx = b"not-an-invoice-word-doc"
+    ignored_docx = b"not-an-invoice-word-doc"
+    bad_bin = b"unknown-binary-attachment"
     fake = _FakeOA(
         flows={
             "9001": {"detail": _detail("BX-EMPTY", day, None), "attachments": []},
@@ -240,11 +241,12 @@ def test_sync_empty_ref_zip_extraction_and_attachment_closure(actor, monkeypatch
                 "detail": _detail("BX-ZIP", day, "77"),
                 "attachments": [
                     {"subReference": "77", "fileUrl": "501", "filename": "合并/发票包\n.zip", "extension": "zip", "size": len(good_zip)},
-                    {"subReference": "77", "fileUrl": "502", "filename": "行程单.docx", "extension": "docx", "size": len(bad_docx)},
+                    {"subReference": "77", "fileUrl": "502", "filename": "行程单.docx", "extension": "docx", "size": len(ignored_docx)},
+                    {"subReference": "77", "fileUrl": "503", "filename": "未知附件.bin", "extension": "bin", "size": len(bad_bin)},
                 ],
             },
         },
-        files={"501": good_zip, "502": bad_docx},
+        files={"501": good_zip, "502": ignored_docx, "503": bad_bin},
     )
 
     with db_sessionmaker.begin() as db:
@@ -264,12 +266,12 @@ def test_sync_empty_ref_zip_extraction_and_attachment_closure(actor, monkeypatch
         res = sync.run_template(db, tid, now=datetime.now(UTC), client_factory=fake.factory, kind="history")
         assert res["status"] == "partial" and res["code"] == "attachment_review_required"
 
-    # 空附件报销单与 ZIP 内的 2 张去重发票均已入库；docx 记为待核对附件并保留净化文件名
+    # 空附件报销单与 ZIP 内的 2 张去重发票均已入库；docx 自动忽略不阻塞；未知二进制格式记为待核对附件并保留净化文件名
     att_resp = admin.get(f"/api/v1/admin/invoice-oa/sync/{tid}/attachments").json()
     assert att_resp["total"] == 1
     bad_item = att_resp["items"][0]
     assert bad_item["order_number"] == "BX-ZIP"
-    assert bad_item["file_name"] == "行程单.docx"
+    assert bad_item["file_name"] == "未知附件.bin"
     assert bad_item["reason_code"] == "UNSUPPORTED_FORMAT"
 
     with db_sessionmaker() as db:

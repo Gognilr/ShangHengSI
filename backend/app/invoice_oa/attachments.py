@@ -15,8 +15,8 @@ from app.security import crypto
 from app.security.errors import AppError
 
 _TERMINAL = {"recognized", "ignored", "manual_ignored", "unrecognized", "partial"}
-# 纯表格/纯文本汇总类附件绝不可能是合规电子发票，自动忽略不阻塞同步覆盖。
-_AUTO_IGNORE_EXTS = frozenset({"xls", "xlsx", "csv", "et", "txt"})
+# 常见办公/表格/纯文本汇总类附件绝不可能是合规电子发票，自动忽略不阻塞同步覆盖。
+_AUTO_IGNORE_EXTS = archives.IGNORED_OFFICE_EXTS
 
 
 def image_extension(extension, data=None):
@@ -116,6 +116,8 @@ def _recognize_archive(db, archive_ext: str, data: bytes, allow_ocr: bool) -> tu
         members = archives.expand_oa_archive(data, archive_ext)
     except AppError:
         return None, "ARCHIVE_INVALID"
+    if not members:
+        return recognize.FileResult(failures=[(None, recognize.MSG_NON_INVOICE)]), None
     combined_invoices = []
     combined_failures = []
     budget = service.MAX_OCR_PAGES

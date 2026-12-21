@@ -25,15 +25,21 @@ impl Scope {
     }
 }
 fn digest(b:impl AsRef<[u8]>)->String {hex::encode(Sha256::digest(b))}
-fn profile(c:&EffectiveConfig)->String{digest(format!("{}|{}",c.origin,c.cert_sha256))}
+fn stable_profile(c:&EffectiveConfig)->String{digest(&c.origin)}
+fn legacy_profile(c:&EffectiveConfig)->String{digest(format!("{}|{}",c.origin,c.cert_sha256))}
+fn legacy_empty_ca_profile(c:&EffectiveConfig)->String{digest(format!("{}|",c.origin))}
+fn display_root_path(p:&std::path::Path)->String {
+    let raw = p.to_string_lossy();
+    raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned()
+}
 fn now()->i64 {SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64}
 fn stamp(t:i64)->Result<String,String>{
     time::OffsetDateTime::from_unix_timestamp(t).ok().and_then(|v|v.format(&time::format_description::well_known::Rfc3339).ok()).ok_or_else(||"观察时间无效".into())
 }
 #[derive(Clone, Serialize)]
-pub struct Status {pub bound:bool,pub paused:bool,pub recursive:bool,pub pending:usize,pub state:String}
+pub struct Status {pub bound:bool,pub paused:bool,pub recursive:bool,pub pending:usize,pub state:String,pub root_path:Option<String>}
 impl Status {
-    fn empty(state:&str)->Self { Self{bound:false,paused:true,recursive:true,pending:0,state:state.into()} }
+    fn empty(state:&str)->Self { Self{bound:false,paused:true,recursive:true,pending:0,state:state.into(),root_path:None} }
 }
 const RECONCILE: Duration = Duration::from_secs(300);
 const FALLBACK: Duration = Duration::from_secs(30);
@@ -97,11 +103,21 @@ fn auth(app:&AppHandle,g:&mut Inner,interactive:bool)->Result<Auth,String>{
     let state=app.state::<AppState>();
     let cfg=state.effective.read().ok().and_then(|x|x.clone()).ok_or("尚未连接公司服务器")?;
     let token=cred::load_device_token(&cfg.origin)?.ok_or_else(||{*g=Inner::default();"请先绑定设备登录".to_owned()})?;
-    let key=profile(&cfg);
+    let key=stable_profile(&cfg);
+    let legacy_keys=[legacy_profile(&cfg), legacy_empty_ca_profile(&cfg)];
     let active_key=digest(format!("{key}|{token}"));
     if g.active.as_ref().is_some_and(|(k,_,_)|k!=&active_key){*g=Inner::default();}
     let cached=if let Some((_,s,_))=&g.active { Some(s.clone()) } else {
-        queue::remembered_owner(&state.local_data_dir,&key,&token).map_err(|e|{g.queue_failed=true;e})?.as_deref().and_then(Scope::unpack)
+        let mut found=queue::remembered_owner(&state.local_data_dir,&key,&token).map_err(|e|{g.queue_failed=true;e})?;
+        if found.is_none() {
+            for lk in &legacy_keys {
+                if let Ok(Some(v))=queue::remembered_owner(&state.local_data_dir,lk,&token) {
+                    found=Some(v);
+                    break;
+                }
+            }
+        }
+        found.as_deref().and_then(Scope::unpack)
     };
     // 未启用目录监听的安装不因驻托盘发送网络探活。
     if !interactive && cached.is_none(){return Err("尚未启用发票夹".into())}
@@ -133,7 +149,17 @@ fn auth(app:&AppHandle,g:&mut Inner,interactive:bool)->Result<Auth,String>{
     };
     if g.active.is_none(){
         let ns=digest(format!("{key}|{}",scope.server_instance_id));
-        let q=Queue::open(&state.local_data_dir,&ns,&scope.owner_id).map_err(|e|{g.queue_failed=true;e})?;
+        let q=if queue::Queue::has_manifest(&state.local_data_dir,&ns,&scope.owner_id) {
+            Queue::open(&state.local_data_dir,&ns,&scope.owner_id)
+        } else {
+            let legacy_ns=legacy_keys.iter()
+                .map(|lk| digest(format!("{lk}|{}",scope.server_instance_id)))
+                .find(|cand| queue::Queue::has_manifest(&state.local_data_dir,cand,&scope.owner_id));
+            match legacy_ns {
+                Some(old_ns)=>Queue::migrate_from(&state.local_data_dir,&old_ns,&ns,&scope.owner_id),
+                None=>Queue::open(&state.local_data_dir,&ns,&scope.owner_id),
+            }
+        }.map_err(|e|{g.queue_failed=true;e})?;
         g.active=Some((active_key,scope.clone(),q));g.queue_failed=false;
     }
     g.checked=Some((Instant::now(),online));
@@ -149,6 +175,7 @@ fn status(g:&Inner,online:bool)->Status{
     let Some((_,_,q))=&g.active else{return Status::empty("unbound")};
     let s=q.state();
     Status{bound:s.root.is_some(),paused:!s.enabled,recursive:s.recursive,pending:s.pending.len(),
+        root_path:s.root.as_deref().map(display_root_path),
         state:if s.root.is_none(){"unbound"}else if !s.enabled{"paused"}else if !online{"offline"}else if !g.last.is_empty(){&g.last}else if !s.baseline_bound{"baseline"}else{"watching"}.into()}
 }
 fn authorized(app:&AppHandle,window:&WebviewWindow,owner:&str,need_online:bool,g:&mut Inner)->Result<Auth,String>{
@@ -215,13 +242,28 @@ pub async fn desktop_invoice_bind(app:AppHandle,window:WebviewWindow,owner_id:St
             let app_dir=app.state::<AppState>().local_data_dir.canonicalize().map_err(|_|"无法验证应用数据目录")?;
             if root.starts_with(&app_dir)||app_dir.starts_with(&root){return Err("不可选择应用数据目录或其上级目录".into())}
             let q=&mut g.active.as_mut().ok_or("设备未绑定")?.2;
-            if q.state().root.as_ref().is_some_and(|p|p!=&root) && !q.state().baseline_bound
+            let switching_bound=q.state().root.as_ref().is_some_and(|p|p!=&root);
+            if switching_bound && !q.state().baseline_bound
                 && !q.state().pending.is_empty() && q.state().pending.iter().all(|x|x.baseline) {
                 use tauri_plugin_dialog::MessageDialogButtons;
                 let accepted=app.dialog().message("原目录尚未提交首次历史快照。更换目录将放弃这次未提交的初始快照，不会删除任何原文件。")
                     .title("更换初始发票夹").buttons(MessageDialogButtons::OkCancelCustom("更换目录".into(),"保留原目录".into())).blocking_show();
                 if !accepted{return Ok(status(&g,true))}
                 q.discard_unbound_baseline()?;
+            } else if switching_bound {
+                if !q.state().pending.is_empty() {
+                    return Err("原发票夹还有待提交文件，请先恢复连接并完成提交，再更换目录".into());
+                }
+                use tauri_plugin_dialog::MessageDialogButtons;
+                let old_display=q.state().root.as_deref().map(display_root_path).unwrap_or_default();
+                let new_display=display_root_path(&root);
+                let rec_text=if recursive { "包含多级子文件夹" } else { "仅监听当前目录" };
+                let msg=format!(
+                    "原目录：{old_display}\n新目录：{new_display}（{rec_text}）\n\n变更说明：\n1. 不会删除原目录中的任何本地文件；\n2. 原目录已收录的发票与风险记录会完整保留（可在「本人历史」查看）；\n3. 确认后将停止监听原目录，改为自动监听新目录。"
+                );
+                let accepted=app.dialog().message(msg)
+                    .title("确认变更收票目录").buttons(MessageDialogButtons::OkCancelCustom("确认变更".into(),"取消".into())).blocking_show();
+                if !accepted{return Ok(status(&g,true))}
             }
             if q.state().binding_device_id.as_deref().is_some_and(|d|d!=a.scope.device_id){
                 use tauri_plugin_dialog::MessageDialogButtons;

@@ -127,7 +127,17 @@ def _zip(members):
 def test_bounded_zip_keeps_distinct_sources_partial_files_and_originals_private(actor, templates, db_sessionmaker, files_dir):
     web = actor("zip_clerk", "use.invoice_folder")
     shared = _xml()
-    entries = [("a/invoice.xml", shared), ("b/invoice.xml", shared), ("other.txt", b"fiction")]
+    # 含 PK\x03\x04 头的 .docx/.xlsx 与 .txt 等办公文档应静默排除，不触发整包拒收或识别异常；损坏的发票仍报 pending。
+    fake_docx = _zip([("word/document.xml", b"<w:document/>")])
+    fake_xlsx = _zip([("xl/workbook.xml", b"<workbook/>")])
+    entries = [
+        ("a/invoice.xml", shared),
+        ("b/invoice.xml", shared),
+        ("broken.xml", b"<broken-not-invoice/>"),
+        ("notes.docx", fake_docx),
+        ("summary.xlsx", fake_xlsx),
+        ("other.txt", b"fiction"),
+    ]
     packet = [("case.zip", _zip(entries))]
     reply = _post(web, packet)
     rows = _items(reply)
@@ -135,8 +145,13 @@ def test_bounded_zip_keeps_distinct_sources_partial_files_and_originals_private(
     assert len({r["source_id"] for r in rows}) == 3
     assert "local_duplicate" in _events(rows) and any(r["status"] == "pending" for r in rows)
     assert reply.json()["files"][0]["parse_complete"] is False
-    assert "invoice.xml" not in reply.text and "other.txt" not in reply.text
+    assert "invoice.xml" not in reply.text and "notes.docx" not in reply.text
     assert not any(r["new_event_ids"] for r in _items(_post(web, packet)))
+    # 纯办公文档压缩包直接返回 clear 供桌面端确认，不产生识别异常入库。
+    office_only = _post(web, [("office.zip", _zip([("说明.docx", fake_docx), ("明细.xlsx", fake_xlsx)]))])
+    assert office_only.is_success, office_only.text
+    office_rows = _items(office_only)
+    assert len(office_rows) == 1 and office_rows[0]["status"] == "clear" and office_rows[0]["reason"] == "IGNORED_NON_INVOICE"
     for members in ([("outer.zip", _zip([("invoice.xml", shared)]))],
                     [(f"t{i}.txt", b"x") for i in range(101)]):
         invalid = _post(web, [("safe.xml", shared), ("unsupported.zip", _zip(members))])
@@ -144,3 +159,30 @@ def test_bounded_zip_keeps_distinct_sources_partial_files_and_originals_private(
     with db_sessionmaker() as db:
         assert db.scalar(select(func.count()).select_from(InvoiceSource)) == 3
     assert not any(path.is_file() for path in files_dir.rglob("*"))
+
+
+def test_folder_change_exempts_migrated_same_file_from_local_duplicate_only(api, actor, templates):
+    web = actor("migrate_clerk", "use.invoice_folder")
+    auth, did = _credentials(api, web)
+    root_a, root_b = "fixture/dir-a", "fixture/dir-b"
+    data = _xml()
+    files_a = [("inv.xml", data)]
+    m_a = _manifest(files_a, device_id=did, folder=root_a)
+    first = _register(api, auth, [_entry(m_a)], root=root_a.encode())
+    assert first.is_success, first.text
+    h_a = {**auth, "X-Invoice-Binding": first.json()["binding_id"]}
+    row_a, = _items(_upload(api, h_a, files_a, m_a))
+    assert row_a["status"] == "clear" and not row_a["new_event_ids"]
+
+    # 变更目录到 B 后，搬家过来的同内容原件不误报 local_duplicate。
+    second = _register(api, auth, [], root=root_b.encode(), previous_binding_id=first.json()["binding_id"])
+    assert second.is_success, second.text
+    h_b = {**auth, "X-Invoice-Binding": second.json()["binding_id"]}
+    m_b1 = _manifest([("moved.xml", data)], device_id=did, folder=root_b)
+    row_b1, = _items(_upload(api, h_b, [("moved.xml", data)], m_b1))
+    assert "local_duplicate" not in _events([row_b1])
+
+    # 在当前目录 B 内再次复制同一张发票，仍正常触发 local_duplicate。
+    m_b2 = _manifest([("dup-in-b.xml", data)], device_id=did, folder=root_b)
+    row_b2, = _items(_upload(api, h_b, [("dup-in-b.xml", data)], m_b2))
+    assert "local_duplicate" in _events([row_b2])

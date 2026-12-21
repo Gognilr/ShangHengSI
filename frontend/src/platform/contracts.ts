@@ -149,9 +149,9 @@ export interface PlatformLifecycle {
   reportRoute(route: string): void
 }
 
-/** The filesystem path, original bytes and device credentials never enter the WebView. */
+/** 目录路径仅用于本机页面展示，绝不上传至公司服务器；原件字节与设备凭据永不进入 WebView。 */
 export interface InvoiceWatchState {
-  bound: boolean; paused: boolean; recursive: boolean; pending: number; state: string
+  bound: boolean; paused: boolean; recursive: boolean; pending: number; state: string; root_path?: string | null
 }
 export interface PlatformInvoiceFolder {
   ledger(ownerId: string, offset: number): Promise<import('@/api/invoiceFolder').LedgerPage | null>

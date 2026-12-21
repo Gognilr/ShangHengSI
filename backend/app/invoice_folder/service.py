@@ -122,6 +122,7 @@ class _Observation:
     attachment: InvoiceOAAttachment | None = None
     received_at: datetime | None = None
     binding_key: str | None = None
+    current_root_digest: str | None = None
     receipt_key: str | None = None
     receipt_count: int = 0
     file_ext: str | None = None
@@ -360,9 +361,24 @@ def _analyze(db, identity, source, obs, fresh, covered):
         events = _source_events(db, source)
         status, reason = _current_status(db, source, covered, events)
         return status, reason, events, []
+    def _is_migrated_same_file(s: InvoiceSource) -> bool:
+        # 方案 B：同一账号在同一设备更换发票夹目录后，旧目录已收录的字节完全一致原件不误报 local_duplicate；
+        # 当前绑定目录内的重复副本、跨人/跨设备副本及 OA 已报销核对仍按原规则严格触发。
+        if not obs.binding_key or not obs.current_root_digest:
+            return False
+        return (
+            s.owner_id == source.owner_id
+            and s.device_id == source.device_id
+            and s.file_sha256 == source.file_sha256
+            and s.directory_digest is not None
+            and s.directory_digest != obs.current_root_digest
+            and s.directory_digest != source.directory_digest
+        )
+
     previous = [s for s in locals_ if s.id != source.id and not (
         s.owner_id == source.owner_id and s.device_id == source.device_id and
-        s.directory_digest == source.directory_digest and s.path_digest == source.path_digest)]
+        s.directory_digest == source.directory_digest and s.path_digest == source.path_digest)
+        and not _is_migrated_same_file(s)]
     decision = matcher.evaluate(trigger="oa" if att else "local", orders=_evidence(db, identity.id),
                                 locals=[_local(s) for s in locals_], current_local=None if att else _local(source),
                                 local_duplicate=bool(previous), coverage_ok=covered,
@@ -448,7 +464,8 @@ def _record(db, obs, classified, scope, saved_keys: list[str] | None = None):
 
 
 def ingest_local(db: Session, user, manifest: Manifest, files: list[tuple[str, bytes]], *,
-                 allow_baseline=False, observed_not_before: datetime | None = None, binding_key: str | None = None) -> dict:
+                 allow_baseline=False, observed_not_before: datetime | None = None,
+                 binding_key: str | None = None, current_root_digest: str | None = None) -> dict:
     """baseline 只供 I-04 服务端一次性授权绑定流程使用；普通请求绝不自行宣布历史基线。"""
     if any(m.is_baseline for m in manifest.files) and not allow_baseline:
         raise AppError(403, "BASELINE_NOT_AUTHORIZED", "未取得首次目录导入授权")
@@ -486,6 +503,7 @@ def ingest_local(db: Session, user, manifest: Manifest, files: list[tuple[str, b
             keep_bytes = body if norm_subext in preview.PREVIEWABLE_LOCAL_EXTS else None
             group.append((_Observation(observation.file_sha256, user.id, manifest.device_id, observation,
                                        received_at=receipt, binding_key=binding_key,
+                                       current_root_digest=current_root_digest,
                                        file_ext=norm_subext, file_bytes=keep_bytes), _classify(result)))
         if binding_key:
             receipt_key = folder_receipt(user.id, binding_key, meta.directory_digest, meta.instance_id, digest)
@@ -500,6 +518,13 @@ def ingest_local(db: Session, user, manifest: Manifest, files: list[tuple[str, b
         scope = coverage(db)
         items, file_results = [], []
         for i, group in enumerate(parsed):
+            if not group:
+                # 压缩包内仅包含被排除的非发票办公文档或系统垃圾文件：直接确认，不落识别异常记录。
+                file_results.append({"file_index": i, "status": "clear", "parse_complete": True})
+                items.append({"file_index": i, "source_id": None, "status": "clear",
+                              "reason": "IGNORED_NON_INVOICE", "recognized": True,
+                              "events": [], "new_event_ids": []})
+                continue
             rows = [row for obs, res in group for row in _record(db, obs, res, scope, saved_keys=saved_keys)]
             states = {r["status"] for r in rows}
             # 一文件多票允许部分命中；其余页未识别时，整份文件决不能判通过。

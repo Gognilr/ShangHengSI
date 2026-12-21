@@ -16,6 +16,14 @@ from app.security.errors import AppError
 
 MAX_MEMBERS = 100
 ARCHIVE_EXTS = ("zip", "rar", "7z")
+INVOICE_LEAF_EXTS = frozenset({"pdf", "ofd", "xml", "jpg", "jpeg", "jfif", "png"})
+# 常见办公/汇总类文档绝非合规电子发票，在压缩包展开与 OA 同步中静默忽略，避免触发识别异常或 PK 文件头误拒。
+IGNORED_OFFICE_EXTS = frozenset({
+    "doc", "docx", "wps", "rtf",
+    "xls", "xlsx", "et", "csv",
+    "ppt", "pptx", "dps",
+    "txt", "md",
+})
 _ARCHIVE_OK = 0
 _ARCHIVE_EOF = 1
 _ARCHIVE_WARN = -20
@@ -118,7 +126,8 @@ def _is_archive_body(ext: str, body: bytes) -> bool:
 
 
 def _iter_libarchive_entries(arc_ext: str, data: bytes, remaining_bytes: int, remaining_entries: int, *,
-                             skip_junk: bool = False, max_depth: int = 1, _budget: list[int] | None = None, keep_path: bool = False):
+                             skip_junk: bool = False, max_depth: int = 1, _budget: list[int] | None = None,
+                             keep_path: bool = False, invoice_only: bool = False):
     if not _is_archive_body(arc_ext, data):
         raise _bad()
     lib = _libarchive()
@@ -131,6 +140,7 @@ def _iter_libarchive_entries(arc_ext: str, data: bytes, remaining_bytes: int, re
     buf = ctypes.create_string_buffer(data, len(data))
     seen: set[str] = set()
     yielded = False
+    skipped_ignored = False
     total_headers = 0
     try:
         if arc_ext == "7z":
@@ -170,11 +180,18 @@ def _iter_libarchive_entries(arc_ext: str, data: bytes, remaining_bytes: int, re
             if is_dir:
                 continue
             if skip_junk and _is_system_junk(path):
+                skipped_ignored = True
+                continue
+            ext = path.rpartition(".")[2].lower() if "." in path else ""
+            if skip_junk and ext in IGNORED_OFFICE_EXTS:
+                skipped_ignored = True
+                continue
+            if invoice_only and ext not in INVOICE_LEAF_EXTS and ext not in ARCHIVE_EXTS:
+                skipped_ignored = True
                 continue
             declared_size = lib.archive_entry_size(entry)
             if declared_size > intake.MAX_FILE_BYTES or declared_size > budget[0]:
                 raise _bad()
-            ext = path.rpartition(".")[2].lower() if "." in path else ""
             if ext in ARCHIVE_EXTS and max_depth <= 1:
                 raise _bad()
             out = bytearray()
@@ -197,7 +214,8 @@ def _iter_libarchive_entries(arc_ext: str, data: bytes, remaining_bytes: int, re
                 if not _is_archive_body(ext, body):
                     raise _bad()
                 for sub_key, sub_name, sub_ext, sub_body in _iter_archive_entries(
-                    ext, body, budget[0], budget[1], skip_junk=skip_junk, max_depth=max_depth - 1, _budget=budget, keep_path=keep_path,
+                    ext, body, budget[0], budget[1], skip_junk=skip_junk, max_depth=max_depth - 1, _budget=budget,
+                    keep_path=keep_path, invoice_only=invoice_only,
                 ):
                     yielded = True
                     display = f"{path}/{sub_name}" if keep_path else sub_name
@@ -209,14 +227,15 @@ def _iter_libarchive_entries(arc_ext: str, data: bytes, remaining_bytes: int, re
             yielded = True
             display = (path if keep_path else posixpath.basename(path)) or "未命名"
             yield key, display, ext, body
-        if not yielded:
+        if not yielded and not (skip_junk and skipped_ignored):
             raise _bad()
     finally:
         lib.archive_read_free(arc)
 
 
 def _iter_entries(data: bytes, remaining_bytes: int, remaining_entries: int, *, skip_junk: bool = False,
-                  max_depth: int = 1, _budget: list[int] | None = None, keep_path: bool = False):
+                  max_depth: int = 1, _budget: list[int] | None = None, keep_path: bool = False,
+                  invoice_only: bool = False):
     # ZipFile 构造时会为所有中央目录条目分配对象；先限制普通单卷 ZIP 的目录长度和数量。
     budget = _budget if _budget is not None else [min(remaining_bytes, MAX_BYTES), min(remaining_entries, MAX_MEMBERS)]
     pos = data.rfind(b"PK\x05\x06", max(0, len(data) - 65557))
@@ -228,6 +247,7 @@ def _iter_entries(data: bytes, remaining_bytes: int, remaining_entries: int, *, 
         raise _bad()
     seen = set()
     yielded = False
+    skipped_ignored = False
     try:
         with ZipFile(BytesIO(data)) as archive:
             items = archive.infolist()
@@ -255,10 +275,18 @@ def _iter_entries(data: bytes, remaining_bytes: int, remaining_entries: int, *, 
                 if info.is_dir():
                     continue
                 if skip_junk and _is_system_junk(path):
+                    skipped_ignored = True
                     continue
                 if skip_toll_detail and path.rsplit("/", 1)[-1].casefold() == "invoicedetail.zip":
+                    skipped_ignored = True
                     continue
                 ext = path.rpartition(".")[2].lower() if "." in path else ""
+                if skip_junk and ext in IGNORED_OFFICE_EXTS:
+                    skipped_ignored = True
+                    continue
+                if invoice_only and ext not in INVOICE_LEAF_EXTS and ext not in ARCHIVE_EXTS:
+                    skipped_ignored = True
+                    continue
                 if ext in ARCHIVE_EXTS and max_depth <= 1:
                     raise _bad()
                 with archive.open(info) as f:
@@ -271,7 +299,8 @@ def _iter_entries(data: bytes, remaining_bytes: int, remaining_entries: int, *, 
                     if not _is_archive_body(ext, body):
                         raise _bad()
                     for sub_key, sub_name, sub_ext, sub_body in _iter_archive_entries(
-                        ext, body, budget[0], budget[1], skip_junk=skip_junk, max_depth=max_depth - 1, _budget=budget, keep_path=keep_path,
+                        ext, body, budget[0], budget[1], skip_junk=skip_junk, max_depth=max_depth - 1, _budget=budget,
+                        keep_path=keep_path, invoice_only=invoice_only,
                     ):
                         yielded = True
                         display = f"{_zip_display_name(info, path=True)}/{sub_name}" if keep_path else sub_name
@@ -281,24 +310,26 @@ def _iter_entries(data: bytes, remaining_bytes: int, remaining_entries: int, *, 
                     raise _bad()
                 yielded = True
                 yield key, _zip_display_name(info, path=keep_path), ext, body
-            if not yielded:
+            if not yielded and not (skip_junk and skipped_ignored):
                 raise _bad()
     except (BadZipFile, zlib.error, OSError, EOFError, ValueError, RuntimeError, NotImplementedError):
         raise _bad() from None
 
 
 def _iter_archive_entries(ext: str, data: bytes, remaining_bytes: int, remaining_entries: int, *,
-                          skip_junk: bool = False, max_depth: int = 1, _budget: list[int] | None = None, keep_path: bool = False):
+                          skip_junk: bool = False, max_depth: int = 1, _budget: list[int] | None = None,
+                          keep_path: bool = False, invoice_only: bool = False):
     if ext in ("rar", "7z"):
         return _iter_libarchive_entries(ext, data, remaining_bytes, remaining_entries, skip_junk=skip_junk,
-                                        max_depth=max_depth, _budget=_budget, keep_path=keep_path)
+                                        max_depth=max_depth, _budget=_budget, keep_path=keep_path,
+                                        invoice_only=invoice_only)
     return _iter_entries(data, remaining_bytes, remaining_entries, skip_junk=skip_junk,
-                         max_depth=max_depth, _budget=_budget, keep_path=keep_path)
+                         max_depth=max_depth, _budget=_budget, keep_path=keep_path, invoice_only=invoice_only)
 
 
 def expand(data, outer, remaining_bytes, remaining_entries, *, ext: str = "zip"):
     for key, _name, sub_ext, body in _iter_archive_entries(ext, data, remaining_bytes, remaining_entries,
-                                                           skip_junk=False, max_depth=1):
+                                                           skip_junk=True, max_depth=1, invoice_only=True):
         meta = outer.model_copy(update={
             "instance_id": uuid5(outer.instance_id, key),
             "file_sha256": sha256(body).hexdigest(),
