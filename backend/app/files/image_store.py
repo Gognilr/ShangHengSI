@@ -35,8 +35,8 @@ _STORAGE_PATH_RE = re.compile(
     r"^(announcements|feedbacks)/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/"
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(webp|png)$"
 )
-
-Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+# 注意：不得修改全局 Image.MAX_IMAGE_PIXELS，避免影响扫描件 OCR 对大图（如 8000x4000）的解析；
+# 通知与反馈图片的 25,000,000 像素上限在 _encode_safe_webp 中 img.load() 之前局部校验。
 
 
 @dataclass(frozen=True)
