@@ -91,6 +91,11 @@ const rules: FormRules = {
   password: [{ required: true, message: '请输入密码', trigger: 'blur' }],
 }
 
+function onFieldInput(field: 'username' | 'password', value: string) {
+  errorText.value = ''
+  if (value) formRef.value?.clearValidate(field)
+}
+
 function safeRedirect(): string {
   return loginTarget(router, route.query.redirect, auth.can)
 }
@@ -138,6 +143,10 @@ function checkAgain(_r: unknown, v: string, cb: (e?: Error) => void) { cb(v === 
 const pwdRules: FormRules = {
   next: [{ required: true, message: '请输入新密码', trigger: 'blur' }, { validator: checkNext, trigger: 'blur' }],
   again: [{ required: true, message: '请再次输入新密码', trigger: 'blur' }, { validator: checkAgain, trigger: 'blur' }],
+}
+function onPwdInput(field: 'next' | 'again', value: string) {
+  pwdErr[field] = ''
+  if (value) pwdRef.value?.clearValidate(field)
 }
 watch(step, s => {
   pwd.next = ''; pwd.again = ''; pwdErr.next = ''; pwdErr.again = ''
@@ -237,10 +246,10 @@ const tripAria = STOPS.map((s, i) => `第 ${i + 1} 站 ${s.title}`).join('，')
               <p v-if="auth.sessionNotice" class="session-notice" role="status">{{ auth.sessionNotice }}</p>
               <el-form ref="formRef" :model="form" :rules="rules" label-position="top" @submit.prevent="submit">
                 <el-form-item label="用户名" prop="username">
-                  <el-input ref="usernameRef" v-model="form.username" aria-label="用户名" autocomplete="username" @input="errorText = ''"><template #prefix><User :size="16" :stroke-width="1.75" /></template></el-input>
+                  <el-input ref="usernameRef" v-model="form.username" aria-label="用户名" autocomplete="username" @input="onFieldInput('username', $event)"><template #prefix><User :size="16" :stroke-width="1.75" /></template></el-input>
                 </el-form-item>
                 <el-form-item label="密码" prop="password" :error="errorText">
-                  <el-input ref="passwordRef" v-model="form.password" aria-label="密码" type="password" show-password autocomplete="current-password" @input="errorText = ''"><template #prefix><Lock :size="16" :stroke-width="1.75" /></template></el-input>
+                  <el-input ref="passwordRef" v-model="form.password" aria-label="密码" type="password" show-password autocomplete="current-password" @input="onFieldInput('password', $event)"><template #prefix><Lock :size="16" :stroke-width="1.75" /></template></el-input>
                 </el-form-item>
                 <div v-if="platform.isDesktop && canToggleKeepLogin" class="remember-row">
                   <el-checkbox v-model="keepLogin">保持登录</el-checkbox>
@@ -267,11 +276,11 @@ const tripAria = STOPS.map((s, i) => `第 ${i + 1} 站 ${s.title}`).join('，')
                 <!-- 隐藏的用户名：让浏览器的密码管理器知道这是哪个账号的新密码 -->
                 <input class="sr-only" type="text" name="username" autocomplete="username" :value="auth.user?.username ?? ''" readonly tabindex="-1" aria-hidden="true">
                 <el-form-item label="新密码" prop="next" :error="pwdErr.next">
-                  <el-input ref="newRef" v-model="pwd.next" name="new-password" aria-label="新密码" type="password" show-password autocomplete="new-password" maxlength="128" @input="pwdErr.next = ''"><template #prefix><Lock :size="16" :stroke-width="1.75" /></template></el-input>
+                  <el-input ref="newRef" v-model="pwd.next" name="new-password" aria-label="新密码" type="password" show-password autocomplete="new-password" maxlength="128" @input="onPwdInput('next', $event)"><template #prefix><Lock :size="16" :stroke-width="1.75" /></template></el-input>
                   <p class="rule">至少 8 位，同时包含字母和数字，不能与初始密码相同</p>
                 </el-form-item>
                 <el-form-item label="再次输入" prop="again" :error="pwdErr.again">
-                  <el-input v-model="pwd.again" name="confirm-password" aria-label="再次输入新密码" type="password" show-password autocomplete="new-password" maxlength="128" @input="pwdErr.again = ''"><template #prefix><Lock :size="16" :stroke-width="1.75" /></template></el-input>
+                  <el-input v-model="pwd.again" name="confirm-password" aria-label="再次输入新密码" type="password" show-password autocomplete="new-password" maxlength="128" @input="onPwdInput('again', $event)"><template #prefix><Lock :size="16" :stroke-width="1.75" /></template></el-input>
                 </el-form-item>
                 <el-button type="primary" native-type="submit" :loading="saving" class="submit">保存并进入</el-button>
               </el-form>

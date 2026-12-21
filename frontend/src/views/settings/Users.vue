@@ -520,15 +520,15 @@ async function submitReset() {
           <h3>基本信息</h3>
           <div class="form-columns">
             <el-form-item label="显示名" prop="display_name">
-              <el-input v-model="form.display_name" maxlength="50" autocomplete="off" />
+              <el-input v-model="form.display_name" maxlength="50" autocomplete="off" @input="formRef?.clearValidate('display_name')" />
             </el-form-item>
             <el-form-item :label="drawer === 'edit' ? '用户名（只读）' : '用户名'" prop="username" :required="drawer === 'create'">
-              <el-input v-model="form.username" :readonly="drawer === 'edit'" maxlength="50" autocomplete="off" />
+              <el-input v-model="form.username" :readonly="drawer === 'edit'" maxlength="50" autocomplete="off" @input="formRef?.clearValidate('username')" />
             </el-form-item>
           </div>
           <template v-if="drawer === 'create'">
             <el-form-item label="初始密码" prop="password">
-              <el-input v-model="form.password" type="password" show-password autocomplete="new-password" placeholder="至少 8 位，含字母和数字" />
+              <el-input v-model="form.password" type="password" show-password autocomplete="new-password" placeholder="至少 8 位，含字母和数字" @input="formRef?.clearValidate('password')" />
             </el-form-item>
             <p class="drawer-hint">首次登录时须先修改密码。</p>
           </template>
@@ -613,7 +613,7 @@ async function submitReset() {
       <el-form ref="resetRef" :model="resetForm" :rules="{ password: rules.password }" label-width="140px" @submit.prevent="submitReset">
         <el-form-item label="账号">{{ resetTarget?.username }}（{{ resetTarget?.display_name }}）</el-form-item>
         <el-form-item label="新密码" prop="password">
-          <el-input v-model="resetForm.password" type="password" show-password autocomplete="new-password" placeholder="至少 8 位，含字母和数字" />
+          <el-input v-model="resetForm.password" type="password" show-password autocomplete="new-password" placeholder="至少 8 位，含字母和数字" @input="resetRef?.clearValidate('password')" />
         </el-form-item>
         <div class="hint">重置后该账号会立即退出登录，下次登录须修改密码。</div>
       </el-form>

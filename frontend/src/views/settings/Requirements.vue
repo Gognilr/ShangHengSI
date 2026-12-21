@@ -376,7 +376,7 @@ onMounted(() => {
     <el-dialog v-model="dialog" :title="editing ? `编辑 ${editing.code}` : '新增公司补充要求'" width="640px" :close-on-click-modal="false">
       <el-form ref="formRef" :model="form" :rules="rules" label-width="140px" @submit.prevent="submit">
         <el-form-item label="内容" prop="text">
-          <el-input v-model="form.text" type="textarea" :rows="4" maxlength="300" show-word-limit />
+          <el-input v-model="form.text" type="textarea" :rows="4" maxlength="300" show-word-limit @input="formRef?.clearValidate('text')" />
         </el-form-item>
         <el-form-item label="适用文件类型">
           <el-select :model-value="form.doc_types" multiple class="scope-select" @update:model-value="(v: string[]) => normalizeScope('doc_types', v)">

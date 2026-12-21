@@ -99,12 +99,12 @@ async function save() {
       <SiNotice :title="tests.structured.ok ? '结构化输出测试：成功' : `结构化输出测试：${tests.structured.message}`" :type="tests.structured.ok ? 'success' : 'warning'" :closable="false" />
     </div>
     <el-form ref="formRef" :model="form" :rules="rules" label-position="left" label-width="140px" :disabled="saving" @submit.prevent="save">
-      <el-form-item label="显示名称" prop="display_name"><el-input v-model="form.display_name" maxlength="40" show-word-limit /></el-form-item>
+      <el-form-item label="显示名称" prop="display_name"><el-input v-model="form.display_name" maxlength="40" show-word-limit @input="formRef?.clearValidate('display_name')" /></el-form-item>
       <el-form-item label="说明"><el-input v-model="form.description" type="textarea" :rows="2" maxlength="200" show-word-limit /></el-form-item>
       <div class="purposes"><el-checkbox v-model="form.for_review">可用于文件审核</el-checkbox><el-checkbox v-model="form.for_assist">可用于智能助手</el-checkbox></div>
-      <el-form-item label="接口地址" prop="base_url"><el-input v-model="form.base_url" maxlength="500" placeholder="https://api.example.com/v1" /></el-form-item>
-      <el-form-item label="API 密钥" prop="api_key"><el-input v-model="form.api_key" type="password" show-password autocomplete="new-password" :placeholder="keyLast4 ? `已设置（末 4 位 ${keyLast4}），留空不修改` : '请输入 API 密钥'" maxlength="500" /></el-form-item>
-      <el-form-item label="模型名称" prop="model_name"><el-input v-model="form.model_name" maxlength="100" /></el-form-item>
+      <el-form-item label="接口地址" prop="base_url"><el-input v-model="form.base_url" maxlength="500" placeholder="https://api.example.com/v1" @input="formRef?.clearValidate('base_url')" /></el-form-item>
+      <el-form-item label="API 密钥" prop="api_key"><el-input v-model="form.api_key" type="password" show-password autocomplete="new-password" :placeholder="keyLast4 ? `已设置（末 4 位 ${keyLast4}），留空不修改` : '请输入 API 密钥'" maxlength="500" @input="formRef?.clearValidate('api_key')" /></el-form-item>
+      <el-form-item label="模型名称" prop="model_name"><el-input v-model="form.model_name" maxlength="100" @input="formRef?.clearValidate('model_name')" /></el-form-item>
       <el-form-item label="单价（只读）">
         <ModelPriceInfo v-if="priceSaved" :price="model?.price ?? null" />
         <span v-else class="hint">保存后按接口主机与模型名称自动匹配内置价格表；未收录的型号只统计 token。</span>
@@ -115,7 +115,7 @@ async function save() {
         <el-form-item label="超时（秒）"><el-input-number v-model="form.timeout_s" :min="10" :max="600" /></el-form-item>
         <el-form-item label="JSON 输出模式"><el-switch v-model="form.json_mode" /></el-form-item>
       </div>
-      <el-form-item label="附加请求参数" prop="extra_text"><el-input v-model="form.extra_text" type="textarea" :rows="4" /><span class="hint">JSON 对象，不能包含 messages。</span><span class="hint">DeepSeek deepseek-flash 审核推荐开启思考、使用 low 强度：<code>{"thinking":{"type":"enabled"},"reasoning_effort":"low"}</code>。填写并保存后生效。</span></el-form-item>
+      <el-form-item label="附加请求参数" prop="extra_text"><el-input v-model="form.extra_text" type="textarea" :rows="4" @input="formRef?.clearValidate('extra_text')" /><span class="hint">JSON 对象，不能包含 messages。</span><span class="hint">DeepSeek deepseek-flash 审核推荐开启思考、使用 low 强度：<code>{"thinking":{"type":"enabled"},"reasoning_effort":"low"}</code>。填写并保存后生效。</span></el-form-item>
       <div class="fields">
         <el-form-item label="分段字符数"><el-input-number v-model="form.chunk_chars" :min="1000" :max="1000000" /></el-form-item>
         <el-form-item label="每月调用上限"><el-input-number v-model="form.monthly_call_cap" :min="0" :max="1000000000" /><span class="hint">0 表示不限</span></el-form-item>

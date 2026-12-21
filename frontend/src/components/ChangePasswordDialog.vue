@@ -43,6 +43,11 @@ const rules = computed<FormRules>(() => ({
   confirm: [{ required: true, validator: validateConfirm, trigger: 'blur' }],
 }))
 
+function onFieldInput(field: 'oldPassword' | 'newPassword' | 'confirm') {
+  errorText.value = ''
+  formRef.value?.clearValidate(field)
+}
+
 // 每次打开都清空上次的输入
 watch(
   () => props.modelValue,
@@ -83,7 +88,7 @@ async function submit() {
   >
     <el-form ref="formRef" :model="form" :rules="rules" label-width="96px" @submit.prevent="submit">
       <el-form-item label="原密码" prop="oldPassword">
-        <el-input v-model="form.oldPassword" type="password" show-password autocomplete="current-password" />
+        <el-input v-model="form.oldPassword" type="password" show-password autocomplete="current-password" @input="onFieldInput('oldPassword')" />
       </el-form-item>
       <el-form-item label="新密码" prop="newPassword">
         <el-input
@@ -92,10 +97,11 @@ async function submit() {
           show-password
           autocomplete="new-password"
           placeholder="至少 8 位，含字母和数字"
+          @input="onFieldInput('newPassword')"
         />
       </el-form-item>
       <el-form-item label="确认新密码" prop="confirm">
-        <el-input v-model="form.confirm" type="password" show-password autocomplete="new-password" />
+        <el-input v-model="form.confirm" type="password" show-password autocomplete="new-password" @input="onFieldInput('confirm')" />
       </el-form-item>
       <SiNotice v-if="errorText" type="error" :closable="false" :title="errorText" />
     </el-form>
