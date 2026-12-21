@@ -738,7 +738,10 @@ pub(crate) fn launch_verified_installer(installer_path: &Path, signed:&UpdatePac
     let mut chunk=[0u8;65536];let mut hash=Sha256::new();
     loop{let n=held.read(&mut chunk).map_err(|_|"无法复核安装包")?;if n==0{break}hash.update(&chunk[..n]);}
     if !hex::encode(hash.finalize()).eq_ignore_ascii_case(&signed.sha256){return Err("安装包摘要已改变，未启动".into())}
+    // 传入 Tauri NSIS 内置被动覆盖升级参数：
+    // /P 仅显示紧凑进度条跳过向导页，/UPDATE 直接覆盖不先卸载旧版，/R 安装完成后自动重启新版客户端。
     std::process::Command::new(installer_path)
+        .args(["/P", "/UPDATE", "/R"])
         .spawn()
         .map_err(|e| format!("启动安装程序失败: {e}"))?;
     Ok(())

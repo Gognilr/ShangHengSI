@@ -825,15 +825,16 @@ async fn desktop_check_update(state: State<'_, AppState>) -> Result<UpdateCheckR
         .map_err(|e| format!("检查更新任务异常: {e}"))
 }
 
-fn current_update_window(app:&AppHandle,cfg:&EffectiveConfig)->Result<tauri::WebviewWindow,String>{
+fn current_update_window(app:&AppHandle,cfg:&EffectiveConfig)->Result<Option<tauri::WebviewWindow>,String>{
     let windows=app.webview_windows();
+    if windows.is_empty(){return Ok(None)}
     if windows.len()!=1{return Err(update_gate::DEFER.into())}
     let main=windows.get("main").ok_or(update_gate::DEFER)?;
-    if !main.is_visible().map_err(|_|update_gate::DEFER)? ||
-        !is_same_origin(main.url().map_err(|_|update_gate::DEFER)?.as_str(),&cfg.origin){
+    // 允许主窗口隐藏在托盘时触发在线更新，只要来源同源且无其他未关子窗口。
+    if !is_same_origin(main.url().map_err(|_|update_gate::DEFER)?.as_str(),&cfg.origin){
         return Err(update_gate::DEFER.into())
     }
-    Ok(main.clone())
+    Ok(Some(main.clone()))
 }
 
 #[tauri::command]
@@ -857,26 +858,32 @@ fn install_if_quiet(app:&AppHandle,cfg:&EffectiveConfig,confirmed:&update::Updat
     let (installer,manifest)=update::download_and_prepare_install(cfg,&state.local_data_dir,confirmed)?;
     let challenge=update_gate::nonce()?;
     let main=current_update_window(app,cfg)?;
-    let outcome=gate.quiesce(&challenge,std::time::Duration::from_secs(3),||
-        main.emit_to("main","desktop:update-quiesce",&challenge).map_err(|_|update_gate::DEFER.to_owned()),
-        ||{let _=main.emit_to("main","desktop:update-resume",&challenge);},||{
-            current_update_window(app,cfg)?;
-            let bound=state.effective.try_read().map_err(|_|update_gate::DEFER)?;
-            if !bound.as_ref().is_some_and(|c|c.webview_profile_key()==cfg.webview_profile_key()){return Err(update_gate::DEFER.into())}
-            let _saving=gate.saving.try_lock().map_err(|_|update_gate::DEFER)?;
-            app.state::<file_binding::BindingRuntime>().while_update_idle(||
-                app.state::<invoice_folder::Runtime>().checkpoint_for_update(||
-                    state.lifecycle.while_update_idle(||{
-                        let receipt=update::record_checked_install(&state.local_data_dir,APP_VERSION,&manifest.version,&installer,&manifest.package.sha256)?;
-                        if let Err(e)=update::launch_verified_installer(&installer,&manifest.package){
-                            let _=std::fs::remove_file(receipt);return Err(e)
-                        }
-                        state.explicit_quit.store(true,Ordering::Release);
-                        Ok(manifest.version.clone())
-                    })
-                )
+    let finish_install=|| -> Result<String,String> {
+        current_update_window(app,cfg)?;
+        let bound=state.effective.try_read().map_err(|_|update_gate::DEFER)?;
+        if !bound.as_ref().is_some_and(|c|c.webview_profile_key()==cfg.webview_profile_key()){return Err(update_gate::DEFER.into())}
+        let _saving=gate.saving.try_lock().map_err(|_|update_gate::DEFER)?;
+        app.state::<file_binding::BindingRuntime>().while_update_idle(||
+            app.state::<invoice_folder::Runtime>().checkpoint_for_update(||
+                state.lifecycle.while_update_idle(||{
+                    let receipt=update::record_checked_install(&state.local_data_dir,APP_VERSION,&manifest.version,&installer,&manifest.package.sha256)?;
+                    if let Err(e)=update::launch_verified_installer(&installer,&manifest.package){
+                        let _=std::fs::remove_file(receipt);return Err(e)
+                    }
+                    state.explicit_quit.store(true,Ordering::Release);
+                    Ok(manifest.version.clone())
+                })
             )
-        })?;
+        )
+    };
+    let outcome=if let Some(main)=main {
+        gate.quiesce(&challenge,std::time::Duration::from_secs(3),||
+            main.emit_to("main","desktop:update-quiesce",&challenge).map_err(|_|update_gate::DEFER.to_owned()),
+            ||{let _=main.emit_to("main","desktop:update-resume",&challenge);},finish_install)?
+    } else {
+        // 主窗口已长闲置销毁时无前端页面活动，直接校验原生队列落盘后覆盖升级。
+        finish_install()?
+    };
     // 已有明确安装许可、真实页面回执、成功落盘和启动回执才退出；绝不因缺 ACK 而替用户关闭。
     app.exit(0);
     Ok(outcome)

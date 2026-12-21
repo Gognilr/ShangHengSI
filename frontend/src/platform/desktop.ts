@@ -78,24 +78,13 @@ function listenEvent(name: string, handler: (payload: unknown) => void, ready?: 
 /** A positive ACK is a lease: never start work or replay a stale request while native checks the queue. */
 function listenForUpdateGate(): () => void {
   const body = document.body
-  const changed = new WeakSet<Element>(), emptyAtFocus = new WeakSet<Element>()
   const finalNonces = new Set<string>() // bounded; nonce values are not data or credentials
   let focus: HTMLElement | null = null, stopAsk: (() => void) | undefined
   const valid = (n: unknown): n is string => typeof n === 'string' && /^[a-f0-9]{32}$/.test(n)
-  const selector = 'textarea,input:not([type]),input:is([type=text],[type=search],[type=password],[type=email],[type=number],[type=url],[type=tel],[type=file]),[contenteditable=true],[contenteditable=plaintext-only]'
-  const empty = (el: Element) => el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? !el.value : !el.textContent
   const capture = (e: Event) => {
-    if (freezeNonce) { e.preventDefault(); e.stopImmediatePropagation(); return }
-    const el = e.target instanceof Element ? e.target.closest(selector) : null
-    if (!el) return
-    if (e.type === 'focusin' && !changed.has(el)) {
-      if (empty(el)) emptyAtFocus.add(el); else emptyAtFocus.delete(el)
-    } else if (e.type === 'input' || e.type === 'change') {
-      // No copy of field text is retained. An ambiguous, still-open edit defers until its view closes.
-      if (empty(el) && emptyAtFocus.has(el)) changed.delete(el); else changed.add(el)
-    }
+    if (freezeNonce) { e.preventDefault(); e.stopImmediatePropagation() }
   }
-  const events = ['focusin','input','change','beforeinput','keydown','keyup','pointerdown','pointerup','click','paste','cut','drop','submit','compositionstart']
+  const events = ['beforeinput','keydown','keyup','pointerdown','pointerup','click','paste','cut','drop','submit','compositionstart']
   for (const name of events) window.addEventListener(name, capture, true)
   const forget = (n: string) => {
     finalNonces.add(n)
@@ -114,9 +103,8 @@ function listenForUpdateGate(): () => void {
   const stopResume = listenEvent('desktop:update-resume', release, () => {
     stopAsk = listenEvent('desktop:update-quiesce', n => {
       if (!valid(n) || n === freezeNonce || finalNonces.has(n)) return
-      const ready = !freezeNonce && busyTokens.size === 0 && document.visibilityState === 'visible'
-        && document.hasFocus() && !body.inert && !document.querySelector('dialog[open]')
-        && !Array.from(body.querySelectorAll(selector)).some(el => changed.has(el))
+      // 仅检查真实业务忙态守卫（录音/上传/下载/未保存草稿）与阻塞弹窗，不再因窗口失焦、最小化或普通筛选/密码输入误拦截。
+      const ready = !freezeNonce && busyTokens.size === 0 && !body.inert && !document.querySelector('dialog[open]')
       if (ready) {
         focus = document.activeElement instanceof HTMLElement ? document.activeElement : null
         freezeNonce = n
