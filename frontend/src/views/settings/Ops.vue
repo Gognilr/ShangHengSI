@@ -1,45 +1,19 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ApiError } from '@/api/http'
-import { openFeedbackCount } from '@/api/feedback'
 import { CACHE_LABELS, knownCategory, opsApi, ACTION_LABELS, knownAction, knownTarget, localAllow, SERVICE_LABELS, type HostService, type LogSummary, type OpsAction, type ServiceJob, type ServicePreview, type CacheCategory, type CachePreview, type CacheSummary, type OpsStatus, type PreviewRow } from '@/api/ops'
 import { useAuthStore } from '@/stores/auth'
 import { formatDateTime } from '@/utils/time'
 import ServerUpgrade from '@/components/ops/ServerUpgrade.vue'
 import DesktopPublication from '@/components/ops/DesktopPublication.vue'
 import SendAnnouncement from '@/components/ops/SendAnnouncement.vue'
-import OnlineUsersPanel from '@/components/ops/OnlineUsersPanel.vue'
 import SystemStatus from '@/components/settings/SystemStatus.vue'
 import SettingSection from '@/components/SettingSection.vue'
 import OpsModelRows from '@/components/ops/OpsModelRows.vue'
 import SiBadge from '@/components/ui/SiBadge.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
 
-const UsagePanel = defineAsyncComponent(() => import('@/views/settings/Usage.vue'))
-const FeedbackPanel = defineAsyncComponent(() => import('@/views/settings/Feedback.vue'))
-
-type OpsTab = 'status' | 'online' | 'usage' | 'feedback'
-const route = useRoute()
-const router = useRouter()
 const auth = useAuthStore()
-const opsTabs = computed(() => {
-  const list: { key: OpsTab; label: string; badge?: number }[] = []
-  if (auth.can('sys.ops', 'sys.data')) list.push({ key: 'status', label: '运行状态与通知' })
-  if (auth.can('sys.accounts')) list.push({ key: 'online', label: '在线人员' })
-  if (auth.can('sys.data', 'sys.audit')) list.push({ key: 'usage', label: '使用统计' })
-  if (auth.can('sys.ops')) list.push({ key: 'feedback', label: '用户反馈', badge: openFeedbackCount.value })
-  return list
-})
-const currentTab = computed<OpsTab>(() => {
-  const q = typeof route.query.tab === 'string' ? route.query.tab : ''
-  const hit = opsTabs.value.find(t => t.key === q)
-  return hit ? hit.key : (opsTabs.value[0]?.key ?? 'status')
-})
-function switchTab(tab: OpsTab) {
-  if (currentTab.value === tab) return
-  void router.replace({ path: '/settings/ops', query: tab === opsTabs.value[0]?.key ? {} : { tab } })
-}
 const scope = computed(() => auth.can('sys.ops') ? auth.user?.id ?? '' : '')
 const status = ref<OpsStatus | null>(null), statusError = ref(''), loading = ref(false)
 const preview = ref<CachePreview | null>(null), selected = ref<CacheCategory[]>([]), result = ref<CacheSummary | null>(null)
@@ -267,27 +241,6 @@ onBeforeUnmount(()=>{ ++epoch; discard() })
 
 <template>
   <div class="ops" role="region" aria-label="系统运维">
-    <nav v-if="opsTabs.length > 1" class="ops-tabs" role="tablist" aria-label="系统运维分区">
-      <button
-        v-for="tab in opsTabs"
-        :key="tab.key"
-        type="button"
-        role="tab"
-        class="ops-tab"
-        :class="{ active: currentTab === tab.key }"
-        :aria-selected="currentTab === tab.key"
-        @click="switchTab(tab.key)"
-      >
-        <span>{{ tab.label }}</span>
-        <span v-if="tab.badge && tab.badge > 0" class="ops-tab-badge num">{{ tab.badge > 99 ? '99+' : tab.badge }}</span>
-      </button>
-    </nav>
-
-    <OnlineUsersPanel v-if="currentTab === 'online' && auth.can('sys.accounts')" />
-    <UsagePanel v-else-if="currentTab === 'usage' && auth.can('sys.data', 'sys.audit')" />
-    <FeedbackPanel v-else-if="currentTab === 'feedback' && auth.can('sys.ops')" />
-
-    <template v-else>
     <SystemStatus v-if="auth.can('sys.data') && !scope" :key="auth.user?.id" />
     <template v-if="scope">
     <SettingSection title="公司服务器运行状态" description="来自当前应用进程、任务队列和容器。没有证据的项目不推断为正常。" stacked>
@@ -303,7 +256,7 @@ onBeforeUnmount(()=>{ ++epoch; discard() })
               {{ status.online_summary.online_users }} / {{ status.online_summary.total_active_users }} 人
             </dd>
             <p class="metric-sub">Web {{ status.online_summary.web_users }} · 客户端 {{ status.online_summary.windows_users }}</p>
-            <button v-if="auth.can('sys.accounts')" type="button" class="metric-link metric-btn" @click="switchTab('online')">查看在线人员</button>
+            <router-link v-if="auth.can('sys.accounts')" to="/settings/online-users" class="metric-link">查看在线人员</router-link>
           </div>
           <div v-for="[label,val] in values" :key="label"><dt>{{ label }}</dt><dd>{{ val }}</dd></div>
         </dl>
@@ -431,18 +384,11 @@ onBeforeUnmount(()=>{ ++epoch; discard() })
       <template #footer><el-button @click="confirmOpen=false">取消</el-button><el-button type="primary" :disabled="executing" @click="cleanup">确认清理</el-button></template>
     </el-dialog>
     </template>
-    </template>
   </div>
 </template>
 
 <style scoped>
 .ops {display:grid;gap:20px;min-width:0;color:var(--si-ink-1);font:var(--si-font-body)}
-.ops-tabs { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px; background: var(--si-surface-1); border: 1px solid var(--si-hair); border-radius: var(--si-radius-card); box-shadow: var(--si-shadow-1); }
-.ops-tab { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 14px; border: 0; border-radius: var(--si-radius-control); background: transparent; color: var(--si-ink-2); font: var(--si-font-label); cursor: pointer; transition: background-color var(--si-d2) var(--si-ease-out), color var(--si-d2) var(--si-ease-out); }
-.ops-tab:hover { background: var(--si-hover-bg); color: var(--si-ink-1); }
-.ops-tab.active { background: var(--si-blue-tint); color: var(--si-blue-ink); font-weight: 600; }
-.ops-tab-badge { min-width: 18px; height: 18px; padding: 0 5px; box-sizing: border-box; border-radius: var(--si-radius-badge); background: var(--si-warn-soft); color: var(--si-warn-ink); font: var(--si-font-badge); font-weight: 600; line-height: 18px; text-align: center; }
-.metric-btn { padding: 0; border: 0; background: transparent; cursor: pointer; }
 .ops p {margin:8px 0}.ops h3 {margin:20px 0 8px;font:var(--si-font-h3)}.muted {color:var(--si-ink-3)}
 .metrics {display:grid;grid-template-columns:repeat(auto-fit,minmax(156px,1fr));gap:12px;margin:12px 0}
 .metrics div {padding:12px;border:1px solid var(--si-hair);border-radius:var(--si-radius-md);background:var(--si-card-2)}

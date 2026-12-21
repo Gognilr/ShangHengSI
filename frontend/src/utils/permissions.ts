@@ -22,7 +22,10 @@ export const SETTING_TABS: { name: string; label: string; search?: string; perms
   { name: 'redaction', label: '脱敏', perms: ['redaction.names', 'redaction.words', 'redaction.parties', 'content.terms'] },
   { name: 'data', label: '数据', perms: ['sys.data', 'sys.audit'] },
   { name: 'invoice-oa', label: '发票与 OA', search: '发票与 OA（只读连接、报销模板、分步诊断）', perms: ['sys.invoice_oa'] },
-  { name: 'ops', label: '系统运维', search: '系统运维（运行状态、管理员通知、在线人员、使用统计、用户反馈）', perms: ['sys.ops', 'sys.data', 'sys.audit', 'sys.accounts'] },
+  { name: 'ops', label: '系统运维', search: '系统运维（运行状态、服务状态、模型校验、缓存清理、管理员通知）', perms: ['sys.ops', 'sys.data'] },
+  { name: 'online-users', label: '在线人员', search: '在线人员（在线监控、Web、Windows 客户端、强制下线）', perms: ['sys.accounts'] },
+  { name: 'usage', label: '使用统计', search: '使用统计（任务量、Token、费用、图表排行）', perms: ['sys.data', 'sys.audit'] },
+  { name: 'feedback', label: '用户反馈', search: '用户反馈（BUG 反馈、功能需求、截图查看）', perms: ['sys.ops'] },
   { name: 'release-notes', label: '版本更新', search: '版本更新（更新记录、当前服务器版本）', perms: [] },
 ]
 
