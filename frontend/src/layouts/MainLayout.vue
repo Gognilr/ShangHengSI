@@ -2,14 +2,16 @@
 import { computed, provide, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { BookOpen, ClockFading, FileSearch, FileStack, GitCompareArrows, House, Info, KeyRound, Languages, LogOut, Mic, Moon, Palette, PanelLeftClose, Plus, ReceiptText, Search, Settings, Sun } from '@lucide/vue'
+import { ArrowUpCircle, BookOpen, ClockFading, FileSearch, FileStack, GitCompareArrows, House, Info, KeyRound, Languages, LogOut, Mic, Moon, Palette, PanelLeftClose, Plus, ReceiptText, Search, Settings, Sun } from '@lucide/vue'
 import AboutDialog from '@/components/AboutDialog.vue'
 import AlertList from '@/components/AlertList.vue'
 import AppearanceDialog from '@/components/AppearanceDialog.vue'
 import ChangePasswordDialog from '@/components/ChangePasswordDialog.vue'
+import DesktopUpdateNotice from '@/components/DesktopUpdateNotice.vue'
 import GlobalSearch from '@/components/GlobalSearch.vue'
 import LoginNotice from '@/components/LoginNotice.vue'
 import AdminAnnouncement from '@/components/AdminAnnouncement.vue'
+import { platform } from '@/platform'
 import { batchPage, folderPage, quickCheckPage, invoicePerms, type Perm } from '@/utils/permissions'
 import SidebarSessions from '@/components/SidebarSessions.vue'
 import SplitHandle, { readStoredWidth } from '@/components/SplitHandle.vue'
@@ -37,6 +39,8 @@ const router = useRouter()
 const appearanceOpen = ref(false)
 const pwdOpen = ref(false)
 const aboutOpen = ref(false)
+const updateNoticeRef = ref<InstanceType<typeof DesktopUpdateNotice> | null>(null)
+const hasDesktopUpdate = computed(() => Boolean(updateNoticeRef.value?.hasNewVersion))
 
 // 侧栏宽度与收起状态只存本浏览器（V3-A 〇.2）；澄明 8.0：默认 248，收起为 68，窗口窄于 1280 时自动收起
 const SIDEBAR_MIN = 220, SIDEBAR_MAX = 320, SIDEBAR_DEFAULT = 248, SIDEBAR_FOLDED = 68
@@ -159,6 +163,8 @@ async function onCommand(cmd: string) {
     await router.push('/settings')
   } else if (cmd === 'appearance') {
     appearanceOpen.value = true
+  } else if (cmd === 'update') {
+    updateNoticeRef.value?.openDialog()
   } else if (cmd === 'about') {
     aboutOpen.value = true
   } else if (cmd === 'password') {
@@ -212,17 +218,24 @@ async function onCommand(cmd: string) {
         <SidebarSessions v-if="!collapsed && auth.can('use.assistant', 'use.review')" />
       </div>
 
+      <DesktopUpdateNotice ref="updateNoticeRef" :collapsed="collapsed" />
+
       <div class="account">
         <!-- 账号菜单（澄明 8.0）：设置、外观、关于、修改密码、退出；管理员提醒收在菜单顶部，头像上的琥珀色圆点表示有提醒（SPEC 6.7） -->
         <el-popover v-model:visible="accountOpen" trigger="click" placement="top-start" :width="300" :show-arrow="false" :offset="8" popper-class="account-pop">
           <template #reference>
-            <button type="button" class="user" :class="{ selected: inSettings }" :aria-label="`${displayName}，账号菜单${hasAlerts ? `，${auth.visibleAlerts.length} 条管理提醒` : ''}`" :aria-expanded="accountOpen">
-              <span class="avatar">{{ initial }}<i v-if="hasAlerts" class="alert-dot" aria-hidden="true" /></span>
+            <button type="button" class="user" :class="{ selected: inSettings }" :aria-label="`${displayName}，账号菜单${hasAlerts ? `，${auth.visibleAlerts.length} 条管理提醒` : ''}${hasDesktopUpdate ? '，客户端有新版本' : ''}`" :aria-expanded="accountOpen">
+              <span class="avatar">{{ initial }}<i v-if="hasAlerts || hasDesktopUpdate" class="alert-dot" :class="{ update: !hasAlerts && hasDesktopUpdate }" aria-hidden="true" /></span>
               <span class="label who"><b>{{ displayName }}</b><span v-if="roleLine">{{ roleLine }}</span></span>
             </button>
           </template>
           <div class="account-menu">
             <AlertList v-if="hasAlerts" class="alerts" @navigate="accountOpen = false" />
+            <button v-if="platform.isDesktop" type="button" class="menu-item" :class="{ 'has-update': hasDesktopUpdate }" @click="onCommand('update')">
+              <ArrowUpCircle :size="16" :stroke-width="1.75" />
+              <span>{{ hasDesktopUpdate ? `发现新版本 ${updateNoticeRef?.versionLabel}` : '检查更新' }}</span>
+              <i v-if="hasDesktopUpdate" class="menu-dot" aria-hidden="true" />
+            </button>
             <button type="button" class="menu-item" @click="onCommand('settings')"><Settings :size="16" :stroke-width="1.75" />设置</button>
             <button type="button" class="menu-item" @click="onCommand('appearance')"><Palette :size="16" :stroke-width="1.75" />外观</button>
             <button type="button" class="menu-item" @click="onCommand('about')"><Info :size="16" :stroke-width="1.75" />关于</button>
@@ -343,6 +356,7 @@ html[data-fx="full"] .item:hover .icon { transform: scale(1.08); }
 .user.selected { background: var(--si-select-bg); }
 .avatar { position: relative; flex: none; display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; background: var(--si-avatar); color: var(--si-white); font: var(--si-font-label); font-weight: 600; }
 .alert-dot { position: absolute; top: -1px; right: -1px; width: 10px; height: 10px; box-sizing: border-box; border-radius: 50%; background: var(--si-warn); border: 2px solid var(--si-bg-side); }
+.alert-dot.update { background: var(--si-brand); }
 .who { display: flex; flex-direction: column; min-width: 0; }
 .who b, .who span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .who b { font: var(--si-font-label); font-weight: 600; color: var(--si-ink-1); }
@@ -380,5 +394,8 @@ html:not([data-fx="off"]) .main { background-image: var(--si-workspace-glow); }
 .account-menu .menu-item { display: flex; align-items: center; gap: 10px; height: 38px; padding: 0 12px; border: 0; border-radius: var(--si-radius-sm); background: transparent; color: var(--si-ink-2); font: var(--si-font-body); text-align: left; cursor: pointer; transition: background-color var(--si-d2) var(--si-ease-out); }
 .account-menu .menu-item svg { color: var(--si-ink-3); }
 .account-menu .menu-item:hover, .account-menu .menu-item:focus-visible { background: var(--si-hover-bg); color: var(--si-ink-1); outline: none; }
+.account-menu .menu-item.has-update { color: var(--si-blue-ink); font-weight: 600; }
+.account-menu .menu-item.has-update svg { color: var(--si-brand); }
+.account-menu .menu-dot { margin-left: auto; width: 7px; height: 7px; border-radius: 50%; background: var(--si-brand); }
 .account-menu .menu-rule { height: 1px; margin: 4px 6px; background: var(--si-hair-faint); }
 </style>

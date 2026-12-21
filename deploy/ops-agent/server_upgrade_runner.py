@@ -98,6 +98,30 @@ def _update_job(job_id: str, **fields) -> None:
             _save_jobs()
 
 
+def _version_key(version: str) -> tuple[int, int, int, int, int]:
+    base, _, rc = version.partition("-rc")
+    major, minor, patch = (int(x) for x in base.split("."))
+    return (major, minor, patch, 0 if rc else 1, int(rc) if rc else 0)
+
+
+def _cleanup_old_server_archives(current_version: str) -> None:
+    """升级成功后自动清理 server-staging 中 <= 当前运行版本的旧升级包，避免持续堆积磁盘。"""
+    if not re.fullmatch(_VER, current_version or "") or not STAGING_DIR.is_dir():
+        return
+    cutoff = _version_key(current_version)
+    for entry in STAGING_DIR.iterdir():
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        matched = _ARCHIVE_RE.fullmatch(entry.name)
+        if not matched:
+            continue
+        if _version_key(matched.group(1)) <= cutoff:
+            try:
+                entry.unlink()
+            except OSError:
+                pass
+
+
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as fh:
@@ -172,6 +196,7 @@ def _run_upgrade(job_id: str, filename: str, expected_sha: str, from_ver: str, t
             raise RuntimeError(reason[:300])
 
         new_ver = _installed_version() or to_ver
+        _cleanup_old_server_archives(new_ver)
         _update_job(
             job_id,
             state="succeeded",

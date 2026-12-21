@@ -76,7 +76,7 @@ async function publish() {
     password.value = ''
     confirmation.value = false
     notes.value = ''
-    receipt.value = `已自动签名并发布 Windows V${res.version}，登录页下载与客户端自动更新已同步`
+    receipt.value = `已自动签名并发布 Windows V${res.version}，旧暂存包已自动清理，登录页下载与客户端自动更新已同步`
     await refresh()
   } catch (e) {
     error.value = message(e)

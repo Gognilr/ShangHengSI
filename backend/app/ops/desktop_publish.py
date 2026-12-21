@@ -4,8 +4,10 @@ import binascii
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
+import shutil
 import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -33,6 +35,7 @@ from app.security.permissions import ensure, require
 from app.security.sessions import AuthContext, client_ip, require_auth
 
 router = APIRouter()
+log = logging.getLogger(__name__)
 _ops = require("sys.ops")
 _VERSION = r"(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})"
 _INSTALLER_RE = re.compile(rf"^ShanghengSI-({_VERSION})-x64-setup\.exe$")
@@ -165,6 +168,55 @@ def _version_tuple(version):
     return tuple(map(int, version.split(".")))
 
 
+def _cleanup_stale_staged_installers(published_version: str) -> None:
+    """发布新版成功后清理暂存目录中 <= 已发布版本的旧安装包；权限受阻时仅记日志不回滚发布。"""
+    root = staging_root()
+    if not root.is_dir():
+        return
+    cutoff = _version_tuple(published_version)
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        matched = _INSTALLER_RE.fullmatch(entry.name)
+        if not matched:
+            continue
+        if _version_tuple(matched.group(1)) <= cutoff:
+            try:
+                entry.unlink()
+            except OSError as exc:
+                log.warning("清理旧 Windows 暂存包失败：%s (%s)", entry.name, exc)
+
+
+def _cleanup_old_published_versions(root: Path, current_version: str) -> None:
+    """仅保留当前线上最新已发布版本，自动清理旧版本目录与安装链接。"""
+    cutoff = _version_tuple(current_version)
+    installers = root / "installers"
+    if installers.is_dir():
+        for entry in installers.iterdir():
+            matched = _INSTALLER_RE.fullmatch(entry.name)
+            if not matched or _version_tuple(matched.group(1)) >= cutoff:
+                continue
+            try:
+                entry.unlink()
+            except OSError as exc:
+                log.warning("清理旧 Windows 安装链接失败：%s (%s)", entry.name, exc)
+    versions = root / "versions"
+    if versions.is_dir():
+        for entry in versions.iterdir():
+            if entry.is_symlink() or not entry.is_dir() or not re.fullmatch(_VERSION, entry.name):
+                continue
+            if _version_tuple(entry.name) >= cutoff:
+                continue
+            try:
+                shutil.rmtree(entry)
+            except OSError as exc:
+                log.warning("清理旧 Windows 已发布目录失败：%s (%s)", entry.name, exc)
+
+
 @router.get(_ADMIN, dependencies=[Depends(_ops)])
 def status():
     try:
@@ -271,6 +323,7 @@ def publish_staged(
             encoding="utf-8",
         )
         _activate(root, draft, version, body.filename)
+    _cleanup_stale_staged_installers(version)
     audit.record(
         db,
         "desktop_release_published",
@@ -387,6 +440,7 @@ def _activate(root, draft, version, filename):
             link.unlink(missing_ok=True)
             os.rename(target, draft)
             raise
+        _cleanup_old_published_versions(root, version)
 
 
 @router.post(_CLIENT, status_code=201)
@@ -419,6 +473,7 @@ async def publish(request: Request, db: Session = Depends(get_db)):
         db.expire_all()
         await run_in_threadpool(_authorization, request, db)
         await run_in_threadpool(_activate, root, draft, plan["version"], filename)
+    await run_in_threadpool(_cleanup_stale_staged_installers, plan["version"])
     audit.record(db, "desktop_release_published", user_id=user.id, target_type="desktop_release",
                  target_id=plan["version"], detail={"sha256": plan["sha256"]}, ip=client_ip(request))
     db.commit()

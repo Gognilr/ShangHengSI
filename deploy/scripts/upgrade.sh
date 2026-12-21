@@ -62,6 +62,11 @@ if [ -d "$ROOT/caddy" ]; then
   done
 fi
 mkdir -p "$target/server-staging" "$target/desktop-staging" "$target/.ops-socket"
+# 允许 app 容器（appuser 10001:10001）在发布新版 Windows 安装包后自动清理旧暂存包。
+if id -u 10001 >/dev/null 2>&1 || getent group aireview >/dev/null 2>&1; then
+  chown 10001:aireview "$target/desktop-staging" 2>/dev/null || true
+  chmod 0775 "$target/desktop-staging" 2>/dev/null || true
+fi
 cp "$ROOT/docker-compose.yml" "$ROOT/VERSION" "$ROOT/.env.example" "$target/"
 cp -R "$ROOT/scripts/." "$target/scripts/"
 if [ -d "$ROOT/ops-agent" ]; then mkdir -p "$target/ops-agent"; cp -R "$ROOT/ops-agent/." "$target/ops-agent/"; fi
@@ -76,4 +81,29 @@ env_set APP_VERSION "$version"
 stage="启动新版本"
 compose up -d --no-build --pull never </dev/null
 wait_healthy app 300
+# 升级成功后自动清理 server-staging 中版本 <= 新版本的旧升级包，避免持续堆积磁盘。
+if command -v python3 >/dev/null 2>&1 && [ -d "$target/server-staging" ]; then
+  python3 - "$target/server-staging" "$version" <<'PY' || true
+import re, sys
+from pathlib import Path
+root, cur = Path(sys.argv[1]), sys.argv[2]
+ver_re = r"(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})(?:-rc[1-9][0-9]{0,5})?"
+arc_re = re.compile(rf"^aireview-({ver_re})(?:-from-{ver_re})?\.tar\.gz$")
+def key(v):
+    base, _, rc = v.partition("-rc")
+    return (*map(int, base.split(".")), 0 if rc else 1, int(rc) if rc else 0)
+if not re.fullmatch(ver_re, cur):
+    raise SystemExit(0)
+cutoff = key(cur)
+for entry in root.iterdir():
+    if entry.is_symlink() or not entry.is_file():
+        continue
+    m = arc_re.fullmatch(entry.name)
+    if m and key(m.group(1)) <= cutoff:
+        try:
+            entry.unlink()
+        except OSError:
+            pass
+PY
+fi
 info "升级完成：$old_version → $version。旧镜像已保留。"

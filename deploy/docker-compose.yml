@@ -83,7 +83,7 @@ services:
       # 离线包只暂存在 app 专用磁盘卷，不能作宿主部署目录、下载站或执行器输入。
       - update_staging:/data/update-staging
       - desktop_published:/data/desktop-published
-      - ./desktop-staging:/data/desktop-staging:ro
+      - ./desktop-staging:/data/desktop-staging
       - ./server-staging:/data/server-staging:ro
       - ./desktop-release-trust:/etc/aireview/desktop-release-trust:ro
       - ./downloads/desktop:/etc/aireview/desktop-downloads:ro

@@ -132,8 +132,12 @@ export interface PlatformNotify {
 export interface PlatformUpdater {
   /** 通过内网独立签名更新通道检查当前电脑客户端是否有兼容新版本。 */
   check(): Promise<DesktopUpdateCheckResult>
-  /** 下载并严格验签安装包，安全停止后台任务后拉起安装程序并退出当前进程。 */
+  /** 下载并严格验签安装包，安全停止后台任务后拉起被动覆盖安装程序并自动重启。 */
   installAndRestart(): Promise<string>
+  /** 监听后台静默巡检发现的新版本提醒事件（Web 端为空实现）。 */
+  onAvailable(handler: (result: DesktopUpdateCheckResult) => void): () => void
+  /** 监听托盘菜单触发的「检查更新」请求（Web 端为空实现）。 */
+  onCheckRequested(handler: () => void): () => void
   pickRelease(): Promise<{ filename: string; version: string; sha256: string; size: number } | null>
   publishRelease(ticket: string): Promise<void>
 }

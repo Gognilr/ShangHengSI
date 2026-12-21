@@ -449,15 +449,29 @@ pub fn request_explicit_quit(app: &AppHandle) {
 }
 
 /// 从系统托盘触发检查更新（独立后台线程，绝不阻塞 UI）：
-/// - 发现已签名且与公司服务器兼容的新版本时弹出原生确认框展示更新说明；
-/// - 用户确认后下载、严格验签、安全停止后台任务并落盘状态、拉起安装包并退出当前进程；
-/// - 验签失败或服务端不兼容时明确提示并保持原安装不变，绝不循环重启。
+/// - 若公司服务器主窗口已加载，则唤醒主窗口并交给应用内界面显示温和更新提醒与确认弹窗；
+/// - 仅在尚未配置服务器或主窗口暂不可用时，使用轻量原生提示兜底。
 pub fn trigger_tray_update_check(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
-        // 托盘驻留或长闲置释放后，先恢复可参与安装握手的主窗。
         wake_main_window(&app);
-        check_and_prompt_update(&app, false);
+        let state = app.state::<AppState>();
+        let Some(cfg) = state.effective.read().ok().and_then(|g| g.clone()) else {
+            use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+            app.dialog()
+                .message("尚未配置公司服务器地址，请先在「服务器设置」中完成配置。")
+                .title("检查更新 · 商衡SI")
+                .kind(MessageDialogKind::Info)
+                .blocking_show();
+            return;
+        };
+        if let Some(main) = app.get_webview_window("main") {
+            let same_origin = main.url().is_ok_and(|u| is_same_origin(u.as_str(), &cfg.origin));
+            if same_origin && main.emit_to("main", "desktop:update-check", ()).is_ok() {
+                return;
+            }
+        }
+        check_and_push_update(&app, true);
     });
 }
 
@@ -466,78 +480,32 @@ fn still_bound(state: &AppState, cfg: &EffectiveConfig) -> bool {
         active.as_ref().is_some_and(|c| c.webview_profile_key() == cfg.webview_profile_key()))
 }
 
-// true 表示已发现新版，待主窗口重新可见且空闲后再提示。
-fn check_and_prompt_update(app: &AppHandle, automatic: bool) -> bool {
-    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-
+// 后台静默检查更新：仅向主窗口推送应用内提醒事件，绝不弹出原生系统对话框打断用户。
+fn check_and_push_update(app: &AppHandle, force: bool) -> bool {
     let state = app.state::<AppState>();
     let Ok(_checking) = state.update_check.try_lock() else { return false };
     let Some(cfg) = state.effective.read().ok().and_then(|g| g.clone()) else {
-        if !automatic {
-            app.dialog().message("尚未配置公司服务器地址，请先在「服务器设置」中完成配置。")
-                .title("检查更新 · 商衡SI").kind(MessageDialogKind::Info).blocking_show();
-        }
         return false;
     };
-    let (res, signed) = update::check_for_prompt(&cfg);
+    let (res, _signed) = update::check_for_prompt(&cfg);
     if !still_bound(&state, &cfg) { return false; }
     if let (UpdateCheckStatus::Available | UpdateCheckStatus::Unconfigured, Some(latest)) =
         (res.status, res.latest_version.as_deref())
     {
-        // 人工下载与签名发布分开去重，同版本后来完成签发时仍要提示。
         let key = (cfg.webview_profile_key(), format!("{:?}:{latest}", res.status));
-        if automatic {
-            if state.last_update_prompt.lock().is_ok_and(|s| s.as_ref() == Some(&key)) { return false; }
-            if state.lifecycle.busy_count() != 0 || current_update_window(app, &cfg).is_err() {
-                return true;
-            }
+        if !force && state.last_update_prompt.lock().is_ok_and(|s| s.as_ref() == Some(&key)) {
+            return false;
         }
-        if let Ok(mut shown) = state.last_update_prompt.lock() { *shown = Some(key); }
-        if let Some(manifest) = signed {
-            if let Err(err) = confirm_and_install(app, &cfg, &manifest) {
-                // 暂缓或失败不表示用户已跳过该版本；下一轮仍能重试。
-                if let Ok(mut shown) = state.last_update_prompt.lock() { *shown = None; }
-                app.dialog().message(err).title("更新未执行 · 商衡SI")
-                    .kind(MessageDialogKind::Warning).blocking_show();
-            }
-        } else {
-            app.dialog().message(res.message).title("内网下载提醒 · 商衡SI")
-                .kind(MessageDialogKind::Info).blocking_show();
+        let Some(main) = app.get_webview_window("main") else { return true; };
+        let same_origin = main.url().is_ok_and(|u| is_same_origin(u.as_str(), &cfg.origin));
+        if !same_origin { return true; }
+        if main.emit_to("main", "desktop:update-available", &res).is_ok() {
+            if let Ok(mut shown) = state.last_update_prompt.lock() { *shown = Some(key); }
+            return false;
         }
-    } else if !automatic {
-        let (title, kind) = match res.status {
-            UpdateCheckStatus::Incompatible => ("版本暂不兼容 · 商衡SI", MessageDialogKind::Warning),
-            UpdateCheckStatus::Error => ("检查更新失败 · 商衡SI", MessageDialogKind::Warning),
-            _ => ("检查更新 · 商衡SI", MessageDialogKind::Info),
-        };
-        app.dialog().message(res.message).title(title).kind(kind).blocking_show();
+        return true;
     }
     false
-}
-
-// 自动检查、托盘及同源页面的安装请求都必须经过这次原生确认。
-fn confirm_and_install(
-    app: &AppHandle, cfg: &EffectiveConfig, manifest: &update::UpdateManifest,
-) -> Result<Option<String>, String> {
-    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-
-    let state = app.state::<AppState>();
-    if !still_bound(&state, cfg) { return Err(update_gate::DEFER.into()); }
-    let notes = match manifest.notes.trim() {
-        "" => "包含功能与稳定性改进。",
-        text => text,
-    };
-    let prompt = format!(
-        "发现新的商衡SI 正式客户端 v{}（当前电脑 v{APP_VERSION}）。\n\n更新说明：\n{notes}\n\n确认后将从公司服务器下载并严格校验安装包签名，仅在页面、传输和离线队列确认可安全停止后启动安装；有未完成工作时将推迟。",
-        manifest.version
-    );
-    let accepted = app.dialog().message(prompt).title("发现新版本 · 商衡SI")
-        .kind(MessageDialogKind::Info)
-        .buttons(MessageDialogButtons::OkCancelCustom("立即更新".into(), "稍后再说".into()))
-        .blocking_show();
-    if !accepted { return Ok(None); }
-    if !still_bound(&state, cfg) { return Err(update_gate::DEFER.into()); }
-    install_if_quiet(app, cfg, manifest).map(Some)
 }
 
 fn start_automatic_update_checks(app: AppHandle) {
@@ -553,11 +521,9 @@ fn start_automatic_update_checks(app: AppHandle) {
             let visible = app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false));
             let opened = visible && !was_visible;
             was_visible = visible;
-            let ready = deferred && visible && state.lifecycle.busy_count() == 0 &&
-                state.effective.read().ok().and_then(|cfg| cfg.clone())
-                    .is_some_and(|cfg| current_update_window(&app, &cfg).is_ok());
+            let ready = deferred && visible;
             if Instant::now() < next && !opened && !ready { continue; }
-            deferred = check_and_prompt_update(&app, true);
+            deferred = check_and_push_update(&app, false);
             next = Instant::now() + Duration::from_secs(30 * 60);
         }
     });
@@ -890,14 +856,19 @@ fn install_if_quiet(app:&AppHandle,cfg:&EffectiveConfig,confirmed:&update::Updat
 }
 
 #[tauri::command]
-async fn desktop_install_update(app:AppHandle,state:State<'_,AppState>)->Result<String,String>{
+async fn desktop_install_update(app:AppHandle,window:tauri::WebviewWindow,state:State<'_,AppState>)->Result<String,String>{
     let cfg=state.effective.read().map_err(|_|"读取服务器配置失败")?.clone().ok_or("尚未配置公司服务器地址")?;
+    if window.label() != "main" || !window.url().is_ok_and(|u| is_same_origin(u.as_str(), &cfg.origin)) {
+        return Err("仅允许从当前公司服务器主窗口发起更新".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let _checking = state.update_check.try_lock().map_err(|_| "正在检查更新，请稍后重试")?;
+        if !still_bound(&state, &cfg) { return Err(update_gate::DEFER.into()); }
         let (result, signed) = update::check_for_prompt(&cfg);
         let manifest = signed.ok_or(result.message)?;
-        confirm_and_install(&app, &cfg, &manifest)?.ok_or_else(|| "已取消本次更新".to_string())
+        // 用户已在应用内更新弹窗中点击确认，直接下载验签并启动 /P /UPDATE /R 覆盖升级，不再二次弹原生确认框。
+        install_if_quiet(&app, &cfg, &manifest)
     }).await.map_err(|_| "更新任务未正常结束")?
 }
 

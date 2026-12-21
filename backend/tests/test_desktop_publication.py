@@ -84,8 +84,18 @@ def test_server_staged_windows_publication_signs_and_publishes_with_password(env
     installer_name = "ShanghengSI-3.2612.4-x64-setup.exe"
     installer_bytes = b"MZ synthetic staged installer payload"
     installer_sha = hashlib.sha256(installer_bytes).hexdigest()
+    older_name = "ShanghengSI-3.2612.2-x64-setup.exe"
+    newer_name = "ShanghengSI-3.2612.12-x64-setup.exe"
     (staging / installer_name).write_bytes(installer_bytes)
+    (staging / older_name).write_bytes(b"MZ old installer")
+    (staging / newer_name).write_bytes(b"MZ future installer")
     (staging / "ignore-me.txt").write_text("not an installer", encoding="utf-8")
+    # 模拟此前已发布的旧版目录与安装链接
+    old_ver_dir = root / "versions" / "3.2612.1"
+    old_ver_dir.mkdir(parents=True)
+    (old_ver_dir / "ShanghengSI-3.2612.1-x64-setup.exe").write_bytes(b"MZ older published")
+    (root / "installers").mkdir()
+    (root / "installers" / "ShanghengSI-3.2612.1-x64-setup.exe").symlink_to("../versions/3.2612.1/ShanghengSI-3.2612.1-x64-setup.exe")
 
     listing = operator.get("/api/v1/admin/ops/windows-release/staged")
     assert listing.status_code == 200, listing.text
@@ -93,11 +103,11 @@ def test_server_staged_windows_publication_signs_and_publishes_with_password(env
     assert body["available"] is True
     assert body["signing_ready"] is True
     assert body["staging_ready"] is True
-    assert len(body["items"]) == 1
-    assert body["items"][0]["filename"] == installer_name
-    assert body["items"][0]["version"] == "3.2612.4"
-    assert body["items"][0]["sha256"] == installer_sha
-    assert body["items"][0]["publishable"] is True
+    assert [item["filename"] for item in body["items"]] == [newer_name, installer_name, older_name]
+    cur_item = next(item for item in body["items"] if item["filename"] == installer_name)
+    assert cur_item["version"] == "3.2612.4"
+    assert cur_item["sha256"] == installer_sha
+    assert cur_item["publishable"] is True
 
     endpoint = "/api/v1/admin/ops/windows-release/publish-staged"
     payload = {"filename": installer_name, "sha256": installer_sha, "notes": "自动签名测试", "password": DEFAULT_PASSWORD}
@@ -118,6 +128,14 @@ def test_server_staged_windows_publication_signs_and_publishes_with_password(env
     pkg_sig = base64.b64decode(parsed["package"]["signature"])
     key.public_key().verify(pkg_sig, installer_bytes, ec.ECDSA(hashes.SHA256()))
     assert (root / "installers" / installer_name).read_bytes() == installer_bytes
+
+    # 发布完成后自动清理 <= 当前版本的暂存旧包与旧已发布目录，保留未知文件与更高版本暂存包
+    assert not (staging / installer_name).exists()
+    assert not (staging / older_name).exists()
+    assert (staging / newer_name).exists()
+    assert (staging / "ignore-me.txt").exists()
+    assert not old_ver_dir.exists()
+    assert not (root / "installers" / "ShanghengSI-3.2612.1-x64-setup.exe").exists()
 
     # 同一版本不可重复发布
     assert operator.post(endpoint, json=payload, headers={"X-CSRF-Token": csrf}).status_code == 409

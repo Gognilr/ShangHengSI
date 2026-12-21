@@ -288,6 +288,16 @@ export const desktopPlatform: PlatformAdapter = {
     async installAndRestart(): Promise<string> {
       return await invokeDesktop<string>('desktop_install_update')
     },
+    onAvailable(handler: (result: DesktopUpdateCheckResult) => void) {
+      return listenEvent('desktop:update-available', (payload: unknown) => {
+        if (payload && typeof payload === 'object' && 'status' in payload) {
+          handler(payload as DesktopUpdateCheckResult)
+        }
+      })
+    },
+    onCheckRequested(handler: () => void) {
+      return listenEvent('desktop:update-check', () => handler())
+    },
     pickRelease: () => invokeDesktop('desktop_release_pick'),
     publishRelease: ticket => invokeDesktop('desktop_release_publish', { ticket }),
   },

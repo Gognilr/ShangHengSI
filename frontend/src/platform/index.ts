@@ -9,6 +9,7 @@ export type {
   DesktopNotifyPayload,
   DesktopSaveResult,
   DesktopServerInfo,
+  DesktopUpdateCheckResult,
   PdfPrintOptions,
   PdfPrintResult,
   PlatformAdapter,
