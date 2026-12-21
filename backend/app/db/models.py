@@ -265,6 +265,23 @@ class AdminAnnouncementReceipt(Base):
     announcement_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("admin_announcements.id", ondelete="CASCADE"), primary_key=True)
 
 
+class AdminAnnouncementImage(Base):
+    __tablename__ = "admin_announcement_images"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    announcement_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("admin_announcements.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    sort_order: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=0)
+    content_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    width: Mapped[int] = mapped_column(Integer, nullable=False)
+    height: Mapped[int] = mapped_column(Integer, nullable=False)
+    storage_path: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = _ts_now()
+    expires_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, nullable=False, index=True)
+
+
 # ---- 角色与权限点（V31-U5F-07）：权限点固定在 app/security/permissions.py ----
 class Role(Base):
     __tablename__ = "roles"

@@ -18,7 +18,21 @@ from app.backup.service import local_tz
 from app.config import get_settings
 from app.db import jobs
 from app.db.base import utcnow
-from app.db.models import AssistantMessage, AuditLog, BidImage, BidProject, DocNode, Job, LlmCall, ReviewRun, Task, TaskFile, TaskClauseVector
+from app.db.models import (
+    AdminAnnouncementImage,
+    AssistantMessage,
+    AuditLog,
+    BidImage,
+    BidProject,
+    DocNode,
+    Job,
+    LlmCall,
+    ReviewRun,
+    Task,
+    TaskClauseVector,
+    TaskFile,
+)
+from app.files import image_store
 from app.tasks import storage
 from app.tasks.service import delete_task
 from app.worker import job_handler, register_periodic
@@ -258,9 +272,58 @@ def sweep_old_temp_orphans(db: Session, now: datetime | None = None, *, limit=50
         db.rollback()  # 本函数不写库；释放独占发布锁。
 
 
+def cleanup_expired_ops_images(db: Session, now: datetime | None = None, *, limit: int = TASK_LIMIT) -> int:
+    """清理过期的运维图片（通知附图等，默认 180 天），保留文字记录。
+
+    不依赖 5 个业务保留期层配置，即使全设为永久也会独立执行。
+    每次最多清理 limit 条（默认 500），先安全删除磁盘文件，再删除数据库行。
+    """
+    now = now or utcnow()
+    if not 1 <= limit <= TASK_LIMIT:
+        raise ValueError("清理批次须为 1–500")
+    remaining = limit
+    removed = 0
+    # 后续任务（如 V3261213-03 UserFeedbackImage）只需在此列表追加对应模型即可复用。
+    for model in (AdminAnnouncementImage,):
+        if remaining <= 0:
+            break
+        rows = list(
+            db.scalars(
+                select(model)
+                .where(model.expires_at <= now)
+                .order_by(model.expires_at, model.id)
+                .limit(remaining)
+                .with_for_update(skip_locked=True)
+            )
+        )
+        if not rows:
+            continue
+        ids = []
+        for row in rows:
+            try:
+                image_store.delete_image(row.storage_path)
+            except Exception as exc:
+                logger.error("过期运维图片磁盘删除失败 id=%s 错误=%s", row.id, type(exc).__name__)
+                continue
+            ids.append(row.id)
+        if ids:
+            db.execute(delete(model).where(model.id.in_(ids)))
+            removed += len(ids)
+            remaining -= len(ids)
+    db.commit()
+    if removed:
+        logger.info("已清理过期运维图片 %s 张", removed)
+    return removed
+
+
+def _cleanup_ops_images_periodic(db: Session) -> None:
+    cleanup_expired_ops_images(db)
+
+
 @job_handler("retention")
 def handle_retention(db: Session, payload: dict) -> None:
     run_retention(db)
 
 
 register_periodic("retention_schedule", check_retention, 60)
+register_periodic("ops_image_retention", _cleanup_ops_images_periodic, 3600)
