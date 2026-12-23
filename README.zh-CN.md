@@ -207,9 +207,9 @@ docker run --rm --network aireview-test -e TEST_DATABASE_URL=postgresql://postgr
 
 ## 许可证 / License
 
-本项目源码采用 **Functional Source License 1.1（FSL-1.1-ALv2）** 发布，详见 [LICENSE](./LICENSE)：
+本项目源码采用双授权发布：**GNU Affero General Public License v3.0 only（AGPL-3.0-only）**，详见 [LICENSE](./LICENSE)，另有商业授权可选：
 
-- 你可以自由查看、使用、修改本源码用于**非竞争用途**，包括在自己组织内部部署使用；
-- 每个版本发布满两年后，该版本自动转为 Apache License 2.0；
-- 未经权利人事先书面授权，不得基于本软件向第三方提供与本软件功能相同或实质相似的产品或服务；竞争性商业使用请见 [COMMERCIAL_LICENSE.md](./COMMERCIAL_LICENSE.md) 申请商业授权；
+- 你可以在 AGPL-3.0 条款内自由查看、使用、修改、再分发本源码，包括在自己组织内部部署使用；
+- 通过网络向用户提供修改版服务时，AGPL-3.0 要求向这些用户提供对应源码；
+- 不想履行 AGPL-3.0 义务的（例如闭源分发、闭源 SaaS/托管、OEM 集成进闭源产品），请见 [COMMERCIAL_LICENSE.md](./COMMERCIAL_LICENSE.md) 申请商业授权；
 - 「商衡SI / ShangHengSI」名称与标识不包含在源码许可之内，见 [TRADEMARK.md](./TRADEMARK.md)。

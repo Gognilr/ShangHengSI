@@ -207,9 +207,9 @@ docker run --rm --network aireview-test -e TEST_DATABASE_URL=postgresql://postgr
 
 ## ライセンス
 
-本プロジェクトのソースコードは **Functional Source License 1.1（FSL-1.1-ALv2）** のもとで公開されています。詳細は [LICENSE](./LICENSE) をご覧ください：
+本プロジェクトのソースコードはデュアルライセンスで公開されています：**GNU Affero General Public License v3.0 only（AGPL-3.0-only）**（詳細は [LICENSE](./LICENSE)）と、別途の商用ライセンスです：
 
-- 本ソースコードは、ご自身の組織内でのデプロイを含め、**非競合目的**であれば自由に閲覧・使用・改変できます；
-- 各バージョンは、リリースから満2年が経過すると、自動的に Apache License 2.0 に移行します；
-- 権利者の事前の書面による許諾なく、本ソフトウェアをもとに、本ソフトウェアと同一または実質的に類似する機能を持つ製品・サービスを第三者に提供してはなりません。競合する商用利用については [COMMERCIAL_LICENSE.md](./COMMERCIAL_LICENSE.md) をご覧のうえ、商用ライセンスをお申し込みください；
+- AGPL-3.0 の条件の範囲内であれば、ご自身の組織内でのデプロイを含め、本ソースコードを自由に閲覧・使用・改変・再配布できます；
+- 改変版をネットワーク経由でユーザーに提供する場合、AGPL-3.0 により対応するソースコードの提供が必要です；
+- AGPL-3.0 の義務を履行したくない場合（クローズドソースでの配布、クローズドソースの SaaS／ホスティング、クローズドソース製品への OEM 組み込みなど）は、[COMMERCIAL_LICENSE.md](./COMMERCIAL_LICENSE.md) をご覧のうえ、商用ライセンスをお申し込みください；
 - 「商衡SI / ShangHengSI」の名称およびロゴは、ソースコードのライセンスには含まれません。[TRADEMARK.md](./TRADEMARK.md) をご覧ください。

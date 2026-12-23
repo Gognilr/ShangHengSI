@@ -207,9 +207,9 @@ The running server reports its `APP_VERSION` under Settings → Personal → Ver
 
 ## License
 
-This project's source code is released under the **Functional Source License 1.1 (FSL-1.1-ALv2)**; see [LICENSE](./LICENSE):
+This project's source code is dual-licensed under the **GNU Affero General Public License v3.0 only (AGPL-3.0-only)**; see [LICENSE](./LICENSE), with a separate commercial license available:
 
-- You may freely view, use and modify this source code for **non-competing purposes**, including deploying it inside your own organization;
-- Two years after each version is released, that version automatically converts to the Apache License 2.0;
-- Without the licensor's prior written authorization, you must not use this software to provide third parties with a product or service having the same or substantially similar functionality as this software; for competing commercial use, please apply for a commercial license as described in [COMMERCIAL_LICENSE.md](./COMMERCIAL_LICENSE.md);
+- You may freely view, use, modify and redistribute this source code under the AGPL-3.0, including deploying it inside your own organization;
+- If you offer a modified version to users over a network, the AGPL-3.0 requires you to offer those users the corresponding source code;
+- If you do not want to meet the AGPL-3.0 obligations (for example closed-source distribution, closed-source SaaS/hosting, or OEM bundling into a closed-source product), please apply for a commercial license as described in [COMMERCIAL_LICENSE.md](./COMMERCIAL_LICENSE.md);
 - The "商衡SI / ShangHengSI" name and logos are not covered by the source code license; see [TRADEMARK.md](./TRADEMARK.md).
