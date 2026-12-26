@@ -272,10 +272,11 @@ def process_job(
         else:
             jobs.fail(db, job_id, error_code)
     ms = int((time.monotonic() - started) * 1000)
+    cid = f"job-{job_id}"
     if error_code is None:
-        logger.info("job %s 完成 type=%s task=%s 耗时=%sms", job_id, job_type, task_id, ms)
+        logger.info("job %s 完成 cid=%s type=%s task=%s 耗时=%sms", job_id, cid, job_type, task_id, ms)
     else:
-        logger.error("job %s 失败 type=%s task=%s 耗时=%sms 错误=%s", job_id, job_type, task_id, ms, error_code)
+        logger.error("job %s 失败 cid=%s type=%s task=%s 耗时=%sms 错误=%s", job_id, cid, job_type, task_id, ms, error_code)
 
 
 def _worker_loop(

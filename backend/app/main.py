@@ -1,10 +1,12 @@
 """FastAPI 入口。所有路由统一挂载在 /api/v1 下（SPEC 19.1）。"""
 import logging
 import threading
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, Depends, FastAPI
+from fastapi.responses import JSONResponse
 
 from app.admin.model import router as admin_model_router
 from app.models_api import router as models_router
@@ -105,6 +107,47 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     yield
 
 
+class _CorrelationAndSafeErrorMiddleware:
+    """最外层 ASGI 兜底：分配请求关联号并在异常逃逸到 Uvicorn 前拦截，防止堆栈与参数泄露（PRD-A03 / P2-03）。"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        cid = uuid.uuid4().hex[:12]
+        scope.setdefault("state", {})["correlation_id"] = cid
+        response_started = False
+
+        async def send_with_cid(message):
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+                headers = list(message.get("headers") or [])
+                if not any(k.lower() == b"x-correlation-id" for k, _ in headers):
+                    headers.append((b"x-correlation-id", cid.encode("ascii")))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_cid)
+        except Exception as exc:
+            method = scope.get("method", "")
+            path = scope.get("path", "")
+            logging.getLogger("app.main").error(
+                "未处理的服务器异常 cid=%s %s %s: %s", cid, method, path, type(exc).__name__
+            )
+            if not response_started:
+                resp = JSONResponse(
+                    status_code=500,
+                    content={"code": "INTERNAL_ERROR", "message": "服务器内部错误"},
+                    headers={"X-Correlation-Id": cid},
+                )
+                await resp(scope, receive, send)
+
+
 def create_app() -> FastAPI:
     setup_logging()
     # 不暴露自动生成的接口文档
@@ -116,6 +159,7 @@ def create_app() -> FastAPI:
         openapi_url=None,
         lifespan=lifespan,
     )
+    app.add_middleware(_CorrelationAndSafeErrorMiddleware)
     register_error_handlers(app)
     app.include_router(build_api_router())
     app.include_router(invoice_oa_webhook_router)

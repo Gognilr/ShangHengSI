@@ -73,7 +73,7 @@ services:
       - sh
       - -c
       # 进程数默认 1（V31Q-114）：每个进程各加载一份实体识别与向量模型（约 2.4 GiB），确认页的分段缓存也按进程各存一份
-      - alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${APP_WORKERS:-1} --no-access-log
+      - alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${APP_WORKERS:-1} --no-access-log --log-level warning
     volumes:
       - ./models.yaml:/etc/aireview/models.yaml:ro
       - ../transcriber/models/asr/MANIFEST.sha256:/etc/aireview/model-manifests/asr.sha256:ro

@@ -158,3 +158,118 @@ def test_logs_do_not_contain_text_names_amounts_or_key(db_sessionmaker, alice, l
     for value in (API_KEY, "星河", "北辰", "Orion", "400,000", "625,000", "13800138000", "针状石油焦",
                   "付款按北辰公司要求", "Meridian"):
         assert value not in log, value
+
+
+def test_prd_a03_four_failure_paths_zero_leak_with_correlation(db_sessionmaker, alice, llm, monkeypatch, caplog):
+    """验收 3：四类失败（解析异常、数据库写入失败、模型异常/上游回显、worker/服务器未捕获异常）均布置不同虚构标记，
+    检查应用日志、任务失败原因、审计日志、客户端响应四处零命中，且均可用关联号定位失败阶段。"""
+    import httpx
+    from sqlalchemy.exc import StatementError
+    from app.db import jobs, session as db_session
+    from app.db.models import AuditLog, Job, LlmCall
+    from app.llm import gateway
+    from app.tasks import pipeline
+    from app import worker
+
+    c, h = alice
+    caplog.set_level(logging.DEBUG)
+
+    # 四组不同虚构敏感标记
+    m_parse_file = "机密并购合同_天穹集团_980万"
+    m_parse_text = "MARK_PARSE_TEXT_1101"
+    m_db_val = "MARK_DB_PARAM_2202"
+    m_upstream = "MARK_UPSTREAM_ECHO_3303"
+    m_upstream_key = "sk-upstream-secret-4404"
+    m_worker_exc = "MARK_WORKER_TRACE_5505"
+
+    # 1. 解析异常：文件名和正文均带虚构标记（正常上传后在解析阶段触发 ParseError）
+    from app.parsing.model import ParseError
+    d = docx.Document()
+    d.add_paragraph(f"机密条款：{m_parse_text}")
+    buf = io.BytesIO()
+    d.save(buf)
+    r_up = c.post(
+        f"{API_PREFIX}/tasks",
+        headers=h,
+        data={"stance": "sales", "source": "outgoing", "policy": "ai"},
+        files=[("files", (f"{m_parse_file}.docx", buf.getvalue(), "application/octet-stream"))],
+    )
+    assert r_up.status_code == 201
+    parse_tid = uuid.UUID(r_up.json()["id"])
+    with monkeypatch.context() as mp:
+        mp.setattr(pipeline, "_parse_file", lambda *a, **k: (_ for _ in ()).throw(ParseError("文件内容损坏，无法解析")))
+        with db_sessionmaker() as db:
+            pipeline.parse_task(db, parse_tid)
+            t_failed = db.get(Task, parse_tid)
+            assert t_failed.status == "parse_failed"
+            assert m_parse_file not in (t_failed.error_message or "")
+            assert m_parse_text not in (t_failed.error_message or "")
+    r_detail = c.get(f"{API_PREFIX}/tasks/{parse_tid}")
+    assert r_detail.status_code == 200 and r_detail.headers.get("x-correlation-id")
+    assert m_parse_file not in (r_detail.json().get("error_message") or "")
+
+    # 2. 数据库引擎启用 hide_parameters=True 且数据库异常不回显参数，客户端 500 带关联号
+    from app.config import get_settings
+    monkeypatch.setenv("DATABASE_URL", db_sessionmaker.kw["bind"].url.render_as_string(hide_password=False))
+    get_settings.cache_clear()
+    db_session.get_engine.cache_clear()
+    eng = db_session.get_engine()
+    try:
+        assert eng.hide_parameters is True
+    finally:
+        eng.dispose()
+        db_session.get_engine.cache_clear()
+        get_settings.cache_clear()
+    # 触发包含敏感参数的数据库 StatementError 经 FastAPI 异常处理，核对响应与日志
+    from app.tasks import router as tasks_router
+    def boom_db(*args, **kwargs):
+        raise StatementError("insert failed", "INSERT INTO t VALUES (%s)", (m_db_val,), ValueError(m_db_val), hide_parameters=True)
+    monkeypatch.setattr(tasks_router.service, "list_tasks", boom_db)
+    r_500 = c.get(f"{API_PREFIX}/tasks")
+    assert r_500.status_code == 500
+    cid_500 = r_500.headers.get("x-correlation-id")
+    assert cid_500 and r_500.json() == {"code": "INTERNAL_ERROR", "message": "服务器内部错误"}
+    assert m_db_val not in r_500.text
+
+    # 3. 模型异常与上游回显（含虚构原文与密钥）
+    def upstream_502(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(502, json={"error": {"message": f"upstream echo {m_upstream} key={m_upstream_key}"}})
+    monkeypatch.setattr(gateway, "TRANSPORT", httpx.MockTransport(upstream_502))
+    with db_sessionmaker() as db:
+        with pytest.raises(gateway.GatewayError) as ge:
+            gateway.call_model(db, model_id=1, purpose="test",
+                               messages=[{"role": "user", "content": "脱敏正文"}], retry=False)
+        call_row = db.get(LlmCall, ge.value.llm_call_id)
+        assert call_row.status == "error" and call_row.error_code == "HTTP_ERROR"
+        assert call_row.response_text is None and call_row.response_text_enc is None
+        assert m_upstream not in (call_row.error_message or "")
+        assert m_upstream_key not in (call_row.error_message or "")
+
+    # 4. worker 失败（嵌套异常携带虚构标记）
+    def failing_handler(db, payload):
+        try:
+            raise ValueError(f"inner {m_worker_exc}")
+        except ValueError as e:
+            raise RuntimeError(f"outer {m_worker_exc}") from e
+
+    monkeypatch.setitem(worker.HANDLERS, "parse", failing_handler)
+    with db_sessionmaker() as db:
+        j = jobs.enqueue(db, "parse", {"task_id": str(parse_tid)})
+        db.commit()
+        jid = j.id
+    worker.process_job(db_sessionmaker, jid, "parse", {"task_id": str(parse_tid)})
+    with db_sessionmaker() as db:
+        j_row = db.get(Job, jid)
+        assert j_row.status == "failed" and j_row.last_error == "RuntimeError"
+
+    # 四处核验：应用日志、审计日志、任务失败原因、客户端响应均零命中，且均有关联号
+    log_text = _app_log(caplog)
+    with db_sessionmaker() as db:
+        audit_dump = " ".join(str(a.detail) for a in db.scalars(select(AuditLog)))
+    for marker in (m_parse_file, m_parse_text, m_db_val, m_upstream, m_upstream_key, m_worker_exc):
+        assert marker not in log_text, f"日志泄露: {marker}"
+        assert marker not in audit_dump, f"审计泄露: {marker}"
+    assert f"cid={cid_500}" in log_text
+    assert f"cid=job-{jid}" in log_text
+    assert f"llm_call {ge.value.llm_call_id}" in log_text
+    assert f"cid=parse-{parse_tid}" in log_text

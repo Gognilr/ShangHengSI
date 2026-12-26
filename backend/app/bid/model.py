@@ -1018,7 +1018,8 @@ def run(db, task):
     try:
         model = select_model(db, None, "review", structured=True)
     except AppError as exc:
-        _fail(db, task_id, str(exc))
+        logger.warning("标书模型核对选型失败 cid=bid-%s code=%s", task_id, exc.code)
+        _fail(db, task_id, exc.message)
         return
     project = _project(db, task)
     state = _state(project)
@@ -1031,7 +1032,10 @@ def run(db, task):
                                          user_id=task.owner_id, task_id=task.id, task_title=task.title, json_mode=True)
             items = _parse(outcome.content)
         except gateway.GatewayError as exc:
-            _fail(db, task_id, f"出口复检拦截：{gateway.describe_reasons(exc.reasons)}" if exc.reasons else str(exc))
+            logger.warning("标书模型核对网关失败 cid=bid-%s 批次=%s code=%s", task_id, index + 1, exc.code)
+            msg = (f"出口复检拦截：{gateway.describe_reasons(exc.reasons)}" if exc.reasons
+                   else (gateway.error_summary_for(exc.code) or gateway.MESSAGES["HTTP_ERROR"]))
+            _fail(db, task_id, msg)
             return
         except _Stale:
             _fail(db, task_id, "片段有变化，请重新准备")

@@ -189,7 +189,8 @@ def _fail(db: Session, task_id: uuid.UUID, file_name: str | None, reason: str) -
     if task is None:  # 解析期间任务被删除
         return
     task.status = "parse_failed"
-    task.error_message = f"{file_name}：{reason}" if file_name else reason
+    # 失败原因只保留受控中文说明，不拼入可能含企业名/金额的原始文件名（PRD-A03 / P2-03）。
+    task.error_message = reason
     db.commit()
 
 
@@ -249,7 +250,7 @@ def parse_task(db: Session, task_id: uuid.UUID, file_ids: list[str] | None = Non
         for key, mode in saved:
             storage.delete_original(key, storage_mode=mode)
         _fail(db, task_id, current, str(exc))
-        logger.info("task %s 解析失败", task_id)
+        logger.info("task %s 解析失败 cid=parse-%s", task_id, task_id)
     except Exception:
         db.rollback()
         for key, mode in saved:
@@ -317,7 +318,7 @@ def _parse_assistant(db: Session, task: Task, files: list[TaskFile], old_files: 
                 file.media = {**(file.media or {}), 'stage': 'failed', 'error': 'decode_failed'}
                 file.parse_error = str(exc)
         _fail(db, task_id, current, str(exc))
-        logger.info("task %s 解析失败", task_id)
+        logger.info("task %s 解析失败 cid=parse-%s", task_id, task_id)
     except Exception:
         db.rollback()
         for key, mode in saved:

@@ -1,4 +1,5 @@
 """助手 worker：分段提交代号正文，停止与失败均保留已生成部分，不自动重发。"""
+import logging
 import time
 import uuid
 
@@ -11,6 +12,8 @@ from app.db.models import AssistantMessage, Task
 from app.llm import gateway
 from app.security.errors import AppError
 from app.worker import job_handler
+
+logger = logging.getLogger("app.assistant.job")
 
 
 @job_handler("assist")
@@ -154,13 +157,15 @@ def handle_assist(db: Session, payload: dict) -> None:
             if compare_tokens is not None:
                 row.tokens_in, row.tokens_out = compare_tokens
             db.commit()
-    except Exception:
+        logger.warning("助手生成失败 cid=assist-%s task=%s code=%s", mid, tid, exc.code)
+    except Exception as exc:
         db.rollback()
         row = db.get(AssistantMessage, mid, with_for_update=True)
         if row is not None:
             row.content_redacted = content or row.content_redacted
             row.status, row.error_code = "failed", "ASSIST_INTERRUPTED"
             db.commit()
+        logger.error("助手生成异常 cid=assist-%s task=%s 错误=%s", mid, tid, type(exc).__name__)
         raise
 
 

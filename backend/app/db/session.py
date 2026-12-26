@@ -25,7 +25,7 @@ def get_engine(*, pool_size: int | None = None, max_overflow: int | None = None)
         options["pool_size"] = pool_size
     if max_overflow is not None:
         options["max_overflow"] = max_overflow
-    return create_engine(normalize_url(url), pool_pre_ping=True, **options)
+    return create_engine(normalize_url(url), pool_pre_ping=True, hide_parameters=True, **options)
 
 
 @lru_cache

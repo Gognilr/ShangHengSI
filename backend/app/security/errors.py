@@ -3,6 +3,7 @@
 错误响应与日志都不得回显请求内容：422 只返回固定说明，500 只记录异常类型。
 """
 import logging
+import uuid
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -10,6 +11,14 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 logger = logging.getLogger(__name__)
+
+
+def correlation_id_of(request: Request) -> str:
+    cid = getattr(request.state, "correlation_id", None)
+    if not cid:
+        cid = uuid.uuid4().hex[:12]
+        request.state.correlation_id = cid
+    return cid
 
 
 class AppError(Exception):
@@ -40,27 +49,31 @@ _HTTP_ERRORS = {
 }
 
 
-def error_response(status: int, code: str, message: str) -> JSONResponse:
-    return JSONResponse(status_code=status, content={"code": code, "message": message})
+def error_response(status: int, code: str, message: str, *, correlation_id: str | None = None) -> JSONResponse:
+    headers = {"X-Correlation-Id": correlation_id} if correlation_id else None
+    return JSONResponse(status_code=status, content={"code": code, "message": message}, headers=headers)
 
 
 def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
-    async def _app_error(_: Request, exc: AppError) -> JSONResponse:
-        return error_response(exc.status, exc.code, exc.message)
+    async def _app_error(request: Request, exc: AppError) -> JSONResponse:
+        return error_response(exc.status, exc.code, exc.message, correlation_id=correlation_id_of(request))
 
     @app.exception_handler(StarletteHTTPException)
-    async def _http_error(_: Request, exc: StarletteHTTPException) -> JSONResponse:
+    async def _http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
         code, message = _HTTP_ERRORS.get(exc.status_code, ("HTTP_ERROR", "请求失败"))
-        return error_response(exc.status_code, code, message)
+        return error_response(exc.status_code, code, message, correlation_id=correlation_id_of(request))
 
     @app.exception_handler(RequestValidationError)
-    async def _validation_error(_: Request, __: RequestValidationError) -> JSONResponse:
-        # 不回显具体字段值，避免把请求内容写进响应
-        return error_response(422, "VALIDATION_ERROR", "请求参数不正确")
+    async def _validation_error(request: Request, __: RequestValidationError) -> JSONResponse:
+        # 不回显具体字段值，避免把请求内容写进响应或日志
+        cid = correlation_id_of(request)
+        logger.warning("请求参数校验失败 cid=%s %s %s", cid, request.method, request.url.path)
+        return error_response(422, "VALIDATION_ERROR", "请求参数不正确", correlation_id=cid)
 
     @app.exception_handler(Exception)
     async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
-        # 只记录异常类型和路径，不输出堆栈（堆栈可能带出节点文本，SPEC 17.7）
-        logger.error("未处理的异常 %s %s: %s", request.method, request.url.path, type(exc).__name__)
-        return error_response(500, "INTERNAL_ERROR", "服务器内部错误")
+        # 只记录关联号、异常类型和路径，不输出堆栈或嵌套异常消息（SPEC 17.7、PRD-A03）
+        cid = correlation_id_of(request)
+        logger.error("未处理的异常 cid=%s %s %s: %s", cid, request.method, request.url.path, type(exc).__name__)
+        return error_response(500, "INTERNAL_ERROR", "服务器内部错误", correlation_id=cid)

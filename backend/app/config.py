@@ -126,8 +126,51 @@ def read_secret_file(path: str) -> bytes:
     return p.read_bytes()
 
 
-# 可能在日志中带出文档内容的第三方库
-_CONTENT_LOGGERS = ("pdfminer", "pdfplumber", "pypdfium2", "PIL", "openpyxl", "docx", "python_multipart", "multipart", "httpx", "httpcore")
+# 可能在日志中带出文档内容、SQL 参数或完整堆栈的第三方库
+_CONTENT_LOGGERS = (
+    "pdfminer", "pdfplumber", "pypdfium2", "PIL", "openpyxl", "docx",
+    "python_multipart", "multipart", "httpx", "httpcore",
+    "sqlalchemy.engine", "sqlalchemy.pool", "uvicorn.error",
+)
+
+
+class _SafeLogFilter(logging.Filter):
+    """阻止堆栈、嵌套异常与密钥片段写入标准输出日志（PRD-A03 / P2-03）。"""
+
+    _SECRET_RE = None
+
+    @classmethod
+    def _pattern(cls):
+        if cls._SECRET_RE is None:
+            import re
+            cls._SECRET_RE = re.compile(
+                r"(?:Bearer\s+[A-Za-z0-9._\-]{6,}|\b(?:sk|key|token)-[A-Za-z0-9_\-]{6,})",
+                re.IGNORECASE,
+            )
+        return cls._SECRET_RE
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.exc_info:
+            exc_type = record.exc_info[0]
+            exc_name = exc_type.__name__ if exc_type is not None else "Exception"
+            record.exc_info = None
+            record.exc_text = None
+            record.msg = f"{record.getMessage()} [{exc_name}]"
+            record.args = ()
+        elif record.exc_text:
+            record.exc_text = None
+        if record.stack_info:
+            record.stack_info = None
+        if isinstance(record.msg, str) and not record.args:
+            record.msg = self._pattern().sub("***", record.msg)
+        elif record.args:
+            try:
+                rendered = record.getMessage()
+            except Exception:
+                rendered = str(record.msg)
+            record.msg = self._pattern().sub("***", rendered)
+            record.args = ()
+        return True
 
 
 def setup_logging() -> None:
@@ -137,13 +180,20 @@ def setup_logging() -> None:
     解析库在 DEBUG 级别会输出文档内容（如 pdfminer 逐个记录内容流中的文字），这些日志器固定为 WARNING，
     即使 root 级别被调低也不输出（M4-07 日志安全测试发现）。
     """
+    safe_filter = _SafeLogFilter()
     for name in _CONTENT_LOGGERS:
-        logging.getLogger(name).setLevel(logging.WARNING)
+        lg = logging.getLogger(name)
+        lg.setLevel(logging.WARNING)
+        if not any(isinstance(f, _SafeLogFilter) for f in lg.filters):
+            lg.addFilter(safe_filter)
     root = logging.getLogger()
+    if not any(isinstance(f, _SafeLogFilter) for f in root.filters):
+        root.addFilter(safe_filter)
     if any(getattr(h, "_aireview", False) for h in root.handlers):
         return
     handler = logging.StreamHandler(sys.stdout)
     handler._aireview = True  # type: ignore[attr-defined]
+    handler.addFilter(safe_filter)
     handler.setFormatter(
         logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
     )
