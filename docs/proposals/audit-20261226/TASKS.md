@@ -13,7 +13,7 @@
 | 01 | [PRD-00](PLAN.md#prd-00) | 固定候选、整改范围和验证基线 | 无 | 小 | GPT-6.3 Astra · medium | GPT-6.3 Astra · Ultra | 34 项均有基线处置，分支和授权明确 | [提示词](prompts/PRD-00.md) | 已完成（2026-12-26，中等推理执行者，[报告](reports/PRD-00.md)） |
 | 02 | [PRD-A01](PLAN.md#prd-a01) | 补齐主线和 PR 的可核验 CI | 00 | 中 | GPT-6.3 Astra · medium | GPT-6.3 Astra · Ultra | 检查与提交逐一对应，失败能阻断 | [提示词](prompts/PRD-A01.md) | 待确认，未启动 |
 | 03 | [PRD-A02](PLAN.md#prd-a02) | 闭合账号找回和历史原件授权 | 00 | 大 | GPT-6.3 Astra · medium | GPT-6.3 Astra · Ultra | 本人可恢复，管理员不能单方接管 | [提示词](prompts/PRD-A02.md) | 已完成（2026-12-26，中等推理执行者，[报告](reports/PRD-A02.md)） |
-| 04 | [PRD-A03](PLAN.md#prd-a03) | 统一外发审计、正文留存和异常日志 | 00 | 大 | GPT-6.3 Astra · medium | GPT-6.3 Astra · Ultra | 非本人无正文，存量可清理，失败不回显 | [提示词](prompts/PRD-A03.md) | 待确认，未启动 |
+| 04 | [PRD-A03](PLAN.md#prd-a03) | 统一外发审计、正文留存和异常日志 | 00 | 大 | GPT-6.3 Astra · medium | GPT-6.3 Astra · Ultra | 非本人无正文，存量可清理，失败不回显 | [提示词](prompts/PRD-A03.md) | 已完成（2026-12-26，中等推理执行者，[报告](reports/PRD-A03.md)） |
 | 05 | [PRD-A04](PLAN.md#prd-a04) | 统一升级预检、配置保护和业务恢复 | 00 | 大 | GPT-6.3 Astra · medium | GPT-6.3 Astra · Ultra | 缺条件先停，假健康不报成功，能恢复 | [提示词](prompts/PRD-A04.md) | 待确认，未启动 |
 | 06 | [PRD-A05](PLAN.md#prd-a05) | 修复独立发票工具水印渲染 | 00 | 小 | GPT-6.3 Astra · medium | GPT-6.3 Astra · Ultra | 水印按文字显示，预览和打印一致 | [提示词](prompts/PRD-A05.md) | 待确认，未启动 |
 | 07 | [PRD-A06](PLAN.md#prd-a06) | 核准制品许可并校正随包声明 | 00 | 大 | GPT-6.3 Astra · medium | GPT-6.3 Astra · Ultra | 每类制品有一致声明和分发判断 | [提示词](prompts/PRD-A06.md) | 待确认，未启动 |

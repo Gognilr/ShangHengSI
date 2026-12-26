@@ -49,6 +49,11 @@
 - **尚未确认时**　先去非必要展示。历史正文清除、期限改变、扩大调阅范围与密钥轮换须另确认。
 - **关联任务**　[PRD-A03](PLAN.md#prd-a03)、[PRD-B05](PLAN.md#prd-b05)、[PRD-B06](PLAN.md#prd-b06)、[PRD-U01](PLAN.md#prd-u01)
 - **记录**　待确认，未作决定。
+- **2026-12-26 工程安全默认实现记录（PRD-A03，隔离工程阶段按 Q04 最严默认安全边界实施；最终留存期限调整、历史生产正文清除授权与例外调查审批细则留待数据责任人与安全负责人正式签认）**：
+  - 常规管理与审计接口（`GET /admin/outbound-logs`、`GET /admin/outbound-logs/{id}` 与 `Data.vue`）彻底移除 `request_text`、`response_text` 与自由文本 `error_message`，仅返回元数据（状态、时间、模型、字数、Token、耗时、费用、拦截类别、规范化 `error_code`/`error_summary` 与关联号 `llm-{id}`），查阅详情写入脱敏审计 `view_outbound_meta`。
+  - 保留期内仅任务所有者本人可通过按轮回执入口（`/runs/{id}/sent`、标书 `sent_view`）解密查阅本人外发回执（非本人 404），并写入访问审计（`view_sent` / `view_bid_sent`）。
+  - 经迁移 `0086_encrypt_llm_call_bodies.py` 新增 `request_text_enc`、`response_text_enc`、`request_chars`、`error_code`、`body_cleared_at`：成功调用使用现有主密钥 AES-256-GCM 加密留存并置空裸明文列；失败调用零正文且不留存上游原始回显；拦截调用零正文；提供幂等分批迁移 `migrate_legacy_outbound_bodies`（逐条解密校验后再清空旧明文列）；原件过期清理、结果/未完成清理、已删任务清理与外发保留期清理均联动清除加密正文并写 `body_cleared_at`；主密钥轮换（`rotate.py`）自动重加密 `_enc` 列并加密清空未迁移旧明文。
+  - 留存停点：生产库历史明文正文分批迁移执行窗口、调整外发默认保留期（当前默认 180 天）、扩大例外调阅范围及生产主密钥轮换均须另行审批确认。
 
 <a id="q05"></a>
 ## Q05　升级信任、配置与恢复目标
@@ -58,6 +63,8 @@
 - **尚未确认时**　仅做隔离 VM 演练。签名私钥、生产机、正式备份及覆库操作一律排除。
 - **关联任务**　[PRD-A03](PLAN.md#prd-a03)、[PRD-A04](PLAN.md#prd-a04)、[PRD-U03](PLAN.md#prd-u03)、[PRD-Z](PLAN.md#prd-z)
 - **记录**　待确认，未作决定。
+- **2026-12-26 隔离恢复策略联动记录（PRD-A03，仅限隔离测试库验证；签名公钥、生产机、正式备份与覆库操作一律维持排除）**：
+  - `backup/restore.py::_after_restore` 已启用 `hide_parameters=True`，在恢复兼容 `0086` 结构的数据库后自动重跑外发正文过期策略（清除已超期与已删任务外发正文）并尝试分批加密迁移备份中残留的旧明文，确保备份恢复后绝不回退到明文或重新暴露已过期外发正文；实际生产恢复目标与 VM 升级演练留待 `PRD-A04` 与 Q05 正式签认。
 
 <a id="q06"></a>
 ## Q06　双授权与依赖交付
