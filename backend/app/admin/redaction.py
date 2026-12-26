@@ -71,9 +71,12 @@ def redaction_stats(days: int = Query(30, ge=1, le=365), db: DbSession = Depends
 @router.get('/keep-terms', dependencies=[Depends(_terms)])
 def list_keep_terms(q: str = Query('', max_length=100), page: int = Query(1, ge=1, le=100000),
                     db: DbSession = Depends(get_db)) -> dict:
+    """只列出 2 位及以上不同用户保留的待审批共享候选与已认可共享词；单人个人保留词不进审批列表，避免泄露其他用户原文。"""
+    from app.redaction import keep_terms
+
     groups = {}
     for row in db.scalars(select(KeepTerm).order_by(KeepTerm.created_at.desc(), KeepTerm.id)):
-        group = groups.setdefault(row.term_hash, {'term_hash': row.term_hash, 'term': crypto.decrypt_text(row.term_enc),
+        group = groups.setdefault(row.term_hash, {'term_hash': row.term_hash, 'term_enc': row.term_enc,
                                   'users': set(), 'approved': False, 'hit_count': 0, 'last_hit_at': None})
         if row.user_id is None:
             group['approved'] = True
@@ -83,39 +86,76 @@ def list_keep_terms(q: str = Query('', max_length=100), page: int = Query(1, ge=
         if row.last_hit_at and (group['last_hit_at'] is None or row.last_hit_at > group['last_hit_at']):
             group['last_hit_at'] = row.last_hit_at
     items = []
+    needle = parties.normalize(q)
     for group in groups.values():
         users = len(group.pop('users'))
-        group['status'] = '已认可' if group.pop('approved') else ('已共享' if users >= 2 else '个人')
-        group['users'] = users
-        if parties.normalize(q) in parties.normalize(group['term']):
-            items.append(group)
+        approved = group.pop('approved')
+        if not approved and users < keep_terms.SHARED_CANDIDATE_MIN_USERS:
+            continue
+        term = crypto.decrypt_text(group.pop('term_enc'))
+        if needle and needle not in parties.normalize(term):
+            continue
+        items.append({
+            'term_hash': group['term_hash'],
+            'term': term,
+            'users': users,
+            'status': '已认可' if approved else '待审批',
+            'scope': keep_terms.SHARED_SCOPE_LABEL,
+            'hit_count': group['hit_count'],
+            'last_hit_at': group['last_hit_at'],
+        })
     return {'items': items[(page - 1) * PAGE_SIZE:page * PAGE_SIZE], 'total': len(items), 'page': page, 'page_size': PAGE_SIZE}
 
 
-def _keep_row(db, digest):
-    row = db.scalar(select(KeepTerm).where(KeepTerm.term_hash == digest))
-    if row is None:
+def _shared_keep_rows(db: DbSession, digest: str) -> tuple[list[KeepTerm], bool, int]:
+    """仅允许访问共享候选（>=2 人）或已认可共享词；单人个人保留词按不存在处理，避免探测他人原文。"""
+    from app.redaction import keep_terms
+
+    rows = list(db.scalars(select(KeepTerm).where(KeepTerm.term_hash == digest).order_by(KeepTerm.created_at, KeepTerm.id)))
+    approved = any(r.user_id is None for r in rows)
+    users = len({r.user_id for r in rows if r.user_id is not None})
+    if not rows or (not approved and users < keep_terms.SHARED_CANDIDATE_MIN_USERS):
         raise NotFoundError('KEEP_TERM_NOT_FOUND', '术语不存在')
-    return row
+    return rows, approved, users
 
 
 @router.post('/keep-terms/{term_hash}/approve', dependencies=[Depends(_terms)])
 def approve_keep_term(term_hash: str, request: Request, admin: User = Depends(current_user),
                       db: DbSession = Depends(get_db)) -> dict:
     from sqlalchemy.dialects.postgresql import insert
-    row = _keep_row(db, term_hash)
+    from app.redaction import keep_terms
+
+    rows, _approved, _users = _shared_keep_rows(db, term_hash)
+    row = rows[0]
+    word = crypto.decrypt_text(row.term_enc)
+    if keep_terms.is_protected(db, word):
+        raise AppError(422, 'KEEP_TERM_PROTECTED', '该词受敏感词或强规则保护，不能设为共享保留')
     db.execute(insert(KeepTerm).values(id=uuid.uuid4(), term_hash=row.term_hash, term_enc=row.term_enc,
                user_id=None, approved_by=admin.id, created_at=utcnow()).on_conflict_do_nothing())
     audit.record(db, 'setting_update', user_id=admin.id, target_type='setting', target_id='keep_terms',
                  detail={'op': 'approve', 'count': 1}, ip=client_ip(request))
     db.commit()
-    return {'approved': True}
+    return {'approved': True, 'status': '已认可', 'scope': keep_terms.SHARED_SCOPE_LABEL}
+
+
+@router.post('/keep-terms/{term_hash}/revoke', dependencies=[Depends(_terms)])
+def revoke_keep_term(term_hash: str, request: Request, admin: User = Depends(current_user),
+                     db: DbSession = Depends(get_db)) -> dict:
+    """撤销共享审批：仅删除共享行（user_id IS NULL），新任务立即恢复默认遮盖，不影响个人保留。"""
+    _rows, approved, _users = _shared_keep_rows(db, term_hash)
+    if not approved:
+        raise NotFoundError('KEEP_TERM_NOT_FOUND', '共享审批不存在')
+    count = db.execute(delete(KeepTerm).where(KeepTerm.term_hash == term_hash, KeepTerm.user_id.is_(None))).rowcount
+    audit.record(db, 'setting_update', user_id=admin.id, target_type='setting', target_id='keep_terms',
+                 detail={'op': 'revoke', 'count': count}, ip=client_ip(request))
+    db.commit()
+    return {'approved': False, 'status': '待审批'}
 
 
 @router.delete('/keep-terms/{term_hash}', status_code=204, dependencies=[Depends(_terms)])
 def delete_keep_term(term_hash: str, request: Request, admin: User = Depends(current_user),
                      db: DbSession = Depends(get_db)) -> Response:
-    _keep_row(db, term_hash)
+    _shared_keep_rows(db, term_hash)
     count = db.execute(delete(KeepTerm).where(KeepTerm.term_hash == term_hash)).rowcount
     audit.record(db, 'setting_update', user_id=admin.id, target_type='setting', target_id='keep_terms',
                  detail={'op': 'delete', 'count': count}, ip=client_ip(request))

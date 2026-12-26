@@ -1,4 +1,6 @@
 """V31-S-03：术语记忆代表用例，样本全为虚构，模型不外发。"""
+import uuid
+
 import pytest
 from sqlalchemy import select
 
@@ -55,22 +57,78 @@ def test_personal_memory_applies_and_counts_only_parsing(make_user, login, ready
         assert db.scalar(select(KeepTerm.hit_count)) == 1
 
 
-def test_two_users_share_and_admin_can_approve_delete(make_user, login, ready_task, db_sessionmaker):
+def test_two_users_create_pending_candidate_until_approved_and_revoked(make_user, login, ready_task, db_sessionmaker):
+    """PRD-B03 / Q08：单人保留仅本人有效且不进管理列表；两人保留仅产生待审批候选，丙仍默认遮盖；
+    管理员显式审批后才在约定边界对丙生效，撤销后丙的新任务立即恢复遮盖；强规则同名仍受保护。"""
     first, second, third = [make_user(name) for name in ('first', 'second', 'third')]
-    c, headers = retain(ready_task, first, login)
+    c, _headers = retain(ready_task, first, login)
     assert c.get(ADMIN).status_code == 403
-    retain(ready_task, second, login)
-    with db_sessionmaker() as db:
-        assert parties.normalize(WORD) in keep_terms.effective(db, third.id)
     make_user('biz', role='biz_admin')
     admin, csrf = login('biz')
     ah = {'X-CSRF-Token': csrf}
+
+    # 单人保留词绝不出现在管理审批列表，也不可被管理员探测或审批（防泄露他人原文）
+    assert admin.get(ADMIN, params={'q': WORD}).json()['items'] == []
+    single_hash = engine.term_hash(WORD)
+    assert admin.post(f'{ADMIN}/{single_hash}/approve', headers=ah).status_code == 404
+    assert admin.delete(f'{ADMIN}/{single_hash}', headers=ah).status_code == 404
+
+    # 甲乙各保留同一词后，仅产生待审批候选，丙仍默认遮盖
+    retain(ready_task, second, login)
+    with db_sessionmaker() as db:
+        assert parties.normalize(WORD) not in keep_terms.effective(db, third.id)
+    third_client, _ = login('third')
+    third_before = task_with_word(ready_task, third)
+    before_suspect = next(s for s in third_client.get(f'{API_PREFIX}/tasks/{third_before.id}/redaction').json()['suspects']
+                          if s['text'] == WORD)
+    assert before_suspect['kept_by'] is None and before_suspect['placeholder'] is not None
+    assert WORD not in third_client.get(f'{API_PREFIX}/tasks/{third_before.id}/redaction/outbound').json()['text']
+
+    # 管理端仅见汇总候选（不含用户身份或原文片段），状态为“待审批”
     item = admin.get(ADMIN, params={'q': WORD}).json()['items'][0]
-    assert item['users'] == 2 and item['status'] == '已共享'
+    assert item['users'] == 2 and item['status'] == '待审批'
+    assert set(item) == {'term_hash', 'term', 'users', 'status', 'scope', 'hit_count', 'last_hit_at'}
     path = ADMIN + '/' + item['term_hash']
-    assert admin.post(path + '/approve', headers=ah).status_code == 200
+
+    # 批准后对丙生效
+    r = admin.post(path + '/approve', headers=ah)
+    assert r.status_code == 200 and r.json()['approved'] is True
     assert admin.get(ADMIN).json()['items'][0]['status'] == '已认可'
+    with db_sessionmaker() as db:
+        assert parties.normalize(WORD) in keep_terms.effective(db, third.id)
+    third_approved = task_with_word(ready_task, third)
+    approved_suspect = next(s for s in third_client.get(f'{API_PREFIX}/tasks/{third_approved.id}/redaction').json()['suspects']
+                            if s['text'] == WORD)
+    assert approved_suspect['kept_by'] == 'memory' and approved_suspect['placeholder'] is None
+
+    # 撤销审批后，丙的新任务立即恢复默认遮盖，甲乙本人记忆不受影响
+    rev = admin.post(path + '/revoke', headers=ah)
+    assert rev.status_code == 200 and rev.json()['approved'] is False
+    assert admin.get(ADMIN).json()['items'][0]['status'] == '待审批'
+    with db_sessionmaker() as db:
+        assert parties.normalize(WORD) not in keep_terms.effective(db, third.id)
+        assert parties.normalize(WORD) in keep_terms.effective(db, first.id)
+    third_revoked = task_with_word(ready_task, third)
+    revoked_suspect = next(s for s in third_client.get(f'{API_PREFIX}/tasks/{third_revoked.id}/redaction').json()['suspects']
+                           if s['text'] == WORD)
+    assert revoked_suspect['kept_by'] is None and revoked_suspect['placeholder'] is not None
+    assert WORD not in third_client.get(f'{API_PREFIX}/tasks/{third_revoked.id}/redaction/outbound').json()['text']
+
+    # 强规则同名（例如电话、企业全称）即使强行写入历史 KeepTerm 行也不生效且不可审批
+    with db_sessionmaker() as db:
+        phone_hash = engine.term_hash('13912345678')
+        db.add_all([
+            KeepTerm(id=uuid.uuid4(), term_hash=phone_hash, term_enc=crypto.encrypt_text('13912345678'), user_id=first.id),
+            KeepTerm(id=uuid.uuid4(), term_hash=phone_hash, term_enc=crypto.encrypt_text('13912345678'), user_id=second.id),
+            KeepTerm(id=uuid.uuid4(), term_hash=phone_hash, term_enc=crypto.encrypt_text('13912345678'), user_id=None),
+        ])
+        db.commit()
+        assert parties.normalize('13912345678') not in keep_terms.effective(db, third.id)
+    assert admin.post(f'{ADMIN}/{phone_hash}/approve', headers=ah).status_code == 422
+
+    # 删除后全部清理
     assert admin.delete(path, headers=ah).status_code == 204
+    assert admin.delete(f'{ADMIN}/{phone_hash}', headers=ah).status_code == 204
     with db_sessionmaker() as db:
         assert list(db.scalars(select(KeepTerm))) == []
 

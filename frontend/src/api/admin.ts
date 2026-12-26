@@ -207,7 +207,7 @@ export interface TermPage {
 
 export interface RedactionSettings { mask_quantity: boolean; date_shift: boolean }
 export interface KeepTerm {
-  term_hash: string; term: string; users: number; status: '个人' | '已共享' | '已认可'
+  term_hash: string; term: string; users: number; status: '待审批' | '已认可'; scope: string
   hit_count: number; last_hit_at: string | null
 }
 export interface RedactionStats {
@@ -218,7 +218,8 @@ export interface RedactionStats {
 }
 export const adminApi = {
   keepTerms: ({ q = '', page = 1 }: { q?: string; page?: number } = {}) => http.get<{ items: KeepTerm[]; total: number; page: number; page_size: number }>('/admin/keep-terms', { q, page }),
-  approveKeepTerm: (hash: string) => http.post<{ approved: boolean }>(`/admin/keep-terms/${hash}/approve`),
+  approveKeepTerm: (hash: string) => http.post<{ approved: boolean; status: string; scope: string }>(`/admin/keep-terms/${hash}/approve`),
+  revokeKeepTerm: (hash: string) => http.post<{ approved: boolean; status: string }>(`/admin/keep-terms/${hash}/revoke`),
   removeKeepTerm: (hash: string) => http.delete<void>(`/admin/keep-terms/${hash}`),
   redactionStats: (days: number) => http.get<RedactionStats>('/admin/redaction/stats', { days }),
   reviewSettings: () => http.get<{ send_ratios: boolean }>('/admin/settings/review'),
