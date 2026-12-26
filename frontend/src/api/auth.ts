@@ -60,14 +60,34 @@ export interface MeResult extends LoginResult {
   version: string
 }
 
+export interface RecoveryCodeStatus {
+  configured: boolean
+  remaining: number
+  created_at: string | null
+}
+
+export interface RecoveryCodesResult {
+  codes: string[]
+  created_at: string
+}
+
 export const authApi = {
   login: (username: string, password: string) =>
     http.post<LoginResult>('/auth/login', { username, password }, { silent401: true }),
+  recoverLogin: (username: string, recoveryCode: string, newPassword: string) =>
+    http.post<LoginResult>(
+      '/auth/login',
+      { username, recovery_code: recoveryCode, new_password: newPassword },
+      { silent401: true },
+    ),
   logout: () => http.post<void>('/auth/logout', undefined, { silent401: true }),
   // 探测登录状态：未登录是正常情况，由调用方（路由守卫）决定去向，不触发全局 401 跳转
   me: () => http.get<MeResult>('/auth/me', undefined, { silent401: true }),
   changePassword: (oldPassword: string, newPassword: string) =>
     http.post<void>('/auth/password', { old_password: oldPassword, new_password: newPassword }),
+  recoveryCodeStatus: () => http.get<RecoveryCodeStatus>('/auth/recovery-codes/status'),
+  regenerateRecoveryCodes: (currentPassword: string) =>
+    http.post<RecoveryCodesResult>('/auth/recovery-codes/regenerate', { current_password: currentPassword }),
   devices: () => http.get<Device[]>('/auth/sessions'),
   endDevice: (id: string) => http.delete<void>(`/auth/sessions/${id}`),
   endOtherDevices: () => http.post<void>('/auth/sessions/logout-others'),

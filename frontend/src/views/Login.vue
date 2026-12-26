@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import type { FormInstance, FormRules, InputInstance } from 'element-plus'
-import { BookOpen, Check, EyeOff, HardDrive, Lock, MonitorDown, ReceiptText, Server, ShieldCheck, Sparkle, Undo2, User } from '@lucide/vue'
+import { BookOpen, Check, EyeOff, HardDrive, KeyRound, Lock, MonitorDown, ReceiptText, Server, ShieldCheck, Sparkle, Undo2, User } from '@lucide/vue'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { authApi } from '@/api/auth'
 import { getDesktopDownloadUrl } from '@/api/desktopDownload'
 import { ApiError } from '@/api/http'
 import SiLogo from '@/components/brand/SiLogo.vue'
@@ -57,10 +58,64 @@ const PasswordCred = (window as unknown as { PasswordCredential?: PasswordCreden
 const certUrl = `http://${location.hostname}/cert/`
 
 /**
- * 首次改密并进登录卡（澄明二版 6.3，V36Q-11）：首次登录或被管理员重置密码后，登录成功的同一张卡切到第二步，
+ * 首次改密并进登录卡（澄明二版 6.3，V36Q-11）：首次登录须改密时，登录成功的同一张卡切到第二步，
  * 不进入主框架。已登录但须改密的会话（例如在第二步刷新）由路由守卫送回这里。
  */
 const step = computed<1 | 2>(() => auth.isLoggedIn && auth.mustChangePassword ? 2 : 1)
+const loginMode = ref<'password' | 'recovery'>('password')
+
+/* ---- 本人受控账号恢复（PRD-A02 / P1-12） ---- */
+const recRef = ref<FormInstance>()
+const recForm = reactive({ username: '', code: '', next: '', again: '' })
+const recErr = ref('')
+const recovering = ref(false)
+function openRecoveryMode() {
+  recForm.username = form.username.trim()
+  recForm.code = ''
+  recForm.next = ''
+  recForm.again = ''
+  recErr.value = ''
+  errorText.value = ''
+  loginMode.value = 'recovery'
+}
+function backToPasswordLogin() {
+  recForm.code = ''
+  recForm.next = ''
+  recForm.again = ''
+  recErr.value = ''
+  loginMode.value = 'password'
+}
+function checkRecAgain(_r: unknown, v: string, cb: (e?: Error) => void) {
+  cb(v === recForm.next ? undefined : new Error('两次输入的密码不一致'))
+}
+const recRules: FormRules = {
+  username: [{ required: true, message: '请输入用户名', trigger: 'blur' }],
+  code: [{ required: true, message: '请输入本人离线应急恢复码', trigger: 'blur' }],
+  next: [{ required: true, message: '请输入新密码', trigger: 'blur' }, { validator: checkNext, trigger: 'blur' }],
+  again: [{ required: true, message: '请再次输入新密码', trigger: 'blur' }, { validator: checkRecAgain, trigger: 'blur' }],
+}
+function onRecInput(field: 'username' | 'code' | 'next' | 'again', value: string) {
+  recErr.value = ''
+  if (value) recRef.value?.clearValidate(field)
+}
+async function submitRecovery() {
+  recErr.value = ''
+  if (!recRef.value || !(await recRef.value.validate().catch(() => false))) return
+  recovering.value = true
+  try {
+    await authApi.recoverLogin(recForm.username.trim(), recForm.code.trim(), recForm.next)
+    await auth.refresh(false)
+    recForm.code = ''
+    recForm.next = ''
+    recForm.again = ''
+    toast('密码已重设，旧设备上的登录已全部退出')
+    await router.replace(safeRedirect())
+  } catch (e) {
+    recErr.value = e instanceof ApiError ? e.message : '账号恢复失败，请核对恢复码与审批状态后重试'
+  } finally {
+    recovering.value = false
+  }
+}
 
 onMounted(async () => {
   if (platform.isDesktop) {
@@ -238,9 +293,9 @@ const tripAria = STOPS.map((s, i) => `第 ${i + 1} 站 ${s.title}`).join('，')
             <img :src="companyLogoUrl" alt="公司标志" @load="companyLogoReady = true" @error="companyLogoReady = false">
           </span>
         </div>
-        <section class="login-form si-card" :aria-labelledby="step === 1 ? 'login-title' : 'pwd-title'">
+        <section class="login-form si-card" :aria-labelledby="step === 1 ? (loginMode === 'recovery' ? 'recovery-title' : 'login-title') : 'pwd-title'">
           <Transition :name="fx === 'full' ? 'card-slide' : fx === 'lite' ? 'card-fade' : ''" mode="out-in">
-            <div v-if="step === 1" key="s1" class="step">
+            <div v-if="step === 1 && loginMode === 'password'" key="s1" class="step">
               <h1 id="login-title">登录</h1>
               <p class="subtitle">请使用内部分发的账号登录</p>
               <p v-if="auth.sessionNotice" class="session-notice" role="status">{{ auth.sessionNotice }}</p>
@@ -258,12 +313,35 @@ const tripAria = STOPS.map((s, i) => `第 ${i + 1} 站 ${s.title}`).join('，')
                 <div v-else-if="!platform.isDesktop" class="remember-row"><el-checkbox v-model="remember">记住账号</el-checkbox><span class="hint">密码由浏览器保存</span></div>
                 <el-button type="primary" native-type="submit" :loading="submitting" class="submit">登录</el-button>
               </el-form>
+              <p class="recovery-entry">
+                忘记密码？<el-button link type="primary" @click="openRecoveryMode">使用本人恢复码找回</el-button>
+              </p>
               <nav class="login-downloads" aria-label="下载">
                 <a v-if="desktopDownloadUrl" :href="desktopDownloadUrl" download><MonitorDown :size="14" :stroke-width="1.75" /><span>下载桌面客户端</span></a>
                 <a v-if="!platform.isDesktop" href="/downloads/windows/ShanghengInvoice-x64-ocr-setup.exe" download><ReceiptText :size="14" :stroke-width="1.75" /><span>下载发票管家</span></a>
                 <a href="/manual.pdf" download="系统使用说明书.pdf"><BookOpen :size="14" :stroke-width="1.75" /><span>下载使用说明</span></a>
                 <a v-if="!platform.isDesktop" :href="certUrl" target="_blank" rel="noopener" class="cert-link"><ShieldCheck :size="14" :stroke-width="1.75" /><span>下载根证书</span></a>
               </nav>
+            </div>
+            <div v-else-if="step === 1 && loginMode === 'recovery'" key="s-rec" class="step">
+              <h1 id="recovery-title">账号恢复</h1>
+              <p class="subtitle">须先由管理员发起并经另一名管理员审批通过后，在 15 分钟内凭本人离线恢复码重设密码</p>
+              <el-form ref="recRef" :model="recForm" :rules="recRules" label-position="top" @submit.prevent="submitRecovery">
+                <el-form-item label="用户名" prop="username">
+                  <el-input v-model="recForm.username" aria-label="用户名" autocomplete="username" @input="onRecInput('username', $event)"><template #prefix><User :size="16" :stroke-width="1.75" /></template></el-input>
+                </el-form-item>
+                <el-form-item label="本人离线恢复码" prop="code" :error="recErr">
+                  <el-input v-model="recForm.code" aria-label="本人离线恢复码" autocomplete="off" placeholder="例如 ABCD-EFGH-JKLM" @input="onRecInput('code', $event)"><template #prefix><KeyRound :size="16" :stroke-width="1.75" /></template></el-input>
+                </el-form-item>
+                <el-form-item label="新密码" prop="next">
+                  <el-input v-model="recForm.next" aria-label="新密码" type="password" show-password autocomplete="new-password" maxlength="128" placeholder="至少 8 位，含字母和数字" @input="onRecInput('next', $event)"><template #prefix><Lock :size="16" :stroke-width="1.75" /></template></el-input>
+                </el-form-item>
+                <el-form-item label="再次输入新密码" prop="again">
+                  <el-input v-model="recForm.again" aria-label="再次输入新密码" type="password" show-password autocomplete="new-password" maxlength="128" @input="onRecInput('again', $event)"><template #prefix><Lock :size="16" :stroke-width="1.75" /></template></el-input>
+                </el-form-item>
+                <el-button type="primary" native-type="submit" :loading="recovering" class="submit">验证并重设密码</el-button>
+              </el-form>
+              <p class="quit"><el-button link type="primary" :disabled="recovering" @click="backToPasswordLogin">返回密码登录</el-button></p>
             </div>
             <div v-else key="s2" class="step">
               <ol class="steps" aria-label="步骤">
@@ -350,6 +428,7 @@ h1 { font: var(--si-font-title-lg); margin: 0 0 6px; }
 .login-form :deep(.el-form-item) { margin-bottom: 22px; }
 .remember-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; column-gap: 8px; margin: -4px 0 20px; }
 .submit { width: 100%; height: 44px; }
+.recovery-entry { display: flex; align-items: center; justify-content: center; gap: 2px; margin: 14px 0 0; font: var(--si-font-meta); color: var(--si-ink-3); }
 .session-notice { margin: 0 0 16px; padding: 8px 12px; border-radius: var(--si-radius-control); color: var(--si-warn-ink); background: var(--si-warn-soft); font: var(--si-font-body); }
 .login-downloads { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 14px; margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--si-hair); }
 .login-downloads a { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 3px 2px; border: 0; border-radius: 0; background: transparent; color: var(--si-ink-2); font: var(--si-font-meta); text-decoration: none; transition: color var(--si-d1) var(--si-ease-out); }

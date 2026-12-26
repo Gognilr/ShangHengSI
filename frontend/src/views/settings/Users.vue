@@ -412,30 +412,75 @@ async function forceLogout(row: UserRow) {
   }
 }
 
-// ---- 重置密码 ----
-const resetRef = ref<FormInstance>()
-const resetTarget = ref<UserRow | null>(null)
-const resetForm = reactive({ password: '' })
-const resetting = ref(false)
+// ---- 受控账号恢复（PRD-A02 / P1-12：严禁管理员代设登录密码） ----
+const recoveryTarget = ref<UserRow | null>(null)
+const recoveryReason = ref('')
+const recoverySubmitting = ref(false)
+const recoveryError = ref('')
 
-function openReset(row: UserRow) {
-  resetTarget.value = row
-  resetForm.password = ''
-  resetRef.value?.clearValidate()
+const activeRecovery = computed(() => recoveryTarget.value?.active_recovery ?? null)
+const isRecoveryInitiator = computed(
+  () => Boolean(activeRecovery.value?.initiator_id && activeRecovery.value.initiator_id === auth.user?.id),
+)
+
+function openRecovery(row: UserRow) {
+  recoveryTarget.value = row
+  recoveryReason.value = ''
+  recoveryError.value = ''
 }
 
-async function submitReset() {
-  if (!resetTarget.value || !resetRef.value || !(await resetRef.value.validate().catch(() => false))) return
-  resetting.value = true
+function syncRecoveryTarget() {
+  if (!recoveryTarget.value) return
+  const fresh = items.value.find(row => row.id === recoveryTarget.value?.id) ?? null
+  recoveryTarget.value = fresh
+}
+
+async function submitInitiateRecovery() {
+  if (!recoveryTarget.value || recoverySubmitting.value) return
+  recoverySubmitting.value = true
+  recoveryError.value = ''
   try {
-    await adminUsersApi.resetPassword(resetTarget.value.id, resetForm.password)
-    ElMessage.success('密码已重置，该账号须在下次登录时修改密码')
-    resetTarget.value = null
+    const res = await adminUsersApi.initiateRecovery(recoveryTarget.value.id, recoveryReason.value.trim() || undefined)
+    ElMessage.success(res.message || (res.account_frozen ? '账号已冻结并退出全部设备' : '已发起账号恢复申请'))
     await load()
+    if (res.account_frozen) recoveryTarget.value = null
+    else syncRecoveryTarget()
   } catch (e) {
-    ElMessage.error(errText(e, '重置失败，请稍后重试'))
+    recoveryError.value = errText(e, '发起账号恢复失败，请稍后重试')
   } finally {
-    resetting.value = false
+    recoverySubmitting.value = false
+  }
+}
+
+async function submitApproveRecovery() {
+  if (!recoveryTarget.value || !activeRecovery.value || recoverySubmitting.value) return
+  recoverySubmitting.value = true
+  recoveryError.value = ''
+  try {
+    const res = await adminUsersApi.approveRecovery(recoveryTarget.value.id, activeRecovery.value.id)
+    ElMessage.success(res.message || '审批已通过，已开启 15 分钟本人恢复窗口')
+    await load()
+    syncRecoveryTarget()
+  } catch (e) {
+    recoveryError.value = errText(e, '审批失败，请稍后重试')
+  } finally {
+    recoverySubmitting.value = false
+  }
+}
+
+async function submitRejectRecovery() {
+  if (!recoveryTarget.value || !activeRecovery.value || recoverySubmitting.value) return
+  recoverySubmitting.value = true
+  recoveryError.value = ''
+  try {
+    const res = await adminUsersApi.rejectRecovery(recoveryTarget.value.id, activeRecovery.value.id)
+    ElMessage.success(res.message || '已处理该恢复申请')
+    await load()
+    recoveryTarget.value = null
+  } catch (e) {
+    recoveryError.value = errText(e, '操作失败，请稍后重试')
+  } finally {
+    recoverySubmitting.value = false
   }
 }
 
@@ -557,14 +602,18 @@ async function submitReset() {
                 <span class="login-time">{{ row.last_login_at ? formatDateTimeMinute(row.last_login_at) : '未记录' }}</span>
               </div>
               <div role="cell" class="status-cell">
-                <SiBadge :tone="row.status === 'active' ? 'ok' : 'neutral'" dot>{{ userStatusLabel(row.status) }}</SiBadge>
+                <div class="status-stack">
+                  <SiBadge :tone="row.status === 'active' ? 'ok' : 'neutral'" dot>{{ userStatusLabel(row.status) }}</SiBadge>
+                  <SiBadge v-if="row.active_recovery?.status === 'pending_approval'" tone="warn">恢复待审批</SiBadge>
+                  <SiBadge v-else-if="row.active_recovery?.status === 'ready'" tone="brand">待本人恢复</SiBadge>
+                </div>
               </div>
               <div role="cell" class="actions-column row-actions">
                 <el-button v-if="row.organization" link type="primary" @click="openUser(row, 'edit')">编辑账号</el-button>
                 <el-button v-else link type="primary" :disabled="!canAssign" @click="openUser(row, 'assign')">分配归属</el-button>
                 <RowMore>
                   <el-dropdown-item v-if="!row.organization" @click="openUser(row, 'edit')">编辑账号</el-dropdown-item>
-                  <el-dropdown-item @click="openReset(row)">重置密码</el-dropdown-item>
+                  <el-dropdown-item v-if="!isSelf(row)" @click="openRecovery(row)">账号恢复</el-dropdown-item>
                   <el-dropdown-item v-if="row.online" @click="forceLogout(row)">强制下线</el-dropdown-item>
                   <el-dropdown-item v-if="!isSelf(row)" divided :class="{ 'danger-item': row.status === 'active' }" @click="toggleStatus(row)">{{ row.status === 'active' ? '停用账号' : '启用账号' }}</el-dropdown-item>
                 </RowMore>
@@ -726,17 +775,80 @@ async function submitReset() {
       </template>
     </el-drawer>
 
-    <el-dialog :model-value="resetTarget !== null" title="重置密码" width="min(480px, 96vw)" :close-on-click-modal="false" @close="resetTarget = null">
-      <el-form ref="resetRef" :model="resetForm" :rules="{ password: rules.password }" label-width="140px" @submit.prevent="submitReset">
-        <el-form-item label="账号">{{ resetTarget?.username }}（{{ resetTarget?.display_name }}）</el-form-item>
-        <el-form-item label="新密码" prop="password">
-          <el-input v-model="resetForm.password" type="password" show-password autocomplete="new-password" placeholder="至少 8 位，含字母和数字" @input="resetRef?.clearValidate('password')" />
-        </el-form-item>
-        <div class="hint">重置后该账号会立即退出登录，下次登录须修改密码。</div>
-      </el-form>
+    <el-dialog :model-value="recoveryTarget !== null" title="账号恢复" width="min(520px, 96vw)" :close-on-click-modal="false" @close="recoveryTarget = null">
+      <div v-if="recoveryTarget" class="recovery-dialog">
+        <dl class="values">
+          <div><dt>目标账号</dt><dd>{{ recoveryTarget.username }}（{{ recoveryTarget.display_name }}）</dd></div>
+          <div>
+            <dt>本人核验渠道</dt>
+            <dd>
+              <SiBadge :tone="recoveryTarget.has_recovery_codes ? 'ok' : 'warn'" dot>
+                {{ recoveryTarget.has_recovery_codes ? '已配置本人离线恢复码' : '未配置本人离线恢复码' }}
+              </SiBadge>
+            </dd>
+          </div>
+        </dl>
+
+        <template v-if="activeRecovery?.status === 'pending_approval'">
+          <SiNotice
+            type="warning"
+            :closable="false"
+            :title="isRecoveryInitiator ? '你发起了本次恢复申请，禁止同人自批' : '该账号有一笔待审批的恢复申请'"
+          >
+            <p class="recovery-note">
+              {{ isRecoveryInitiator
+                ? '请通知另一名账号管理员完成审批。审批通过后，由本人在 15 分钟内凭离线恢复码重设密码。'
+                : '批准后将再次吊销该账号全部会话与设备，并开启 15 分钟短时窗口供本人凭离线恢复码设密。管理员无法代设密码或读取其历史原件。' }}
+            </p>
+            <p class="recovery-meta">有效期至：{{ formatDateTime(activeRecovery.expires_at) }}</p>
+          </SiNotice>
+        </template>
+
+        <template v-else-if="activeRecovery?.status === 'ready'">
+          <SiNotice type="info" :closable="false" title="审批已通过，等待本人完成恢复">
+            <p class="recovery-note">请通知本人在截止时间前前往登录页点击「使用本人恢复码找回」，凭离线恢复码亲自设置新密码。</p>
+            <p class="recovery-meta">截止时间：{{ formatDateTime(activeRecovery.expires_at) }}</p>
+          </SiNotice>
+        </template>
+
+        <template v-else-if="recoveryTarget.has_recovery_codes">
+          <SiNotice type="info" :closable="false" title="受控双人审批恢复">
+            <p class="recovery-note">系统禁止管理员代设登录密码。发起后将立即退出该账号全部在线设备，并须由另一名账号管理员审批，再由本人凭离线恢复码重设密码。</p>
+          </SiNotice>
+          <el-form label-position="top" @submit.prevent="submitInitiateRecovery">
+            <el-form-item label="申请事由（可选，不含敏感信息）">
+              <el-input v-model="recoveryReason" maxlength="200" placeholder="例如：本人申请忘记密码恢复" />
+            </el-form-item>
+          </el-form>
+        </template>
+
+        <template v-else>
+          <SiNotice type="warning" :closable="false" title="无本人独立核验渠道，仅允许冻结账号">
+            <p class="recovery-note">该账号尚未设置本人离线应急恢复码。为防止单方接管历史原件，系统拒绝签发临时密码；确认后将冻结该账号并退出全部登录设备，请转线下核验与企业政策审批。</p>
+          </SiNotice>
+        </template>
+
+        <SiNotice v-if="recoveryError" type="error" :closable="false" :title="recoveryError" />
+      </div>
       <template #footer>
-        <el-button @click="resetTarget = null">取消</el-button>
-        <el-button type="primary" :loading="resetting" @click="submitReset">确定</el-button>
+        <el-button :disabled="recoverySubmitting" @click="recoveryTarget = null">关闭</el-button>
+        <template v-if="activeRecovery?.status === 'pending_approval'">
+          <el-button :loading="recoverySubmitting" @click="submitRejectRecovery">
+            {{ isRecoveryInitiator ? '撤销申请' : '拒绝申请' }}
+          </el-button>
+          <el-button v-if="!isRecoveryInitiator" type="primary" :loading="recoverySubmitting" @click="submitApproveRecovery">
+            批准恢复
+          </el-button>
+        </template>
+        <template v-else-if="activeRecovery?.status === 'ready'">
+          <el-button type="danger" plain :loading="recoverySubmitting" @click="submitRejectRecovery">撤销恢复</el-button>
+        </template>
+        <template v-else-if="recoveryTarget?.has_recovery_codes">
+          <el-button type="primary" :loading="recoverySubmitting" @click="submitInitiateRecovery">发起账号恢复</el-button>
+        </template>
+        <template v-else>
+          <el-button type="danger" :loading="recoverySubmitting" @click="submitInitiateRecovery">冻结并退出全部设备</el-button>
+        </template>
       </template>
     </el-dialog>
   </div>
@@ -837,6 +949,10 @@ async function submitReset() {
 .values + .org-note { margin-top: 8px; }
 .drawer-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .drawer-actions :deep(.el-button + .el-button) { margin-left: 0; }
+.status-stack { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.recovery-dialog { display: grid; gap: 14px; }
+.recovery-note { margin: 0; color: var(--si-ink-2); font: var(--si-font-body); }
+.recovery-meta { margin: 6px 0 0; color: var(--si-ink-3); font: var(--si-font-meta); font-variant-numeric: tabular-nums; }
 @container accounts (max-width: 960px) {
   .row-head, .urow { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1.25fr) minmax(0, .8fr) minmax(110px, .9fr) max-content minmax(108px, max-content); }
   .login-column { display: none; }

@@ -42,6 +42,26 @@ export interface ActiveClient {
   last_heartbeat_at: string
 }
 
+export interface AccountRecoverySummary {
+  id: string
+  user_id: string
+  status: 'pending_approval' | 'ready' | 'completed' | 'rejected' | 'cancelled' | 'expired' | 'frozen_no_channel'
+  initiator_id: string | null
+  approver_id: string | null
+  reason: string | null
+  created_at: string
+  approved_at: string | null
+  expires_at: string
+  completed_at: string | null
+  account_frozen?: boolean
+  message?: string | null
+}
+
+export interface AccountRecoveryState {
+  has_recovery_codes: boolean
+  active_recovery: AccountRecoverySummary | null
+}
+
 export interface UserRow {
   organization: AccountAssignment | null
   id: string
@@ -57,6 +77,8 @@ export interface UserRow {
   is_online: boolean
   last_active_at: string | null
   active_clients: ActiveClient[]
+  has_recovery_codes?: boolean
+  active_recovery?: AccountRecoverySummary | null
   created_at: string
 }
 
@@ -79,8 +101,13 @@ export const adminUsersApi = {
   list: () => http.get<{ items: UserRow[] }>('/admin/users'),
   create: (body: UserCreateBody) => http.post<UserRow>('/admin/users', body),
   update: (id: string, body: UserPatchBody) => http.patch<UserRow>(`/admin/users/${id}`, body),
-  resetPassword: (id: string, newPassword: string) =>
-    http.post<void>(`/admin/users/${id}/reset-password`, { new_password: newPassword }),
+  getRecovery: (id: string) => http.get<AccountRecoveryState>(`/admin/users/${id}/recovery`),
+  initiateRecovery: (id: string, reason?: string) =>
+    http.post<AccountRecoverySummary>(`/admin/users/${id}/recovery`, reason ? { reason } : {}),
+  approveRecovery: (id: string, recoveryId: string) =>
+    http.post<AccountRecoverySummary>(`/admin/users/${id}/recovery/${recoveryId}/approve`),
+  rejectRecovery: (id: string, recoveryId: string) =>
+    http.post<AccountRecoverySummary>(`/admin/users/${id}/recovery/${recoveryId}/reject`),
   forceLogout: (id: string) => http.post<void>(`/admin/users/${id}/logout`),
   kickSession: (userId: string, sessionId: string) =>
     http.delete<void>(`/admin/users/${userId}/sessions/${sessionId}`),
