@@ -19,7 +19,7 @@
 | 07 | [PRD-A06](PLAN.md#prd-a06) | 核准制品许可并校正随包声明 | 00 | 大 | GPT-6.3 Astra · medium | GPT-6.3 Astra · Ultra | 每类制品有一致声明和分发判断 | [提示词](prompts/PRD-A06.md) | 待确认，未启动 |
 | 08 | [PRD-B01](PLAN.md#prd-b01) | 统一虚构样本、改前基线和评测口径 | 00 | 中 | GPT-6.3 Astra · medium | GPT-6.3 Astra · Ultra | 错位、漏答与重复命中能被分别计量 | [提示词](prompts/PRD-B01.md) | 已完成（2026-12-26，中等推理执行者，[报告](reports/PRD-B01.md)） |
 | 09 | [PRD-B02](PLAN.md#prd-b02) | 一次核对数字账号与编号文字出站 | B01 | 中 | GPT-6.3 Astra · medium | GPT-6.3 Astra · Ultra | 数字与编号均无未授权原值，条号可回查 | [提示词](prompts/PRD-B02.md) | 已完成（2026-12-26，中等推理执行者，[报告](reports/PRD-B02.md)） |
-| 10 | [PRD-B03](PLAN.md#prd-b03) | 统一保留词审批和局部放行范围 | B01 | 大 | GPT-6.3 Astra · medium | GPT-6.3 Astra · Ultra | 个人决定不跨人，单点确认不跨位置 | [提示词](prompts/PRD-B03.md) | 待确认，未启动 |
+| 10 | [PRD-B03](PLAN.md#prd-b03) | 统一保留词审批和局部放行范围 | B01 | 大 | GPT-6.3 Astra · medium | GPT-6.3 Astra · Ultra | 个人决定不跨人，单点确认不跨位置 | [提示词](prompts/PRD-B03.md) | 已完成（2026-12-26，中等推理执行者，[报告](reports/PRD-B03.md)） |
 | 11 | [PRD-B04](PLAN.md#prd-b04) | 让图片区域、OCR 计数和覆盖说明一致 | B01 | 中 | GPT-6.3 Astra · medium | GPT-6.3 Astra · Ultra | 图文不越区，已识别和待核对得上 | [提示词](prompts/PRD-B04.md) | 待确认，未启动 |
 | 12 | [PRD-B05](PLAN.md#prd-b05) | 让所选文件约束检索、校验和历史报告 | B01 | 大 | GPT-6.3 Astra · medium | GPT-6.3 Astra · Ultra | 只选 A 不混 B，追加 C 不改旧报告 | [提示词](prompts/PRD-B05.md) | 待确认，未启动 |
 | 13 | [PRD-B06](PLAN.md#prd-b06) | 冻结排队规则与实际请求的还原依据 | A03、B05 | 大 | GPT-6.3 Astra · medium | GPT-6.3 Astra · Ultra | 规则不漂移，历史代号不被新材料改写 | [提示词](prompts/PRD-B06.md) | 待确认，未启动 |
