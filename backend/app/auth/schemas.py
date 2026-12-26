@@ -12,8 +12,13 @@ from app.security.passwords import MAX_LENGTH
 
 
 class LoginIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     username: str = Field(min_length=1, max_length=50)
-    password: str = Field(min_length=1, max_length=MAX_LENGTH)
+    password: Optional[str] = Field(default=None, min_length=1, max_length=MAX_LENGTH)
+    # 本人受控账号恢复（PRD-A02）：与双人审批通过的短时恢复工单配合使用，不可与 password 同时提交
+    recovery_code: Optional[str] = Field(default=None, min_length=6, max_length=64)
+    new_password: Optional[str] = Field(default=None, max_length=MAX_LENGTH * 2)
 
 
 class PasswordChangeIn(BaseModel):
@@ -137,3 +142,24 @@ class ClientVersionOut(BaseModel):
     min_client_version: str
     desktop_channel_path: str = "/downloads/desktop/latest.json"
     desktop_download_prefix: str = "/downloads/desktop/"
+
+
+class RecoveryCodeStatusOut(BaseModel):
+    """本人离线应急恢复码配置状态（不含明文与哈希）。"""
+
+    configured: bool
+    remaining: int
+    created_at: Optional[datetime] = None
+
+
+class RecoveryCodesGenerateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: str = Field(min_length=1, max_length=MAX_LENGTH)
+
+
+class RecoveryCodesGenerateOut(BaseModel):
+    """仅在签发响应中返回一次明文恢复码，服务端仅存单向哈希。"""
+
+    codes: list[str]
+    created_at: datetime

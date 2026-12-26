@@ -409,6 +409,61 @@ class DeviceTicket(Base):
     expires_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, nullable=False)
 
 
+# ---- 18.4b 账号受控恢复与本人离线应急恢复码（PRD-A02 / P1-12） ----
+ACCOUNT_RECOVERY_STATUSES = [
+    "pending_approval",
+    "ready",
+    "completed",
+    "rejected",
+    "cancelled",
+    "expired",
+    "frozen_no_channel",
+]
+
+
+class UserRecoveryCode(Base):
+    """本人离线一次性应急恢复码，仅保存 Argon2id 单向哈希，任何管理员不可见明文。"""
+
+    __tablename__ = "user_recovery_codes"
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    code_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    used_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ, nullable=True)
+    created_at: Mapped[datetime] = _ts_now()
+
+
+class AccountRecoveryRequest(Base):
+    """受控账号恢复工单：管理员发起、独立审批人批准（禁同人自批）、本人凭独立恢复码在短时窗口内设密。"""
+
+    __tablename__ = "account_recovery_requests"
+    __table_args__ = (
+        enum_check("status", ACCOUNT_RECOVERY_STATUSES),
+        Index("ix_account_recovery_requests_user_id_status", "user_id", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    initiator_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    approver_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    reason: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    failed_attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default=_ZERO)
+    created_at: Mapped[datetime] = _ts_now()
+    approved_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, nullable=False)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ, nullable=True)
+    updated_at: Mapped[datetime] = _ts_updated()
+
+
 # ---- 18.5 tasks ----
 class Task(Base):
     __tablename__ = "tasks"

@@ -545,3 +545,30 @@ def test_0084_scoped_exclusions_marks_legacy_without_losing_rows():
     finally:
         with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
             admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+def test_0085_account_recovery_upgrade_preserves_users_and_enforces_status_check():
+    """PRD-A02：0084 升级到 0085 保留存量账号，新增恢复码与恢复工单表及状态约束。"""
+    name = "aireview_test_" + uuid.uuid4().hex[:10]
+    with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE "{name}"')
+    url = _url_for(name)
+    cfg = _alembic(url)
+    try:
+        command.upgrade(cfg, "0084")
+        with psycopg.connect(url, autocommit=True) as db:
+            owner = _insert_user(db)
+        command.upgrade(cfg, "0085")
+        with psycopg.connect(url, autocommit=True) as db:
+            assert db.execute("SELECT id FROM users WHERE id=%s", (owner,)).fetchone() == (owner,)
+            assert db.execute("SELECT to_regclass('user_recovery_codes')").fetchone() == ("user_recovery_codes",)
+            assert db.execute("SELECT to_regclass('account_recovery_requests')").fetchone() == ("account_recovery_requests",)
+            with pytest.raises(psycopg.errors.CheckViolation):
+                db.execute(
+                    "INSERT INTO account_recovery_requests(user_id, status, created_at, expires_at, updated_at) "
+                    "VALUES (%s, 'invalid_status', now(), now(), now())",
+                    (owner,),
+                )
+    finally:
+        with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')

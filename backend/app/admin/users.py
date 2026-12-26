@@ -15,14 +15,15 @@ from typing import Annotated, Literal, Optional
 
 from fastapi import APIRouter, Depends, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as DbSession
 
 from app.admin import organization as org
 from app.audit import service as audit
+from app.auth.service import RECOVERY_APPROVAL_TTL, RECOVERY_WINDOW_TTL
 from app.db.base import utcnow
-from app.db.models import DeviceSession, Role, User, UserRole
+from app.db.models import AccountRecoveryRequest, DeviceSession, Role, User, UserRecoveryCode, UserRole
 from app.db.models import Session as UserSession
 from app.db.session import get_db
 from app.security import permissions as P
@@ -51,6 +52,32 @@ class ActiveClient(BaseModel):
     last_heartbeat_at: datetime
 
 
+class AccountRecoveryOut(BaseModel):
+    id: uuid.UUID
+    user_id: uuid.UUID
+    status: str
+    initiator_id: Optional[uuid.UUID] = None
+    approver_id: Optional[uuid.UUID] = None
+    reason: Optional[str] = None
+    created_at: datetime
+    approved_at: Optional[datetime] = None
+    expires_at: datetime
+    completed_at: Optional[datetime] = None
+    account_frozen: bool = False
+    message: Optional[str] = None
+
+
+class AccountRecoveryInitiateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: Optional[str] = Field(default=None, max_length=200)
+
+
+class AccountRecoveryStateOut(BaseModel):
+    has_recovery_codes: bool
+    active_recovery: Optional[AccountRecoveryOut] = None
+
+
 class UserRow(BaseModel):
     id: uuid.UUID
     username: str
@@ -65,6 +92,8 @@ class UserRow(BaseModel):
     is_online: bool
     last_active_at: Optional[datetime]
     active_clients: list[ActiveClient]
+    has_recovery_codes: bool = False
+    active_recovery: Optional[AccountRecoveryOut] = None
     created_at: datetime
 
 
@@ -126,6 +155,28 @@ def _rows(db: DbSession, users: list[User]) -> list[UserRow]:
             )
         )
 
+    # 汇总每个用户是否配置了未使用的本人离线恢复码（仅布尔，绝不返回明文或哈希）
+    code_counts: dict[uuid.UUID, int] = dict(
+        db.execute(
+            select(UserRecoveryCode.user_id, func.count())
+            .where(UserRecoveryCode.user_id.in_(ids), UserRecoveryCode.used_at.is_(None))
+            .group_by(UserRecoveryCode.user_id)
+        ).all()
+    )
+    active_recoveries: dict[uuid.UUID, AccountRecoveryOut] = {}
+    rec_rows = db.scalars(
+        select(AccountRecoveryRequest)
+        .where(
+            AccountRecoveryRequest.user_id.in_(ids),
+            AccountRecoveryRequest.status.in_(("pending_approval", "ready")),
+            AccountRecoveryRequest.expires_at > now,
+        )
+        .order_by(AccountRecoveryRequest.created_at.desc())
+    ).all()
+    for rec in rec_rows:
+        if rec.user_id not in active_recoveries:
+            active_recoveries[rec.user_id] = _recovery_out(rec)
+
     result: list[UserRow] = []
     for u in users:
         clients = active_map.get(u.id, [])
@@ -144,6 +195,8 @@ def _rows(db: DbSession, users: list[User]) -> list[UserRow]:
                 is_online=bool(clients),
                 last_active_at=last_active.get(u.id) or u.last_login_at,
                 active_clients=clients,
+                has_recovery_codes=bool(code_counts.get(u.id, 0)),
+                active_recovery=active_recoveries.get(u.id),
                 created_at=u.created_at,
             )
         )
@@ -185,9 +238,69 @@ class UserPatchIn(BaseModel):
 
 
 class ResetPasswordIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="allow")
 
-    new_password: str = Field(max_length=MAX_LENGTH * 2)
+    new_password: Optional[str] = Field(default=None, max_length=MAX_LENGTH * 2)
+
+
+def _recovery_out(
+    rec: AccountRecoveryRequest,
+    *,
+    account_frozen: bool = False,
+    message: Optional[str] = None,
+) -> AccountRecoveryOut:
+    return AccountRecoveryOut(
+        id=rec.id,
+        user_id=rec.user_id,
+        status=rec.status,
+        initiator_id=rec.initiator_id,
+        approver_id=rec.approver_id,
+        reason=rec.reason,
+        created_at=rec.created_at,
+        approved_at=rec.approved_at,
+        expires_at=rec.expires_at,
+        completed_at=rec.completed_at,
+        account_frozen=account_frozen,
+        message=message,
+    )
+
+
+def _expire_stale_recoveries(db: DbSession, user_id: uuid.UUID, now: datetime) -> None:
+    db.execute(
+        update(AccountRecoveryRequest)
+        .where(
+            AccountRecoveryRequest.user_id == user_id,
+            AccountRecoveryRequest.status.in_(("pending_approval", "ready")),
+            AccountRecoveryRequest.expires_at <= now,
+        )
+        .values(status="expired", updated_at=now)
+    )
+
+
+def _cancel_active_recoveries(db: DbSession, user_id: uuid.UUID, now: datetime) -> None:
+    db.execute(
+        update(AccountRecoveryRequest)
+        .where(
+            AccountRecoveryRequest.user_id == user_id,
+            AccountRecoveryRequest.status.in_(("pending_approval", "ready")),
+        )
+        .values(status="cancelled", updated_at=now)
+    )
+
+
+def _load_recovery(db: DbSession, user_id: uuid.UUID, rid: str) -> AccountRecoveryRequest:
+    try:
+        key = uuid.UUID(rid)
+    except ValueError:
+        raise NotFoundError("RECOVERY_NOT_FOUND", "账号恢复申请不存在") from None
+    rec = db.scalar(
+        select(AccountRecoveryRequest)
+        .where(AccountRecoveryRequest.id == key, AccountRecoveryRequest.user_id == user_id)
+        .with_for_update()
+    )
+    if rec is None:
+        raise NotFoundError("RECOVERY_NOT_FOUND", "账号恢复申请不存在")
+    return rec
 
 
 def _load_user(db: DbSession, uid: str) -> User:
@@ -320,6 +433,7 @@ def update_user(
         detail["status"] = new_status
         if new_status == "disabled":
             delete_user_sessions(db, user.id)
+            _cancel_active_recoveries(db, user.id, utcnow())
         else:
             user.failed_login_count = 0
             user.locked_until = None
@@ -333,22 +447,273 @@ def update_user(
 @router.post("/users/{uid}/reset-password", status_code=status.HTTP_204_NO_CONTENT)
 def reset_password(
     uid: str,
-    body: ResetPasswordIn,
     request: Request,
+    body: Optional[ResetPasswordIn] = None,
     admin: User = Depends(_perm),
     db: DbSession = Depends(get_db),
 ) -> Response:
+    """已禁用管理员代设临时密码接口（PRD-A02 / P1-12），防止管理员单方接管他人账号与历史原件。"""
+    del body
     user = _load_user(db, uid)
-    validate_password_strength(body.new_password)
-    user.password_hash = hash_password(body.new_password)
-    user.must_change_password = True
-    user.failed_login_count = 0
-    user.locked_until = None
-    delete_user_sessions(db, user.id)
-    audit.record(db, "user_update", user_id=admin.id, target_type="user", target_id=str(user.id),
-                 detail={"fields": ["password"]}, ip=client_ip(request))
+    audit.record(
+        db,
+        "recovery_legacy_reset_blocked",
+        user_id=admin.id,
+        target_type="user",
+        target_id=str(user.id),
+        detail={"reason_code": "admin_password_reset_disabled"},
+        ip=client_ip(request),
+    )
     db.commit()
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    raise AppError(
+        403,
+        "ADMIN_PASSWORD_RESET_DISABLED",
+        "已禁止管理员代设临时登录密码，请使用受控账号恢复流程",
+    )
+
+
+@router.get("/users/{uid}/recovery", response_model=AccountRecoveryStateOut)
+def get_account_recovery(
+    uid: str,
+    db: DbSession = Depends(get_db),
+) -> AccountRecoveryStateOut:
+    """查询目标账号是否已配置本人离线恢复码及当前活跃恢复工单（不暴露任何明文或哈希）。"""
+    user = _load_user(db, uid)
+    now = utcnow()
+    _expire_stale_recoveries(db, user.id, now)
+    db.commit()
+    has_codes = (
+        db.scalar(
+            select(func.count())
+            .select_from(UserRecoveryCode)
+            .where(UserRecoveryCode.user_id == user.id, UserRecoveryCode.used_at.is_(None))
+        )
+        or 0
+    ) > 0
+    rec = db.scalars(
+        select(AccountRecoveryRequest)
+        .where(
+            AccountRecoveryRequest.user_id == user.id,
+            AccountRecoveryRequest.status.in_(("pending_approval", "ready")),
+            AccountRecoveryRequest.expires_at > now,
+        )
+        .order_by(AccountRecoveryRequest.created_at.desc())
+    ).first()
+    return AccountRecoveryStateOut(
+        has_recovery_codes=has_codes,
+        active_recovery=_recovery_out(rec) if rec is not None else None,
+    )
+
+
+@router.post("/users/{uid}/recovery", response_model=AccountRecoveryOut, status_code=status.HTTP_201_CREATED)
+def initiate_account_recovery(
+    uid: str,
+    request: Request,
+    body: Optional[AccountRecoveryInitiateIn] = None,
+    admin: User = Depends(_perm),
+    db: DbSession = Depends(get_db),
+) -> AccountRecoveryOut:
+    """发起受控账号恢复：立即撤销全部旧会话与设备凭据；无本人核验渠道时按 Q03 策略冻结账号。"""
+    user = _load_user(db, uid)
+    if user.id == admin.id:
+        raise AppError(409, "SELF_RECOVERY_FORBIDDEN", "不能对自己发起账号恢复")
+
+    now = utcnow()
+    _expire_stale_recoveries(db, user.id, now)
+    existing = db.scalars(
+        select(AccountRecoveryRequest)
+        .where(
+            AccountRecoveryRequest.user_id == user.id,
+            AccountRecoveryRequest.status.in_(("pending_approval", "ready")),
+            AccountRecoveryRequest.expires_at > now,
+        )
+        .with_for_update()
+    ).first()
+    if existing is not None:
+        db.commit()
+        raise AppError(409, "RECOVERY_ALREADY_ACTIVE", "该账号已有进行中的恢复申请，请先处理或撤销后再试")
+
+    reason = (body.reason.strip() if body and body.reason else None) or None
+    has_codes = (
+        db.scalar(
+            select(func.count())
+            .select_from(UserRecoveryCode)
+            .where(UserRecoveryCode.user_id == user.id, UserRecoveryCode.used_at.is_(None))
+        )
+        or 0
+    ) > 0
+
+    if not has_codes:
+        # 无本人独立核验渠道：按 Q03 最严默认安全策略仅冻结账号并吊销全部旧会话与设备凭据，绝不签发临时密码
+        sys_role = _lock_sys_role(db)
+        db.refresh(user)
+        current_roles = set(db.scalars(select(UserRole.role_id).where(UserRole.user_id == user.id)))
+        if sys_role.id in current_roles and user.status == "active" and not _active_sys_admins(db, sys_role, excluding=user.id):
+            raise AppError(409, "LAST_ADMIN", "不能冻结最后一个启用中的系统管理员")
+        user.status = "disabled"
+        user.updated_at = now
+        delete_user_sessions(db, user.id)
+        rec = AccountRecoveryRequest(
+            user_id=user.id,
+            status="frozen_no_channel",
+            initiator_id=admin.id,
+            reason=reason,
+            created_at=now,
+            expires_at=now,
+            updated_at=now,
+        )
+        db.add(rec)
+        db.flush()
+        audit.record(
+            db,
+            "account_recovery_frozen",
+            user_id=admin.id,
+            target_type="user",
+            target_id=str(user.id),
+            detail={"recovery_id": str(rec.id), "reason_code": "no_verification_channel"},
+            ip=client_ip(request),
+        )
+        db.commit()
+        return _recovery_out(
+            rec,
+            account_frozen=True,
+            message="该账号未设置本人应急恢复码，已冻结账号并撤销全部旧会话与设备，请转线下核验处理",
+        )
+
+    if user.status != "active":
+        raise AppError(409, "ACCOUNT_DISABLED", "账号已停用，请先按流程确认后再启用")
+
+    # 立即撤销全部既有会话与设备凭据（冻结原登录态），创建待独立审批的恢复工单
+    delete_user_sessions(db, user.id)
+    rec = AccountRecoveryRequest(
+        user_id=user.id,
+        status="pending_approval",
+        initiator_id=admin.id,
+        reason=reason,
+        created_at=now,
+        expires_at=now + RECOVERY_APPROVAL_TTL,
+        updated_at=now,
+    )
+    db.add(rec)
+    db.flush()
+    audit.record(
+        db,
+        "account_recovery_initiated",
+        user_id=admin.id,
+        target_type="user",
+        target_id=str(user.id),
+        detail={"recovery_id": str(rec.id), "status": rec.status},
+        ip=client_ip(request),
+    )
+    db.commit()
+    return _recovery_out(
+        rec,
+        message="已撤销该账号全部在线会话，请由另一名管理员审批后由本人凭离线恢复码完成改密",
+    )
+
+
+@router.post("/users/{uid}/recovery/{rid}/approve", response_model=AccountRecoveryOut)
+def approve_account_recovery(
+    uid: str,
+    rid: str,
+    request: Request,
+    admin: User = Depends(_perm),
+    db: DbSession = Depends(get_db),
+) -> AccountRecoveryOut:
+    """独立审批人批准恢复工单（严格禁止同人自批），开启 15 分钟短时本人恢复窗口。"""
+    user = _load_user(db, uid)
+    rec = _load_recovery(db, user.id, rid)
+    now = utcnow()
+
+    if rec.status != "pending_approval":
+        raise AppError(409, "RECOVERY_NOT_PENDING", "该恢复申请当前不处于待审批状态")
+    if rec.expires_at <= now:
+        rec.status = "expired"
+        rec.updated_at = now
+        db.commit()
+        raise AppError(409, "RECOVERY_EXPIRED", "恢复申请已过期，请重新发起")
+    if rec.initiator_id == admin.id or user.id == admin.id:
+        audit.record(
+            db,
+            "recovery_self_approve_blocked",
+            user_id=admin.id,
+            target_type="user",
+            target_id=str(user.id),
+            detail={"recovery_id": str(rec.id)},
+            ip=client_ip(request),
+        )
+        db.commit()
+        raise AppError(409, "SELF_APPROVAL_FORBIDDEN", "禁止同人自批，须由另一名账号管理员审批")
+    if user.status != "active":
+        rec.status = "cancelled"
+        rec.updated_at = now
+        db.commit()
+        raise AppError(409, "ACCOUNT_DISABLED", "账号已停用，恢复申请已自动作废")
+
+    has_codes = (
+        db.scalar(
+            select(func.count())
+            .select_from(UserRecoveryCode)
+            .where(UserRecoveryCode.user_id == user.id, UserRecoveryCode.used_at.is_(None))
+        )
+        or 0
+    ) > 0
+    if not has_codes:
+        rec.status = "cancelled"
+        rec.updated_at = now
+        db.commit()
+        raise AppError(409, "NO_RECOVERY_CHANNEL", "该账号已无可用离线恢复码，请转线下核验处理")
+
+    delete_user_sessions(db, user.id)
+    rec.status = "ready"
+    rec.approver_id = admin.id
+    rec.approved_at = now
+    rec.expires_at = now + RECOVERY_WINDOW_TTL
+    rec.updated_at = now
+    audit.record(
+        db,
+        "account_recovery_approved",
+        user_id=admin.id,
+        target_type="user",
+        target_id=str(user.id),
+        detail={"recovery_id": str(rec.id), "window_minutes": int(RECOVERY_WINDOW_TTL.total_seconds() // 60)},
+        ip=client_ip(request),
+    )
+    db.commit()
+    return _recovery_out(rec, message="审批已通过，请在 15 分钟内通知本人凭离线恢复码在登录页重设密码")
+
+
+@router.post("/users/{uid}/recovery/{rid}/reject", response_model=AccountRecoveryOut)
+def reject_account_recovery(
+    uid: str,
+    rid: str,
+    request: Request,
+    admin: User = Depends(_perm),
+    db: DbSession = Depends(get_db),
+) -> AccountRecoveryOut:
+    """拒绝或撤销进行中的账号恢复申请。"""
+    user = _load_user(db, uid)
+    rec = _load_recovery(db, user.id, rid)
+    now = utcnow()
+
+    if rec.status not in ("pending_approval", "ready"):
+        raise AppError(409, "RECOVERY_NOT_ACTIVE", "该恢复申请已结束")
+    is_cancel = rec.initiator_id == admin.id
+    rec.status = "cancelled" if is_cancel else "rejected"
+    if not is_cancel and rec.approver_id is None:
+        rec.approver_id = admin.id
+    rec.updated_at = now
+    audit.record(
+        db,
+        "account_recovery_cancelled" if is_cancel else "account_recovery_rejected",
+        user_id=admin.id,
+        target_type="user",
+        target_id=str(user.id),
+        detail={"recovery_id": str(rec.id), "status": rec.status},
+        ip=client_ip(request),
+    )
+    db.commit()
+    return _recovery_out(rec, message="已撤销该恢复申请" if is_cancel else "已拒绝该恢复申请")
 
 
 @router.post("/users/{uid}/logout", status_code=status.HTTP_204_NO_CONTENT)

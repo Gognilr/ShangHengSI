@@ -67,6 +67,7 @@ def test_list_sorted_by_created_and_has_fields(admin, make_user):
     assert set(items[0]) == {
         "id", "username", "display_name", "role_ids", "status", "must_change_password", "last_login_at",
         "last_login_ip", "online", "is_online", "last_active_at", "active_clients", "created_at", "organization",
+        "has_recovery_codes", "active_recovery",
     }
     assert "password_hash" not in items[0]
     assert items[0]["organization"] is None
@@ -287,43 +288,192 @@ def test_concurrent_demotion_only_one_succeeds(make_user, login):
         assert other.json()["code"] == "LAST_ADMIN"
 
 
-# ---------------------------------------------------------------- 重置密码
+# ---------------------------------------------------------------- 账号受控恢复（PRD-A02 / P1-12）
 
 
-def test_reset_password(admin, make_user, login, db_sessionmaker):
+def test_legacy_reset_password_disabled_and_never_changes_password(admin, make_user, login, new_client, db_sessionmaker):
+    """P1-12：彻底禁止管理员代设临时密码，调用旧接口返回 403 且绝不修改原密码。"""
     c, csrf = admin
     u = make_user("alice")
-    c2, _ = login("alice")
-    with db_sessionmaker() as s:
-        row = s.get(User, u.id)
-        row.failed_login_count = 3
-        s.commit()
+    alice_client, _ = login("alice")
     r = c.post(f"{USERS}/{u.id}/reset-password", json={"new_password": NEW_PASSWORD}, headers=_hdr(csrf))
-    assert r.status_code == 204
-    assert c2.get(ME).status_code == 401
-    row = _row(db_sessionmaker, "alice")
-    assert row.must_change_password is True and row.failed_login_count == 0 and row.locked_until is None
-    # 旧密码不再有效，新密码可登录且须改密
-    assert login("alice", NEW_PASSWORD)[0].get(f"{API_PREFIX}/tasks").json()["code"] == "PASSWORD_CHANGE_REQUIRED"
-    details = _audits(db_sessionmaker)
-    assert details == [{"fields": ["password"]}]
+    assert r.status_code == 403 and r.json()["code"] == "ADMIN_PASSWORD_RESET_DISABLED"
+    # 旧会话未被破坏，原密码仍有效，管理员代设的新密码绝不可登录
+    assert alice_client.get(ME).status_code == 200
+    assert new_client().post(
+        f"{API_PREFIX}/auth/login", json={"username": "alice", "password": NEW_PASSWORD}
+    ).status_code == 401
+    with db_sessionmaker() as s:
+        actions = list(s.scalars(select(AuditLog.action).where(AuditLog.action == "recovery_legacy_reset_blocked")))
+        assert len(actions) == 1
 
 
-def test_reset_password_weak_and_old_password_invalid(admin, make_user, new_client):
-    c, csrf = admin
-    u = make_user("alice")
-    r = c.post(f"{USERS}/{u.id}/reset-password", json={"new_password": "weak"}, headers=_hdr(csrf))
-    assert r.status_code == 422 and r.json()["code"] == "PASSWORD_TOO_WEAK"
-    c.post(f"{USERS}/{u.id}/reset-password", json={"new_password": NEW_PASSWORD}, headers=_hdr(csrf))
-    r = new_client().post(f"{API_PREFIX}/auth/login", json={"username": "alice", "password": DEFAULT_PASSWORD})
-    assert r.status_code == 401
+def test_prd_a02_controlled_recovery_lifecycle_and_owner_isolation(admin, make_user, login, new_client, db_sessionmaker):
+    """覆盖无核验渠道冻结、重新启用、双人审批禁自批、重复申请、超时、本人恢复成功、旧会话/设备撤销与 owner 隔离。"""
+    from datetime import timedelta
+    from app.db.base import utcnow
+    from app.db.models import AccountRecoveryRequest, DeviceSession, Task
+
+    c_admin1, csrf1 = admin
+    approver = make_user("approver_adm", role="admin")
+    c_admin2, csrf2 = login(approver.username)
+    alice = make_user("alice_a02")
+    bob = make_user("bob_a02")
+
+    # 虚构甲创建任务（验证历史原件/任务 owner 隔离）
+    with db_sessionmaker() as s:
+        task = Task(
+            owner_id=alice.id,
+            title="虚构甲保密合同",
+            stance="sales",
+            source="outgoing",
+            policy="local_only",
+            status="awaiting_confirm",
+        )
+        s.add(task)
+        s.commit()
+        task_id = str(task.id)
+
+    c_alice, csrf_alice = login(alice.username)
+    c_bob, _ = login(bob.username)
+    assert c_alice.get(f"{API_PREFIX}/tasks/{task_id}").status_code == 200
+    assert c_bob.get(f"{API_PREFIX}/tasks/{task_id}").status_code == 404
+    assert c_admin1.get(f"{API_PREFIX}/tasks/{task_id}").status_code == 404
+
+    # 1. 无核验渠道（未设置本人恢复码）：发起恢复只冻结账号并撤销全部旧会话，绝不签发可用密码
+    frozen_resp = c_admin1.post(f"{USERS}/{alice.id}/recovery", json={"reason": "忘记密码"}, headers=_hdr(csrf1))
+    assert frozen_resp.status_code == 201
+    frozen_data = frozen_resp.json()
+    assert frozen_data["status"] == "frozen_no_channel" and frozen_data["account_frozen"] is True
+    assert c_alice.get(ME).status_code == 401
+    assert _row(db_sessionmaker, alice.username).status == "disabled"
+    assert c_admin1.get(f"{API_PREFIX}/tasks/{task_id}").status_code == 404
+
+    # 2. 重新启用：不恢复旧会话，也不向管理员暴露甲的历史任务
+    assert c_admin1.patch(f"{USERS}/{alice.id}", json={"status": "active"}, headers=_hdr(csrf1)).status_code == 200
+    assert c_alice.get(ME).status_code == 401
+    assert c_admin1.get(f"{API_PREFIX}/tasks/{task_id}").status_code == 404
+
+    # 3. 本人登录后签发独立离线恢复码（仅本人可见明文），并绑定一个桌面设备会话
+    c_alice, csrf_alice = login(alice.username)
+    bind_code = c_alice.post(f"{API_PREFIX}/auth/device/bind-code", headers=_hdr(csrf_alice)).json()["bind_code"]
+    dev_bind = new_client().post(
+        f"{API_PREFIX}/auth/device/bind",
+        json={"bind_code": bind_code, "device_name": "甲的办公机", "client_version": "3.9.0"},
+    )
+    assert dev_bind.status_code == 200
+    device_token = dev_bind.json()["device_token"]
+
+    gen_resp = c_alice.post(
+        f"{API_PREFIX}/auth/recovery-codes/regenerate",
+        json={"current_password": DEFAULT_PASSWORD},
+        headers=_hdr(csrf_alice),
+    )
+    assert gen_resp.status_code == 200
+    codes = gen_resp.json()["codes"]
+    assert len(codes) == 6
+    assert c_alice.get(f"{API_PREFIX}/auth/recovery-codes/status").json()["remaining"] == 6
+
+    # 4. 管理员 1 发起恢复 → 立即撤销甲的全部旧 Web 会话与桌面设备凭据
+    init_resp = c_admin1.post(f"{USERS}/{alice.id}/recovery", json={"reason": "本人遗忘密码"}, headers=_hdr(csrf1))
+    assert init_resp.status_code == 201
+    rec_id = init_resp.json()["id"]
+    assert init_resp.json()["status"] == "pending_approval"
+    assert c_alice.get(ME).status_code == 401
+    assert new_client().post(
+        f"{API_PREFIX}/auth/device/ping", headers={"Authorization": f"Bearer {device_token}"}
+    ).status_code == 401
+    with db_sessionmaker() as s:
+        assert s.scalar(select(DeviceSession).where(DeviceSession.user_id == alice.id)) is None
+
+    # 5. 重复申请被拒绝（409 RECOVERY_ALREADY_ACTIVE）
+    dup_resp = c_admin1.post(f"{USERS}/{alice.id}/recovery", json={}, headers=_hdr(csrf1))
+    assert dup_resp.status_code == 409 and dup_resp.json()["code"] == "RECOVERY_ALREADY_ACTIVE"
+
+    # 6. 同人自批被拒绝（409 SELF_APPROVAL_FORBIDDEN）
+    self_approve = c_admin1.post(f"{USERS}/{alice.id}/recovery/{rec_id}/approve", headers=_hdr(csrf1))
+    assert self_approve.status_code == 409 and self_approve.json()["code"] == "SELF_APPROVAL_FORBIDDEN"
+
+    # 7. 独立审批人批准 → 进入 15 分钟 ready 窗口
+    approve_resp = c_admin2.post(f"{USERS}/{alice.id}/recovery/{rec_id}/approve", headers=_hdr(csrf2))
+    assert approve_resp.status_code == 200 and approve_resp.json()["status"] == "ready"
+
+    # 8. 错误恢复码拒绝（401 RECOVERY_INVALID）
+    bad_code_resp = new_client().post(
+        f"{API_PREFIX}/auth/login",
+        json={"username": alice.username, "recovery_code": "AAAA-BBBB-CCCC", "new_password": NEW_PASSWORD},
+    )
+    assert bad_code_resp.status_code == 401 and bad_code_resp.json()["code"] == "RECOVERY_INVALID"
+
+    # 9. 模拟超时 → 凭据失效（401 RECOVERY_EXPIRED）
+    with db_sessionmaker() as s:
+        rec_row = s.get(AccountRecoveryRequest, __import__("uuid").UUID(rec_id))
+        rec_row.expires_at = utcnow() - timedelta(seconds=5)
+        s.commit()
+    expired_resp = new_client().post(
+        f"{API_PREFIX}/auth/login",
+        json={"username": alice.username, "recovery_code": codes[0], "new_password": NEW_PASSWORD},
+    )
+    assert expired_resp.status_code == 401 and expired_resp.json()["code"] == "RECOVERY_EXPIRED"
+
+    # 10. 重新发起 + 独立审批 + 本人凭一次性恢复码成功恢复并登录
+    init2 = c_admin1.post(f"{USERS}/{alice.id}/recovery", json={}, headers=_hdr(csrf1))
+    assert init2.status_code == 201
+    rec2_id = init2.json()["id"]
+    assert c_admin2.post(f"{USERS}/{alice.id}/recovery/{rec2_id}/approve", headers=_hdr(csrf2)).status_code == 200
+
+    c_recovered = new_client()
+    ok_resp = c_recovered.post(
+        f"{API_PREFIX}/auth/login",
+        json={"username": alice.username, "recovery_code": codes[0], "new_password": NEW_PASSWORD},
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["user"]["username"] == alice.username
+    assert ok_resp.json()["user"]["must_change_password"] is False
+    # 本人恢复后可读取自己的历史任务；乙与两名管理员仍返回 404
+    assert c_recovered.get(f"{API_PREFIX}/tasks/{task_id}").status_code == 200
+    assert c_bob.get(f"{API_PREFIX}/tasks/{task_id}").status_code == 404
+    assert c_admin1.get(f"{API_PREFIX}/tasks/{task_id}").status_code == 404
+    assert c_admin2.get(f"{API_PREFIX}/tasks/{task_id}").status_code == 404
+    # 旧密码已失效；已用恢复码不可重用
+    assert new_client().post(
+        f"{API_PREFIX}/auth/login", json={"username": alice.username, "password": DEFAULT_PASSWORD}
+    ).status_code == 401
+    assert c_recovered.get(f"{API_PREFIX}/auth/recovery-codes/status").json()["remaining"] == 5
+
+    # 11. 离职/停用：停用后活跃恢复工单作废、会话失效，历史任务仍隔离（管理员 404）
+    init3 = c_admin1.post(f"{USERS}/{alice.id}/recovery", json={}, headers=_hdr(csrf1))
+    assert init3.status_code == 201
+    assert c_admin1.patch(f"{USERS}/{alice.id}", json={"status": "disabled"}, headers=_hdr(csrf1)).status_code == 200
+    assert c_admin1.get(f"{USERS}/{alice.id}/recovery").json()["active_recovery"] is None
+    assert c_recovered.get(ME).status_code == 401
+    assert c_admin1.get(f"{API_PREFIX}/tasks/{task_id}").status_code == 404
+
+    # 12. 审计日志完整可追踪且绝不含明文密码或恢复码
+    with db_sessionmaker() as s:
+        logs = list(s.scalars(select(AuditLog)))
+        actions = {row.action for row in logs}
+        for expected in (
+            "account_recovery_frozen",
+            "recovery_codes_generated",
+            "account_recovery_initiated",
+            "recovery_self_approve_blocked",
+            "account_recovery_approved",
+            "account_recovery_failed",
+            "account_recovery_completed",
+        ):
+            assert expected in actions
+        dump = " ".join(f"{r.action} {r.target_type} {r.target_id} {r.detail}" for r in logs)
+        for secret in [DEFAULT_PASSWORD, NEW_PASSWORD, *codes]:
+            assert secret not in dump
 
 
 def test_audit_never_contains_passwords(admin, make_user, db_sessionmaker, account_organization):
     c, csrf = admin
     u = make_user("alice")
     assert _create(c, csrf, organization=account_organization).status_code == 201
-    c.post(f"{USERS}/{u.id}/reset-password", json={"new_password": NEW_PASSWORD}, headers=_hdr(csrf))
+    r = c.post(f"{USERS}/{u.id}/reset-password", json={"new_password": NEW_PASSWORD}, headers=_hdr(csrf))
+    assert r.status_code == 403
     c.patch(f"{USERS}/{u.id}", json={"display_name": "艾丽丝"}, headers=_hdr(csrf))
     with db_sessionmaker() as s:
         dump = " ".join(f"{r.action} {r.target_type} {r.target_id} {r.detail}" for r in s.scalars(select(AuditLog)))

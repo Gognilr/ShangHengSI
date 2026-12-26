@@ -13,6 +13,26 @@ from app.db.base import utcnow
 from app.db.models import AuditLog
 
 
+_FORBIDDEN_DETAIL_KEYS = frozenset({
+    "password",
+    "old_password",
+    "new_password",
+    "recovery_code",
+    "recovery_codes",
+    "code",
+    "token",
+    "device_token",
+    "csrf_token",
+    "api_key",
+})
+
+
+def _sanitize_detail(detail: dict[str, Any] | None) -> dict[str, Any]:
+    if not detail:
+        return {}
+    return {k: v for k, v in detail.items() if k.lower() not in _FORBIDDEN_DETAIL_KEYS}
+
+
 def record(
     db: DbSession,
     action: str,
@@ -30,7 +50,7 @@ def record(
             action=action,
             target_type=target_type,
             target_id=target_id,
-            detail=detail or {},
+            detail=_sanitize_detail(detail),
             ip=ip,
             created_at=utcnow(),
         )

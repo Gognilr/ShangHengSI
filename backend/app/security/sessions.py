@@ -229,6 +229,10 @@ def delete_user_sessions(
         dev_stmt = dev_stmt.where(DeviceSession.id != keep_device_session_id)
     db.execute(dev_stmt)
 
+    # 全量吊销时同步清理尚未消费的 60 秒绑定/恢复票据，防止残留票据在恢复或冻结后被消费
+    if keep_token_hash is None and keep_device_session_id is None:
+        db.execute(delete(DeviceTicket).where(DeviceTicket.user_id == user_id))
+
 
 def load_session(db: DbSession, token: str | None, *, touch: bool = True) -> AuthContext | None:
     """按令牌取有效会话并顺延过期时间；过期、账号不存在或已停用时删除会话并返回 None。

@@ -27,9 +27,18 @@ from app.auth.schemas import (
     MeOut,
     NoticeOut,
     PasswordChangeIn,
+    RecoveryCodesGenerateIn,
+    RecoveryCodesGenerateOut,
+    RecoveryCodeStatusOut,
     UserOut,
 )
-from app.auth.service import authenticate, change_password
+from app.auth.service import (
+    authenticate,
+    change_password,
+    complete_account_recovery,
+    generate_recovery_codes,
+    recovery_code_status,
+)
 from app.config import get_settings
 from app.db.base import utcnow
 from app.db.models import DeviceSession, ReleaseNoteReceipt, User
@@ -88,14 +97,22 @@ def client_version() -> ClientVersionOut:
 @router.post("/login", response_model=LoginOut)
 def login(body: LoginIn, request: Request, response: Response, db: DbSession = Depends(get_db)) -> LoginOut:
     ip = client_ip(request)
-    user = authenticate(db, body.username, body.password, ip)
+    is_recovery = body.recovery_code is not None or body.new_password is not None
+    if is_recovery:
+        if body.password is not None or not body.recovery_code or not body.new_password:
+            raise AppError(422, "INVALID_RECOVERY_INPUT", "账号恢复须提供用户名、本人离线恢复码和新密码")
+        user = complete_account_recovery(db, body.username.strip(), body.recovery_code, body.new_password, ip)
+    else:
+        if not body.password:
+            raise AppError(422, "PASSWORD_REQUIRED", "请输入密码")
+        user = authenticate(db, body.username, body.password, ip)
     # 丢弃浏览器带来的旧会话，登录后总是换发新令牌
     old_token = request.cookies.get(SESSION_COOKIE)
     if old_token:
         delete_session(db, old_token)
     user.last_login_ip = ip
     token, row = new_session(db, user.id, ip, request.headers.get("user-agent"))
-    audit.record(db, "login", user_id=user.id, ip=ip)
+    audit.record(db, "login", user_id=user.id, detail={"via": "recovery"} if is_recovery else None, ip=ip)
     db.commit()
     set_session_cookie(response, token)
     return LoginOut(user=UserOut.of(db, user), csrf_token=row.csrf_token)
@@ -155,6 +172,32 @@ def password(
     # 改密成功后其他设备及旧桌面设备凭据全部退出（auth.service.change_password）
     change_password(db, ctx, body.old_password, body.new_password, client_ip(request))
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/recovery-codes/status", response_model=RecoveryCodeStatusOut)
+def get_recovery_code_status(
+    response: Response,
+    ctx: AuthContext = Depends(require_auth),
+    db: DbSession = Depends(get_db),
+) -> RecoveryCodeStatusOut:
+    """查询本人离线应急恢复码的配置与剩余数量（不含明文）。"""
+    response.headers["Cache-Control"] = "private, no-store"
+    remaining, created_at = recovery_code_status(db, ctx.user.id)
+    return RecoveryCodeStatusOut(configured=remaining > 0, remaining=remaining, created_at=created_at)
+
+
+@router.post("/recovery-codes/regenerate", response_model=RecoveryCodesGenerateOut)
+def regenerate_recovery_codes(
+    body: RecoveryCodesGenerateIn,
+    request: Request,
+    response: Response,
+    ctx: AuthContext = Depends(require_auth),
+    db: DbSession = Depends(get_db),
+) -> RecoveryCodesGenerateOut:
+    """本人验证当前密码后签发 6 组一次性离线应急恢复码，仅本次返回明文。"""
+    response.headers["Cache-Control"] = "private, no-store"
+    codes, created_at = generate_recovery_codes(db, ctx, body.current_password, client_ip(request))
+    return RecoveryCodesGenerateOut(codes=codes, created_at=created_at)
 
 
 # ---- 桌面持久设备会话与一次性恢复票据（V39-A-01） ----
