@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 
 # 同时支持 python tools/eval_review.py 和 python -m tools.eval_review。
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -225,8 +226,9 @@ def _prepare_session(db: Session, user: User, path: Path, attachments, doc_type,
 def evaluate_sample(db: Session, user: User, path: Path, *, stance: str, source: str,
                     return_probe: bool = False, attachments=(), doc_type=None, session=False) -> dict:
     """每份 DOCX 独立建任务；不猜测我方，沿用解析预选与确认发送的全部检查。"""
+    started = time.perf_counter()
     result = {"sample": path.name, "sha256": None,
-              "status": "failed", "error": None, "detail": None}
+              "status": "failed", "error": None, "detail": None, "elapsed_seconds": None}
     try:
         if session:
             result["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -284,6 +286,7 @@ def evaluate_sample(db: Session, user: User, path: Path, *, stance: str, source:
         db.rollback()
         # 不输出异常消息或堆栈，其中可能包含文件原文、参数和连接串。
         result["error"] = "INTERNAL_ERROR"
+    result["elapsed_seconds"] = round(time.perf_counter() - started, 3)
     return result
 
 

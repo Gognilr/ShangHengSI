@@ -73,13 +73,15 @@ def main() -> None:
             ap.error('--golden 不能与真实文件或 --labels 同用')
         root = Path(__file__).resolve().parents[1] / 'tests/fixtures/redaction_golden'
         ner.check(load=True)
-        length = errors = 0
+        ner_status = 'executed' if (ner.MODEL_DIR / 'model.onnx').is_file() else 'not_run'
+        length = errors = keep_total = 0
         for name in args.golden:
             if Path(name).name != name:
                 ap.error('样本名不能包含路径')
             lines = (root / f'{name}.txt').read_text(encoding='utf-8').splitlines()
             ann = yaml.safe_load((root / f'{name}.yaml').read_text(encoding='utf-8'))
-            nodes = [engine.NodeIn(f'F1-P{i}', line) for i, line in enumerate(lines, 1) if line.strip()]
+            nodes = [engine.NodeIn(*line.split(' ', 1)) if ann.get('loc_prefixed') else engine.NodeIn(f'F1-P{i}', line)
+                     for i, line in enumerate(lines, 1) if line.strip()]
             result = redact(nodes)
             length += sum(len(n.text) for n in nodes)
             for node in nodes:
@@ -87,10 +89,13 @@ def main() -> None:
                     start = node.text.find(keep)
                     while start >= 0:
                         end = start + len(keep)
+                        keep_total += 1
                         errors += int(any(i.loc == node.loc and i.char_start < end and i.char_end > start
                                           for i in result.items))
                         start = node.text.find(keep, start + 1)
-        print(f'虚构样本：{length} 字，误替换 {errors} 处，每千字 {errors * 1000 / length:.2f}' if length else '虚构样本为空')
+        rate = f'{errors / keep_total:.6f}' if keep_total else 'N/A'
+        per_k = f'{errors * 1000 / length:.2f}' if length else 'N/A'
+        print(f'虚构样本：{length} 字，标注保留项误替换 {errors}/{keep_total}（误遮率 {rate}），每千字 {per_k}；NER={ner_status}')
         return
     if not args.out or not args.files:
         ap.error('文件评测需要 --out 和输入文件')

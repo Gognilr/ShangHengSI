@@ -221,10 +221,33 @@ def evaluate(probe_dir=None, seeds=None):
             print(f'groups {done}', flush=True)
     rows = [dict(tier=t, mode=m, category=c, variant=v,
                  **{k: n[k] for k in ('replaced', 'blocked', 'leaked')},
-                 total=sum(n.values()), leak_rate=n['leaked'] / sum(n.values()))
+                 total=sum(n.values()),
+                 leak_rate=n['leaked'] / sum(n.values()) if sum(n.values()) else None)
             for (t, m, c, v), n in sorted(counts.items())]
+    by_category = {}
+    affected_by_cat = {}
+    for f in failures:
+        affected_by_cat.setdefault(f['category'], set()).add(f['source'])
+    for r in rows:
+        cat = by_category.setdefault(r['category'], Counter())
+        for k in ('replaced', 'blocked', 'leaked', 'total'):
+            cat[k] += r[k]
+    category_summary = {
+        cat: dict(replaced=c['replaced'], blocked=c['blocked'], leaked=c['leaked'], total=c['total'],
+                  leak_rate=c['leaked'] / c['total'] if c['total'] else None,
+                  affected_docs=len(affected_by_cat.get(cat, ())))
+        for cat, c in sorted(by_category.items())
+    }
+    from app.redaction import ner
+    execution_scope = dict(
+        local_rules='executed',
+        ner='executed' if (ner.MODEL_DIR / 'model.onnx').is_file() else 'not_run',
+        ocr='not_run',
+        real_model='not_run',
+    )
     required = lambda r: r['tier'] == 'core' and r['category'] in A and (r['category'] not in names or r['mode'] == 'mixed')
     return dict(seed_count=len(seeds), groups=done, rows=rows,
+                by_category=category_summary, execution_scope=execution_scope,
                 a_leaked=sum(r['leaked'] for r in rows if required(r)),
                 total_leaked=sum(r['leaked'] for r in rows)), failures
 
@@ -242,7 +265,13 @@ def main():
         json.dump(data, output, ensure_ascii=False, indent=2)
         report.write('# 本地泄露评测\n\n| 级别 | 模式 | 类别 | 变体 | 替换 | 拦截 | 泄露 | 泄露率 |\n|-|-|-|-|-|-|-|-|\n')
         for r in data['rows']:
-            report.write(f"| {r['tier']} | {r['mode']} | {r['category']} | {r['variant']} | {r['replaced']} | {r['blocked']} | {r['leaked']} | {r['leak_rate']:.6f} |\n")
+            rate_str = f"{r['leak_rate']:.6f}" if r['leak_rate'] is not None else 'N/A'
+            report.write(f"| {r['tier']} | {r['mode']} | {r['category']} | {r['variant']} | {r['replaced']} | {r['blocked']} | {r['leaked']} | {rate_str} |\n")
+        report.write('\n## 按敏感类别汇总（分子 / 分母与受影响文档数）\n\n| 类别 | 泄露 / 总数 | 拦截 | 受影响文档数 | 泄露率 |\n|-|-|-|-|-|\n')
+        for cat, c in data.get('by_category', {}).items():
+            rate_str = f"{c['leak_rate']:.6f}" if c['leak_rate'] is not None else 'N/A'
+            report.write(f"| {cat} | {c['leaked']} / {c['total']} | {c['blocked']} | {c['affected_docs']} | {rate_str} |\n")
+        report.write(f"\n执行范围：{json.dumps(data.get('execution_scope', {}), ensure_ascii=False)}\n")
         report.write(f"\nA 类泄露数：{data['a_leaked']}\n")
         if args.failures:
             with args.failures.open('x', encoding='utf-8') as stream:

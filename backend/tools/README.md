@@ -147,4 +147,19 @@ docker run --rm --network aireview-test -e TEST_DATABASE_URL=postgresql://postgr
 
 结果表的“规则 / 类别”记录实际的识别来源、可用时的不确定项原因和类别，例如 `uncertain/person_name/PERSON`、`person/PERSON`。人名项另列在全文中可复现的候选入口（find_persons / find_signature_persons），不把它冒称为已保存的原始命中规则；引擎没有保存更细的正则名称。不同来源的同一词可能各占一行，新词计数按文件与词去重。DOC 等旧格式需运行 converter 并共享 `/spool`；模型文件需预先在本机备齐，不联网下载。
 
-虚构多行业样本的基线可用 `PYTHONPATH=/srv/backend python tools/eval_precision.py --golden v321b01_software v321b01_hr v321b01_lease v321b01_maintenance v321b01_service_en`。分子是标注的 `must_keep` 出现位置中被替换覆盖的个数，分母为样本正文字符数；这是标注位置的每千字误替换数，不代表未标注文字的完整误报率。`pending` 记录计划中负责消除失败的批次，golden 测试不会自动跳过这些断言。
+虚构多行业样本的基线可用 `PYTHONPATH=/srv/backend python tools/eval_precision.py --golden v321b01_software v321b01_hr v321b01_lease v321b01_maintenance v321b01_service_en`。分子是标注的 `must_keep` 出现位置中被替换覆盖的个数，分母为标注保留项总数及样本正文字符数；分母为零时输出 `N/A`，并标出 NER 运行状态。`pending` 记录计划中负责消除失败的批次，golden 测试不会自动跳过这些断言。
+
+### PRD-B01 严格评测口径与离线审计对照
+
+为解决 P2-14（一条笼统发现命中多条预期、关键词来自建议掩盖错定位、`ok` 与 `na` 等价、无法计量金额单位错/漏页/错还原/严重误报及未运行组件），`fidelity_metrics.py` 在保留原 `score()` 旧指标用于趋势对照的基础上，新增 `score_strict()`、`repeat_stability()` 与离线复算入口 `evaluate_audit_cases()`：
+
+- **一对一最大匹配**：每个预测 `finding` 至多匹配一项 `expected_issue`，每项金标至多被匹配一次。严格命中须同时满足 `req_ids` 相交、`locs` 相交、证据字段（`quote`/`title`/`problem`，不含 `suggestion`）命中关键词与引文摘录、且金额及单位与金标一致。
+- **严格结论分类**：区分 `ok`、`na`、`issue`、`unable` 与 `unanswered`（未答）；`ok` 与 `na` 互换不再计为一致。
+- **分项与未覆盖统计**：输出按类别的分子分母、精确率与召回率、错定位数、金额/单位错数、严重误报数、错还原明细（错人/错值/串文件/未还原/重复还原）、页面未覆盖（含漏页与有意留空 OCR 页）、重复运行稳定性及人工核查耗时。
+- **无分母与未运行项保护**：任何分母为零的指标输出 `null` / `N/A` 且标为 `not_evaluable`，绝不算满分；未运行的 `ocr`、`ner`、`real_model` 显式标为 `not_run`，不计通过。评分工具只读金标，严禁用预测修改答案。
+
+离线复算固定虚构反例集（Docker 内，不依赖数据库或模型）：
+
+```powershell
+docker run --rm -v "${PWD}/backend:/srv/backend" aireview-backend-test python tools/fidelity_metrics.py --audit-cases tests/fixtures/eval_fidelity/audit_cases.yaml
+```
