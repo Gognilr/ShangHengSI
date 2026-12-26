@@ -1,0 +1,17 @@
+description: PRD-B03 虚构项目简称与跨位置、跨文件重复电话/账号及金额保护配对样本
+stance: purchase
+loc_prefixed: true
+must_replace:
+  - {text: 清岚虚构贸易有限公司, category: ORG}
+  - {text: 云帆示例材料有限公司, category: ORG}
+  - {text: 周示例, category: PERSON}
+  - {text: "13912345678", category: PHONE}
+  - {text: "850,000.00", category: AMOUNT}
+  - {text: "6222021001005556666", category: ACCOUNT}
+must_suspect:
+  - Recarburizer Blend
+must_keep:
+  - "40"
+roundtrip:
+  - model_reply: "[我方] 与 [供应商_A] 约定由 [人员_1]（[电话]）跟进，合同总价 [金额_1]，账号 [账号_1]。"
+    expected: "清岚虚构贸易有限公司 与 云帆示例材料有限公司 约定由 周示例（13912345678）跟进，合同总价 850,000.00，账号 6222021001005556666。"

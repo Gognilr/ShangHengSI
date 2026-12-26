@@ -29,7 +29,7 @@ from sqlalchemy.orm import Session
 from app.db.models import LlmCall, LlmModel, ReviewRun, Task
 from app.db.base import utcnow
 from app.llm import pricing, usage
-from app.redaction.recheck import BlockReason, recheck, recheck_context
+from app.redaction.recheck import BlockReason, SpotGrant, bind_spot_grants, recheck, recheck_context
 from app.security import crypto
 
 logger = logging.getLogger("app.llm.gateway")
@@ -282,9 +282,10 @@ def precheck(db: Session, *, model_id: int, purpose: str, messages: list[dict], 
     拦截与网关发送前的复检相同：记一条 blocked 的 llm_calls 并抛出 GatewayError("BLOCKED")。真正发送时网关仍会再复检。"""
     _refuse_local_only(db, task_id, user_id)
     cfg = load_model(db, model_id)
-    ctx = recheck_context(db, task_id)
+    ctx = recheck_context(db, task_id, run_id=run_id)
     reasons = recheck("\n".join(m["content"] for m in messages), real_values=ctx.real_values, terms=ctx.terms,
-                      placeholders=ctx.placeholders, kept=ctx.kept, term_refs=ctx.term_refs)
+                      placeholders=ctx.placeholders, kept=ctx.kept, term_refs=ctx.term_refs,
+                      spans=getattr(messages, "spans", None))
     if reasons:
         recorder = _Recorder(db, cfg.api_key, {"user_id": user_id, "task_id": task_id, "task_title": task_title,
                                                "run_id": run_id, "purpose": purpose, "model_id": cfg.id,
@@ -292,6 +293,8 @@ def precheck(db: Session, *, model_id: int, purpose: str, messages: list[dict], 
         call_id = recorder.write(status="blocked", request_text=None, block_reason=format_reasons(reasons))
         logger.warning("llm_call %s 出口复检拦截（发送前预检） purpose=%s 命中=%s", call_id, purpose, len(reasons))
         raise _blocked_request(db, purpose, task_id, messages, reasons, call_id)
+    if task_id is not None and run_id is not None:
+        bind_spot_grants(db, task_id, run_id, [g for g in ctx.kept if isinstance(g, SpotGrant)])
 
 
 def _blocked_request(db, purpose, task_id, messages, reasons, call_id):
@@ -343,13 +346,16 @@ def _call_config(
         raise GatewayError(reached)
 
     # 2. 出口复检
-    ctx = recheck_context(db, task_id)
+    ctx = recheck_context(db, task_id, run_id=run_id)
     reasons = recheck("\n".join(m["content"] for m in messages), real_values=ctx.real_values, terms=ctx.terms,
-                      placeholders=ctx.placeholders, kept=ctx.kept, term_refs=ctx.term_refs)
+                      placeholders=ctx.placeholders, kept=ctx.kept, term_refs=ctx.term_refs,
+                      spans=getattr(messages, "spans", None))
     if reasons:
         call_id = recorder.write(status="blocked", request_text=None, block_reason=format_reasons(reasons))
         logger.warning("llm_call %s 出口复检拦截 purpose=%s 命中=%s", call_id, purpose, len(reasons))
         raise _blocked_request(db, purpose, task_id, messages, reasons, call_id)
+    if task_id is not None and run_id is not None:
+        bind_spot_grants(db, task_id, run_id, [g for g in ctx.kept if isinstance(g, SpotGrant)])
 
     # 3. 发送，失败重试
     body = _build_body(cfg, messages, cfg.json_mode if json_mode is None else json_mode)
@@ -590,7 +596,8 @@ def stream_model(db: Session, *, model_id: int, purpose: str, messages: list[dic
                                           "purpose": purpose, "model_id": cfg.id, "model_name": cfg.name[:100]})
     ctx = recheck_context(db, task_id)
     reasons = recheck("\n".join(m["content"] for m in messages), real_values=ctx.real_values,
-                      terms=ctx.terms, placeholders=ctx.placeholders, kept=ctx.kept, term_refs=ctx.term_refs)
+                      terms=ctx.terms, placeholders=ctx.placeholders, kept=ctx.kept, term_refs=ctx.term_refs,
+                      spans=getattr(messages, "spans", None))
     if reasons:
         cid = recorder.write(status="blocked", request_text=None, block_reason=format_reasons(reasons))
         logger.warning("llm_call %s 出口复检拦截 purpose=assist 命中=%s", cid, len(reasons))

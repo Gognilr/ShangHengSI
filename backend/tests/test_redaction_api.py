@@ -820,3 +820,158 @@ def test_f04_overlap_adjust_alias_and_remove_party(db_sessionmaker, alice, ready
     r = c.delete(url(task, f"parties/{other['id']}"), headers=h)
     assert r.status_code == 200, r.text
     assert all(p["id"] != other["id"] for p in parties(c, task))
+
+
+def test_prd_b03_spot_keep_scoped_to_position_version_run_and_rejects_legacy(
+    db_sessionmaker, alice, ready_task, llm, monkeypatch,
+):
+    """PRD-B03 / P1-04：发送前“不敏感，可以发送”严格绑定具体位置、文件、材料版本、内容指纹、轮次与有效期；
+    确认第一处仍拦第二处与跨文件重复；修改文档/重分段/切换轮次/过期后失效；旧无位置 legacy 不等效全局白名单。"""
+    from datetime import timedelta
+    from app.db.base import utcnow
+    from app.db.models import LlmModel, RedactionExclusion, RedactionItem, ReviewRun, TaskFile
+    from app.llm import gateway
+    from app.redaction import outbound
+    from app.redaction.recheck import recheck, recheck_context
+    from app.security.crypto import encrypt_text
+
+    # 阻止提交前自动重算将手工布置的未替换测试样本重新遮盖，以直接检验确认页与网关的局部放行判定
+    monkeypatch.setattr(engine, "refresh_if_blocked", lambda *a, **kw: None)
+
+    user, c, h = alice
+    phone = "13912345678"
+    task = suspect_task(ready_task, user, "销售确认书", f"卖方：{REAL_OUR_NAME}", "条款说明正文。")
+    # 在同一任务中构造第二份文件 F2，并让 F1 与 F2 含未进入对照表的同值电话（模拟发送前复检重扫拦截）
+    with db_sessionmaker() as db:
+        f2 = TaskFile(task_id=task.id, seq=2, is_main=False, original_name="附件.docx", ext="docx",
+                      size_bytes=16, sha256="b" * 64, storage_key="k2", created_at=utcnow())
+        db.add(f2)
+        db.flush()
+        p1_node = db.scalar(select(DocNode).where(DocNode.task_id == task.id, DocNode.loc == "F1-P3"))
+        assert p1_node is not None
+        p1_text = f"主联系电话 {phone}，备用联系电话 {phone}。"
+        f2_text = f"附件紧急联系电话 {phone}。"
+        p1_node.text_enc = encrypt_text(p1_text)
+        p1_node.redacted_text = p1_text
+        db.add(DocNode(task_id=task.id, file_id=f2.id, loc="F2-P1", ord=99, kind="paragraph", part="body",
+                       text_enc=encrypt_text(f2_text), redacted_text=f2_text))
+        db.execute(RedactionItem.__table__.delete().where(
+            RedactionItem.task_id == task.id, RedactionItem.loc.in_(["F1-P3", "F2-P1"]),
+        ))
+        # 同时写入一条历史无位置 legacy 豁免，验证绝不等效为全局白名单
+        db.add(RedactionExclusion(task_id=task.id, loc="F1-P3", text_enc=encrypt_text(phone),
+                                  category="PHONE", scope="legacy", created_by=user.id))
+        db.commit()
+
+    sent = llm("normal")
+
+    # 0. 旧 legacy 豁免不能放行任何一处，3 处均被拦截（同段 2 处 + 跨文件 1 处）
+    leaks = c.get(url(task, "redaction/leaks")).json()["items"]
+    phone_leaks = [x for x in leaks if x["text"] == phone]
+    assert len(phone_leaks) == 3, phone_leaks
+    assert {(x["loc"], x["char_start"]) for x in phone_leaks} == {
+        ("F1-P3", p1_text.index(phone)),
+        ("F1-P3", p1_text.rindex(phone)),
+        ("F2-P1", f2_text.index(phone)),
+    }
+
+    # 1. 仅确认 F1-P3 第一处：第二处与跨文件 F2-P1 仍被拦截，网关发送次数为 0
+    first = next(x for x in phone_leaks if x["loc"] == "F1-P3" and x["char_start"] == p1_text.index(phone))
+    r = c.post(url(task, "redaction/leaks/keep"), headers=h,
+               json={"loc": first["loc"], "char_start": first["char_start"], "char_end": first["char_end"]})
+    assert r.status_code == 200, r.text
+    remaining = [x for x in r.json()["items"] if x["text"] == phone]
+    assert len(remaining) == 2 and all((x["loc"], x["char_start"]) != (first["loc"], first["char_start"]) for x in remaining)
+    # 确认页只检查模式（check_only）仍拦截，模拟发送次数为 0
+    chk = c.post(url(task, "runs/outbound-block"), headers=h, json={"use_template": False})
+    assert chk.status_code == 409 and chk.json()["code"] == "OUTBOUND_BLOCKED" and sent == [], chk.json()
+
+    # 2. 分别确认剩余两处后，只检查模式通过且不消耗许可
+    for hit in remaining:
+        r = c.post(url(task, "redaction/leaks/keep"), headers=h,
+                   json={"loc": hit["loc"], "char_start": hit["char_start"], "char_end": hit["char_end"]})
+        assert r.status_code == 200, r.text
+    assert [x for x in r.json()["items"] if x["text"] == phone] == []
+    chk_ok = c.post(url(task, "runs/outbound-block"), headers=h, json={"use_template": False})
+    assert chk_ok.status_code == 200 and chk_ok.json() == {"passed": True} and sent == [], chk_ok.json()
+
+    # 3. 同一轮（run1）经网关 precheck + 发送 + 合法同轮重试均通过
+    with db_sessionmaker() as db:
+        model_id = db.scalar(select(LlmModel.id))
+        t = db.get(Task, task.id)
+        t.status = "reviewing"
+        run1 = ReviewRun(task_id=t.id, run_no=1, status="running", stance=t.stance, source=t.source,
+                         main_doc_type="contract", model_id=model_id, model_label="m", model_name="m",
+                         prompt_version="v", builtin_req_version="v", created_by=user.id,
+                         material_version=t.material_version, receipt={"dispatches": 0})
+        db.add(run1)
+        db.flush()
+        t.latest_run_id = run1.id
+        db.commit()
+        run1_id = run1.id
+
+        body_out = engine.build_outbound(db, t)
+        msgs = outbound.ReviewMessages([{"role": "user", "content": body_out.text}],
+                                       [s for spans in (body_out.line_sources or {}).values() for s in spans])
+        # 构建准确全局 span 偏移
+        global_spans = []
+        pos = 0
+        for line in body_out.text.split("\n"):
+            for sp in (body_out.line_sources or {}).get(line, ()):
+                global_spans.append(outbound.SourceSpan(pos + sp.start, pos + sp.end, sp.section, sp.loc, sp.text_start, sp.anchor))
+            pos += len(line) + 1
+        msgs = outbound.ReviewMessages([{"role": "user", "content": body_out.text}], tuple(global_spans))
+
+        gateway.precheck(db, model_id=model_id, purpose="review", messages=msgs,
+                         user_id=user.id, task_id=t.id, run_id=run1_id)
+        gateway.call_model(db, model_id=model_id, purpose="review", messages=msgs,
+                           user_id=user.id, task_id=t.id, run_id=run1_id, retry=False)
+        # 合法同轮重试
+        gateway.call_model(db, model_id=model_id, purpose="review", messages=msgs,
+                           user_id=user.id, task_id=t.id, run_id=run1_id, retry=False)
+        assert len(sent) == 2
+
+        # 4. 切换轮次（run2）后，旧许可自动失效、网关拦截且模拟发送次数不增加
+        run1.status = "completed"
+        run2 = ReviewRun(task_id=t.id, run_no=2, status="running", stance=t.stance, source=t.source,
+                         main_doc_type="contract", model_id=model_id, model_label="m", model_name="m",
+                         prompt_version="v", builtin_req_version="v", created_by=user.id,
+                         material_version=t.material_version, receipt={"dispatches": 0})
+        db.add(run2)
+        db.flush()
+        t.latest_run_id = run2.id
+        db.commit()
+
+        with pytest.raises(gateway.GatewayError) as blocked_run2:
+            gateway.call_model(db, model_id=model_id, purpose="review", messages=msgs,
+                               user_id=user.id, task_id=t.id, run_id=run2.id, retry=False)
+        assert blocked_run2.value.code == "BLOCKED" and len(sent) == 2
+
+        # 5. 验证修改文档/重新分段（改变节点偏移或内容）、超期、无法对齐片段均保持拦截
+        spot_rows = list(db.scalars(select(RedactionExclusion).where(
+            RedactionExclusion.task_id == t.id, RedactionExclusion.scope == "spot",
+        )))
+        for row in spot_rows:
+            row.run_id = None  # 复位到未消费状态以独立检验文档修改与过期
+        db.commit()
+        # 5a. 无法对齐的片段（无 [loc] 前缀）保持拦截
+        rc = recheck_context(db, t.id)
+        assert recheck(f"附加说明中的电话 {phone}", real_values=rc.real_values, terms=rc.terms,
+                       placeholders=rc.placeholders, kept=rc.kept) != []
+        # 5b. 重新分段 / 修改内容导致节点文本变化 → 立即失效
+        p1_node = db.scalar(select(DocNode).where(DocNode.task_id == t.id, DocNode.loc == "F1-P3"))
+        p1_node.text_enc = encrypt_text(f"修订后：{p1_text}")
+        p1_node.redacted_text = f"修订后：{p1_text}"
+        db.commit()
+        rc_changed = recheck_context(db, t.id)
+        assert recheck(p1_node.redacted_text, real_values=rc_changed.real_values, terms=rc_changed.terms,
+                       placeholders=rc_changed.placeholders, kept=rc_changed.kept, loc="F1-P3") != []
+        # 5c. 过期（expires_at <= now）→ 立即失效
+        for row in db.scalars(select(RedactionExclusion).where(
+            RedactionExclusion.task_id == t.id, RedactionExclusion.scope == "spot",
+        )):
+            row.expires_at = utcnow() - timedelta(minutes=1)
+        db.commit()
+        rc_expired = recheck_context(db, t.id)
+        assert recheck(f2_text, real_values=rc_expired.real_values, terms=rc_expired.terms,
+                       placeholders=rc_expired.placeholders, kept=rc_expired.kept, loc="F2-P1") != []

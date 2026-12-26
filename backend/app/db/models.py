@@ -762,14 +762,26 @@ class NerNodeResult(Base):
 
 
 class RedactionExclusion(Base):
-    """V2-B-05：任务内撤销的人名原文加密；loc 只记录来源（V2Q-35）。"""
+    """V2-B-05 / PRD-B03：确认页撤销（revoke）与发送前复检单点局部放行（spot）；存量无位置行标 legacy，不再等效为全局白名单。"""
     __tablename__ = "redaction_exclusions"
+    __table_args__ = (
+        enum_check("scope", ["legacy", "revoke", "spot"]),
+    )
 
     id: Mapped[uuid.UUID] = uuid_pk()
     task_id: Mapped[uuid.UUID] = _task_fk()
     loc: Mapped[str] = mapped_column(String(64), nullable=False)
     text_enc: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     category: Mapped[str] = mapped_column(String(10), nullable=False)
+    scope: Mapped[str] = mapped_column(String(16), nullable=False, server_default="legacy")
+    file_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("task_files.id", ondelete="CASCADE"))
+    char_start: Mapped[Optional[int]] = mapped_column(Integer)
+    char_end: Mapped[Optional[int]] = mapped_column(Integer)
+    material_version: Mapped[Optional[int]] = mapped_column(Integer)
+    content_hash: Mapped[Optional[str]] = mapped_column(String(64))
+    grant_token: Mapped[Optional[str]] = mapped_column(String(64))
+    run_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("review_runs.id", ondelete="SET NULL"))
+    expires_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
     created_by: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("users.id"))
     created_at: Mapped[datetime] = _ts_now()
 

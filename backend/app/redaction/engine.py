@@ -1830,7 +1830,10 @@ def _run(db: Session, task: Task, overrides: dict[str, PartyOverride] | None,
                                                      RedactionSuspect.decision.in_(["pending", "ignore"])))],
                    mask_quantity=bool(get_setting(db, 'redaction.mask_quantity')),
                    exclusions=[crypto.decrypt_text(e.text_enc) for e in db.scalars(
-                       select(RedactionExclusion).where(RedactionExclusion.task_id == task.id))],
+                       select(RedactionExclusion).where(
+                           RedactionExclusion.task_id == task.id,
+                           RedactionExclusion.scope == "revoke",
+                       ))],
                    main_prefix=_main_prefix(db, task.id), style=style, date_shift_days=shift_days,
                    pinned=_load_full_map(db, task.id) if pin or _codes_frozen(db, task, style) else None,
                    ratio=style == 'review')
@@ -2120,8 +2123,18 @@ def revoke_redaction(db: Session, task: Task, *, loc: str, char_start: int, char
     if not surface:
         raise RedactionInputError(422, "NOT_REVOCABLE", "该替换项不能撤销")
     category = item.category
-    db.add(RedactionExclusion(task_id=task.id, loc=loc, text_enc=crypto.encrypt_text(surface),
-                             category=category, created_by=user_id))
+    node = db.scalar(select(DocNode).where(DocNode.task_id == task.id, DocNode.loc == loc)) if loc != "NOTE" else None
+    from app.redaction.recheck import spot_content_hash
+    db.add(RedactionExclusion(
+        task_id=task.id, loc=loc, text_enc=crypto.encrypt_text(surface), category=category,
+        scope="revoke", file_id=node.file_id if node is not None else None,
+        char_start=char_start, char_end=char_end, material_version=task.material_version,
+        content_hash=spot_content_hash(
+            loc=loc, file_id=str(node.file_id) if node is not None else None,
+            original_text=texts.get(loc, ""), char_start=char_start, char_end=char_end, category=category,
+        ),
+        created_by=user_id,
+    ))
     if item.detected_by == "user":
         # 用户词条全文生效，同词同类的全部来源一并移除，防止重算从其他位置重新取回。
         for row in db.scalars(select(RedactionItem).where(RedactionItem.task_id == task.id,
@@ -2148,8 +2161,12 @@ def _user_category(category: str) -> str:
 def _exclude(db: Session, task: Task, texts: dict[str, str], loc: str, surface: str, category: str,
              user_id: uuid.UUID | None) -> None:
     """撤销一个写法（全文按整段生效），连同同文字的用户词条（同 revoke_redaction）。"""
-    db.add(RedactionExclusion(task_id=task.id, loc=loc, text_enc=crypto.encrypt_text(surface),
-                             category=category[:10], created_by=user_id))
+    node = db.scalar(select(DocNode).where(DocNode.task_id == task.id, DocNode.loc == loc)) if loc != "NOTE" else None
+    db.add(RedactionExclusion(
+        task_id=task.id, loc=loc, text_enc=crypto.encrypt_text(surface), category=category[:10],
+        scope="revoke", file_id=node.file_id if node is not None else None,
+        material_version=task.material_version, created_by=user_id,
+    ))
     for row in db.scalars(select(RedactionItem).where(RedactionItem.task_id == task.id,
                           RedactionItem.detected_by == "user")):
         if P.normalize(texts.get(row.loc, "")[row.char_start:row.char_end]) == P.normalize(surface):
@@ -2678,7 +2695,8 @@ def _current_real_values(values, kept, active):
 
 
 def load_kept_values(db: Session, task_id: uuid.UUID, *, texts: dict[str, str] | None = None) -> list[str]:
-    """V31Q-51：本任务用户明确保留的不确定项与撤销的自动替换原文，出口重扫不再拦截同一段文字。"""
+    """V31Q-51 / PRD-B03：本任务用户明确保留的不确定项与确认页主动撤销的替换原文（scope='revoke'）。
+    发送前复检单点放行（scope='spot'）与旧的无位置记录（scope='legacy'）绝不作为全局白名单进入这里。"""
     task = db.get(Task, task_id)
     if task is None:
         return []
@@ -2687,7 +2705,10 @@ def load_kept_values(db: Session, task_id: uuid.UUID, *, texts: dict[str, str] |
     kept = [texts.get(r.loc, '')[r.char_start:r.char_end].strip() for r in db.scalars(
         select(RedactionSuspect).where(RedactionSuspect.task_id == task_id, RedactionSuspect.decision == 'ignore'))]
     kept += [crypto.decrypt_text(e.text_enc) for e in db.scalars(
-        select(RedactionExclusion).where(RedactionExclusion.task_id == task_id))]
+        select(RedactionExclusion).where(
+            RedactionExclusion.task_id == task_id,
+            RedactionExclusion.scope == "revoke",
+        ))]
     return [value for value in dict.fromkeys(kept) if value]
 
 

@@ -101,7 +101,7 @@ async function keep(x: Leak) {
   error.value = ''
   try {
     apply(await redactionApi.keepLeak(props.taskId, { loc: x.loc, char_start: x.char_start, char_end: x.char_end }))
-    handled.value = [...handled.value, { key: key(x), text: x.text, how: '确认可以发送' }]
+    handled.value = [...handled.value, { key: key(x), text: x.text, how: '已确认仅放行此处（同值其他位置仍会独立复检）' }]
   } catch (e) { fail(e) } finally { busy.value = false }
 }
 
@@ -141,7 +141,7 @@ async function fixReview(item: OutboundBlockItem, retain: boolean) {
     let info: RedactionInfo | undefined
     if (retain) await redactionApi.keepLeak(props.taskId, body)
     else if (item.replace_category) info = await redactionApi.manual(props.taskId, { ...body, category: item.replace_category })
-    handled.value.push({ key, text: '', how: retain ? '已确认保留，待复检' : '已替换为代号，待复检' })
+    handled.value.push({ key, text: '', how: retain ? '已确认仅放行此处，待复检（修改文档或切换轮次后失效）' : '已替换为代号，待复检' })
     emit('review-changed', info)
   } catch (e) { fail(e) } finally { busy.value = false }
 }
@@ -169,10 +169,11 @@ async function fixReview(item: OutboundBlockItem, retain: boolean) {
               {{ item.action === 'locate_and_replace' ? '定位原文' : sourceActions[item.edit_source] || '查看发送区块' }}
             </el-button>
             <el-button v-if="item.action === 'locate_and_replace'" size="small" :disabled="locked || busy || !canAct(item)" @click="fixReview(item, false)">替换为代号</el-button>
-            <el-button v-if="item.keepable" size="small" text :disabled="locked || busy || !canAct(item)" @click="fixReview(item, true)">不敏感，可以发送</el-button>
+            <el-button v-if="item.keepable" size="small" text :disabled="locked || busy || !canAct(item)" title="仅放行当前这一处位置，不影响同值的其他位置" @click="fixReview(item, true)">不敏感，可以发送</el-button>
           </div>
         </li>
       </ul>
+      <p class="note">“不敏感，可以发送”仅放行所选的当前一处，同值其他位置仍会独立复检；修改文档或切换轮次后自动失效。</p>
       <el-button class="recheck" size="small" :loading="checking" :disabled="locked || busy" @click="emit('recheck')">重新复检</el-button>
       <p v-if="checkError || error" class="err">{{ checkError || error }}</p>
     </template>
@@ -191,7 +192,7 @@ async function fixReview(item: OutboundBlockItem, retain: boolean) {
         </div>
         <div class="ops">
           <el-button v-if="x.replace_category" size="small" :disabled="locked || busy" @click="replace(x)">替换为代号</el-button>
-          <el-button v-if="x.keepable" size="small" text :disabled="locked || busy" @click="keep(x)">不敏感，可以发送</el-button>
+          <el-button v-if="x.keepable" size="small" text :disabled="locked || busy" title="仅放行当前这一处位置，不影响同值的其他位置" @click="keep(x)">不敏感，可以发送</el-button>
           <el-button v-if="!x.replace_category && x.section === '主体说明'" size="small" @click="emit('parties')">去改签约方</el-button>
           <span v-else-if="!x.replace_category && !x.keepable" class="hint">{{ fixHint(x) }}</span>
         </div>
@@ -203,7 +204,7 @@ async function fixReview(item: OutboundBlockItem, retain: boolean) {
       <li v-if="other" class="hit other">另有 {{ other }} 处在系统生成的内容中，请点“查看将发送的全文”查找。</li>
     </ul>
     <p v-if="error" class="err">{{ error }}</p>
-    <p class="note">预览只在你的浏览器中显示，不写日志、不发送。</p>
+    <p class="note">预览只在你的浏览器中显示，不写日志、不发送。“不敏感，可以发送”仅放行当前这一处，同值其他位置仍会独立复检。</p>
   </section>
 </template>
 

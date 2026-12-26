@@ -515,3 +515,33 @@ def test_0080_law_evidence_does_not_backfill_or_overwrite_legacy_refs():
     finally:
         with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
             admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+def test_0084_scoped_exclusions_marks_legacy_without_losing_rows():
+    """PRD-B03：0083 存量无位置 redaction_exclusions 升级到 0084 后自动标 legacy，原有行不丢失。"""
+    name = "aireview_test_" + uuid.uuid4().hex[:10]
+    with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE "{name}"')
+    url = _url_for(name)
+    cfg = _alembic(url)
+    try:
+        command.upgrade(cfg, "0083")
+        with psycopg.connect(url, autocommit=True) as db:
+            owner = _insert_user(db)
+            task = _insert_task(db, owner)
+            eid = db.execute(
+                "INSERT INTO redaction_exclusions(task_id, loc, text_enc, category, created_by, created_at) "
+                "VALUES (%s, 'F1-P1', '\\x01', 'PHONE', %s, now()) RETURNING id",
+                (task, owner),
+            ).fetchone()[0]
+        command.upgrade(cfg, "0084")
+        with psycopg.connect(url, autocommit=True) as db:
+            row = db.execute(
+                "SELECT scope, file_id, char_start, char_end, material_version, content_hash, grant_token, run_id, expires_at "
+                "FROM redaction_exclusions WHERE id=%s",
+                (eid,),
+            ).fetchone()
+            assert row == ("legacy", None, None, None, None, None, None, None, None)
+    finally:
+        with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')

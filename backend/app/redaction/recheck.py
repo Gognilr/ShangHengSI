@@ -11,23 +11,92 @@
 同一数值换了千分位写法（“USD 400000”对“400,000.00”）且带币种时，按数值相等拦截。
 """
 import hashlib
+import hmac
+import json
 import re
 import uuid
 import unicodedata
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from app.db.models import RedactionTerm
+from app.db.base import utcnow
+from app.db.models import DocNode, RedactionExclusion, RedactionItem, RedactionTerm, ReviewRun, Task
 from app.redaction import detect
 from app.redaction.normalize import normalize_with_map, normalize_value
 from app.redaction.parties import name_pattern, single_english_word
 from app.security import crypto
+
+# 发送前复检单点局部放行的默认同轮重试有效期（Q08 / P1-04）
+SPOT_GRANT_TTL = timedelta(hours=2)
+_SPOT_PREFIX = "__SPOT__:"
+_LINE_LOC_PREFIX = re.compile(r"^\[([^\]]+)\] ")
+_DOCX_LINE_SUFFIX = re.compile(r" 【第 \d+ 行第 \d+ 列(?:；[^】]*)?】$")
+_LINE_BREAKS_RE = re.compile(r"\s*[\r\n]+\s*")
+
+
+def spot_content_hash(*, loc: str, file_id: str | None, original_text: str,
+                      char_start: int, char_end: int, category: str) -> str:
+    """节点原文 + 位置 + 片段 + 类别的带密钥指纹，不落明文。文档或分段变化后立即失配。"""
+    payload = json.dumps(
+        [loc, file_id or "", char_start, char_end, category, original_text, original_text[char_start:char_end]],
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hmac.digest(crypto.get_master_key(), payload, "sha256").hex()
+
+
+def spot_raw_hash(text: str) -> str:
+    """节点脱敏稿原文的带密钥短指纹。"""
+    return hmac.digest(crypto.get_master_key(), text.encode("utf-8"), "sha256").hex()[:32]
+
+
+def spot_line_hash(body: str) -> str:
+    """节点行正文（折叠换行、转义标签后）的带密钥短指纹。"""
+    from app.redaction.outbound import escape_document_tags
+
+    normalized = escape_document_tags(_LINE_BREAKS_RE.sub(" ", body.strip()))
+    return hmac.digest(crypto.get_master_key(), normalized.encode("utf-8"), "sha256").hex()[:32]
+
+
+class SpotGrant(str):
+    """发送前确认的单点局部放行令牌（继承 str 以透明兼容 review_fingerprint，字符串值不含任何原文）。"""
+
+    grant_id: str
+    loc: str
+    category: str
+    redacted_start: int
+    redacted_end: int
+    outbound_start: int | None
+    outbound_end: int | None
+    raw_hash: str
+    line_hash: str
+    key_digest: str
+    bound_run_id: uuid.UUID | None
+
+    def __new__(cls, *, grant_id: str, loc: str, category: str, redacted_start: int, redacted_end: int,
+                outbound_start: int | None, outbound_end: int | None, raw_hash: str, line_hash: str,
+                key_digest: str, bound_run_id: uuid.UUID | None = None):
+        token = (f"{_SPOT_PREFIX}{grant_id}:{loc}:{category}:{redacted_start}:{redacted_end}:"
+                 f"{outbound_start}:{outbound_end}:{raw_hash}:{line_hash}:{key_digest}")
+        obj = super().__new__(cls, token)
+        obj.grant_id = grant_id
+        obj.loc = loc
+        obj.category = category
+        obj.redacted_start = redacted_start
+        obj.redacted_end = redacted_end
+        obj.outbound_start = outbound_start
+        obj.outbound_end = outbound_end
+        obj.raw_hash = raw_hash
+        obj.line_hash = line_hash
+        obj.key_digest = key_digest
+        obj.bound_run_id = bound_run_id
+        return obj
 
 _RESCAN_CATEGORIES = {"PHONE", "EMAIL", "ACCOUNT", "IDNO", "SWIFT", "URL", "IM", "POSTCODE", "REFNO"}
 _NUMERIC_VALUE = re.compile(r"^[+\d][\d\s,.\-]*$")
@@ -188,17 +257,27 @@ _INVISIBLE_TAG = re.compile('[\U000E0000-\U000E007F]')
 
 
 def recheck(text: str, *, real_values: Iterable[str], terms: Iterable[str], kept: Iterable[str] = (),
-            placeholders: Iterable[str] = (), term_refs: dict[str, tuple[str, ...]] | None = None) -> list[BlockReason]:
+            placeholders: Iterable[str] = (), term_refs: dict[str, tuple[str, ...]] | None = None,
+            loc: str | None = None, spans=None) -> list[BlockReason]:
     """返回全部拦截原因（按位置排序、去重）；空列表表示可以发送。
 
     placeholders 为本任务对照表中的代号原文：比对真实值、词条前先遮盖（只遮盖这些确切的代号，默认不遮盖）。"""
     codes = list(placeholders)
-    kept_keys = {k for k in map(_kept_key, kept) if k}
+    spot_grants: list[SpotGrant] = []
+    kept_keys: set[str] = set()
+    for item in kept:
+        if isinstance(item, SpotGrant):
+            spot_grants.append(item)
+        elif isinstance(item, str) and not item.startswith(_SPOT_PREFIX):
+            key = _kept_key(item)
+            if key:
+                kept_keys.add(key)
     normalized = _normalized(text, False)
     preserving = _normalized(text, True)
     reasons = _value_reasons(text, normalized, preserving, codes, [
         (c, v) for c, vs in (('MAP', real_values), ('TERM', terms)) for v in dict.fromkeys(vs)], term_refs=term_refs)
-    reasons.update(_allowed(_rescan_hits(text, preserving, _contextual(text, preserving), codes), kept_keys))
+    reasons.update(_allowed(_rescan_hits(text, preserving, _contextual(text, preserving), codes), kept_keys,
+                            spot_grants=spot_grants, text=text, loc=loc, spans=spans))
     return sorted(reasons, key=lambda r: (r.position, r.category))
 
 
@@ -269,12 +348,77 @@ def _rescan_hits(text: str, preserving, contextual: str, codes: list[str]) -> tu
     return tuple(hit for hit in hits if not any(start <= hit[1] and hit[2] <= end for start, end in spans))
 
 
-def _allowed(hits, kept_keys) -> set[BlockReason]:
-    """用户在本任务明确保留的整段原文不由重扫拦截；对照表与词条比对不豁免。同一位置同类先出现的决定 end。"""
+def _spot_matched(category: str, start: int, end: int, key: str, spot_grants: Sequence[SpotGrant], *,
+                  text: str, loc: str | None, spans) -> bool:
+    """严格核对单点局部放行许可：必须同时对齐节点、字符范围、类别、内容指纹与命中键；无法对齐一律拦截。"""
+    if not spot_grants or not text:
+        return False
+    key_digest = _digest(key).hex()
+    # 1. 逐段检查（如 leaks.find_leaks）直接传入了节点 loc
+    if loc is not None:
+        raw_hash = spot_raw_hash(text)
+        return any(
+            g.loc == loc and g.category == category and g.redacted_start == start and g.redacted_end == end
+            and g.raw_hash == raw_hash and g.key_digest == key_digest
+            for g in spot_grants
+        )
+    # 2. 实际发送网关传入了精确的 SourceSpan 列表（ReviewMessages.spans）
+    if spans:
+        source = next((s for s in reversed(spans) if s.start <= start < end <= s.end), None)
+        if source is None or source.section != "document" or not source.loc or source.text_start is None:
+            return False
+        local_start = source.text_start + (start - source.start)
+        local_end = source.text_start + (end - source.start)
+        line_hash = spot_line_hash(text[source.start:source.end])
+        return any(
+            g.loc == source.loc and g.category == category
+            and g.redacted_start == local_start and g.redacted_end == local_end
+            and g.line_hash == line_hash and g.key_digest == key_digest
+            for g in spot_grants
+        )
+    # 3. 完整外发文本（如 review/service.py 提交复检）：按行首 [loc] 精确对齐单行正文与偏移
+    if "\n" in text[start:end] or "\r" in text[start:end]:
+        return False
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    line = text[line_start:line_end if line_end >= 0 else len(text)]
+    match = _LINE_LOC_PREFIX.match(line)
+    if not match:
+        return False
+    line_loc = match.group(1)
+    prefix_len = match.end()
+    rel_start = start - line_start - prefix_len
+    rel_end = end - line_start - prefix_len
+    if rel_start < 0:
+        return False
+    body = line[prefix_len:]
+    suffix = _DOCX_LINE_SUFFIX.search(body)
+    if suffix:
+        if rel_end > suffix.start():
+            return False
+        body = body[:suffix.start()]
+    body_hash = spot_line_hash(body)
+    return any(
+        g.loc == line_loc and g.category == category
+        and g.outbound_start is not None and g.outbound_end is not None
+        and g.outbound_start == rel_start and g.outbound_end == rel_end
+        and g.line_hash == body_hash and g.key_digest == key_digest
+        for g in spot_grants
+    )
+
+
+def _allowed(hits, kept_keys, *, spot_grants=(), text: str = "", loc: str | None = None, spans=None) -> set[BlockReason]:
+    """用户在本任务明确保留的整段原文或已对齐的单点局部许可不由重扫拦截；对照表与词条比对不豁免。"""
     reasons: set[BlockReason] = set()
     for category, start, end, key in hits:
-        if key is None or key not in kept_keys:
+        if key is None:
             reasons.add(BlockReason(category, start, end))
+            continue
+        if key in kept_keys:
+            continue
+        if spot_grants and _spot_matched(category, start, end, key, spot_grants, text=text, loc=loc, spans=spans):
+            continue
+        reasons.add(BlockReason(category, start, end))
     return reasons
 
 
@@ -310,7 +454,8 @@ class SegmentChecker:
         self.codes = list(placeholders)
         self.lower = [normalize_value(p) for p in self.codes]
         self.upper = [normalize_value(p, preserve_case=True) for p in self.codes]
-        self.kept = {_digest(k) for k in map(_kept_key, kept) if k}
+        self.kept = {_digest(k) for item in kept if not isinstance(item, SpotGrant)
+                     and isinstance(item, str) and not item.startswith(_SPOT_PREFIX) and (k := _kept_key(item))}
         self.values = [(c, v, _skeleton(v.strip()), _numeric_like(v.strip()))
                        for c, vs in (('MAP', real_values), ('TERM', terms)) for v in dict.fromkeys(vs)]
         # 整轮指纹：同一组代号与值下段文字相同即可直接复用，不再逐段计算段内代号与可能命中的值
@@ -524,8 +669,180 @@ def _compact_spans(text: str, value: str) -> list[tuple[int, int, bool]]:
     return out
 
 
-def recheck_context(db: Session, task_id: uuid.UUID | None) -> RecheckContext:
-    """汇集对照表真实值（有任务时）与启用中的已记住名称、自定义敏感词。"""
+def _original_to_redacted_span(original: str, redacted: str, substitutions: list[RedactionItem],
+                               char_start: int, char_end: int) -> tuple[int, int] | None:
+    """将原文区间 [char_start, char_end) 精确投影到当前节点脱敏稿中的字符区间；无法对齐返回 None。"""
+    cursor = redacted_cursor = 0
+    parts: list[str] = []
+    gaps: list[tuple[int, int, int]] = []
+    for item in sorted(substitutions, key=lambda i: i.char_start):
+        if item.char_start < cursor:
+            return None
+        gap = original[cursor:item.char_start]
+        parts.extend((gap, item.placeholder))
+        gaps.append((cursor, redacted_cursor, len(gap)))
+        redacted_cursor += len(gap) + len(item.placeholder)
+        cursor = item.char_end
+    tail = original[cursor:]
+    parts.append(tail)
+    gaps.append((cursor, redacted_cursor, len(tail)))
+    if "".join(parts) != redacted:
+        return None
+    for orig_pos, red_pos, size in gaps:
+        if orig_pos <= char_start < char_end <= orig_pos + size:
+            return red_pos + (char_start - orig_pos), red_pos + (char_end - orig_pos)
+    return None
+
+
+def _outbound_body_span(redacted: str, clause_no: str | None, red_start: int, red_end: int) -> tuple[int | None, int | None, str]:
+    """计算节点脱敏稿片段在 outbound.node_line 正文主体中的精确偏移与行指纹；跨换行无法单行对齐时返回 None。"""
+    from app.parsing.model import with_clause_no
+    from app.redaction.outbound import escape_document_tags, safe_clause_no
+
+    stripped = redacted.strip()
+    leading = len(redacted) - len(redacted.lstrip())
+    if _LINE_BREAKS_RE.search(stripped):
+        return None, None, spot_line_hash(with_clause_no(_LINE_BREAKS_RE.sub(" ", stripped), safe_clause_no(clause_no)))
+    safe_no = safe_clause_no(clause_no)
+    body = with_clause_no(stripped, safe_no)
+    escaped_body = escape_document_tags(body)
+    prefix_offset = len(body) - len(stripped)
+    local_start = red_start - leading
+    local_end = red_end - leading
+    if local_start < 0 or local_end > len(stripped):
+        return None, None, spot_line_hash(body)
+    # 若前面存在 <document> 转义导致字符数变化，保守按精确前缀核对；本系统仅替换尖括号为全角，长度不变
+    out_start = prefix_offset + local_start
+    out_end = prefix_offset + local_end
+    if escape_document_tags(stripped[local_start:local_end]) != escaped_body[out_start:out_end]:
+        return None, None, spot_line_hash(body)
+    return out_start, out_end, spot_line_hash(body)
+
+
+def load_spot_grants(db: Session, task_id: uuid.UUID, *, run_id: uuid.UUID | None = None) -> list[SpotGrant]:
+    """加载并严格校验当前有效的单点局部放行许可（scope='spot'）。过期、换版本、换轮次、改内容或无法对齐一律忽略。"""
+    task = db.get(Task, task_id)
+    if task is None:
+        return []
+    now = utcnow()
+    rows = list(db.scalars(select(RedactionExclusion).where(
+        RedactionExclusion.task_id == task_id,
+        RedactionExclusion.scope == "spot",
+    )))
+    if not rows:
+        return []
+
+    nodes_by_loc = {
+        n.loc: n for n in db.scalars(select(DocNode).where(
+            DocNode.task_id == task_id,
+            DocNode.loc.in_({r.loc for r in rows if r.loc != "NOTE"}),
+        ))
+    }
+    items_by_loc: dict[str, list[RedactionItem]] = {}
+    for item in db.scalars(select(RedactionItem).where(
+        RedactionItem.task_id == task_id,
+        RedactionItem.loc.in_({r.loc for r in rows}),
+    )):
+        items_by_loc.setdefault(item.loc, []).append(item)
+
+    latest_run_created_at = (
+        db.scalar(select(ReviewRun.queued_at).where(ReviewRun.id == task.latest_run_id))
+        if task.latest_run_id is not None else None
+    )
+
+    grants: list[SpotGrant] = []
+    for row in rows:
+        # 1. 有效期与材料版本校验
+        if row.expires_at is None or row.expires_at <= now:
+            continue
+        if row.material_version is None or row.material_version != task.material_version:
+            continue
+        if row.char_start is None or row.char_end is None or not row.content_hash:
+            continue
+        # 2. 轮次绑定校验：同轮重试允许；切换轮次后旧许可绝不扩散
+        if row.run_id is not None:
+            if run_id is None or row.run_id != run_id:
+                continue
+        else:
+            if run_id is not None:
+                if task.latest_run_id is not None and task.latest_run_id != run_id:
+                    continue
+            elif latest_run_created_at is not None and latest_run_created_at > row.created_at:
+                continue
+        # 3. 节点、文件、原文与内容指纹校验
+        if row.loc == "NOTE":
+            if row.file_id is not None or task.user_note_enc is None or task.user_note_redacted is None:
+                continue
+            original = crypto.decrypt_text(task.user_note_enc)
+            redacted = task.user_note_redacted
+            clause_no = None
+            file_id_str = None
+        else:
+            node = nodes_by_loc.get(row.loc)
+            if node is None or node.text_enc is None or node.redacted_text is None:
+                continue
+            if row.file_id is None or node.file_id != row.file_id:
+                continue
+            original = crypto.decrypt_text(node.text_enc)
+            redacted = node.redacted_text
+            clause_no = node.clause_no
+            file_id_str = str(node.file_id)
+        if not (0 <= row.char_start < row.char_end <= len(original)):
+            continue
+        expected_hash = spot_content_hash(
+            loc=row.loc, file_id=file_id_str, original_text=original,
+            char_start=row.char_start, char_end=row.char_end, category=row.category,
+        )
+        if expected_hash != row.content_hash:
+            continue
+        surface = original[row.char_start:row.char_end]
+        if surface != crypto.decrypt_text(row.text_enc):
+            continue
+        # 4. 精确投影到当前脱敏稿与外发行区间
+        red_span = _original_to_redacted_span(original, redacted, items_by_loc.get(row.loc, []),
+                                              row.char_start, row.char_end)
+        if red_span is None:
+            continue
+        key = _kept_key(surface)
+        if not key:
+            continue
+        out_start, out_end, line_hash = _outbound_body_span(redacted, clause_no, red_span[0], red_span[1])
+        grants.append(SpotGrant(
+            grant_id=str(row.id),
+            loc=row.loc,
+            category=row.category,
+            redacted_start=red_span[0],
+            redacted_end=red_span[1],
+            outbound_start=out_start,
+            outbound_end=out_end,
+            raw_hash=spot_raw_hash(redacted),
+            line_hash=line_hash,
+            key_digest=_digest(key).hex(),
+            bound_run_id=row.run_id,
+        ))
+    return grants
+
+
+def bind_spot_grants(db: Session, task_id: uuid.UUID, run_id: uuid.UUID, grants: Iterable[SpotGrant]) -> None:
+    """将首次被某轮审核消费的单点局部放行许可绑定到该 run_id（独立小事务，确保切换轮次后失效、同轮重试仍有效）。"""
+    unbound_ids = [uuid.UUID(g.grant_id) for g in grants if g.bound_run_id is None]
+    if not unbound_ids:
+        return
+    with Session(bind=db.get_bind()) as tx, tx.begin():
+        tx.execute(
+            update(RedactionExclusion)
+            .where(
+                RedactionExclusion.task_id == task_id,
+                RedactionExclusion.scope == "spot",
+                RedactionExclusion.run_id.is_(None),
+                RedactionExclusion.id.in_(unbound_ids),
+            )
+            .values(run_id=run_id)
+        )
+
+
+def recheck_context(db: Session, task_id: uuid.UUID | None, *, run_id: uuid.UUID | None = None) -> RecheckContext:
+    """汇集对照表真实值（有任务时）、启用中的已记住名称/自定义敏感词、以及当前有效的保留与单点局部放行许可。"""
     from app.redaction.engine import load_kept_values, load_placeholders, load_real_values  # 避免循环导入
 
     values = load_real_values(db, task_id) if task_id is not None else []
@@ -537,5 +854,9 @@ def recheck_context(db: Session, task_id: uuid.UUID | None) -> RecheckContext:
         term = crypto.decrypt_text(blob)
         source = '已记住的名称' if kind == 'learned' else '自定义敏感词'
         refs.setdefault(term, []).append(f'{source} #{tid}')
-    return RecheckContext(real_values=values, terms=list(refs), term_refs={k: tuple(v) for k, v in refs.items()}, placeholders=codes,
-                          kept=load_kept_values(db, task_id) if task_id is not None else [])
+    kept: list[str] = []
+    if task_id is not None:
+        kept.extend(load_kept_values(db, task_id))
+        kept.extend(load_spot_grants(db, task_id, run_id=run_id))
+    return RecheckContext(real_values=values, terms=list(refs), term_refs={k: tuple(v) for k, v in refs.items()},
+                          placeholders=codes, kept=kept)

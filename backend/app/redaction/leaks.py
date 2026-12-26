@@ -18,7 +18,7 @@ from app.db.base import utcnow
 from app.db.models import DocNode, RedactionExclusion, RedactionItem, Task
 from app.llm.gateway import MESSAGES, REASON_LABELS
 from app.redaction import engine, parties as P, placeholders as PH
-from app.redaction.recheck import recheck, recheck_context
+from app.redaction.recheck import SPOT_GRANT_TTL, recheck, recheck_context, spot_content_hash
 from app.redaction.outbound import escape_document_tags
 from app.security import crypto
 from app.security.errors import AppError, NotFoundError
@@ -267,7 +267,7 @@ def find_leaks(db: Session, task: Task) -> tuple[list[Leak], int]:
     for loc, text in redacted.items():
         if not text:
             continue
-        reasons = recheck(text, **kw)
+        reasons = recheck(text, **kw, loc=loc)
         if not reasons:
             continue
         original = texts.get(loc, "")
@@ -317,7 +317,8 @@ def current_items(db: Session, task: Task, recorded_at: str, loc: str, start: in
 
 def keep(db: Session, task: Task, *, loc: str, char_start: int, char_end: int, user_id: uuid.UUID,
          recorded_at: str | None = None) -> str:
-    """确认这一处可以发送：沿用“保留原文”的豁免（V31Q-51），只豁免重扫，不豁免对照表与金额。返回类别。"""
+    """确认当前这一处可以发送（PRD-B03 / P1-04）：严格绑定材料版本、文件、节点、字符范围、内容指纹、
+    本次发送授权与有效期，仅放行所选单点，绝不扩大为全任务同值白名单；对照表、词条与金额不可豁免。"""
     if recorded_at is None:
         leak = next((x for x in find_leaks(db, task)[0]
                      if x.loc == loc and x.char_start == char_start and x.char_end == char_end), None)
@@ -328,13 +329,50 @@ def keep(db: Session, task: Task, *, loc: str, char_start: int, char_end: int, u
                     "", item["text"], "") if item else None
     if leak is None or not leak.keepable:
         raise engine.RedactionInputError(422, "NOT_KEEPABLE", "这一处不能直接发送，请替换为代号")
-    if recorded_at is not None:
-        prev = db.scalars(select(RedactionExclusion.text_enc).where(
-            RedactionExclusion.task_id == task.id, RedactionExclusion.loc == loc,
-            RedactionExclusion.category == leak.category[:10]))
-        if any(crypto.decrypt_text(raw) == leak.text for raw in prev):
-            return leak.category
-    db.add(RedactionExclusion(task_id=task.id, loc=loc, text_enc=crypto.encrypt_text(leak.text),
-                              category=leak.category[:10], created_by=user_id))
+    if loc == "NOTE":
+        if task.user_note_enc is None:
+            raise engine.RedactionInputError(409, "MATERIAL_CHANGED", "拦截位置已变化，请重新复检")
+        original_text = crypto.decrypt_text(task.user_note_enc)
+        file_id = None
+    else:
+        node = db.scalar(select(DocNode).where(DocNode.task_id == task.id, DocNode.loc == loc))
+        if node is None or node.text_enc is None:
+            raise engine.RedactionInputError(409, "MATERIAL_CHANGED", "拦截位置已变化，请重新复检")
+        original_text = crypto.decrypt_text(node.text_enc)
+        file_id = node.file_id
+    if not (0 <= char_start < char_end <= len(original_text)) or original_text[char_start:char_end] != leak.text:
+        raise engine.RedactionInputError(409, "MATERIAL_CHANGED", "拦截位置已变化，请重新复检")
+
+    category = leak.category[:10]
+    content_hash = spot_content_hash(
+        loc=loc, file_id=str(file_id) if file_id is not None else None,
+        original_text=original_text, char_start=char_start, char_end=char_end, category=category,
+    )
+    grant_token = f"block:{recorded_at}"[:64] if recorded_at else f"v{task.material_version}:r{task.latest_run_id or 'none'}"[:64]
+    now = utcnow()
+    expires_at = now + SPOT_GRANT_TTL
+    existing = db.scalar(select(RedactionExclusion).where(
+        RedactionExclusion.task_id == task.id,
+        RedactionExclusion.scope == "spot",
+        RedactionExclusion.loc == loc,
+        RedactionExclusion.char_start == char_start,
+        RedactionExclusion.char_end == char_end,
+        RedactionExclusion.material_version == task.material_version,
+        RedactionExclusion.content_hash == content_hash,
+        RedactionExclusion.category == category,
+        RedactionExclusion.run_id.is_(None),
+        RedactionExclusion.expires_at > now,
+    ))
+    if existing is not None:
+        existing.expires_at = expires_at
+        existing.grant_token = grant_token
+        db.flush()
+        return leak.category
+    db.add(RedactionExclusion(
+        task_id=task.id, loc=loc, text_enc=crypto.encrypt_text(leak.text), category=category,
+        scope="spot", file_id=file_id, char_start=char_start, char_end=char_end,
+        material_version=task.material_version, content_hash=content_hash,
+        grant_token=grant_token, run_id=None, expires_at=expires_at, created_by=user_id,
+    ))
     db.flush()
     return leak.category
