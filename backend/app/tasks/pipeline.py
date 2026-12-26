@@ -148,17 +148,26 @@ def _parse_file(db: Session, task: Task, f: TaskFile, ocr_used: int, saved: list
                 saved.append((f.converted_storage_key, f.storage_mode))
     else:
         parsed, version = _parse_bytes(f.ext, data, f.seq, ocr_used, report)
-    db.add_all(
-        DocNode(
-            task_id=task.id, file_id=f.id, loc=n.loc, ord=n.ord, kind=n.kind, part=n.part,
-            parent_loc=n.parent_loc, clause_no=n.clause_no, text_enc=crypto.encrypt_text(n.text),
-            page=n.page, bbox=n.bbox, sheet=n.sheet, cell_ref=n.cell_ref, ocr_conf=n.ocr_conf,
-            has_revision=n.has_revision, hidden_spans=n.hidden_spans,
-            formula_enc=crypto.encrypt_text(n.formula) if n.formula else None,
-            text_before_enc=crypto.encrypt_text(n.text_before) if n.text_before is not None and n.part == "body" else None,
+    from app.parsing.docx import is_safe_clause_no
+    from app.parsing.model import with_clause_no
+    doc_nodes = []
+    for n in parsed.nodes:
+        node_text = n.text
+        node_clause = n.clause_no
+        if node_clause and not is_safe_clause_no(node_clause):
+            node_text = with_clause_no(node_text, node_clause)
+            node_clause = None
+        doc_nodes.append(
+            DocNode(
+                task_id=task.id, file_id=f.id, loc=n.loc, ord=n.ord, kind=n.kind, part=n.part,
+                parent_loc=n.parent_loc, clause_no=node_clause, text_enc=crypto.encrypt_text(node_text),
+                page=n.page, bbox=n.bbox, sheet=n.sheet, cell_ref=n.cell_ref, ocr_conf=n.ocr_conf,
+                has_revision=n.has_revision, hidden_spans=n.hidden_spans,
+                formula_enc=crypto.encrypt_text(n.formula) if n.formula else None,
+                text_before_enc=crypto.encrypt_text(n.text_before) if n.text_before is not None and n.part == "body" else None,
+            )
         )
-        for n in parsed.nodes
-    )
+    db.add_all(doc_nodes)
     if f.storage_mode == 'local':
         f.meta_enc = crypto.encrypt_text(json.dumps({'ocr_pages': parsed.ocr_pages}))
     f.parser_version = version

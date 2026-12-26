@@ -8,6 +8,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from app.parsing.docx import is_safe_clause_no
 from app.parsing.model import with_clause_no
 from app.redaction.placeholders import NEUTRAL, OTHER, OUR_CODE
 from app.redaction.quotes import QuoteTable, summary_text
@@ -98,9 +99,16 @@ def party_description(parties: list[PartyInfo]) -> str:
     return "【主体说明】" + ("；".join(parts) if parts else "无")
 
 
+def safe_clause_no(clause_no: str | None) -> str | None:
+    """只允许纯结构编号拼回外发文本；存量未保护的自由文字编号采用安全回退（P1-02）。"""
+    if not clause_no:
+        return None
+    return clause_no if is_safe_clause_no(clause_no) else None
+
+
 def node_line(loc: str, clause_no: str | None, redacted_text: str) -> str:
     text = _LINE_BREAKS.sub(" ", redacted_text.strip())
-    return f"[{loc}] {escape_document_tags(with_clause_no(text, clause_no))}"
+    return f"[{loc}] {escape_document_tags(with_clause_no(text, safe_clause_no(clause_no)))}"
 
 
 def build(parties: list[PartyInfo], nodes: list[tuple[str, str | None, str]],

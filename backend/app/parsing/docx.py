@@ -205,6 +205,31 @@ def manual_clause_no(text: str) -> str | None:
     return (m.group(1) or m.group(2).rstrip(".．"))[:MAX_CLAUSE_LENGTH]
 
 
+# 仅允许纯结构性条款/多级编号直接落盘与拼回；夹带企业名、项目名等自由文字的自定义编号
+# 必须进入正文参与统一加密、脱敏、预览、复检与还原（P1-02）。
+_SAFE_CLAUSE_NO = re.compile(
+    r"^(?:"
+    r"第[零〇一二三四五六七八九十百千万两\d]{1,6}[条章节款项篇编部][.、．:：]?"
+    r"|[（(](?:[零〇一二三四五六七八九十百千万两]{1,5}|[甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥]|\d{1,3}|[A-Za-z]|[IVXLCDMivxlcdm]{1,6})[)）][.、．]?"
+    r"|(?:[零〇一二三四五六七八九十百千万两]{1,5}|[甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥]|[IVXLCDMivxlcdm]{1,6})[.、．)）]"
+    r"|\d{1,3}(?:[.\-]\d{1,3}){0,5}[.、．)）]?"
+    r"|[A-Za-z](?:\.\d{1,3}){0,4}[.、．)）]"
+    r"|[\u2460-\u249b][.、．]?"
+    r"|(?:附件|附录|附表)[零〇一二三四五六七八九十百千万两\dA-Za-z]{1,4}[.、．:：]?"
+    r"|(?:Article|Section|Clause|Part|Chapter|Appendix|Annex|Schedule|Item)\s+"
+    r"(?:\d{1,3}(?:\.\d{1,3}){0,4}|[A-Za-z]|[IVXLCDMivxlcdm]{1,6})[.、．:：)）]?"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def is_safe_clause_no(clause_no: str | None) -> bool:
+    """判断编号是否为不含自由文字的纯结构编号。"""
+    if not clause_no:
+        return True
+    return _SAFE_CLAUSE_NO.fullmatch(clause_no.strip()) is not None
+
+
 # ---------------------------------------------------------------- 包与 XML
 
 
@@ -941,9 +966,29 @@ class _DocxParser:
             self.p += 1
             loc = f"{self.f}-P{self.p}"
             kind = "heading" if para.heading else "list_item" if para.numbered else "paragraph"
-            out.append(self._node(loc, kind, "body", text, clause=para.clause or manual_clause_no(text),
-                                  rev=para.rev, hidden=self._trim_hidden(para), visibility=para.visibility_revisions,
-                                  before=self._before(text, self._spaced_before(para.before))))
+            hidden = self._trim_hidden(para)
+            visibility = para.visibility_revisions
+            before_raw = self._spaced_before(para.before)
+            clause = para.clause
+            if clause and not is_safe_clause_no(clause):
+                # 含自由文字的自定义自动编号并入正文，随正文一起加密、脱敏、复检与还原，
+                # 避免明文落盘 doc_nodes.clause_no 或外发时重复拼接（P1-02）。
+                if not text.startswith(clause):
+                    prefix = f"{clause} "
+                    shift = len(prefix)
+                    text = prefix + text
+                    if hidden:
+                        hidden = [[s + shift, e + shift] for s, e in hidden]
+                    if visibility:
+                        visibility = [[s + shift, e + shift] for s, e in visibility]
+                    if before_raw and not before_raw.startswith(clause):
+                        before_raw = prefix + before_raw
+                clause = None
+            else:
+                clause = clause or manual_clause_no(text)
+            out.append(self._node(loc, kind, "body", text, clause=clause,
+                                  rev=para.rev, hidden=hidden, visibility=visibility,
+                                  before=self._before(text, before_raw)))
             if self.track:
                 self.node_paragraphs[loc] = para.paragraphs
         out.extend(self._side_nodes(para.side, loc))

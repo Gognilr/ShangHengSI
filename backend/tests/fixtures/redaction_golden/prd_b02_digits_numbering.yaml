@@ -1,0 +1,31 @@
+description: PRD-B02 独立数字账号、分离标签、OCR 空格与大写金额、常规编号保留及自定义编号自由文字统一脱敏与还原配对样本
+stance: purchase
+loc_prefixed: true
+must_replace:
+  - {text: 星辰虚构装备制造有限公司, category: ORG}
+  - {text: 远航示例机电有限公司, category: ORG}
+  - {text: "6222021001001234567", category: ACCOUNT}
+  - {text: "6222021001009998888", category: REFNO}
+  - {text: "6222 0212 3456 7890", category: REFNO}
+  - {text: "1285000.00", category: AMOUNT}
+  - {text: 壹 拾 贰 万 捌 仟 伍 佰 元 整, category: AMOUNT}
+  - {text: "12500", category: PRICE}
+  - {text: "300000", category: AMOUNT}
+  - {text: "6228480018007776666", category: ACCOUNT}
+must_suspect:
+  - "6222021001009998888"
+  - "6222 0212 3456 7890"
+must_keep:
+  - 第一条
+  - "1.2.3"
+  - GB/T 22239-2019
+  - ISO 9001:2015
+  - "2026-10-15"
+  - DN150 PN40
+  - "50"
+  - "27131100"
+  - DN200 PN25
+  - "24"
+roundtrip:
+  - model_reply: "[我方] 须按 [我方]-1.1 向 [供应商_A] 的 [账号_1] 支付 [金额_1]（不含 [金额_2]）。"
+    expected: "星辰虚构装备制造有限公司 须按 星辰虚构装备制造有限公司-1.1 向 远航示例机电有限公司 的 6222021001001234567 支付 1285000.00（不含 壹 拾 贰 万 捌 仟 伍 佰 元 整）。"

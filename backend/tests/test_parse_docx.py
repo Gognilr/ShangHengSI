@@ -379,3 +379,56 @@ def test_manual_clause_no():
 ])
 def test_format_number(fmt, n, expected):
     assert format_number(fmt, n) == expected
+
+
+def test_prd_b02_custom_numbering_free_text_and_fallback():
+    """PRD-B02 (P1-02): 常规编号保持可读，夹带公司/项目名的自动编号进入统一脱敏且不重复拼接，存量未保护字段安全回退。"""
+    from app.parsing.docx import is_safe_clause_no
+    from app.redaction.engine import NodeIn, compute, outbound_text
+    from app.redaction.outbound import node_line
+
+    assert is_safe_clause_no("第一条")
+    assert is_safe_clause_no("1.2.3")
+    assert not is_safe_clause_no("星辰虚构有限公司-星海项目-1.")
+
+    numbering = (
+        f'<w:numbering {NS_DECL}>'
+        '<w:abstractNum w:abstractNumId="10">'
+        '<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="chineseCounting"/><w:lvlText w:val="第%1条"/></w:lvl>'
+        '<w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="1.2.%2"/></w:lvl>'
+        '</w:abstractNum>'
+        '<w:abstractNum w:abstractNumId="11">'
+        '<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/>'
+        '<w:lvlText w:val="星辰虚构有限公司-星海项目-%1."/></w:lvl>'
+        '</w:abstractNum>'
+        '<w:num w:numId="10"><w:abstractNumId w:val="10"/></w:num>'
+        '<w:num w:numId="11"><w:abstractNumId w:val="11"/></w:num>'
+        '</w:numbering>'
+    )
+    body = (
+        P("常规首条正文", '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="10"/></w:numPr>')
+        + P("常规三级正文", '<w:numPr><w:ilvl w:val="1"/><w:numId w:val="10"/></w:numPr>')
+        + P("自定义编号付款条款", '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="11"/></w:numPr>')
+    )
+    parsed = parse_docx(make_docx(body, numbering=numbering), 1).nodes
+    assert parsed[0].clause_no == "第一条" and parsed[0].text == "常规首条正文"
+    assert parsed[1].clause_no == "1.2.1" and parsed[1].text == "常规三级正文"
+    # 自定义编号自由文字已并入正文加密存储，clause_no 不落明文，本人原文仍可定位原始编号
+    assert parsed[2].clause_no is None
+    assert parsed[2].text.startswith("星辰虚构有限公司-星海项目-1. 自定义编号付款条款")
+
+    nodes = [NodeIn(n.loc, n.text, n.clause_no, n.kind) for n in parsed]
+    result = compute(nodes, "purchase")
+    out = outbound_text(nodes, [], result.redacted)
+    assert "第一条 常规首条正文" in out
+    assert "1.2.1 常规三级正文" in out
+    assert "星辰虚构有限公司" not in out
+    assert "星辰虚构有限公司" not in result.redacted[parsed[2].loc]
+    # 避免重复拼接
+    assert out.count("-1.") == 1
+
+    # 存量未保护 clause_no 安全回退：不将未脱敏自由文字拼回外发文本
+    legacy_line = node_line("F1-P9", "星辰虚构有限公司-星海项目-1.", "货款于验收后支付。")
+    assert "星辰虚构有限公司" not in legacy_line
+    assert "星海项目" not in legacy_line
+    assert legacy_line == "[F1-P9] 货款于验收后支付。"
