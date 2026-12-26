@@ -25,14 +25,20 @@ _INFORMATION_HEADERS = {
     name: (label, category)
     for label, category, names in (
         ('联系人', 'PERSON', '姓名 人员姓名 员工姓名 职工姓名 参保人姓名 参保人员姓名 被保险人姓名 联系人 联系人姓名 项目负责人 法定代表人姓名'),
-        ('单位名称', 'ORG', '单位名称 客户 客户名称 客户单位 客户单位名称 业主 业主名称 业主单位 业主单位名称 建设单位 采购单位 用人单位 工作单位 聘用单位 参保单位 缴费单位'),
+        ('单位名称', 'ORG', '单位名称 客户 客户名称 客户单位 客户单位名称 业主 业主名称 业主单位 业主单位名称 建设单位 采购单位 用人单位 工作单位 聘用单位 参保单位 缴费单位 收款单位 付款单位'),
         ('开户行', 'ORG', '开户行 开户行名称 开户银行 开户银行名称 收款银行'),
         ('身份证号', 'IDNO', '身份证号 身份证号码 身份证 公民身份号码 居民身份证号码'),
         ('证件号', 'IDNO', '证件号 证件号码 社会保障号码'),
         ('电话', 'PHONE', '电话 联系电话 联系人电话 手机 手机号 手机号码 移动电话 固定电话 办公电话 传真 传真号码'),
+        ('银行账号', 'ACCOUNT', '银行账号 银行帐号 收款账号 付款账号 开户账号 开户行账号 账号 帐号 账户 帐户 银行账户 银行帐户 银行卡号 卡号 IBAN'),
     )
     for name in names.split()
 }
+_SPEC_OR_CODE_HEADER = re.compile(
+    r'规格|型号|材质|尺寸|参数|标准|图号|物料编码|商品编码|产品编码|货号|HS|海关编码|税则号|序号|行次|页码|'
+    r'(?<![A-Za-z])(?:spec(?:ification)?|model|size|sku|part\s*no\.?|material\s*code|item\s*no\.?)(?![A-Za-z])',
+    re.I,
+)
 _OTHER_COLUMNS = frozenset(
     '序号 项目 名称 类别 币种 备注 性别 年龄 部门 岗位 职务 职称 工种 人数 起止时间 入职日期 '
     '缴费年月 缴费月份 缴费基数 缴费状态 险种 项目名称 工程名称 合同名称 合同金额 合同日期 签订日期 '
@@ -246,28 +252,69 @@ def information_category(label: str) -> str | None:
     return _INFORMATION_HEADERS.get(_cell_norm(label).rstrip(':：'), (None, None))[1]
 
 
+def _continued_links(nodes: list[_Node], grids: list[dict] | None = None) -> dict[str, tuple[str, int]]:
+    """{续表标识: (前表标识, 续表开头跳过的重复表头行数)}。"""
+    links: dict[str, tuple[str, int]] = {}
+    for group in continued_tables(nodes, grids=grids):
+        for prev, curr in zip(group, group[1:]):
+            links[curr[0]] = (prev[0], curr[1])
+    return links
+
+
+def _docx_left_neighbors(nodes: list[_Node], grids: list[dict] | None) -> dict[int, int]:
+    """DOCX 合并单元格场景下，按主格实际列跨度找到同行紧邻左格 {右侧节点下标: 左侧节点下标}。"""
+    if not grids:
+        return {}
+    loc_idx = {n.loc: i for i, n in enumerate(nodes)}
+    out: dict[int, int] = {}
+    for grid in grids:
+        if not isinstance(grid, dict) or grid.get("version") != 1:
+            continue
+        for table in grid.get("tables") or ():
+            for row in table.get("rows") or ():
+                masters = [c for c in row.get("cells") or () if not c.get("merge_master_loc") and c.get("loc") in loc_idx]
+                by_end = {c["column"] + c["col_span"]: loc_idx[c["loc"]] for c in masters}
+                for c in masters:
+                    left = by_end.get(c["column"])
+                    if left is not None:
+                        out[loc_idx[c["loc"]]] = left
+    return out
+
+
 def information_slots(
     nodes: list[_Node], complete_label: Callable[[str], bool], has_label: Callable[[str], bool],
-    *, docx: dict[str, DocxCellContext] | None = None,
+    *, docx: dict[str, DocxCellContext] | None = None, grids: list[dict] | None = None,
 ) -> dict[int, tuple[str, str | None]]:
-    """给表格值借用左邻标签或本列列头。类别用于限制新增列头所提供的证据。"""
+    """给表格值借用左邻标签或本列列头（含跨页续表与合并单元格左邻）。类别用于限制新增列头所提供的证据。"""
     result = {}
     row_map = _rows(nodes)
-    for rows in row_map.values():
-        headers = {}
-        for row in sorted(rows):
+    links = _continued_links(nodes, grids)
+    saved_headers: dict[str, dict[int, tuple[str, str | None]]] = {}
+    for table, rows in row_map.items():
+        headers: dict[int, tuple[str, str | None]] = {}
+        skip_rows = 0
+        if table in links:
+            prev_table, skip_rows = links[table]
+            headers = dict(saved_headers.get(prev_table, {}))
+        sorted_rows = sorted(rows)
+        for pos, row in enumerate(sorted_rows):
+            if pos < skip_rows:
+                continue
             cells = rows[row]
             columns = {_col_number(col): i for i, col in cells}
             values = {col: nodes[i].text.strip() for col, i in columns.items() if nodes[i].text.strip()}
             labels = {col: text for col, text in values.items() if complete_label(text)}
             typed = {col: _INFORMATION_HEADERS[key] for col, text in values.items()
                      if (key := _cell_norm(text).rstrip(':：')) in _INFORMATION_HEADERS}
-            known = {col for col, text in values.items() if col in labels or col in typed or text in _OTHER_COLUMNS}
+            known = {col for col, text in values.items()
+                     if col in labels or col in typed or text in _OTHER_COLUMNS or header_kind(text) is not None}
             # 有未识别列名时，须有两个敏感列名且多数格为列名，避免把横向填值行当成表头。
             # “姓名 | 张三 | 电话 |（空）”这样列名与值交替的行是横向填值，不是表头。
             order = [col in known for col in sorted(values)]
             alternating = bool(order) and order[0] and all(not (a and b) for a, b in zip(order, order[1:]))
-            mixed = (len(typed) >= 2 and len(known) * 2 > len(values) and not alternating
+            has_money_header = any(header_kind(t) in ("PRICE", "AMOUNT") for t in values.values())
+            mixed = ((len(typed) >= 2 or (has_money_header and (labels or typed)))
+                     and len(known) * 2 > len(values) and not alternating
                      and not any(_numeric_cell(t) for t in values.values()))
             total = _is_total_row(nodes, cells) if headers or typed else False
             if not total and ((known and len(known) == len(values) and (headers or labels or typed)) or mixed):
@@ -286,6 +333,7 @@ def information_slots(
                         result[i] = (label, category)
                 elif col - 1 in typed:
                     result[i] = typed[col - 1]
+        saved_headers[table] = headers
     if docx:
         texts = {n.loc: n.text.strip() for n in nodes}
         total_locs = {
@@ -295,6 +343,7 @@ def information_slots(
             if _is_total_row(nodes, cells)
             for i, _ in cells
         }
+        left_neighbors = _docx_left_neighbors(nodes, grids)
         for i, node in enumerate(nodes):
             ctx = docx.get(node.loc)
             if ctx is None:
@@ -307,6 +356,16 @@ def information_slots(
             text = node.text.strip()
             if not text or complete_label(text) or has_label(text):
                 continue
+            left = left_neighbors.get(i)
+            if left is not None:
+                l_text = nodes[left].text.strip()
+                l_key = _cell_norm(l_text).rstrip(":：")
+                if complete_label(l_text):
+                    result[i] = (l_text, None)
+                    continue
+                if l_key in _INFORMATION_HEADERS:
+                    result[i] = _INFORMATION_HEADERS[l_key]
+                    continue
             for h_loc in reversed(ctx.headers):
                 h_text = texts.get(h_loc, "")
                 if not h_text:
@@ -324,26 +383,45 @@ def information_slots(
 
 
 def table_hints(nodes: list[_Node], *, with_qty: bool = False,
-                docx: dict[str, DocxCellContext] | None = None) -> dict[int, str]:
+                docx: dict[str, DocxCellContext] | None = None,
+                grids: list[dict] | None = None) -> dict[int, str]:
     """表格列提示（9.3 第 5 步，Q-65、Q-134 ③）：表头含“单价、Unit Price”的列为 PRICE，含“金额、总价、合计、Amount”的列为 AMOUNT；
     with_qty=True 时含“数量、Quantity、Qty”的列为 QTY（数量脱敏开启时用）。
 
     每个表头行的列提示管到下一个表头行为止；表头行本身和第一个表头行之上的单元格没有提示。
-    合计行中的纯数字单元格一律为 AMOUNT（宁可多替换）。返回 {节点下标: 类别}。
+    PDF 跨页续表继承前表列提示与币种声明；合计行中的纯数字单元格一律为 AMOUNT（宁可多替换）。返回 {节点下标: 类别}。
     """
     out: dict[int, str] = {}
-    for table, rows in _rows(nodes).items():
+    row_map = _rows(nodes)
+    links = _continued_links(nodes, grids)
+    saved_state: dict[str, tuple[dict[str, str], bool, set[str]]] = {}
+    for table, rows in row_map.items():
         headers = _header_rows_all(nodes, rows)
         header_set = set(headers)
         cols: dict[str, str] = {}
-        current = None
+        current: int | None = None
         first_ten = [i for row, cells in rows.items() if row <= 10 for i, _ in cells]
         first_index = min((i for cells in rows.values() for i, _ in cells), default=0)
         title = nodes[first_index - 1].text if first_index and table_cell(nodes[first_index - 1].loc) is None else ''
         declared = bool(_CURRENCY_DECLARATION.search(title + ' ' + ' '.join(nodes[i].text for i in first_ten)))
         excluded_cols = {col for row, cells in rows.items() if row <= 10
-                         for i, col in cells if _EXCLUDED_HEADER.search(nodes[i].text)}
-        for row in sorted(rows):
+                         for i, col in cells
+                         if (_EXCLUDED_HEADER.search(nodes[i].text)
+                             or information_category(nodes[i].text) is not None
+                             or _SPEC_OR_CODE_HEADER.search(nodes[i].text))}
+        skip_rows = 0
+        if table in links:
+            prev_table, skip_rows = links[table]
+            if prev_table in saved_state:
+                p_cols, p_decl, p_excl = saved_state[prev_table]
+                cols = dict(p_cols)
+                if cols:
+                    current = 0
+                declared = declared or p_decl
+                excluded_cols = excluded_cols | p_excl
+        for pos, row in enumerate(sorted(rows)):
+            if pos < skip_rows:
+                continue
             cells = rows[row]
             if row in header_set:
                 current = row
@@ -365,6 +443,7 @@ def table_hints(nodes: list[_Node], *, with_qty: bool = False,
                 for i, _col in cells:
                     if _numeric_cell(nodes[i].text):
                         out[i] = "AMOUNT"
+        saved_state[table] = (cols, declared, excluded_cols)
         # R4：仅认同一行紧邻左格；不跨空列、不覆盖已有表头提示。
         for cells in rows.values():
             by_col = {_col_number(col): i for i, col in cells}
@@ -374,12 +453,71 @@ def table_hints(nodes: list[_Node], *, with_qty: bool = False,
                     kind = amount_label_kind(nodes[left].text)
                     if kind:
                         out[i] = kind
+    if grids:
+        for i, left in _docx_left_neighbors(nodes, grids).items():
+            if i not in out and (_numeric_cell(nodes[i].text) or re.fullmatch(rf"[ \t]*({_NUM})万?[ \t]*", nodes[i].text)):
+                kind = amount_label_kind(nodes[left].text)
+                if kind:
+                    out[i] = kind
     if docx:
         for i, node in enumerate(nodes):
             ctx = docx.get(node.loc)
             if ctx and not ctx.header and ctx.kind and (ctx.kind != 'QTY' or with_qty):
                 out[i] = ctx.kind
     return out
+
+
+def non_sensitive_digit_nodes(nodes: list[_Node], *, with_qty: bool = False,
+                              docx: dict[str, DocxCellContext] | None = None,
+                              grids: list[dict] | None = None) -> set[int]:
+    """返回表格中处于正常数量列（未开数量脱敏时）或规格/型号/编码/序号列的单元格下标，
+    用于避免独立长数字兜底误遮正常数量与规格参数（P1-01）。"""
+    safe: set[int] = set()
+    row_map = _rows(nodes)
+    links = _continued_links(nodes, grids)
+    saved_cols: dict[str, set[str]] = {}
+
+    def _is_safe_header(text: str) -> bool:
+        if information_category(text) or header_kind(text) in ("PRICE", "AMOUNT"):
+            return False
+        if not with_qty and _QTY_HEADER.search(text):
+            return True
+        return bool(_SPEC_OR_CODE_HEADER.search(text))
+
+    for table, rows in row_map.items():
+        safe_cols: set[str] = set()
+        skip_rows = 0
+        if table in links:
+            prev_table, skip_rows = links[table]
+            safe_cols = set(saved_cols.get(prev_table, ()))
+        for pos, row in enumerate(sorted(rows)):
+            if pos < skip_rows:
+                continue
+            cells = rows[row]
+            texts = [nodes[i].text for i, _ in cells]
+            is_hdr = (not any(_numeric_cell(t) for t in texts) and not _is_total_row(nodes, cells)
+                      and (any(header_kind(t) in ("PRICE", "AMOUNT") for t in texts)
+                           or sum(1 for t in texts if _known_header_label(t) or _is_safe_header(t)) >= 2))
+            if is_hdr:
+                safe_cols = {col for i, col in cells if _is_safe_header(nodes[i].text)}
+                continue
+            for i, col in cells:
+                if col in safe_cols:
+                    safe.add(i)
+        saved_cols[table] = safe_cols
+
+    if docx:
+        texts = {n.loc: n.text.strip() for n in nodes}
+        for i, node in enumerate(nodes):
+            ctx = docx.get(node.loc)
+            if ctx is None or ctx.header:
+                continue
+            if not with_qty and ctx.kind == "QTY":
+                safe.add(i)
+                continue
+            if any(_is_safe_header(texts.get(h_loc, "")) for h_loc in ctx.headers):
+                safe.add(i)
+    return safe
 
 
 _PAGE_TABLE = re.compile(r"^F\d+-PG(?P<page>\d+)-T\d+$")  # PDF 文字页与扫描页的表格

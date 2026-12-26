@@ -281,8 +281,8 @@ def find_formatted(text: str) -> list[Hit]:
         for m in pattern.finditer(text):
             add(m.start(), m.end(), "PHONE")
     for m in _PHONE_SEPARATED.finditer(text):
-        # 不截取更长的分组数字串；账号、证件号仍优先。
-        if re.match(r'[ -]+\d', text[m.end():]):
+        # 不截取更长的分组数字串（前后紧邻空格/短横线连接数字均跳过）；账号、证件号仍优先。
+        if re.match(r'[ -]+\d', text[m.end():]) or re.search(r'\d[ -]+$', text[:m.start()]):
             continue
         if any(h.category in ('ACCOUNT', 'IDNO') and h.start < m.end() and m.start() < h.end for h in hits):
             continue
@@ -319,12 +319,16 @@ _FOLLOWED_BY_NUMBER = re.compile(r"\s?\d")
 _PREFIX_WORDS = {"美元", "欧元", "英镑", "日元", "港元", "港币", "美金", *_CODES.split("|")}
 _SUFFIX_AFTER_PREFIX = re.compile(_CLOSE + r"\s?(万美元|万元|亿元|美元|元)")
 _CN_DIGITS = "零壹贰叁肆伍陆柒捌玖"
+_CN_U = r"[零壹贰叁肆伍陆柒捌玖拾佰仟万亿]"
+_CN_D = r"[零壹贰叁肆伍陆柒捌玖]"
+_CN_NZ = r"[壹贰叁肆伍陆柒捌玖]"
+_CN_JF = rf"(?:[ \t]?{_CN_D}[ \t]?[角分])"
+# 允许 OCR 在中文大写金额字间插入单个空格/制表符，首尾不吞无关空白（P1-01）。
 _CN_UPPER = re.compile(
-    r"[零壹贰叁肆伍陆柒捌玖拾佰仟万亿]*[壹贰叁肆伍陆柒捌玖][零壹贰叁肆伍陆柒捌玖拾佰仟万亿]*[元圆]"
-    r"(?:[零壹贰叁肆伍陆柒捌玖][角分])*整?"
-    r"|[零壹贰叁肆伍陆柒捌玖拾佰仟万亿]*[壹贰叁肆伍陆柒捌玖][零壹贰叁肆伍陆柒捌玖拾佰仟万亿]*(?:[零壹贰叁肆伍陆柒捌玖][角分])+整?"
+    rf"(?:{_CN_U}[ \t]?)*{_CN_NZ}(?:[ \t]?{_CN_U})*[ \t]?[元圆]{_CN_JF}*(?:[ \t]?整)?"
+    rf"|(?:{_CN_U}[ \t]?)*{_CN_NZ}(?:[ \t]?{_CN_U})*{_CN_JF}+(?:[ \t]?整)?"
     # 填空括号内的大写、“元”在括号外：“人民币【贰拾贰万贰仟零陆拾叁】元整”只替换括号内的部分（Q-134 ①）
-    r"|[零壹贰叁肆伍陆柒捌玖拾佰仟万亿]*[壹贰叁肆伍陆柒捌玖][零壹贰叁肆伍陆柒捌玖拾佰仟万亿]*(?:[零壹贰叁肆伍陆柒捌玖][角分])*"
+    rf"|(?:{_CN_U}[ \t]?)*{_CN_NZ}(?:[ \t]?{_CN_U})*{_CN_JF}*"
     r"(?=[ \t]*[】］\]〗][ \t]*[元圆])"
 )
 # 金额后紧跟“/吨、/MT、/kg、每吨”等计量单位时归为单价
@@ -363,6 +367,7 @@ def _decimal(num: str) -> Decimal | None:
 
 def chinese_upper_value(text: str) -> Decimal | None:
     """中文大写金额 → 数值，如“捌拾万元整”→ 800000。无法解析时返回 None。"""
+    text = re.sub(r"[ \t]+", "", text)
     units = {"拾": 10, "佰": 100, "仟": 1000}
     total = Decimal(0)
     section = Decimal(0)  # 当前万、亿以下的部分

@@ -351,6 +351,7 @@ def _english_suffix_candidates(text: str) -> list[Suspect]:
 _DIGIT_CHAIN = re.compile(r"\d(?:[ \-]?\d)*")
 _DATE_SEP = re.compile(r"(?<!\d)((?:19|20)\d{2})([-/.])(\d{1,2})\2(\d{1,2})(?!\d)")
 _DATE_COMPACT = re.compile(r"(?<!\d)((?:19|20)\d{2})(\d{2})(\d{2})(?!\d)")
+_DATE_HALF_SEP = re.compile(r"(?<!\d)((?:19|20)\d{2})(?:[-/.](\d{2})(\d{2})|(\d{2})[-/.](\d{2}))(?![\-/.]?\d)")
 _HS_BEFORE = re.compile(r"(?<![A-Za-z])(?i:HS|H\.S\.)(?![A-Za-z])|海关编码|商品编码|税则号")
 _UNIT_AFTER = re.compile(rf"[ \t]?(?i:{_QTY_UNIT_RE})(?![A-Za-z])")
 _MIN_DIGITS = 8
@@ -407,6 +408,11 @@ def _mask_dates(text: str) -> str:
             blank(m)
     for m in _DATE_COMPACT.finditer(text):
         if _valid_date(*m.groups()):
+            blank(m)
+    for m in _DATE_HALF_SEP.finditer(text):
+        y = m.group(1)
+        mo, dy = (m.group(2), m.group(3)) if m.group(2) is not None else (m.group(4), m.group(5))
+        if _valid_date(y, mo, dy):
             blank(m)
     return "".join(chars)
 

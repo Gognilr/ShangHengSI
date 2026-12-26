@@ -320,3 +320,62 @@ def test_r4_person_narrative_all_occurrences():
                and i.category == 'PERSON' and i.detected_by != 'user' for i in result.items)
     assert all('宋虚婷' not in text for text in result.redacted.values())
     assert result.redacted['F1-P7'].endswith('女士已确认样品合格。')
+
+
+def test_prd_b02_standalone_digits_cross_page_ocr_and_recheck():
+    """PRD-B02 (P1-01): 独立纯数字账号、分离标签、跨页续表、OCR 空格与大写金额、正常数量规格不误遮及出口复检。"""
+    from app.redaction.recheck import recheck
+
+    # 1. 独立纯数字账号不再被 _NUMBER_ONLY 跳过，默认替换且列出人工确认
+    r1 = compute([NodeIn("F1-P1", "6222021001001234567")], "sales")
+    assert "6222021001001234567" not in r1.redacted["F1-P1"]
+    assert any(s.loc == "F1-P1" and s.reason == "long_digits" for s in r1.suspects)
+
+    # 2. 字段与值无冒号分离（账号与金额）
+    r2 = compute([
+        NodeIn("F1-P1", "收款账号"),
+        NodeIn("F1-P2", "6222021001001234567"),
+        NodeIn("F1-P3", "合同总价"),
+        NodeIn("F1-P4", "1285000.00"),
+    ], "sales")
+    assert any(i.loc == "F1-P2" and i.category == "ACCOUNT" for i in r2.items)
+    assert any(i.loc == "F1-P4" and i.category == "AMOUNT" for i in r2.items)
+    assert "6222021001001234567" not in r2.redacted["F1-P2"]
+    assert "1285000.00" not in r2.redacted["F1-P4"]
+
+    # 3. PDF 跨页续表表头继承：PG2 账号列、金额列均受保护，数量列与规格列不误遮
+    pg_nodes = [
+        NodeIn("F1-PG1-T1-R1-C1", "收款单位", bbox=[10, 700, 140, 720]),
+        NodeIn("F1-PG1-T1-R1-C2", "银行账号", bbox=[150, 700, 300, 720]),
+        NodeIn("F1-PG1-T1-R1-C3", "金额", bbox=[310, 700, 400, 720]),
+        NodeIn("F1-PG1-T1-R1-C4", "数量", bbox=[410, 700, 470, 720]),
+        NodeIn("F1-PG1-T1-R1-C5", "规格型号", bbox=[480, 700, 560, 720]),
+        NodeIn("F1-PG1-T1-R2-C1", "星辰测试有限公司", bbox=[10, 730, 140, 750]),
+        NodeIn("F1-PG1-T1-R2-C2", "6222021001001234567", bbox=[150, 730, 300, 750]),
+        NodeIn("F1-PG1-T1-R2-C3", "150000", bbox=[310, 730, 400, 750]),
+        NodeIn("F1-PG1-T1-R2-C4", "50", bbox=[410, 730, 470, 750]),
+        NodeIn("F1-PG1-T1-R2-C5", "DN150", bbox=[480, 730, 560, 750]),
+        NodeIn("F1-PG2-T1-R1-C1", "远航测试有限公司", bbox=[10, 50, 140, 70]),
+        NodeIn("F1-PG2-T1-R1-C2", "6222021001008888999", bbox=[150, 50, 300, 70]),
+        NodeIn("F1-PG2-T1-R1-C3", "250000", bbox=[310, 50, 400, 70]),
+        NodeIn("F1-PG2-T1-R1-C4", "80", bbox=[410, 50, 470, 70]),
+        NodeIn("F1-PG2-T1-R1-C5", "DN200", bbox=[480, 50, 560, 70]),
+    ]
+    r3 = compute(pg_nodes, "sales")
+    assert any(i.loc == "F1-PG2-T1-R1-C2" and i.category == "ACCOUNT" for i in r3.items)
+    assert any(i.loc == "F1-PG2-T1-R1-C3" and i.category == "AMOUNT" for i in r3.items)
+    assert r3.redacted["F1-PG2-T1-R1-C4"] == "80"
+    assert r3.redacted["F1-PG2-T1-R1-C5"] == "DN200"
+
+    # 4. OCR 空格大写金额与分组长账号不误拆
+    r4 = compute([
+        NodeIn("F1-P1", "人民币 壹 拾 贰 万 捌 仟 伍 佰 元 整"),
+        NodeIn("F1-P2", "6222 0212 3456 7890"),
+    ], "sales")
+    assert r4.redacted["F1-P1"] == "人民币 [金额_1]"
+    assert "6222" not in r4.redacted["F1-P2"] and "7890" not in r4.redacted["F1-P2"]
+
+    # 5. 出口复检兜底拦截未替换独立长数字，支持保留豁免，不误拦日期/HS/标准/数量规格
+    assert recheck("[F1-P1] 6222021001001234567", real_values=[], terms=[]) != []
+    assert recheck("[F1-P1] 6222021001001234567", real_values=[], terms=[], kept=["6222021001001234567"]) == []
+    assert recheck("[F1-P1] 20260501 HS 27131100 GB/T 22239-2019 500台 DN150", real_values=[], terms=[]) == []

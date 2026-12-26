@@ -252,6 +252,16 @@ def _rescan_hits(text: str, preserving, contextual: str, codes: list[str]) -> tu
                 if finder is detect.find_addresses and _place_only(surface):
                     continue  # 与脱敏相同：只有国家、城市或港口名称的地址保留（V31-U5F-02）
                 hits.append((hit.category, indices[hit.start], indices[hit.end - 1] + 1, _kept_key(surface)))
+    # 独立长数字兜底重扫（P1-01）：拦截未替换、非日期、非标准/普通术语、非 HS 码、非数量、非金额的高风险 8+ 位长数字；
+    # 携带保留键以支持用户在确认页明确保留。
+    from app.redaction import suspects as S
+    digit_masked = S._mask(
+        _mask_code_syntax(_mask_placeholders(text, codes, mask='\n')),
+        [*S.plain_content_spans(text), *((h[1], h[2]) for h in hits)],
+    )
+    for cand in S._long_digit_candidates(digit_masked, context=text):
+        surface = text[cand.start:cand.end]
+        hits.append(('REFNO', cand.start, cand.end, _kept_key(surface)))
     # 证书编号等标签会把后面的 [[ID_7]] 再识别成编号。只排除完全落在已登记代号
     # 内部的命中；跨出代号或代号外的真实信息、未登记的写法仍按原规则复检。
     pattern = _codes_pattern(tuple(sorted(set(codes), key=lambda c: (-len(c), c))))

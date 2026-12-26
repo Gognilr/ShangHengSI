@@ -75,6 +75,7 @@ class NodeIn:
     text: str
     clause_no: str | None = None
     kind: str | None = None
+    bbox: list[float] | None = None
 
 
 def _recognition_view(text: str) -> str:
@@ -505,12 +506,16 @@ def _adjacent_information(nodes, borrowed):
                 suffix = next((m[1][j:] for j in range(len(m[1])) if complete(m[1][j:])), None)
                 if suffix:
                     borrowed[i] = (suffix, None)
+            elif complete(previous.text):
+                # 字段与值无冒号分行/分块时（如扫描 OCR 或双栏排版），整段即标签也可借用给紧邻下段（P1-01）。
+                borrowed[i] = (previous.text.strip(), None)
     all_finders = (detect.find_formatted, detect.find_persons, detect.find_addresses)
     column_finders = {
         'PERSON': (detect.find_persons,),
         'ORG': (),
         'IDNO': (detect.find_formatted,),
         'PHONE': (detect.find_formatted,),
+        'ACCOUNT': (detect.find_formatted,),
     }
     out = {}
     for i, (prefix, category) in borrowed.items():
@@ -581,7 +586,7 @@ def compute(
     main_prefix 为主文件节点位置编号的前缀（如 "F1-"），确定合同总价时先在主文件中找（9.6）。
     """
     original_nodes = nodes
-    nodes = [NodeIn(n.loc, _recognition_view(n.text), n.clause_no, n.kind) for n in nodes]
+    nodes = [NodeIn(n.loc, _recognition_view(n.text), n.clause_no, n.kind, n.bbox) for n in nodes]
     terms = [Term(_recognition_view(t.text), t.kind, t.category, t.is_our_party,
                   _recognition_view(t.alias_of) if t.alias_of else None) for t in terms]
     user_terms = [UserTerm(_recognition_view(t.text), t.category, _recognition_view(t.alias_of) if t.alias_of else None)
@@ -632,7 +637,7 @@ def compute(
 
     # 第 2 步：签约方信息块
     docx = tables.docx_contexts(nodes, docx_grids or [])
-    slots = tables.information_slots(nodes, _complete_label, _has_label, docx=docx)
+    slots = tables.information_slots(nodes, _complete_label, _has_label, docx=docx, grids=docx_grids)
     adjacent = _adjacent_information(nodes, slots)
     public_parties = set()
     for i, n in enumerate(nodes):
@@ -778,13 +783,27 @@ def compute(
             a_pat = _user_pattern(a) if a_by in ("user", "derived") else _alias_pattern(a) if a_by == "alias" else P.name_pattern(a)
             pool.append((ent, a_pat, a_by, a_term))
 
-    if docx:
-        hints = tables.table_hints(nodes, docx=docx)
-        qty_hints = tables.table_hints(nodes, with_qty=True, docx=docx) if mask_quantity else {}
+    has_bbox = any(n.bbox for n in nodes)
+    if docx or docx_grids or has_bbox:
+        hints = tables.table_hints(nodes, docx=docx, grids=docx_grids)
+        qty_hints = tables.table_hints(nodes, with_qty=True, docx=docx, grids=docx_grids) if mask_quantity else {}
     else:
         cells = tuple((n.loc, n.text) for n in nodes)
-        hints = _table_hints(cells, False)
-        qty_hints = _table_hints(cells, True) if mask_quantity else {}
+        hints = dict(_table_hints(cells, False))
+        qty_hints = dict(_table_hints(cells, True)) if mask_quantity else {}
+    # 字段与值分离的非表格相邻段：上段为纯金额/单价标签，下段为纯数字或“数字+万”时按金额/单价识别（P1-01）。
+    for i in range(1, len(nodes)):
+        if i in hints:
+            continue
+        previous, current = nodes[i - 1], nodes[i]
+        if (not tables.table_cell(previous.loc) and not tables.table_cell(current.loc)
+                and previous.loc.split('-', 1)[0] == current.loc.split('-', 1)[0]
+                and (tables._numeric_cell(current.text)
+                     or re.fullmatch(rf"[ \t]*({detect._NUM})万?[ \t]*", current.text))):
+            kind = detect.amount_label_kind(previous.text)
+            if kind:
+                hints[i] = kind
+    safe_digit_nodes = tables.non_sensitive_digit_nodes(nodes, with_qty=mask_quantity, docx=docx, grids=docx_grids)
     spans: list[_Span] = []
     occupied: list[list[tuple[int, int]]] = []
     checksum_suspects: list[SuspectOut] = []
@@ -1171,9 +1190,15 @@ def compute(
     # 疑似遗漏：全部替换项确定之后，在每个节点未替换的文字上识别（9.5）
     lowercase_words = S.lowercase_evidence('\n'.join(n.text for n in nodes))
     for i, n in enumerate(nodes):
-        if _NUMBER_ONLY.fullmatch(n.text):
-            continue
         excluded_spans = [m.span() for value in exclusions for m in P.name_pattern(value).finditer(n.text)]
+        if _NUMBER_ONLY.fullmatch(n.text):
+            # 纯数字节点跳过名称规则，但仍须执行独立长数字兜底（P1-01）；
+            # 已识别的金额/单价/账号在 occupied[i] 中，数量与规格型号列按列义保持可读。
+            if i not in safe_digit_nodes:
+                for s in S._long_digit_candidates(S._mask(n.text, occupied[i]), context=n.text):
+                    if (s.start, s.end) not in excluded_spans and not _overlaps(occupied[i], s.start, s.end):
+                        found.append(SuspectOut(n.loc, s.start, s.end, s.reason))
+            continue
         checksum_spans = [(s.char_start, s.char_end) for s in found
                           if s.loc == n.loc and s.reason == 'checksum_fail']
         # 无行政区、道路与楼层的楼盘名仅有后缀证据，沿用后缀型不确定名称。
@@ -1185,7 +1210,8 @@ def compute(
                             for s in S.find_suspects(n.text, occupied[i] + checksum_spans, derived=short_derived,
                                                      lowercase_words=lowercase_words, header=n.loc in headers,
                                                      auto_kept=plain_candidates)
-                            if (s.start, s.end) not in excluded_spans]
+                            if (s.start, s.end) not in excluded_spans
+                            and not (i in safe_digit_nodes and s.reason == S.LONG_DIGITS)]
         if (span := _table_org_short(slots.get(i), n.text)) and not _blocked(occupied[i], excluded_spans, *span):
             if not any(s.loc == n.loc and (s.char_start, s.char_end) == span for s in found):
                 found.append(SuspectOut(n.loc, *span, 'derived_name'))
@@ -1763,12 +1789,12 @@ def _run(db: Session, task: Task, overrides: dict[str, PartyOverride] | None,
     style = style or ("neutral" if task.kind == "assistant" else "review")
     pin = task.kind == "assistant" if pin is None else pin
     rows = db.execute(
-        select(DocNode.id, DocNode.loc, DocNode.text_enc, DocNode.clause_no, DocNode.kind, DocNode.redacted_text)
+        select(DocNode.id, DocNode.loc, DocNode.text_enc, DocNode.clause_no, DocNode.kind, DocNode.redacted_text, DocNode.bbox)
         .join(TaskFile, TaskFile.id == DocNode.file_id)
         .where(DocNode.task_id == task.id, DocNode.part == "body", *_scope(task))
         .order_by(TaskFile.seq, DocNode.ord)).all()
     texts = _texts_with_note(rows, task)
-    nodes = [NodeIn(r.loc, texts[r.loc], r.clause_no, r.kind) for r in rows]
+    nodes = [NodeIn(r.loc, texts[r.loc], r.clause_no, r.kind, r.bbox) for r in rows]
     if texts.get("NOTE"):
         nodes.append(NodeIn("NOTE", texts["NOTE"], None))
     user_terms = _user_terms(db, task.id, texts)
