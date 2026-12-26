@@ -1,0 +1,34 @@
+description: PRD-B01 统一虚构基线配对标注：覆盖中英文合同段落、分层表格单元格与 OCR 扫描页补遗块，同时标明应遮盖实体与允许保留的贸易术语、规格、数量、比例及日期
+stance: purchase
+loc_prefixed: true
+must_replace:
+  - {text: 华衡虚构精密装备有限公司, category: ORG}
+  - {text: Fictional Meridian Valves GmbH, category: ORG}
+  - {text: 林示例, category: PERSON}
+  - {text: "13900139001", category: PHONE}
+  - {text: lin.sample@example.test, category: EMAIL}
+  - {text: Elena Sample, category: PERSON}
+  - {text: 江苏省苏州市工业园区示例大道 88 号, category: ADDR}
+  - {text: "2850000", category: AMOUNT}
+  - {text: "6222021001001234567", category: ACCOUNT}
+  - {text: "400000", category: AMOUNT}
+  - {text: "12500", category: PRICE}
+  - {text: "250000", category: AMOUNT}
+  - {text: "10000", category: PRICE}
+  - {text: "150000", category: AMOUNT}
+  - {text: "50000", category: AMOUNT}
+  - {text: "6228480018009876543", category: ACCOUNT}
+must_keep:
+  - 30%
+  - 5%
+  - CIF Shanghai
+  - FOB Ningbo
+  - "2026-09-15"
+  - "2026-10-31"
+  - 高压球阀
+  - 控制执行器
+  - DN150 PN40
+  - "24"
+  - "15"
+  - 220V 50Hz
+  - USD

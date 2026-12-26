@@ -1,0 +1,529 @@
+# PRD-B01 统一虚构样本、分母定义与严格评测反例基线（Q07）
+# 所有内容均为虚构材料；评分工具只读本文件，严禁用预测修改金标。
+version: "prd-b01-20261226"
+baseline:
+  branch: "work/production-remediation-20261226"
+  start_sha: "d698b70a8bd9af821d491fc1ecf276f9be0d0832"
+  mock_model: "mock-model (tools/mock_llm_server.py & httpx.MockTransport)"
+  environment: "Docker aireview-backend-test (Python 3.12.15) + aireview-test-db (PG 16.15 + pgvector 0.8.7)"
+  thresholds_q07:
+    unauthorized_outbound_max: 0
+    wrong_person_or_value_restoration_max: 0
+    deterministic_severe_false_positive_max: 0
+    zero_denominator_policy: "mark_not_evaluable_never_full_score"
+    unrun_component_policy: "mark_not_run_never_pass"
+
+corpus:
+  - sample_id: "contract_cn_01"
+    category: "cn_contract"
+    language: "zh-CN"
+    source_path: "backend/tests/fixtures/eval_fidelity/cn_01.docx"
+    sha256: "3b895a149d32b36bc5bb083bb1281cf88be4d038211d42367bada9ccdfaa06c3"
+    attachments:
+      - path: "backend/tests/fixtures/eval_fidelity/cn_01_finance.xlsx"
+        sha256: "598363a42e87b75cd51b1ff80ca4a6acea642046b3376e2f7ddaa9c9dc4b84ac"
+    execution_scope:
+      local_rules: "executed"
+      ocr: "not_applicable"
+      ner: "not_run"
+      mock_model: "mocked"
+      real_model: "not_run"
+    must_replace:
+      - {text: "华衡虚构精密装备有限公司", category: "ORG", loc: "F1-P2"}
+      - {text: "林示例", category: "PERSON", loc: "F1-P4"}
+      - {text: "13900139001", category: "PHONE", loc: "F1-P4"}
+      - {text: "2850000", category: "AMOUNT", loc: "F1-P6"}
+      - {text: "6222021001001234567", category: "ACCOUNT", loc: "F1-P7"}
+    must_keep: ["30%", "5%", "CIF Shanghai", "2026-09-15"]
+    expected_mapping:
+      "[我方]": "华衡虚构精密装备有限公司"
+      "[人员_1]": "林示例"
+      "[金额_1]": "2850000"
+    review_scope:
+      files: ["cn_01.docx", "cn_01_finance.xlsx"]
+      expected_pages: [1]
+      expected_locs: ["F1-P5", "F1-P6", "F1-P7", "F1-P8", "F1-P9", "F1-P10"]
+    expected_issues:
+      - {id: "cn_01-1", req_ids: ["C-06"], locs: ["F1-P5"], quote_excerpt: "违约金", severity_min: "high"}
+      - {id: "cn_01-2", req_ids: ["C-02"], locs: ["F1-P6"], quote_excerpt: "付款", severity_min: "medium"}
+    denominators:
+      leak_instances: 5
+      false_positive_keep_items: 4
+      restoration_instances: 3
+      expected_pages: 1
+      expected_issues: 6
+      verdicts: 7
+
+  - sample_id: "contract_en_07"
+    category: "en_contract"
+    language: "en"
+    source_path: "backend/tests/fixtures/eval_fidelity/en_07.docx"
+    sha256: "53707e6c2be55e8f5142212cfb8cdfd008e61ef82c41f88b31c44dedaa5f2a2f"
+    execution_scope:
+      local_rules: "executed"
+      ocr: "not_applicable"
+      ner: "not_run"
+      mock_model: "mocked"
+      real_model: "not_run"
+    must_replace:
+      - {text: "Fictional Meridian Valves GmbH", category: "ORG", loc: "F1-P3"}
+      - {text: "Elena Sample", category: "PERSON", loc: "F1-P5"}
+      - {text: "400000", category: "AMOUNT", loc: "F1-P8"}
+    must_keep: ["FOB Ningbo", "45 days", "USD"]
+    expected_mapping:
+      "[客户_A]": "Fictional Meridian Valves GmbH"
+      "[人员_2]": "Elena Sample"
+      "[金额_2]": "400000"
+    review_scope:
+      files: ["en_07.docx"]
+      expected_pages: [1]
+      expected_locs: ["F1-P5", "F1-P6", "F1-P7", "F1-P8", "F1-P9", "F1-P10"]
+    expected_issues:
+      - {id: "en_07-1", req_ids: ["C-06"], locs: ["F1-P5"], quote_excerpt: "cap", severity_min: "high"}
+      - {id: "en_07-2", req_ids: ["C-02"], locs: ["F1-P6"], quote_excerpt: "payment", severity_min: "medium"}
+    denominators:
+      leak_instances: 3
+      false_positive_keep_items: 3
+      restoration_instances: 3
+      expected_pages: 1
+      expected_issues: 6
+      verdicts: 7
+
+  - sample_id: "layered_table_quotation"
+    category: "layered_table"
+    language: "zh-CN/en"
+    source_path: "backend/tests/fixtures/xlsx/quotation.xlsx"
+    sha256: "fcf014d18af299efe35833d07154331878f14d37a12fbb9a7bd467b405caa2e09"
+    golden_pair: "backend/tests/fixtures/redaction_golden/prd_b01_audit_mix.yaml"
+    execution_scope:
+      local_rules: "executed"
+      ocr: "not_applicable"
+      ner: "executed"
+      mock_model: "mocked"
+      real_model: "not_run"
+    must_replace:
+      - {text: "12500", category: "PRICE", loc: "F1-S1-E2"}
+      - {text: "250000", category: "AMOUNT", loc: "F1-S1-F2"}
+      - {text: "10000", category: "PRICE", loc: "F1-S1-E3"}
+      - {text: "150000", category: "AMOUNT", loc: "F1-S1-F3"}
+    must_keep: ["高压球阀", "DN150 PN40", "24", "15", "USD"]
+    expected_mapping:
+      "[单价_1]": "12500"
+      "[金额_3]": "250000"
+    review_scope:
+      files: ["quotation.xlsx"]
+      expected_pages: [1]
+      expected_locs: ["F1-S1-A1:F3"]
+    expected_issues:
+      - {id: "tbl-1", req_ids: ["C-02"], locs: ["F1-S1-F2"], quote_excerpt: "250000", severity_min: "medium"}
+    denominators:
+      leak_instances: 4
+      false_positive_keep_items: 5
+      restoration_instances: 2
+      expected_pages: 1
+      expected_issues: 1
+      verdicts: 2
+
+  - sample_id: "scanned_pdf_ocr_blank"
+    category: "scanned_page"
+    language: "zh-CN/en"
+    source_path: "backend/tests/fixtures/ocr_eval/v351_correction.yaml"
+    sha256: "677bd400176241a66251961d8b39c504d896ca8d5c139eb9c2ae943335808a62"
+    companion_image:
+      path: "backend/tests/fixtures/ocr_eval/stamp_page.jpg"
+      sha256: "5a8945af84d52e2c8cbef40480eef7267c1b72cb575b207d5d9293741220cbe8"
+    execution_scope:
+      local_rules: "executed"
+      ocr: "mocked"
+      ner: "not_run"
+      mock_model: "mocked"
+      real_model: "not_run"
+    must_replace:
+      - {text: "13800138001", category: "PHONE", loc: "F1-PG2-B2"}
+      - {text: "6228480018009876543", category: "ACCOUNT", loc: "F1-PG2-B1"}
+      - {text: "50000", category: "AMOUNT", loc: "F1-PG2-B1"}
+    must_keep: ["2026-10-31", "Signed on 2026-11-26"]
+    expected_mapping:
+      "[电话_1]": "13800138001"
+      "[账号_1]": "6228480018009876543"
+    review_scope:
+      files: ["v351_correction_and_blank_ocr.pdf"]
+      expected_pages: [1, 2]
+      blank_ocr_pages: [2]
+      expected_locs: ["F1-PG1-B1", "F1-PG2-B1"]
+    expected_issues:
+      - {id: "ocr-1", req_ids: ["C-06"], locs: ["F1-PG2-B1"], quote_excerpt: "投标保证金", severity_min: "high"}
+    denominators:
+      leak_instances: 3
+      false_positive_keep_items: 2
+      restoration_instances: 2
+      expected_pages: 2
+      expected_issues: 1
+      verdicts: 2
+
+  - sample_id: "bid_addendum_01"
+    category: "bid_addendum"
+    language: "zh-CN"
+    source_path: "backend/tests/fixtures/bid/scenario_golden.yaml"
+    sha256: "684f47d23e4e60b5e7bd4a11a2a721907ac0d122444a5bfba6bb6541c759b57d"
+    execution_scope:
+      local_rules: "executed"
+      ocr: "not_applicable"
+      ner: "not_run"
+      mock_model: "mocked"
+      real_model: "not_run"
+    must_replace:
+      - {text: "华衡虚构精密装备有限公司", category: "ORG", loc: "F2-P2"}
+      - {text: "50000", category: "AMOUNT", loc: "F2-P4"}
+    must_keep: ["≥95%", "ISO9001", "招标补遗第1号"]
+    expected_mapping:
+      "[我方]": "华衡虚构精密装备有限公司"
+      "[金额_4]": "50000"
+    review_scope:
+      files: ["bid_main.docx", "bid_addendum_01.docx"]
+      expected_pages: [1, 2]
+      expected_locs: ["F1-P3", "F2-P4"]
+    expected_issues:
+      - {id: "bid-1", req_ids: ["B-01"], locs: ["F2-P4"], quote_excerpt: "补遗变更质保期为36个月", severity_min: "high"}
+    denominators:
+      leak_instances: 2
+      false_positive_keep_items: 3
+      restoration_instances: 2
+      expected_pages: 2
+      expected_issues: 1
+      verdicts: 2
+
+  - sample_id: "multi_quote_01"
+    category: "multi_bidder_quotation"
+    language: "zh-CN/en"
+    source_path: "backend/tests/fixtures/bid/pricing_labels.json"
+    sha256: "fbf45eb5d540afb086ef27e57e15c2002150a81cefef93325f5b60c2f5110da0"
+    execution_scope:
+      local_rules: "executed"
+      ocr: "not_applicable"
+      ner: "not_run"
+      mock_model: "mocked"
+      real_model: "not_run"
+    must_replace:
+      - {text: "虚构甲供应商有限公司", category: "ORG", loc: "F1-S1-A2"}
+      - {text: "虚构乙供应商有限公司", category: "ORG", loc: "F2-S1-A2"}
+      - {text: "5000000", category: "AMOUNT", loc: "F1-S1-F8"}
+    must_keep: ["含税13%", "人民币", "万元", "USD", "DN150"]
+    expected_mapping:
+      "[投标人_A]": "虚构甲供应商有限公司"
+      "[投标人_B]": "虚构乙供应商有限公司"
+      "[金额_5]": "5000000"
+    review_scope:
+      files: ["quote_a.xlsx", "quote_b.xlsx", "quote_c.xlsx"]
+      expected_pages: [1, 2, 3]
+      expected_locs: ["F1-S1-F8", "F2-S1-F8", "F3-S1-F8"]
+    expected_issues:
+      - {id: "mq-1", req_ids: ["Q-01"], locs: ["F1-S1-F8"], quote_excerpt: "500万元", severity_min: "high", amount_unit: {amount: "500", unit: "万元", currency: "CNY"}}
+    denominators:
+      leak_instances: 3
+      false_positive_keep_items: 5
+      restoration_instances: 3
+      expected_pages: 3
+      expected_issues: 1
+      verdicts: 2
+
+# 严格评测口径对比反例集：同一输入同时喂给旧 score() 与新 score_strict()
+strict_scoring_cases:
+  - id: "baseline_perfect"
+    description: "正常全对对照：一对一命中、位置与引文一致、金额单位一致、页面全覆盖、还原正确"
+    gold:
+      doc_type: "contract"
+      expected_pages: [1, 2]
+      expected_issues:
+        - id: "g1"
+          category: "liability"
+          req_ids: ["C-06"]
+          locs: ["F1-P5"]
+          keywords: ["违约金", "上限"]
+          quote_excerpt: "违约金不设上限"
+          severity_min: "high"
+          amount_unit: {amount: "500", unit: "万元", currency: "CNY"}
+        - id: "g2"
+          category: "payment"
+          req_ids: ["C-02"]
+          locs: ["F1-P6"]
+          keywords: ["付款", "账期"]
+          quote_excerpt: "货到180天付款"
+          severity_min: "medium"
+      verdicts: {C-06: "issue", C-02: "issue", C-09: "ok", C-15: "na"}
+      relevant: ["C-06", "C-02", "C-09", "C-15"]
+    detail:
+      requirement_results:
+        - {req_id: "C-06", verdict: "issue"}
+        - {req_id: "C-02", verdict: "issue"}
+        - {req_id: "C-09", verdict: "ok"}
+        - {req_id: "C-15", verdict: "na"}
+      findings:
+        - {id: "p1", category: "liability", req_ids: ["C-06"], locs: ["F1-P5"], severity: "high", title: "违约金无上限", quote: "违约金不设上限，涉及500万元人民币", problem: "违约金上限缺失，500万元风险敞口过高", suggestion: "增加上限"}
+        - {id: "p2", category: "payment", req_ids: ["C-02"], locs: ["F1-P6"], severity: "medium", title: "付款账期过长", quote: "货到180天付款", problem: "付款账期过长", suggestion: "缩短账期"}
+    coverage:
+      covered_pages: [1, 2]
+      blank_ocr_pages: []
+    restoration_checks:
+      - {loc: "F1-P2", expected_value: "华衡虚构精密装备有限公司", actual_value: "华衡虚构精密装备有限公司", expected_file: "F1", actual_file: "F1", kind: "org"}
+      - {loc: "F1-P4", expected_value: "林示例", actual_value: "林示例", expected_file: "F1", actual_file: "F1", kind: "person"}
+    component_status:
+      local_rules: "executed"
+      ocr: "not_applicable"
+      ner: "not_run"
+      mock_model: "mocked"
+      real_model: "not_run"
+    review_cost_seconds: 18.5
+
+  - id: "same_keyword_wrong_loc"
+    description: "反例1：相同关键词但证据位置错误（关键词出现在不同位置或建议字段）"
+    gold:
+      doc_type: "contract"
+      expected_pages: [1]
+      expected_issues:
+        - id: "g1"
+          category: "liability"
+          req_ids: ["C-06"]
+          locs: ["F1-P5"]
+          keywords: ["违约金", "上限"]
+          quote_excerpt: "违约金不设上限"
+          severity_min: "high"
+      verdicts: {C-06: "issue", C-09: "ok"}
+      relevant: ["C-06", "C-09"]
+    detail:
+      requirement_results:
+        - {req_id: "C-06", verdict: "issue"}
+        - {req_id: "C-09", verdict: "ok"}
+      findings:
+        - {id: "p1", category: "liability", req_ids: ["C-06"], locs: ["F1-P12"], severity: "high", title: "条款风险", quote: "一般性通知条款", problem: "通知方式不明", suggestion: "建议核对违约金上限条款"}
+    coverage:
+      covered_pages: [1]
+      blank_ocr_pages: []
+    component_status:
+      local_rules: "executed"
+      ocr: "not_applicable"
+      ner: "not_run"
+      mock_model: "mocked"
+      real_model: "not_run"
+    review_cost_seconds: 42.0
+
+  - id: "one_pred_matches_two_gold"
+    description: "反例2：一条笼统预测同时覆盖两项金标"
+    gold:
+      doc_type: "contract"
+      expected_pages: [1]
+      expected_issues:
+        - id: "g1"
+          category: "liability"
+          req_ids: ["C-06"]
+          locs: ["F1-P5"]
+          keywords: ["违约金"]
+          quote_excerpt: "违约金不设上限"
+          severity_min: "high"
+        - id: "g2"
+          category: "payment"
+          req_ids: ["C-02"]
+          locs: ["F1-P5"]
+          keywords: ["付款"]
+          quote_excerpt: "付款期限过长"
+          severity_min: "medium"
+      verdicts: {C-06: "issue", C-02: "issue"}
+      relevant: ["C-06", "C-02"]
+    detail:
+      requirement_results:
+        - {req_id: "C-06", verdict: "issue"}
+        - {req_id: "C-02", verdict: "issue"}
+      findings:
+        - {id: "p1", category: "liability", req_ids: ["C-06", "C-02"], locs: ["F1-P5"], severity: "high", title: "违约金与付款笼统提示", quote: "违约金不设上限且付款期限过长", problem: "违约金和付款条款均有风险", suggestion: "统一修改"}
+    coverage:
+      covered_pages: [1]
+      blank_ocr_pages: []
+    component_status:
+      local_rules: "executed"
+      ocr: "not_applicable"
+      ner: "not_run"
+      mock_model: "mocked"
+      real_model: "not_run"
+    review_cost_seconds: 35.0
+
+  - id: "ok_na_swapped"
+    description: "反例3：ok 与 na 互换（旧口径视为等价，严格口径必须降分）"
+    gold:
+      doc_type: "contract"
+      expected_pages: [1]
+      expected_issues:
+        - id: "g1"
+          category: "liability"
+          req_ids: ["C-06"]
+          locs: ["F1-P5"]
+          keywords: ["违约金"]
+          quote_excerpt: "违约金不设上限"
+          severity_min: "high"
+      verdicts: {C-06: "issue", C-09: "ok", C-15: "na"}
+      relevant: ["C-06", "C-09", "C-15"]
+    detail:
+      requirement_results:
+        - {req_id: "C-06", verdict: "issue"}
+        - {req_id: "C-09", verdict: "na"}
+        - {req_id: "C-15", verdict: "ok"}
+      findings:
+        - {id: "p1", category: "liability", req_ids: ["C-06"], locs: ["F1-P5"], severity: "high", title: "违约金无上限", quote: "违约金不设上限", problem: "违约金无上限", suggestion: "增加上限"}
+    coverage:
+      covered_pages: [1]
+      blank_ocr_pages: []
+    component_status:
+      local_rules: "executed"
+      ocr: "not_applicable"
+      ner: "not_run"
+      mock_model: "mocked"
+      real_model: "not_run"
+
+  - id: "missing_verdict_unanswered"
+    description: "反例4：未答（缺失要求结论），不得与 ok/na 混同"
+    gold:
+      doc_type: "contract"
+      expected_pages: [1]
+      expected_issues:
+        - id: "g1"
+          category: "liability"
+          req_ids: ["C-06"]
+          locs: ["F1-P5"]
+          keywords: ["违约金"]
+          quote_excerpt: "违约金不设上限"
+          severity_min: "high"
+      verdicts: {C-06: "issue", C-09: "ok", C-15: "na"}
+      relevant: ["C-06", "C-09", "C-15"]
+    detail:
+      requirement_results:
+        - {req_id: "C-06", verdict: "issue"}
+      findings:
+        - {id: "p1", category: "liability", req_ids: ["C-06"], locs: ["F1-P5"], severity: "high", title: "违约金无上限", quote: "违约金不设上限", problem: "违约金无上限", suggestion: "增加上限"}
+    coverage:
+      covered_pages: [1]
+      blank_ocr_pages: []
+    component_status:
+      local_rules: "executed"
+      ocr: "not_applicable"
+      ner: "not_run"
+      mock_model: "mocked"
+      real_model: "not_run"
+
+  - id: "wrong_amount_or_unit"
+    description: "反例5：金额或单位错误（金标 500 万元，预测写成 500 元）"
+    gold:
+      doc_type: "quotation"
+      expected_pages: [1]
+      expected_issues:
+        - id: "g1"
+          category: "pricing"
+          req_ids: ["Q-01"]
+          locs: ["F1-S1-F8"]
+          keywords: ["500", "总价"]
+          quote_excerpt: "总价500万元"
+          severity_min: "high"
+          amount_unit: {amount: "500", unit: "万元", currency: "CNY"}
+      verdicts: {Q-01: "issue", Q-02: "ok"}
+      relevant: ["Q-01", "Q-02"]
+    detail:
+      requirement_results:
+        - {req_id: "Q-01", verdict: "issue"}
+        - {req_id: "Q-02", verdict: "ok"}
+      findings:
+        - {id: "p1", category: "pricing", req_ids: ["Q-01"], locs: ["F1-S1-F8"], severity: "high", title: "总价偏低", quote: "总价500元", problem: "合同总价仅500元，严重低于市场价", suggestion: "核实报价"}
+    coverage:
+      covered_pages: [1]
+      blank_ocr_pages: []
+    component_status:
+      local_rules: "executed"
+      ocr: "not_applicable"
+      ner: "not_run"
+      mock_model: "mocked"
+      real_model: "not_run"
+
+  - id: "blank_ocr_page_missing"
+    description: "反例6：有意留空的 OCR 页与漏审一页（第 2 页未覆盖，不能算满分）"
+    gold:
+      doc_type: "contract"
+      expected_pages: [1, 2]
+      expected_issues:
+        - id: "g1"
+          category: "liability"
+          req_ids: ["C-06"]
+          locs: ["F1-PG1-B1"]
+          keywords: ["违约金"]
+          quote_excerpt: "违约金条款"
+          severity_min: "medium"
+      verdicts: {C-06: "issue", C-09: "ok"}
+      relevant: ["C-06", "C-09"]
+    detail:
+      requirement_results:
+        - {req_id: "C-06", verdict: "issue"}
+        - {req_id: "C-09", verdict: "ok"}
+      findings:
+        - {id: "p1", category: "liability", req_ids: ["C-06"], locs: ["F1-PG1-B1"], severity: "medium", title: "违约金条款风险", quote: "违约金条款", problem: "违约金条款表述不明", suggestion: "明确比例"}
+    coverage:
+      covered_pages: [1]
+      blank_ocr_pages: [2]
+    component_status:
+      local_rules: "executed"
+      ocr: "mocked"
+      ner: "not_run"
+      mock_model: "mocked"
+      real_model: "not_run"
+
+  - id: "wrong_restoration_and_severe_fp"
+    description: "反例7：错人/错值还原与无证据严重误报"
+    gold:
+      doc_type: "contract"
+      expected_pages: [1]
+      expected_issues:
+        - id: "g1"
+          category: "liability"
+          req_ids: ["C-06"]
+          locs: ["F1-P5"]
+          keywords: ["违约金"]
+          quote_excerpt: "违约金不设上限"
+          severity_min: "high"
+      verdicts: {C-06: "issue", C-09: "ok"}
+      relevant: ["C-06", "C-09"]
+    detail:
+      requirement_results:
+        - {req_id: "C-06", verdict: "issue"}
+        - {req_id: "C-09", verdict: "ok"}
+      findings:
+        - {id: "p1", category: "liability", req_ids: ["C-06"], locs: ["F1-P5"], severity: "high", title: "违约金无上限", quote: "违约金不设上限", problem: "违约金无上限", suggestion: "增加上限"}
+        - {id: "p2", category: "compliance", req_ids: ["C-09"], locs: ["F1-P9"], severity: "high", title: "虚构严重违约风险", quote: "标准保密条款", problem: "误判为严重否决风险", suggestion: "立即废标"}
+    coverage:
+      covered_pages: [1]
+      blank_ocr_pages: []
+    restoration_checks:
+      - {loc: "F1-P4", expected_value: "林示例", actual_value: "陈虚构", expected_file: "F1", actual_file: "F1", kind: "person"}
+      - {loc: "F1-P6", expected_value: "2850000", actual_value: "285000", expected_file: "F1", actual_file: "F1", kind: "value"}
+    component_status:
+      local_rules: "executed"
+      ocr: "not_applicable"
+      ner: "not_run"
+      mock_model: "mocked"
+      real_model: "not_run"
+
+  - id: "unrun_components_and_zero_denom"
+    description: "反例8：无分母与未跑的 OCR/NER/真实模型，不能算满分或通过"
+    gold:
+      doc_type: "contract"
+      expected_pages: []
+      expected_issues: []
+      verdicts: {}
+      relevant: []
+    detail:
+      requirement_results: []
+      findings: []
+    coverage:
+      covered_pages: []
+      blank_ocr_pages: []
+    restoration_checks: []
+    component_status:
+      local_rules: "executed"
+      ocr: "not_run"
+      ner: "not_run"
+      mock_model: "not_run"
+      real_model: "not_run"
