@@ -24,6 +24,13 @@ _FORBIDDEN_DETAIL_KEYS = frozenset({
     "device_token",
     "csrf_token",
     "api_key",
+    "request_text",
+    "response_text",
+    "raw_response",
+    "error_detail",
+    "traceback",
+    "file_name",
+    "original_name",
 })
 
 

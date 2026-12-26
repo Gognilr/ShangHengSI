@@ -296,6 +296,7 @@ export interface BackupRecords {
 
 export interface OutboundRow {
   id: number
+  correlation_id: string
   created_at: string
   user_id: string | null
   user_name: string | null
@@ -306,13 +307,15 @@ export interface OutboundRow {
   status: 'sent' | 'blocked' | 'error'
   tokens_in: number
   tokens_out: number
+  duration_ms: number | null
+  cost: string | null
+  error_code: string | null
 }
 
 export interface OutboundDetail extends OutboundRow {
-  request_text: string | null
-  response_text: string | null
   block_reason: string | null
-  error_message: string | null
+  error_summary: string | null
+  body_status: 'encrypted_retained' | 'cleared' | 'not_stored'
   body_notice: string | null
 }
 

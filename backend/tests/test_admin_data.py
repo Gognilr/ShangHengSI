@@ -311,13 +311,18 @@ def test_outbound_detail(admin, make_user, db_sessionmaker):
     rows = c.get(A + "/outbound-logs").json()["items"]
     sent = next(r for r in rows if r["task_title"] == "合同一.docx")
     d = c.get(f"{A}/outbound-logs/{sent['id']}").json()
-    assert d["request_text"] == "脱敏后的请求" * 3 and d["response_text"] == "模型回复"
-    assert d["block_reason"] is None and d["error_message"] is None and d["user_name"] == "alice"
+    # PRD-A03 / P1-05：常规管理/审计接口绝不返回外发正文、返回正文或自由文本错误消息。
+    assert "request_text" not in d and "response_text" not in d and "error_message" not in d
+    assert d["correlation_id"] == f"llm-{sent['id']}" and d["chars"] == 18
+    assert d["block_reason"] is None and d["error_summary"] is None and d["user_name"] == "alice"
+    assert d["body_status"] == "encrypted_retained" and "仅任务所有者本人" in d["body_notice"]
     blocked = c.get(f"{A}/outbound-logs/{next(r for r in rows if r['status'] == 'blocked')['id']}").json()
-    assert blocked["request_text"] is None and blocked["block_reason"] == "MAP@12；PHONE@30"
-    assert blocked["body_notice"] is None
+    assert "request_text" not in blocked and blocked["block_reason"] == "MAP@12；PHONE@30"
+    assert blocked["body_status"] == "not_stored" and blocked["error_code"] == "BLOCKED"
     err = c.get(f"{A}/outbound-logs/{next(r for r in rows if r['status'] == 'error')['id']}").json()
-    assert err["error_message"] == "模型服务调用失败（HTTP 500）"
+    assert "request_text" not in err and "response_text" not in err and "error_message" not in err
+    assert err["error_code"] == "HTTP_ERROR" and err["error_summary"] == "模型服务调用失败"
+    assert err["body_status"] == "not_stored"
 
 
 @pytest.mark.parametrize("log_id", ["999999", "abc", "-1", "99999999999999999999999"])
@@ -327,16 +332,108 @@ def test_outbound_detail_not_found(admin, log_id):
     assert r.status_code == 404 and r.json()["code"] == "OUTBOUND_LOG_NOT_FOUND"
 
 
-def test_outbound_is_read_only_and_writes_no_audit(admin, make_user, db_sessionmaker):
+def test_outbound_is_read_only_and_audits_meta_access(admin, make_user, db_sessionmaker):
     c, csrf = admin
     _calls(db_sessionmaker, make_user)
-    c.get(A + "/outbound-logs")
-    c.get(A + "/outbound-logs/1")
-    assert c.delete(A + "/outbound-logs/1", headers=_hdr(csrf)).status_code in (404, 405)
+    rows = c.get(A + "/outbound-logs").json()["items"]
+    target_id = rows[0]["id"]
+    r = c.get(f"{A}/outbound-logs/{target_id}")
+    assert r.status_code == 200
+    assert c.delete(f"{A}/outbound-logs/{target_id}", headers=_hdr(csrf)).status_code in (404, 405)
     assert c.post(A + "/outbound-logs", json={}, headers=_hdr(csrf)).status_code in (404, 405)
     with db_sessionmaker() as s:
-        assert s.scalars(select(AuditLog).where(AuditLog.action.like("outbound%"))).all() == []
+        logs = s.scalars(select(AuditLog).where(AuditLog.action == "view_outbound_meta")).all()
+        assert len(logs) == 1 and logs[0].target_id == str(target_id)
+        assert "request_text" not in logs[0].detail and "response_text" not in logs[0].detail
         assert len(s.scalars(select(LlmCall)).all()) == 5
+
+
+def test_prd_a03_outbound_role_isolation_four_identities(admin, make_user, login, db_sessionmaker, tmp_path, monkeypatch):
+    """验收 1：本人、另一用户、仅审计、管理员四种身份核对成功、失败、拦截、已清理记录。"""
+    import json
+    from app.db.models import ReviewRun, Role, UserRole
+    from app.security import crypto
+
+    key_file = tmp_path / "master_key"
+    key_file.write_bytes(b"A" * 32)
+    monkeypatch.setenv("APP_MASTER_KEY_FILE", str(key_file))
+    get_settings.cache_clear()
+    crypto.get_master_key.cache_clear()
+
+    boss_client, _ = admin
+    alice = make_user("a03_owner")
+    bob = make_user("a03_other")
+    auditor = make_user("a03_auditor")
+    with db_sessionmaker() as db:
+        role = Role(name="仅审计角色A03", permissions=["sys.audit"], created_at=utcnow(), updated_at=utcnow())
+        db.add(role)
+        db.flush()
+        db.add(UserRole(user_id=auditor.id, role_id=role.id))
+        task = Task(owner_id=alice.id, title="虚构隔离合同", stance="sales", source="outgoing", policy="ai", status="reviewed")
+        db.add(task)
+        db.flush()
+        run = ReviewRun(task_id=task.id, run_no=1, status="completed", stance="sales", source="outgoing",
+                        main_doc_type="contract", created_by=alice.id, queued_at=utcnow())
+        db.add(run)
+        db.flush()
+        secret_body = "MARK_OWNER_BODY_9911"
+        err_marker = "MARK_UPSTREAM_ERR_8822"
+        payload = json.dumps({"messages": [{"role": "user", "content": secret_body}]}, ensure_ascii=False)
+        sent_call = LlmCall(user_id=alice.id, task_id=task.id, run_id=run.id, task_title="文件审核", purpose="review",
+                            model_name="mock-m", status="sent", request_text=None, response_text=None,
+                            request_text_enc=crypto.encrypt_text(payload),
+                            response_text_enc=crypto.encrypt_text('{"ok":true}'),
+                            request_chars=len(payload), duration_ms=123, created_at=utcnow())
+        err_call = LlmCall(user_id=alice.id, task_id=task.id, run_id=run.id, task_title="文件审核", purpose="review",
+                           model_name="mock-m", status="error", request_text=None, response_text=None,
+                           request_chars=50, error_code="HTTP_ERROR", error_message=f"内部自由文本 {err_marker}",
+                           duration_ms=45, created_at=utcnow())
+        blk_call = LlmCall(user_id=alice.id, task_id=task.id, run_id=run.id, task_title="文件审核", purpose="review",
+                           model_name="mock-m", status="blocked", block_reason="PHONE@12", request_chars=0,
+                           error_code="BLOCKED", created_at=utcnow())
+        clr_call = LlmCall(user_id=alice.id, task_id=task.id, run_id=run.id, task_title="文件审核", purpose="review",
+                           model_name="mock-m", status="sent", request_chars=88, body_cleared_at=utcnow(),
+                           created_at=utcnow())
+        db.add_all([sent_call, err_call, blk_call, clr_call])
+        db.commit()
+        ids = (sent_call.id, err_call.id, blk_call.id, clr_call.id)
+        run_id = run.id
+
+    alice_client, _ = login("a03_owner")
+    bob_client, _ = login("a03_other")
+    auditor_client, _ = login("a03_auditor")
+
+    # 1. 本人与另一用户不可访问管理端外发日志（403）
+    assert alice_client.get(A + "/outbound-logs").status_code == 403
+    assert bob_client.get(A + "/outbound-logs").status_code == 403
+
+    # 2. 仅审计与管理员可查元数据，但绝不能拿到正文或自由文本错误标记
+    for client in (auditor_client, boss_client):
+        lst = client.get(A + "/outbound-logs").json()
+        assert secret_body not in json.dumps(lst, ensure_ascii=False)
+        assert err_marker not in json.dumps(lst, ensure_ascii=False)
+        for cid, expected_status in zip(ids, ("encrypted_retained", "not_stored", "not_stored", "cleared")):
+            detail = client.get(f"{A}/outbound-logs/{cid}").json()
+            assert detail["body_status"] == expected_status
+            dumped = json.dumps(detail, ensure_ascii=False)
+            assert secret_body not in dumped and err_marker not in dumped
+            assert "request_text" not in detail and "response_text" not in detail and "error_message" not in detail
+
+    # 3. 另一用户、仅审计、管理员均不能读取本人轮次外发回执（404）
+    for other in (bob_client, auditor_client, boss_client):
+        assert other.get(f"{API_PREFIX}/runs/{run_id}/sent").status_code == 404
+
+    # 4. 本人可查阅保留期内对应轮次（因含已清理记录 clr_call，先单独测保留期内记录再测已清理）
+    with db_sessionmaker() as db:
+        db.delete(db.get(LlmCall, ids[3]))
+        db.commit()
+    mine = alice_client.get(f"{API_PREFIX}/runs/{run_id}/sent")
+    assert mine.status_code == 200 and mine.json()[0]["text"] == secret_body
+
+    # 5. 访问事件均有审计记录
+    with db_sessionmaker() as db:
+        assert db.scalar(select(AuditLog).where(AuditLog.action == "view_outbound_meta")) is not None
+        assert db.scalar(select(AuditLog).where(AuditLog.action == "view_sent")) is not None
 
 
 # ---------------------------------------------------------------- 系统状态

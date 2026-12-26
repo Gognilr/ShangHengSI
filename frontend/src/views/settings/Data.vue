@@ -434,13 +434,13 @@ onBeforeUnmount(stopPolling)
       </el-form>
       <SaveState :status="retentionSave.status.value" :message="retentionSave.message.value" @retry="retentionSave.retry()" />
       <div class="hint">
-        原件到期后不能重新审核和追问；审核结果到期后整个任务删除。未完成任务按无活动时间清理。旧备份中的数据会保留至备份被轮换删除。
+        原件到期后不能重新审核和追问，且联动清除该任务的外发正文；审核结果到期或任务删除后整个任务及外发正文清除，仅保留统计元数据。未完成任务按无活动时间清理。旧备份中的数据会保留至备份被轮换删除。
       </div>
     </SettingSection>
 
 
 
-      <SettingSection v-if="canAudit" title="外发记录" description="每次发给模型的记录，均为脱敏后的内容。" stacked>
+      <SettingSection v-if="canAudit" title="外发记录" description="仅展示外发元数据与拦截类别。正文加密留存，仅任务所有者本人可在保留期内于对应轮次查阅。" stacked>
       <div class="filters">
         <el-select aria-label="全部用户" v-model="filters.user_id" clearable filterable placeholder="全部用户" class="user-filter" @change="search">
           <el-option v-for="u in users" :key="u.id" :label="u.display_name" :value="u.id" />
@@ -480,6 +480,9 @@ onBeforeUnmount(stopPolling)
         </el-table-column>
         <el-table-column prop="model_name" label="模型" width="130" />
         <el-table-column prop="chars" label="字数" width="80" class-name="num" />
+        <el-table-column label="耗时" width="84" class-name="num">
+          <template #default="{ row }">{{ row.duration_ms == null ? '—' : `${row.duration_ms} ms` }}</template>
+        </el-table-column>
         <el-table-column label="状态" width="90">
           <template #default="{ row }">
             <SiBadge :tone="OUTBOUND_STATUS_TAG[row.status]">{{ outboundStatusLabel(row.status) }}</SiBadge>
@@ -495,7 +498,7 @@ onBeforeUnmount(stopPolling)
         layout="total, prev, pager, next"
         @current-change="loadLogs"
       />
-      <div class="hint">点击一行查看外发文本和返回内容（均为脱敏后的内容）。</div>
+      <div class="hint">点击一行查看外发元数据、关联号与拦截类别；常规审计接口不展示外发或返回正文。</div>
     </SettingSection>
 
       <SettingSection v-if="canAudit" title="审计日志" description="关键操作的记录，用于追溯。" stacked>
@@ -530,23 +533,25 @@ onBeforeUnmount(stopPolling)
         <pre class="plain">{{ JSON.stringify(selectedAudit.detail, null, 2) }}</pre>
       </template>
     </el-drawer>
-    <el-drawer v-model="drawer" title="外发记录详情" direction="rtl" size="560px">
+    <el-drawer v-model="drawer" title="外发记录元数据" direction="rtl" size="560px">
       <SiNotice v-if="detailError" type="error" :closable="false" :title="detailError" />
       <div v-loading="detailLoading">
         <template v-if="detail">
           <el-descriptions border size="small" :column="1">
+            <el-descriptions-item label="关联号"><span class="num">{{ detail.correlation_id }}</span></el-descriptions-item>
             <el-descriptions-item label="时间">{{ formatDateTime(detail.created_at) }}</el-descriptions-item>
             <el-descriptions-item label="用户">{{ detail.user_name ?? '—' }}</el-descriptions-item>
             <el-descriptions-item label="任务">{{ detail.task_title ?? '—' }}</el-descriptions-item>
             <el-descriptions-item label="用途 / 模型">{{ llmPurposeLabel(detail.purpose) }} / {{ detail.model_name }}</el-descriptions-item>
             <el-descriptions-item label="状态">{{ outboundStatusLabel(detail.status) }}</el-descriptions-item>
+            <el-descriptions-item label="请求字数"><span class="num">{{ detail.chars }}</span></el-descriptions-item>
+            <el-descriptions-item label="Token 用量"><span class="num">{{ detail.tokens_in }} / {{ detail.tokens_out }}</span></el-descriptions-item>
+            <el-descriptions-item label="耗时"><span class="num">{{ detail.duration_ms == null ? '—' : `${detail.duration_ms} ms` }}</span></el-descriptions-item>
+            <el-descriptions-item label="费用"><span class="num">{{ detail.cost == null ? '未收录价格' : `¥${detail.cost}` }}</span></el-descriptions-item>
           </el-descriptions>
           <SiNotice v-if="detail.block_reason" class="gap" type="warning" :closable="false" title="拦截原因（类别和位置）" :description="detail.block_reason" />
-          <SiNotice v-if="detail.error_message" class="gap" type="error" :closable="false" title="错误信息" :description="detail.error_message" />
-          <h3>外发文本</h3>
-          <pre class="plain">{{ detail.request_text ?? detail.body_notice ?? '（未发送）' }}</pre>
-          <h3>返回内容</h3>
-          <pre class="plain">{{ detail.response_text ?? detail.body_notice ?? '（无）' }}</pre>
+          <SiNotice v-if="detail.error_summary" class="gap" type="error" :closable="false" :title="detail.error_code ? `错误类型（${detail.error_code}）` : '错误类型'" :description="detail.error_summary" />
+          <SiNotice v-if="detail.body_notice" class="gap" type="info" :closable="false" title="正文访问与留存说明" :description="detail.body_notice" />
         </template>
       </div>
     </el-drawer>

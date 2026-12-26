@@ -1,6 +1,7 @@
 """数据页：备份设置与立即备份、备份记录、原件保留期、外发记录、系统状态（SPEC 15.5、16、17.2，设计 M7 第九节）。
 
-- 外发记录只读，不写审计；详情原样返回脱敏后的外发文本与返回内容（17.2 允许管理员查看），管理接口不返回任何任务原文。
+- 外发记录只读：常规管理与审计接口仅返回元数据、拦截类别、规范化错误码与关联号，绝不返回请求/响应正文或自由文本错误片段；
+  查阅详情写入脱敏审计事件。任务所有者本人可在保留期内于对应轮次入口解密查阅本人外发回执。
 - 日期筛选按 Asia/Shanghai 的整天计算（与审核历史相同）。
 """
 import re
@@ -274,6 +275,7 @@ def retention_forecast(db: DbSession = Depends(get_db)) -> RetentionForecast:
 
 class OutboundRow(BaseModel):
     id: int
+    correlation_id: str
     created_at: datetime
     user_id: Optional[uuid.UUID]
     user_name: Optional[str]
@@ -284,13 +286,15 @@ class OutboundRow(BaseModel):
     status: str
     tokens_in: int
     tokens_out: int
+    duration_ms: Optional[int] = None
+    cost: Optional[str] = None
+    error_code: Optional[str] = None
 
 
 class OutboundDetail(OutboundRow):
-    request_text: Optional[str]
-    response_text: Optional[str]
-    block_reason: Optional[str]
-    error_message: Optional[str]
+    block_reason: Optional[str] = None
+    error_summary: Optional[str] = None
+    body_status: Literal["encrypted_retained", "cleared", "not_stored"]
     body_notice: Optional[str] = None
 
 
@@ -302,11 +306,30 @@ class OutboundPage(BaseModel):
 
 
 def _outbound_fields(call: LlmCall, user_name: Optional[str]) -> dict:
+    from app.llm import gateway as llm_gateway
+
+    if call.status == "blocked":
+        chars = 0
+        err_code = "BLOCKED"
+    else:
+        chars = call.request_chars if call.request_chars else (len(call.request_text) if call.request_text else 0)
+        err_code = llm_gateway.normalize_error_code(call.error_code, call.error_message) if call.status == "error" else None
     return dict(
-        id=call.id, created_at=call.created_at, user_id=call.user_id, user_name=user_name,
-        task_title=call.task_title, purpose=call.purpose, model_name=call.model_name,
-        chars=len(call.request_text) if call.status != "blocked" and call.request_text else 0,
-        status=call.status, tokens_in=call.tokens_in, tokens_out=call.tokens_out,
+        id=call.id,
+        correlation_id=f"llm-{call.id}",
+        created_at=call.created_at,
+        user_id=call.user_id,
+        user_name=user_name,
+        task_title=call.task_title,
+        purpose=call.purpose,
+        model_name=call.model_name,
+        chars=chars,
+        status=call.status,
+        tokens_in=call.tokens_in,
+        tokens_out=call.tokens_out,
+        duration_ms=call.duration_ms,
+        cost=f"{call.cost:.6f}" if call.cost is not None else None,
+        error_code=err_code,
     )
 
 
@@ -346,7 +369,14 @@ def list_outbound(
 
 
 @router.get("/outbound-logs/{log_id}", response_model=OutboundDetail, dependencies=[Depends(_audit)])
-def get_outbound(log_id: str, db: DbSession = Depends(get_db)) -> OutboundDetail:
+def get_outbound(
+    log_id: str,
+    request: Request,
+    admin: User = Depends(current_user),
+    db: DbSession = Depends(get_db),
+) -> OutboundDetail:
+    from app.llm import gateway as llm_gateway
+
     not_found = NotFoundError("OUTBOUND_LOG_NOT_FOUND", "外发记录不存在")
     if not log_id.isdigit() or int(log_id) > 2**63 - 1:
         raise not_found
@@ -357,13 +387,41 @@ def get_outbound(log_id: str, db: DbSession = Depends(get_db)) -> OutboundDetail
     if row is None:
         raise not_found
     call, name = row
-    # 网关 sent/error 必存请求正文；两段正文均为 NULL 表示已清理。
-    # blocked 原本就不存正文，不误标；之后改保留设置也不让已清理的说明消失。
-    cleared = call.status in ("sent", "error") and call.request_text is None and call.response_text is None
-    return OutboundDetail(**_outbound_fields(call, name), request_text=call.request_text,
-                          response_text=call.response_text, block_reason=call.block_reason,
-                          error_message=call.error_message,
-                          body_notice="正文已按保留期清除" if cleared else None)
+    audit.record(
+        db,
+        "view_outbound_meta",
+        user_id=admin.id,
+        target_type="llm_call",
+        target_id=str(call.id),
+        detail={"status": call.status, "purpose": call.purpose, "correlation_id": f"llm-{call.id}"},
+        ip=client_ip(request),
+    )
+    db.commit()
+
+    has_body = any(
+        value is not None
+        for value in (call.request_text_enc, call.response_text_enc, call.request_text, call.response_text)
+    )
+    if call.status == "blocked":
+        body_status = "not_stored"
+        body_notice = "拦截记录不保存外发正文"
+    elif call.status == "error":
+        body_status = "not_stored"
+        body_notice = "失败记录不保存正文与上游原始回显，仅保留规范化错误码与关联号"
+    elif call.body_cleared_at is not None or not has_body:
+        body_status = "cleared"
+        body_notice = "正文已按保留期清除"
+    else:
+        body_status = "encrypted_retained"
+        body_notice = "正文已加密留存，常规审计仅展示元数据；仅任务所有者本人可在保留期内于对应轮次查阅"
+
+    return OutboundDetail(
+        **_outbound_fields(call, name),
+        block_reason=call.block_reason if call.status == "blocked" else None,
+        error_summary=llm_gateway.error_summary_for(call.error_code, call.error_message) if call.status == "error" else None,
+        body_status=body_status,
+        body_notice=body_notice,
+    )
 
 
 # ---------------------------------------------------------------- 系统状态
