@@ -10,7 +10,7 @@
 
 | 序 | 编号 | 交付 | 依赖 | 量级 | 执行任务 | 总调度与终审 | 可以验收的结果 | 执行 | 状态与报告 |
 |---:|---|---|---|---|---|---|---|---|---|
-| 01 | [PRD-00](PLAN.md#prd-00) | 固定候选、整改范围和验证基线 | 无 | 小 | GPT-6.3 Astra · medium | GPT-6.3 Astra · Ultra | 34 项均有基线处置，分支和授权明确 | [提示词](prompts/PRD-00.md) | 待确认，未启动 |
+| 01 | [PRD-00](PLAN.md#prd-00) | 固定候选、整改范围和验证基线 | 无 | 小 | GPT-6.3 Astra · medium | GPT-6.3 Astra · Ultra | 34 项均有基线处置，分支和授权明确 | [提示词](prompts/PRD-00.md) | 已完成（2026-12-26，中等推理执行者，[报告](reports/PRD-00.md)） |
 | 02 | [PRD-A01](PLAN.md#prd-a01) | 补齐主线和 PR 的可核验 CI | 00 | 中 | GPT-6.3 Astra · medium | GPT-6.3 Astra · Ultra | 检查与提交逐一对应，失败能阻断 | [提示词](prompts/PRD-A01.md) | 待确认，未启动 |
 | 03 | [PRD-A02](PLAN.md#prd-a02) | 闭合账号找回和历史原件授权 | 00 | 大 | GPT-6.3 Astra · medium | GPT-6.3 Astra · Ultra | 本人可恢复，管理员不能单方接管 | [提示词](prompts/PRD-A02.md) | 待确认，未启动 |
 | 04 | [PRD-A03](PLAN.md#prd-a03) | 统一外发审计、正文留存和异常日志 | 00 | 大 | GPT-6.3 Astra · medium | GPT-6.3 Astra · Ultra | 非本人无正文，存量可清理，失败不回显 | [提示词](prompts/PRD-A03.md) | 待确认，未启动 |
