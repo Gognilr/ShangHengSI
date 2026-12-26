@@ -72,6 +72,10 @@
 - **尚未确认时**　准许只读设计样本。无有效分母不得下总体覆盖结论，未获授权不得以真实材料或模型补数。
 - **关联任务**　[PRD-B01](PLAN.md#prd-b01)、[PRD-B02](PLAN.md#prd-b02)、[PRD-B04](PLAN.md#prd-b04)、[PRD-B07](PLAN.md#prd-b07)、[PRD-Z](PLAN.md#prd-z)
 - **记录**　待确认，未作决定。
+- **2026-12-26 工程基线记录（PRD-B01，隔离工程阶段默认口径；最终业务阈值仍待业务复核人与测试负责人签认）**：
+  - 已按计划默认安全阈值冻结虚构样本集与分母（[`quality-baseline.md`](quality-baseline.md)、[`audit_cases.yaml`](../../backend/tests/fixtures/eval_fidelity/audit_cases.yaml) 与 [`prd_b01_audit_mix.yaml`](../../backend/tests/fixtures/redaction_golden/prd_b01_audit_mix.yaml)）：固定虚构反例集中未经许可敏感出站 = 0、错人错值还原 = 0、已知确定性严重误判 = 0。
+  - 评测口径已升级为一对一最大匹配（`score_strict()`），单列按类别分子/分母、精确率与召回率、错定位、金额/单位错、严重误报、未覆盖页（含留空 OCR 页）、错还原明细、重复稳定性及人工核查耗时，并保留旧 `score()` 指标作可比对照。
+  - 留存停点：无有效分母一律标 `not_evaluable`（`N/A`）不得下总体覆盖结论或算满分；未运行的 OCR、NER、真实模型显式标 `not_run` 不计通过；未获独立授权不得使用真实材料或真实模型补数。下游 B02–B05 可在隔离研发与测试中直接复用本工程基线与分母，业务正式签认留待复核与 `PRD-Z`。
 
 <a id="q08"></a>
 ## Q08　保留词和局部授权
