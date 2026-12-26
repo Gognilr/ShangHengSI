@@ -572,3 +572,36 @@ def test_0085_account_recovery_upgrade_preserves_users_and_enforces_status_check
     finally:
         with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
             admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+def test_0086_encrypt_llm_call_bodies_upgrade_backfills_chars():
+    """PRD-A03：0085 升级到 0086 为 llm_calls 新增加密列并回填存量请求字数，blocked 恒为 0。"""
+    name = "aireview_test_" + uuid.uuid4().hex[:10]
+    with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE "{name}"')
+    url = _url_for(name)
+    cfg = _alembic(url)
+    try:
+        command.upgrade(cfg, "0085")
+        with psycopg.connect(url, autocommit=True) as db:
+            sent_id = db.execute(
+                "INSERT INTO llm_calls (purpose, model_name, status, request_text, response_text, created_at) "
+                "VALUES ('review', 'm', 'sent', '旧版请求正文', '旧版回复', now()) RETURNING id"
+            ).fetchone()[0]
+            blk_id = db.execute(
+                "INSERT INTO llm_calls (purpose, model_name, status, request_text, block_reason, created_at) "
+                "VALUES ('review', 'm', 'blocked', NULL, 'PHONE@1', now()) RETURNING id"
+            ).fetchone()[0]
+        command.upgrade(cfg, "0086")
+        with psycopg.connect(url, autocommit=True) as db:
+            sent_row = db.execute(
+                "SELECT request_chars, request_text_enc, response_text_enc, error_code, body_cleared_at "
+                "FROM llm_calls WHERE id=%s",
+                (sent_id,),
+            ).fetchone()
+            assert sent_row == (6, None, None, None, None)
+            blk_row = db.execute("SELECT request_chars FROM llm_calls WHERE id=%s", (blk_id,)).fetchone()
+            assert blk_row == (0,)
+    finally:
+        with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')

@@ -328,6 +328,50 @@ def test_verify(env, db_sessionmaker, make_user):
     assert r["missing"] == 1 and r["ok"] is False
 
 
+def test_prd_a03_restore_purges_expired_outbound_and_encrypts_legacy(env, db_sessionmaker, make_user, pg_url, target, monkeypatch):
+    """验收 2：从备份恢复后重跑外发过期策略并加密遗留明文，绝不回退到明文。"""
+    from datetime import timedelta
+    from app.db.models import LlmCall
+    from app.llm import gateway
+
+    owner = make_user("a03_restore_owner")
+    with db_sessionmaker() as db:
+        expired_call = LlmCall(
+            user_id=owner.id, purpose="test", model_name="m", status="sent",
+            request_text="EXPIRED_LEGACY_MARK_7711", response_text="EXPIRED_RESP_7711",
+            created_at=utcnow() - timedelta(days=200),
+        )
+        fresh_call = LlmCall(
+            user_id=owner.id, purpose="test", model_name="m", status="sent",
+            request_text="FRESH_LEGACY_MARK_7722", response_text="FRESH_RESP_7722",
+            created_at=utcnow() - timedelta(days=1),
+        )
+        db.add_all([expired_call, fresh_call])
+        db.commit()
+        exp_id, fresh_id = expired_call.id, fresh_call.id
+
+    tar = _backup_tar(env, db_sessionmaker)
+    restore.prepare(tar, env["work"])
+    with _admin() as admin:
+        admin.execute(f'CREATE DATABASE "{target}"')
+    monkeypatch.setenv("DATABASE_URL", _url_for(pg_url, target).render_as_string(hide_password=False))
+    _clear_caches()
+    restore.restore_db(env["work"] / "db.dump", target_db=target)
+
+    engine = create_engine(_url_for(pg_url, target))
+    try:
+        with Session(engine) as db:
+            exp = db.get(LlmCall, exp_id)
+            fresh = db.get(LlmCall, fresh_id)
+            assert exp.request_text is None and exp.response_text is None
+            assert exp.request_text_enc is None and exp.response_text_enc is None and exp.body_cleared_at is not None
+            assert fresh.request_text is None and fresh.response_text is None
+            assert gateway.read_call_request_text(fresh) == "FRESH_LEGACY_MARK_7722"
+            assert gateway.read_call_response_text(fresh) == "FRESH_RESP_7722"
+    finally:
+        engine.dispose()
+
+
 # ---------------------------------------------------------------- CLI
 
 

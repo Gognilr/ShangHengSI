@@ -363,11 +363,17 @@ def sent_count(db, task_id) -> int:
 
 
 def sent_view(db, task):
-    """只读实际请求，不还原；本人权限由路由 owned 校验。"""
-    rows = db.scalars(select(LlmCall).where(LlmCall.task_id == task.id, LlmCall.purpose == 'bid').order_by(LlmCall.id))
+    """只读实际请求，不还原；本人权限由路由 owned 校验，并记录脱敏访问审计。"""
+    from app.audit import service as audit
+    from app.llm import gateway as llm_gateway
+
+    rows = list(db.scalars(select(LlmCall).where(LlmCall.task_id == task.id, LlmCall.purpose == 'bid').order_by(LlmCall.id)))
+    audit.record(db, 'view_bid_sent', user_id=task.owner_id, target_type='task', target_id=str(task.id),
+                 detail={'calls': len(rows)})
+    db.commit()
     out, counts = [], {}
     for seq, row in enumerate(rows, 1):
-        text, purpose = row.request_text, '标书模型请求'
+        text, purpose = llm_gateway.read_call_request_text(row), '标书模型请求'
         if text:
             try:
                 messages = json.loads(text)['messages']

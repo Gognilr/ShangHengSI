@@ -103,6 +103,71 @@ def _layer_conditions(layer: str) -> list:
                     exists().where(ReviewRun.task_id == Task.id))))))]
 
 
+def _outbound_has_body():
+    return or_(
+        LlmCall.request_text.is_not(None),
+        LlmCall.response_text.is_not(None),
+        LlmCall.request_text_enc.is_not(None),
+        LlmCall.response_text_enc.is_not(None),
+    )
+
+
+def clear_task_outbound_bodies(db: Session, task_id, now: datetime) -> int:
+    """联动清理指定任务的外发请求与响应正文（保留统计元数据）。"""
+    result = db.execute(
+        update(LlmCall)
+        .where(LlmCall.task_id == task_id, _outbound_has_body())
+        .values(
+            request_text=None,
+            response_text=None,
+            request_text_enc=None,
+            response_text_enc=None,
+            body_cleared_at=now,
+        )
+    )
+    return int(result.rowcount or 0)
+
+
+def purge_expired_outbound_bodies(db: Session, now: datetime | None = None) -> int:
+    """清理已删任务遗留及超过保留期的外发正文（明文与密文一并清除，仅保留统计元数据）。"""
+    now = now or utcnow()
+    # 1. 任务已被手动删除但 llm_calls 仍关联该 task_id 时，清除其外发正文。
+    db.execute(
+        update(LlmCall)
+        .where(
+            LlmCall.task_id.is_not(None),
+            ~exists().where(Task.id == LlmCall.task_id),
+            _outbound_has_body(),
+        )
+        .values(
+            request_text=None,
+            response_text=None,
+            request_text_enc=None,
+            response_text_enc=None,
+            body_cleared_at=now,
+        )
+    )
+    # 2. 按外发保留期清理到期记录正文。
+    outbound_days = _days(db, "outbound")
+    if not outbound_days:
+        return 0
+    result = db.execute(
+        update(LlmCall)
+        .where(
+            LlmCall.created_at < now - timedelta(days=outbound_days),
+            _outbound_has_body(),
+        )
+        .values(
+            request_text=None,
+            response_text=None,
+            request_text_enc=None,
+            response_text_enc=None,
+            body_cleared_at=now,
+        )
+    )
+    return int(result.rowcount or 0)
+
+
 def run_retention(db: Session, now: datetime | None = None) -> dict:
     """执行分层清理，返回各类处理数量。"""
     now = now or utcnow()
@@ -164,22 +229,21 @@ def run_retention(db: Session, now: datetime | None = None) -> dict:
                     if task.status == "awaiting_confirm":
                         # 原件已删，不能再提交；回到重新审核前的已审核状态，旧结果照常可看。
                         task.status = "active" if task.kind == 'assistant' else "reviewed"
+                    # 原件过期清理时联动清除该任务的外发正文（PRD-A03 / Q04）。
+                    clear_task_outbound_bodies(db, tid, now)
                     db.commit()
                     counts["tasks"] += 1
                     counts["files"] += len(files)
                 else:
                     # 与用户删除共用原件、子表、排队任务和外发文件名清理，系统无操作人。
                     delete_task(db, task, None, None)
+                    clear_task_outbound_bodies(db, tid, now)
+                    db.commit()
                     counts["results" if layer == "result" else "unfinished"] += 1
             except Exception as exc:
                 db.rollback()
                 logger.error("保留期清理失败 task=%s layer=%s 错误=%s", tid, layer, type(exc).__name__)
-    if days["outbound"]:
-        result = db.execute(update(LlmCall).where(
-            LlmCall.created_at < now - timedelta(days=days["outbound"]),
-            or_(LlmCall.request_text.is_not(None), LlmCall.response_text.is_not(None)),
-        ).values(request_text=None, response_text=None))
-        counts["outbound"] = result.rowcount
+    counts["outbound"] = purge_expired_outbound_bodies(db, now=now)
     if days["audit"]:
         result = db.execute(delete(AuditLog).where(AuditLog.created_at < now - timedelta(days=days["audit"])))
         counts["audit"] = result.rowcount

@@ -330,10 +330,15 @@ def _has_storage_mode(db) -> bool:
     return "storage_mode" in {c["name"] for c in inspect(db.connection()).get_columns("task_files", schema="public")}
 
 
+def _has_llm_call_enc(db) -> bool:
+    # 兼容 0086 之前的备份，恢复时尚未执行外发正文加密迁移。
+    return "request_text_enc" in {c["name"] for c in inspect(db.connection()).get_columns("llm_calls", schema="public")}
+
+
 def _after_restore(params: dict, dbname: str, files: int) -> str:
-    """在恢复出的库中清理（Q-118）：删除全部会话，进行中的 job 与备份记录置为失败，写审计。返回迁移版本。"""
+    """在恢复出的库中清理（Q-118）：删除全部会话，进行中的 job 与备份记录置为失败，重跑外发过期策略，写审计。返回迁移版本。"""
     url = make_url(normalize_url(get_settings().database_url)).set(database=dbname)
-    engine = create_engine(url)
+    engine = create_engine(url, hide_parameters=True)
     try:
         with Session(engine) as db:
             revision = db.scalar(text("SELECT version_num FROM alembic_version"))
@@ -347,7 +352,22 @@ def _after_restore(params: dict, dbname: str, files: int) -> str:
                        .values(status="failed", last_error=RESTORED_JOB_ERROR, finished_at=now))
             db.execute(update(BackupRecord).where(BackupRecord.status == "running")
                        .values(status="failed", error_message=BACKUP_INTERRUPTED_MSG, finished_at=now))
-            audit.record(db, "restore_run", detail={"revision": revision, "files": files})
+            outbound_purged = 0
+            if _has_llm_call_enc(db):
+                from app.backup.retention import purge_expired_outbound_bodies
+                from app.llm.gateway import migrate_legacy_outbound_bodies
+                # 恢复后重跑外发正文过期策略，并加密迁移备份中可能残留的旧明文，绝不回退到明文。
+                outbound_purged = purge_expired_outbound_bodies(db, now=now)
+                db.commit()
+                try:
+                    migrate_legacy_outbound_bodies(db)
+                except Exception:
+                    # 无主密钥或加密异常时不回退明文，记录在后续运维核对中。
+                    db.rollback()
+            detail = {"revision": revision, "files": files}
+            if outbound_purged:
+                detail["outbound_purged"] = outbound_purged
+            audit.record(db, "restore_run", detail=detail)
             db.commit()
     finally:
         engine.dispose()

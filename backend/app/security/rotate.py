@@ -261,6 +261,11 @@ def rotate_key(engine, files_dir, old_key, new_key, *, batch_size=500, temp_file
         raise RotationError("临时卷和长期原件卷必须分离")
     originals = _originals(files_dir)
     _rotate_database(engine, old_key, new_key, batch_size)
+    # 若库中仍存在尚未迁移的遗留明文外发正文，直接用新主密钥分批加密并清空旧明文列。
+    from sqlalchemy.orm import Session as _Session
+    from app.llm.gateway import migrate_legacy_outbound_bodies
+    with _Session(engine) as _db:
+        migrate_legacy_outbound_bodies(_db, batch_size=batch_size, key=new_key)
     for path, location in originals:
         try:
             if crypto.is_stream(path):

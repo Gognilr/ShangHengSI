@@ -307,3 +307,48 @@ def test_d01_assistant_original_and_result_layers(alice, db_sessionmaker):
     with db_sessionmaker() as db:
         assert db.get(Task, tid) is None
         assert db.scalar(select(AssistantMessage).where(AssistantMessage.task_id == tid)) is None
+
+
+def test_prd_a03_outbound_encryption_purge_and_task_linkage(alice, db_sessionmaker, ready_task, llm):
+    """验收 2：原件过期联动、外发到期清理、已删任务清理均清除加密与明文正文，清理后本人回执不可读。"""
+    from app.db.models import LlmCall
+    from app.llm import gateway
+    from app.security import crypto
+
+    user, client, headers = alice
+    task = reviewed(db_sessionmaker, user, client, headers, ready_task, llm)
+    run_id = task.latest_run_id
+    # 1. 保留期内密文可解密，裸列为空
+    with db_sessionmaker() as db:
+        call = db.scalar(select(LlmCall).where(LlmCall.run_id == run_id, LlmCall.status == "sent"))
+        assert call is not None and call.request_text is None and call.response_text is None
+        assert call.request_text_enc is not None and call.response_text_enc is not None
+        assert gateway.read_call_request_text(call) is not None
+    assert isinstance(client.get(f"{API_PREFIX}/runs/{run_id}/sent").json(), list)
+
+    # 2. 原件过期清理联动清除该任务外发正文，本人回执不可读
+    _layers(db_sessionmaker, original=30, result=365, outbound=180)
+    _activity(db_sessionmaker, task.id, 31)
+    run(db_sessionmaker)
+    with db_sessionmaker() as db:
+        call = db.scalar(select(LlmCall).where(LlmCall.run_id == run_id, LlmCall.status == "sent"))
+        assert call.request_text_enc is None and call.response_text_enc is None
+        assert call.request_text is None and call.response_text is None and call.body_cleared_at is not None
+    assert client.get(f"{API_PREFIX}/runs/{run_id}/sent").json() == {"available": False}
+
+    # 3. 独立外发到期记录也被清除并计入 outbound 计数
+    with db_sessionmaker() as db:
+        old_call = LlmCall(
+            user_id=user.id, purpose="test", model_name="m", status="sent",
+            request_text_enc=crypto.encrypt_text("OLD_OUTBOUND_BODY"),
+            response_text_enc=crypto.encrypt_text("OLD_OUTBOUND_RESP"),
+            request_chars=17, created_at=utcnow() - timedelta(days=200),
+        )
+        db.add(old_call)
+        db.commit()
+        old_id = old_call.id
+    counts = run(db_sessionmaker)
+    assert counts["outbound"] == 1
+    with db_sessionmaker() as db:
+        row = db.get(LlmCall, old_id)
+        assert row.request_text_enc is None and row.response_text_enc is None and row.body_cleared_at is not None

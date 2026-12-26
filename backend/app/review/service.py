@@ -616,16 +616,21 @@ def review_flow(db: DbSession, run: ReviewRun) -> ReviewFlow:
 
 
 def sent_text(db, run, user, ip):
+    from app.llm import gateway as llm_gateway
+    if run.created_by != user.id:
+        raise NotFoundError("RUN_NOT_FOUND", "审核记录不存在")
     rows = list(db.scalars(select(LlmCall).where(LlmCall.run_id == run.id, LlmCall.task_id == run.task_id,
                            LlmCall.user_id == run.created_by, LlmCall.purpose == 'review', LlmCall.status == 'sent')
                            .order_by(LlmCall.created_at, LlmCall.id)))
-    audit.record(db, 'view_sent', user_id=user.id, target_type='run', target_id=str(run.id), ip=ip)
+    audit.record(db, 'view_sent', user_id=user.id, target_type='run', target_id=str(run.id),
+                 detail={'calls': len(rows)}, ip=ip)
     db.commit()
-    if any(row.request_text is None for row in rows):
+    decoded = [llm_gateway.read_call_request_text(row) for row in rows]
+    if any(raw is None for raw in decoded):
         return {'available': False}
     items = []
-    for seq, row in enumerate(rows, 1):
-        text = '\n'.join(m['content'] for m in json.loads(row.request_text)['messages'] if m['role'] == 'user')
+    for seq, raw in enumerate(decoded, 1):
+        text = '\n'.join(m['content'] for m in json.loads(raw)['messages'] if m['role'] == 'user')
         items.append(dict(seq=seq, chars=len(text), text=text))
     return items
 

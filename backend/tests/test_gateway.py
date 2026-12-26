@@ -106,7 +106,9 @@ def test_send_records_call(gw, db_sessionmaker, make_user, monkeypatch):
         assert r.content == build_content(REVIEW_MESSAGES)
         (row,) = calls(db)
     assert (row.id, row.status, row.purpose, row.model_name, row.user_id) == (r.llm_call_id, "sent", "review", "mock-model", user.id)
-    assert row.tokens_in > 0 and row.tokens_out > 0 and row.duration_ms is not None and row.response_text == r.content
+    assert row.tokens_in > 0 and row.tokens_out > 0 and row.duration_ms is not None
+    assert row.request_text is None and row.response_text is None
+    assert gateway.read_call_response_text(row) == r.content
     # 请求：地址、密钥在请求头、请求体字段与附加参数
     (req,) = requests
     assert str(req.url) == f"{BASE_URL}/chat/completions"
@@ -114,7 +116,8 @@ def test_send_records_call(gw, db_sessionmaker, make_user, monkeypatch):
     body = json.loads(req.content)
     assert body == {"model": "mock-model", "messages": REVIEW_MESSAGES, "temperature": 0.1, "max_tokens": 32000,
                     "response_format": {"type": "json_object"}, "thinking": {"type": "disabled"}}
-    assert json.loads(row.request_text) == body
+    assert json.loads(gateway.read_call_request_text(row)) == body
+    assert row.request_chars == len(gateway.read_call_request_text(row))
     assert_no_secret([row])
 
 
@@ -364,9 +367,41 @@ def test_client_error_not_retried_and_key_masked(gw, db_sessionmaker, monkeypatc
         rows = calls(db)
     assert exc.value.code == "HTTP_ERROR" and str(exc.value) == "模型服务调用失败（HTTP 401）"
     assert len(rows) == 1 and gw == []  # 4xx 不重试
-    assert "***" in rows[0].response_text
+    # PRD-A03：失败记录不留存上游原始回显正文与请求正文，仅保留规范化错误码与脱敏 detail。
+    assert rows[0].request_text is None and rows[0].response_text is None
+    assert rows[0].request_text_enc is None and rows[0].response_text_enc is None
+    assert rows[0].error_code == "HTTP_ERROR" and "***" in (exc.value.detail or "")
     assert_no_secret(rows)
     assert API_KEY not in caplog.text and "ping" not in caplog.text
+
+
+def test_prd_a03_migrate_legacy_outbound_bodies_and_retry(gw, db_sessionmaker):
+    """验收 2：分批加密迁移遗留明文、校验后清空旧列、支持中断重试，错误与拦截记录零正文。"""
+    with db_sessionmaker() as db:
+        rows = [
+            LlmCall(purpose="review", model_name="m", status="sent", request_text="LEGACY_REQ_1", response_text="LEGACY_RESP_1"),
+            LlmCall(purpose="review", model_name="m", status="sent", request_text="LEGACY_REQ_2", response_text="LEGACY_RESP_2"),
+            LlmCall(purpose="review", model_name="m", status="error", request_text="LEGACY_ERR_REQ", response_text="UPSTREAM_ECHO_SECRET",
+                    error_message="模型服务调用失败（HTTP 502）"),
+            LlmCall(purpose="review", model_name="m", status="blocked", request_text="SHOULD_NOT_EXIST", block_reason="PHONE@1"),
+        ]
+        db.add_all(rows)
+        db.commit()
+        # 以 batch_size=2 模拟多批次迁移，并再次幂等重跑
+        first = gateway.migrate_legacy_outbound_bodies(db, batch_size=2)
+        second = gateway.migrate_legacy_outbound_bodies(db, batch_size=2)
+        assert first == {"encrypted": 2, "stripped": 2, "batches": 2}
+        assert second == {"encrypted": 0, "stripped": 0, "batches": 0}
+        migrated = calls(db)
+        assert all(r.request_text is None and r.response_text is None for r in migrated)
+        sent = [r for r in migrated if r.status == "sent"]
+        assert [gateway.read_call_request_text(r) for r in sent] == ["LEGACY_REQ_1", "LEGACY_REQ_2"]
+        assert [gateway.read_call_response_text(r) for r in sent] == ["LEGACY_RESP_1", "LEGACY_RESP_2"]
+        err = next(r for r in migrated if r.status == "error")
+        assert err.request_text_enc is None and err.response_text_enc is None and err.error_code == "HTTP_ERROR"
+        assert err.request_chars == len("LEGACY_ERR_REQ")
+        blk = next(r for r in migrated if r.status == "blocked")
+        assert blk.request_text_enc is None and blk.response_text_enc is None and blk.request_chars == 0
 
 
 def test_bad_response_shape(gw, db_sessionmaker, monkeypatch):

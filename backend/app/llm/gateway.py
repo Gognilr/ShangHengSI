@@ -50,7 +50,114 @@ MESSAGES = {
     "HTTP_ERROR": "模型服务调用失败",
     "TIMEOUT": "模型服务响应超时",
     "BAD_RESPONSE": "模型服务返回的内容无法识别",
+    "REVIEW_NOT_ACTIVE": "审核任务或轮次已失效，未发起本次模型调用",
+    "TASK_NOT_ACTIVE": "任务不存在或不可访问，未发起本次模型调用",
 }
+
+
+def normalize_error_code(error_code: str | None, error_message: str | None = None) -> str | None:
+    """将错误码规范化为受控枚举，兼容存量仅含中文 error_message 的旧记录。"""
+    if error_code and error_code in MESSAGES:
+        return error_code
+    if not error_message:
+        return error_code[:40] if error_code else None
+    msg = error_message.strip()
+    for code, label in MESSAGES.items():
+        if msg.startswith(label):
+            return code
+    return "HTTP_ERROR"
+
+
+def error_summary_for(error_code: str | None, error_message: str | None = None) -> str | None:
+    """返回给常规管理/审计接口的规范化错误摘要，绝不透出自由文本异常或上游回显。"""
+    code = normalize_error_code(error_code, error_message)
+    if not code:
+        return None
+    return MESSAGES.get(code, MESSAGES["HTTP_ERROR"])
+
+
+def read_call_request_text(call: LlmCall, *, key: bytes | None = None) -> str | None:
+    """解密读取外发请求正文；已清理记录恒返回 None，过渡期兼容尚未迁移的旧明文行。"""
+    if call.body_cleared_at is not None:
+        return None
+    if call.request_text_enc is not None:
+        return crypto.decrypt_text(call.request_text_enc, key=key)
+    return call.request_text
+
+
+def read_call_response_text(call: LlmCall, *, key: bytes | None = None) -> str | None:
+    """解密读取外发响应正文；已清理记录恒返回 None，过渡期兼容尚未迁移的旧明文行。"""
+    if call.body_cleared_at is not None:
+        return None
+    if call.response_text_enc is not None:
+        return crypto.decrypt_text(call.response_text_enc, key=key)
+    return call.response_text
+
+
+def migrate_legacy_outbound_bodies(
+    db: Session, *, batch_size: int = 200, key: bytes | None = None
+) -> dict[str, int]:
+    """分批将遗留明文 llm_calls 正文加密并校验后清空旧明文列；支持中断后幂等重试。
+
+    - status='sent'：加密 request_text/response_text，逐条解密校验一致性后再清空明文列。
+    - status in ('blocked', 'error')：不保留正文，补齐 request_chars 与规范化 error_code 后清空明文列。
+    """
+    from sqlalchemy import or_
+
+    if not 1 <= batch_size <= 500:
+        raise ValueError("迁移批次须为 1–500")
+    stats = {"encrypted": 0, "stripped": 0, "batches": 0}
+    while True:
+        rows = list(
+            db.scalars(
+                select(LlmCall)
+                .where(or_(LlmCall.request_text.is_not(None), LlmCall.response_text.is_not(None)))
+                .order_by(LlmCall.id)
+                .limit(batch_size)
+                .with_for_update(skip_locked=True)
+            )
+        )
+        if not rows:
+            break
+        for row in rows:
+            if row.status == "sent":
+                if row.request_text is not None:
+                    plain_req = row.request_text
+                    if row.request_chars == 0:
+                        row.request_chars = len(plain_req)
+                    if row.request_text_enc is None:
+                        enc_req = crypto.encrypt_text(plain_req, key=key)
+                        if crypto.decrypt_text(enc_req, key=key) != plain_req:
+                            raise RuntimeError("外发请求正文加密校验失败")
+                        row.request_text_enc = enc_req
+                    row.request_text = None
+                if row.response_text is not None:
+                    plain_resp = row.response_text
+                    if row.response_text_enc is None:
+                        enc_resp = crypto.encrypt_text(plain_resp, key=key)
+                        if crypto.decrypt_text(enc_resp, key=key) != plain_resp:
+                            raise RuntimeError("外发响应正文加密校验失败")
+                        row.response_text_enc = enc_resp
+                    row.response_text = None
+                stats["encrypted"] += 1
+            else:
+                if row.status == "error":
+                    if row.request_text is not None and row.request_chars == 0:
+                        row.request_chars = len(row.request_text)
+                    row.error_code = normalize_error_code(row.error_code, row.error_message)
+                    row.error_message = error_summary_for(row.error_code, row.error_message)
+                else:
+                    row.request_chars = 0
+                    row.error_code = "BLOCKED"
+                    row.error_message = None
+                row.request_text = None
+                row.response_text = None
+                row.request_text_enc = None
+                row.response_text_enc = None
+                stats["stripped"] += 1
+        db.commit()
+        stats["batches"] += 1
+    return stats
 
 
 @dataclass
@@ -158,9 +265,44 @@ class _Recorder:
         return text.replace(self.api_key, "***")
 
     def write(self, **fields) -> int:
-        for k in ("request_text", "response_text", "error_message"):
-            if k in fields:
-                fields[k] = self._clean(fields[k])
+        status = fields.get("status")
+        raw_req = self._clean(fields.pop("request_text", None))
+        raw_resp = self._clean(fields.pop("response_text", None))
+        raw_err_msg = self._clean(fields.pop("error_message", None))
+        raw_err_code = fields.pop("error_code", None)
+
+        if status == "sent":
+            fields["request_chars"] = len(raw_req) if raw_req else 0
+            fields["request_text"] = None
+            fields["response_text"] = None
+            fields["request_text_enc"] = crypto.encrypt_text(raw_req) if raw_req is not None else None
+            fields["response_text_enc"] = crypto.encrypt_text(raw_resp) if raw_resp is not None else None
+            fields["error_code"] = None
+            fields["error_message"] = None
+        elif status == "error":
+            # 失败记录仅保留请求字数与规范化错误码/短语，不落库请求正文与上游原始回显正文（PRD-A03 / P1-05）。
+            fields["request_chars"] = len(raw_req) if raw_req else 0
+            fields["request_text"] = None
+            fields["response_text"] = None
+            fields["request_text_enc"] = None
+            fields["response_text_enc"] = None
+            code = normalize_error_code(raw_err_code, raw_err_msg)
+            fields["error_code"] = code
+            # 保留受控中文消息（如含 HTTP 状态码或异常类型名，绝不含上游回显正文）
+            if raw_err_msg and code and raw_err_msg.startswith(MESSAGES.get(code, "")):
+                fields["error_message"] = raw_err_msg[:120]
+            else:
+                fields["error_message"] = error_summary_for(code, raw_err_msg)
+        else:
+            # blocked 拦截记录零正文，仅保留 block_reason（类别与位置）。
+            fields["request_chars"] = 0
+            fields["request_text"] = None
+            fields["response_text"] = None
+            fields["request_text_enc"] = None
+            fields["response_text_enc"] = None
+            fields["error_code"] = "BLOCKED"
+            fields["error_message"] = None
+
         with Session(bind=self.bind) as s:
             base = dict(self.base)
             if base.get("purpose") == "assist" and base.get("task_id") is not None:
@@ -386,10 +528,9 @@ def _call_config(
         outcome = _send_once(cfg, url, headers, request_text, on_delta, on_content) if on_content is not None else _send_once(cfg, url, headers, request_text, on_delta)
         duration = int((time.monotonic() - started) * 1000)
         if isinstance(outcome, _Failure):
-            kept = outcome.response_text[:_RESPONSE_KEEP_CHARS] if outcome.response_text else None
             err = outcome.error
-            err.llm_call_id = recorder.write(status="error", request_text=request_text, response_text=kept,
-                                             error_message=str(err), duration_ms=duration)
+            err.llm_call_id = recorder.write(status="error", request_text=request_text, response_text=None,
+                                             error_code=err.code, error_message=str(err), duration_ms=duration)
             logger.error("llm_call %s 失败 purpose=%s 错误=%s 第 %s 次", err.llm_call_id, purpose, err.code,
                          attempt + 1)
             last = err
@@ -699,11 +840,11 @@ def stream_model(db: Session, *, model_id: int, purpose: str, messages: list[dic
     except (ValueError, TypeError):
         use, error = pricing.Usage(), error or GatewayError("BAD_RESPONSE")
     use.thinking = use.thinking or thought
-    # 中途出错的流式调用厂商同样按已用 token 计费，费用照记；统计只计 sent。
+    # 中途出错的流式调用厂商同样按已用 token 计费，费用照记；失败记录不保存正文，统计只计 sent。
     cid = recorder.write(status="error" if error else "sent", request_text=request_text,
-                         response_text=content[:_RESPONSE_KEEP_CHARS] if error else content,
+                         response_text=None if error else content,
                          duration_ms=duration, **_cost_fields(cfg, use),
-                         **({"error_message": str(error)} if error else {}))
+                         **({"error_code": error.code, "error_message": str(error)} if error else {}))
     logger.info("llm_call %s 流式结束 purpose=assist 状态=%s 耗时=%sms", cid, "error" if error else "sent", duration)
     if error:
         error.llm_call_id = cid

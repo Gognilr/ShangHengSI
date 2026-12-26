@@ -47,7 +47,10 @@ def test_stream_sent_usage_and_forced_flags(env, db_sessionmaker, monkeypatch):
         result = gateway.stream_model(db, model_id=1, purpose="assist", messages=[{"role": "user", "content": "普通问题"}],
                                       on_delta=lambda text: seen.append(text))
         row = db.scalar(select(LlmCall))
-        assert (row.purpose, row.status, row.response_text, row.tokens_in, row.tokens_out) == ("assist", "sent", "你好世界", 12, 7)
+        assert (row.purpose, row.status, row.request_text, row.response_text, row.tokens_in, row.tokens_out) == (
+            "assist", "sent", None, None, 12, 7
+        )
+        assert gateway.read_call_response_text(row) == "你好世界"
         assert row.model_id == 1
         assert result.content == "你好世界" and seen == ["你好", "世界"]
     body = json.loads(requests[0].content)
@@ -61,7 +64,8 @@ def test_t49_7_stop_records_received_part(env, db_sessionmaker, monkeypatch):
         result = gateway.stream_model(db, model_id=1, purpose="assist", messages=[{"role": "user", "content": "问题"}],
                                       on_delta=lambda text: False)
         row = db.scalar(select(LlmCall))
-        assert result.content == row.response_text == "第一段" and row.status == "sent"
+        assert result.content == gateway.read_call_response_text(row) == "第一段" and row.status == "sent"
+        assert row.request_text is None and row.response_text is None
     assert len(requests) == 1
 
 
@@ -75,7 +79,7 @@ def test_t49_9_partial_failure_no_retry(env, db_sessionmaker, monkeypatch, error
             gateway.stream_model(db, model_id=1, purpose="assist", messages=[{"role": "user", "content": "问题"}], on_delta=seen.append)
         assert caught.value.code == code
         row = db.scalar(select(LlmCall))
-        assert row.status == "error" and row.response_text == "已生成部分"
+        assert row.status == "error" and row.response_text is None and row.response_text_enc is None and row.error_code == code
     assert seen == ["已生成部分"] and len(requests) == 1
     assert "虚构敏感错误文字" not in caplog.text
 
@@ -158,7 +162,7 @@ def test_total_deadline_closes_blocked_read_and_keeps_partial(env, db_sessionmak
             gateway.stream_model(db, model_id=1, purpose="assist", messages=[{"role": "user", "content": "问题"}], on_delta=lambda text: None)
         assert caught.value.code == "TIMEOUT"
         row = db.scalar(select(LlmCall))
-        assert row.status == "error" and row.response_text == "partial"
+        assert row.status == "error" and row.response_text is None and row.response_text_enc is None and row.error_code == "TIMEOUT"
 
 
 def test_remaining_call_query_counts_assist(env, db_sessionmaker, make_user):
@@ -184,7 +188,7 @@ def test_inter_delta_timeout_keeps_first_delta(env, db_sessionmaker, monkeypatch
             gateway.stream_model(db, model_id=1, purpose="assist", messages=[{"role": "user", "content": "问题"}], on_delta=lambda text: None)
         assert caught.value.code == "TIMEOUT"
         row = db.scalar(select(LlmCall))
-        assert row.status == "error" and row.response_text == "first"
+        assert row.status == "error" and row.response_text is None and row.response_text_enc is None and row.error_code == "TIMEOUT"
 
 
 def test_review_streams_through_call_model(env, db_sessionmaker, monkeypatch):
@@ -195,7 +199,8 @@ def test_review_streams_through_call_model(env, db_sessionmaker, monkeypatch):
         result = scoped_call(db, model_id=1, purpose="review", messages=[{"role": "user", "content": "普通问题"}],
                                     on_delta=seen.append)
         row = db.scalar(select(LlmCall))
-        assert (row.status, row.response_text, row.tokens_in, row.tokens_out) == ("sent", '{"a":1}', 12, 7)
+        assert (row.status, row.request_text, row.response_text, row.tokens_in, row.tokens_out) == ("sent", None, None, 12, 7)
+        assert gateway.read_call_response_text(row) == '{"a":1}'
     assert result.content == '{"a":1}' and seen == [5, 7]
     assert json.loads(requests[0].content)["stream"] is True
     monkeypatch.setattr(gateway, "TRANSPORT", httpx.MockTransport(lambda r: httpx.Response(200, json={

@@ -260,6 +260,45 @@ def test_v39_invoice_lookup_after_rotation_and_index_verification(db_engine, tmp
         rotate.verify_key(db_engine, files, new)
 
 
+def test_prd_a03_llm_call_bodies_rotate_and_clear_legacy_plaintext(db_engine, db_sessionmaker, tmp_path):
+    """验收 2：主密钥轮换重加密 llm_calls 密文并将遗留明文用新密钥加密后清空，绝不回退明文。"""
+    from app.db.models import LlmCall
+    from app.llm import gateway
+    from app.security import rotate
+
+    old, new = crypto.get_master_key(), b"L" * 32
+    files = tmp_path / "llm-rotation"
+    files.mkdir()
+    with db_sessionmaker() as db:
+        c1 = LlmCall(
+            purpose="review", model_name="m", status="sent",
+            request_text_enc=crypto.encrypt_text("ENC_REQ_BODY_A03", key=old),
+            response_text_enc=crypto.encrypt_text("ENC_RESP_BODY_A03", key=old),
+            request_chars=16,
+        )
+        c2 = LlmCall(
+            purpose="review", model_name="m", status="sent",
+            request_text="LEGACY_PLAIN_REQ_A03", response_text="LEGACY_PLAIN_RESP_A03",
+        )
+        db.add_all([c1, c2])
+        db.commit()
+        ids = (c1.id, c2.id)
+
+    rotate.rotate_key(db_engine, files, old, new, batch_size=1)
+    rotate.verify_key(db_engine, files, new)
+
+    with db_sessionmaker() as db:
+        r1, r2 = db.get(LlmCall, ids[0]), db.get(LlmCall, ids[1])
+        assert r1.request_text is None and r1.response_text is None
+        assert r2.request_text is None and r2.response_text is None
+        assert gateway.read_call_request_text(r1, key=new) == "ENC_REQ_BODY_A03"
+        assert gateway.read_call_response_text(r1, key=new) == "ENC_RESP_BODY_A03"
+        assert gateway.read_call_request_text(r2, key=new) == "LEGACY_PLAIN_REQ_A03"
+        assert gateway.read_call_response_text(r2, key=new) == "LEGACY_PLAIN_RESP_A03"
+        with pytest.raises(crypto.DecryptionError):
+            gateway.read_call_request_text(r1, key=old)
+
+
 def test_v39_rotation_atomic_when_identity_keys_exchange(db_engine, tmp_path, monkeypatch):
     from app.security import rotate
     from uuid import UUID

@@ -576,8 +576,14 @@ def test_receipt_and_actual_sent_text(db_sessionmaker, alice, ready_task, llm, m
     # 并发回复的落库顺序可与网络发出顺序不同，逐条按真实记录比对，并核对全部线上请求集合。
     sent_texts = ['\n'.join(m['content'] for m in json.loads(r.content)['messages'] if m['role'] == 'user')
                   for r in requests]
-    recorded_texts = ['\n'.join(m['content'] for m in json.loads(record.request_text)['messages'] if m['role'] == 'user')
-                      for record in records]
+    from app.llm import gateway as llm_gateway
+    with db_sessionmaker() as db:
+        db_calls = list(db.scalars(select(LlmCall).where(LlmCall.run_id == uuid.UUID(rid), LlmCall.status == 'sent')
+                                   .order_by(LlmCall.created_at, LlmCall.id)))
+        assert db_calls and all(c_.request_text is None and c_.request_text_enc is not None for c_ in db_calls)
+        recorded_texts = ['\n'.join(m['content'] for m in json.loads(llm_gateway.read_call_request_text(c_))['messages']
+                                    if m['role'] == 'user')
+                          for c_ in db_calls]
     assert sorted(sent_texts) == sorted(recorded_texts)
     for seq, (item, record) in enumerate(zip(actual, records), 1):
         expected = recorded_texts[seq - 1]
@@ -589,7 +595,9 @@ def test_receipt_and_actual_sent_text(db_sessionmaker, alice, ready_task, llm, m
     assert other.get(f'{API_PREFIX}/runs/{rid}/sent').status_code == 404
     with db_sessionmaker() as db:
         assert db.scalar(select(func.count()).select_from(AuditLog).where(AuditLog.action == 'view_sent')) == 1
-        db.execute(update(LlmCall).where(LlmCall.run_id == uuid.UUID(rid)).values(request_text=None))
+        from app.db.base import utcnow
+        db.execute(update(LlmCall).where(LlmCall.run_id == uuid.UUID(rid)).values(
+            request_text=None, request_text_enc=None, body_cleared_at=utcnow()))
         db.get(ReviewRun, uuid.UUID(rid)).receipt = None
         db.commit()
     assert c.get(f'{API_PREFIX}/runs/{rid}/sent').json() == {'available': False}
