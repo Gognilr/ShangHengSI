@@ -432,3 +432,108 @@ def test_prd_b02_custom_numbering_free_text_and_fallback():
     assert "星辰虚构有限公司" not in legacy_line
     assert "星海项目" not in legacy_line
     assert legacy_line == "[F1-P9] 货款于验收后支付。"
+
+
+def test_prd_b04_regions_nested_table_merged_cell_and_floating_images():
+    """PRD-B04 (P2-02 / W04): 同一虚构串在正文、文本框、页眉页脚和两层表格中分别定位，
+    排除区域图片不归为 body，嵌套表格/合并单元格/浮动图片准确传递 parent_loc 与 floating，正文优先去重。"""
+    from app.redaction import outbound
+
+    marker = "星海虚构定位串-B04"
+    img_inline = lambda rid: (
+        f'<w:r><w:drawing><wp:inline><a:graphic><a:graphicData><pic:pic><pic:blipFill>'
+        f'<a:blip r:embed="{rid}"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>'
+    )
+    img_float = lambda rid: (
+        f'<w:r><w:drawing><wp:anchor><a:graphic><a:graphicData><pic:pic><pic:blipFill>'
+        f'<a:blip r:embed="{rid}"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>'
+    )
+    nested_tbl = (
+        '<w:tbl><w:tr>'
+        f'<w:tc>{P(marker)}{P(runs=img_inline("rIdNest"))}</w:tc>'
+        '</w:tr></w:tbl>'
+    )
+    outer_tbl = (
+        '<w:tbl>'
+        '<w:tr>'
+        f'<w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr>{P(runs=img_float("rIdMerge"))}</w:tc>'
+        '</w:tr>'
+        '<w:tr>'
+        f'<w:tc>{P("外层格")}{nested_tbl}</w:tc>'
+        f'<w:tc>{P("右侧格")}</w:tc>'
+        '</w:tr>'
+        '</w:tbl>'
+    )
+    textbox_run = (
+        f'<w:r><w:drawing><w:txbxContent><w:p><w:r><w:t>{marker}</w:t></w:r>'
+        f'{img_inline("rIdTb")}</w:p></w:txbxContent></w:drawing></w:r>'
+    )
+    body = (
+        P(marker)
+        + P("正文含重复图", runs=R("正文含重复图") + img_inline("rIdShared") + textbox_run)
+        + P("正文再次引用同图", runs=R("正文再次引用同图") + img_inline("rIdShared"))
+        + outer_tbl
+        + '<w:sectPr><w:headerReference w:type="default" r:id="rIdHdr"/>'
+          '<w:footerReference w:type="default" r:id="rIdFtr"/></w:sectPr>'
+    )
+    header_xml = f'<?xml version="1.0" encoding="UTF-8"?><w:hdr {NS_DECL}><w:p><w:r><w:t>{marker}</w:t></w:r>{img_inline("rIdH1")}</w:p></w:hdr>'
+    footer_xml = f'<?xml version="1.0" encoding="UTF-8"?><w:ftr {NS_DECL}><w:p><w:r><w:t>{marker}</w:t></w:r>{img_inline("rIdF1")}</w:p></w:ftr>'
+    hrels = f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdH1" Type="{REL_BASE}image" Target="media/shared.png"/></Relationships>'
+    frels = f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdF1" Type="{REL_BASE}image" Target="media/footer_only.png"/></Relationships>'
+
+    dummy_png = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+    data = make_docx(
+        body,
+        extra={
+            "word/header1.xml": header_xml,
+            "word/_rels/header1.xml.rels": hrels,
+            "word/footer1.xml": footer_xml,
+            "word/_rels/footer1.xml.rels": frels,
+            "word/media/shared.png": dummy_png,
+            "word/media/tb_only.png": dummy_png,
+            "word/media/footer_only.png": dummy_png,
+            "word/media/merge.png": dummy_png,
+            "word/media/nest.png": dummy_png,
+        },
+        rels=[
+            ("rIdHdr", "header", "header1.xml"),
+            ("rIdFtr", "footer", "footer1.xml"),
+            ("rIdShared", "image", "media/shared.png"),
+            ("rIdTb", "image", "media/tb_only.png"),
+            ("rIdMerge", "image", "media/merge.png"),
+            ("rIdNest", "image", "media/nest.png"),
+        ],
+    )
+    parsed = parse_docx(data, 1)
+
+    # 同一虚构串在正文、页眉、页脚、文本框与两层嵌套表格中分别定位
+    hits = {(n.part, n.loc) for n in parsed.nodes if marker in n.text}
+    assert ("body", "F1-P1") in hits
+    assert ("header", "F1-H1") in hits
+    assert ("footer", "F1-FT1") in hits
+    assert ("textbox", "F1-TB1") in hits
+    assert ("body", "F1-T1-R2-C1-T1-R1-C1") in hits
+
+    # 图片区域归属、去重（正文优先，合格正文只出现一次）及浮动/嵌套/合并单元格定位
+    by_target = {im.target: im for im in parsed.images}
+    assert len(parsed.images) == 5
+    # shared.png 同时在页眉和正文出现两次：升级为 body 且只保留 1 条
+    assert by_target["word/media/shared.png"].part == "body"
+    assert by_target["word/media/shared.png"].parent_loc == "F1-P2"
+    # 文本框与页脚图片维持排除区域归属
+    assert by_target["word/media/tb_only.png"].part == "textbox"
+    assert by_target["word/media/tb_only.png"].parent_loc == "F1-TB1"
+    assert by_target["word/media/footer_only.png"].part == "footer"
+    assert by_target["word/media/footer_only.png"].parent_loc == "F1-FT1"
+    # 合并单元格纯图片保留当前单元格 loc 与 floating=True
+    assert by_target["word/media/merge.png"].part == "body"
+    assert by_target["word/media/merge.png"].parent_loc == "F1-T1-R1-C1"
+    assert by_target["word/media/merge.png"].floating is True
+    # 两层嵌套表格内图片保留内层单元格 loc
+    assert by_target["word/media/nest.png"].part == "body"
+    assert by_target["word/media/nest.png"].parent_loc == "F1-T1-R2-C1-T1-R1-C1"
+
+    # 防御性出站检查：非正文位置号（H/FT/TB/CM）不会进入外发文本
+    out = outbound.build([], [(n.loc, n.clause_no, n.text) for n in parsed.nodes])
+    assert "[F1-H1]" not in out and "[F1-FT1]" not in out and "[F1-TB1]" not in out
+    assert "[F1-P1]" in out and "[F1-T1-R2-C1-T1-R1-C1]" in out

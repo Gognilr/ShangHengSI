@@ -43,6 +43,7 @@ def ocr_nodes(
     *,
     grid_tables: list[DocxGridTable] | None = None,
     parent_loc: str | None = None,
+    part: str = "body",
 ) -> tuple[list[ParsedNode], list[float]]:
     """识别一张图片，返回 (节点, 各块与单元格的置信度)。loc 为 {prefix}-B{块} / {prefix}-T{表}-R{行}-C{列}，
     bbox 为原图像素；ord 按块顺序从 1 编号，由调用方重排。图片文件与 DOCX 内嵌图片（V35-C-01）共用。"""
@@ -90,7 +91,7 @@ def ocr_nodes(
             confs.append(conf)
             nodes.append(
                 ParsedNode(
-                    loc=f"{prefix}-B{block_no}", ord=len(nodes) + 1, kind="ocr_block", part="body", text=text,
+                    loc=f"{prefix}-B{block_no}", ord=len(nodes) + 1, kind="ocr_block", part=part, text=text,
                     clause_no=manual_clause_no(text), page=page, bbox=bbox, ocr_conf=conf,
                 )
             )
@@ -107,7 +108,7 @@ def ocr_nodes(
             nodes.append(
                 ParsedNode(
                     loc=f"{table_loc}-R{cell.row}-C{cell.col}", ord=len(nodes) + 1, kind="table_cell",
-                    part="body", text=cell.text, page=page, bbox=cell.bbox, ocr_conf=cell.conf,
+                    part=part, text=cell.text, page=page, bbox=cell.bbox, ocr_conf=cell.conf,
                 )
             )
     return nodes, confs

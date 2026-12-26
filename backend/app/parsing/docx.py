@@ -640,8 +640,11 @@ class _DocxParser:
         self.node_paragraphs: dict[str, list[etree._Element] | None] = {}
         self.missing_images = 0
         self.other_images: set[etree._Element] = set()
-        self.in_body = False  # 只收正文（含正文文本框）中的图片；页眉页脚的徽标等不识别
-        self.placeholders: dict[int, tuple[str, etree._Element | None]] = {}
+        self.in_body = False  # 当前是否在主文档正文块内（修订保留逻辑使用）
+        self.current_part = "body"  # 当前解析区域：body / header / footer / comment / textbox
+        self.current_image_targets: dict[str, str] = {}
+        self.comment_image_targets: dict[str, str] = {}
+        self.placeholders: dict[int, tuple[str | None, str, bool, etree._Element | None, ParsedNode | None]] = {}
         self.pending_before = ""  # 接受修订后没有出节点、拒绝后有文字的内容，并入下一个正文节点（V35-D-02）
 
     # -- 总流程
@@ -676,7 +679,12 @@ class _DocxParser:
                             self.theme_colors[etree.QName(color).localname] = (
                                 color[0].get('lastClr') or color[0].get('val') or '').upper()
         self.numbering = _Numbering(self.pkg.xml(first("numbering")), w, self.styles)
-        comments_root = self.pkg.xml(first("comments"))
+        comments_part = first("comments")
+        comments_root = self.pkg.xml(comments_part)
+        if comments_part:
+            self.comment_image_targets = {
+                rid: target for rid, typ, target in self.pkg.rels(comments_part) if typ.endswith(_IMAGE_REL)
+            }
         if comments_root is not None:
             for c in comments_root.iter(f"{{{ns}}}comment"):
                 cid = c.get(w.id)
@@ -691,14 +699,22 @@ class _DocxParser:
                 story = self.pkg.xml(name)
                 if story is None:
                     continue
+                self.current_part = part
+                self.current_image_targets = {
+                    rid: target for rid, typ, target in self.pkg.rels(name) if typ.endswith(_IMAGE_REL)
+                }
                 items, side = self._flatten(story)
+                last_loc = None
                 for text, rev, hidden, before, visibility in items:
                     n += 1
-                    nodes.append(self._node(f"{self.f}-{prefix}{n}", "paragraph", part, text, rev=rev,
+                    last_loc = f"{self.f}-{prefix}{n}"
+                    nodes.append(self._node(last_loc, "paragraph", part, text, rev=rev,
                                             hidden=hidden, before=before if before != text else None,
                                             visibility=visibility))
-                nodes.extend(self._side_nodes(side, None))
+                nodes.extend(self._side_nodes(side, last_loc))
         self.in_body = True
+        self.current_part = "body"
+        self.current_image_targets = {rid: target for rid, typ, target in rels if typ.endswith(_IMAGE_REL)}
         nodes.extend(self._body(body))
         if self.preserve_whitespace and self.pending_before:
             nodes.append(ParsedNode(f"{self.f}-P{self.p + 1}", 0, "paragraph", "body", "",
@@ -709,8 +725,11 @@ class _DocxParser:
 
         notes = [label for kind, label in (("footnotes", "脚注"), ("endnotes", "尾注"))
                  if self._has_note_text(self.pkg.xml(first(kind)))]
-        nodes, images = self._images(nodes, rels)
+        nodes, images, img_owners = self._images(nodes)
         self._finalize(nodes)
+        for img, owner_node in zip(images, img_owners):
+            if owner_node is not None and owner_node.loc:
+                img.parent_loc = owner_node.loc
         warnings = self._warnings(nodes, bool(notes))
         if self.track:
             return TrackedDocx(nodes=nodes, page_count=None, has_revisions=self.has_revisions,
@@ -727,24 +746,45 @@ class _DocxParser:
         return ParsedFile(nodes=nodes, page_count=None, has_revisions=self.has_revisions,
                           warnings=warnings, images=images, docx_grid=self.grid)
 
-    def _images(self, nodes: list[ParsedNode], rels) -> tuple[list[ParsedNode], list[DocxImage]]:
-        """取出图片占位节点：同一图片文件只列第一次出现；关系缺失或不是图片的仍按嵌入对象提示。"""
-        targets = {rid: target for rid, typ, target in rels if typ.endswith(_IMAGE_REL)}
+    def _images(self, nodes: list[ParsedNode]) -> tuple[list[ParsedNode], list[DocxImage], list[ParsedNode | None]]:
+        """取出图片占位节点并执行“正文优先”的去重（PRD-B04）：
+        - 同媒体路径（小写）若同时出现在正文与非正文区域，优先保留首次正文出现，合格正文只出现一次；
+        - 仅在非正文区域出现的同媒体路径按首次出现保留一条（标记其真实 part，绝不归为 body）；
+        - 关系缺失或压缩包无此文件的记录 missing=True 并计入 missing_images（兼容 WARN_EMBEDDED）。
+        """
         out: list[ParsedNode] = []
         images: list[DocxImage] = []
-        seen: set[str] = set()
+        owners: list[ParsedNode | None] = []
+        seen_idx: dict[str, int] = {}
         for node in nodes:
             if node.kind != "image":
                 out.append(node)
                 continue
-            rid, paragraph = self.placeholders[id(node)]
-            target = targets.get(rid)
+            target, part, floating, paragraph, owner_node = self.placeholders[id(node)]
             if target is None or target.lower() not in self.pkg.members:
                 self.missing_images += 1
-            elif target.lower() not in seen:
-                seen.add(target.lower())
-                images.append(DocxImage(target=target, after=len(out), parent_loc=node.parent_loc, paragraph=paragraph))
-        return out, images
+                images.append(DocxImage(
+                    target="", after=len(out), parent_loc=node.parent_loc,
+                    paragraph=paragraph, part=part, floating=floating, missing=True,
+                ))
+                owners.append(owner_node)
+                continue
+            key = target.lower()
+            entry = DocxImage(
+                target=target, after=len(out), parent_loc=node.parent_loc,
+                paragraph=paragraph, part=part, floating=floating, missing=False,
+            )
+            if key not in seen_idx:
+                seen_idx[key] = len(images)
+                images.append(entry)
+                owners.append(owner_node)
+            else:
+                prev_i = seen_idx[key]
+                # 若此前仅在排除区域见过该图，而本次出现在正文，则升级为正文图（正文优先，且只出现一次）。
+                if images[prev_i].part != "body" and part == "body":
+                    images[prev_i] = entry
+                    owners[prev_i] = owner_node
+        return out, images, owners
 
     def _header_footer_parts(self, body: etree._Element, by_id: dict[str, str]) -> tuple[list[str], list[str]]:
         """按各节 sectPr 中引用的顺序取页眉、页脚部件（去重）。"""
@@ -825,30 +865,45 @@ class _DocxParser:
         return ParsedNode(loc=loc, ord=0, kind=kind, part=part, text=text, clause_no=clause,
                           parent_loc=parent, has_revision=rev, hidden_spans=hidden or None, text_before=before)
 
-    def _side_nodes(self, items: list[tuple], parent: str | None) -> list[ParsedNode]:
-        """文本框和批注节点；loc 在 _finalize 中按最终顺序编号。"""
+    def _side_nodes(self, items: list[tuple], parent: str | None, *, owner_node: ParsedNode | None = None) -> list[ParsedNode]:
+        """文本框、批注和图片占位节点；loc 在 _finalize 中按最终顺序编号。"""
         out = []
         for item in items:
             if item[0] == "img":
-                node = self._node("", "image", "body", "", parent=parent)
-                self.placeholders[id(node)] = item[1:]
+                _, target, part, floating, paragraph = item
+                node = self._node("", "image", part, "", parent=parent)
+                self.placeholders[id(node)] = (target, part, floating, paragraph, owner_node)
                 out.append(node)
                 continue
             if item[0] == "tb":
-                _, text, rev, hidden, before, visibility = item
+                _, text, rev, hidden, before, visibility, tb_side = item
+                tb_node = None
                 if text or before:
-                    out.append(self._node("", "paragraph", "textbox", text, parent=parent, rev=rev,
-                                          hidden=hidden, before=before, visibility=visibility))
+                    tb_node = self._node("", "paragraph", "textbox", text, parent=parent, rev=rev,
+                                         hidden=hidden, before=before, visibility=visibility)
+                    out.append(tb_node)
+                if tb_side:
+                    out.extend(self._side_nodes(tb_side, parent, owner_node=tb_node or owner_node))
                 continue
             cid = item[1]
             if cid in self.emitted_comments or cid not in self.comments:
                 continue
             self.emitted_comments.add(cid)
-            texts, side = self._flatten(self.comments[cid])
+            prev_part = self.current_part
+            prev_targets = self.current_image_targets
+            self.current_part = "comment"
+            self.current_image_targets = self.comment_image_targets
+            try:
+                texts, side = self._flatten(self.comments[cid])
+            finally:
+                self.current_part = prev_part
+                self.current_image_targets = prev_targets
+            cm_node = None
             if texts:
-                out.append(self._node("", "paragraph", "comment", "\n".join(t for t, _, _, _, _ in texts), parent=parent,
-                                      rev=any(r for _, r, _, _, _ in texts)))
-            out.extend(self._side_nodes(side, parent))
+                cm_node = self._node("", "paragraph", "comment", "\n".join(t for t, _, _, _, _ in texts), parent=parent,
+                                     rev=any(r for _, r, _, _, _ in texts))
+                out.append(cm_node)
+            out.extend(self._side_nodes(side, parent, owner_node=cm_node or owner_node))
         return out
 
     # -- 块级遍历
@@ -1100,7 +1155,7 @@ class _DocxParser:
                                   hidden=hidden, visibility=visibility, before=self._before(text, before)))
             if self.track:
                 self.node_paragraphs[loc] = paragraphs
-        out.extend(self._side_nodes(side, loc if text else parent))
+        out.extend(self._side_nodes(side, loc))
         out.extend(nested)
 
     def _flatten(self, container: etree._Element) -> tuple[list[_FlatParagraph], list[tuple]]:
@@ -1333,10 +1388,16 @@ class _DocxParser:
             object_preview = True
         name = etree.QName(el).localname
         rid = next((el.get(a) for a in (*_REL_ID_ATTRS, *_EMBED_ATTRS) if el.get(a)), None)
-        if not object_preview and self.in_body and name in ("blip", "imagedata") and rid:
-            paragraph = next((a for a in el.iterancestors(self.w.p)
-                              if not any(b.tag == self.w.txbxContent for b in a.iterancestors())), None)
-            ctx.side.append(("img", rid, paragraph))
+        if not object_preview and name in ("blip", "imagedata") and rid:
+            target = self.current_image_targets.get(rid)
+            floating = any(isinstance(a.tag, str) and etree.QName(a.tag).localname == "anchor"
+                           for a in el.iterancestors())
+            paragraph = (
+                next((a for a in el.iterancestors(self.w.p)
+                      if not any(b.tag == self.w.txbxContent for b in a.iterancestors())), None)
+                if self.current_part == "body" else None
+            )
+            ctx.side.append(("img", target, self.current_part, floating, paragraph))
         elif not object_preview and name in ("blip", "imagedata"):
             self.other_images.add(el)
         elif not object_preview and name == "OLEObject":
@@ -1345,7 +1406,12 @@ class _DocxParser:
             self._embedded(c, ctx, object_preview=object_preview)
 
     def _textbox(self, txbx: etree._Element, ctx: _Inline) -> None:
-        items, side = self._flatten(txbx)
+        prev_part = self.current_part
+        self.current_part = "textbox"
+        try:
+            items, side = self._flatten(txbx)
+        finally:
+            self.current_part = prev_part
         texts, befores, hidden, visibility = [], [], [], []
         offset = 0
         for text, _, spans, before, marks in items:
@@ -1358,5 +1424,4 @@ class _DocxParser:
                 befores.append(before)
         text, before = "\n".join(texts), "\n".join(befores)
         ctx.side.append(("tb", text, bool(ctx.ins) or any(r for _, r, _, _, _ in items),
-                         hidden, before if before != text else None, visibility if not ctx.ins else []))
-        ctx.side.extend(side)
+                         hidden, before if before != text else None, visibility if not ctx.ins else [], side))

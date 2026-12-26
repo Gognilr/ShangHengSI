@@ -108,3 +108,132 @@ def test_docx_deferred_ord_falls_between_neighbours():
     [(no, nodes, confs)] = list(docx_images.ocr_pending(data, 1, [1]))
     assert no == 1 and nodes and confs
     assert all(ords["F1-P1"] < n.ord < ords["F1-P2"] for n in nodes)
+
+
+def _mixed_b04_docx() -> bytes:
+    """PRD-B04 混合虚构样本：证照图、空白图、超限证照图、损坏图、小印章、文本框图、页眉图（共 7 张）。"""
+    import zipfile
+
+    img_good = IMAGE.read_bytes()
+    buf_blank = io.BytesIO()
+    Image.new("RGB", (600, 450), "white").save(buf_blank, "PNG", compress_level=0)
+    img_blank = buf_blank.getvalue()
+    img_seal = _seal_png()
+    img_corrupt = b"\x89PNG\r\n\x1a\n" + b"\x00" * 10000
+
+    ns = (
+        'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" '
+        'xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"'
+    )
+    draw = lambda rid: (
+        f'<w:r><w:drawing><wp:inline><a:graphic><a:graphicData><pic:pic><pic:blipFill>'
+        f'<a:blip r:embed="{rid}"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>'
+    )
+    body = (
+        f'<w:p><w:r><w:t>一、证照复印件</w:t></w:r>{draw("rId1")}</w:p>'
+        f'<w:p><w:r><w:t>二、空白附件</w:t></w:r>{draw("rId2")}</w:p>'
+        f'<w:p><w:r><w:t>三、超限证照</w:t></w:r>{draw("rId3")}</w:p>'
+        f'<w:p><w:r><w:t>四、损坏图片</w:t></w:r>{draw("rId4")}</w:p>'
+        f'<w:p><w:r><w:t>五、签章印章</w:t></w:r>{draw("rId5")}</w:p>'
+        f'<w:p><w:r><w:t>六、正文附文本框</w:t></w:r>'
+        f'<w:r><w:drawing><w:txbxContent><w:p><w:r><w:t>文本框说明</w:t></w:r>{draw("rId6")}</w:p></w:txbxContent></w:drawing></w:r></w:p>'
+        '<w:sectPr><w:headerReference w:type="default" r:id="rIdHdr"/></w:sectPr>'
+    )
+    header = f'<?xml version="1.0" encoding="UTF-8"?><w:hdr {ns}><w:p><w:r><w:t>页眉标识</w:t></w:r>{draw("rIdH1")}</w:p></w:hdr>'
+    rel_base = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
+    mk_rels = lambda lst: (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        + "".join(f'<Relationship Id="{i}" Type="{rel_base}{t}" Target="{tg}"/>' for i, t, tg in lst)
+        + "</Relationships>"
+    )
+    parts = {
+        "[Content_Types].xml": (
+            '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Default Extension="png" ContentType="image/png"/></Types>'
+        ),
+        "word/document.xml": f'<?xml version="1.0" encoding="UTF-8"?><w:document {ns}><w:body>{body}</w:body></w:document>',
+        "word/_rels/document.xml.rels": mk_rels([
+            ("rId1", "image", "media/cert_ok.png"),
+            ("rId2", "image", "media/blank.png"),
+            ("rId3", "image", "media/cert_over.png"),
+            ("rId4", "image", "media/corrupt.png"),
+            ("rId5", "image", "media/seal.png"),
+            ("rId6", "image", "media/tb_cert.png"),
+            ("rIdHdr", "header", "header1.xml"),
+        ]),
+        "word/header1.xml": header,
+        "word/_rels/header1.xml.rels": mk_rels([("rIdH1", "image", "media/hdr_cert.png")]),
+        "word/media/cert_ok.png": img_good,
+        "word/media/blank.png": img_blank,
+        "word/media/cert_over.png": img_good,
+        "word/media/corrupt.png": img_corrupt,
+        "word/media/seal.png": img_seal,
+        "word/media/tb_cert.png": img_good,
+        "word/media/hdr_cert.png": img_good,
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, content in parts.items():
+            zf.writestr(name, content.encode("utf-8") if isinstance(content, str) else content)
+    return buf.getvalue()
+
+
+def test_prd_b04_mixed_sample_mutually_exclusive_counts_and_bid_parity():
+    """PRD-B04 (P2-02): 混合样本 7 张图的互斥状态之和等于发现数，成功数只含有效文字，
+    排除区域 OCR 文字不进入外发请求，普通审核与标书延后识别口径及签章人工核验提示完全一致。"""
+    from app.parsing.model import ImageOcrStats
+    from app.redaction import outbound
+
+    data = _mixed_b04_docx()
+
+    # 1. 普通审核（当场识别，预算 2：前两张合格正文图 cert_ok + blank 进入 OCR，第 3 张 cert_over 预算耗尽）
+    inline = docx_images.ocr_inline(data, parse_docx(data, 1), 1, budget=2)
+    st = inline.image_ocr_stats
+    assert st is not None and st.is_consistent()
+    assert (st.discovered, st.recognized, st.no_text, st.failed, st.skipped_size, st.budget_exhausted, st.excluded_region, st.pending) == (
+        7, 1, 1, 1, 1, 1, 2, 0
+    )
+    assert st.seal_manual_required is True
+    # 成功数只含有效文字（1 张），不把空白图/损坏图/排除区图算进成功
+    assert docx_images.WARN_DONE.format(count=1) in inline.warnings
+    assert docx_images.WARN_OVER.format(count=1) in inline.warnings
+    assert docx_images.WARN_SEAL_MANUAL in inline.warnings
+    assert any("内嵌图片统计：发现 7 张（有效文字 1、无字 1、识别失败 1、尺寸跳过 1、预算耗尽 1、区域排除 2）" == w for w in inline.warnings)
+    # 排除区域的 OCR 文字未进入正文与外发请求，合格正文证照只出现一次
+    ocr_nodes = [n for n in inline.nodes if "-IM" in n.loc]
+    assert all(n.part == "body" and n.parent_loc == "F1-P1" for n in ocr_nodes)
+    out = outbound.build([], [(n.loc, n.clause_no, n.text) for n in inline.nodes if n.part == "body"])
+    assert out.count("QT-2026-0508") == 1
+
+    # 2. 标书延后识别（同样预算 2）
+    deferred = docx_images.defer(data, parse_docx(data, 1), budget=2)
+    assert deferred.ocr_pending == [1, 2]
+    assert deferred.image_ocr_stats is not None and deferred.image_ocr_stats.is_consistent()
+    assert deferred.image_ocr_stats.pending == 2
+    bid_stats = ImageOcrStats.from_dict(deferred.image_ocr_stats.to_dict())
+    outcomes: dict[int, tuple[str, dict]] = {}
+    for no, _nodes, _confs in docx_images.ocr_pending(data, 1, deferred.ocr_pending, outcomes=outcomes):
+        status, loc_info = outcomes[no]
+        bid_stats.pending = max(0, bid_stats.pending - 1)
+        if status == "recognized":
+            bid_stats.recognized += 1
+        elif status == "failed":
+            bid_stats.failed += 1
+            bid_stats.uncovered_locations.append(loc_info)
+        else:
+            bid_stats.no_text += 1
+            bid_stats.uncovered_locations.append(loc_info)
+    assert bid_stats.is_consistent()
+    assert (
+        bid_stats.discovered, bid_stats.recognized, bid_stats.no_text, bid_stats.failed,
+        bid_stats.skipped_size, bid_stats.budget_exhausted, bid_stats.excluded_region, bid_stats.pending,
+    ) == (
+        st.discovered, st.recognized, st.no_text, st.failed,
+        st.skipped_size, st.budget_exhausted, st.excluded_region, st.pending,
+    )
+    bid_warnings = docx_images.strip_image_warnings(deferred.warnings) + docx_images.build_warnings(bid_stats)
+    assert bid_warnings == inline.warnings

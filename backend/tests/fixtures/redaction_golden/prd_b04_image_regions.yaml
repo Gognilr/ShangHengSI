@@ -1,0 +1,16 @@
+description: PRD-B04 正文内嵌证照图片 OCR 节点脱敏与还原配对样本（全虚构）
+stance: purchase
+loc_prefixed: true
+must_replace:
+  - {text: 星海虚构重工有限公司, category: ORG}
+  - {text: 晨光示例机电有限公司, category: ORG}
+  - {text: 91310115MA1K99887X, category: IDNO}
+  - {text: "486,000.00", category: AMOUNT}
+  - {text: 周示例, category: PERSON}
+  - {text: "13800138009", category: PHONE}
+must_keep:
+  - 报价函
+  - 印章识别不作签章有效性结论
+roundtrip:
+  - model_reply: "[供应商_A]（统一社会信用代码 [证照号_1]）所报 [金额_1] 须由 [我方] 结合原件核验签章，联系人 [人员_1]（[电话_1]）。"
+    expected: "晨光示例机电有限公司（统一社会信用代码 91310115MA1K99887X）所报 486,000.00 须由 星海虚构重工有限公司 结合原件核验签章，联系人 周示例（13800138009）。"

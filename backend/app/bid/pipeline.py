@@ -20,7 +20,7 @@ from app.bid.service import LIMITS, OCR_RECHECK_FAILED, lock_task, originals_exp
 from app.db.base import utcnow
 from app.db.models import BidImage, BidProject, DocNode, Task, TaskClauseVector, TaskFile
 from app.parsing import docx, docx_images, pdf
-from app.parsing.model import ParseError, merge_grid_tables
+from app.parsing.model import ImageOcrStats, ParseError, merge_grid_tables
 from app.security import crypto
 from app.tasks import storage
 
@@ -84,9 +84,12 @@ def _parse_one(db, file, used):
 
 
 def _meta(file, data, parsed, password=None):
-    """文件属性与图片哈希（B-03 比对用）：属性随 meta 加密，图片只写哈希行。"""
+    """文件属性与图片哈希（B-03 比对用）：属性随 meta 加密，图片只写哈希行；DOCX 另存统一互斥图片统计。"""
     props, images = fileprops.collect(file.ext, data, parsed.nodes, password)
-    return {"ocr_pages": parsed.ocr_pages, "ocr_pending": parsed.ocr_pending, "props": props, "images": images}
+    meta = {"ocr_pages": parsed.ocr_pages, "ocr_pending": parsed.ocr_pending, "props": props, "images": images}
+    if parsed.image_ocr_stats is not None:
+        meta["image_ocr_stats"] = parsed.image_ocr_stats.to_dict()
+    return meta
 
 
 def _auto_extract(db, task, tender_parsed):
@@ -266,7 +269,8 @@ def _ocr_file(db, task_id, file_id, pages):
     wrote, last = False, time.monotonic()
     with ocr_slot():
         grid_tables: dict[int, list] = {}
-        found = (docx_images.ocr_pending(data, seq, pages, grid_tables=grid_tables) if is_docx
+        outcomes: dict[int, tuple[str, dict]] = {}
+        found = (docx_images.ocr_pending(data, seq, pages, grid_tables=grid_tables, outcomes=outcomes) if is_docx
                  else pdf.ocr_pages(data, seq, pages, existing, password=password, grid_tables=grid_tables))
         for page_no, nodes, confs in found:
             db.execute(text(f"SELECT pg_advisory_xact_lock({_LOCK})"))
@@ -290,7 +294,31 @@ def _ocr_file(db, task_id, file_id, pages):
             meta["ocr_pages"] = meta.get("ocr_pages", 0) + 1
             done = meta.setdefault("ocr_done", [])
             done.append(page_no)
-            if confs is None:  # 只识别图片区域、图片中没有文字的页
+            if is_docx:
+                status, loc_info = outcomes.pop(
+                    page_no,
+                    ("recognized" if nodes else "no_text", {"part": "body", "parent_loc": None, "status": "no_text", "floating": False}),
+                )
+                raw_stats = meta.get("image_ocr_stats")
+                stats = ImageOcrStats.from_dict(raw_stats) if isinstance(raw_stats, dict) else ImageOcrStats(
+                    discovered=len(done) + len(meta["ocr_pending"]),
+                    pending=len(meta["ocr_pending"]) + 1,
+                )
+                stats.pending = max(0, stats.pending - 1)
+                if status == "recognized":
+                    stats.recognized += 1
+                    if confs and any(c < LOW_OCR_CONF for c in confs):
+                        meta.setdefault("ocr_low", []).append(page_no)
+                elif status == "failed":
+                    stats.failed += 1
+                    stats.uncovered_locations.append(loc_info)
+                    meta.setdefault("ocr_empty", []).append(page_no)
+                else:
+                    stats.no_text += 1
+                    stats.uncovered_locations.append(loc_info)
+                    meta.setdefault("ocr_empty", []).append(page_no)
+                meta["image_ocr_stats"] = stats.to_dict()
+            elif confs is None:  # 只识别图片区域、图片中没有文字的页
                 pass
             elif not confs:
                 meta.setdefault("ocr_empty", []).append(page_no)
@@ -298,11 +326,15 @@ def _ocr_file(db, task_id, file_id, pages):
                 meta.setdefault("ocr_low", []).append(page_no)
             if not meta["ocr_pending"]:
                 shown = "、".join(str(p) for p in sorted(done)[:30]) + (" 等" if len(done) > 30 else "")
-                warnings = [w for w in (file.warnings or []) if "正在后台识别" not in w]
-                if is_docx:  # 内嵌图片多为照片、徽标，没有文字不提示
-                    warnings.append(docx_images.WARN_DONE.format(count=len(done)))
-                    warnings += [docx_images.WARN_LOW] if meta.get("ocr_low") else []
+                if is_docx:
+                    raw_stats = meta.get("image_ocr_stats")
+                    stats = ImageOcrStats.from_dict(raw_stats) if isinstance(raw_stats, dict) else ImageOcrStats(
+                        discovered=len(done), recognized=len(done)
+                    )
+                    warnings = docx_images.strip_image_warnings(file.warnings or [])
+                    warnings.extend(docx_images.build_warnings(stats, low_conf=bool(meta.get("ocr_low"))))
                 else:
+                    warnings = [w for w in (file.warnings or []) if "正在后台识别" not in w]
                     warnings.append(f"第 {shown} 页为扫描页或图文混排，已用 OCR 识别")
                     warnings += [f"第 {p} 页 OCR 识别置信度低，请核对原件" for p in meta.get("ocr_low", [])[:5]]
                     warnings += [f"第 {p} 页未识别到文字" for p in meta.get("ocr_empty", [])]

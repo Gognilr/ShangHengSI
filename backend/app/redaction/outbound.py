@@ -54,8 +54,8 @@ _STANCE_ROLE = {"sales": "卖方", "purchase": "买方"}
 
 
 def docx_story_loc(loc: str) -> bool:
-    """旧版审核记录只有位置号，按 DOCX 页眉、页脚编号识别，不重新外发这些位置的历史问题。"""
-    return re.fullmatch(r"F\d+-(?:H|FT)\d+", loc) is not None
+    """按 DOCX 非正文区域（页眉、页脚、文本框、批注）位置号识别，禁止外发或重新外发这些位置。"""
+    return re.fullmatch(r"F\d+-(?:H|FT|TB|CM)\d+", loc) is not None
 
 
 def escape_document_tags(text: str) -> str:
@@ -128,6 +128,8 @@ def build(parties: list[PartyInfo], nodes: list[tuple[str, str | None, str]],
     if date_shifted:
         lines.append('文中日期已整体平移，间隔、先后与星期不变；判断期限请用日期间的关系，不要以绝对日期判断法律、政策的生效时间。')
     for loc, clause_no, text in nodes:
+        if docx_story_loc(loc):
+            continue
         if loc in summary_at:
             t = summary_at[loc]
             line = f"[{t.loc}] {escape_document_tags(summary_text(t, (table_notes or {}).get(t.loc)))}"

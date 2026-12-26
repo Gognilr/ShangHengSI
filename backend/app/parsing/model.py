@@ -51,11 +51,70 @@ class ParsedNode:
 
 @dataclass
 class DocxImage:
-    """DOCX 正文内嵌图片（V35-C-01）：图片文件、紧跟在第几个节点之后、所在段落或单元格节点、所在段落元素（导出锚定用）。"""
+    """DOCX 内嵌图片（V35-C-01 / PRD-B04）：图片文件、紧跟在第几个节点之后、所在段落或单元格节点、来源区域与所在段落元素。"""
     target: str
     after: int
     parent_loc: str | None = None
     paragraph: object = None
+    part: str = "body"  # body / textbox / header / footer / comment
+    floating: bool = False  # True 表示 wp:anchor 浮动图片，False 表示嵌入式图片
+    missing: bool = False  # True 表示关系缺失或压缩包中无此媒体文件
+
+
+@dataclass
+class ImageOcrStats:
+    """DOCX 内嵌图片互斥统计口径（PRD-B04 / P2-02，普通审核与标书共用）。
+
+    去重与分类优先级：
+      - 去重：同媒体路径（小写）正文优先保留首次出现，避免合格正文图重复计数或被非正文图屏蔽；
+        仅在排除区域出现的同媒体路径按首次出现保留一条；缺失关系的图片各自独立计数。
+      - 分类优先级（互斥，之和等于 discovered）：
+        1. excluded_region（part != 'body'：文本框 / 页眉 / 页脚 / 批注）
+        2. failed（关系或媒体文件缺失、位图损坏、解码/OCR 异常）
+        3. skipped_size（尺寸或文件大小未达证照下限，含印章/签名/小图标或矢量图）
+        4. budget_exhausted（合格正文大图超出任务/项目 OCR 页数预算）
+        5. pending（仅标书延后识别未完成时）
+        6. recognized（OCR 识别出有效非空文字） / no_text（OCR 正常完成但无有效文字）
+    """
+    discovered: int = 0
+    recognized: int = 0
+    no_text: int = 0
+    failed: int = 0
+    skipped_size: int = 0
+    budget_exhausted: int = 0
+    excluded_region: int = 0
+    pending: int = 0
+    uncovered_locations: list[dict] = field(default_factory=list)
+    seal_manual_required: bool = False
+
+    def is_consistent(self) -> bool:
+        return (
+            self.recognized
+            + self.no_text
+            + self.failed
+            + self.skipped_size
+            + self.budget_exhausted
+            + self.excluded_region
+            + self.pending
+        ) == self.discovered
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ImageOcrStats":
+        return cls(
+            discovered=int(data.get("discovered", 0)),
+            recognized=int(data.get("recognized", 0)),
+            no_text=int(data.get("no_text", 0)),
+            failed=int(data.get("failed", 0)),
+            skipped_size=int(data.get("skipped_size", 0)),
+            budget_exhausted=int(data.get("budget_exhausted", 0)),
+            excluded_region=int(data.get("excluded_region", 0)),
+            pending=int(data.get("pending", 0)),
+            uncovered_locations=list(data.get("uncovered_locations") or []),
+            seal_manual_required=bool(data.get("seal_manual_required", False)),
+        )
 
 
 @dataclass
@@ -190,8 +249,9 @@ class ParsedFile:
     warnings: list[str]
     ocr_pages: int = 0  # 本文件实际做了 OCR 的页数（图片记 1）
     ocr_pending: list[int] = field(default_factory=list)  # 延后识别的页码 / DOCX 图片序号（标书投标文件，V34-B-04）
-    images: list[DocxImage] = field(default_factory=list)  # DOCX 正文内嵌图片，未经尺寸筛选（V35-C-01）
+    images: list[DocxImage] = field(default_factory=list)  # DOCX 内嵌图片（含来源区域与去重后信息，V35-C-01 / PRD-B04）
     docx_grid: DocxGrid | None = None
+    image_ocr_stats: ImageOcrStats | None = None
 
 
 # 解析限制与阈值（SPEC 8.5、8.7）

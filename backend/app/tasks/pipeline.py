@@ -47,11 +47,14 @@ def _check_ocr_budget(used: int, need: int, limit: int | None = None) -> None:
 
 
 def _docx_with_images(data: bytes, seq: int, budget: int, say, images: bool) -> ParsedFile:
-    """DOCX 正文内嵌的证照尺寸图片当场 OCR（V35-C-01），每张占 1 页名额，超出名额的只提示。"""
+    """DOCX 内嵌图片统一分类与正文证照图当场 OCR（V35-C-01 / PRD-B04），每张合格图占 1 页名额。"""
     parsed = docx.parse_docx(data, seq)
-    if not images or not docx_images.select(data, parsed):
+    if not images or not parsed.images:
         return parsed
-    total = min(len(docx_images.select(data, parsed)), max(0, budget))
+    picks = docx_images.select(data, parsed)
+    total = min(len(picks), max(0, budget))
+    if total <= 0:
+        return docx_images.ocr_inline(data, parsed, seq, budget)
     with worker.ocr_slot():
         say('ocr', 0, total)
         return docx_images.ocr_inline(data, parsed, seq, budget, on_ocr=lambda done: say('ocr', done, max(total, done)))
