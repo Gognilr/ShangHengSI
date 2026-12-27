@@ -580,6 +580,13 @@ const checked = ref<number[]>([])
 // 后台保存不锁页面；只有加文件重新计算期间锁住
 const locked = computed(() => waiting.value || ocrSaving.value)
 const canvas = ref<InstanceType<typeof ConfirmCanvas>>()
+
+// DOCX 没有固定页码，沿用服务端返回的原文段落、单元格与非正文区域编号。
+function imageLocations(warning: string, seq: number) {
+  if (!warning.startsWith('未覆盖图片位置：')) return []
+  return [...new Set(warning.match(/F\d+-(?:P\d+|H\d+|FT\d+|TB\d+|CM\d+|T\d+-R\d+-C\d+(?:-T\d+-R\d+-C\d+)*)/g))]
+    .filter(loc => loc.startsWith(`F${seq}-`))
+}
 watch(suspects, (rows) => {
   const ids = new Set(rows.map(s => s.id))
   checked.value = checked.value.filter(id => ids.has(id))
@@ -1093,7 +1100,19 @@ defineExpose({ focusConfirm })
               </div>
               <div class="hint">{{ fileMeta(f) }}<template v-if="f.parse_state === 'parsing'"> · 正在读取</template></div>
               <div v-if="f.parse_state === 'failed'" class="warn">读取失败：{{ f.parse_error || '文件无法读取' }}</div>
-              <div v-if="f.warnings.length" class="warn" :title="f.warnings.join('\n')">{{ f.warnings[0] }}<template v-if="f.warnings.length > 1">（共 {{ f.warnings.length }} 条）</template></div>
+              <ul v-if="f.warnings.length" class="warn-list">
+                <li v-for="(warning, idx) in f.warnings" :key="`${f.id}-w-${idx}`" class="warn">
+                  <details v-if="warning.startsWith('未覆盖图片位置：')">
+                    <summary>未覆盖图片位置 · 展开核对原件</summary>
+                    {{ warning }}
+                    <div class="image-locations">
+                      <button v-for="loc in imageLocations(warning, f.seq)" :key="loc" type="button"
+                        @click="canvas?.locate(loc, undefined, undefined, true)">定位 {{ loc }}</button>
+                    </div>
+                  </details>
+                  <template v-else>{{ warning }}</template>
+                </li>
+              </ul>
             </li>
           </ul>
           <template v-if="canEditFiles">
@@ -1194,6 +1213,11 @@ defineExpose({ focusConfirm })
 .badge-mid { display: inline-grid; place-items: center; min-width: 22px; height: 22px; padding: 0 7px; border-radius: var(--si-radius-badge); background: var(--si-warn-soft); color: var(--si-warn-ink); font: var(--si-font-badge); }
 .hint { margin: 0; }
 .warn { margin: 4px 0 0; color: var(--si-warn-ink); font: var(--si-font-caption); }
+.warn-list { margin: 4px 0 0; padding-left: 16px; display: flex; flex-direction: column; gap: 3px; }
+.warn-list .warn { margin: 0; overflow-wrap: anywhere; font: var(--si-font-body); }
+.warn-list summary { cursor: pointer; }
+.image-locations { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.image-locations button { padding: 0; border: 0; background: none; color: var(--si-brand); font: inherit; cursor: pointer; }
 /* 签约方 */
 .party { margin: 0 -8px; padding: 8px; border-radius: var(--si-radius-md); transition: background-color var(--si-d2) var(--si-ease-out); }
 .party + .party { margin-top: 2px; }

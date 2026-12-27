@@ -13,12 +13,12 @@ defineProps<{ tone: 'run' | 'warn' | 'ok' | 'idle'; label: string }>()
 </template>
 
 <style scoped>
-.bid-status { display: inline-flex; align-items: center; gap: 6px; font: var(--si-font-meta); color: var(--si-ink-2); white-space: nowrap; }
+.bid-status { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; font: var(--si-font-meta); color: var(--si-ink-2); overflow-wrap: anywhere; }
 .mark { flex: none; }
 i.mark { width: 6px; height: 6px; border-radius: 50%; background: var(--si-ink-4); }
 .warn i.mark { background: var(--si-warn); }
 .run i.mark { width: 8px; height: 8px; box-sizing: border-box; background: transparent; border: 1.5px solid var(--si-brand); border-right-color: transparent; animation: bid-spin 1s linear infinite; }
 .ok .mark { color: var(--si-ink-2); }
-.warn { color: var(--si-warn-ink); }
+.warn { color: var(--si-warn-ink); font-weight: 600; }
 @keyframes bid-spin { to { transform: rotate(360deg); } }
 </style>
