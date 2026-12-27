@@ -212,7 +212,10 @@ def run_findings(db, task, run):
                                                         TaskFile.original_deleted_at.is_(None))))
     if available != set(ids):
         raise unavailable()
-    proof, rows = local_evidence(db, task, ids)
-    if proof != run.receipt["local_proof_v1"]:
+    if run.local_checks_enc is None:
         raise unavailable()
-    return rows
+    import json
+    try:
+        return json.loads(crypto.decrypt_text(run.local_checks_enc))
+    except (ValueError, crypto.DecryptionError):
+        raise unavailable() from None

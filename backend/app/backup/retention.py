@@ -109,11 +109,13 @@ def _outbound_has_body():
         LlmCall.response_text.is_not(None),
         LlmCall.request_text_enc.is_not(None),
         LlmCall.response_text_enc.is_not(None),
+        LlmCall.restore_enc.is_not(None),
     )
 
 
 def clear_task_outbound_bodies(db: Session, task_id, now: datetime) -> int:
     """联动清理指定任务的外发请求与响应正文（保留统计元数据）。"""
+    db.execute(update(ReviewRun).where(ReviewRun.task_id == task_id).values(local_checks_enc=None))
     result = db.execute(
         update(LlmCall)
         .where(LlmCall.task_id == task_id, _outbound_has_body())
@@ -122,6 +124,7 @@ def clear_task_outbound_bodies(db: Session, task_id, now: datetime) -> int:
             response_text=None,
             request_text_enc=None,
             response_text_enc=None,
+            restore_enc=None,
             body_cleared_at=now,
         )
     )
@@ -144,6 +147,7 @@ def purge_expired_outbound_bodies(db: Session, now: datetime | None = None) -> i
             response_text=None,
             request_text_enc=None,
             response_text_enc=None,
+            restore_enc=None,
             body_cleared_at=now,
         )
     )
@@ -162,6 +166,7 @@ def purge_expired_outbound_bodies(db: Session, now: datetime | None = None) -> i
             response_text=None,
             request_text_enc=None,
             response_text_enc=None,
+            restore_enc=None,
             body_cleared_at=now,
         )
     )

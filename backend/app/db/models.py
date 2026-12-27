@@ -966,6 +966,7 @@ class ReviewRun(Base):
     template_name_snapshot_enc: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
     # 轮次创建时的对照表快照（与 redaction_maps.map_enc 同一密文，V36-R-03）：旧轮次与当时的追问按它还原
     map_enc: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
+    local_checks_enc: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
     outbound_fingerprint: Mapped[Optional[str]] = mapped_column(String(64))
     template_hash: Mapped[Optional[str]] = mapped_column(CHAR(64))
     use_shared_clauses: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
@@ -1032,6 +1033,7 @@ class Finding(Base):
         Uuid, ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False, index=True
     )
     seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    restore_call_id: Mapped[Optional[int]] = mapped_column(BigInteger)
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     category: Mapped[str] = mapped_column(String(12), nullable=False)
     severity: Mapped[str] = mapped_column(String(6), nullable=False)
@@ -1123,6 +1125,7 @@ class ChatMessage(Base):
     task_id: Mapped[uuid.UUID] = _task_fk()
     role: Mapped[str] = mapped_column(String(10), nullable=False)
     content_redacted: Mapped[str] = mapped_column(Text, nullable=False)
+    restore_call_id: Mapped[Optional[int]] = mapped_column(BigInteger)
     tokens_in: Mapped[Optional[int]] = mapped_column(Integer)
     tokens_out: Mapped[Optional[int]] = mapped_column(Integer)
     created_at: Mapped[datetime] = _ts_now()
@@ -1175,6 +1178,7 @@ class LlmCall(Base):
     model_name: Mapped[str] = mapped_column(String(100), nullable=False)
     request_text: Mapped[Optional[str]] = mapped_column(Text)
     response_text: Mapped[Optional[str]] = mapped_column(Text)
+    restore_enc: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
     request_text_enc: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
     response_text_enc: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
     request_chars: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))

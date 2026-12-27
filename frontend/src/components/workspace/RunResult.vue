@@ -21,7 +21,7 @@ import ExportButton from '@/components/result/ExportButton.vue'
 import FindingsRail, { type Zone } from '@/components/result/FindingsRail.vue'
 import ReceiptStrip from '@/components/result/ReceiptStrip.vue'
 import ResultCanvas from '@/components/result/ResultCanvas.vue'
-import { useSessionRead } from '@/composables/useSessionRead'
+import { localFindingsApi, type LocalFinding } from '@/api/localFindings'
 import { useRevisionReceipt } from '@/composables/useRevisionReceipt'
 import RevisionSaveBar from '@/components/result/RevisionSaveBar.vue'
 import RevisionConfirmDialog from '@/components/result/RevisionConfirmDialog.vue'
@@ -64,7 +64,7 @@ function resetView() {
   fSeverity.value = ''; fCategory.value = ''; fHandling.value = ''
 }
 async function loadRun(id: string) {
-  if (runVersion) invalidate() // 显式刷新或切轮次时重新读取，首次挂载复用抽屉已有结果
+  invalidate()
   const version = ++runVersion
   runLoading.value = true; runError.value = ''; annotationNotice.value = ''; run.value = null
   resetView()
@@ -77,7 +77,24 @@ async function loadRun(id: string) {
 }
 
 // ---- 本地校验 ----
-const { read: localLoader, items: localItems, loadKey: localKey, invalidate } = useSessionRead()
+const localItems = ref<LocalFinding[]>([])
+const localKey = ref('0')
+let localRequest: ReturnType<typeof localFindingsApi.run> | undefined
+function invalidate() {
+  localRequest = undefined
+  localItems.value = []
+  localKey.value = String(Number(localKey.value) + 1)
+}
+function localLoader() {
+  const id = props.selectedRun, key = localKey.value
+  if (!id) return Promise.reject(new Error('本轮尚不可读取'))
+  localRequest ??= localFindingsApi.run(id).then(data => {
+    if (key !== localKey.value || id !== props.selectedRun) throw new Error('审核轮次已变化')
+    localItems.value = data.items
+    return data
+  })
+  return localRequest
+}
 
 // ---- 筛选、分区与选中（与审核结果页一致）----
 const fSeverity = ref(''), fCategory = ref(''), fHandling = ref('')

@@ -74,7 +74,9 @@ const reqVersion = computed(() => {
 let localPromise: Promise<{ items: LocalFinding[] }> | null = null
 const localItems = ref<LocalFinding[]>([])
 function localLoader() {
-  localPromise ??= localFindingsApi.list(task.value!.id)
+  if (task.value?.status === "completed_local") localPromise ??= localFindingsApi.list(task.value.id)
+  else if (selectedRun.value) localPromise ??= localFindingsApi.run(selectedRun.value)
+  else return Promise.reject(new Error("本轮尚不可读取"))
   return localPromise
 }
 
@@ -116,7 +118,7 @@ async function load() {
       return
     }
     task.value = t
-    localLoader().then(res => { if (version === loadVersion) localItems.value = res.items }).catch(() => { /* 列表自己显示错误 */ })
+    if (t.status === "completed_local") localLoader().then(res => { if (version === loadVersion) localItems.value = res.items }).catch(() => { /* 列表自己显示错误 */ })
     const list = await runsApi.list(id)
     if (version !== loadVersion) return
     rounds.value = list.items
@@ -133,6 +135,8 @@ async function load() {
 async function selectRun(id: string) {
   const version = ++runVersion
   selectedRun.value = id
+  localPromise = null
+  localItems.value = []
   runLoading.value = true
   runError.value = ''
   annotationNotice.value = ''
@@ -140,7 +144,10 @@ async function selectRun(id: string) {
   resetView()
   try {
     const detail = await runsApi.get(id)
-    if (version === runVersion) run.value = detail
+    if (version === runVersion) {
+      run.value = detail
+      localLoader().then(res => { if (version === runVersion) localItems.value = res.items }).catch(() => { /* 列表自己显示错误 */ })
+    }
   } catch (e) {
     if (version === runVersion) runError.value = loadMessage(e)
   } finally {
@@ -358,7 +365,7 @@ onMounted(() => {
         <div class="rail-col" :style="{ flexBasis: `${railWidth}px` }">
           <FindingsRail v-model:severity="fSeverity" v-model:category="fCategory" v-model:handling="fHandling" v-model:zone="zone"
             :task-id="task.id" :run="run" :run-loading="runLoading" :run-error="runError" :local-only="localOnly" :findings="findings"
-            :no-of="noOf" v-model:carry="carry" :selected-id="selectedId" :ask-enabled="askEnabled" :can-revise-finding="canReviseFinding" :local-loader="localLoader" :fresh="fresh"
+            :no-of="noOf" v-model:carry="carry" :selected-id="selectedId" :ask-enabled="askEnabled" :can-revise-finding="canReviseFinding" :local-key="selectedRun || task.id" :local-loader="localLoader" :fresh="fresh"
             @select="onSelect" @revise="onReviseFinding" @local-select="onLocalSelect" @updated="onUpdated" @ask="ask" @ai-notice="onAiNotice">
             <template #footer>
               <RevisionSaveBar v-if="reviseEnabled && run && auth.can('use.export')" :key="run.id" :book="revisionBook"

@@ -567,7 +567,8 @@ def _launch(db: DbSession, task: Task, user: User, ip: str | None, *, stance: st
         outbound_fingerprint=ready_fingerprint,
     )
     from app.checks.service import local_evidence
-    local_proof, _ = local_evidence(db, task, [uuid.UUID(i) for i in file_ids])
+    local_proof, rows = local_evidence(db, task, [uuid.UUID(i) for i in file_ids])
+    run.local_checks_enc = crypto.encrypt_text(json.dumps(rows, ensure_ascii=False))
     run.receipt = {**run.receipt, "local_proof_v1": local_proof}
     db.add(run)
     if template is not None:
@@ -692,6 +693,8 @@ class _View:
         self.mapping = run_redaction_map(db, run) if run is not None else load_redaction_map(db, task_id)
         self.dates = run_date_pairs(run) if run is not None else load_date_pairs(db, task_id)
         self.use_live_locals = run is None
+        self.run = run
+        self.request_maps = {}
         self.locals = {}
         self.shared_findings = None
         self.can_read_laws = None
@@ -828,6 +831,31 @@ class _View:
             out[loc] = f"{name} {shown}" if name else shown
         return out
 
+    def _finding_evidence(self, f):
+        from app.redaction.engine import _restorable, _date_pairs
+        call_id = f.restore_call_id
+        if call_id is None:
+            return self.mapping, self.dates
+        if call_id not in self.request_maps:
+            # 对增量沿用只接受同任务且沿被复制问题的祖先链提供的调用。
+            run_ids = {f.run_id}
+            previous = f.prev_finding_id
+            seen = set()
+            while previous and previous not in seen:
+                seen.add(previous)
+                ancestor = self.db.get(Finding, previous)
+                if ancestor is None or ancestor.task_id != self.task_id or ancestor.restore_call_id != call_id:
+                    break
+                run_ids.add(ancestor.run_id)
+                previous = ancestor.prev_finding_id
+            call = self.db.scalar(select(LlmCall).where(LlmCall.id == call_id,
+                LlmCall.task_id == self.task_id, LlmCall.run_id.in_(run_ids),
+                LlmCall.user_id == self.run.created_by, LlmCall.purpose == "review",
+                LlmCall.status == "sent", LlmCall.body_cleared_at.is_(None))) if self.run else None
+            values = json.loads(crypto.decrypt_text(call.restore_enc)) if call and call.restore_enc else {}
+            self.request_maps[call_id] = (_restorable(values), _date_pairs(values) if values else {})
+        return self.request_maps[call_id]
+
     def finding(self, f: Finding, locations: dict[str, str]) -> FindingOut:
         if self.shared_findings is None:
             from app.content_drafts import shared_sources
@@ -835,9 +863,14 @@ class _View:
         quote = crypto.decrypt_text(f.quote_snapshot_enc) if f.quote_snapshot_enc is not None else None
         excerpt = crypto.decrypt_text(f.quote_orig_enc) if f.quote_orig_enc is not None else None
         locs = [str(x) for x in (f.locs or [])]
-        checked = {key: self.checked(getattr(f, key), clause=key in ('suggested_text', 'discussed_text'),
-                                     loc=locs[0] if locs else None)
-                   for key in ('title', 'problem', 'impact', 'suggestion', 'suggested_text', 'basis', 'discussed_text')}
+        old_mapping, old_dates = self.mapping, self.dates
+        self.mapping, self.dates = self._finding_evidence(f)
+        try:
+            checked = {key: self.checked(getattr(f, key), clause=key in ('suggested_text', 'discussed_text'),
+                                         loc=locs[0] if locs else None)
+                       for key in ('title', 'problem', 'impact', 'suggestion', 'suggested_text', 'basis', 'discussed_text')}
+        finally:
+            self.mapping, self.dates = old_mapping, old_dates
         marks = {key: list(value.marks) for key, value in checked.items() if value.marks}
         values = {key: value.text if getattr(f, key) is not None else None for key, value in checked.items()}
         if (f.law_verification or {}).get('local_refs') and self.can_read_laws is None:

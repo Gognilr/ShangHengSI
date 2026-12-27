@@ -605,3 +605,25 @@ def test_0086_encrypt_llm_call_bodies_upgrade_backfills_chars():
     finally:
         with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
             admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+def test_0087_review_evidence_upgrade_does_not_invent_historical_snapshots():
+    name = "aireview_test_" + uuid.uuid4().hex[:10]
+    with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE "{name}"')
+    url = _url_for(name)
+    cfg = _alembic(url)
+    try:
+        command.upgrade(cfg, "0086")
+        with psycopg.connect(url, autocommit=True) as db:
+            call_id = db.execute("INSERT INTO llm_calls (purpose, model_name, status, created_at) "
+                                 "VALUES ('review', 'mock', 'sent', now()) RETURNING id").fetchone()[0]
+        command.upgrade(cfg, "0087")
+        with psycopg.connect(url, autocommit=True) as db:
+            assert db.execute("SELECT restore_enc FROM llm_calls WHERE id=%s", (call_id,)).fetchone() == (None,)
+            cols = db.execute("SELECT table_name, column_name FROM information_schema.columns "
+                              "WHERE column_name IN ('restore_call_id','local_checks_enc','restore_enc')").fetchall()
+            assert set(cols) == {("chat_messages","restore_call_id"), ("findings","restore_call_id"), ("review_runs","local_checks_enc"), ("llm_calls","restore_enc")}
+    finally:
+        with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')

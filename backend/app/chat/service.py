@@ -6,6 +6,7 @@
 - chat_messages 只存代号形式；返回给前端时按对照表还原。失败时不写对话。
 - 日志只写任务 id、llm_call id 和状态，不写问题与回复。
 """
+import json
 import logging
 import re
 from dataclasses import dataclass
@@ -21,7 +22,7 @@ from app.llm import gateway, usage
 from app.models_api import select_model
 from app.parsing.model import strip_invisible
 from app.redaction import dates, detect, ner, parties, placeholders, recheck, suspects
-from app.redaction.engine import (_load_full_map, build_outbound, load_redaction_map, load_date_pairs, snapshot_map,
+from app.redaction.engine import (_load_full_map, build_outbound, load_redaction_map,
                                   write_full_map)
 from app.redaction.outbound import docx_story_loc, escape_document_tags
 from app.redaction.restore import check, restore, _LOCATION
@@ -414,9 +415,9 @@ def _redact_and_record(db: Session, task: Task, message: str, decisions: list[di
 # ---------------------------------------------------------------- 消息
 
 
-def _document(db: Session, task: Task, chunk_chars: int = 60000) -> str:
+def _document(db: Session, task: Task, chunk_chars: int = 60000, *, file_ids=None) -> str:
     """最新外发文本（reviewed 状态下脱敏未变，与最新轮次一致）；超过分段长度时在行边界截断（Q-90）。"""
-    parties, body = split_outbound(build_outbound(db, task).text)
+    parties, body = split_outbound(build_outbound(db, task, "review", file_ids=file_ids).text)
     limit = chunk_chars
     note = ""
     if len(body) > limit:
@@ -446,30 +447,22 @@ def _history(db: Session, task: Task) -> list[ChatMessage]:
     # 改我方之前的对话里 [我方] 指另一方，不再作为上下文发给模型（V36-R-03）
     current = load_redaction_map(db, task.id)
     maps = message_maps(db, task, rows, current)
-    return [m for m in rows if maps[m.id].get('[我方]') == current.get('[我方]')]
+    return [m for m in rows if maps[m.id] and all(current.get(k) == v for k, v in maps[m.id].items())]
+
+
+def _message_evidence(db, task, rows):
+    from app.db.models import LlmCall
+    ids = {m.restore_call_id for m in rows if m.restore_call_id is not None}
+    calls = {c.id: c.restore_enc for c in db.scalars(select(LlmCall).where(
+        LlmCall.id.in_(ids), LlmCall.task_id == task.id, LlmCall.user_id == task.owner_id,
+        LlmCall.purpose == "chat", LlmCall.status == "sent", LlmCall.body_cleared_at.is_(None)))}
+    return {m.id: calls.get(m.restore_call_id) for m in rows}
 
 
 def message_maps(db: Session, task: Task, rows, current: dict[str, str]) -> dict[int, dict[str, str]]:
-    """每条追问消息的还原用对照表：发出时最近一轮的快照（追问只在已审核时可用，其间不重算），
-    快照之后新增的追问代号取当前对照表；V3.6 之前的轮次没有快照，用当前对照表（V36-R-03）。"""
-    snaps = list(db.execute(select(ReviewRun.queued_at, ReviewRun.map_enc)
-                            .where(ReviewRun.task_id == task.id, ReviewRun.map_enc.is_not(None))
-                            .order_by(ReviewRun.queued_at)))
-    built: dict[bytes, dict[str, str]] = {}
-    out = {}
-    for m in rows:
-        blob = None
-        for queued_at, enc in snaps:
-            if queued_at > m.created_at:
-                break
-            blob = enc
-        if blob is None:
-            out[m.id] = current
-        else:
-            if blob not in built:
-                built[blob] = snapshot_map(blob, current)
-            out[m.id] = built[blob]
-    return out
+    from app.redaction.engine import _restorable
+    return {mid: _restorable(json.loads(crypto.decrypt_text(blob))) if blob else {}
+            for mid, blob in _message_evidence(db, task, rows).items()}
 
 
 def build_messages(db: Session, task: Task, run: ReviewRun, question: str, chunk_chars: int = 60000) -> list[dict]:
@@ -477,13 +470,21 @@ def build_messages(db: Session, task: Task, run: ReviewRun, question: str, chunk
     _version, system = chat_system_prompt()
     from app.checks.service import local_summary
     from app.checks.ratios import section
-    summary = local_summary(db, task)
+    if not run.file_ids:
+        raise AppError(409, "RUN_SCOPE_UNAVAILABLE", "本轮材料依据缺失，请重新审核")
+    import uuid
+    file_ids = [uuid.UUID(fid) for fid in run.file_ids]
+    selected = list(db.scalars(select(TaskFile).where(TaskFile.task_id == task.id,
+                         TaskFile.id.in_(file_ids), TaskFile.original_deleted_at.is_(None))))
+    if {f.id for f in selected} != set(file_ids):
+        raise AppError(409, "RUN_SCOPE_UNAVAILABLE", "本轮材料已失效，请重新审核")
+    summary = local_summary(db, task, file_ids=file_ids)
     local = ('\n【本地校验摘要】\n' + escape_document_tags(summary)) if summary else ''
-    ratios = section(db, task)
+    ratios = section(db, task, {f.seq for f in selected})
     if ratios:
         local += '\n' + ratios
     messages = [{"role": "system", "content": system},
-                {"role": "user", "content": _document(db, task, chunk_chars) + local + "\n" + _findings_summary(db, run)}]
+                {"role": "user", "content": _document(db, task, chunk_chars, file_ids=run.file_ids) + local + "\n" + _findings_summary(db, run)}]
     messages += [{"role": m.role, "content": m.content_redacted} for m in _history(db, task)]
     messages.append({"role": "user", "content": question})
     return messages
@@ -516,13 +517,13 @@ def list_messages(db: Session, task: Task) -> dict:
     mapping = load_redaction_map(db, task.id)
     rows = list(db.scalars(select(ChatMessage).where(ChatMessage.task_id == task.id).order_by(ChatMessage.id)))
     locations = _locations(db, task, rows)
-    from app.calc import code_context
-    text = '\n'.join(m.content_redacted for m in rows if m.role == 'assistant')
-    calc_context = code_context(db, task, text, mapping) if '【算式】' in text else {}
     maps = message_maps(db, task, rows, mapping)
-    dates_ = load_date_pairs(db, task.id)
+    from app.redaction.engine import _date_pairs
+    evidence = _message_evidence(db, task, rows)
     return {"available": reason is None, "reason": reason,
-            "items": [message_out(m, maps[m.id], locations=locations, dates=dates_, calc_context=calc_context) for m in rows]}
+            "items": [message_out(m, maps[m.id], locations=locations,
+                                  dates=_date_pairs(json.loads(crypto.decrypt_text(evidence[m.id]))) if evidence[m.id] else {},
+                                  calc_context={}) for m in rows]}
 
 
 def preview(db: Session, task: Task, message: str) -> dict:
@@ -558,18 +559,21 @@ def send(db: Session, task: Task, user: User, message: str, decisions: list[dict
         if exc.code == 'BLOCKED' and exc.reasons:
             text = '本次请求被发送前复检拦截：' + gateway.describe_reasons(exc.reasons)
         raise AppError(status, code, text) from None
-    asked = ChatMessage(task_id=task.id, role="user", content_redacted=question)
+    asked = ChatMessage(task_id=task.id, role="user", content_redacted=question, restore_call_id=result.llm_call_id)
     db.add(asked)
     db.flush()
     answer = ChatMessage(task_id=task.id, role="assistant", content_redacted=result.content,
-                         tokens_in=result.tokens_in, tokens_out=result.tokens_out)
+                         tokens_in=result.tokens_in, tokens_out=result.tokens_out, restore_call_id=result.llm_call_id)
     db.add(answer)
     task.last_activity_at = utcnow()
     db.commit()
     logger.info("task %s 追问已回复 llm_call=%s", task.id, result.llm_call_id)
-    mapping = load_redaction_map(db, task.id)
+    mapping = message_maps(db, task, [answer], {})[answer.id]
     from app.calc import code_context
     calc_context = code_context(db, task, answer.content_redacted, mapping) if '【算式】' in answer.content_redacted else {}
-    return {"user": message_out(asked, mapping, dates=load_date_pairs(db, task.id)),
-            "assistant": message_out(answer, mapping, locations=_locations(db, task, [answer]), dates=load_date_pairs(db, task.id),
+    from app.redaction.engine import _date_pairs
+    blob = _message_evidence(db, task, [answer])[answer.id]
+    dates = _date_pairs(json.loads(crypto.decrypt_text(blob))) if blob else {}
+    return {"user": message_out(asked, mapping, dates=dates),
+            "assistant": message_out(answer, mapping, locations=_locations(db, task, [answer]), dates=dates,
                                      calc_context=calc_context)}

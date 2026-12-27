@@ -12,5 +12,6 @@ export interface LocalFinding {
 }
 
 export const localFindingsApi = {
+  run: (runId: string) => http.get<{ items: LocalFinding[] }>(`/runs/${runId}/local-findings`),
   list: (taskId: string) => http.get<{ items: LocalFinding[] }>(`/tasks/${taskId}/local-findings`),
 }

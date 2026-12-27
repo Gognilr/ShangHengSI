@@ -109,6 +109,7 @@ class FindingView:
     law_unverified: bool = False
     source: str = 'model'
     law_verification: dict | None = None
+    restore_call_id: int | None = None
     ref_bindings: dict[str, int | None] = field(default_factory=dict, repr=False)  # 仅当前包，不落库
 
 
@@ -638,6 +639,8 @@ def review_once(db: Session, ctx: ReviewContext, *, run: ReviewRun, user_id: uui
             messages = messages + [{"role": "assistant", "content": result.content},
                                    {"role": "user", "content": retry_message(exc)}]
             continue
+        for finding in review.findings:
+            finding.restore_call_id = result.llm_call_id
         review.tokens_in, review.tokens_out, review.llm_call_ids = tokens_in, tokens_out, call_ids
         return review
     raise AssertionError("unreachable")

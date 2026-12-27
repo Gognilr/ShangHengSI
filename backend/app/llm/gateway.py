@@ -524,6 +524,10 @@ def _call_config(
             _admit_review_dispatch(db, run_id=run_id, task_id=task_id, user_id=user_id, model_id=cfg.id)
         if attempt == 0 and on_admitted is not None:
             on_admitted()
+        restore_enc = None
+        if purpose in ("review", "chat") and task_id is not None:
+            from app.redaction.engine import map_snapshot
+            restore_enc = map_snapshot(db, task_id, "\n".join(m["content"] for m in messages if m["role"] == "user"))
         started = time.monotonic()
         outcome = _send_once(cfg, url, headers, request_text, on_delta, on_content) if on_content is not None else _send_once(cfg, url, headers, request_text, on_delta)
         duration = int((time.monotonic() - started) * 1000)
@@ -539,7 +543,7 @@ def _call_config(
             continue
         content, use = outcome
         call_id = recorder.write(status="sent", request_text=request_text, response_text=content,
-                                 duration_ms=duration, **_cost_fields(cfg, use))
+                                 duration_ms=duration, restore_enc=restore_enc, **_cost_fields(cfg, use))
         logger.info("llm_call %s 已发送 purpose=%s 耗时=%sms", call_id, purpose, duration)
         return ModelResult(content, cfg.name, use.tokens_in, use.tokens_out, duration, call_id)
     assert last is not None

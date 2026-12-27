@@ -148,6 +148,15 @@ def _save(db: Session, run_id: uuid.UUID, ctx: ReviewContext, review: ValidatedR
         db.rollback()
         return
     db.execute(delete(Finding).where(Finding.run_id == run_id, Finding.seq < 0))
+    if ctx.delta is None and review.llm_call_ids:
+        import json
+        calls = list(db.scalars(select(LlmCall).where(LlmCall.run_id == run_id,
+                    LlmCall.id.in_(review.llm_call_ids), LlmCall.status == "sent",
+                    LlmCall.body_cleared_at.is_(None))))
+        values = [json.loads(crypto.decrypt_text(c.restore_enc)) if c.restore_enc else {} for c in calls]
+        if len(calls) == len(set(review.llm_call_ids)) and values:
+            common = {k: v for k, v in values[0].items() if all(other.get(k) == v for other in values)}
+            run.map_enc = crypto.encrypt_text(json.dumps(common, ensure_ascii=False))
     if ctx.delta is not None:
         _save_delta(db, run, task, ctx, review, chunk_count, failed)
         return
@@ -158,7 +167,7 @@ def _save(db: Session, run_id: uuid.UUID, ctx: ReviewContext, review: ValidatedR
     review.findings = _ordered(db, task.id, review.findings)
     for seq, f in enumerate(review.findings, start=1):
         db.add(Finding(
-            run_id=run.id, task_id=task.id, seq=seq, title=f.title, category=f.category, severity=f.severity,
+            run_id=run.id, task_id=task.id, seq=seq, restore_call_id=f.restore_call_id, title=f.title, category=f.category, severity=f.severity,
             req_ids=f.req_ids, locs=f.locs, missing=f.missing, cite_status=f.cite_status, quote_model=f.quote_model,
             quote_snapshot_enc=crypto.encrypt_text(f.quote_snapshot) if f.quote_snapshot is not None else None,
             quote_orig_enc=crypto.encrypt_text(f.quote_original) if f.quote_original is not None else None,
@@ -196,7 +205,7 @@ def _save(db: Session, run_id: uuid.UUID, ctx: ReviewContext, review: ValidatedR
     logger.info("run %s 结束 状态=%s 问题=%s 高风险=%s", run_id, run.status, len(review.findings), high)
 
 
-_CARRIED = ("title", "category", "severity", "req_ids", "missing", "cite_status", "quote_model", "quote_snapshot_enc",
+_CARRIED = ("restore_call_id", "title", "category", "severity", "req_ids", "missing", "cite_status", "quote_model", "quote_snapshot_enc",
             "quote_orig_enc", "problem", "impact", "suggestion", "suggested_text", "basis", "law_refs", "law_unverified", "law_verification",
             "source", "handling_status", "discussed_text", "discussed_message_id", "discussed_at", "use_discussed",
             "handling_note_enc")
@@ -241,7 +250,7 @@ def _save_delta(db: Session, run: ReviewRun, task: Task, ctx: ReviewContext, rev
                 same.severity = f.severity
             continue
         rows.append(Finding(
-            run_id=run.id, task_id=task.id, seq=0, title=f.title, category=f.category, severity=f.severity,
+            run_id=run.id, task_id=task.id, seq=0, restore_call_id=f.restore_call_id, title=f.title, category=f.category, severity=f.severity,
             req_ids=f.req_ids, locs=f.locs, missing=f.missing, cite_status=f.cite_status, quote_model=f.quote_model,
             quote_snapshot_enc=crypto.encrypt_text(f.quote_snapshot) if f.quote_snapshot is not None else None,
             quote_orig_enc=crypto.encrypt_text(f.quote_original) if f.quote_original is not None else None,
