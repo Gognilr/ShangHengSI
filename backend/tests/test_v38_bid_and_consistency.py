@@ -407,3 +407,31 @@ def test_consistency_spanned_merged_total_and_run_table_checks_on_scanned_invoic
         findings = list(db.scalars(select(LocalFinding).where(LocalFinding.task_id == task.id)))
         # 虚构扫描报价表金额计算正确，不应出现高危误报
         assert not any(f.check_code in ("L-01", "L-02") and f.severity == "high" for f in findings)
+
+
+def test_d04_union_preserves_all_sources_without_positional_or_total_fallback():
+    from app.bid.compliance import BidNode
+    from app.bid.pricing import analyze
+
+    def parts(seq, numbers):
+        lines = [["编码", "品名", "规格", "单位", "标段", "数量", "含税单价(CNY)", "合价"]]
+        for i in numbers:
+            # 共同尾部含同名异规格、同名异单位、缺价、标段差异及合法同价异品。
+            lines.append([f"K{i:03}", "虚构设备", "X.1" if seq == 1 or i != 8 else "X1",
+                          "件" if seq == 1 or i != 9 else "套", "甲段" if seq == 1 or i != 10 else "乙段",
+                          "2", "" if seq == 2 and i == 11 else "12.00", "24.00"])
+        return [BidNode(f"F{seq}-T1-R{r}-C{c}", v, seq, None)
+                for r, row in enumerate(lines, 1) for c, v in enumerate(row, 1)]
+
+    sources = {"a": parts(1, range(1, 302)), "b": parts(2, reversed(range(1, 303)))}
+    first = analyze(["a", "b"], sources, None, None)[0]
+    second = analyze(["b", "a"], sources, None, None)[0]
+    rows = first["items"]
+    assert rows == second["items"]
+    assert first["coverage"] == {"total": 305, "available": 305, "incomparable": 8, "remaining": 0}
+    assert first["pairs"][0]["aligned"] == 297
+    missing = next(r for r in rows if "K011" in r["basis"])
+    assert missing["prices"]["b"] is None and "单价" in missing["reason"]
+    exclusive = next(r for r in rows if "K302" in r["basis"])
+    assert set(exclusive["sources"]) == {"b"} and exclusive["sources"]["b"].startswith("F2-")
+    assert sum("K008" in r["basis"] for r in rows) == 2

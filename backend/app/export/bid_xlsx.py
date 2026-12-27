@@ -71,14 +71,23 @@ def build_pricing_xlsx(db, task, user):
     for i, width in enumerate((30, 24, 18, 16, 25, 28, 38, 42), 1):
         ws.column_dimensions[get_column_letter(i)].width = width
     detail = book.create_sheet("分项报价对齐表")
-    _write(detail, ("分项", "口径", *(data.name(b) for b in ids)))
-    for r in (pricing.get("items") or [])[:300]:
-        _write(detail, (r["name"], "固定价分项" if r["fixed"] else "", *(r["prices"].get(b) for b in ids)))
-    if len(pricing.get("items") or []) > 300:
-        _write(detail, ("仅列前 300 条原对齐分项。",))
-    _write(detail, ("报价分项比值", "投标人 A", "投标人 B", "对齐数", "平均比值", "变异系数"))
-    for pair in pricing.get("pairs", []):
-        _write(detail, ("分项比值", data.name(pair["a"]), data.name(pair["b"]), pair["aligned"], pair.get("mean_ratio"), pair.get("cv")))
+    coverage = pricing.get("coverage")
+    # 旧轮次从未记录完整分母和对齐证据；不能将旧首家前 300 项当作全量。
+    if coverage is None:
+        _write(detail, ("旧版记录没有逐行口径与覆盖凭据；请重新执行报价检查后导出。",))
+    else:
+        _write(detail, ("分项", "口径", *(data.name(b) for b in ids), "核对说明",
+                        *(f"{data.name(b)}来源" for b in ids)))
+        for r in pricing["items"]:
+            _write(detail, (r["name"], r["basis"], *(r["prices"].get(b) for b in ids),
+                            r["reason"] or ("固定价分项" if r["fixed"] else "同口径可比"),
+                            *(r["sources"].get(b) for b in ids)))
+        _write(detail, ("已识别分项", coverage["total"], "已列", coverage["available"], "不可比",
+                        coverage["incomparable"], "未列", coverage["remaining"]))
+        _write(detail, ("报价分项比值", "投标人 A", "投标人 B", "同口径有效单价数", "平均比值", "变异系数", "规律样本数（剔除固定价）"))
+        for pair in pricing.get("pairs", []):
+            _write(detail, ("分项比值", data.name(pair["a"]), data.name(pair["b"]), pair["aligned"],
+                            pair.get("mean_ratio"), pair.get("cv"), pair.get("n")))
     detail.freeze_panes = "C2"
     for i in range(1, detail.max_column + 1):
         detail.column_dimensions[get_column_letter(i)].width = 31 if i == 1 else 24
