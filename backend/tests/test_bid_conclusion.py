@@ -16,6 +16,7 @@ def test_severe_hint_cases_and_dismissed():
             item("author", "clue", "props", "strong", "bc", ["作者 / 最后保存者"]),
             item("software", "clue", "props", "weak", "de", ["生成软件相同"]),
             item("price", "issue", "multi_total", "hint", "d", ["不同范围报价"]),
+            item("response", "issue", "model_response", "veto", "e", ["明确反向证据"]) | {"requirement_id": "r2", "source": "model"},
             item("cert", "issue", "cert_expired", "general", "d", ["证书有效期"]),
         ],
         "requirements": [

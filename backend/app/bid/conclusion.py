@@ -6,7 +6,7 @@
 import re
 from collections import defaultdict
 
-from app.bid.certificates import verified_item
+from app.bid.certificates import is_certificate_requirement, verified_item
 from app.bid.compliance import TERM_LABELS
 
 KEY_CLAUSES = {"veto", "substantive"}  # ★ 与否决条款
@@ -269,7 +269,8 @@ def build(view, bidders, *, local_only=False, model_state=None, dismissed=(), ba
         if verdict == "no":
             title = f"未响应“{term}”（条款 {req['seq']}）"
             # 模型判断：引文核实且没有“响应待核实”的证据缺口才算严重
-            sure = cell["source"] == "local" or (cell["cite"] != "unverified" and (item is None or item["level"] == "veto"))
+            sure = cell["source"] == "local" or (not is_certificate_requirement(req["text"])
+                    and cell["cite"] != "unverified" and item is not None and item["level"] == "veto")
             level = "severe" if key_clause and sure else "hint"
             if not sure:
                 title += "，引文待核实"
