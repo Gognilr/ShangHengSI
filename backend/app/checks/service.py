@@ -52,7 +52,7 @@ def load_inputs(db, task_id: uuid.UUID, *, file_ids=None) -> tuple[list[CheckNod
     files = list(db.scalars(query.order_by(TaskFile.seq)))
     seqs = {f.id: f.seq for f in files}
     rows = db.scalars(select(DocNode).join(TaskFile, TaskFile.id == DocNode.file_id)
-                      .where(DocNode.task_id == task_id, DocNode.file_id.in_(seqs), DocNode.part == "body").order_by(TaskFile.seq, DocNode.ord))
+                      .where(DocNode.task_id == task_id, DocNode.file_id.in_(list(seqs)), DocNode.part == "body").order_by(TaskFile.seq, DocNode.ord))
     nodes = [CheckNode(n.loc, crypto.decrypt_text(n.text_enc) if n.text_enc else "", seqs[n.file_id], n.clause_no,
                        n.hidden_spans, crypto.decrypt_text(n.formula_enc) if n.formula_enc else None,
                        n.sheet, n.cell_ref, n.ocr_conf, n.bbox) for n in rows]
@@ -160,10 +160,10 @@ def list_findings(db, task, *, file_ids=None) -> list[dict]:
     files = {f.id: f for f in db.scalars(file_query)}
     # 位置只取未加密元数据；报告在原文清理后仍可复用。
     nodes = {r.loc: r for r in db.execute(select(DocNode.loc, DocNode.sheet, DocNode.cell_ref, DocNode.clause_no)
-                                         .where(DocNode.task_id == task.id, DocNode.file_id.in_(files)))}
+                                         .where(DocNode.task_id == task.id, DocNode.file_id.in_(list(files))))}
     query = select(LocalFinding).where(LocalFinding.task_id == task.id)
     if file_ids is not None:
-        query = query.where(LocalFinding.file_id.in_(files))
+        query = query.where(LocalFinding.file_id.in_(list(files)))
     rows = list(db.scalars(query.order_by(LocalFinding.id)))
     if file_ids is not None:
         rows = [r for r in rows if r.locs and set(r.locs) <= nodes.keys()]

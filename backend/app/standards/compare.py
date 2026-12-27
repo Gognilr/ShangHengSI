@@ -42,10 +42,12 @@ def start(db,ctx,run,nodes):
     shared = template_clauses(db, run)
     if not standards and not shared:
         db.commit();return
-    stored=db.scalars(select(TaskClauseVector).where(TaskClauseVector.task_id==ctx.task.id)).all()
+    query = select(TaskClauseVector).where(TaskClauseVector.task_id == ctx.task.id)
+    if ctx.file_seqs is not None:
+        query = query.where(TaskClauseVector.file_seq.in_(ctx.file_seqs))
+    stored = [r for r in db.scalars(query) if r.first_loc in nodes and r.locs and set(r.locs) <= nodes.keys()]
     if stored:
-        source=[dict(loc=r.first_loc,locs=r.locs,vector=r.embedding,title=_title(nodes,r.first_loc)) for r in stored
-                if r.first_loc in nodes and r.locs and set(r.locs) <= nodes.keys()]
+        source=[dict(loc=r.first_loc,locs=r.locs,vector=r.embedding,title=_title(nodes,r.first_loc)) for r in stored]
     else:
         kinds=dict(db.execute(select(DocNode.loc,DocNode.kind).where(DocNode.task_id==ctx.task.id)).all())
         parsed=first_level([SimpleNamespace(loc=n.loc,kind=kinds.get(n.loc,'paragraph'),part='body',clause_no=n.clause_no,text=n.text) for n in nodes.values()])

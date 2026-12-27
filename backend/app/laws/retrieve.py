@@ -64,9 +64,12 @@ def prepare(db,ctx,chunk,nodes):
     if ctx.task.policy!='ai' or not get_setting(db,'laws.refs_enabled'):
         return
     locs=set(nodes) if chunk is None else set(chunk.locs)
-    stored=db.scalars(select(TaskClauseVector).where(TaskClauseVector.task_id==ctx.task.id,
-                                                    TaskClauseVector.model==engine.model_id())).all()
-    vectors=[r.embedding for r in stored if r.locs and set(r.locs) <= nodes.keys() and set(r.locs)&locs]
+    query = select(TaskClauseVector).where(TaskClauseVector.task_id == ctx.task.id,
+                                           TaskClauseVector.model == engine.model_id())
+    if ctx.file_seqs is not None:
+        query = query.where(TaskClauseVector.file_seq.in_(ctx.file_seqs))
+    stored = [r for r in db.scalars(query) if r.locs and set(r.locs) <= nodes.keys()]
+    vectors = [r.embedding for r in stored if set(r.locs) & locs]
     if not stored:
         kinds=dict(db.execute(select(DocNode.loc,DocNode.kind).where(DocNode.task_id==ctx.task.id)).all())
         values=[SimpleNamespace(loc=n.loc,part='body',kind=kinds.get(n.loc,'paragraph'),clause_no=n.clause_no,text=n.text)

@@ -73,6 +73,8 @@ class ReviewContext:
     template_candidates: list[dict] = field(default_factory=list)
     template_section: str = ''
     template_stats: dict = field(default_factory=lambda: dict(total=0,sent=0,blocked=False))
+    material_manifest: tuple = ()
+    frozen_system: tuple[str, str] | None = None
     file_ids: tuple | None = None
     file_seqs: frozenset | None = None
     delta: object = None  # 增量复审计划（app.review.delta.DeltaPlan）；全文审核为 None
@@ -205,7 +207,9 @@ def build_user_message(ctx: ReviewContext, chunk: Chunk | None = None, *,
 
 
 def build_messages(ctx: ReviewContext, chunk: Chunk | None = None) -> list[dict]:
-    version, system = system_prompt()
+    if ctx.frozen_system is None:
+        ctx.frozen_system = system_prompt()
+    version, system = ctx.frozen_system
     ctx.prompt_version = version
     sources = []
     user_text = build_user_message(ctx, chunk, sources=sources)

@@ -281,6 +281,8 @@ def build_context(db: DbSession, task: Task, *, stance: str, source: str, user_n
     return ReviewContext(
         task=task, stance=stance, source=source, user_note=user_note, main_doc_type=main_doc_type,
         attachment_types=[t for t in attachments if t],
+        material_manifest=tuple((str(f.id), f.sha256, f.parser_version, f.seq) for f in files
+                                if ids is None or f.id in ids),
         file_ids=tuple(ids) if ids is not None else None, file_seqs=frozenset(seqs) if seqs is not None else None,
         requirements=collect_requirements(db, doc_type=main_doc_type, stance=stance, source=source,
                                           user_note=user_note),
@@ -339,7 +341,7 @@ def rules_proof(ctx, messages, options, versions):
     """不在明文回执中复制企业说明，只比较确认时的内容及规则版本。"""
     empty = SimpleNamespace(real_values=(), terms=(), placeholders=(), kept=())
     reqs = [(r.id, r.source, r.dimension, r.text) for r in ctx.requirements]
-    return review_fingerprint(messages, empty, reqs, ctx.stance, ctx.source, versions, options)
+    return review_fingerprint(messages, empty, reqs, ctx.stance, ctx.source, versions, options, ctx.material_manifest)
 
 
 def create_run(db: DbSession, task: Task, user: User, ip: str | None, use_template: bool = True,
@@ -435,6 +437,8 @@ def _create_session_run(db, task, user, ip, body, check_only):
         # 确认与发起同一事务：任何一步失败都整体回滚，不会留下“已确认、没发起”的半截状态
         task = assistant.confirm_files(db, task, user, ip, for_review=True)
     files = selected_files(db, task, {} if body.file_ids is None else {"file_ids": body.file_ids})
+    if body.file_ids is not None and any(f.media for f in files):
+        raise AppError(422, "VALIDATION_ERROR", "所选材料含不可审核的录音，请重新选择")
     files = [f for f in files if not f.media]  # 录音逐字稿不参与审核
     default_main = next((f for f in files if f.is_main), files[0] if files else None)
     if body.file_ids is None:  # 默认：每条稿次链只取最新一稿，加上不在链上的附件（V35-D-02）
