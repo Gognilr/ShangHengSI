@@ -520,6 +520,12 @@ def _evaluate_fixed_price(b, nodes, fact, at, issues, verdicts):
                              [{"label": "税价换算", "value": detail, "places": {b: evidence}}]))
 
 
+def evaluate_requirement(bidder_id, nodes, params, place, *, partial=False, grids=None):
+    """一条已核定适用范围的本地参数要求，只返回该条的判定及证据。"""
+    return _new_compliance(nodes, params, str(bidder_id),
+                           lambda n: place(n, 0, len(n.text)), partial=partial, grids=grids)
+
+
 def evaluate(bidder_id, nodes, fact, params, opening: date, place, *, mode="fixed", partial=False, grids=None, cert_context=None):
     """返回一家投标人的符合项问题与各检查判断；params 为 ★ / 否决条款的参数。"""
     issues, verdicts = [], {}

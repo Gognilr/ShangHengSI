@@ -707,3 +707,29 @@ def test_old_fragment_read_as_unverified_without_hiding_proven_difference():
     assert [c["verdict"] for c in view["cells"]] == ["unclear","no"]
     assert view["items"][0]["rows"][0]["places"]["a"][0]["loc"] == "F1-PG2-B3"
     assert "10.00" not in view["items"][0]["rows"][0]["value"]
+
+
+@pytest.mark.parametrize("limits", [(30, 20), (20, 30)])
+def test_prd_d01_each_term_requirement_is_compared_in_own_order(owner, db_sessionmaker, limits):
+    from io import BytesIO
+    from docx import Document
+
+    def document(*lines):
+        doc = Document()
+        for line in lines:
+            doc.add_paragraph(line)
+        stream = BytesIO()
+        doc.save(stream)
+        return stream.getvalue()
+
+    c, h, _ = owner
+    base, _, _ = _checked(c, h, db_sessionmaker, [("虚构投标.docx", document("投标交货期：25日历天。"))],
+                          tender_bytes=document(*(f"★ 交货期不得超过{limit}日历天。" for limit in limits)))
+    result = c.get(base + "/check", headers=h).json()
+    reqs = {r["id"]: r for r in result["requirements"]}
+    cells = {reqs[cell["requirement_id"]]["text"]: cell for cell in result["cells"] if cell["requirement_id"] in reqs}
+    assert next(cell for text, cell in cells.items() if "30" in text)["verdict"] == "yes"
+    failed = next(cell for text, cell in cells.items() if "20" in text)
+    assert failed["verdict"] == "no" and failed["locs"]
+    issues = [item for item in result["items"] if item["type"] == "delivery_max"]
+    assert len(issues) == 1 and issues[0]["requirement_id"] == failed["requirement_id"]

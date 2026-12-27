@@ -253,7 +253,7 @@ def build(view, bidders, *, local_only=False, model_state=None, dismissed=(), ba
         level = _issue_level(item)
         category = "否决" if level == "severe" else "报价" if kind in PRICE_ISSUES else "其他"
         add("item:" + iid, ids, title, category, level, article=item["article"], item_id=iid, source=item["source"],
-            requirement_id=req_id if kind == "cert_expired" else None)
+            requirement_id=req_id)
         if req_id and (kind != "cert_expired" or level == "severe"):
             covered.add((req_id, ids[0]))
 

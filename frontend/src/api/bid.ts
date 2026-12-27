@@ -56,7 +56,7 @@ export interface BidModelView {
 export type BidGroup = 'qualification' | 'substantive' | 'veto' | 'pricing' | 'validity' | 'signing' | 'general' | 'format'
 export type BidMethod = 'local' | 'model' | 'manual'
 export type BidExtractState = null | 'redacting' | 'awaiting' | 'extracting' | 'done' | 'failed'
-export interface BidLoc { file_id: string; loc: string; start: number; end: number }
+export interface BidLoc { file_id: string; loc: string; start: number; end: number; scope?: string }
 /** ★ / 否决条款的比对参数（V35-E-01）：工期类一项，或类似业绩四项 */
 export type BidParamKind = 'construction_max' | 'delivery_max' | 'warranty_min' | 'defect_min' | 'performance'
 export type BidParam = Record<string, string | number | null>
@@ -76,7 +76,7 @@ export interface BidRequirements {
   invitees: BidInvitee[]; invitees_edited: boolean
   quote_mode: BidQuoteMode
   extracted: boolean; tender_changed: boolean; items: BidRequirement[]; company_checks: string[]
-  counts: { star: BidCount; veto: BidCount }; version: number
+  counts: { star: BidCount; veto: BidCount }; excluded_markers?: (BidLoc & { kind: "star" | "veto"; text: string; reason: string })[]; version: number
   extract_state: BidExtractState; extract_error: string | null; stage: BidStage
   receipt: { chars: number; calls: number; protected: number; remaining: { monthly: number | null; daily: number | null } } | null
   sent_count?: number

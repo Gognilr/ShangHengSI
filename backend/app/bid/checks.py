@@ -609,11 +609,8 @@ def _pricing_step(db, task, bidders, nodes, files, *, quote_only=False, material
                                              lambda n: _where(n.file_id, n.loc, n.page, n.text, 0, len(n.text), kind=n.kind, conf=n.ocr_conf), manual,
                                              mode=mode, tender_nodes=bid_nodes(None), per_bidder_grids=per_grids)
     # 条款 → 检查：多个报价、大小写按文字；★ / 否决条款中的工期类与类似业绩按条款参数（V35-E-01）
-    kinds, params = {}, {}
-    for r, kind, param in R.key_params(db, task.id):
-        kinds.setdefault(kind, []).append(r)
-        for key, value in param.items():
-            params.setdefault(key, value)  # 同类条款有多条时取第一条的参数
+    kinds = {}
+    requirements = R.key_params(db, task.id)
     for r in db.scalars(select(BidRequirement).where(BidRequirement.task_id == task.id, BidRequirement.enabled.is_(True),
                                                      BidRequirement.method == "local").order_by(BidRequirement.seq)):
         kind = compliance.requirement_kind(crypto.decrypt_text(r.text_enc))
@@ -639,6 +636,7 @@ def _pricing_step(db, task, bidders, nodes, files, *, quote_only=False, material
         select(BidRequirement.id).where(BidRequirement.task_id == task.id, BidRequirement.method != "manual"))))
     db.execute(delete(BidCell).where(BidCell.task_id == task.id, BidCell.source == "local", BidCell.verdict != "manual"))
     tender = bid_nodes(None)
+    tender_scopes = R.source_scopes([R.Node(str(n.file_id), n.loc, n.kind, n.text) for n in tender])
     dates = certificates.opening_dates(tender)
     clauses = certificates.tender_clauses(tender, (
         (r.id, crypto.decrypt_text(r.text_enc), r.locs) for r in db.scalars(select(BidRequirement).where(
@@ -656,21 +654,41 @@ def _pricing_step(db, task, bidders, nodes, files, *, quote_only=False, material
         bidder_files = {f.id: f for f in files.values() if f.bidder_id == b.id}
         done, total = ocr_progress(bidder_files)
         partial = done < total or any(f.parser_version is None for f in bidder_files.values())
-        issues, verdicts = compliance.evaluate(b.id, per[b.id], facts[b.id], params, project.opening_date, place,
+        issues, verdicts = compliance.evaluate(b.id, per[b.id], facts[b.id], {}, project.opening_date, place,
                                                mode=mode, partial=partial, grids=per_grids[b.id],
                                                cert_context=(dates, clauses, None in incomplete or str(b.id) in incomplete))
         for it in issues:
             linked = kinds.get(it["kind"], [None])[0]
             items.append(_item("issue", (b.id,), it["type"], it["level"], it["article"], it["title"], it["rows"],
                                it.get("requirement_id") or (linked.id if linked else None)))
+        def save_cell(r, result):
+            verdict, reason, where = result
+            db.add(BidCell(task_id=task.id, requirement_id=r.id, bidder_id=b.id, verdict=verdict,
+                           locs=[{"file_id": w["file_id"], "loc": w["loc"], "page": w["page"]} for w in where],
+                           reason_enc=crypto.encrypt_text(reason), source="local"))
+
         for kind, rows in kinds.items():
-            if kind not in verdicts:
+            if kind in verdicts:
+                for r in rows:
+                    save_cell(r, verdicts[kind])
+        # 每条参数独立比较，缺少原件或标段/补遗适用关系不明时不得套用其他条结果。
+        for r, kind, param in requirements:
+            locs = r.locs or []
+            keys = [(str(l.get("file_id")), l.get("loc")) for l in locs]
+            unresolved = (not keys or any(k not in tender_scopes for k in keys)
+                          or any(l.get("scope") or tender_scopes.get(k) for l, k in zip(locs, keys))
+                          or R._SCOPE.search(crypto.decrypt_text(r.text_enc)))
+            if unresolved:
+                save_cell(r, ("unclear", "招标原件、标段或补遗的适用关系待人工核对", []))
                 continue
-            verdict, reason, where = verdicts[kind]
-            for r in rows:
-                db.add(BidCell(task_id=task.id, requirement_id=r.id, bidder_id=b.id, verdict=verdict,
-                               locs=[{"file_id": w["file_id"], "loc": w["loc"], "page": w["page"]} for w in where],
-                               reason_enc=crypto.encrypt_text(reason), source="local"))
+            req_issues, req_verdicts = compliance.evaluate_requirement(
+                b.id, per[b.id], param, place, partial=partial, grids=per_grids[b.id])
+            result = req_verdicts.get(kind)
+            if result is None:
+                result = ("unclear", "该条要求缺少可比较的参数，请核对原件", [])
+            save_cell(r, result)
+            for it in req_issues:
+                items.append(_item("issue", (b.id,), it["type"], it["level"], it["article"], it["title"], it["rows"], r.id))
     _save_pricing(project, analysis)
     notes = [f"{'、'.join(no_table)}未识别出报价表（需有数量、单价、金额列），未做分项计算与报价规律比对"] if no_table else []
     if lump:

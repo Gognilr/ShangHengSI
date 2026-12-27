@@ -6,8 +6,10 @@
 “投标文件格式”章节整体记一行范围（作范本白名单），其中的句子不进清单。原文只在内存与加密列中出现。
 """
 import json
+import hashlib
 import re
 import uuid
+import unicodedata
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, DecimalException
@@ -76,8 +78,10 @@ def tender_nodes(db, task_id) -> list[Node]:
 
 def _sections(nodes):
     """逐节点给出所在章节类别：format / contract / technical / body。章节标题本身归新章节。"""
-    current, out = "body", []
+    current, out, prior_file = "body", [], None
     for n in nodes:
+        if n.file_id != prior_file:
+            current, prior_file = "body", n.file_id
         title = n.text.strip()
         m = _CHAPTER.match(title) if len(title) <= 40 else None
         if m or (n.kind == "heading" and len(title) <= 40):
@@ -101,8 +105,10 @@ def _sentences(text):
 
 
 def _dedupe_key(text):
-    """同文去重的比较键：去编号、空白与标点。"""
-    return re.sub(r"[\W_]+", "", _ENUM_HEAD.sub("", text.strip()))
+    """仅去除不改变要求的排版；保留运算符、单位、数字、否定与标点。"""
+    text = unicodedata.normalize("NFKC", _ENUM_HEAD.sub("", text.strip()))
+    text = re.sub(r"(?<=[0-9A-Za-z])\s+(?=[0-9A-Za-z])", "\u00a0", text)
+    return re.sub(r"[^\S\u00a0]+", "", text).replace("\u00a0", " ").rstrip("。;!")
 
 
 def _group(sentence, marked, veto):
@@ -127,12 +133,12 @@ def _hit_text(piece):
     return text or piece
 
 
-def markers(nodes, sections=None):
+def markers(nodes, sections=None, *, include_format=False):
     """原文中的 ★ 句与否决句（格式章节除外）：[(kind, node, start, end)]，kind 为 star / veto。"""
     sections = sections or _sections(nodes)
     out = []
     for n, sec in zip(nodes, sections):
-        if sec == "format":
+        if sec == "format" and not include_format:
             continue
         for s, e in _sentences(n.text):
             piece = n.text[s:e]
@@ -150,16 +156,16 @@ def rule_hits(nodes) -> list[Hit]:
     for n in nodes:
         m = _ROW.match(n.loc) if n.kind == "table_cell" else None
         if m:
-            by_row.setdefault(m.group(1), []).append(n)
+            by_row.setdefault((n.file_id, m.group(1)), []).append(n)
     star_rows = {k for k, cells in by_row.items() if any(MARK.search(c.text) for c in cells)}
     fmt = [n for n, sec in zip(nodes, sections) if sec == "format"]
     for n, sec in zip(nodes, sections):
         if sec == "format":
             continue
         row = _ROW.match(n.loc) if n.kind == "table_cell" else None
-        if row and row.group(1) in star_rows:
+        if row and (n.file_id, row.group(1)) in star_rows:
             # 表格中的 ★：整行作一条要求（★ 常单独占一格）
-            key = row.group(1)
+            key = (n.file_id, row.group(1))
             if key in rows_done:
                 continue
             rows_done.add(key)
@@ -189,6 +195,13 @@ def rule_hits(nodes) -> list[Hit]:
             piece = n.text[s:e]
             hits.append(Hit(_group(piece, marked, veto), _hit_text(piece), [{"file_id": n.file_id, "loc": n.loc, "start": s, "end": e}],
                             marked, veto))
+    # 上下文中的标段、包件或补遗不能随文字去重丢失；未确定适用关系时保守分开。
+    scopes = source_scopes(nodes)
+    for h in hits:
+        for loc in h.locs:
+            scope = scopes.get((loc["file_id"], loc["loc"]))
+            if scope:
+                loc["scope"] = scope
     hits = _merge_same(hits)
     if fmt:
         hits.append(Hit("format", "“投标文件格式”章节：各家照此填写的格式页文字作为范本，不计入相似比对",
@@ -198,12 +211,30 @@ def rule_hits(nodes) -> list[Hit]:
     return hits
 
 
+_SCOPE = re.compile(r"标段|包件|分包|补遗|澄清|答疑")
+
+
+def source_scopes(nodes):
+    """保留明确标段或补遗的原文上下文；未有可靠合同范围时不自动判定。"""
+    scope, prior_file, out = "", None, {}
+    for node in nodes:
+        if node.file_id != prior_file:
+            scope, prior_file = "", node.file_id
+        text = node.text.strip()
+        if _SCOPE.search(text) and (node.kind == "heading" or _CHAPTER.match(text)):
+            scope = _dedupe_key(text)
+        context = _dedupe_key(text) if _SCOPE.search(text) and not scope else scope
+        # locs 为非密文结构字段：只记不透明上下文标识，不记录招标原文。
+        out[node.file_id, node.loc] = hashlib.sha256((node.file_id + ":" + context).encode()).hexdigest() if context else ""
+    return out
+
+
 def _merge_same(hits):
     """文字相同的要求只留一条，出处合并（V34-B-08c：4 份数据表的同一注释曾成 8 条）。"""
     out, seen = [], {}
     for h in hits:
-        key = _dedupe_key(h.text)
-        if key and key in seen:
+        key = (h.group, _dedupe_key(h.text), tuple(sorted({l.get("scope", "") for l in h.locs})))
+        if key[1] and key in seen:
             first = seen[key]
             first.locs += [loc for loc in h.locs if loc not in first.locs]
             continue
@@ -423,9 +454,35 @@ def _covered(marker, rows):
     _, node, s, e = marker
     for r in rows:
         for loc in r["locs"]:
-            if loc.get("loc") == node.loc and loc.get("start", 0) < e and loc.get("end", len(node.text)) > s:
+            if (r.get("group") != "format" and loc.get("file_id") == node.file_id and loc.get("loc") == node.loc
+                    and loc.get("start", 0) <= s and loc.get("end", len(node.text)) >= e):
                 return True
     return False
+
+
+def marker_coverage(nodes, rows):
+    # 从所有原始标记独立清点，再明确列出排除依据；不能用抽取结果推断分母。
+    sections = {(n.file_id, n.loc): sec for n, sec in zip(nodes, _sections(nodes))}
+    raw = markers(nodes, include_format=True)
+    counts, excluded = {}, []
+
+    def location(m):
+        return {"file_id": m[1].file_id, "loc": m[1].loc, "start": m[2], "end": m[3],
+                "text": m[1].text[m[2]:m[3]]}
+
+    for kind in ("star", "veto"):
+        found = []
+        for m in raw:
+            if m[0] != kind:
+                continue
+            if sections.get((m[1].file_id, m[1].loc)) == "format":
+                excluded.append({**location(m), "kind": kind, "reason": "投标文件格式章节（范本）"})
+            else:
+                found.append(m)
+        missing = [m for m in found if not _covered(m, rows)]
+        counts[kind] = {"total": len(found), "covered": len(found) - len(missing),
+                        "missing": [location(m) for m in missing]}
+    return counts, excluded
 
 
 def view(db, task: Task) -> dict:
@@ -448,13 +505,7 @@ def view(db, task: Task) -> dict:
                      "param_kind": kind, "param": requirement_param(r, text) if kind else None,
                      "file": names.get(r.locs[0]["file_id"]) if r.locs else None})
     enabled = [r for r in rows if r["enabled"]]
-    counts = {}
-    for kind in ("star", "veto"):
-        found = [m for m in markers(nodes) if m[0] == kind]
-        missing = [m for m in found if not _covered(m, enabled)]
-        counts[kind] = {"total": len(found), "covered": len(found) - len(missing),
-                        "missing": [{"file_id": m[1].file_id, "loc": m[1].loc, "start": m[2], "end": m[3],
-                                     "text": m[1].text[m[2]:m[3]]} for m in missing[:50]]}
+    counts, excluded = marker_coverage(nodes, enabled)
     from app.bid.results import sent_count
     state = load_state(project)
     from app.bid import invitees
@@ -462,7 +513,7 @@ def view(db, task: Task) -> dict:
             "quote_mode": state.get("quote_mode", "fixed"),
             "extracted": state["extracted_from"] is not None,
             "tender_changed": state["extracted_from"] is not None and state["extracted_from"] != parsed_tender_ids(db, task.id),
-            "items": rows, "company_checks": state.get("company_checks", []), "counts": counts,
+            "items": rows, "company_checks": state.get("company_checks", []), "counts": counts, "excluded_markers": excluded,
             "version": project.requirements_version,
             "extract_state": project.extract_state, "extract_error": project.extract_error,
             "sent_count": sent_count(db, task.id)}
