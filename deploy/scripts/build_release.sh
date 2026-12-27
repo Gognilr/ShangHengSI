@@ -218,6 +218,6 @@ if [ -n "$signing_key" ]; then
   "${py[@]}" "$(host_path "$ROOT/scripts/sign_server_release.py")" "$(host_path "$package.tar.gz")" --key "$(host_path "$signing_key")" || die '离线签名失败'
   info '已生成独立服务器签名（.tar.gz.sig）；不要上传或分发私钥'
 else
-  info '已生成服务器发布包（内网无需签名，可直接放入 deploy/server-staging/ 在设置页升级或通过 SSH 执行 upgrade.sh）'
+  info '已生成未签名开发制品。不得执行升级；正式签发另行审批。'
 fi
 info "发布包完成：$package.tar.gz"

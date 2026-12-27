@@ -6,7 +6,6 @@ import re
 import socket
 import struct
 import threading
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated
@@ -17,7 +16,6 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app.audit import service as audit
-from app.auth.service import authenticate
 from app.config import get_settings
 from app.db.session import get_db
 from app.security.errors import AppError
@@ -175,7 +173,7 @@ async def list_staged(response: Response):
         runner_ready = False
     items = await run_in_threadpool(_scan_staged_packages, current) if staging_ready else []
     return {
-        "available": staging_ready and runner_ready,
+        "available": False,
         "staging_ready": staging_ready,
         "runner_ready": runner_ready,
         "current_version": current if _valid_version(current) else None,
@@ -194,54 +192,11 @@ async def start_upgrade(
     db: Session = Depends(get_db),
 ):
     response.headers["Cache-Control"] = "no-store"
-    matched = _ARCHIVE_RE.fullmatch(body.filename)
-    if not matched:
-        raise AppError(422, "SERVER_RELEASE_FILENAME", "发布包文件名不符合 aireview-<版本>.tar.gz 规范")
-    version = matched.group(1)
-    if not staging_root().is_dir():
-        raise AppError(503, "SERVER_RELEASE_UNAVAILABLE", "服务器升级目录（deploy/server-staging）尚未挂载")
-    current = get_settings().app_version
-    if _valid_version(current) and _version_key(version) <= _version_key(current):
-        raise AppError(409, "SERVER_RELEASE_CONFLICT", "目标版本不高于当前运行版本")
-    user = authenticate(db, ctx.user.username, body.password, client_ip(request), record_login=False)
-    if user.must_change_password:
-        raise AppError(403, "PASSWORD_CHANGE_REQUIRED", "请先修改密码")
-    source = staging_root() / body.filename
-    if source.is_symlink() or not source.is_file():
-        raise AppError(404, "SERVER_RELEASE_NOT_FOUND", "服务器升级目录中未找到该发布包，请刷新列表")
-    st = source.stat()
-    if st.st_size <= 0 or st.st_size > _MAX_SIZE:
-        raise AppError(413, "SERVER_RELEASE_SIZE", "发布包大小异常")
-    actual_sha256 = await run_in_threadpool(_file_sha256, source, st)
-    if actual_sha256 != body.sha256:
-        raise AppError(409, "SERVER_RELEASE_CHANGED", "发布包内容已变化，请刷新列表后重新确认")
-
-    job_id = uuid.uuid4().hex
-    res = await run_in_threadpool(
-        _call_runner,
-        {"action": "start", "job_id": job_id, "filename": body.filename, "sha256": actual_sha256},
-        timeout=10.0,
-    )
-    if not res.get("ok"):
-        code = res.get("code")
-        msg = res.get("message") or "无法启动服务器升级"
-        if code == "BUSY":
-            raise AppError(409, "SERVER_UPGRADE_BUSY", msg)
-        if code == "NOT_FOUND":
-            raise AppError(404, "SERVER_RELEASE_NOT_FOUND", msg)
-        raise AppError(422, "SERVER_UPGRADE_REJECTED", msg)
-
-    audit.record(
-        db,
-        "server_release_upgrade_started",
-        user_id=user.id,
-        target_type="server_release",
-        target_id=version,
-        detail={"job_id": job_id, "filename": body.filename, "sha256": actual_sha256},
-        ip=client_ip(request),
-    )
+    audit.record(db, "server_release_upgrade_refused", user_id=ctx.user.id,
+                 target_type="server_release", detail={"reason": "signed_channel_required"},
+                 ip=client_ip(request))
     db.commit()
-    return res["job"]
+    raise AppError(410, "SIGNED_CHANNEL_REQUIRED", "旧升级入口已停用，请使用离线更新包预检和受控执行。")
 
 
 @router.get(_ADMIN + "/jobs/{job_id}", dependencies=[Depends(_ops)])
