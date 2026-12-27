@@ -237,8 +237,22 @@ def test_quote_across_two_locs_and_auto_numbering():
         finding(quote="第1条 总则", locs=["F1-P2"], title="a"),  # 自动编号不在 text 中，按显示文字比较
         finding(quote="定义与解释本合同中的“货物”指合同附件所列产品", locs=["F1-P3", "F1-P4"], title="b"),
     ]), ctx, nodes)
-    assert [f.cite_status for f in v.findings] == ["verified", "verified"]
+    assert [f.cite_status for f in v.findings] == ["verified", "unverified"]
     assert v.findings[0].quote_snapshot == "第1条 总则"
+
+
+def test_exact_quote_follows_second_location_and_rejects_changed_terms():
+    ctx, _ = sample("contract_basic")
+    docs = {"F1-P1": "第一次交付只核对数量。", "F1-P2": "本附件约定，验收不得晚于交货后30日。"}
+    nodes = {k: DocNodeView(k, v, v) for k, v in docs.items()}
+    def resolve(q):
+        return validate_output(make(findings=[finding(quote=q, locs=list(docs), title="模拟核对")]), ctx, nodes).findings[0]
+    exact = resolve("验收不得晚于交货后30日")
+    assert exact.locs[0] == "F1-P2" and exact.quote_snapshot == docs["F1-P2"] and exact.cite_status == "verified"
+    for q in ("验收得晚于交货后30日", "验收不得晚于交货后60日", "数量。本附件约定"):
+        assert resolve(q).cite_status == "unverified" and resolve(q).quote_snapshot is None
+    nodes["F1-P3"] = DocNodeView("F1-P3", docs["F1-P2"], docs["F1-P2"])
+    assert resolve("验收不得晚于交货后30日").cite_status == "unverified"
 
 
 def test_duplicate_findings_merged():

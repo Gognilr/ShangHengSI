@@ -905,7 +905,8 @@ def test_q72_finding_on_quote_summary_line(db_sessionmaker, owner, ready_task, l
         (f,) = db.scalars(select(Finding).where(Finding.run_id == run.id)).all()
         tables = engine.build_outbound(db, db.get(Task, task.id)).quote_tables
         assert len(tables) == 1 and f.locs == [tables[0].first_loc]
-        assert f.cite_status == "verified" and crypto.decrypt_text(f.quote_snapshot_enc).startswith("【报价明细表")
+        # 表格汇总是系统生成文字；保留表头定位，不冒用原文件逐字核实状态。
+        assert f.cite_status == "unverified" and f.quote_snapshot_enc is None and f.quote_orig_enc is None
         stored_run = db.get(ReviewRun, run.id)
         assert stored_run.coverage["quote_tables"] == []
         detail = service.run_detail(db, stored_run)
