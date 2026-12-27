@@ -1,0 +1,49 @@
+name: Product checks
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  frontend:
+    name: Product frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@v4
+        with: {node-version: '24.24.0'}
+      - run: npm --prefix frontend ci --include=dev --no-audit --no-fund
+      - run: npm --prefix frontend run build
+  synthetic:
+    name: Product synthetic backend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - name: Build pinned database and model-independent test dependencies
+        run: |
+          set -euo pipefail
+          docker build -t product-db deploy/db
+          docker build --target base -t product-base backend
+          docker build -t product-ci -f - backend <<'DOCKER'
+          FROM product-base
+          RUN pip install -r requirements-dev.txt && pip check
+          DOCKER
+      - name: Verify migration, authorization and synthetic outbound refusal
+        run: |
+          set -euo pipefail
+          docker network create --internal product-check
+          docker run -d --name product-db --network product-check -e POSTGRES_PASSWORD=fixture product-db
+          for i in {1..60}; do docker exec product-db pg_isready -U postgres && break; sleep 1; done
+          docker exec product-db pg_isready -U postgres
+          docker run --rm --network product-check -v "$PWD:/srv:ro" -w /srv/backend \
+            -e TEST_DATABASE_URL=postgresql://postgres:fixture@product-db:5432/postgres \
+            product-ci pytest -q -p no:cacheprovider --junitxml=/tmp/result.xml \
+              tests/test_migrations.py::test_models_match_migration \
+              tests/test_auth.py::test_create_admin_command \
+              tests/test_gateway.py::test_t07_blocked_not_sent_and_record_has_no_real_value
