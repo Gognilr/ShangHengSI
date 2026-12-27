@@ -16,7 +16,7 @@
 
 | 执行任务 | 集中交付 | 原分项顺序 | 验收组数 | 直接前置回执 | 状态与报告 |
 |---|---|---|---:|---|---|
-| [PRD-B05](prompts/PRD-B05.md) | 选材、规则快照与历史还原 | [B05](PLAN.md#prd-b05) → [B06](PLAN.md#prd-b06) | 4 | B01、A03 | 未启动 |
+| [PRD-B05](prompts/PRD-B05.md) | 选材、规则快照与历史还原 | [B05](PLAN.md#prd-b05) → [B06](PLAN.md#prd-b06) | 4 | B01、A03 | 进行中（2026-12-27，GPT-6.2 Astra Medium，隔离源码候选；历史快照与容器复验待办，[回执](reports/PRD-B05.md)） |
 | [PRD-B07](prompts/PRD-B07.md) | 外发与历史回放独立复验 | [B07](PLAN.md#prd-b07) | 1 | B01、A03、B02、B03、B04、B05 | 未启动 |
 | [PRD-A01](prompts/PRD-A01.md) | 持续集成、升级与恢复 | [A01](PLAN.md#prd-a01) → [A04](PLAN.md#prd-a04) | 4 | 00 | 未启动 |
 | [PRD-A05](prompts/PRD-A05.md) | 独立打印与制品许可 | [A05](PLAN.md#prd-a05) → [A06](PLAN.md#prd-a06) | 3 | 00 | 未启动 |
