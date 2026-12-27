@@ -15,3 +15,27 @@
 
 **续作（用户批准最小范围）**　候选 `88bbb2dcee8e725a115c1fb1a0aabfa879642770` 增加迁移 0087：轮次本地检查 AES 密文、LLM 成功请求映射密文、追问与问题的 accepted call 关联，未回填历史。清理沿 A03，密钥轮换由现有 _enc 枚举覆盖。两个历史视图按轮加载，Word 共用同一 owner 路径；本地-only 仍按任务。合并问题保留内容来源，增量沿 prev_finding_id 查祖先，缺/失效调用不取新值；摘要、要求等合并结果仍只能保守处理跨请求独有代号、未实现逐字段精确复原。B05 §2 加密检查快照不因实时表重算覆盖；无明确节点的 L-12 仍需单独验证且不宣称全部纳入。Q04/Q09 权限、保留天数不变。新增迁移节点 `test_0087_review_evidence_upgrade_does_not_invent_historical_snapshots`。
 **续作证据**　Node v24.24.0、锁定依赖，由总调度准备；`npm --prefix frontend run build` 退出0（4757 modules，vite 3.52s，大分块提示）；变更 Python AST 与暂存 diff 检查通过。Chrome 模拟接口试跑在启动阶段失败：/usr/bin/chromium 包装器存在而真实可执行文件缺失，浏览器退出127、node --test退出1，未进入页面/无截图。仓外 b05-round-browser.cjs 可供具备 Chrome 环境复用，不算验收。总调度已另准备平台正式 Docker 环境，产品 SHA 交接后安排迁移及聚焦用例；本会话未执行正式后端、迁移或浏览器业务断言。当前仍进行中，不推进 B07。
+
+
+## 总调度阶段回执（续作后，仍未验收）
+
+核对 b62c092a1f4cd149eb9ceecc4b34d7af4d7ea749 → 产品候选 88bbb2dcee8e725a115c1fb1a0aabfa879642770 的真实 Git 差异；上次回执提交 0b43faa12d7d2dff6fb6e73c23dc62fd9e4e464e 仅增加续作说明。本段证据更新上表待授权、环境缺失等旧记录，不回写历史失败。用户已批准两处历史结果页面、最小加密轮次证据存储、按既有政策清理、相关模型和 0087 迁移及测试；未改变权限、保留期限或生产数据。额外 B03 主体 OUT 提示未获扩围，保留原阻断及原测试，不作静默放宽。
+
+| 证据 | 实测命令/环境 | 返回值及结论 |
+|---|---|---|
+| E4 | Node 24，锁定 npm 安装（禁安装脚本、不改锁） | 0，117 包。产品候选前端构建 0（包含类型检查）；复用该产物，不重建。 |
+| E5 | 原执行工作机 Chrome 启动/模拟浏览器测试 | Chromium 包装器存在、真实文件不存在，启动 127，node --test 1。未入页面，无截图。 |
+| E6 | 平台另一独立云端配置，远端与检出均为 b62c092a…；Docker daemon 29.9.2 | 0。专用 aireview-test bridge internal=true 创建及查询均 0；两种基础镜像在无网络容器内版本核实为 Python 3.12.15、PostgreSQL 16.15，0。只属环境证据。 |
+| E7 | 原 deploy/db Dockerfile 构建 aireview-db:dev | 1，首报 PostgreSQL 官方 APT 索引 HTTP 403 Forbidden（APT 100）；未安装锁定 pgvector 0.8.7。 |
+| E8 | 原 backend/Dockerfile test target 构建 aireview-backend-test | 1，首报 PostgreSQL 官网签名公钥下载 HTTP 403（curl 22）。独立缺件：NER 和 embedding 合计 8 个原 SHA-256 清单文件未随 Git 检出。 |
+| E9 | 同一独立云端正规私有 Library 文件接收 | 两份 v0 文件元数据可核对，但实际下载均 1，首报 proxy tunnel HTTP 403；无文件落盘、无接收端 SHA/候选检出。该云端 Chromium 156.0.8078.79 和 playwright-core 1.62.1 真版本查询 0，但未进入 B05 两入口，无截图。 |
+| E10 | 检查同锁定已有标准镜像与仓库明示替代入口 | 未找到合规预构建 test/db 镜像。oneclick-isolated 无模型临时测试仅适用于升级/签发，不替代 B05。正式 V39 验收入口也显式拒绝缺原模型清单。未绕过约束、未重复建镜像。 |
+
+**恢复点及必要交接**　当前产品候选 88bbb2dc 的本地增量 bundle（从 b62c092a 开始）已在发送端 `git bundle verify` 0，21,125 字节，SHA-256 `b28dfe494c690d4b39c5f90eb236b68eae2bb1b3f5e03136d1cbc70be1bd2351`。同版已有构建的静态 Web 资产及虚构测试入口归档 6,133,152 字节，SHA-256 `540cfc3276346ce34c4a3cacd6da4e11f3540f823ad67e237023c09deb70db40`。接收端待恢复平台正常私有文件传输，按文件哈希校验、核对增量前置 SHA 及实际候选，仅用于隔离复验；不得外发、推送或通过其他通道绕过 403。若使用已授权且合法可取得的同锁定标准测试镜像，先核镜像、容器内 Python 3.12 及 pgvector、专用无外部业务访问网络，方可执行下列同版聚焦测试（不重复本次已通过的前端构建，若产品差异影响则按需复验）。按工程规范设置虚构测试库和临时测试凭据，禁止生产/真实模型。
+
+- 新库/升级 0086→0087、旧记录不猜回填与隔离恢复点：`tests/test_migrations.py`（含 `test_0087_review_evidence_upgrade_does_not_invent_historical_snapshots`）。
+- 选材、实际模拟实收、轮次与 Word：`tests/test_session_review.py tests/test_review_job.py tests/test_standards_compare.py tests/test_law_refs.py tests/test_checks_service.py tests/test_review_validate.py tests/test_local_findings_api.py tests/test_report_docx.py tests/test_report_api.py tests/test_a03_outbound.py tests/test_runs_api.py::test_receipt_and_actual_sent_text`。按 PLAN 第〇节核已有不受影响的证据、去重后一次运行受影响范围；如聚焦失败，保留首错后修复并复验原输入，不盲重跑。后端测试与迁移仍 NOT RUN。
+- 针对相同虚构多轮分别检查普通审核及会话结果页面：从最新→旧轮→最新、按轮专用接口、载荷及展示对应、迟到/不可用标记；在真实浏览器记录实际断言及主题/窗口，即便用模拟 API 也不得等同页面与 Word 后端联验。
+- B06 真实逐请求精确还原：继续核对多段摘要及要求合并来源的完整性。现保守交集使部分独有代号不能精确复原，不是验收通过。L-12 无明确节点来源同样待验证。B03 遗留仅记录，原阻断不变，任何超范围纠偏需另授权后按原责任范围安排。
+
+**调度结论**　继承七组有效交付；新增 B05 四项验收均尚未签认（未验并非四项失败），B05/B06 源码候选已保全，前端构建过关，正式业务与迁移门禁缺环境。仅待具备合规隔离镜像、原锁定清单、正常候选传输及浏览器入口后继续。B07 未启动。未操作生产、用户电脑、当地 Codex、真实模型、远端/main 或发布，不出具最终审核通过或生产放行结论。
