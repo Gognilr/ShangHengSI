@@ -847,7 +847,8 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
         distinct = sorted({v if rate else rounded(v) for v, _c, _n in totals})
         separate_scopes = not rate and separate_quote_scopes(nodes, totals)
         total = distinct[0] if len(distinct) == 1 else None
-        currency_found = next((c for _v, c, _n in totals if c), None)
+        currencies = {c for _v, c, _n in totals}
+        currency_found = next(iter(currencies)) if len(currencies) == 1 else None
         if not distinct and table_total is not None:
             currency_found = main[1].currency
         facts[b] = {"total": total if total is not None else (table_total if not distinct else None),
@@ -905,7 +906,7 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
         if delta and ceiling and (difference := Decimal(delta.replace(",", ""))) > 0:
             percent = (difference * 100 / ceiling).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
             row["ceiling_reason"] = f"超最高限价 +{delta}（+{percent}%）"
-    # 总价比较：只有唯一总价、币种与关键参数一致（或未写币种）的参加；多个总价的不参加
+    # 金额总价须有唯一币种；费率不使用币种。
     eligible = {}
     for b in bidders:
         f, row = facts[b], analysis["bidders"][str(b)]
@@ -913,7 +914,9 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
         if len(f["distinct"]) > 1 and f.get("manual_total") is None:
             row["not_compared"] = ("不同范围报价，未参加比较" if f['separate_scopes'] else
                                    f"多个{label if rate else '总价'}，未参加比较")
-        elif f["total"] is not None and f["currency"] not in (None, currency or "CNY"):
+        elif not rate and f["total"] is not None and not f["currency"]:
+            row["not_compared"] = "币种不明，未参加比较"
+        elif not rate and f["total"] is not None and f["currency"] != (currency or "CNY"):
             row["not_compared"] = f"币种为 {f['currency']}，未参加比较"
         elif f["total"] is not None:
             eligible[b] = f["total"]
@@ -924,7 +927,7 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
                                                      "vs_mean": None, "low_price": None})
         facts[b]["low_price"] = fields.get(b, {}).get("low_price")
     # 各家都填同一价格的分项（多为招标文件给定的暂列金额、固定单价）不参与规律比对
-    rows, matched, fixed = _matrix(entries)
+    rows, by_bid_key, fixed = _matrix(entries)
     analysis["items"] = rows
     analysis["coverage"] = {"total": len(rows), "available": len(rows),
                             "incomparable": sum(not r["comparable"] for r in rows), "remaining": 0}
@@ -933,8 +936,8 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
     for a, b in combinations(bidders, 2):
         if not entries[a] or not entries[b]:
             continue
-        keys = sorted(matched[a].keys() & matched[b].keys())
-        pairs, how = [(matched[a][k], matched[b][k]) for k in keys], "basis"
+        keys = sorted(by_bid_key[a].keys() & by_bid_key[b].keys())
+        pairs, how = [(by_bid_key[a][k], by_bid_key[b][k]) for k in keys], "basis"
         found = pattern(pairs, fixed)
         stat = {"a": str(a), "b": str(b), "aligned": len(pairs), "aligned_by": how, **(ratio_stats(pairs, fixed) or {})}
         if found:
@@ -963,7 +966,7 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
                 matched = _fractional_tail_pattern(named_pairs, fixed, tender_prices)
             if matched:
                 label = "分项单价小数尾数共现"
-                rows = [{"label": label, "value": f"{len(matched)} 项不同单价的小数尾数按品名对齐后相同",
+                rows = [{"label": label, "value": f"{len(matched)} 项不同单价的小数尾数按同口径对齐后相同",
                          "items": [{"name": x[1], "left": money(x[2]), "right": money(y[2])} for x, y in matched[:12]],
                          "places": {str(a): [place(x[4]) for x, _ in matched[:5]],
                                     str(b): [place(y[4]) for _, y in matched[:5]]} if place else {}}]
