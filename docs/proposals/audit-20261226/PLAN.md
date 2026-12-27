@@ -1,77 +1,102 @@
 # 商衡 SI · 长期生产整改研发计划
 
-**PRD · 2026-12-26 · 集中整改版，待评审**　[审核报告](AUDIT.md) · [任务清单](TASKS.md) · [新旧编号及问题对照](TRACE.md) · [待决事项](open_questions.md) · [独立工具箱](toolbox/PLAN.md)
+**2026-12-27 接续版**　[任务清单](TASKS.md) · [调度](KICKOFF.md) · [原审核](AUDIT.md) · [追溯](TRACE.md) · [决定](open_questions.md)
 
 <a id="rules"></a>
 ## 〇、范围与执行规则
 
-**按 27 张主线卡派工。** 旧版 53 张卡全部收回为卡内工作，34 项问题、13 条文档差异和原验收条件保留。每张卡只交接一次、更新一行状态、写一份短报告。旧编号只供查找，不单独派发。主线不等待工具箱。
+前 6 项保留既有回执，PRD-B04 按断点继续。余下 20 张卡合为 9 个串行任务，覆盖 39 组验收。每组沿用第一张卡的编号。全程 16 个交付单元，覆盖 27 个原分项、53 组原验收、34 个审核问题及 13 处文档差异。只在 `work/production-remediation-20261226` 工作，排除工具箱及 TB。
 
-审查提交为 `cc44a99a2ad6f2c12b1357960d1e1aedc7a55d9f`，本地整理基线为 `a6305db105548cbe32cec622968e7a8be21c6d0b`。实际执行前按 PRD-00 复核。版本号、实施分支和发布均待确认。沿用[三个月原始估算](AUDIT.md#audit-b)，合并减少交接和重复验证，实际工期以第一批实测校准。
+原审核基线 `cc44a99a2ad6f2c12b1357960d1e1aedc7a55d9f`，执行基线 `f34d549fc27d9ca1503d15f0320b90eee88d2b25`。接续时按 [PRD-00](reports/PRD-00.md) 核对后续变化。原审查的人日预算只在 [TRACE](TRACE.md) 按路线计算一次。
 
-### 为什么这样合并
+### 一组一次派发
 
-| 一次完成的工作 | 共同开发依据 | 分开核对的结果 |
+按[任务表](TASKS.md)逐行串行。每组一个新的独立 Codex 会话，使用 GPT-6.3 Astra Medium，总调度与终审使用 GPT-6.3 Astra Ultra。记录会话标识、实际设置或核实限制。每组一行状态、一份主责编号回执，可有多个小步提交。专门交付的证据表和矩阵仍按原路径保存。
+
+| 唯一派发入口 | 原分项 | 共用输入与交付顺序 | 验收组数 |
+|---|---|---|---:|
+| [PRD-B05](prompts/PRD-B05.md) | B05 → B06 | 同一会话先审 A，再加 B、C，穿插规则改版、歧义代号和日期偏移。先确定该轮材料，再冻结入队规则和逐请求映射，最后同看模拟实收、旧轮页面及 Word。 | 4 |
+| [PRD-B07](prompts/PRD-B07.md) | B07 | 由独立会话核对普通审核、会话、标书、追问和仅本地五个入口，形成 privacy-evidence.md。核验实际拼装请求、拦截与历史回放，独立判断每个分母。 | 1 |
+| [PRD-A01](prompts/PRD-A01.md) | A01 → A04 | 以同一候选和制品摘要串起本地 CI、签名预检、配置差异、业务健康与恢复。先核命令及失败返回，再在隔离 VM 用临时测试密钥演练。 | 4 |
+| [PRD-A05](prompts/PRD-A05.md) | A05 → A06 | 先修复水印并核实独立工具的预览、重载和打印。以同一版独立包连同主站、镜像及桌面制品核对声明、依赖和分发依据。 | 3 |
+| [PRD-C01](prompts/PRD-C01.md) | C01 → C02 → C03 → C04 | 用同一份长合同和附件建立分段分母，再做增量补审、引文定位和跨段核对，最后对同一批分组注入空白帧、并发抢额和中断恢复。 | 9 |
+| [PRD-D01](prompts/PRD-D01.md) | D01 → D02 → D03 | 复用同一组招标文件、补遗、投标人和证照。先逐要求判定，再补查并核准严重项，最后重算证据，核对处置继承与历史、工作台及 Word 计数。 | 8 |
+| [PRD-D04](prompts/PRD-D04.md) | D04 → D05 | 用同一批含 301 行以上、错序、独有项、缺价及同价异品的多家虚构报价，走标书横表和智能助手两个入口，逐行核对文件归属、可比口径、排名与导出。 | 3 |
+| [PRD-U01](prompts/PRD-U01.md) | U01 → U02 → U03 | 同机先测长文、大表和 PDF，再联合处理本轮范围、实发记录、引文跳转与可读性。界面定稿后，按各组证据逐项核定 W01～W13。 | 6 |
+| [PRD-Z](prompts/PRD-Z.md) | Z | 由全新的独立会话冻结候选，核对所有前置报告、34 个问题、53 组验收和 13 处文档差异，执行唯一一次整仓门禁并出具 release-decision.md。 | 1 |
+
+原卡的“完成依赖”指所需的分项成果。组内先验证被依赖的结果，再进入后续步骤。跨组直接查主责回执中对应分项的证据。原卡的“开工与次序”只在本组内生效。共用数据和代码一次处理，逐项保留原来的修改边界、只读入口、必交产物、迁移条件、验收及停点。例如 U03 仍仅核说明，A05 的主站测试入口仍只读。各分项单独批准的持久化需求按实际 head 串行处理，验收同一个最终迁移链。
+
+<a id="handoff"></a>
+### B04 断点与三项遗留
+
+2026-12-27 核对的 HEAD 为 `60bf75ac5456d0fce0164c957cec121536d43815`。保留导出模块 bid_docx.py、report_docx.py，对应两份报告测试，以及 ConfirmWorkbench.vue、BidStatus.vue 六处工作区改动。另有项目规范与说明文件在途，提交时按路径隔离。
+
+- 盘点复验在 Docker Python 3.12.15、pytest 9.1.1、PostgreSQL 16.15、pgvector 0.8.7 上运行。按 `test_prd_b04_*` 选中的区域、混合七图、标书导出、普通导出四例通过，A03 四身份与异常日志两例通过。合并命令 6 通过、3 失败，退出码 1。原始记录含六个文件 SHA-256，见本机临时目录 `si-prd-inventory-959acf7223f642a9a1d004902b74fc77/focused.txt`。核对候选、输入与环境后引用逐例结果。仅有缓存或构建产物时补缺失的证据。
+- B04 需核标书延后 OCR 实际落库、确认页和原件定位、PDF 与 Excel 边界、模拟出站、构建与浏览器结果。已有依据的部分直接引用。按两条验收交付，附标书规范十条自查。
+
+| 已复现失败 | 处理位置 | 复验边界 |
 |---|---|---|
-| A03 外发留存与异常 | `backend/app/llm/gateway.py:148-178,345-396` 写同一批调用，`backend/app/admin/data.py:348-366` 提供详情 | 正文访问、加密清理和异常日志三个结论分别记 |
-| B05 材料范围到报告 | `backend/app/review/job.py:341-358` 使用选材，`backend/app/export/report_docx.py:171-179,523` 重新取校验 | 实际请求范围与旧报告复现分别验 |
-| B06 入队和执行依据 | `backend/app/review/service.py:536-546` 与 `backend/app/redaction/engine.py:2580-2598` 的历史回放要区分生效时刻 | 规则版本按入队，映射与日期按请求，禁止混成一次可变读取 |
-| C01、C02 合同覆盖 | `backend/app/review/job.py:140-179,206-287` 普通与增量有不同保存路径 | 先有全量分母，再单独核对旧缺口和移位改字 |
-| D01、D02 招标证据 | `backend/app/bid/requirements.py:68-105` 与 `backend/app/bid/checks.py:609-670` 共用要求，补查另走 `backend/app/bid/model.py:900-954` | 本地逐要求判定与模型补查各自可复验 |
-| D04、D05 两类比价 | 标书横表走 `backend/app/bid/pricing.py:470-510,888-903`，助手走 `backend/app/assistant/compare.py:20-57` | 分别交付，两条路径不得互相代验 |
-| U02 长文档阅读 | `frontend/src/components/ConfirmCanvas.vue:851-863` 与 `frontend/src/components/DocPreview.vue:186-231` 可复用同一套人工跳转和计时 | 正文、大表和 PDF 各有测量，不能用单一平均数验收 |
+| `test_runs_api.py::test_leaks_in_party_description_listed_and_keepable` | B05 核对原输入与 OUT 的来源和接口返回，涉及 B03 实现则交回 B03 范围，B07 核验结论 | 保留单点授权，无法定位时验证拦截及提示，禁止改成全局放行 |
+| `test_auth.py::test_create_admin_command` | A02 原范围核准显式授予的权限集，A01 引用处置结论 | 核对 invoice_audit_view 的权限预期，保留默认授权约束 |
+| `test_worker.py::test_default_worker_thread_groups` | C01 的 C04 分项核对独立发票线程与 OCR 线程 | 复验受影响的线程与执行恢复场景 |
 
-### 执行中如何继续合并或调整
+同一输入的失败记录可作改前反例。待修项按实际责任范围处理，修后必须用原输入验证。总调度核对遗留，未处理的失败在交接和 Z 逐项保留。合并任务没有扩大任何分项的改写权限。
 
-- **派发前看实际差异。** 先核候选、上次报告和复现结果。同一数据源、改动文件、审批边界及原输入高度重合的未开工卡，可以归并到一张主责卡。将被并卡的独有反例、依赖和文件范围同步到本计划、任务表、对照表、待决事项和提示词，保留旧号去向。尚未批准的范围不得随合并进入实施。已经开工或有历史回执的卡保留原记录。
-- **卡内按小步推进。** 先用一份虚构输入记录现状，再逐步修复和复验。每个步骤对应原验收条件，依赖只约束真正使用该结果的步骤。权限审批、数据迁移、独立制品和现场验收分别留停点。发生新增审批、风险或不同回滚需求时，先隔离该步，记录受阻原因，继续本卡内已经获准且互不依赖的部分。
-- **验收集中，结果逐项。** 同一候选的同一命令和样本只需执行一次有效验证。按变更影响挑选原输入与相邻回归，测试列表是可用入口。发现不足只补受影响的用例。只有本卡全部适用条件都有依据才可完成，部分通过写进行中。若拆分确有必要，先记剩余范围及新依赖，禁止丢失原问题。
-- **共享文件串行。** A03、B03、B06、C04 涉及模型网关。B05、B06、C01～C04 涉及审核执行。D01～D04 共用标书结论或导出。U01、U02 共用画布。发生实际交叉时由后一卡复用前一卡成果。涉及同一数据对象尽量一次定稿，迁移按实际 head 串行，严禁为了合卡混入其他数据生命周期。
+<a id="reuse"></a>
+### 合并验证与证据复用
 
-### 建议派工顺序
+1. 开始时按原编号与验收序号对照前序证据。记录候选 SHA、工作区差异摘要、镜像与依赖、虚构样本、入口、断言及结果。已有同候选、同环境、同输入且未受改动影响的通过项直接引用。不同提交先按实际差异确认所用实现和输入一致。仅文档、报告或状态变化不触发业务重跑。
+2. 同一组用一批虚构输入留改前对照。改后只验证受影响的原反例和必要相邻路径。小步已有有效结果纳入回执。对剩余验证按用例去重，同一文件多个分项共用时一次收集、一次运行，用同一证据号关联全部对应结论。已选整文件时去掉重复的单例。仅参数不同且代表独立场景时保留各自断言。
+3. 前端按同一份定稿产物集中构建，复用浏览器会话，保持各情形数据隔离。主题、窗口、操作路径和结果分别记录。迁移新装、存量升级与恢复分开判定。不同交付物、不同入口或不同验收条件各留证据。
+4. 跨组先引用同条件通过项。依赖、实现、迁移、契约、输入或环境变化，出现新失败、证据缺口或需要独立验收时，只补实际受影响或缺失的场景，写明原因。B07 独立核对模拟实收，后续修改影响发送时只回放对应场景。Z 在冻结候选上执行一次整仓门禁，终审复用有效门禁证据。
+5. 用例失败、跳过或证据不足须单列。禁止削弱断言、用模拟替代现场、对混合失败命令报通过。每份回执使用[共用证据格式](reports/README.md)。
 
-| 窗口 | 集中处理 | 条件与可提前部分 |
+20 个原分项的“验证入口”共列 101 次测试文件，按组去重后 78 次，涉及 60 个不同文件。下表列出跨组共用的 17 个文件。箭头表示证据传递方向，后续组只补有变化或尚未验证的部分。数字只统计列明入口，另有按需迁移、专项演练与 Z 门禁。
+
+| 经手任务 | 共用测试文件 | 后续核对范围 |
 |---|---|---|
-| 第 1–2 周 | 00 → B01 的标注和分母 → A02、A03、A01 | B02、B03 在标注签认后即可开始。A04、A05、A06 各有独立交付边界，可按人手插入 |
-| 第 3–5 周 | B02～B06 → B07 | B07 独立复验。D01、D02 高风险条件允许提前，避免等到标书组排期才核对 |
-| 第 6–8 周 | C01 → C02、C03、C04 | 先处理漏答。涉及范围、费用或规则的后续变更只重放 B07 受影响场景 |
-| 第 9–10 周 | D01、D02 → D03，D04、D05 | 标书审核、报价和助手比价分别有验收证据。U02 可先采集性能基线 |
-| 第 11–12 周 | U01～U03 → Z | U03 的差异登记可从 00 后开始，改说明须等对应实现验收。Z 对同一候选集中回归 |
+| B05 → U01 | `test_session_review.py` | 本轮发送记录展示或会话读取发生变化 |
+| B05 → C01 | `test_review_job.py`、`test_checks_service.py`、`test_review_validate.py`、`test_report_docx.py`、`test_review_prompt.py` | 分段、增量、引用、规则或报告语义变化 |
+| B05 → C01 → U01 | `test_runs_api.py` | 按轮接口、权限或展示字段变化 |
+| B05 → B07 | `test_redaction_golden.py`、`test_a03_outbound.py` | 核对独立模拟实收，已有相同 golden 情形直接引用 |
+| B07 → C01 | `test_gateway_stream.py` | 流式帧、重试、配额与中断恢复影响实收 |
+| B07 → D01 | `test_bid_original_access.py` | 标书来源、原件授权、缓存或导出入口变化 |
+| C01 → U01 | `review-result-filters-browser.cjs`、`review-session-reads-browser.cjs` | 视图切换、定位、筛选、缺口回看变化 |
+| D01 → D04 | `test_bid_checks.py`、`test_bid_report.py`、`bid-review-workspace.cjs`、`test_assistant_sessions.py` | 报价、行对齐、不可比项、比价归属或导出变化 |
 
-表中为建议窗口。任务清单列完成整卡所需的直接依赖，以下各卡内注明能提前做的步骤。开工判断还需满足授权和业务决定。工具箱仅按独立计划另批。
+### 每组执行契约
 
-### 每卡执行契约
-
-1. **先核授权。** 实施前完整阅读仓库根 `CLAUDE.md`、`AGENTS.md`，再读第〇节、当前卡、报告所列问题、对应设计与规格、待决事项、直接前置报告、当前差异和近期 git log。先查批准的分支与 SHA。旧阶段的分支名不得自动复用，未经指定不在 main 开发。任务卡和提示词本身不构成开工、联网、提交或发布授权。
-2. **一次只承担一张卡。** 本批按[总调度开工提示词](KICKOFF.md)严格串行，每完成一张再新建一个独立执行任务。卡内能提前做的步骤仅指当前卡，不提前派发下一卡。所需前置结果须确实存在并可复用，具体步骤按卡内依赖判断。仅核对通过且适用的交付才可作为输入。仅现场或远端证据待补时，须由负责人界定哪些下游可使用工程结果，保留外部停点。串行安排以任务表为准。某卡受阻时不自动扩大范围，可选已获授权的无依赖卡。
-3. **文件边界。** 所列路径相对仓库根。“拟新增”只在实施时创建。每卡另允许更新本提案 `TASKS.md` 对应行、`open_questions.md` 本卡条目和 `reports/PRD-编号.md` 一页回执。专门交付文档已单列。验证入口均可只读，按卡内要求限制可改测试。如果需要其他路径、接口、权限或新增页面，先写明原因与最小范围并停下。保护无关在途改动。不得自行更改 `CLAUDE.md`、`AGENTS.md`、`docs/SPEC.md` 和设计文档。
+1. **先核授权。** 实施前完整阅读仓库根 `AGENTS.md` 及其指定的工程规范（当前为 `docs/ENGINEERING.md`，若检出版本仍有 `CLAUDE.md` 也须完整阅读），再读第〇节、当前卡、报告所列问题、对应设计与规格、待决事项、直接前置报告、当前差异和近期 git log。先查批准的分支与 SHA。旧阶段的分支名不得自动复用，未经指定不在 main 开发。任务卡和提示词本身不构成开工、联网、提交或发布授权。
+2. **一次只承担一张卡。** 本批按[总调度接续提示词](KICKOFF.md)严格串行，每完成一张再新建一个独立执行任务。卡内能提前做的步骤仅指当前卡，不提前派发下一卡。所需前置结果须确实存在并可复用，具体步骤按卡内依赖判断。仅核对通过且适用的交付才可作为输入。仅现场或远端证据待补时，须由负责人界定哪些下游可使用工程结果，保留外部停点。串行安排以任务表为准。组内受阻先做独立且已授权的部分。当前组未交付时禁止开下一组。
+3. **文件边界。** 所列路径相对仓库根。“拟新增”只在实施时创建。每组另允许更新本提案 `TASKS.md` 对应行、`open_questions.md` 本卡条目和 `reports/PRD-编号.md` 一页回执。专门交付文档已单列。验证入口均可只读，按卡内要求限制可改测试。如果需要其他路径、接口、权限或新增页面，先写明原因与最小范围并停下。保护无关在途改动。不得自行更改 `docs/ENGINEERING.md`、`CLAUDE.md`、`AGENTS.md`、`docs/SPEC.md` 和设计文档。
 4. **先证实再动手。** 在同输入上验证改前行为，修复后用原输入和最近相邻路径复验。已有实现满足时保留复验依据，不重复开发。测试只选代表性样本，不加源码扫描、样式、脚本、容器或迁移降级测试。识别类仅用 golden 标注，还原和复检搭配 `test_a03_outbound.py`。不得削弱断言。既有预期若经批准改变，报告说明原值、新值和理由。
-5. **业务边界。** 原件保持只读、加密及所有者授权，管理员亦不得代读他人任务。所有对外模型请求经过现有统一网关和复检，`local_only` 禁止发送。法律更新另走既有同步路径。无新增外联、本地大模型、队列中间件和常驻服务。保留获准的离线翻译模型和隔离。财务采用 Decimal、ROUND_HALF_UP。先核 Alembic 当前 head，迁移按卡串行分配版本号，不重写旧迁移。
+5. **业务边界。** 原件保持只读、加密及所有者授权，管理员亦不得代读他人任务。所有对外模型请求经过现有统一网关和复检，`local_only` 禁止发送。法律更新另走既有同步路径。无新增外联、本地大模型、队列中间件和常驻服务。保留获准的离线翻译模型和隔离。财务采用 Decimal、ROUND_HALF_UP。先核 Alembic 当前 head，迁移按分项串行分配版本号，不重写旧迁移。
 6. **隔离验证。** 只用虚构材料和模拟模型。不得接触实际 OA、生产、业务密钥、真实标书或线上任务。真实模型、下载、远端运行、签发、迁移现场和实机试验各需对应授权。日志、报告和截图不得带入原文、账号凭据、金额、真实身份或内部地址。隔离 VM 演练不得对生产执行覆盖恢复。
 7. **前端。** 先全文读 `docs/design/frontend.md`，遵守澄明二版“衡线”规范和现有信息架构。涉及标书结果先读 `docs/v34/design/bid-frontend-spec.md`，偏离须事前确认，回执附“十条已自查”。保持现有菜单和导航。Node 24 执行前端构建，实际浏览器核对相应状态，模拟与真实 WebView2 结论分开。
 8. **证据和交接。** 记录批准范围、候选 SHA、环境、改前反例、命令、读取到的退出码、验收逐项实测、未测原因、剩余风险、决策和下一可执行卡。模板见[回执说明](reports/README.md)。状态按“进行中（日期，执行者，卡点）”或“已完成（日期，执行者，报告链接）”填写。只有获准提交时，按可运行小步用具体路径逐个暂存，提交说明以卡号开头，英语或日语写清变更。不自动推送、合并、打标签、部署或签发。
 
-### 验证环境与证据复用
+### 验证环境与命令
 
-PowerShell 5.1 逐条执行。后端运行、迁移和测试只在 Docker Python 3.12 中，按 `CLAUDE.md` 配置 `aireview-backend-test`、`aireview-test` 网络和来自带 pgvector 的 `aireview-db` 镜像的 `aireview-test-db`。先确认环境已有且获准使用，缺失时按项目规则处理。下例只示范聚焦命令，具体测试文件见每张卡的提示词。
+PowerShell 5.1 逐条执行。后端运行、迁移和测试只在 Docker Python 3.12 中，按当前工程规范配置 `aireview-backend-test`、`aireview-test` 网络和来自带 pgvector 的 `aireview-db` 镜像的 `aireview-test-db`。先确认环境已有且获准使用，缺失时按项目规则处理。下例只示范聚焦命令，具体测试文件见每张卡的提示词。
 
 ```powershell
 docker run --rm --network aireview-test -e TEST_DATABASE_URL=postgresql://postgres:test@aireview-test-db:5432/postgres -v "${PWD}/backend:/srv/backend" aireview-backend-test pytest -q tests/test_review_validate.py
 $LASTEXITCODE
 ```
 
-就地记录每条命令结果和退出码，回读后再报结论。通过的证据仅在候选、环境、依赖、输入和验收标准未受影响时复用，写明原报告及复用依据。代码、迁移、依赖或配置变化影响判定时只重验受影响范围。整仓后端回归集中在同候选 Z 一次，失败如实记录，修复另开卡并重新评估受影响范围。
+就地记录命令和退出码，回读后再报结论。整仓命令见 [Z 提示词](prompts/PRD-Z.md)。
 
-### 读卡方式
+### 原分项实施与验收
 
-每卡的“集中处理”说明一次交付的边界，“实施”说明卡内次序，“验收”按同序逐条核对。序号仅用于卡内引用，设置一个执行负责人。文件清单为可改上限，只改实际需要的部分。条件性迁移和样本按卡上说明执行。每张独立提示词可以直接复制。
+以下按原编号检索。分项中的“本卡”指当前分项的局部范围，验证入口供按影响选择。统一由主责会话执行和回写。
 
 ## 一、00 · 固定基线
 
 <a id="prd-00"></a>
 ### PRD-00　固定候选、整改范围和验证基线
 
-[复制执行提示词](prompts/PRD-00.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[已交付回执](reports/PRD-00.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[全局](AUDIT.md#audit-a) · [R01](TRACE.md#r01)
 - **完成依赖**　无
@@ -97,7 +122,7 @@ $LASTEXITCODE
 <a id="prd-a01"></a>
 ### PRD-A01　补齐主线和 PR 的可核验 CI
 
-[复制执行提示词](prompts/PRD-A01.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[归入 PRD-A01 · 执行提示词](prompts/PRD-A01.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P1-13](AUDIT.md#p1-13) · [R02](TRACE.md#r02)
 - **完成依赖**　[PRD-00](#prd-00)
@@ -121,7 +146,7 @@ $LASTEXITCODE
 <a id="prd-a02"></a>
 ### PRD-A02　闭合账号找回和历史原件授权
 
-[复制执行提示词](prompts/PRD-A02.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[已交付回执](reports/PRD-A02.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P1-12](AUDIT.md#p1-12) · [R03](TRACE.md#r03)
 - **完成依赖**　[PRD-00](#prd-00)
@@ -149,7 +174,7 @@ $LASTEXITCODE
 <a id="prd-a03"></a>
 ### PRD-A03　统一外发审计、正文留存和异常日志
 
-[复制执行提示词](prompts/PRD-A03.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[已交付回执](reports/PRD-A03.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P1-05](AUDIT.md#p1-05)、[P2-03](AUDIT.md#p2-03) · [R03](TRACE.md#r03)、[R10](TRACE.md#r10)
 - **完成依赖**　[PRD-00](#prd-00)
@@ -179,7 +204,7 @@ $LASTEXITCODE
 <a id="prd-a04"></a>
 ### PRD-A04　统一升级预检、配置保护和业务恢复
 
-[复制执行提示词](prompts/PRD-A04.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[归入 PRD-A01 · 执行提示词](prompts/PRD-A01.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P1-14](AUDIT.md#p1-14)、[P2-15](AUDIT.md#p2-15) · [R04](TRACE.md#r04)
 - **完成依赖**　[PRD-00](#prd-00)
@@ -209,7 +234,7 @@ $LASTEXITCODE
 <a id="prd-a05"></a>
 ### PRD-A05　修复独立发票工具水印渲染
 
-[复制执行提示词](prompts/PRD-A05.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[归入 PRD-A05 · 执行提示词](prompts/PRD-A05.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P2-13](AUDIT.md#p2-13) · [R05](TRACE.md#r05)
 - **完成依赖**　[PRD-00](#prd-00)
@@ -234,7 +259,7 @@ $LASTEXITCODE
 <a id="prd-a06"></a>
 ### PRD-A06　核准制品许可并校正随包声明
 
-[复制执行提示词](prompts/PRD-A06.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[归入 PRD-A05 · 执行提示词](prompts/PRD-A05.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P1-15](AUDIT.md#p1-15) · [R05](TRACE.md#r05)
 - **完成依赖**　[PRD-00](#prd-00)
@@ -263,7 +288,7 @@ $LASTEXITCODE
 <a id="prd-b01"></a>
 ### PRD-B01　统一虚构样本、改前基线和评测口径
 
-[复制执行提示词](prompts/PRD-B01.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[已交付回执](reports/PRD-B01.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P2-14](AUDIT.md#p2-14) · [R10](TRACE.md#r10)
 - **完成依赖**　[PRD-00](#prd-00)
@@ -291,7 +316,7 @@ $LASTEXITCODE
 <a id="prd-b02"></a>
 ### PRD-B02　一次核对数字账号与编号文字出站
 
-[复制执行提示词](prompts/PRD-B02.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[已交付回执](reports/PRD-B02.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P1-01](AUDIT.md#p1-01)、[P1-02](AUDIT.md#p1-02) · [R06](TRACE.md#r06)
 - **完成依赖**　[PRD-B01](#prd-b01)
@@ -319,7 +344,7 @@ $LASTEXITCODE
 <a id="prd-b03"></a>
 ### PRD-B03　统一保留词审批和局部放行范围
 
-[复制执行提示词](prompts/PRD-B03.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[已交付回执](reports/PRD-B03.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P1-03](AUDIT.md#p1-03)、[P1-04](AUDIT.md#p1-04) · [R07](TRACE.md#r07)
 - **完成依赖**　[PRD-B01](#prd-b01)
@@ -348,7 +373,7 @@ $LASTEXITCODE
 <a id="prd-b04"></a>
 ### PRD-B04　让图片区域、OCR 计数和覆盖说明一致
 
-[复制执行提示词](prompts/PRD-B04.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[归入 PRD-B04 · 执行提示词](prompts/PRD-B04.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P2-02](AUDIT.md#p2-02) · [R09](TRACE.md#r09)
 - **完成依赖**　[PRD-B01](#prd-b01)
@@ -377,7 +402,7 @@ $LASTEXITCODE
 <a id="prd-b05"></a>
 ### PRD-B05　让所选文件约束检索、校验和历史报告
 
-[复制执行提示词](prompts/PRD-B05.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[归入 PRD-B05 · 执行提示词](prompts/PRD-B05.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P1-06](AUDIT.md#p1-06) · [R08](TRACE.md#r08)
 - **完成依赖**　[PRD-B01](#prd-b01)
@@ -405,7 +430,7 @@ $LASTEXITCODE
 <a id="prd-b06"></a>
 ### PRD-B06　冻结排队规则与实际请求的还原依据
 
-[复制执行提示词](prompts/PRD-B06.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[归入 PRD-B05 · 执行提示词](prompts/PRD-B05.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P2-05](AUDIT.md#p2-05)、[P2-01](AUDIT.md#p2-01) · [R13](TRACE.md#r13)、[R08](TRACE.md#r08)
 - **完成依赖**　[PRD-A03](#prd-a03)、[PRD-B05](#prd-b05)
@@ -433,7 +458,7 @@ $LASTEXITCODE
 <a id="prd-b07"></a>
 ### PRD-B07　独立复验最终请求、权限和历史还原
 
-[复制执行提示词](prompts/PRD-B07.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[归入 PRD-B07 · 执行提示词](prompts/PRD-B07.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P1-01](AUDIT.md#p1-01)、[P1-02](AUDIT.md#p1-02)、[P1-03](AUDIT.md#p1-03)、[P1-04](AUDIT.md#p1-04)、[P1-05](AUDIT.md#p1-05)、[P1-06](AUDIT.md#p1-06)、[P2-01](AUDIT.md#p2-01)、[P2-02](AUDIT.md#p2-02)、[P2-03](AUDIT.md#p2-03) · [R10](TRACE.md#r10)
 - **完成依赖**　[PRD-B01](#prd-b01)、[PRD-A03](#prd-a03)、[PRD-B02](#prd-b02)、[PRD-B03](#prd-b03)、[PRD-B04](#prd-b04)、[PRD-B05](#prd-b05)、[PRD-B06](#prd-b06)
@@ -459,7 +484,7 @@ $LASTEXITCODE
 <a id="prd-c01"></a>
 ### PRD-C01　统一请求分段预算与逐要求覆盖
 
-[复制执行提示词](prompts/PRD-C01.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[归入 PRD-C01 · 执行提示词](prompts/PRD-C01.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P2-07](AUDIT.md#p2-07)、[P1-07](AUDIT.md#p1-07) · [R12](TRACE.md#r12)
 - **完成依赖**　[PRD-B05](#prd-b05)、[PRD-B06](#prd-b06)
@@ -487,7 +512,7 @@ $LASTEXITCODE
 <a id="prd-c02"></a>
 ### PRD-C02　让增量复审继承缺口并复评移位改字
 
-[复制执行提示词](prompts/PRD-C02.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[归入 PRD-C01 · 执行提示词](prompts/PRD-C01.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P1-07](AUDIT.md#p1-07)、[P2-06](AUDIT.md#p2-06) · [R12](TRACE.md#r12)、[R13](TRACE.md#r13)
 - **完成依赖**　[PRD-C01](#prd-c01)
@@ -514,7 +539,7 @@ $LASTEXITCODE
 <a id="prd-c03"></a>
 ### PRD-C03　核实引文位置和跨段冲突依据
 
-[复制执行提示词](prompts/PRD-C03.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[归入 PRD-C01 · 执行提示词](prompts/PRD-C01.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P2-04](AUDIT.md#p2-04)、[P2-07](AUDIT.md#p2-07) · [R11](TRACE.md#r11)、[R14](TRACE.md#r14)
 - **完成依赖**　[PRD-B05](#prd-b05)、[PRD-C01](#prd-c01)
@@ -542,7 +567,7 @@ $LASTEXITCODE
 <a id="prd-c04"></a>
 ### PRD-C04　贯通请求配额、流式解析和中断恢复
 
-[复制执行提示词](prompts/PRD-C04.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[归入 PRD-C01 · 执行提示词](prompts/PRD-C01.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P2-08](AUDIT.md#p2-08)、[P2-09](AUDIT.md#p2-09) · [R15](TRACE.md#r15)
 - **完成依赖**　[PRD-B06](#prd-b06)、[PRD-C01](#prd-c01)
@@ -573,7 +598,7 @@ $LASTEXITCODE
 <a id="prd-d01"></a>
 ### PRD-D01　从多份招标材料提取要求并逐条判定
 
-[复制执行提示词](prompts/PRD-D01.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[归入 PRD-D01 · 执行提示词](prompts/PRD-D01.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P1-09](AUDIT.md#p1-09)、[P1-08](AUDIT.md#p1-08) · [R16](TRACE.md#r16)
 - **完成依赖**　[PRD-00](#prd-00)
@@ -603,7 +628,7 @@ $LASTEXITCODE
 <a id="prd-d02"></a>
 ### PRD-D02　核准证照候选、补查完整性和严重项依据
 
-[复制执行提示词](prompts/PRD-D02.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[归入 PRD-D01 · 执行提示词](prompts/PRD-D01.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P2-11](AUDIT.md#p2-11)、[P1-10](AUDIT.md#p1-10) · [R17](TRACE.md#r17)
 - **完成依赖**　[PRD-00](#prd-00)
@@ -634,7 +659,7 @@ $LASTEXITCODE
 <a id="prd-d03"></a>
 ### PRD-D03　统一证据处置、待核计数和导出
 
-[复制执行提示词](prompts/PRD-D03.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[归入 PRD-D01 · 执行提示词](prompts/PRD-D01.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P1-11](AUDIT.md#p1-11)、[P3-02](AUDIT.md#p3-02) · [R17](TRACE.md#r17)、[R19](TRACE.md#r19)
 - **完成依赖**　[PRD-D01](#prd-d01)、[PRD-D02](#prd-d02)
@@ -663,7 +688,7 @@ $LASTEXITCODE
 <a id="prd-d04"></a>
 ### PRD-D04　统一报价横表对齐、全量范围和导出
 
-[复制执行提示词](prompts/PRD-D04.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[归入 PRD-D04 · 执行提示词](prompts/PRD-D04.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P2-10](AUDIT.md#p2-10) · [R18](TRACE.md#r18)
 - **完成依赖**　[PRD-00](#prd-00)
@@ -691,7 +716,7 @@ $LASTEXITCODE
 <a id="prd-d05"></a>
 ### PRD-D05　核对工作台比价代号的文件与行归属
 
-[复制执行提示词](prompts/PRD-D05.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[归入 PRD-D04 · 执行提示词](prompts/PRD-D04.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P2-12](AUDIT.md#p2-12) · [R18](TRACE.md#r18)
 - **完成依赖**　[PRD-B05](#prd-b05)
@@ -717,7 +742,7 @@ $LASTEXITCODE
 <a id="prd-u01"></a>
 ### PRD-U01　把审核范围、实发记录和关键提示放在同一工作台核对
 
-[复制执行提示词](prompts/PRD-U01.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[归入 PRD-U01 · 执行提示词](prompts/PRD-U01.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P2-16](AUDIT.md#p2-16)、[P3-01](AUDIT.md#p3-01) · [R20](TRACE.md#r20)
 - **完成依赖**　[PRD-A03](#prd-a03)、[PRD-B06](#prd-b06)、[PRD-C01](#prd-c01)
@@ -744,7 +769,7 @@ $LASTEXITCODE
 <a id="prd-u02"></a>
 ### PRD-U02　集中优化长正文、大表和 PDF 定位
 
-[复制执行提示词](prompts/PRD-U02.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[归入 PRD-U01 · 执行提示词](prompts/PRD-U01.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[P2-17](AUDIT.md#p2-17) · [R21](TRACE.md#r21)
 - **完成依赖**　[PRD-00](#prd-00)
@@ -771,7 +796,7 @@ $LASTEXITCODE
 <a id="prd-u03"></a>
 ### PRD-U03　逐项核定并校正 13 处说明差异
 
-[复制执行提示词](prompts/PRD-U03.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[归入 PRD-U01 · 执行提示词](prompts/PRD-U01.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[A7](AUDIT.md#a7) · [R23](TRACE.md#r23)
 - **完成依赖**　[PRD-A02](#prd-a02)、[PRD-A04](#prd-a04)、[PRD-A06](#prd-a06)、[PRD-B07](#prd-b07)、[PRD-C01](#prd-c01)、[PRD-C03](#prd-c03)、[PRD-D03](#prd-d03)、[PRD-D04](#prd-d04)
@@ -799,7 +824,7 @@ $LASTEXITCODE
 <a id="prd-z"></a>
 ### PRD-Z　冻结同一候选并联合验收
 
-[复制执行提示词](prompts/PRD-Z.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
+[归入 PRD-Z · 执行提示词](prompts/PRD-Z.md) · [状态表](TASKS.md) · [原卡去向](TRACE.md#old-ids)
 
 - **依据**　[全局](AUDIT.md#audit-a) · [R23](TRACE.md#r23)
 - **完成依赖**　[PRD-A01](#prd-a01)、[PRD-A05](#prd-a05)、[PRD-C02](#prd-c02)、[PRD-C04](#prd-c04)、[PRD-D05](#prd-d05)、[PRD-U01](#prd-u01)、[PRD-U02](#prd-u02)、[PRD-U03](#prd-u03)
