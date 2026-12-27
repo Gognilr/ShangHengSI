@@ -36,10 +36,29 @@ check_reused_images
 /usr/bin/python3 -I -B /usr/lib/aireview-upgrade/upgrade_agent.py gate "$job_id" || exit $?
 stage="升级前备份"
 bash "$target/scripts/backup_now.sh" --wait </dev/null || die "升级前备份失败，未继续升级"
+stage="预载已验签镜像"
+load_release_images "$version" "$profiles"
+stage="验证有效站点配置"
+config_plan="$(/usr/bin/python3 -I -B /usr/lib/aireview-upgrade/upgrade_agent.py config-plan "$job_id")" || exit $?
+binds=(-v "$target/Caddyfile:/etc/caddy/Caddyfile:ro" -v "$target/caddy:/etc/caddy/fragments:ro")
+while IFS= read -r rel; do
+  [[ -n "$rel" ]] || continue
+  case "$rel" in
+    Caddyfile) binds[1]="$ROOT/Caddyfile:/etc/caddy/Caddyfile:ro";;
+    caddy/*) binds+=(-v "$ROOT/$rel:/etc/caddy/fragments/${rel#caddy/}:ro");;
+    *) die '未知配置项，保持现场不动';;
+  esac
+done <<< "$config_plan"
+ca_mode=development
+[[ ! -s "$target/secrets/ca/root.crt" ]] || ca_mode=custom
+ROOT="$target"
+site="$(env_get SITE_ADDRESS)"; port="$(env_get HTTPS_PORT)"; audio="$(env_get MAX_AUDIO_MB)"
+ROOT="$package_root"
+[[ ${audio:-500} =~ ^[0-9]{1,6}$ ]] || die '音频配置无效'
+docker run --rm --pull never --network none --read-only --tmpfs /data --tmpfs /config --tmpfs /tmp   "${binds[@]}" -v "$target/secrets/ca:/run/site-ca:ro" -v "$target/certs:/etc/caddy/certs:ro"   -e "SITE_ADDRESS=${site:-localhost}" -e "HTTPS_PORT=${port:-443}" -e "CADDY_CA_MODE=$ca_mode"   -e "MAX_AUDIO_BODY_MB=$((10#${audio:-500}+20))" --entrypoint caddy "aireview-web:$version"   validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 || die '候选配置校验失败，原站点未切换'
 stage="受控停机"
 /usr/bin/python3 -I -B /usr/lib/aireview-upgrade/upgrade_agent.py quiesce "$job_id" || exit $?
-stage="导入镜像"
-load_release_images "$version" "$profiles"
+/usr/bin/python3 -I -B /usr/lib/aireview-upgrade/upgrade_agent.py config-apply "$job_id" || exit $?
 stage="更新部署文件"
 cp "$ROOT/docker-compose.yml" "$ROOT/VERSION" "$ROOT/.env.example" "$target/"
 cp -R "$ROOT/scripts/." "$target/scripts/"
