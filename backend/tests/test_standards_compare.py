@@ -38,11 +38,11 @@ def integration(db_sessionmaker,make_user,monkeypatch,tmp_path):
 def test_t46_l12_and_redacted_section(db_sessionmaker,integration,monkeypatch):
     from tests.test_standards import document,vector
     from app.standards import service,compare
-    from app.db.models import Task,TaskClauseVector,StandardClause,LocalFinding,ReviewRun,RedactionMap
+    from app.db.models import Task,TaskClauseVector,StandardClause,LocalFinding,ReviewRun,RedactionMap,TaskFile
     from app.security import crypto
     from app.review.prompt import ReviewContext
     from app.review.validate import DocNodeView
-    from app.checks.service import local_summary
+    from app.checks.service import local_summary, freeze_template_findings, run_findings
     from app.redaction.engine import write_full_map,load_redaction_map
     with db_sessionmaker() as db:
         row=service.create(db,document(4),dict(name='虚构范本',doc_types=['contract'],stances=['sales']),integration.id)
@@ -53,7 +53,11 @@ def test_t46_l12_and_redacted_section(db_sessionmaker,integration,monkeypatch):
         task=Task(owner_id=integration.id,title='示例',stance='sales',source='incoming',policy='ai',status='reviewing')
         db.add(task);db.flush();write_full_map(db,task.id,{})
         db.add(TaskClauseVector(task_id=task.id,file_seq=1,first_loc='F1-P1',locs=['F1-P1'],embedding=vector(),model='test'))
+        file=TaskFile(task_id=task.id,seq=1,is_main=True,original_name='虚构合同.docx',ext='docx',
+                      size_bytes=0,sha256='0'*64,storage_key='fixture')
+        db.add(file);db.flush()
         run=ReviewRun(task_id=task.id,run_no=1,status='running',stance='sales',source='incoming',main_doc_type='contract',
+                      file_ids=[str(file.id)],receipt={'local_proof_v1':'fixture'},local_checks_enc=crypto.encrypt_text('[]'),
                       created_by=integration.id,template_id=row.id,template_name_snapshot_enc=row.name_enc,template_hash=row.content_hash)
         db.add(run);db.commit()
         ctx=ReviewContext(task,'sales','incoming',None,'contract',[],[],'','')
@@ -62,12 +66,16 @@ def test_t46_l12_and_redacted_section(db_sessionmaker,integration,monkeypatch):
         assert len(findings)==3 and all(f.severity=='low' and f.locs==[] for f in findings)
         assert all('公司范本中的『' in crypto.decrypt_text(f.detail_enc) for f in findings)
         assert 'L-12' not in local_summary(db,task)
+        freeze_template_findings(db,run,task)
+        frozen=run_findings(db,task,run)
+        assert len(frozen)==3 and all(r['check_code']=='L-12' and r['locs']==[] for r in frozen)
         compare.prepare(db,ctx,None)
         assert '【公司范本对照】' in ctx.template_section and '示例客户有限公司' not in ctx.template_section
         assert '示例客户有限公司' in load_redaction_map(db,task.id).values()
         run.template_id=None;db.commit()
         compare.start(db,ctx,run,{})
         assert db.query(LocalFinding).filter_by(check_code='L-12').count()==0
+        assert run_findings(db,task,run)==frozen
 
 
 def test_t46_section_blocked(db_sessionmaker,integration,monkeypatch):

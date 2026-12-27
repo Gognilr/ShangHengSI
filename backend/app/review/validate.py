@@ -86,6 +86,7 @@ class RequirementResultView:
     note: str | None
     returned: bool = True  # False：模型没有给出、按第 6 条补记的 unable
     unable_reason: str | None = None
+    restore_call_id: int | None = None
 
 
 @dataclass
@@ -123,6 +124,8 @@ class ValidatedReview:
     tokens_in: int = 0
     tokens_out: int = 0
     llm_call_ids: list[int] = field(default_factory=list)
+    summary_call_id: int | None = None
+    sanctions_call_ids: list[list[int]] = field(default_factory=list)
     prior: dict[str, tuple[str, str | None]] = field(default_factory=dict)  # 增量轮：上轮问题编号 → (resolved / persists, 依据)
 
 
@@ -423,7 +426,7 @@ def merge_reviews(ctx: ReviewContext, outcomes: list[ChunkOutcome]) -> Validated
                                                  False, "other"))
         else:
             results.append(RequirementResultView(req.id, req.source, req.text, req.dimension, best.verdict, best.note,
-                                                 unable_reason=normalize_unable_reason(best.verdict, best.unable_reason)))
+                                                 unable_reason=normalize_unable_reason(best.verdict, best.unable_reason), restore_call_id=best.restore_call_id))
     levels = [r.sanctions_level for r in reviews if r.sanctions_level is not None]
     level = max(levels, key=lambda v: _SANCTIONS_RANK.get(v, -1)) if levels else None
     reasons = list(dict.fromkeys(x for r in reviews for x in r.sanctions_reasons))
@@ -434,6 +437,11 @@ def merge_reviews(ctx: ReviewContext, outcomes: list[ChunkOutcome]) -> Validated
         sanctions_level=level,
         sanctions_reasons=reasons,
     )
+    merged.summary_call_id = reviews[0].summary_call_id
+    merged.sanctions_call_ids = [list(dict.fromkeys(
+        call_id for r in reviews for i, value in enumerate(r.sanctions_reasons)
+        if value == reason for call_id in (r.sanctions_call_ids[i] if i < len(r.sanctions_call_ids) else [])))
+        for reason in reasons]
     merged.tokens_in = sum(r.tokens_in for r in reviews) + sum(o.tokens_in for o in outcomes if o.review is None)
     merged.tokens_out = sum(r.tokens_out for r in reviews) + sum(o.tokens_out for o in outcomes if o.review is None)
     merged.llm_call_ids = [i for r in reviews for i in r.llm_call_ids]
@@ -639,6 +647,10 @@ def review_once(db: Session, ctx: ReviewContext, *, run: ReviewRun, user_id: uui
             messages = messages + [{"role": "assistant", "content": result.content},
                                    {"role": "user", "content": retry_message(exc)}]
             continue
+        review.summary_call_id = result.llm_call_id
+        review.sanctions_call_ids = [[result.llm_call_id] for _ in review.sanctions_reasons]
+        for rr in review.requirement_results:
+            rr.restore_call_id = result.llm_call_id
         for finding in review.findings:
             finding.restore_call_id = result.llm_call_id
         review.tokens_in, review.tokens_out, review.llm_call_ids = tokens_in, tokens_out, call_ids

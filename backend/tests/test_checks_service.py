@@ -111,7 +111,10 @@ def test_real_api_gateway_summary_and_quote_citation(db_sessionmaker, make_user,
     detail = confirm_and_review(client, headers, db_sessionmaker, tid)
     assert detail["status"] == "completed" and calls
     with db_sessionmaker() as db:
-        requests = list(db.scalars(select(LlmCall.request_text).where(LlmCall.task_id == tid)))
+        from app.llm.gateway import read_call_request_text
+        records = list(db.scalars(select(LlmCall).where(LlmCall.task_id == tid)))
+        assert records and all(r.request_text is None and r.request_text_enc for r in records)
+        requests = [read_call_request_text(r) for r in records]
         assert requests and all("【本地校验摘要】" in text and "[L-01]" in text for text in requests)
         assert all("52,400" not in text and "52400" not in text for text in requests)
 

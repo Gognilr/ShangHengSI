@@ -353,7 +353,17 @@ def test_old_round_after_two_appends_keeps_its_sources(files_dir, model, make_us
         first_map["2027-01-16#D91"] = "2026-12-12"
         assert "[金额_991]" not in first_map
         run.map_enc = crypto.encrypt_text(json.dumps(first_map, ensure_ascii=False))
-        run.doc_summary = "核对[金额_991]，交期为2027-01-16。"
+        sources = run.receipt["result_sources_v1"]
+        [summary_call_id] = sources["summary"]
+        call = db.get(LlmCall, summary_call_id)
+        assert call.run_id == rid and call.status == "sent" and call.restore_enc
+        call_map = json.loads(crypto.decrypt_text(call.restore_enc))
+        call_map["2027-01-16#D91"] = "2026-12-12"
+        call_map["[金额_992]"] = "虚构首段专属金额"
+        call.restore_enc = crypto.encrypt_text(json.dumps(call_map, ensure_ascii=False))
+        # 首段真实来源包含 992，但全轮公共映射不包含；991 则当时根本未知。
+        assert "[金额_992]" not in first_map
+        run.doc_summary = "核对[金额_991]及[金额_992]，交期为2027-01-16。"
         db.commit()
     def stable():
         page = client.get(url).json()
@@ -364,7 +374,7 @@ def test_old_round_after_two_appends_keeps_its_sources(files_dir, model, make_us
         return (page["file_ids"], page["findings"], page["doc_summary"], page["coverage"],
                 checks.json(), contents(data)[1])
     first = stable()
-    assert "[金额_991]" in first[2] and "2026-12-12" in first[2]
+    assert "[金额_991]" in first[2] and "2026-12-12" in first[2] and "虚构首段专属金额" in first[2]
     for label in ("乙", "丙"):
         extra = Document()
         extra.add_paragraph(f"虚构{label}附件独有，交期为2027-09-08。")
@@ -388,3 +398,11 @@ def test_old_round_after_two_appends_keeps_its_sources(files_dir, model, make_us
         assert stable() == first
     stranger, _ = login(other.username)
     assert stranger.get(url + "/local-findings").status_code == 404
+    from app.db.base import utcnow
+    with db_sessionmaker() as db:
+        row = db.get(ReviewRun, rid)
+        db.get(TaskFile, uuid.UUID(row.file_ids[0])).original_deleted_at = utcnow()
+        db.commit()
+        _, data = build_run_report(db, row, owner)
+    assert client.get(url + "/local-findings").status_code == 409
+    assert "无法回溯" in contents(data)[1]

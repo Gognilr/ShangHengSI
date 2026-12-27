@@ -160,6 +160,14 @@ def _save(db: Session, run_id: uuid.UUID, ctx: ReviewContext, review: ValidatedR
     if ctx.delta is not None:
         _save_delta(db, run, task, ctx, review, chunk_count, failed)
         return
+    run.receipt = {**(run.receipt or {}), "result_sources_v1": {
+        "summary": [review.summary_call_id] if review.summary_call_id else [],
+        "sanctions": review.sanctions_call_ids,
+        "requirements": {rr.req_id: [rr.restore_call_id] if rr.restore_call_id else []
+                         for rr in review.requirement_results},
+        "requirement_notes": {rr.req_id: [rr.restore_call_id] if rr.restore_call_id else []
+                              for rr in review.requirement_results},
+    }}
     for rr in review.requirement_results:
         db.add(RequirementResult(run_id=run.id, req_id=rr.req_id, req_source=rr.req_source, req_text=rr.req_text,
                                  dimension=rr.dimension, verdict=rr.verdict, note=rr.note,
@@ -267,13 +275,16 @@ def _save_delta(db: Session, run: ReviewRun, task: Task, ctx: ReviewContext, rev
     cleared = {r for row in done for r in (row.req_ids or [])} - issue
     results = []
     inherited_ids = set()
+    changed_requirements = set()
     for rr in db.scalars(select(RequirementResult).where(RequirementResult.run_id == base.id).order_by(RequirementResult.id)):
         inherited_ids.add(rr.req_id)
         verdict, note, reason = rr.verdict, rr.note, rr.unable_reason
         if rr.req_id in issue and verdict != "issue":
             verdict, note, reason = "issue", None, None
+            changed_requirements.add(rr.req_id)
         elif rr.req_id in cleared and verdict == "issue":
             verdict, note = "ok", _VERDICT_NOTE_RESOLVED
+            changed_requirements.add(rr.req_id)
         db.add(RequirementResult(run_id=run.id, req_id=rr.req_id, req_source=rr.req_source, req_text=rr.req_text,
                                  dimension=rr.dimension, verdict=verdict, note=note, unable_reason=reason))
         results.append(RequirementResultView(rr.req_id, rr.req_source, rr.req_text, rr.dimension, verdict, note,
@@ -288,6 +299,28 @@ def _save_delta(db: Session, run: ReviewRun, task: Task, ctx: ReviewContext, rev
     run.doc_summary = review.doc_summary or base.doc_summary
     run.sanctions_level = max(levels, key=lambda v: _SANCTIONS_RANK.get(v, -1)) if levels else None
     run.sanctions_reasons = list(dict.fromkeys(list(base.sanctions_reasons or []) + list(review.sanctions_reasons)))
+    # 继承字段以原轮来源为准；不同请求的同一制裁文字只有所有来源一致才还原。
+    previous_sources = (base.receipt or {}).get("result_sources_v1") or {}
+    old_reasons = list(base.sanctions_reasons or [])
+    old_evidence = previous_sources.get("sanctions", [])
+    review_evidence = review.sanctions_call_ids
+    def reason_calls(reason):
+        groups = [old_evidence[i] if i < len(old_evidence) else [] for i, value in enumerate(old_reasons) if value == reason]
+        groups += [review_evidence[i] if i < len(review_evidence) else [] for i, value in enumerate(review.sanctions_reasons) if value == reason]
+        return list(dict.fromkeys(call_id for group in groups for call_id in group)) if groups and all(groups) else []
+    run.receipt = {**(run.receipt or {}), "result_sources_v1": {
+        "summary": ([review.summary_call_id] if review.summary_call_id else []) if review.doc_summary else previous_sources.get("summary", []),
+        "sanctions": [reason_calls(reason) for reason in run.sanctions_reasons],
+        # 要求文字沿用旧版，即使结论已变化也不以新稿代号解释旧要求。
+        "requirements": {rr.req_id: (previous_sources.get("requirements", {}).get(rr.req_id, [])
+                                      if rr.req_id in inherited_ids
+                                      else ([review.summary_call_id] if review.summary_call_id else []))
+                         for rr in results},
+        "requirement_notes": {rr.req_id: (previous_sources.get("requirement_notes", previous_sources.get("requirements", {})).get(rr.req_id, [])
+                                      if rr.req_id in inherited_ids and rr.req_id not in changed_requirements
+                                      else ([review.summary_call_id] if review.summary_call_id else []))
+                         for rr in results},
+    }}
     run.tokens_in += review.tokens_in
     run.tokens_out += review.tokens_out
     run.chunk_count = chunk_count
@@ -368,7 +401,16 @@ def run_review(db: Session, run_id: uuid.UUID) -> None:
         from app.review.requirements import builtin_version
         from app.db.models import RequirementVersion
         versions = (ctx.prompt_version, builtin_version(), db.scalar(select(func.max(RequirementVersion.version))))
-        if (run.receipt or {}).get("rules_proof_v1") != rules_proof(ctx, base_messages, options, versions):
+        confirmed_proof = (run.receipt or {}).get("rules_proof_v1")
+        if confirmed_proof != rules_proof(ctx, base_messages, options, versions):
+            # 确认依据失效始终禁止发送。只有本机复检确实发现问题时沿用原拦截状态与安全定位，
+            # 不生成范本新映射、不重新确认、不进入模型调用，也不把规则变更伪装成泄漏。
+            if confirmed_proof:
+                _, body = split_outbound(ctx.outbound_text)
+                chunks = split_chunks(outbound_lines(body, ctx.boundary_locs), effective_limit(model.chunk_chars))
+                fingerprint = review_fingerprint(base_messages, recheck_context(db, task.id), *options)
+                if not _precheck_all(db, run_id, [(chunk, ctx) for chunk in chunks], fingerprint):
+                    return
             _finish(db, run_id, status="failed", message="本轮确认依据缺失或规则已变更，请重新确认", task_status="awaiting_confirm")
             return
         if plan is not None and plan.empty:
@@ -381,6 +423,8 @@ def run_review(db: Session, run_id: uuid.UUID) -> None:
         nodes = load_node_views(db, task.id, ctx.quote_tables, file_ids=ctx.file_ids)
         from app.standards.compare import start as start_templates
         start_templates(db,ctx,run,nodes)
+        from app.checks.service import freeze_template_findings
+        freeze_template_findings(db, run, task)
         if not _set_progress(db, run_id, 0, total):
             return
         prepared = _prepare_chunks(db, ctx, chunks, nodes)

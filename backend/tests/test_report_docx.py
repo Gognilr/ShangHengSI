@@ -19,7 +19,12 @@ def report_case(make_user, ready_task, db_sessionmaker):
     user = make_user("report-owner")
     task = ready_task(user)
     with db_sessionmaker() as db:
-        run = ReviewRun(task_id=task.id, run_no=2, status="completed", stance="purchase", source="incoming",
+        from app.redaction.engine import build_outbound, map_snapshot
+        current = db.get(Task, task.id)
+        ids = [str(f.id) for f in db.scalars(select(TaskFile).where(TaskFile.task_id == task.id).order_by(TaskFile.seq))]
+        material = build_outbound(db, current, "review", file_ids=ids).text
+        run = ReviewRun(task_id=task.id, run_no=2, file_ids=ids, material_version=current.material_version,
+                        map_enc=map_snapshot(db, task.id, material), status="completed", stance="purchase", source="incoming",
                         main_doc_type="contract", model_name="mock-model", builtin_req_version="2026.11-1",
                         company_req_version=3, created_by=user.id, finished_at=datetime(2026, 10, 20, 0, 12, tzinfo=timezone.utc),
                         doc_summary="[我方]与[客户_A]订立合同", sanctions_level="attention", sanctions_reasons=["[客户_A]需核实"])
@@ -211,3 +216,19 @@ def test_prd_b04_local_and_run_report_include_image_coverage_and_seal_notice(rep
         assert stats_warn in text
         assert loc_warn in text
         assert docx_images.WARN_SEAL_MANUAL in text
+
+
+def test_legacy_report_without_snapshot_does_not_use_live_mapping(report_case, db_sessionmaker):
+    from app.review.service import run_detail
+    user, _, run = report_case
+    with db_sessionmaker() as db:
+        row = db.get(ReviewRun, run.id)
+        row.map_enc = None
+        row.file_ids = None
+        db.commit()
+        detail = run_detail(db, row)
+        _, data = build_run_report(db, row, user)
+    _, text = contents(data)
+    assert any("[客户_A]" in f.problem and f.marks.get("problem") for f in detail.findings)
+    assert "[客户_A]" in text and "Fictional Metals Trading FZE" not in text
+    assert "无法回溯" in text

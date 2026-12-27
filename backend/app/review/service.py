@@ -856,6 +856,36 @@ class _View:
             self.request_maps[call_id] = (_restorable(values), _date_pairs(values) if values else {})
         return self.request_maps[call_id]
 
+    def result_checked(self, value, call_ids):
+        """聚合字段只按保存的成功响应来源还原；多响应时仅采用一致值，旧字段无来源仍用已有轮快照。"""
+        if call_ids is None:
+            return self.checked(value)
+        from app.redaction.engine import _restorable, _date_pairs
+        run_ids = set()
+        cursor = self.run
+        while cursor is not None and cursor.task_id == self.task_id and cursor.created_by == self.run.created_by and cursor.id not in run_ids:
+            run_ids.add(cursor.id)
+            cursor = self.db.get(ReviewRun, cursor.base_run_id) if cursor.base_run_id else None
+        maps = []
+        for call_id in call_ids:
+            row = self.db.scalar(select(LlmCall).where(LlmCall.id == call_id, LlmCall.run_id.in_(run_ids),
+                LlmCall.task_id == self.task_id, LlmCall.user_id == self.run.created_by,
+                LlmCall.purpose == "review", LlmCall.status == "sent", LlmCall.body_cleared_at.is_(None)))
+            maps.append(json.loads(crypto.decrypt_text(row.restore_enc)) if row and row.restore_enc else {})
+        common = {k: v for k, v in maps[0].items() if all(m.get(k) == v for m in maps)} if maps else {}
+        date_maps = [_date_pairs(m) for m in maps]
+        # 日期歧义按实际请求逐个判定，不从键的交集消掉歧义后误还原。
+        date_values = [d or {} for d in date_maps]
+        dates = ({k: v for k, v in date_values[0].items() if all(d.get(k) == v for d in date_values)}
+                 if date_values else {})
+        old_mapping, old_dates = self.mapping, self.dates
+        self.mapping = _restorable(common)
+        self.dates = dates if not maps or any(d is not None for d in date_maps) or not all(maps) else None
+        try:
+            return self.checked(value)
+        finally:
+            self.mapping, self.dates = old_mapping, old_dates
+
     def finding(self, f: Finding, locations: dict[str, str]) -> FindingOut:
         if self.shared_findings is None:
             from app.content_drafts import shared_sources
@@ -953,9 +983,15 @@ def run_detail(db: DbSession, run: ReviewRun, *, include_pages=False) -> RunDeta
     if job_id is not None:
         queue_position = jobs.queue_position(db, job_id)
     from app.standards.service import snapshot
-    summary = view.checked(run.doc_summary)
+    sources = (run.receipt or {}).get("result_sources_v1")
+    summary = view.result_checked(run.doc_summary, sources.get("summary", []) if sources is not None else None)
+    def resolved(value, call_ids):
+        return view.result_checked(value, call_ids).text if value else value
+    reasons = (sources or {}).get("sanctions", [])
+    req_sources = (sources or {}).get("requirements", {})
+    note_sources = (sources or {}).get("requirement_notes", req_sources)
     detail = RunDetail(
-        receipt=({k: v for k, v in run.receipt.items() if k not in {"rules_proof_v1", "local_proof_v1"}} if run.receipt else run.receipt),
+        receipt=({k: v for k, v in run.receipt.items() if k not in {"rules_proof_v1", "local_proof_v1", "result_sources_v1"}} if run.receipt else run.receipt),
         template=snapshot(db,run),
         id=run.id, task_id=run.task_id, run_no=run.run_no, status=run.status, error_message=run.error_message,
         stance=run.stance, source=run.source, user_note=view.text(run.user_note), main_doc_type=run.main_doc_type,
@@ -965,9 +1001,10 @@ def run_detail(db: DbSession, run: ReviewRun, *, include_pages=False) -> RunDeta
         chunk_count=run.chunk_count, progress=_progress(run), coverage=_coverage(run, view),
         doc_summary=summary.text if run.doc_summary is not None else None, doc_summary_marks=list(summary.marks),
         sanctions=Sanctions(level=run.sanctions_level,
-                            reasons=[view.text(str(r)) or "" for r in (run.sanctions_reasons or [])]),
-        requirement_results=[RequirementResultOut(req_id=r.req_id, req_source=r.req_source, req_text=view.text(r.req_text) or "",
-                                                  dimension=r.dimension, verdict=r.verdict, note=view.text(r.note),
+                            reasons=[resolved(str(r), reasons[i] if i < len(reasons) else [] if sources is not None else None) or ""
+                                     for i, r in enumerate(run.sanctions_reasons or [])]),
+        requirement_results=[RequirementResultOut(req_id=r.req_id, req_source=r.req_source, req_text=resolved(r.req_text, req_sources.get(r.req_id, []) if sources is not None else None) or "",
+                                                  dimension=r.dimension, verdict=r.verdict, note=resolved(r.note, note_sources.get(r.req_id, []) if sources is not None else None),
                                                   unable_reason=normalize_unable_reason(r.verdict, r.unable_reason))
                              for r in results],
         findings=[view.finding(f, locations) for f in findings],

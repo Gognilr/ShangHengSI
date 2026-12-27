@@ -219,3 +219,20 @@ def run_findings(db, task, run):
         return json.loads(crypto.decrypt_text(run.local_checks_enc))
     except (ValueError, crypto.DecryptionError):
         raise unavailable() from None
+
+
+def freeze_template_findings(db, run, task):
+    """本轮所选材料的范本未匹配项没有正文锚点，只能按该轮来源快照展示。"""
+    import json
+    if run.task_id != task.id or not run.file_ids or not run.local_checks_enc:
+        return
+    rows = json.loads(crypto.decrypt_text(run.local_checks_enc))
+    rows = [r for r in rows if r.get("check_code") != "L-12"]
+    # compare.start 刚按当前审核范围重建的 L-12；不查其他任务或其他轮次。
+    for row in db.scalars(select(LocalFinding).where(LocalFinding.task_id == task.id,
+                                                    LocalFinding.check_code == "L-12").order_by(LocalFinding.id)):
+        rows.append(dict(id=row.id, check_code=row.check_code, severity=row.severity, locs=[],
+                         file_id=None, file_name="", location="本轮所选材料·范本对照",
+                         detail=crypto.decrypt_text(row.detail_enc)))
+    run.local_checks_enc = crypto.encrypt_text(json.dumps(rows, ensure_ascii=False))
+    db.commit()

@@ -392,12 +392,18 @@ def test_merge_reviews_rules():
         findings=[finding(title="缺少仲裁条款", missing=True, locs=[], quote=None, severity="中")],
         sanctions={"level": "需注意", "reasons": ["原因一"]}, doc_summary="第一段摘要"), ctx, nodes)
     r1.tokens_in, r1.tokens_out = 10, 5
+    r1.summary_call_id, r1.sanctions_call_ids = 101, [[101]]
+    for rr in r1.requirement_results:
+        rr.restore_call_id = 101
     r2 = validate_output(make(
         results=[{"req_id": a, "verdict": "issue", "note": "2issue"}, {"req_id": b, "verdict": "ok", "note": "2ok"}],
         findings=[finding(title="缺少仲裁条款", missing=True, locs=[], quote=None, severity="高"),
                   finding(locs=["F1-P23"], quote=nodes["F1-P23"].redacted_text[:10])],
         sanctions={"level": "无明显风险", "reasons": ["原因一", "原因二"]}, doc_summary="第二段摘要"), ctx, nodes)
     r2.tokens_in, r2.tokens_out = 20, 7
+    r2.summary_call_id, r2.sanctions_call_ids = 202, [[202], [202]]
+    for rr in r2.requirement_results:
+        rr.restore_call_id = 202
     outcomes = [ChunkOutcome(_chunk(1, 3, ["F1-P1"]), r1), ChunkOutcome(_chunk(2, 3, ["F1-P2"]), r2),
                 ChunkOutcome(_chunk(3, 3, ["F1-P3"]), None, "模型服务调用失败", 3, 1)]
     m = merge_reviews(ctx, outcomes)
@@ -408,6 +414,9 @@ def test_merge_reviews_rules():
     assert all(verdicts[i] == ("unable", MISSING_NOTE) for i in ids[3:])
     assert m.doc_summary == "第一段摘要" and m.sanctions_level == "attention"
     assert m.sanctions_reasons == ["原因一", "原因二"]
+    assert m.summary_call_id == 101 and m.sanctions_call_ids == [[101, 202], [202]]
+    provenance = {r.req_id: r.restore_call_id for r in m.requirement_results}
+    assert provenance[a] == provenance[b] == 202 and provenance[c] == 101
     # 缺失型问题跨段合并，取较高严重程度
     titles = [(f.title, f.severity) for f in m.findings]
     assert titles == [("缺少仲裁条款", "high"), ("违约金比例偏高", "high")]

@@ -258,7 +258,7 @@ class Outbound:
     call_id: int
     task_id: uuid.UUID
     status: str
-    request_text: str  # llm_calls.request_text
+    request_text: str  # 合法解密的 llm_calls 请求回执
     wire_text: str  # 模拟服务实际收到的请求体中全部消息的文字
     real_values: list[str]  # 本任务对照表中的全部真实值
     terms: list[str]  # 发送时已存在的已记住名称和自定义敏感词
@@ -271,10 +271,14 @@ def outbound_records(db_sessionmaker, requests) -> list[Outbound]:
         calls = list(db.scalars(select(LlmCall).order_by(LlmCall.id)))
         assert len(calls) == len(requests)
         terms = [(t.created_at, decrypt_text(t.term_enc)) for t in db.scalars(select(RedactionTerm))]
+        from app.llm.gateway import read_call_request_text
         for call, req in zip(calls, requests):
+            assert call.status == "sent" and call.request_text is None and call.request_text_enc
+            request_text = read_call_request_text(call)
+            assert request_text
             body = json.loads(req.content)
             out.append(Outbound(
-                call.id, call.task_id, call.status, call.request_text or "",
+                call.id, call.task_id, call.status, request_text,
                 "\n".join(m.get("content", "") for m in body.get("messages", [])),
                 load_real_values(db, call.task_id),
                 [text for created, text in terms if created <= call.created_at],

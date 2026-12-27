@@ -20,6 +20,7 @@ from app.db.models import (
     ReviewRun,
     Task,
 )
+from app.llm.gateway import read_call_request_text
 from app.redaction import engine
 from app.review import job, service
 from app.security import crypto
@@ -199,8 +200,11 @@ def test_review_success_writes_results(db_sessionmaker, owner, ready_task, llm):
         # 外发记录：一次 sent，请求中没有任何真实值（A-03）
         (call,) = llm_calls(db_sessionmaker)
         assert (call.status, call.purpose, call.run_id, call.task_id) == ("sent", "review", r.id, task.id)
+        assert call.request_text is None and call.request_text_enc
+        sent = read_call_request_text(call)
+        assert sent
         for real in (REAL_OUR_NAME, REAL_BUYER_NAME, "13800138000"):
-            assert real not in call.request_text
+            assert real not in sent
     assert len(requests) == 1
 
 
@@ -262,9 +266,10 @@ def test_docx_stories_stay_local_even_with_legacy_redacted_text(db_sessionmaker,
         assert stored.status == "completed"
         call, = db.scalars(select(LlmCall).where(LlmCall.run_id == run.id))
         assert call.status == "sent" and stored.receipt["rechecks"] == 1
+        assert call.request_text is None and call.request_text_enc
         current = db.get(Task, task.id)
         for sent in (engine.build_outbound(db, current, "review", file_ids=[str(file.id)]).text,
-                     json.dumps(json.loads(requests[0].content), ensure_ascii=False), call.request_text):
+                     json.dumps(json.loads(requests[0].content), ensure_ascii=False), read_call_request_text(call)):
             assert "[F1-P1]" in sent
             assert not any(key in sent for key in [*markers, *local, side_name, "旧版边栏留存", "13800138000"])
         assert not set(engine.task_texts(db, current)).intersection(local)
