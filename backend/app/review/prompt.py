@@ -187,9 +187,21 @@ def build_user_message(ctx: ReviewContext, chunk: Chunk | None = None, *,
         line_offset = len(prefix)
         spans = []
         if sources is not None:
-            for line in body.split("\n"):
-                spans.extend(replace(span, start=line_offset + span.start, end=line_offset + span.end)
-                             for span in ctx.line_sources.get(line, ()))
+            for index, line in enumerate(body.split("\n")):
+                piece = chunk.pieces[index] if chunk and chunk.pieces else None
+                if piece is None:
+                    spans.extend(replace(span, start=line_offset + span.start, end=line_offset + span.end)
+                                 for span in ctx.line_sources.get(line, ()))
+                else:
+                    # 续行重复定位头，但原始正文不重复；局部授权仅对原字符的同一来源生效。
+                    for span in ctx.line_sources.get(piece.original, ()):
+                        for lo, hi, offset in ((0, piece.prefix, line_offset),
+                                               (piece.start, piece.end, line_offset + piece.prefix - piece.start)):
+                            a, b = max(lo, span.start), min(hi, span.end)
+                            if a < b:
+                                spans.append(replace(span, start=offset + a, end=offset + b,
+                                                     text_start=(None if span.text_start is None else
+                                                                 span.text_start + a - span.start)))
                 line_offset += len(line) + 1
         add(prefix + body + "\n</document>", "document", spans)
     if ctx.law_refs:

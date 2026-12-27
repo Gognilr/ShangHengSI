@@ -30,7 +30,7 @@ from app.db.models import DocNode, Finding, LlmCall, RequirementResult, ReviewRu
 from app.llm.gateway import GatewayError, describe_reasons
 from app.redaction.leaks import public_review_block, review_fingerprint
 from app.redaction.recheck import recheck_context
-from app.review.chunking import Chunk, effective_limit, outbound_lines, split_chunks
+from app.review.chunking import BodyLimitError, Chunk, effective_limit, outbound_lines, split_chunks
 from app.review.coverage import build_coverage, gap_count, request_part
 from app.review.prompt import ReviewContext, build_messages, split_outbound
 from app.review.requirements import Requirement, group_requirements
@@ -421,6 +421,12 @@ def run_review(db: Session, run_id: uuid.UUID) -> None:
         chunks = split_chunks(outbound_lines(body, ctx.boundary_locs),
                               effective_limit(model.chunk_chars))
         total = len(chunks)
+        if any(chunk.pieces for chunk in chunks):
+            # 在断开原行之前对未拆分的完整消息做一次本机复检；实际每段照常复检。
+            full = Chunk(1, 1, [], "", "", frozenset())
+            fingerprint = review_fingerprint(base_messages, recheck_context(db, task.id), *options)
+            if not _precheck_all(db, run_id, [(full, ctx)], fingerprint):
+                return
         nodes = load_node_views(db, task.id, ctx.quote_tables, file_ids=ctx.file_ids)
         from app.standards.compare import start as start_templates
         start_templates(db,ctx,run,nodes)
@@ -442,6 +448,11 @@ def run_review(db: Session, run_id: uuid.UUID) -> None:
             outcomes = _send_chunks(db, run_id, prepared, nodes, total, fingerprint)
         if outcomes is None:  # 网关拦截（已置 blocked），或轮次 / 任务已删除
             return
+    except BodyLimitError as exc:
+        loc = str(exc) or "无定位行"
+        _finish(db, run_id, status="failed", message=f"正文 {loc} 的不可拆分内容超过上限，未发送本轮请求",
+                task_status="reviewed")
+        return
     except Exception:
         _finish(db, run_id, status="failed", message=MSG_INTERNAL, task_status="reviewed")
         raise  # job 记为 failed，last_error 只有异常类名

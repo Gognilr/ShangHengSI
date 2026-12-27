@@ -4,7 +4,7 @@
 - 长度按字符数计，只计正文行（含行首编号和换行），不计【主体说明】等。
 - 首选切分点：每个文件的第一行、标题、一级条款（由调用方给出 boundary_locs）。
 - 贪心：从一个切分点到下一个切分点之前为一个单元，能放进当前段就放入，放不下另起一段；
-  单元本身超过上限时按行切开；单行超过上限时独占一段（不在行内切开）。
+  单元本身超过上限时按行切开；长行保留原行及脱敏行偏移；不拆开放在括号中的代号和结构标注。
 """
 import re
 from dataclasses import dataclass
@@ -14,11 +14,24 @@ DEFAULT_LIMIT = 60000
 _LINE_LOC = re.compile(r"^\[([^\]]+)\]")
 
 
+class BodyLimitError(ValueError):
+    """不可拆分的单元已超出正文上限。只带位置编号。"""
+
+
+@dataclass(frozen=True)
+class LineSlice:
+    original: str  # 仅组装消息时持有；不入库
+    prefix: int
+    start: int  # 原始外发行的字符区间（含定位前缀计数）；end 不包含
+    end: int
+
+
 @dataclass(frozen=True)
 class OutLine:
     loc: str  # 行首方括号内的位置编号（节点 loc，或报价明细表汇总行的表格位置）
     text: str  # 整行文字（含 “[loc] ” 前缀），与外发文本中的行逐字相同
     boundary: bool  # 是否是首选切分点
+    piece: LineSlice | None = None
 
 
 @dataclass(frozen=True)
@@ -29,6 +42,9 @@ class Chunk:
     first_loc: str
     last_loc: str
     locs: frozenset[str]  # 本段全部行的位置编号（结果校验只保留本段内的位置）
+
+
+    pieces: tuple[LineSlice | None, ...] = ()
 
 
 def effective_limit(value) -> int:
@@ -57,8 +73,37 @@ def _size(line: OutLine) -> int:
     return len(line.text) + 1  # 含换行
 
 
+def _bounded_lines(lines, limit):
+    for line in lines:
+        if _size(line) <= limit:
+            yield line
+            continue
+        prefix = f"[{line.loc}] "
+        if not line.loc or not line.text.startswith(prefix) or len(prefix) + 1 >= limit:
+            raise BodyLimitError(line.loc)
+        # 不拆开代号和系统写入表格的结构标注。过长结构整轮停下，不截字。
+        atoms = iter(re.finditer(r"\[[^\[\]\n]*\]|【[^【】\n]*】|&(?:amp|lt|gt|quot|apos);", line.text[len(prefix):]))
+        atom = next(atoms, None)
+        size = limit - len(prefix) - 1
+        body = line.text[len(prefix):]
+        start = 0
+        while start < len(body):
+            end = min(start + size, len(body))
+            while atom is not None and atom.end() <= end:
+                atom = next(atoms, None)
+            if atom is not None and atom.start() < end < atom.end():
+                end = atom.start()
+            if end <= start:
+                raise BodyLimitError(line.loc)
+            a, b = len(prefix) + start, len(prefix) + end
+            yield OutLine(line.loc, prefix + body[start:end], line.boundary and start == 0,
+                          LineSlice(line.text, len(prefix), a, b))
+            start = end
+
+
 def split_chunks(lines: list[OutLine], limit: int) -> list[Chunk]:
     """正文总长不超过 limit 时只有 1 段；没有正文时也返回 1 个空段。"""
+    lines = list(_bounded_lines(lines, limit))
     groups: list[list[OutLine]] = []
     if sum(_size(x) for x in lines) <= limit:
         groups = [list(lines)]
@@ -92,5 +137,6 @@ def split_chunks(lines: list[OutLine], limit: int) -> list[Chunk]:
             groups.append(current)
     total = len(groups)
     return [Chunk(index=i, total=total, lines=[x.text for x in g], first_loc=g[0].loc if g else "",
-                  last_loc=g[-1].loc if g else "", locs=frozenset(x.loc for x in g))
+                  last_loc=g[-1].loc if g else "", locs=frozenset(x.loc for x in g),
+                  pieces=tuple(x.piece for x in g) if any(x.piece for x in g) else ())
             for i, g in enumerate(groups, start=1)]

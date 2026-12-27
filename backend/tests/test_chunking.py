@@ -38,12 +38,25 @@ def test_cuts_at_boundaries_greedily():
     assert all(sum(len(x) + 1 for x in c.lines) <= 1000 for c in chunks)
 
 
-def test_oversized_unit_split_by_lines_and_oversized_line_alone():
+def test_oversized_unit_preserves_bounded_line_slices():
     lines = [line("F1-P1", 400, True), line("F1-P2", 400), line("F1-P3", 400), line("F1-P4", 1500),
              line("F1-P5", 200)]
     chunks = split_chunks(lines, 1000)
-    assert locs(chunks) == [["F1-P1", "F1-P2"], ["F1-P3"], ["F1-P4"], ["F1-P5"]]
-    assert chunks[2].first_loc == chunks[2].last_loc == "F1-P4"
+    assert locs(chunks) == [["F1-P1", "F1-P2"], ["F1-P3"], ["F1-P4"], ["F1-P4", "F1-P5"]]
+    parts = [p for c in chunks for p in c.pieces if p]
+    assert parts[0].end == parts[1].start and parts[-1].end == len(lines[3].text)
+    assert "".join(p.original[p.start:p.end] for p in parts) == lines[3].text[len("[F1-P4] "):]
+    assert all(sum(len(s) + 1 for s in c.lines) <= 1000 for c in chunks)
+
+
+def test_long_cell_keeps_bracketed_codes_whole_or_stops_without_truncating():
+    import pytest
+    from app.review.chunking import BodyLimitError
+    raw = "[F1-R1] " + "双语abc" * 195 + "[供应商_12345678901234567890]" + "乙" * 300
+    parts = split_chunks(outbound_lines(raw, set()), 1000)
+    assert sum("[供应商_12345678901234567890]" in line for part in parts for line in part.lines) == 1
+    with pytest.raises(BodyLimitError, match="F1-R1"):
+        split_chunks(outbound_lines("[F1-R1] [" + "乙" * 1100 + "]", set()), 1000)
 
 
 def test_every_line_kept_once_in_order():

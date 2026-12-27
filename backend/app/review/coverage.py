@@ -40,7 +40,9 @@ def request_part(chunk, planned, result, kind):
         states[req.id] = ("failed" if result is None else "unanswered" if row is None or not row.returned
                           else row.verdict)
     return {"kind": kind, "index": chunk.index, "first_loc": chunk.first_loc,
-            "last_loc": chunk.last_loc, "states": states}
+            "last_loc": chunk.last_loc, "states": states,
+            "slices": [{"loc": chunk.lines[i][1:piece.prefix-2], "start": piece.start - piece.prefix,
+                        "end": piece.end - piece.prefix} for i, piece in enumerate(chunk.pieces) if piece]}
 
 
 def gap_count(parts):
@@ -54,6 +56,9 @@ def gap_notes(parts):
                     for state, label in _GAPS.items() if state in counts.values()]
         if messages:
             where = " 至 ".join(dict.fromkeys(x for x in (part["first_loc"], part["last_loc"]) if x))
+            if part.get("slices"):
+                where += "；外发行字符 " + "、".join(
+                    f"{s['loc']} 第 {s['start'] + 1}～{s['end']} 字" for s in part["slices"])
             unit = "组" if part["kind"] == "group" else "段"
             yield f"第 {part['index']} {unit}" + (f"（{where}）" if where else "") + "，" + "；".join(messages)
 
