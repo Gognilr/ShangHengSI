@@ -118,6 +118,7 @@ def dismiss(db, task, key, dismissed):
         c = check_view(db, task)["conclusion"]
         if key not in {e["id"] for level in ("severe", "hint", "dismissed") for e in c[level]}:
             raise NotFoundError("NOT_FOUND", "事项不存在，请刷新页面")
+        review_marks.bind_case(state, c, key)
         review_marks.update(state, key, status="dismissed")
     elif key in state["dismissed"]:
         review_marks.update(state, key, status="pending")
@@ -132,6 +133,7 @@ def mark_review(db, task, body):
     if body.key not in keys:
         raise NotFoundError("NOT_FOUND", "事项不存在，请刷新页面")
     record = load_conclusion(project)
+    review_marks.bind_case(record, result, body.key)
     review_marks.update(record, body.key, status=body.status, note=body.note, writes_note="note" in body.model_fields_set)
     _save_review(project, record)
 
@@ -456,7 +458,7 @@ def check_view(db, task):
     review = load_conclusion(project)
     view["conclusion"] = conclusion.build(
         view, bidders, local_only=task.policy == "local_only", model_state=project.model_state,
-        baseline=summary.get("baseline"), dismissed=review["dismissed"])
+        baseline=summary.get("baseline"), dismissed=review["dismissed"], review=review)
     conclusion.add_scope(view, summary.get("materials"), files, stage=project.stage, baseline=summary.get("baseline"))
     review_marks.project_review(view["conclusion"], review)
     return view

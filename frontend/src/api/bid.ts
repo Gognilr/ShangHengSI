@@ -183,7 +183,7 @@ export interface BidScopeSummary {
   state: string; counts: { files: number; bidders: number; tender_files: number; bid_files: number } | null
   checks: BidScopeCheck[]; manual_actions: BidManualAction[]
   finding_count: number; excluded_count?: number; first_finding_id: string | null; next_action: string | null
-  review_progress?: { done: number; total: number; clarify: number }
+  review_progress?: { done: number; total: number; clarify: number; pending?: number; confirmed?: number; dismissed?: number; raw_clue_rows?: number }
   coverage_note?: string; scans?: { done: number; total: number }
 }
 export interface BidCase {

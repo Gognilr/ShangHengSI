@@ -172,7 +172,8 @@ def _first_locations(d, entry):
 def _front(doc, d: _Data, scope: str):
     summary = d.view["conclusion"]["project_summary"]
     full = scope == "full"
-    findings = [e for e in d.findings.values() if not e["dismissed"] and (full or e["kind"] == "clue")]
+    scope_findings = [e for e in d.findings.values() if full or e["kind"] == "clue"]
+    findings = [e for e in scope_findings if e.get("review_state", "pending") == "pending"]
     actions = [a for a in summary["manual_actions"] if full or not a.get("check") or a["check"] == "comparison"]
     counts = summary["counts"]
     _sub(doc, "本次摘要")
@@ -202,8 +203,16 @@ def _front(doc, d: _Data, scope: str):
         details = " · ".join(filter(None, (STATE[row["state"]], row["basis"], _scope_counts(row), removed)))
         _para(doc, f"{row['title']} · 全项目 · {details}", size=9.5)
     _sub(doc, "待核实事项")
+    # 同一后端处置投影，去除已和发现事项共用键的人工核对项。
+    scope_rows = {e["id"]: e for e in scope_findings}
+    for action in actions:
+        scope_rows.setdefault(action["key"], action)
+    state_counts = {status: sum(r.get("review_state", "pending") == status for r in scope_rows.values())
+                    for status in ("pending", "confirmed", "dismissed", "clarify")}
+    _para(doc, f"本报告范围：待核实 {state_counts['pending']} 项，已确认 {state_counts['confirmed']} 项，"
+               f"已排除 {state_counts['dismissed']} 项，需澄清 {state_counts['clarify']} 项。", size=9.5)
     if findings:
-        first = d.findings[summary["first_finding_id"]] if full else findings[0]
+        first = findings[0]
         _para(doc, f"{len(findings)} 条{'跨家线索' if not full else '待核实事项'} · 首条：{_clip(first['title'], 110)} · {SOURCE[first['source']]}", size=9.5)
         if locations := _first_locations(d, first):
             _para(doc, locations, size=9.5)
