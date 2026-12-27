@@ -753,9 +753,8 @@ class _DocxParser:
         - 关系缺失或压缩包无此文件的记录 missing=True 并计入 missing_images（兼容 WARN_EMBEDDED）。
         """
         out: list[ParsedNode] = []
-        images: list[DocxImage] = []
-        owners: list[ParsedNode | None] = []
-        seen_idx: dict[str, int] = {}
+        # 按保留的那一次引用排序。页眉共用图不能提前占用正文的 OCR 名额。
+        selected: dict[str | int, tuple[DocxImage, ParsedNode | None]] = {}
         for node in nodes:
             if node.kind != "image":
                 out.append(node)
@@ -763,28 +762,22 @@ class _DocxParser:
             target, part, floating, paragraph, owner_node = self.placeholders[id(node)]
             if target is None or target.lower() not in self.pkg.members:
                 self.missing_images += 1
-                images.append(DocxImage(
+                selected[id(node)] = (DocxImage(
                     target="", after=len(out), parent_loc=node.parent_loc,
                     paragraph=paragraph, part=part, floating=floating, missing=True,
-                ))
-                owners.append(owner_node)
+                ), owner_node)
                 continue
             key = target.lower()
+            if key in selected:
+                if selected[key][0].part == "body" or part != "body":
+                    continue
+                del selected[key]
             entry = DocxImage(
                 target=target, after=len(out), parent_loc=node.parent_loc,
                 paragraph=paragraph, part=part, floating=floating, missing=False,
             )
-            if key not in seen_idx:
-                seen_idx[key] = len(images)
-                images.append(entry)
-                owners.append(owner_node)
-            else:
-                prev_i = seen_idx[key]
-                # 若此前仅在排除区域见过该图，而本次出现在正文，则升级为正文图（正文优先，且只出现一次）。
-                if images[prev_i].part != "body" and part == "body":
-                    images[prev_i] = entry
-                    owners[prev_i] = owner_node
-        return out, images, owners
+            selected[key] = (entry, owner_node)
+        return out, [img for img, _ in selected.values()], [owner for _, owner in selected.values()]
 
     def _header_footer_parts(self, body: etree._Element, by_id: dict[str, str]) -> tuple[list[str], list[str]]:
         """按各节 sectPr 中引用的顺序取页眉、页脚部件（去重）。"""

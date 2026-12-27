@@ -237,3 +237,28 @@ def test_prd_b04_mixed_sample_mutually_exclusive_counts_and_bid_parity():
     )
     bid_warnings = docx_images.strip_image_warnings(deferred.warnings) + docx_images.build_warnings(bid_stats)
     assert bid_warnings == inline.warnings
+
+def test_prd_b04_order_and_uncovered_locations():
+    """同图从页眉升级为正文，不抢占更早的正文图名额；第十三处仍有锚点。"""
+    import zipfile
+
+    src, dst = io.BytesIO(_mixed_b04_docx()), io.BytesIO()
+    with zipfile.ZipFile(src) as old, zipfile.ZipFile(dst, "w") as new:
+        for name in old.namelist():
+            data = old.read(name)
+            if name == "word/_rels/header1.xml.rels":
+                data = data.replace(b"hdr_cert.png", b"cert_over.png")
+            if name == "word/document.xml":
+                more = "".join(
+                    f'<w:p><w:r><w:t>附件{i}</w:t><w:drawing><a:blip r:embed="missing{i}"/></w:drawing></w:r></w:p>'
+                    for i in range(13)
+                )
+                data = data.replace(b"<w:sectPr>", more.encode() + b"<w:sectPr>")
+            new.writestr(name, data)
+    raw = dst.getvalue()
+    parsed = parse_docx(raw, 1)
+    picks = docx_images.select(raw, parsed)
+    result = docx_images.defer(raw, parsed, 1)
+    assert ([p.parent_loc for p in picks], "F1-P19" in "".join(result.warnings)) == (
+        ["F1-P1", "F1-P2", "F1-P3"], True
+    )

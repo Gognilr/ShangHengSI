@@ -187,3 +187,27 @@ def test_export_filename_uses_shanghai_day(monkeypatch):
 
     monkeypatch.setattr(report_docx, "datetime", Clock)
     assert report_docx._filename(SimpleNamespace(original_name="虚构报价.xlsx"), None) == "审核报告_虚构报价_20261021.docx"
+
+
+def test_prd_b04_local_and_run_report_include_image_coverage_and_seal_notice(report_case, db_sessionmaker):
+    """PRD-B04: 普通审核 Word 报告（含本地报告与 AI 报告）一致呈现内嵌图片互斥统计、未覆盖位置与签章人工核验提示。"""
+    from app.parsing import docx_images
+
+    user, task, run = report_case
+    stats_warn = "内嵌图片统计：发现 7 张（有效文字 1、无字 1、识别失败 1、尺寸跳过 1、预算耗尽 1、区域排除 2）"
+    loc_warn = "未覆盖图片位置：页眉 F1-H1（区域排除）、正文 F1-P3（识别失败）、文本框 F1-TB1（区域排除），请对照原件人工核验"
+    with db_sessionmaker() as db:
+        f = db.scalar(select(TaskFile).where(TaskFile.task_id == task.id).order_by(TaskFile.seq))
+        f.warnings = [docx_images.WARN_DONE.format(count=1), stats_warn, loc_warn, docx_images.WARN_SEAL_MANUAL]
+        db.get(ReviewRun, run.id).coverage = {
+            "requirements": {"total": 1, "issue": 1, "ok": 0, "na": 0, "unable": 0},
+            "warnings": [{"file": f.seq, "text": w} for w in f.warnings],
+        }
+        db.commit()
+        _, run_bytes = build_run_report(db, db.get(ReviewRun, run.id), user)
+        _, local_bytes = build_local_report(db, db.get(Task, task.id), user)
+    for raw in (run_bytes, local_bytes):
+        _, text = contents(raw)
+        assert stats_warn in text
+        assert loc_warn in text
+        assert docx_images.WARN_SEAL_MANUAL in text

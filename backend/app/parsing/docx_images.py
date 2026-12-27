@@ -177,15 +177,14 @@ def _format_uncovered(locations: list[dict]) -> str | None:
     if not locations:
         return None
     parts: list[str] = []
-    for item in locations[:12]:
+    for item in locations:
         region = _PART_LABEL.get(item.get("part") or "body", "非正文")
         if item.get("floating"):
             region += "浮动图"
         parent = item.get("parent_loc")
         status = _STATUS_LABEL.get(item.get("status") or "", "未覆盖")
         parts.append(f"{region} {parent}（{status}）" if parent else f"{region}（{status}）")
-    suffix = f" 等共 {len(locations)} 处" if len(locations) > 12 else ""
-    return "未覆盖图片位置：" + "、".join(parts) + suffix + "，请对照原件人工核验"
+    return "未覆盖图片位置：" + "、".join(parts) + "，请对照原件人工核验"
 
 
 def strip_image_warnings(warnings: list[str]) -> list[str]:

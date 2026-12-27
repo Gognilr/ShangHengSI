@@ -535,5 +535,10 @@ def build_local_report(db, task: Task, user: User) -> tuple[str, bytes]:
     files, main = _files(db, task)
     doc = _new_document()
     _basic(doc, task, files, main, user)
+    file_warnings = [(f.original_name, str(w)) for f in files for w in (f.warnings or [])]
+    if file_warnings:
+        _heading(doc, "二 覆盖说明与限制事项")
+        for name, warning in file_warnings:
+            doc.add_paragraph(_clean(f"{name}：{warning}"))
     _local(doc, db, task)
     return _filename(main, task), _finish(doc)

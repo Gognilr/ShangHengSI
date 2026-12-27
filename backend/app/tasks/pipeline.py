@@ -103,18 +103,19 @@ def _parse_bytes(ext: str, data: bytes, seq: int, ocr_used: int, report=None, *,
 
 def _old_ocr_pages(db: Session, old: TaskFile) -> int:
     """已解析文件占用的 OCR 页数：不重新解析、不运行 OCR、不改旧节点。"""
-    if old.storage_mode == "local":
-        # 统计已解析稿的历史用量，不因加新稿读取/复活旧原件。
-        if old.meta_enc:
-            meta = json.loads(crypto.decrypt_text(old.meta_enc))
+    # 空白图、识别失败也已消耗名额。加稿时优先沿用原统计，不读取或复活本地原件。
+    if old.meta_enc and (old.storage_mode == "local" or old.ext in ("docx", "doc", "wps", "rtf")):
+        meta = json.loads(crypto.decrypt_text(old.meta_enc))
+        if "ocr_pages" in meta:
             return int(meta["ocr_pages"])
+    if old.storage_mode == "local":
         return old.page_count or 0  # 保守兼容没有计数的旧本地记录
     if old.ext in ("png", "jpg"):
         return 1
     if old.ext == "pdf":
         # 不能按 OCR 节点计页：空白扫描页可能没有节点，却仍消耗页数预算。
         return len(pdf.inspect_pdf(storage.load_original(old.storage_key)).scanned_pages)
-    # DOCX 内嵌图片（V35-C-01）按识别出文字的图片张数计
+    # 旧稿没有尝试数，只能按识别出文字的图片张数计。
     locs = db.scalars(select(DocNode.loc).where(DocNode.file_id == old.id, DocNode.loc.like("%-IM%")))
     return len({m[1] for loc in locs if (m := re.match(r"^F\d+-IM(\d+)-", loc))})
 
@@ -171,8 +172,11 @@ def _parse_file(db: Session, task: Task, f: TaskFile, ocr_used: int, saved: list
             )
         )
     db.add_all(doc_nodes)
-    if f.storage_mode == 'local':
-        f.meta_enc = crypto.encrypt_text(json.dumps({'ocr_pages': parsed.ocr_pages}))
+    if f.storage_mode == 'local' or parsed.image_ocr_stats is not None:
+        meta = {"ocr_pages": parsed.ocr_pages}
+        if parsed.image_ocr_stats is not None:
+            meta["image_ocr_stats"] = parsed.image_ocr_stats.to_dict()
+        f.meta_enc = crypto.encrypt_text(json.dumps(meta))
     f.parser_version = version
     f.docx_grid = asdict(parsed.docx_grid) if parsed.docx_grid is not None else None
     f.page_count = parsed.page_count

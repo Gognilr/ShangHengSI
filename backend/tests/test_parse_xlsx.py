@@ -130,3 +130,19 @@ def test_truncated_zip_message_has_no_content():
     with pytest.raises(ParseError) as e:
         parse_xlsx(data[: len(data) // 2], 1)
     assert str(e.value) == MSG_CORRUPT
+
+def test_prd_b04_hidden_row_is_reviewed_hidden_sheet_is_local():
+    from app.parsing.xlsx import WARN_HIDDEN_ROWCOL, WARN_HIDDEN_SHEET, parse_xlsx
+
+    wb = Workbook()
+    wb.active["A1"] = "可见行"
+    wb.active["A2"] = "隐藏行仍审核"
+    wb.active.row_dimensions[2].hidden = True
+    hidden = wb.create_sheet()
+    hidden.sheet_state = "hidden"
+    hidden["A1"] = "隐藏表留在本地"
+    parsed = parse_xlsx(to_bytes(wb), 1)
+    assert [(n.loc, n.part) for n in parsed.nodes] == [
+        ("F1-S1-A1", "body"), ("F1-S1-A2", "body"), ("F1-S2-A1", "hidden_sheet")
+    ]
+    assert {WARN_HIDDEN_ROWCOL, WARN_HIDDEN_SHEET} <= set(parsed.warnings)

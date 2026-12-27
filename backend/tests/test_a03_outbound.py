@@ -397,3 +397,53 @@ def test_v351_ocr_correction_before_first_review(workspace, db_sessionmaker, mak
             assert run_retention(db)["tasks"] == 1
             assert not db.scalar(select(DocNode.id).where(DocNode.task_id == task_id, DocNode.ocr_original_enc.is_not(None)))
         assert client.get(fpath + "/raw").status_code == 404
+
+
+def test_prd_b04_review_wire_coverage_and_budget(db_sessionmaker, alice, llm, monkeypatch):
+    """混合图经正式上传、确认与模拟审核，核对实收、加密回执、报告和后续加稿预算。"""
+    import json
+    from app.db.models import LlmCall, ReviewRun, TaskFile, User
+    from app.export.report_docx import build_local_report, build_run_report
+    from app.llm.gateway import read_call_request_text
+    from app.main import API_PREFIX
+    from app.parsing import ocr
+    from app.tasks import pipeline, storage
+    from tests.acceptance_support import Sample
+    from tests.test_image_ocr import _mixed_b04_docx
+    from tests.test_report_docx import contents
+
+    c, h = alice
+    sent = llm("normal")
+    monkeypatch.setattr(pipeline, "MAX_OCR_PAGES_PER_TASK", 2)
+    # 明示签约方，防止验收助手将最长的 OCR 标记本身选作我方公司遮住。
+    effects = iter([[
+        ocr.OcrLine("证照复印件甲型标记", [30, 100, 300, 125], .99),
+        ocr.OcrLine("甲方：星海虚构重工有限公司", [30, 200, 400, 225], .99),
+    ], []])
+    monkeypatch.setattr(ocr, "recognize", lambda _: next(effects))
+    raw = _mixed_b04_docx()
+    tid = run_sample(c, h, db_sessionmaker, Sample("虚构七图.docx", raw))
+    detail = c.get(f"{API_PREFIX}/tasks/{tid}").json()["files"][0]
+    warnings = detail["warnings"]
+    assert any("有效文字 1、无字 1、识别失败 1、尺寸跳过 1、预算耗尽 1、区域排除 2" in w for w in warnings)
+    assert any("F1-H1" in w and "F1-TB1" in w for w in warnings)
+    with db_sessionmaker() as db:
+        calls = list(db.scalars(select(LlmCall).where(LlmCall.task_id == tid).order_by(LlmCall.id)))
+        assert len(calls) == len(sent) > 0
+        for call, req in zip(calls, sent):
+            messages = json.loads(req.content)["messages"]
+            assert all(isinstance(m["content"], str) for m in messages)
+            wire = "\n".join(m["content"] for m in messages)
+            assert call.status == "sent" and not call.request_text and call.request_text_enc
+            for text in (wire, read_call_request_text(call)):
+                assert text.count("甲型标记") == 1 and "F1-IM1-B1" in text and "星海虚构重工" not in text
+                assert all(s not in text for s in ("文本框说明", "页眉标识", "F1-TB1", "F1-H1", "data:image"))
+        task = db.get(Task, tid)
+        user = db.get(User, task.owner_id)
+        run = db.scalar(select(ReviewRun).where(ReviewRun.task_id == tid))
+        for _, document in (build_run_report(db, run, user), build_local_report(db, task, user)):
+            _, body = contents(document)
+            assert all(w in body for w in warnings)
+        f = db.scalar(select(TaskFile).where(TaskFile.task_id == tid))
+        assert storage.load_original(f.storage_key) == raw
+        assert pipeline._old_ocr_pages(db, f) == 2
