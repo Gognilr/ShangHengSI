@@ -463,3 +463,29 @@ def test_f01_catch_all_finding_merged_into_other_group():
     assert [(x.title, x.req_ids, x.severity) for x in out] == [
         ("单方解除权", ["C-07", "G-12"], "high"), ("预付无担保", ["C-02"], "medium"),
         ("发票未约定", ["C-16"], "medium"), ("期限含糊", ["G-02"], "medium")]
+
+
+def test_coverage_keeps_planned_holes_independently_of_best_verdict():
+    from app.review.coverage import request_part, gap_count, describe
+    from app.review.validate import ChunkOutcome, merge_reviews
+
+    ctx, nodes = sample("contract_basic")
+    ctx.requirements = ctx.requirements[:2]
+    a, b = (r.id for r in ctx.requirements)
+    outcomes = []
+    for no, results in enumerate((
+        [{"req_id": a, "verdict": "ok"}, {"req_id": b, "verdict": "issue"}],
+        [],
+        [{"req_id": a, "verdict": "na"}, {"req_id": b, "verdict": "ok"}],
+    ), 1):
+        chunk = _chunk(no, 3, [f"F1-P{no}"])
+        current = validate_output(make(results=results, findings=[]), ctx, nodes)
+        outcomes.append(ChunkOutcome(chunk, current))
+    parts = [request_part(o.chunk, ctx.requirements, o.review, "chunk") for o in outcomes]
+    best = merge_reviews(ctx, outcomes)
+    assert [r.verdict for r in best.requirement_results] == ["ok", "issue"]
+    assert [p["states"][a] for p in parts] == ["ok", "unanswered", "na"]
+    assert gap_count(parts) == 2 and gap_count(parts[:1]) == 0
+    assert any("F1-P2" in s and a in s and b in s for s in describe({"request_parts": parts}, {}))
+    failed_group = request_part(outcomes[0].chunk, ctx.requirements[:1], None, "group")
+    assert failed_group["states"] == {a: "failed"} and gap_count([failed_group]) == 1

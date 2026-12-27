@@ -28,6 +28,36 @@ def ai_instruction_notice(count: int) -> str:
     return f"文件含疑似写给 AI 的指令（{count} 处），结论可能受其影响，请人工核对相关条款"
 
 
+_GAPS = {"unable": "无法判断", "unanswered": "未答", "failed": "未取得结果"}
+
+
+def request_part(chunk, planned, result, kind):
+    """分母取实际请求的要求，不用返回行反推；仅存位置、标识与判定，不复制原文。"""
+    rows = {r.req_id: r for r in result.requirement_results} if result else {}
+    states = {}
+    for req in planned:
+        row = rows.get(req.id)
+        states[req.id] = ("failed" if result is None else "unanswered" if row is None or not row.returned
+                          else row.verdict)
+    return {"kind": kind, "index": chunk.index, "first_loc": chunk.first_loc,
+            "last_loc": chunk.last_loc, "states": states}
+
+
+def gap_count(parts):
+    return sum(state in _GAPS for part in parts for state in part["states"].values())
+
+
+def gap_notes(parts):
+    for part in parts:
+        counts = part["states"]
+        messages = [label + "：" + "、".join(k for k, v in counts.items() if v == state)
+                    for state, label in _GAPS.items() if state in counts.values()]
+        if messages:
+            where = " 至 ".join(dict.fromkeys(x for x in (part["first_loc"], part["last_loc"]) if x))
+            unit = "组" if part["kind"] == "group" else "段"
+            yield f"第 {part['index']} {unit}" + (f"（{where}）" if where else "") + "，" + "；".join(messages)
+
+
 def build_coverage(db: Session, task: Task, ctx: ReviewContext, review: ValidatedReview | None,
                    chunk_count: int, failed_chunks: list[dict]) -> dict:
     """只保存统计、位置编号和固定警告，不复制节点原文或审核文件名。"""
@@ -126,6 +156,7 @@ def describe(coverage: dict, file_names: dict[int, str]) -> list[str]:
     delta = coverage.get("delta")
     if isinstance(delta, dict):
         notes.append(delta_note(delta))
+    notes.extend(gap_notes(coverage.get("request_parts", [])))
     template=coverage.get('template',{})
     if template.get('blocked'):
         notes.append('公司范本对照未通过出口复检，本次未发送')

@@ -404,6 +404,7 @@ class ChunkOutcome:
     error: str | None = None  # 失败原因（给用户看的中文，不含原文）
     tokens_in: int = 0  # 失败分段已消耗的 token（成功分段的在 review 中）
     tokens_out: int = 0
+    request_parts: list[dict] = field(default_factory=list)
 
 
 def merge_reviews(ctx: ReviewContext, outcomes: list[ChunkOutcome]) -> ValidatedReview:

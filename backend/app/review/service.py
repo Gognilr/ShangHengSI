@@ -990,8 +990,13 @@ def run_detail(db: DbSession, run: ReviewRun, *, include_pages=False) -> RunDeta
     reasons = (sources or {}).get("sanctions", [])
     req_sources = (sources or {}).get("requirements", {})
     note_sources = (sources or {}).get("requirement_notes", req_sources)
+    receipt = ({k: v for k, v in run.receipt.items()
+                if k not in {"rules_proof_v1", "local_proof_v1", "result_sources_v1"}} if run.receipt else None)
+    if receipt is not None and "request_parts" in (run.coverage or {}):
+        from app.review.coverage import gap_count
+        receipt["coverage_gap_count"] = gap_count(run.coverage["request_parts"])
     detail = RunDetail(
-        receipt=({k: v for k, v in run.receipt.items() if k not in {"rules_proof_v1", "local_proof_v1", "result_sources_v1"}} if run.receipt else run.receipt),
+        receipt=receipt,
         template=snapshot(db,run),
         id=run.id, task_id=run.task_id, run_no=run.run_no, status=run.status, error_message=run.error_message,
         stance=run.stance, source=run.source, user_note=view.text(run.user_note), main_doc_type=run.main_doc_type,
