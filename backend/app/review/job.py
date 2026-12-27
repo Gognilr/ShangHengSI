@@ -34,7 +34,7 @@ from app.review.chunking import Chunk, effective_limit, outbound_lines, split_ch
 from app.review.coverage import build_coverage
 from app.review.prompt import ReviewContext, build_messages, split_outbound
 from app.review.requirements import Requirement, group_requirements
-from app.review.service import build_context, review_input_options
+from app.review.service import build_context, review_input_options, rules_proof
 from app.review.validate import (
     ChunkOutcome,
     DocNodeView,
@@ -327,6 +327,9 @@ def run_review(db: Session, run_id: uuid.UUID) -> None:
     db.commit()
     logger.info("run %s 开始", run_id)
 
+    if not run.file_ids or run.material_version is None or run.material_version != task.material_version:
+        _finish(db, run_id, status="failed", message="本轮材料依据缺失或已变更，请重新确认", task_status="awaiting_confirm")
+        return
     ctx: ReviewContext | None = None
     plan = None
     try:
@@ -338,10 +341,14 @@ def run_review(db: Session, run_id: uuid.UUID) -> None:
                 _finish(db, run_id, status="failed", message=plan.reason if plan else "主文件已移除，请全文重审",
                         task_status="reviewed")
                 return
-        ctx = build_context(db, task, stance=run.stance, source=run.source, user_note=run.user_note,
-                            main_doc_type=run.main_doc_type, file_ids=run.file_ids, delta=plan)
-        if plan is not None and plan.empty:  # 没有要交给模型的内容：本机直接出结果，不调用模型
-            _save(db, run_id, ctx, ValidatedReview("", [], [], None, []), chunk_count=1)
+        from app.security.errors import AppError
+        try:
+            ctx = build_context(db, task, stance=run.stance, source=run.source, user_note=run.user_note,
+                                main_doc_type=run.main_doc_type, file_ids=run.file_ids, delta=plan)
+        except AppError as exc:
+            if exc.code != "MATERIAL_CHANGED":
+                raise
+            _finish(db, run_id, status="failed", message="本轮所选材料不可用，请重新确认", task_status="awaiting_confirm")
             return
         base_messages = build_messages(ctx)
         template = db.get(StandardTemplate, run.template_id) if run.template_id else None
@@ -349,11 +356,20 @@ def run_review(db: Session, run_id: uuid.UUID) -> None:
             template = None
         options = review_input_options(db, ctx, run.model_id, model.chunk_chars, run.file_ids,
                                        run.use_shared_clauses, template, run.queued_at)
+        from app.review.requirements import builtin_version
+        from app.db.models import RequirementVersion
+        versions = (ctx.prompt_version, builtin_version(), db.scalar(select(func.max(RequirementVersion.version))))
+        if (run.receipt or {}).get("rules_proof_v1") != rules_proof(ctx, base_messages, options, versions):
+            _finish(db, run_id, status="failed", message="本轮确认依据缺失或规则已变更，请重新确认", task_status="awaiting_confirm")
+            return
+        if plan is not None and plan.empty:
+            _save(db, run_id, ctx, ValidatedReview("", [], [], None, []), chunk_count=1)
+            return
         _, body = split_outbound(ctx.outbound_text)
         chunks = split_chunks(outbound_lines(body, ctx.boundary_locs),
                               effective_limit(model.chunk_chars))
         total = len(chunks)
-        nodes = load_node_views(db, task.id, ctx.quote_tables)
+        nodes = load_node_views(db, task.id, ctx.quote_tables, file_ids=ctx.file_ids)
         from app.standards.compare import start as start_templates
         start_templates(db,ctx,run,nodes)
         if not _set_progress(db, run_id, 0, total):

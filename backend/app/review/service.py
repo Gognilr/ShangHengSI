@@ -43,7 +43,7 @@ from app.parsing.model import LOW_OCR_CONF, with_clause_no
 from app.llm.gateway import describe_reasons
 from app.llm import gateway, usage
 from app.redaction.engine import (build_outbound, learn_confirmed_names, load_redaction_map, load_date_pairs,
-                                  load_local_values, map_snapshot, run_redaction_map)
+                                  load_local_values, map_snapshot, run_redaction_map, run_date_pairs)
 from app.redaction.recheck import recheck, recheck_context
 from app.redaction.leaks import ReviewBlocked, has_material_hits, review_fingerprint, review_items, review_submission
 from app.redaction.restore import check, _LOCATION
@@ -268,6 +268,10 @@ def build_context(db: DbSession, task: Task, *, stance: str, source: str, user_n
         seqs = ids = None
     else:
         chosen = {str(fid) for fid in file_ids}
+        eligible = {str(f.id) for f in files if not f.original_deleted_at and not f.parse_error and not f.media
+                    and (task.kind != "assistant" or f.confirmed_at is not None)}
+        if not chosen or len(chosen) != len(file_ids) or not chosen <= eligible:
+            raise _conflict("MATERIAL_CHANGED", "本轮所选材料不可用，请重新确认")
         attachments = [f.doc_type for f in files if str(f.id) in chosen and str(f.id) != str(file_ids[0])]
         ids = [f.id for f in files if str(f.id) in chosen]
         seqs = {f.seq for f in files if str(f.id) in chosen}
@@ -277,6 +281,7 @@ def build_context(db: DbSession, task: Task, *, stance: str, source: str, user_n
     return ReviewContext(
         task=task, stance=stance, source=source, user_note=user_note, main_doc_type=main_doc_type,
         attachment_types=[t for t in attachments if t],
+        file_ids=tuple(ids) if ids is not None else None, file_seqs=frozenset(seqs) if seqs is not None else None,
         requirements=collect_requirements(db, doc_type=main_doc_type, stance=stance, source=source,
                                           user_note=user_note),
         company_profile=str(get_setting(db, "review.company_profile") or ""),
@@ -328,6 +333,13 @@ def review_input_options(db, ctx, model_id, chunk_chars, file_ids, use_template,
         shared = [str(row.id) for row in template_clauses(db, selector)]
     return (model_id, effective_limit(chunk_chars), file_ids, use_template, bool(ctx.delta),
             template.content_hash if template is not None else None, shared, laws)
+
+
+def rules_proof(ctx, messages, options, versions):
+    """不在明文回执中复制企业说明，只比较确认时的内容及规则版本。"""
+    empty = SimpleNamespace(real_values=(), terms=(), placeholders=(), kept=())
+    reqs = [(r.id, r.source, r.dimension, r.text) for r in ctx.requirements]
+    return review_fingerprint(messages, empty, reqs, ctx.stance, ctx.source, versions, options)
 
 
 def create_run(db: DbSession, task: Task, user: User, ip: str | None, use_template: bool = True,
@@ -477,6 +489,11 @@ def _launch(db: DbSession, task: Task, user: User, ip: str | None, *, stance: st
     use_template = use_template and delta is None
     queued_at = utcnow()
 
+    if file_ids is None:
+        files = list(db.scalars(select(TaskFile).where(TaskFile.task_id == task.id)
+                                .order_by(TaskFile.is_main.desc(), TaskFile.seq)))
+        file_ids = [str(f.id) for f in files]
+
     def prepare(note):
         ctx = build_context(db, task, stance=stance, source=source, user_note=note,
                             main_doc_type=main_doc_type, file_ids=file_ids, delta=delta)
@@ -485,9 +502,10 @@ def _launch(db: DbSession, task: Task, user: User, ip: str | None, *, stance: st
         template = None
         if use_template:
             from app.standards.service import choose
-            template = choose(db, task, main_doc_type)
+            template = choose(db, task, main_doc_type, file_seqs=ctx.file_seqs)
         options = review_input_options(db, ctx, model.id, model.chunk_chars, file_ids, use_template, template, queued_at)
-        return ctx, rc, messages, review_fingerprint(messages, rc, *options), template
+        versions = (ctx.prompt_version, builtin_version(), db.scalar(select(func.max(RequirementVersion.version))))
+        return ctx, rc, messages, review_fingerprint(messages, rc, *options), template, versions, rules_proof(ctx, messages, options, versions)
 
     def check(ctx, rc, messages):
         if ctx.delta is not None and ctx.delta.empty:
@@ -495,7 +513,7 @@ def _launch(db: DbSession, task: Task, user: User, ip: str | None, *, stance: st
         return recheck("\n".join(m["content"] for m in messages), real_values=rc.real_values, terms=rc.terms,
                        placeholders=rc.placeholders, kept=rc.kept, term_refs=rc.term_refs)
 
-    ctx, rc, messages, fingerprint, template = prepare(user_note)
+    ctx, rc, messages, fingerprint, template, versions, proof = prepare(user_note)
     ready_fingerprint = fingerprint
     existing = task.outbound_block
     if existing and fingerprint in (existing["fingerprint"], existing.get("submitted_fingerprint")):
@@ -514,7 +532,7 @@ def _launch(db: DbSession, task: Task, user: User, ip: str | None, *, stance: st
             if not delta.available:
                 raise _conflict("DELTA_UNAVAILABLE", delta.reason)
         user_note = task.user_note_redacted
-        ctx, rc, messages, ready_fingerprint, template = prepare(user_note)
+        ctx, rc, messages, ready_fingerprint, template, versions, proof = prepare(user_note)
         if existing and ready_fingerprint in (existing["fingerprint"], existing.get("submitted_fingerprint")):
             raise ReviewBlocked(existing)
         reasons = check(ctx, rc, messages)
@@ -537,14 +555,16 @@ def _launch(db: DbSession, task: Task, user: User, ip: str | None, *, stance: st
         task_id=task.id, run_no=run_no, status="queued", stance=stance, source=source,
         user_note=user_note, main_doc_type=main_doc_type,
         model_id=model.id, model_label=model.display_name, model_name=model.model_name,
-        prompt_version=load_system_template()[0], builtin_req_version=builtin_version(),
-        company_req_version=db.scalar(select(func.max(RequirementVersion.version))),
-        created_by=user.id, queued_at=queued_at, receipt=_receipt(db, task, model.display_name, file_ids),
+        prompt_version=versions[0], builtin_req_version=versions[1], company_req_version=versions[2],
+        created_by=user.id, queued_at=queued_at, receipt={**_receipt(db, task, model.display_name, file_ids), "rules_proof_v1": proof},
         file_ids=file_ids, material_version=task.material_version, use_shared_clauses=use_template and delta is None,
         scope="delta" if delta is not None else "full", base_run_id=delta.base_run.id if delta is not None else None,
         map_enc=map_snapshot(db, task.id),
         outbound_fingerprint=ready_fingerprint,
     )
+    from app.checks.service import local_evidence
+    local_proof, _ = local_evidence(db, task, [uuid.UUID(i) for i in file_ids])
+    run.receipt = {**run.receipt, "local_proof_v1": local_proof}
     db.add(run)
     if template is not None:
         run.template_id = template.id
@@ -663,7 +683,8 @@ class _View:
         self.task_id = task_id
         # 按轮次还原：用该轮创建时的对照表快照（改我方后旧轮次的 [我方] 仍指原来的一方，V36-R-03）
         self.mapping = run_redaction_map(db, run) if run is not None else load_redaction_map(db, task_id)
-        self.dates = load_date_pairs(db, task_id)
+        self.dates = run_date_pairs(run) if run is not None else load_date_pairs(db, task_id)
+        self.use_live_locals = run is None
         self.locals = {}
         self.shared_findings = None
         self.can_read_laws = None
@@ -680,7 +701,7 @@ class _View:
 
     def checked(self, value: str | None, *, clause=False, loc=None):
         locs = {m.group().strip('[]') for m in _LOCATION.finditer(value or '')}
-        if loc and loc not in self.locals:
+        if self.use_live_locals and loc and loc not in self.locals:
             self.locals[loc] = load_local_values(self.db, self.task_id, loc)
         result = check(value, self.mapping, clause=clause, locations=self.readable(locs), dates=self.dates,
                        local=self.locals.get(loc))
@@ -884,7 +905,7 @@ def run_detail(db: DbSession, run: ReviewRun, *, include_pages=False) -> RunDeta
     from app.standards.service import snapshot
     summary = view.checked(run.doc_summary)
     detail = RunDetail(
-        receipt=run.receipt,
+        receipt=({k: v for k, v in run.receipt.items() if k not in {"rules_proof_v1", "local_proof_v1"}} if run.receipt else run.receipt),
         template=snapshot(db,run),
         id=run.id, task_id=run.task_id, run_no=run.run_no, status=run.status, error_message=run.error_message,
         stance=run.stance, source=run.source, user_note=view.text(run.user_note), main_doc_type=run.main_doc_type,

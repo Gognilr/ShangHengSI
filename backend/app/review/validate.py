@@ -444,7 +444,7 @@ def merge_reviews(ctx: ReviewContext, outcomes: list[ChunkOutcome]) -> Validated
 
 
 def load_node_views(db: Session, task_id: uuid.UUID,
-                    quote_tables: list[QuoteTable] | tuple = ()) -> dict[str, DocNodeView]:
+                    quote_tables: list[QuoteTable] | tuple = (), *, file_ids=None) -> dict[str, DocNodeView]:
     """本任务正文节点，按文档顺序；另加报价明细表的汇总行（Q-72 ⑥）：
 
     汇总行按外发时的文字校验引用，原文快照为汇总行文字按对照表还原的结果，入库位置换成表头行第一个单元格。
@@ -453,10 +453,11 @@ def load_node_views(db: Session, task_id: uuid.UUID,
                                       _render, redacted_to_original)
     from app.redaction import detect
 
-    rows = db.scalars(
-        select(DocNode).join(TaskFile, TaskFile.id == DocNode.file_id)
-        .where(DocNode.task_id == task_id, DocNode.part == "body").order_by(TaskFile.seq, DocNode.ord)
-    )
+    query = select(DocNode).join(TaskFile, TaskFile.id == DocNode.file_id).where(
+        DocNode.task_id == task_id, DocNode.part == "body")
+    if file_ids is not None:
+        query = query.where(DocNode.file_id.in_(file_ids))
+    rows = db.scalars(query.order_by(TaskFile.seq, DocNode.ord))
     views = {r.loc: DocNodeView(r.loc, r.redacted_text or "", crypto.decrypt_text(r.text_enc) if r.text_enc else "",
                                 r.clause_no, part=r.part) for r in rows}
     originals = [NodeIn(v.loc, v.text, v.clause_no) for v in views.values()]
@@ -485,7 +486,7 @@ def load_node_views(db: Session, task_id: uuid.UUID,
         from app.checks.service import load_inputs, table_notes
 
         mapping = load_redaction_map(db, task_id)
-        notes = table_notes(*load_inputs(db, task_id))
+        notes = table_notes(*load_inputs(db, task_id, file_ids=file_ids))
         for t in quote_tables:
             line = summary_text(t, notes.get(t.loc))
             views[t.loc] = DocNodeView(t.loc, line, restore(line, mapping), None, target_loc=t.first_loc)
@@ -589,7 +590,7 @@ def review_once(db: Session, ctx: ReviewContext, *, run: ReviewRun, user_id: uui
     """
     messages = build_messages(ctx, chunk)
     if nodes is None:
-        nodes = load_node_views(db, ctx.task.id, ctx.quote_tables)
+        nodes = load_node_views(db, ctx.task.id, ctx.quote_tables, file_ids=ctx.file_ids)
     tokens_in = tokens_out = 0
     call_ids: list[int] = []
     stream = None

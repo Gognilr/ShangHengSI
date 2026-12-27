@@ -81,9 +81,12 @@ def view(db,row,detail=False):
     return result
 
 
-def choose(db,task,doc_type=None):
+def choose(db,task,doc_type=None, *, file_seqs=None):
     if task.policy!='ai':return None
-    queries=db.scalars(select(TaskClauseVector.embedding).where(TaskClauseVector.task_id==task.id)).all()
+    query = select(TaskClauseVector.embedding).where(TaskClauseVector.task_id == task.id)
+    if file_seqs is not None:
+        query = query.where(TaskClauseVector.file_seq.in_(file_seqs))
+    queries = db.scalars(query).all()
     if not queries:return None
     if doc_type is None:
         doc_type=db.scalar(select(TaskFile.doc_type).where(TaskFile.task_id==task.id,TaskFile.is_main.is_(True)))

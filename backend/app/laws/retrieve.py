@@ -66,7 +66,7 @@ def prepare(db,ctx,chunk,nodes):
     locs=set(nodes) if chunk is None else set(chunk.locs)
     stored=db.scalars(select(TaskClauseVector).where(TaskClauseVector.task_id==ctx.task.id,
                                                     TaskClauseVector.model==engine.model_id())).all()
-    vectors=[r.embedding for r in stored if set(r.locs)&locs]
+    vectors=[r.embedding for r in stored if r.locs and set(r.locs) <= nodes.keys() and set(r.locs)&locs]
     if not stored:
         kinds=dict(db.execute(select(DocNode.loc,DocNode.kind).where(DocNode.task_id==ctx.task.id)).all())
         values=[SimpleNamespace(loc=n.loc,part='body',kind=kinds.get(n.loc,'paragraph'),clause_no=n.clause_no,text=n.text)

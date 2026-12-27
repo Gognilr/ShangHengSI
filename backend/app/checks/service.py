@@ -45,11 +45,14 @@ def evaluate(nodes: list[CheckNode], files: list[CheckFile], today: date, laws: 
     return Evaluation(results, tables)
 
 
-def load_inputs(db, task_id: uuid.UUID) -> tuple[list[CheckNode], list[CheckFile]]:
-    files = list(db.scalars(select(TaskFile).where(TaskFile.task_id == task_id).order_by(TaskFile.seq)))
+def load_inputs(db, task_id: uuid.UUID, *, file_ids=None) -> tuple[list[CheckNode], list[CheckFile]]:
+    query = select(TaskFile).where(TaskFile.task_id == task_id)
+    if file_ids is not None:
+        query = query.where(TaskFile.id.in_(file_ids))
+    files = list(db.scalars(query.order_by(TaskFile.seq)))
     seqs = {f.id: f.seq for f in files}
     rows = db.scalars(select(DocNode).join(TaskFile, TaskFile.id == DocNode.file_id)
-                      .where(DocNode.task_id == task_id, DocNode.part == "body").order_by(TaskFile.seq, DocNode.ord))
+                      .where(DocNode.task_id == task_id, DocNode.file_id.in_(seqs), DocNode.part == "body").order_by(TaskFile.seq, DocNode.ord))
     nodes = [CheckNode(n.loc, crypto.decrypt_text(n.text_enc) if n.text_enc else "", seqs[n.file_id], n.clause_no,
                        n.hidden_spans, crypto.decrypt_text(n.formula_enc) if n.formula_enc else None,
                        n.sheet, n.cell_ref, n.ocr_conf, n.bbox) for n in rows]
@@ -142,17 +145,28 @@ def local_summary(db, task, file_ids=None) -> str:
     if file_ids is not None:
         query = query.where(LocalFinding.file_id.in_(list(file_ids)))
     rows = db.scalars(query.order_by(LocalFinding.id))
+    if file_ids is not None:
+        locs = set(db.scalars(select(DocNode.loc).where(DocNode.task_id == task.id, DocNode.file_id.in_(file_ids))))
+        rows = [r for r in rows if r.locs and set(r.locs) <= locs]
     return "\n".join(f"[{r.check_code}] {r.ai_summary}" for r in rows)
 
 
-def list_findings(db, task) -> list[dict]:
+def list_findings(db, task, *, file_ids=None) -> list[dict]:
     if task.status in ("parsing", "parse_failed"):
         return []
-    files = {f.id: f for f in db.scalars(select(TaskFile).where(TaskFile.task_id == task.id))}
+    file_query = select(TaskFile).where(TaskFile.task_id == task.id)
+    if file_ids is not None:
+        file_query = file_query.where(TaskFile.id.in_(file_ids))
+    files = {f.id: f for f in db.scalars(file_query)}
     # 位置只取未加密元数据；报告在原文清理后仍可复用。
     nodes = {r.loc: r for r in db.execute(select(DocNode.loc, DocNode.sheet, DocNode.cell_ref, DocNode.clause_no)
-                                         .where(DocNode.task_id == task.id))}
-    rows = list(db.scalars(select(LocalFinding).where(LocalFinding.task_id == task.id).order_by(LocalFinding.id)))
+                                         .where(DocNode.task_id == task.id, DocNode.file_id.in_(files)))}
+    query = select(LocalFinding).where(LocalFinding.task_id == task.id)
+    if file_ids is not None:
+        query = query.where(LocalFinding.file_id.in_(files))
+    rows = list(db.scalars(query.order_by(LocalFinding.id)))
+    if file_ids is not None:
+        rows = [r for r in rows if r.locs and set(r.locs) <= nodes.keys()]
     rows.sort(key=lambda r: ({"high": 0, "medium": 1, "low": 2}[r.severity], r.id))
     out = []
     for row in rows:
@@ -171,3 +185,34 @@ def list_findings(db, task) -> list[dict]:
                         file_id=str(row.file_id) if row.file_id else None, file_name=name,
                         location=" ".join(x for x in (name, shown) if x), detail=crypto.decrypt_text(row.detail_enc)))
     return out
+
+
+def local_evidence(db, task, file_ids):
+    """只存不可逆的核对依据；没有独立密文快照时，不跨重算猜测历史记录。"""
+    from types import SimpleNamespace
+    from app.redaction.leaks import review_fingerprint
+    rows = list_findings(db, task, file_ids=file_ids)
+    proof = review_fingerprint([], SimpleNamespace(real_values=(), terms=(), placeholders=(), kept=()),
+                               "review-local-v1", [str(i) for i in file_ids], rows)
+    return proof, rows
+
+
+def run_findings(db, task, run):
+    """历史接口与 Word 共用：旧范围、来源缺失或内容已变更时不给最新检查。"""
+    from app.security.errors import AppError
+    def unavailable():
+        return AppError(409, "RUN_LOCAL_UNAVAILABLE", "本轮本地校验依据缺失或已失效，无法回溯")
+    if run.task_id != task.id or not run.file_ids or not (run.receipt or {}).get("local_proof_v1"):
+        raise unavailable()
+    try:
+        ids = [uuid.UUID(fid) for fid in run.file_ids]
+    except (TypeError, ValueError, AttributeError):
+        raise unavailable() from None
+    available = set(db.scalars(select(TaskFile.id).where(TaskFile.task_id == task.id, TaskFile.id.in_(ids),
+                                                        TaskFile.original_deleted_at.is_(None))))
+    if available != set(ids):
+        raise unavailable()
+    proof, rows = local_evidence(db, task, ids)
+    if proof != run.receipt["local_proof_v1"]:
+        raise unavailable()
+    return rows

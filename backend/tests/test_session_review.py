@@ -56,9 +56,9 @@ def _job(sm, kind, tid):
                          .order_by(Job.id.desc()))
 
 
-def _session(c, h, sm, *, review=False, confirm=True):
+def _session(c, h, sm, *, review=False, confirm=True, extras=()):
     tid = c.post(BASE, headers=h, json={"review_intent": True} if review else None).json()["id"]
-    r = c.post(f"{BASE}/{tid}/files", headers=h, files=[("files", ("虚构合同.docx", SAMPLE.read_bytes()))])
+    r = c.post(f"{BASE}/{tid}/files", headers=h, files=[("files", ("虚构合同.docx", SAMPLE.read_bytes())), *extras])
     assert r.status_code == 200, r.text
     with sm() as db:
         job = _job(sm, "parse", tid)
@@ -251,3 +251,78 @@ def test_date_shift_new_session_only(files_dir, model, make_user, login, db_sess
                 assert "2026年3月5日" not in node.redacted_text and engine.load_date_pairs(db, task.id)
             else:
                 assert node.redacted_text == text and "@date_shift_days" not in engine._load_full_map(db, task.id)
+
+
+def test_queued_review_refuses_missing_selected_file(files_dir, model, make_user, login, db_sessionmaker):
+    seen, _ = model
+    user = make_user("scope")
+    client, token = login(user.username)
+    headers = {"X-CSRF-Token": token}
+    tid, detail = _session(client, headers, db_sessionmaker)
+    response = client.post(f"{BASE}/{tid}/runs", headers=headers, json={
+        "stance": "sales", "source": "outgoing", "expected_material_version": detail["material_version"], "file_ids": [detail["files"][0]["id"]]})
+    assert response.status_code == 201, response.text
+    job = _job(db_sessionmaker, "review", tid)
+    with db_sessionmaker() as db:
+        run = db.get(ReviewRun, uuid.UUID(job.payload["run_id"]))
+        run.file_ids = [*run.file_ids, str(uuid.uuid4())]
+        db.commit()
+        review_job.handle_review(db, job.payload)
+        db.refresh(run)
+        assert run.status == "failed" and "重新确认" in run.error_message
+    assert not seen
+
+def test_selected_session_material_limits_requests_and_quote_nodes(files_dir, model, make_user, login, db_sessionmaker):
+    from docx import Document
+    from io import BytesIO
+    from app.review.validate import load_node_views
+
+    marker = "蓝莓附页独有标记"
+    extra = Document()
+    same = next(p.text for p in Document(SAMPLE).paragraphs if p.text.strip())
+    extra.add_paragraph(same)
+    extra.add_paragraph(marker)
+    data = BytesIO()
+    extra.save(data)
+    seen, _ = model
+    user = make_user("selected")
+    client, token = login(user.username)
+    headers = {"X-CSRF-Token": token}
+    tid, detail = _session(client, headers, db_sessionmaker,
+                           extras=[("files", ("虚构附页.docx", data.getvalue()))])
+    main, other = sorted(detail["files"], key=lambda f: f["seq"])
+    for chosen, included in (([main["id"]], False), ([main["id"], other["id"]], True)):
+        seen.clear()
+        response = client.post(f"{BASE}/{tid}/runs", headers=headers, json={
+            "stance": "sales", "source": "outgoing", "expected_material_version": detail["material_version"],
+            "main_file_id": main["id"], "file_ids": chosen})
+        assert response.status_code == 201, response.text
+        with db_sessionmaker() as db:
+            review_job.run_review(db, uuid.UUID(response.json()["id"]))
+            nodes = load_node_views(db, uuid.UUID(tid), file_ids=[uuid.UUID(fid) for fid in chosen])
+            assert any(marker in n.text for n in nodes.values()) == included
+        assert seen
+        outgoing = [x["messages"][-1]["content"] for x in seen]
+        assert any(marker in text for text in outgoing) == included
+        if not included:
+            assert all(f"F{other['seq']}-" not in text for text in outgoing)
+
+
+def test_queued_rule_change_requires_reconfirmation(files_dir, model, make_user, login, db_sessionmaker):
+    from app.admin.settings_store import set_setting
+
+    seen, _ = model
+    user = make_user("frozen")
+    client, token = login(user.username)
+    headers = {"X-CSRF-Token": token}
+    tid, detail = _session(client, headers, db_sessionmaker)
+    response = client.post(f"{BASE}/{tid}/runs", headers=headers, json={
+        "stance": "sales", "source": "outgoing", "expected_material_version": detail["material_version"]})
+    assert response.status_code == 201, response.text
+    with db_sessionmaker() as db:
+        set_setting(db, "review.company_profile", "虚构企业乙版说明", None)
+        db.commit()
+        rid = uuid.UUID(response.json()["id"])
+        review_job.run_review(db, rid)
+        assert "重新确认" in db.get(ReviewRun, rid).error_message
+    assert not seen

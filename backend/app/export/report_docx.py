@@ -150,7 +150,7 @@ def _filename(main, task, prefix="审核报告"):
 
 def _basic(doc, task, files, main, user, run=None):
     _heading(doc, "一 基本信息")
-    filenames = [main.original_name if main else task.title] + [f"附件：{file.original_name}" for file in files if file != main]
+    filenames = [main.original_name if main else ("无法回溯本轮主文件" if run is not None else task.title)] + [f"附件：{file.original_name}" for file in files if file != main]
     if run is None:
         version, when = "—", "—"
     else:
@@ -168,9 +168,17 @@ def _basic(doc, task, files, main, user, run=None):
         doc.add_paragraph("未做 AI 审核")
 
 
-def _local(doc, db, task):
+def _local(doc, db, task, run=None):
     _heading(doc, "五 本地校验结果")
-    items = list_findings(db, task)
+    from app.checks.service import run_findings
+    from app.security.errors import AppError
+    try:
+        items = run_findings(db, task, run) if run is not None else list_findings(db, task)
+    except AppError as exc:
+        if exc.code != "RUN_LOCAL_UNAVAILABLE":
+            raise
+        doc.add_paragraph(exc.message)
+        return
     if not items:
         doc.add_paragraph("本地校验未发现问题")
     else:
@@ -218,6 +226,8 @@ def _changes(doc, db, run, main):
 def _run_files(db, run):
     task = db.get(Task, run.task_id)
     files, main = _files(db, task)
+    if not run.file_ids:
+        return task, [], None
     if run.file_ids:
         files_by_id = {str(file.id): file for file in files}
         files = [files_by_id[str(fid)] for fid in run.file_ids if str(fid) in files_by_id]
@@ -520,7 +530,7 @@ def build_run_report(db, run: ReviewRun, user: User) -> tuple[str, bytes]:
                rows, (1, 1, 1.5, 3, 4.5, 5.5, 5, 2.2, 3))
     else:
         doc.add_paragraph("本次没有列出问题条目。结果由 AI 生成，仅供参考，请以人工复核为准。")
-    _local(doc, db, task)
+    _local(doc, db, task, run)
     _heading(doc, "六 审核要求逐条结论")
     if detail.requirement_results:
         _table(doc, ("编号", "内容", "结论", "备注"),

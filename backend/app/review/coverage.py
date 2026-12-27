@@ -44,13 +44,15 @@ def build_coverage(db: Session, task: Task, ctx: ReviewContext, review: Validate
 
     excluded: Counter[tuple[int, str]] = Counter()
     low_pages: dict[int, set[int]] = defaultdict(set)
-    rows = db.execute(
+    query = (
         select(TaskFile.seq, DocNode.part, DocNode.page, DocNode.ocr_conf)
         .join(TaskFile, TaskFile.id == DocNode.file_id)
         .where(DocNode.task_id == task.id)
         .order_by(TaskFile.seq, DocNode.ord)
     )
-    for seq, part, page, confidence in rows:
+    if ctx.file_ids is not None:
+        query = query.where(TaskFile.id.in_(ctx.file_ids))
+    for seq, part, page, confidence in db.execute(query):
         if part != "body":
             excluded[(seq, part)] += 1
         if (part == "body" and confidence is not None
@@ -72,14 +74,19 @@ def build_coverage(db: Session, task: Task, ctx: ReviewContext, review: Validate
             quote_tables.append({"file": int(match.group(1)), "loc": table.loc, "rows": table.rows})
 
     warnings: list[dict] = []
-    files = db.scalars(select(TaskFile).where(TaskFile.task_id == task.id).order_by(TaskFile.seq))
+    query = select(TaskFile).where(TaskFile.task_id == task.id)
+    if ctx.file_ids is not None:
+        query = query.where(TaskFile.id.in_(ctx.file_ids))
+    files = db.scalars(query.order_by(TaskFile.seq))
     for file in files:
         for warning in file.warnings or []:
             warnings.append({"file": file.seq, "text": str(warning)})
 
     # V31Q-67 ①：L-21 只计数量，结果页与报告首页据此加固定提醒
-    ai_instructions = len(db.scalars(select(LocalFinding.id).where(
-        LocalFinding.task_id == task.id, LocalFinding.check_code == "L-21")).all())
+    query = select(LocalFinding.id).where(LocalFinding.task_id == task.id, LocalFinding.check_code == "L-21")
+    if ctx.file_ids is not None:
+        query = query.where(LocalFinding.file_id.in_(ctx.file_ids))
+    ai_instructions = len(db.scalars(query).all())
 
     is_chunked = chunk_count > 1
     failed = [

@@ -44,7 +44,8 @@ def start(db,ctx,run,nodes):
         db.commit();return
     stored=db.scalars(select(TaskClauseVector).where(TaskClauseVector.task_id==ctx.task.id)).all()
     if stored:
-        source=[dict(loc=r.first_loc,locs=r.locs,vector=r.embedding,title=_title(nodes,r.first_loc)) for r in stored]
+        source=[dict(loc=r.first_loc,locs=r.locs,vector=r.embedding,title=_title(nodes,r.first_loc)) for r in stored
+                if r.first_loc in nodes and r.locs and set(r.locs) <= nodes.keys()]
     else:
         kinds=dict(db.execute(select(DocNode.loc,DocNode.kind).where(DocNode.task_id==ctx.task.id)).all())
         parsed=first_level([SimpleNamespace(loc=n.loc,kind=kinds.get(n.loc,'paragraph'),part='body',clause_no=n.clause_no,text=n.text) for n in nodes.values()])

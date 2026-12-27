@@ -73,6 +73,8 @@ class ReviewContext:
     template_candidates: list[dict] = field(default_factory=list)
     template_section: str = ''
     template_stats: dict = field(default_factory=lambda: dict(total=0,sent=0,blocked=False))
+    file_ids: tuple | None = None
+    file_seqs: frozenset | None = None
     delta: object = None  # 增量复审计划（app.review.delta.DeltaPlan）；全文审核为 None
     line_sources: dict[str, tuple[SourceSpan, ...]] = field(default_factory=dict)
 

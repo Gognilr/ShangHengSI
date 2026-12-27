@@ -2566,18 +2566,15 @@ def build_outbound(db: Session, task: Task, mode: str | None = None, *, file_ids
     texts = _node_texts(rows)
     nodes = [NodeIn(r.loc, texts[r.loc], r.clause_no) for r in rows]
     redacted = {r.loc: r.redacted_text or "" for r in rows}
-    if task.kind == "assistant":
-        # 会话的主体可能只出现在未选的文件里：只说明本轮正文用到的代号，我方始终说明
+    if file_ids is not None:
+        # 主体说明也属于实发内容，不披露只出现在其他材料中的主体。
         body = "\n".join(redacted.values())
-        parties = [p for p in parties if p.is_our_party or p.code in body]
+        parties = [p for p in parties if p.code and p.code in body]
     docx = tables.docx_contexts(nodes, _docx_grids(db, task))
     quote_tables = quotes.find_quote_tables(nodes, redacted, docx=docx)
     seqs = None if file_ids is None else {f.seq for f in db.scalars(select(TaskFile).where(
         TaskFile.task_id == task.id, TaskFile.id.in_(chosen)))}
-    check_nodes, check_files = load_inputs(db, task.id)
-    if seqs is not None:
-        check_nodes = [n for n in check_nodes if n.file_seq in seqs]
-        check_files = [f for f in check_files if f.seq in seqs]
+    check_nodes, check_files = load_inputs(db, task.id, file_ids=None if file_ids is None else chosen)
     line_sources = {}
     text = outbound.build(
         [outbound.PartyInfo(p.code, p.role_label, p.country, p.org_type, p.is_our_party, stance=stance or task.stance)
@@ -2628,13 +2625,24 @@ def snapshot_map(blob: bytes | None, current: dict[str, str]) -> dict[str, str]:
 
 
 def run_redaction_map(db: Session, run) -> dict[str, str]:
-    """该轮问题、结论与报告的还原用对照表；V3.6 之前的轮次没有快照，用当前对照表。"""
-    return snapshot_map(getattr(run, 'map_enc', None), load_redaction_map(db, run.task_id))
+    """该轮问题、结论与报告只采用轮次快照；缺失的代号不从当前任务补入。"""
+    blob = getattr(run, "map_enc", None)
+    return _restorable(json.loads(crypto.decrypt_text(blob))) if blob else {}
 
 
 def load_date_pairs(db: Session, task_id: uuid.UUID) -> dict[str, str] | None:
+    return _date_pairs(_load_full_map(db, task_id))
+
+
+def run_date_pairs(run):
+    if not run.map_enc:
+        return {} if (run.receipt or {}).get("date_shifted") else None
+    return _date_pairs(json.loads(crypto.decrypt_text(run.map_enc)))
+
+
+def _date_pairs(mapping):
     pairs: dict[str, set[str]] = {}
-    for key, value in _load_full_map(db, task_id).items():
+    for key, value in mapping.items():
         if re.search(r'#D\d+$', key):
             pairs.setdefault(key.rsplit('#D', 1)[0], set()).add(value)
     # 写法碰撞时不能任取原文；让 check 将它标为未知日期。
