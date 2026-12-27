@@ -326,3 +326,65 @@ def test_queued_rule_change_requires_reconfirmation(files_dir, model, make_user,
         review_job.run_review(db, rid)
         assert "重新确认" in db.get(ReviewRun, rid).error_message
     assert not seen
+
+def test_old_round_after_two_appends_keeps_its_sources(files_dir, model, make_user, login, db_sessionmaker):
+    from io import BytesIO
+    from docx import Document
+    from app.export.report_docx import build_run_report
+    from app.security import crypto
+    from tests.test_report_docx import contents
+
+    owner = make_user("timeline")
+    other = make_user("timeline-other")
+    client, token = login(owner.username)
+    headers = {"X-CSRF-Token": token}
+    tid, detail = _session(client, headers, db_sessionmaker)
+    response = client.post(f"{BASE}/{tid}/runs", headers=headers, json={
+        "stance": "sales", "source": "outgoing", "expected_material_version": detail["material_version"]})
+    assert response.status_code == 201, response.text
+    rid = uuid.UUID(response.json()["id"])
+    url = f"{API_PREFIX}/runs/{rid}"
+    with db_sessionmaker() as db:
+        review_job.run_review(db, rid)
+        run = db.get(ReviewRun, rid)
+        assert run.status == "completed"
+        # 控制模拟模型首轮独有的一个未知代号、已知日期及真实输出的历史依据。
+        first_map = json.loads(crypto.decrypt_text(run.map_enc))
+        first_map["2027-01-16#D91"] = "2026-12-12"
+        assert "[金额_991]" not in first_map
+        run.map_enc = crypto.encrypt_text(json.dumps(first_map, ensure_ascii=False))
+        run.doc_summary = "核对[金额_991]，交期为2027-01-16。"
+        db.commit()
+    def stable():
+        page = client.get(url).json()
+        checks = client.get(url + "/local-findings")
+        assert checks.status_code == 200, checks.text
+        with db_sessionmaker() as db:
+            _, data = build_run_report(db, db.get(ReviewRun, rid), owner)
+        return (page["file_ids"], page["findings"], page["doc_summary"], page["coverage"],
+                checks.json(), contents(data)[1])
+    first = stable()
+    assert "[金额_991]" in first[2] and "2026-12-12" in first[2]
+    for label in ("乙", "丙"):
+        extra = Document()
+        extra.add_paragraph(f"虚构{label}附件独有，交期为2027-09-08。")
+        data = BytesIO()
+        extra.save(data)
+        result = client.post(f"{BASE}/{tid}/files", headers=headers,
+                             files=[("files", (f"新增{label}.docx", data.getvalue()))])
+        assert result.status_code == 200, result.text
+        with db_sessionmaker() as db:
+            job = _job(db_sessionmaker, "parse", tid)
+            pipeline.handle_parse(db, job.payload)
+            db.execute(update(Job).where(Job.id == job.id).values(status="done"))
+            db.commit()
+        confirmed = client.post(f"{BASE}/{tid}/confirm", headers=headers)
+        assert confirmed.status_code == 200, confirmed.text
+        with db_sessionmaker() as db:
+            newer = engine._load_full_map(db, uuid.UUID(tid))
+            newer.update({"[金额_991]": "虚构新增金额", "2027-01-16#D91": "2027-09-08"})
+            engine.write_full_map(db, uuid.UUID(tid), newer)
+            db.commit()
+        assert stable() == first
+    stranger, _ = login(other.username)
+    assert stranger.get(url + "/local-findings").status_code == 404
