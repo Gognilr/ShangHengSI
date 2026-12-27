@@ -381,13 +381,14 @@ def _manual_actions(materials, signing, cells, key_requirements, pricing, *, fin
             actions.append(ref | {"type": "unread_file", "text": "查看未读取到文字的文件原件"})
         for warning in f.get("scan_limits", []):
             actions.append(ref | {"type": "scan_limit", "text": warning})
+        image = f["ext"] == "docx"
         for key, action, text in (
-            ("ocr_pending", "pending_scan", "扫描内容尚未进入本次检查，查看原件"),
-            ("ocr_empty", "empty_scan", "扫描页未识读到文字，查看原件"),
+            ("ocr_pending", "pending_scan", "内嵌图片尚未进入本次检查，查看原件" if image else "扫描内容尚未进入本次检查，查看原件"),
+            ("ocr_empty", "empty_scan", "内嵌图片未识读到文字，查看原件" if image else "扫描页未识读到文字，查看原件"),
             ("ocr_low", "low_scan_confidence", "识读置信度低，核对原件"),
         ):
             for number in f.get(key, []):
-                loc = {"image": number} if f["ext"] == "docx" else {"page": number}
+                loc = {"image": number} if image else {"page": number}
                 actions.append(ref | loc | {"type": action, "text": text})
     if not finished:
         return actions
@@ -580,7 +581,16 @@ def add_scope(view, snapshot, files, *, stage, baseline):
     if ocr["note"]:
         project["coverage_note"] = ocr["note"]
     if ocr["included"] and published:
-        project["scans"] = ocr["included"]
+        docs = [f for f in materials if f["bidder_id"] and f["ext"] == "docx"]
+        if not docs:
+            project["scans"] = ocr["included"]
+        elif all("image_attempts" in f for f in docs):
+            # 旧快照无法拆分时不把混合总数称为扫描页。
+            attempts = sum(f["image_attempts"] for f in docs)
+            pending = sum(len(f.get("ocr_pending", [])) for f in docs)
+            total = ocr["included"]["total"] - attempts - pending
+            if total:
+                project["scans"] = {"done": ocr["included"]["done"] - attempts, "total": total}
     bidders = {}
     for row in conclusion["bidders"]:
         bid = row["id"]

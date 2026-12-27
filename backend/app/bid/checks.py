@@ -544,11 +544,14 @@ def coverage(bidders, files, extra=()):
     no_props = [f for f in files.values() if f.bidder_id and f.parser_version and f.ext not in ("docx", "pdf")]
     if no_props:
         notes.append(f"{len(no_props)} 份文件为旧格式、表格或图片，未比对文件属性")
-    done, total = ocr_progress(files)
+    # 工作进度仍按实际消耗的名额计，覆盖说明不能把 DOCX 图片当成扫描页。
+    done, total = ocr_progress({key: f for key, f in files.items() if f.ext != "docx"})
     if total > done:
         notes.append(f"扫描页识别中 {done} / {total}，尚未识别的页暂未参与比对，识别后自动补上")
     elif done:
-        notes.append(f"扫描页 {done} 页经识别后参与比对，识别有误时可能漏报")
+        notes.append(f"已处理扫描页及图片区域 {done} 页，仅识读到的文字参与比对，识别有误时可能漏报")
+    for f in files.values():
+        notes.extend(f"{f.original_name}：{w}" for w in f.warnings or [] if "正在后台识别" not in w)
     notes += list(extra)
     notes.append("印章、签名只做图片字节比对，不识别印章内容；“模型判断”类要求由模型核对补上")
     return notes
@@ -702,6 +705,12 @@ def _run_once(db, task, *, progressive=True):
     summary = {"steps": [], "elapsed": {}, "notes": {}, "signing": signing_pages(active, nodes), "baseline": {},
                "ocr": {"done": done, "total": total}, "compared": len(active)}
     summary["materials"] = coverage_snapshot(db, nodes, files)
+    # 随本轮材料冻结图片名额，页面与报告不从当前文件反推上一次的扫描页数。
+    by_id = {str(f.id): f for f in files.values()}
+    for material in summary["materials"]:
+        if material["bidder_id"] and material["ext"] == "docx":
+            f = by_id[material["file_id"]]
+            material["image_attempts"] = ocr_progress({f.id: f})[0]
     count = 0
     if progressive and project.check_state == "running":
         # 新一轮检查先清掉上一轮的步骤记录，进度从 0 / 3 开始（V35-F-05）

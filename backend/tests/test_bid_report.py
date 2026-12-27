@@ -10,7 +10,7 @@ from docx import Document
 
 from app.db.models import LlmCall
 from tests.fixtures.bid.samples import BIDDERS, PASSWORD, scenario_uploads, tender_with_logo
-from tests.review_support import env  # noqa: F401
+from tests.review_support import env, llm  # noqa: F401
 from tests.test_bid_checks import _jobs
 from tests.test_bid_projects import BODY, ROOT, drain, owner  # noqa: F401
 
@@ -479,3 +479,155 @@ def test_pair_sources_and_partial_scope_survive_historical_read(owner, db_sessio
     assert all(s["checks"][-1]["state"] != "clear" for s in final["bidder_summaries"].values())
     with db_sessionmaker() as db:
         assert dict(db.execute(query).all()) == original  # 不改历史条目/定位密文
+
+
+def test_prd_b04_bid_report_includes_docx_image_coverage_and_seal_notice(owner, db_sessionmaker):
+    """PRD-B04: 标书 Word 导出在覆盖说明中如实呈现内嵌图片互斥统计、未覆盖位置与签章人工核验提示。"""
+    from sqlalchemy import select
+    from app.db.models import TaskFile
+    from app.parsing import docx_images
+
+    c, h, _ = owner
+    base, _ids = scenario(c, h, db_sessionmaker)
+    task_id = uuid.UUID(base.rsplit("/", 1)[-1])
+    stats_warn = "内嵌图片统计：发现 7 张（有效文字 1、无字 1、识别失败 1、尺寸跳过 1、预算耗尽 1、区域排除 2）"
+    loc_warn = "未覆盖图片位置：页眉 F1-H1（区域排除）、正文 F1-P3（识别失败）、文本框 F1-TB1（区域排除），请对照原件人工核验"
+    with db_sessionmaker() as db:
+        f = db.scalar(select(TaskFile).where(TaskFile.task_id == task_id).order_by(TaskFile.seq))
+        f.warnings = [
+            *(f.warnings or []),
+            "1 张内嵌图片正在后台识别",
+            stats_warn,
+            loc_warn,
+            docx_images.WARN_SEAL_MANUAL,
+        ]
+        db.commit()
+    resp = c.get(base + "/report", headers=h)
+    assert resp.status_code == 200
+    text = _text(resp.content)
+    assert stats_warn in text
+    assert loc_warn in text
+    assert docx_images.WARN_SEAL_MANUAL in text
+    assert "正在后台识别" not in text
+
+
+def test_prd_b04_bid_deferred_wire_and_coverage(owner, db_sessionmaker, monkeypatch, llm):
+    """同一七图样本，检查逐图提交、项目实读、补查实收与历史待发。"""
+    import httpx
+    from sqlalchemy import select
+    from app.bid import model, pipeline
+    from app.db.models import DocNode, Task, TaskFile
+    from app.parsing import ocr
+    from app.parsing.model import ImageOcrStats
+    from app.security.crypto import decrypt_text
+    from app.tasks import storage
+    from tests.test_image_ocr import _mixed_b04_docx
+    from tests.test_bid_checks import _summary_doc
+
+    c, h, _ = owner
+    sent = llm(handler=lambda req: httpx.Response(200, json={
+        "choices": [{"message": {"content": '{"items":[]}'}}], "usage": {}
+    }))
+    monkeypatch.setitem(pipeline.LIMITS, "ocr_pages", 2)
+    monkeypatch.setattr(model, "_embed", lambda *args: (None, None))
+    effects = iter([[ocr.OcrLine("证照复印件甲型标记", [30, 100, 300, 125], .99)], []])
+    monkeypatch.setattr(ocr, "recognize", lambda _: next(effects))
+    base = ROOT + "/" + c.post(ROOT, headers=h, json={**BODY, "policy": "ai"}).json()["id"]
+    tid = uuid.UUID(base.rsplit("/", 1)[1])
+    tender = _summary_doc("★ 投标人必须提供证照复印件和文本框说明。")
+    assert c.post(base + "/files", headers=h, files={"files": ("招标.docx", tender)}).status_code == 200
+    drain(db_sessionmaker, base)
+    raw = _mixed_b04_docx()
+    assert c.post(base + "/files", headers=h, files={"files": ("投标.docx", raw)},
+                  data={"groups": json.dumps([BIDDERS[0]])}).status_code == 200
+    drain(db_sessionmaker, base)
+    with db_sessionmaker() as db:
+        f = db.scalar(select(TaskFile).where(TaskFile.task_id == tid, TaskFile.bidder_id.is_not(None)))
+        fid = f.id
+        assert storage.load_original(f.storage_key) == raw
+        assert json.loads(decrypt_text(f.meta_enc))["ocr_pending"] == [1, 2]
+        assert pipeline._ocr_file(db, tid, fid, [1])
+    interim = next(f for f in c.get(base).json()["files"] if f["id"] == str(fid))
+    _jobs(db_sessionmaker, base, "ocr")
+    with db_sessionmaker() as db:
+        f = db.get(TaskFile, fid)
+        meta = json.loads(decrypt_text(f.meta_enc))
+        stats = ImageOcrStats.from_dict(meta["image_ocr_stats"])
+        assert stats.is_consistent() and meta["ocr_pages"] == 2 and not meta["ocr_pending"]
+        assert (stats.discovered, stats.recognized, stats.no_text, stats.failed, stats.skipped_size,
+                stats.budget_exhausted, stats.excluded_region, stats.pending) == (7, 1, 1, 1, 1, 1, 2, 0)
+        nodes = list(db.scalars(select(DocNode).where(DocNode.file_id == fid)))
+        assert [(n.loc, n.part, n.parent_loc) for n in nodes if "-IM" in n.loc] == [("F2-IM1-B1", "body", "F2-P1")]
+        assert {n.part for n in nodes} >= {"header", "textbox"}
+        assert storage.load_original(f.storage_key) == raw
+        warnings = list(f.warnings)
+    assert c.post(base + "/confirm", headers=h).json()["stage"] == "ready"
+    assert c.post(base + "/check", headers=h).json()["stage"] == "checking"
+    _jobs(db_sessionmaker, base, "check")
+    check = c.get(base + "/check").json()
+    coverage = check["coverage"]
+    summary = check["conclusion"]["project_summary"]
+    assert check["ocr_result"]["included"] == {"done": 2, "total": 2}
+    assert not summary.get("scans")
+    assert any(a.get("image") == 2 and "内嵌图片" in a["text"] for a in summary["manual_actions"])
+    assert all(any(w in note for note in coverage) for w in warnings)
+    report = _text(c.get(base + "/report", headers=h).content)
+    assert all(w in report for w in warnings) and "F2-TB1" in report and "F2-H1" in report
+    assert c.post(base + "/model/prepare", headers=h).json()["state"] == "preparing"
+    _jobs(db_sessionmaker, base, "snippets")
+    view = c.get(base + "/model").json()
+    assert view["state"] == "awaiting"
+    preview = "".join(s["ai_text"] for b in view["bidders"] for s in b["snippets"])
+    with db_sessionmaker() as db:
+        task = db.get(Task, tid)
+        project = model._project(db, task)
+        previous = model._state(project)
+        box = db.scalar(select(DocNode).where(DocNode.file_id == fid, DocNode.part == "textbox"))
+        box.redacted_text = "旧待发框标记"
+        snippet = next(iter(previous["snippets"].values()))[0]
+        snippet["locs"].append(box.loc)
+        db.flush()
+        with pytest.raises(model._Stale):
+            model.messages(db, task, previous, 0)
+        model._save(project, previous)
+        assert model.view(db, task)["receipt"] is None
+        model.confirm(db, task)
+        assert project.model_state == "failed" and "重新准备" in project.model_error and not sent
+        db.rollback()
+    assert c.post(base + "/model/confirm", headers=h).json()["state"] == "running"
+    _jobs(db_sessionmaker, base, "model")
+    assert len(sent) == 1
+    wire = json.loads(sent[0].content)["messages"][-1]["content"].split("【投标文件片段】")[-1]
+    assert all(t.count("甲型标记") == 1 and "页眉标识" not in t for t in (preview, wire))
+    assert "待识别 1" in "".join(interim["warnings"])
+    assert not any("扫描页 2 页" in line for line in coverage)
+    assert "文本框说明" not in preview and "文本框说明" not in wire
+
+
+def test_prd_b04_interrupted_refresh_keeps_committed_coverage(owner, db_sessionmaker, monkeypatch):
+    """旧项目初查后图片补算中断，不得把实时识别结果写成初查已覆盖。"""
+    from app.bid import checks, pipeline
+    from app.parsing import ocr
+    from tests.test_bid_checks import _checked, _summary_doc
+    from tests.test_image_ocr import _mixed_b04_docx
+
+    c, h, _ = owner
+    monkeypatch.setitem(pipeline.LIMITS, "ocr_pages", 2)
+    base, _, _ = _checked(c, h, db_sessionmaker, [("七图.docx", _mixed_b04_docx())],
+                          tender_bytes=_summary_doc("★ 必须提交证照复印件。"), legacy_started=True)
+    before = c.get(base + "/check").json()
+    assert "待识别 2" in "".join(before["coverage"])
+
+    def interrupt(*args, **kwargs):
+        raise RuntimeError("模拟补算中断")
+
+    effects = iter([[ocr.OcrLine("证照标记", [30, 100, 300, 125], .99)], []])
+    monkeypatch.setattr(ocr, "recognize", lambda _: next(effects))
+    monkeypatch.setattr(checks, "_run_once", interrupt)
+    _jobs(db_sessionmaker, base, "ocr")
+    after = c.get(base + "/check").json()
+    assert after["ocr_result"]["state"] == "failed" and after["coverage"] == before["coverage"]
+    live = next(f for f in c.get(base).json()["files"] if f["bidder_id"])
+    assert "有效文字 1" in "".join(live["warnings"])
+    text = _text(c.get(base + "/report", headers=h).content)
+    assert "待识别 2" in text and "有效文字 1" not in text

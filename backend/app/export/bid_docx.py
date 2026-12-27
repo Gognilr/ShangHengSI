@@ -246,6 +246,15 @@ def _cover(doc, d: _Data, scope: str):
 def _coverage(doc, d: _Data):
     _sub(doc, "覆盖说明与限制")
     notes = list(d.view["coverage"])
+    # 补算中断时文件可能已更新，本轮以冻结的检查说明为准。
+    if d.view["ocr_result"]["state"] == "final":
+        seen = set(notes)
+        for f in d.files:
+            for warning in f.warnings or []:
+                line = f"{f.original_name}：{warning}"
+                if "正在后台识别" not in warning and line not in seen:
+                    seen.add(line)
+                    notes.append("当前文件识别提示（不改变本轮检查范围）：" + line)
     if d.task.policy == "local_only":
         notes.append("本项目只做本地检查，未调用模型。")
     elif d.project.model_state == "done":

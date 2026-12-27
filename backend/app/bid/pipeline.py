@@ -318,30 +318,23 @@ def _ocr_file(db, task_id, file_id, pages):
                     stats.uncovered_locations.append(loc_info)
                     meta.setdefault("ocr_empty", []).append(page_no)
                 meta["image_ocr_stats"] = stats.to_dict()
+                warnings = docx_images.strip_image_warnings(file.warnings or [])
+                file.warnings = warnings + docx_images.build_warnings(stats, low_conf=bool(meta.get("ocr_low")))
             elif confs is None:  # 只识别图片区域、图片中没有文字的页
                 pass
             elif not confs:
                 meta.setdefault("ocr_empty", []).append(page_no)
             elif any(c < LOW_OCR_CONF for c in confs):
                 meta.setdefault("ocr_low", []).append(page_no)
-            if not meta["ocr_pending"]:
+            if not is_docx and not meta["ocr_pending"]:
                 shown = "、".join(str(p) for p in sorted(done)[:30]) + (" 等" if len(done) > 30 else "")
-                if is_docx:
-                    raw_stats = meta.get("image_ocr_stats")
-                    stats = ImageOcrStats.from_dict(raw_stats) if isinstance(raw_stats, dict) else ImageOcrStats(
-                        discovered=len(done), recognized=len(done)
-                    )
-                    warnings = docx_images.strip_image_warnings(file.warnings or [])
-                    warnings.extend(docx_images.build_warnings(stats, low_conf=bool(meta.get("ocr_low"))))
-                else:
-                    warnings = [w for w in (file.warnings or []) if "正在后台识别" not in w]
-                    warnings.append(f"第 {shown} 页为扫描页或图文混排，已用 OCR 识别")
-                    warnings += [f"第 {p} 页 OCR 识别置信度低，请核对原件" for p in meta.get("ocr_low", [])[:5]]
-                    warnings += [f"第 {p} 页未识别到文字" for p in meta.get("ocr_empty", [])]
+                warnings = [w for w in (file.warnings or []) if "正在后台识别" not in w]
+                warnings.append(f"第 {shown} 页为扫描页或图文混排，已用 OCR 识别")
+                warnings += [f"第 {p} 页 OCR 识别置信度低，请核对原件" for p in meta.get("ocr_low", [])[:5]]
+                warnings += [f"第 {p} 页未识别到文字" for p in meta.get("ocr_empty", [])]
                 file.warnings = warnings
-                if not is_docx:
-                    db.flush()
-                    _mark_deferred_running(db, file_id, data, password)
+                db.flush()
+                _mark_deferred_running(db, file_id, data, password)
             file.meta_enc = crypto.encrypt_text(json.dumps(meta, ensure_ascii=False, default=str))
             db.commit()
             wrote = True

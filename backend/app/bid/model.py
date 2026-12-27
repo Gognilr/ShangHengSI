@@ -225,7 +225,10 @@ def view(db, task) -> dict:
     out["requirements"] = [{"id": rid, "n": r["n"], "group": r["group"], "text": crypto.decrypt_text(rows[rid].text_enc),
                             "ai_text": r["text"]} for rid, r in state["requirements"].items() if rid in rows]
     locs = [l for snips in state["snippets"].values() for s in snips for l in s["locs"]]
-    nodes = _nodes_by_loc(db, task, locs)
+    pending = project.model_state in ("awaiting", "failed")
+    nodes = _nodes_by_loc(db, task, locs, body_only=pending)
+    if pending and any(loc not in nodes for loc in locs):
+        return {**out, "state": "failed", "error": "片段有变化，请重新准备"}
     files = {str(f.id): f.original_name for f in db.scalars(select(TaskFile).where(TaskFile.task_id == task.id))}
     original, redacted = {l: v[0] for l, v in nodes.items()}, {l: v[1] for l, v in nodes.items()}
     for bid, snips in state["snippets"].items():
@@ -281,7 +284,7 @@ def _bid_nodes(db, task, bidder_id=None):
     out = defaultdict(list)
     query = (select(TaskFile.bidder_id, TaskFile.id, TaskFile.seq, DocNode.loc, DocNode.kind, DocNode.page, DocNode.text_enc)
                       .join(TaskFile, TaskFile.id == DocNode.file_id)
-                      .where(DocNode.task_id == task.id, DocNode.part.in_(("body", "textbox")), TaskFile.bidder_id.is_not(None),
+                      .where(DocNode.task_id == task.id, DocNode.part == "body", TaskFile.bidder_id.is_not(None),
                              TaskFile.parser_version.is_not(None))
                       .order_by(TaskFile.seq, DocNode.ord))
     if bidder_id is not None:
@@ -294,13 +297,16 @@ def _bid_nodes(db, task, bidder_id=None):
     return out
 
 
-def _nodes_by_loc(db, task, locs):
+def _nodes_by_loc(db, task, locs, *, body_only=False):
     """{loc: (原文, 脱敏文本)}。"""
     out = {}
     wanted = list(dict.fromkeys(locs))
     for start in range(0, len(wanted), 1000):
-        for loc, enc, red in db.execute(select(DocNode.loc, DocNode.text_enc, DocNode.redacted_text)
-                                        .where(DocNode.task_id == task.id, DocNode.loc.in_(wanted[start:start + 1000]))):
+        query = select(DocNode.loc, DocNode.text_enc, DocNode.redacted_text).where(
+            DocNode.task_id == task.id, DocNode.loc.in_(wanted[start:start + 1000]))
+        if body_only:
+            query = query.where(DocNode.part == "body")
+        for loc, enc, red in db.execute(query):
             out[loc] = (crypto.decrypt_text(enc) if enc is not None else "", red)
     return out
 
@@ -854,7 +860,8 @@ def messages(db, task, state, index):
     """由数据库中的片段脱敏文本重新生成第 index 批的消息（确认与发送时都重新生成）。"""
     snippets = {s["id"]: s for s in state["snippets"][state["batches"][index]["bidder_id"]]}
     locs = [l for sid in state["batches"][index]["snippets"] for l in snippets[sid]["locs"]]
-    red = {loc: pair[1] for loc, pair in _nodes_by_loc(db, task, locs).items()}
+    # 历史待发片段可能引用非正文，缺失任何位置均走 _Stale，整批退回重新准备。
+    red = {loc: pair[1] for loc, pair in _nodes_by_loc(db, task, locs, body_only=True).items()}
     return _messages(state, index, red)
 
 
