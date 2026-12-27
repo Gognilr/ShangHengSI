@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from app.admin.settings_store import get_setting
 
 from app.db.base import utcnow
-from app.db.models import ChatMessage, LlmModel, Finding, RedactionMap, RedactionTerm, ReviewRun, Task, TaskFile, User
+from app.db.models import ChatMessage, DocNode, LlmCall, LlmModel, Finding, RedactionMap, RedactionTerm, ReviewRun, Task, TaskFile, User
 from app.llm import gateway, usage
 from app.models_api import select_model
 from app.parsing.model import strip_invisible
@@ -445,13 +445,33 @@ def _history(db: Session, task: Task) -> list[ChatMessage]:
     rows = list(db.scalars(select(ChatMessage).where(ChatMessage.task_id == task.id)
                            .order_by(ChatMessage.id.desc()).limit(HISTORY_LIMIT)))[::-1]
     # 改我方之前的对话里 [我方] 指另一方，不再作为上下文发给模型（V36-R-03）
-    current = load_redaction_map(db, task.id)
-    maps = message_maps(db, task, rows, current)
-    return [m for m in rows if maps[m.id] and all(current.get(k) == v for k, v in maps[m.id].items())]
+    from app.redaction.engine import _restorable, _date_pairs
+    from app.redaction.restore import _candidates
+    current = _load_full_map(db, task.id)
+    known = _restorable(current)
+    current_dates = _date_pairs(current) or {}
+    evidence = _message_evidence(db, task, rows)
+    out = []
+    for m in rows:
+        if not evidence[m.id]:
+            # 普通旧文本不依赖任何映射，仍可经网关复检作为上下文；缺依据的旧代号/日期不进入新请求。
+            if m.restore_call_id is None and not _candidates().search(m.content_redacted) and not dates.find_dates(m.content_redacted):
+                out.append(m)
+            continue
+        values = json.loads(crypto.decrypt_text(evidence[m.id]))
+        old_mapping, old_dates = _restorable(values), _date_pairs(values)
+        if (all(known.get(k) == v for k, v in old_mapping.items())
+                and all(current_dates.get(k) == v for k, v in (old_dates or {}).items())
+                and check(m.content_redacted, old_mapping, dates=old_dates).text ==
+                    check(m.content_redacted, known, dates=_date_pairs(current)).text):
+            out.append(m)
+    return out
 
 
 def _message_evidence(db, task, rows):
-    from app.db.models import LlmCall
+    # 原件删除后，即使仍有等待保留期清理的记录也不再以其证据复原金额。
+    if db.scalar(select(exists().where(TaskFile.task_id == task.id, TaskFile.original_deleted_at.is_not(None)))):
+        return {m.id: None for m in rows}
     ids = {m.restore_call_id for m in rows if m.restore_call_id is not None}
     calls = {c.id: c.restore_enc for c in db.scalars(select(LlmCall).where(
         LlmCall.id.in_(ids), LlmCall.task_id == task.id, LlmCall.user_id == task.owner_id,
@@ -502,7 +522,8 @@ def message_out(m: ChatMessage, mapping: dict[str, str], *, locations=None, date
     from app.calc import add_to_message
     result['calcs'] = []
     if m.role == 'assistant':
-        add_to_message(result, m.content_redacted, mapping, **(calc_context or {}), locations=locations, dates=dates)
+        add_to_message(result, m.content_redacted, mapping, **(calc_context or {}), locations=locations, dates=dates,
+                       evidence_available=calc_context is not None)
     return result
 
 
@@ -514,16 +535,16 @@ def _locations(db, task, messages):
 
 def list_messages(db: Session, task: Task) -> dict:
     _run, reason = availability(db, task)
-    mapping = load_redaction_map(db, task.id)
     rows = list(db.scalars(select(ChatMessage).where(ChatMessage.task_id == task.id).order_by(ChatMessage.id)))
-    locations = _locations(db, task, rows)
-    maps = message_maps(db, task, rows, mapping)
-    from app.redaction.engine import _date_pairs
+    from app.redaction.engine import _date_pairs, _restorable
     evidence = _message_evidence(db, task, rows)
-    return {"available": reason is None, "reason": reason,
-            "items": [message_out(m, maps[m.id], locations=locations,
-                                  dates=_date_pairs(json.loads(crypto.decrypt_text(evidence[m.id]))) if evidence[m.id] else {},
-                                  calc_context={}) for m in rows]}
+    items = []
+    for m in rows:
+        values = json.loads(crypto.decrypt_text(evidence[m.id])) if evidence[m.id] else {}
+        items.append(message_out(m, _restorable(values), locations=values.get("@chat_locations_v1", {}),
+                                 dates=_date_pairs(values) if evidence[m.id] else {},
+                                 calc_context=values.get("@chat_calc_v1")))
+    return {"available": reason is None, "reason": reason, "items": items}
 
 
 def preview(db: Session, task: Task, message: str) -> dict:
@@ -550,6 +571,21 @@ def send(db: Session, task: Task, user: User, message: str, decisions: list[dict
     law_section = question_refs(db,task,message)
     if law_section:
         messages[1]['content'] += '\n'+law_section
+    # 在调用前捕获本机计算来源，绑定实际用户消息中的代号及本轮实际发出的正文位置。
+    # 不向模型添加这些本机原文标签、币种或快照。
+    import uuid
+    from app.redaction.engine import map_snapshot, _restorable, _date_pairs
+    from app.calc import code_context
+    wire = "\n".join(m["content"] for m in messages if m["role"] == "user")
+    pre_map = _restorable(json.loads(crypto.decrypt_text(map_snapshot(db, task.id, wire))))
+    document = messages[1]['content'].partition("<document>")[2].partition("</document>")[0]
+    # 仅消费服务端生成的行首位置，不采用正文、用户问题或模型写出的任意位置编号。
+    locs = {m[1] for m in re.finditer(r"^\[(F\d+(?:-[A-Z]{1,2}\d+){1,4})\] ", document, re.M)}
+    file_ids = [uuid.UUID(fid) for fid in run.file_ids]
+    locs = set(db.scalars(select(DocNode.loc).where(DocNode.task_id == task.id,
+                          DocNode.file_id.in_(file_ids), DocNode.part == "body", DocNode.loc.in_(locs))))
+    context = code_context(db, task, wire, pre_map, file_ids=file_ids, locs=locs)
+    locations = _View(db, task.id, run).readable(locs)
     try:
         result = gateway.call_model(db, model_id=model.id, purpose="chat", messages=messages, user_id=user.id, task_id=task.id,
                                     task_title=task.title, json_mode=False, timeout_s=TIMEOUT_S, retry=False)
@@ -559,6 +595,27 @@ def send(db: Session, task: Task, user: User, message: str, decisions: list[dict
         if exc.code == 'BLOCKED' and exc.reasons:
             text = '本次请求被发送前复检拦截：' + gateway.describe_reasons(exc.reasons)
         raise AppError(status, code, text) from None
+    # 网关记录已经独立提交。仅对同任务、本人且未清理的成功调用写入加密上下文，
+    # 和聊天消息一同提交；如期间被清理，不得复活证据。
+    accepted = db.scalar(select(LlmCall).where(LlmCall.id == result.llm_call_id,
+                         LlmCall.task_id == task.id, LlmCall.user_id == user.id,
+                         LlmCall.purpose == "chat", LlmCall.status == "sent",
+                         LlmCall.body_cleared_at.is_(None)).with_for_update())
+    expired = db.scalar(select(exists().where(TaskFile.task_id == task.id, TaskFile.original_deleted_at.is_not(None))))
+    if expired:
+        accepted = None
+    values = json.loads(crypto.decrypt_text(accepted.restore_enc)) if accepted and accepted.restore_enc else {}
+    mapping = _restorable(values)
+    calc_context = None
+    if accepted and accepted.restore_enc:
+        values["@chat_locations_v1"] = locations
+        if "【算式】" in result.content:
+            # 只保留与接受请求映射一致的来源，币种集合转为确定的 JSON 列表。
+            labels = {k: v for k, v in context.get("labels", {}).items() if k in mapping and mapping[k] == pre_map.get(k)}
+            currencies = {k: sorted(v) for k, v in context.get("currencies_by_code", {}).items() if k in labels}
+            calc_context = {"labels": labels, "currencies_by_code": currencies, "source_codes": sorted(labels)}
+            values["@chat_calc_v1"] = calc_context
+        accepted.restore_enc = crypto.encrypt_text(json.dumps(values, ensure_ascii=False, sort_keys=True))
     asked = ChatMessage(task_id=task.id, role="user", content_redacted=question, restore_call_id=result.llm_call_id)
     db.add(asked)
     db.flush()
@@ -568,12 +625,7 @@ def send(db: Session, task: Task, user: User, message: str, decisions: list[dict
     task.last_activity_at = utcnow()
     db.commit()
     logger.info("task %s 追问已回复 llm_call=%s", task.id, result.llm_call_id)
-    mapping = message_maps(db, task, [answer], {})[answer.id]
-    from app.calc import code_context
-    calc_context = code_context(db, task, answer.content_redacted, mapping) if '【算式】' in answer.content_redacted else {}
-    from app.redaction.engine import _date_pairs
-    blob = _message_evidence(db, task, [answer])[answer.id]
-    dates = _date_pairs(json.loads(crypto.decrypt_text(blob))) if blob else {}
+    dates = _date_pairs(values) if accepted and accepted.restore_enc else {}
     return {"user": message_out(asked, mapping, dates=dates),
-            "assistant": message_out(answer, mapping, locations=_locations(db, task, [answer]), dates=dates,
+            "assistant": message_out(answer, mapping, locations=values.get("@chat_locations_v1", {}), dates=dates,
                                      calc_context=calc_context)}

@@ -49,7 +49,7 @@ def _eval(node, values):
     raise CalcError('unparsable')
 
 
-def evaluate(text: str, mapping: dict[str, str], *, labels=None, currencies_by_code=None, locations=None, dates=None) -> list[dict]:
+def evaluate(text: str, mapping: dict[str, str], *, labels=None, currencies_by_code=None, locations=None, dates=None, evidence_available=True, source_codes=None) -> list[dict]:
     """纯函数；偏移为 check() 还原后的回复码点，line_end 不含换行。"""
     labels = labels or {}
     out = []
@@ -65,6 +65,7 @@ def evaluate(text: str, mapping: dict[str, str], *, labels=None, currencies_by_c
         item = dict(line_start=start, line_end=start + len(checked), expression=checked,
                     result='', status='unparsable')
         try:
+            if not evidence_available: raise CalcError('unknown_code')
             if match is None or not match[1] or not match[2]: raise CalcError('unparsable')
             expr = match[2]
             # 与 check 共用候选及代号归一规则；不把类别以外的代号当作常数。
@@ -83,6 +84,7 @@ def evaluate(text: str, mapping: dict[str, str], *, labels=None, currencies_by_c
                 entries = lookup.get(identity, [])
                 if len(entries) != 1: raise CalcError('unknown_code')
                 code, surface = entries[0]
+                if source_codes is not None and code not in source_codes: raise CalcError('unknown_code')
                 if restore.check(token.group(), {code: surface}).text != surface:
                     raise CalcError('unknown_code')
                 value = _number(surface)
@@ -137,7 +139,7 @@ def evaluate(text: str, mapping: dict[str, str], *, labels=None, currencies_by_c
     return out
 
 
-def code_context(db, task, text, mapping):
+def code_context(db, task, text, mapping, *, file_ids=None, locs=None):
     """从第一个实际替换位置读取行标签；无法确定时仅显示位置。"""
     from sqlalchemy import select
     from app.db.models import DocNode, RedactionItem, TaskFile
@@ -149,8 +151,13 @@ def code_context(db, task, text, mapping):
         restore._identity(code) in identities or any(v in candidates for v in restore._variants(code)))]
     if not codes:
         return {}
-    nodes = list(db.scalars(select(DocNode).join(TaskFile, TaskFile.id == DocNode.file_id)
-                           .where(DocNode.task_id == task.id, DocNode.part == 'body').order_by(TaskFile.seq, DocNode.ord)))
+    query = select(DocNode).join(TaskFile, TaskFile.id == DocNode.file_id).where(
+        DocNode.task_id == task.id, TaskFile.task_id == task.id, DocNode.part == 'body')
+    if file_ids is not None:
+        query = query.where(TaskFile.id.in_(file_ids), TaskFile.original_deleted_at.is_(None))
+    if locs is not None:
+        query = query.where(DocNode.loc.in_(locs))
+    nodes = list(db.scalars(query.order_by(TaskFile.seq, DocNode.ord)))
     by_loc = {n.loc: n for n in nodes}
     order = {n.loc: i for i, n in enumerate(nodes)}
     items = sorted(db.scalars(select(RedactionItem).where(RedactionItem.task_id == task.id, RedactionItem.placeholder.in_(codes))),
@@ -170,6 +177,8 @@ def code_context(db, task, text, mapping):
     labels, currencies = {}, {}
     for item in items:
         if item.placeholder in labels: continue
+        if (file_ids is not None or locs is not None) and (item.loc not in by_loc or (locs is not None and item.loc not in locs)):
+            continue
         label = ''
         node = by_loc.get(item.loc)
         source = crypto.decrypt_text(node.text_enc) if node and node.text_enc else ''

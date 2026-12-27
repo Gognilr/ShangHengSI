@@ -39,12 +39,13 @@ def test_reply_integrity_marks(alice, db_sessionmaker, ready_task, llm):
 
 
 def test_local_summary_calc_and_redacted_history(alice, db_sessionmaker, ready_task, llm):
-    from app.db.models import LocalFinding
+    from app.db.models import DocNode, LocalFinding, TaskFile
     user, client, headers = alice
     task = reviewed(db_sessionmaker, user, client, headers, ready_task, llm)
     code = code_of(db_sessionmaker, task.id, '400,000.00')
     with db_sessionmaker() as db:
-        db.add(LocalFinding(task_id=task.id, check_code='L-13', severity='high', locs=['F1-P1'],
+        node = db.scalar(select(DocNode).where(DocNode.task_id == task.id, DocNode.loc == 'F1-P1'))
+        db.add(LocalFinding(task_id=task.id, file_id=node.file_id, check_code='L-13', severity='high', locs=['F1-P1'],
                             detail_enc=crypto.encrypt_text('真实金额只留本地'), ai_summary='F1-P1 报表勾稽不一致'))
         db.commit()
     requests = []
@@ -67,6 +68,37 @@ def test_local_summary_calc_and_redacted_history(alice, db_sessionmaker, ready_t
     assert '真实金额只留本地' not in first and '400,000.00' not in first
     assert any(m['role'] == 'assistant' and m['content'] == reply for m in requests[1]['messages'])
     assert '133333.33' not in json.dumps(requests, ensure_ascii=False)
+    # 已发送的真实算式证据仅存当次回执密文。改变实时原文后，历史仍用当次来源；
+    # 清理原件/回执后则不能从新原文猜结果、币种，且旧消息标记偏移仍有效。
+    from app.backup.retention import clear_task_outbound_bodies
+    from app.db.base import utcnow
+    with db_sessionmaker() as db:
+        call = db.scalar(select(LlmCall).where(LlmCall.task_id == task.id, LlmCall.purpose == 'chat').order_by(LlmCall.id))
+        assert call.request_text is None and call.response_text is None and call.restore_enc
+        values = json.loads(crypto.decrypt_text(call.restore_enc))
+        assert values["@chat_calc_v1"]["currencies_by_code"][code] == ["USD"]
+        db.execute(update(DocNode).where(DocNode.task_id == task.id).values(text_enc=crypto.encrypt_text('虚构后续重算')))
+        db.commit()
+    assert client.get(url(task)).json()['items'][1]['calcs'] == answer['calcs']
+    with db_sessionmaker() as db:
+        call = db.scalar(select(LlmCall).where(LlmCall.task_id == task.id, LlmCall.purpose == 'chat').order_by(LlmCall.id))
+        saved = call.restore_enc
+        old = json.loads(crypto.decrypt_text(saved))
+        old.pop("@chat_calc_v1")  # 仅模拟迁移前已有映射、没有计算来源的旧回执
+        call.restore_enc = crypto.encrypt_text(json.dumps(old, ensure_ascii=False))
+        db.commit()
+    legacy = client.get(url(task)).json()['items'][1]['calcs']
+    assert all(c['status'] == 'unknown_code' and not c['result'] for c in legacy)
+    with db_sessionmaker() as db:
+        call = db.scalar(select(LlmCall).where(LlmCall.task_id == task.id, LlmCall.purpose == 'chat').order_by(LlmCall.id))
+        call.restore_enc = saved
+        db.execute(update(TaskFile).where(TaskFile.task_id == task.id).values(original_deleted_at=utcnow()))
+        clear_task_outbound_bodies(db, task.id, utcnow())
+        db.commit()
+    expired = client.get(url(task)).json()
+    assert not expired['available']
+    assert all(c['status'] == 'unknown_code' and not c['result'] for c in expired['items'][1]['calcs'])
+    assert all(m['start'] <= m['end'] <= len(expired['items'][1]['content']) for m in expired['items'][1]['marks'])
 
 
 @pytest.fixture
@@ -257,8 +289,11 @@ def test_t15_question_redacted_confirmed_and_reply_restored(db_sessionmaker, ali
 
     rows = chat_calls(db_sessionmaker)
     assert [r.status for r in rows] == ["sent"] and rows[0].task_id == task.id and rows[0].user_id == user.id
+    assert rows[0].request_text is None and rows[0].request_text_enc
+    request = gateway.read_call_request_text(rows[0])
+    assert request
     for real in (REAL_BUYER_NAME, REAL_OUR_NAME, "400,000"):
-        assert real not in rows[0].request_text
+        assert real not in request
     assert sent[0]["messages"][-1] == {"role": "user", "content": preview["redacted"]}
     assert "response_format" not in sent[0]  # 自然语言回答
 
@@ -723,3 +758,36 @@ def test_v31q114_low_score_short_org_names_listed(monkeypatch):
             ner.Entity(text.index("物流公司"), text.index("物流公司") + 4, "ORG", 0.2)]
     monkeypatch.setattr(ner, "raw_recognize", lambda residual: fake)
     assert [s["text"] for s in service._redact(text, {}, []).suspects] == ["澜鹰"]
+
+
+def test_calc_context_selected_file_and_sent_location(alice, db_sessionmaker, ready_task):
+    from app.calc import code_context, evaluate
+    from app.db.models import DocNode, RedactionItem, TaskFile
+    from tests.review_support import sample
+    owner, _, _ = alice
+    task = ready_task(owner, [("虚构B.docx", sample("contract_basic")), ("虚构A.docx", sample("contract_basic"))])
+    code = "[金额_899]"
+    mapping = {code: "400,000.00"}
+    with db_sessionmaker() as db:
+        files = list(db.scalars(select(TaskFile).where(TaskFile.task_id == task.id).order_by(TaskFile.seq)))
+        for f, currency in zip(files, ("EUR", "USD")):
+            loc = f"F{f.seq}-P1"
+            node = db.scalar(select(DocNode).where(DocNode.task_id == task.id, DocNode.loc == loc))
+            source = f"虚构{currency}款项 {currency} 400,000.00"
+            node.text_enc = crypto.encrypt_text(source)
+            start = source.index("400,000.00")
+            db.add(RedactionItem(task_id=task.id, loc=loc, char_start=start, char_end=len(source),
+                                 placeholder=code, category="AMOUNT", detected_by="amount"))
+        db.flush()
+        text = f"[F2-P1] {code}"
+        unscoped = code_context(db, task, text, mapping)
+        assert unscoped["currencies_by_code"][code] == {"EUR"}
+        scoped = code_context(db, task, text, mapping, file_ids=[files[1].id], locs={"F2-P1"})
+        assert scoped["currencies_by_code"][code] == {"USD"}
+        assert "F2-P1" in scoped["labels"][code] and "EUR" not in scoped["labels"][code]
+        missing = code_context(db, task, text, mapping, file_ids=[files[1].id], locs={"F2-P2"})
+        assert code not in missing.get("labels", {})
+        result = evaluate(f"【算式】虚构 = {code}/3", mapping, evidence_available=False)
+        assert result[0]["status"] == "unknown_code" and not result[0]["result"]
+        no_source = evaluate(f"【算式】虚构 = {code}/3", mapping, source_codes=[])
+        assert no_source[0]["status"] == "unknown_code" and not no_source[0]["result"]
