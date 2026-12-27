@@ -4850,6 +4850,7 @@ function updatePreview() {
     document.getElementById('previewPages').innerHTML = buildAllPagesGridHtml(
       pages, settings, S.currentPage, wrap ? wrap.clientWidth : 720, 'selectAllPreviewPage', null, overview ? currentOverview : null
     );
+    fillPreviewWatermarks(document.getElementById('previewPages'), settings, overview ? currentOverview : null);
     document.getElementById('pageInfo').textContent = '共 ' + pages.length + ' 页';
     document.getElementById('prevBtn').disabled = true;
     document.getElementById('nextBtn').disabled = true;
@@ -5279,7 +5280,7 @@ function loadSettings() {
   }
   // Always restore watermark/footer values (even when features are off,
   // so the values are ready when user enables them later)
-  if (o.wmText != null) document.getElementById('wmText').value = o.wmText;
+  if (typeof o.wmText === 'string') document.getElementById('wmText').value = o.wmText;
   if (o.wmOpacity != null) { document.getElementById('wmOpacity').value = o.wmOpacity; document.getElementById('wmOpacityN').value = o.wmOpacity; }
   if (o.wmColor) document.getElementById('wmColor').value = o.wmColor;
   if (o.wmAngle != null) { document.getElementById('wmAngle').value = o.wmAngle; document.getElementById('wmAngleN').value = o.wmAngle; }

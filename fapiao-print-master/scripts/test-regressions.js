@@ -856,6 +856,26 @@ async function run() {
     console.log('PASS: ' + inputs.length + ' real sample pages/results, ' + sampleChecks + ' field checks');
   }
 
+  // 虚构排版样张，不是脚本；同时验证实体名本身和换行均按字面保留。
+  const literal = '样张 < 8 &amp; "甲"-乙 >\n第二行';
+  const marks = await evaluate(text => {
+    const host = document.createElement('div');
+    const s = Object.assign({}, getSettings(), { watermark: true, watermarkText: text,
+      watermarkAngle: -30, watermarkOpacity: .2, watermarkColor: '#123456', watermarkSize: 15 });
+    const f = { id: 1, previewUrl: 'data:,', ow: 20, oh: 30, rotation: 0 };
+    const read = () => Array.from(host.querySelectorAll('.watermark'), n =>
+      [n.textContent, n.childElementCount, n.style.whiteSpace, n.style.opacity]);
+    host.innerHTML = buildPagePreviewHtml([f], 0, 1, s, { scale: 1, readonly: true });
+    fillPreviewWatermarks(host, s);
+    const single = read();
+    const overview = [{ settings:s, label:'甲' }, { settings:{...s,watermarkText:'乙'}, label:'乙' }];
+    host.innerHTML = buildAllPagesGridHtml([[f],[f]], s, 0, 720, 'selectAllPreviewPage', null, overview);
+    fillPreviewWatermarks(host, s, overview);
+    return [single, read()];
+  }, literal);
+  const literalMark = [literal, 0, 'pre', '0.2'];
+  equal(marks, [[literalMark], [literalMark, ['乙', 0, 'pre', '0.2']]], '单页与逐页总览水印逐字保留，不增加子元素');
+
   const names = await evaluate(() => {
     function invoice(rows) {
       return { imgW: 1000, imgH: 600, text: rows.map(r => r[0]).join('\n'),

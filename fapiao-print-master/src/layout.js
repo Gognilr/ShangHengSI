@@ -435,9 +435,9 @@ function buildPagePreviewHtml(pageFiles, pi, total, s, options) {
         var gIdx = pi * getPerPage(s) + i;
         inner += '<div class="slot-copy-badge">' + copySeq[gIdx] + '/' + copyTotal[f.id] + '</div>';
       }
-      if (s.watermark && s.watermarkText) {
-        var ws = s.watermarkSize * MM2PX * scale;
-        inner += '<div class="watermark" style="color:' + s.watermarkColor + ';opacity:' + s.watermarkOpacity + ';font-size:' + ws + 'px;transform:translate(-50%,-50%) rotate(' + s.watermarkAngle + 'deg);top:50%;left:50%">' + s.watermarkText + '</div>';
+      if (s.watermark && typeof s.watermarkText === 'string' && s.watermarkText) {
+        // 版式只生成占位节点。用户文字和选项不进入 HTML，由挂载后统一写入。
+        inner += '<div class="watermark" data-wm-scale="' + Number(scale) + '"></div>';
       }
       if (!readonly) {
         // Resize handles (visible only when selected)
@@ -504,6 +504,23 @@ function buildPagePreviewHtml(pageFiles, pi, total, s, options) {
   return '<div class="preview-container" style="width:' + dw + 'px;height:' + dh + 'px"><div style="width:' + dw + 'px;height:' + dh + 'px;background:white;position:relative">' + html + '</div></div>';
 }
 
+// 单页和分组总览均在重绘后取本页设置；历史水印不是 HTML。
+function fillPreviewWatermarks(root, settings, overview) {
+  root.querySelectorAll('.watermark').forEach(function(node) {
+    var card = overview && node.closest('[data-preview-page]');
+    var sheet = card && overview[Number(card.dataset.previewPage)];
+    var s = sheet ? sheet.settings : settings;
+    node.textContent = typeof s.watermarkText === 'string' ? s.watermarkText : '';
+    node.style.whiteSpace = 'pre';
+    node.style.color = /^#[0-9a-f]{6}$/i.test(s.watermarkColor) ? s.watermarkColor : '#ff0000';
+    node.style.opacity = s.watermarkOpacity;
+    node.style.fontSize = (Number(s.watermarkSize) * MM2PX * Number(node.dataset.wmScale)) + 'px';
+    node.style.transform = 'translate(-50%,-50%) rotate(' + Number(s.watermarkAngle) + 'deg)';
+    node.style.top = '50%';
+    node.style.left = '50%';
+  });
+}
+
 function buildAllPagesGridHtml(pages, s, currentPage, containerWidth, onSelectFnName, highlightFile, overview) {
   var layout = calculateLayout(s);
   var availW = Math.max(260, (containerWidth || 720) - 32);
@@ -565,6 +582,7 @@ function renderPage(pageFiles, pi, total, s, overviewLabel) {
     scale: scale,
     readonly: Boolean(overviewLabel)
   });
+  fillPreviewWatermarks(pages, s);
   document.getElementById('pageInfo').textContent = (pi + 1) + ' / ' + total + (overviewLabel ? ' · ' + overviewLabel : '');
   // 只在本帧图像加载后仍无尺寸时重绘一次；已切换的旧页不触发。
   pages.querySelectorAll('img').forEach(function(img) {
