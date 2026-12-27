@@ -203,7 +203,7 @@ docker run --rm --network aireview-test -e TEST_DATABASE_URL=postgresql://postgr
 - [docs/TASKS.md](docs/TASKS.md)：任务拆分与进度
 - [docs/open\_questions.md](docs/open_questions.md)：规格未写明的细节及其决定
 - `docs/acceptance/`：生产服务器的安装与升级记录；`docs/ops/`：运维说明（安装、升级、备份与恢复）
-- [CLAUDE.md](CLAUDE.md) / [AGENTS.md](AGENTS.md)：AI 编程助手在本仓库中工作时遵守的规则
+- [ENGINEERING.md](docs/ENGINEERING.md) / [AGENTS.md](AGENTS.md)：AI 编程助手在本仓库中工作时遵守的规则
 
 ## 许可证 / License
 

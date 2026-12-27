@@ -203,7 +203,7 @@ The running server reports its `APP_VERSION` under Settings → Personal → Ver
 - [docs/TASKS.md](docs/TASKS.md): task breakdown and progress
 - [docs/open_questions.md](docs/open_questions.md): decisions on details not covered by the spec
 - `docs/acceptance/`: installation and upgrade records for the production server; `docs/ops/`: operations guide (install, upgrade, backup, restore)
-- [CLAUDE.md](CLAUDE.md) / [AGENTS.md](AGENTS.md): rules for AI coding assistants working on this repository
+- [ENGINEERING.md](docs/ENGINEERING.md) / [AGENTS.md](AGENTS.md): rules for AI coding assistants working on this repository
 
 ## License
 

@@ -33,11 +33,11 @@
 * **收尾**：`V39-Z`（全批联合复核、低配与双端 UI 回归、规范合并、整仓全量一次与 3.9.0 候选归档，待授权发布与升级）
 
 **开发与测试规则（严格沿用 V3.6～V3.8）**：
-* 按卡串行验收。本轮按负责人要求在独立 `work/v3.9-acceptance` 分支交付，合并前负责人验收；开工只读 `CLAUDE.md`、`AGENTS.md`、本节、当前卡、[design/architecture.md](design/architecture.md)、相关 `V39Q` 条目、上一卡报告与 `git log`（I-02/I-03 另必读配套 OA 实测手册；前端卡必读 `docs/design/frontend.md`）。
+* 按卡串行验收。本轮按负责人要求在独立 `work/v3.9-acceptance` 分支交付，合并前负责人验收；开工只读 `docs/ENGINEERING.md`、`AGENTS.md`、本节、当前卡、[design/architecture.md](design/architecture.md)、相关 `V39Q` 条目、上一卡报告与 `git log`（I-02/I-03 另必读配套 OA 实测手册；前端卡必读 `docs/design/frontend.md`）。
 * 提交说明以任务编号开头（英/日语），小步提交；`git add` 只暂存本卡具体路径，**保留工作区中不属于本卡的既有未提交改动**（`V39Q-09`）。
 * 真实 OA 地址、账号、密码、token、真实发票/报销单号、银行账号、私钥绝不进仓库、日志或公开报告；仓库内测试一律用虚构样本与 Mock OA。
 * 后端测试一律在 Docker Python 3.12 与带 pgvector 的 `aireview-db` 中跑本卡代表性专项；前端改动跑 `npm --prefix frontend run build`；Rust 桌面端跑本机 Windows 构建与单元测试；整仓全量测试只在 `V39-Z` 跑一次。
-* 执行卡不改 `docs/SPEC.md`、`CLAUDE.md` 与 `AGENTS.md`，规范合并建议写入各卡一页报告（`docs/v39/reports/`），由 `V39-Z` 统一合并。
+* 执行卡不改 `docs/SPEC.md`、`docs/ENGINEERING.md` 与 `AGENTS.md`，规范合并建议写入各卡一页报告（`docs/v39/reports/`），由 `V39-Z` 统一合并。
 * 永不过度设计、过度测试：只写少量代表性用例，不为样式、措辞、部署脚本或穷举矩阵堆测试门禁。
 
 ---
@@ -319,11 +319,11 @@ V39-Z 补修：V39Q-28 双端版本更新说明已实现（2026-12-10，GPT-6.2 
 
 #### V39-Z · 集中复核、规范合并、版本 3.9.0、整仓全量与候选归档
 
-* **文件**：`docs/v39/`、`docs/SPEC.md`、`docs/design/frontend.md`（同步更新 8.1/8.2/8.4 最小文案与工作台改版构图、8.4 修订版与存储标记、8.12/8.9 发票夹与运维入口）、`CLAUDE.md`、`AGENTS.md`、`docs/ops/运维说明.md`、`frontend/src/views/Login.vue` 及发布归档元数据。
+* **文件**：`docs/v39/`、`docs/SPEC.md`、`docs/design/frontend.md`（同步更新 8.1/8.2/8.4 最小文案与工作台改版构图、8.4 修订版与存储标记、8.12/8.9 发票夹与运维入口）、`docs/ENGINEERING.md`、`AGENTS.md`、`docs/ops/运维说明.md`、`frontend/src/views/Login.vue` 及发布归档元数据。
 * **交付与验收**：
   * 逐卡复核 A/D/I/O 全部报告、`open_questions.md` 与第三方许可证（含新桌面端 Rust/NSIS 依赖清单）；确认唯一前端源码无业务副本、无硬编码颜色、无敏感凭据或真实财务样本进入仓库、正式客户端零内置重型计算与 AI 模型。
   * 复核 `V39-A-04` 低配办公机实测与代表性长时托盘观察（建议 24h）及 `D-01`/`D-02`/A/I/O 联合回归与双端 UI 截图一致性。
-  * 将 V3.9 最终变更（桌面客户端与轻量化资源生命周期、持久设备会话、DOCX 原生修订版、本地文件保留与独立加密临时区、企业发票夹与 OA 只读内网边界、四项显式权限、HMAC 轮换、宿主受控执行器与双更新通道）合并入 `docs/SPEC.md` 对应章节；同步更新 `SPEC.md`、`CLAUDE.md`、`Login.vue` 版本号为 `3.9.0`。
+  * 将 V3.9 最终变更（桌面客户端与轻量化资源生命周期、持久设备会话、DOCX 原生修订版、本地文件保留与独立加密临时区、企业发票夹与 OA 只读内网边界、四项显式权限、HMAC 轮换、宿主受控执行器与双更新通道）合并入 `docs/SPEC.md` 对应章节；同步更新 `SPEC.md`、`docs/ENGINEERING.md`、`Login.vue` 版本号为 `3.9.0`。
   * **在同一候选提交上集中验证一次**：
     * `npm --prefix frontend run build`（退出码 0）；
     * `desktop/` 与 `fapiao-print-master/` Windows 构建均通过（退出码 0）；

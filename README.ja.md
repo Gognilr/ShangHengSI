@@ -203,7 +203,7 @@ docker run --rm --network aireview-test -e TEST_DATABASE_URL=postgresql://postgr
 - [docs/TASKS.md](docs/TASKS.md)：タスク分割と進捗
 - [docs/open\_questions.md](docs/open_questions.md)：仕様に明記されていない細部とその決定
 - `docs/acceptance/`：本番サーバーの導入・アップグレード記録。`docs/ops/`：運用ガイド（導入、アップグレード、バックアップ、復旧）
-- [CLAUDE.md](CLAUDE.md) / [AGENTS.md](AGENTS.md)：本リポジトリで作業する AI コーディングアシスタント向けのルール
+- [ENGINEERING.md](docs/ENGINEERING.md) / [AGENTS.md](AGENTS.md)：本リポジトリで作業する AI コーディングアシスタント向けのルール
 
 ## ライセンス
 
