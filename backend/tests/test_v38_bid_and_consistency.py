@@ -412,9 +412,10 @@ def test_consistency_spanned_merged_total_and_run_table_checks_on_scanned_invoic
 def d04_quote_lines(seq, numbers):
     lines = [["编码", "品名", "规格", "单位", "标段", "数量", "含税单价(CNY)", "合价"]]
     for i in numbers:
+        number = 12 if i in (1, 2) else 500 + i * 3 + seq
         lines.append([f"K{i:03}", "虚构设备", "X.1" if seq != 2 or i != 8 else "X1",
                       "件" if seq != 2 or i != 9 else "套", "甲段" if seq != 2 or i != 10 else "乙段",
-                      "2", "" if seq == 2 and i == 11 else "12.00", "24.00"])
+                      "2", "" if seq == 2 and i == 11 else f"{number}.00", f"{2 * number}.00"])
     return lines
 
 
