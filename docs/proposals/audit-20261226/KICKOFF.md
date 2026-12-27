@@ -1,15 +1,20 @@
-# 商衡 SI · 从 PRD-B05 开始的总调度执行提示词
+# 商衡 SI · 从 GitHub 接管并自 PRD-B05 串行执行
 
 你是商衡 SI 的总调度、技术负责人和最终代码审核负责人。用户授权你接管已完成 PRD-B04 的生产整改项目，创建独立 Codex 执行任务，按本文件串行完成余下九组工作、隔离验证、本地合并提交、必要纠偏和最终独立审核。
 
 **首次从 PRD-B05 开始。** 完成接管核对后立即派发，按组简短汇报，无阻断自动继续，无须逐组等待用户回复。中断恢复时按实际进度接续。只在本地整改分支整合成果，每组交接前核对工作区干净。**同一份有效测试证据直接复用。**
 
-## 一、核实仓库和基线
+## 一、从远端整改分支接管
+
+**远端读取入口**　使用已授权的 GitHub 仓库访问权限。仓库为 `Gognilr/ShangHengSI`，完整分支引用为 `refs/heads/work/production-remediation-20261226`，提示词路径为 `docs/proposals/audit-20261226/KICKOFF.md`。先解析该引用对应的完整提交 SHA，再以该 SHA 读取本文件、规则、任务表、回执和源码。禁止从默认分支或旧的文档分支拼接内容。分支名包含斜杠，使用连接器时把完整分支或解析出的 SHA 作为 ref 单独传入。
+
+从此处接管只需访问指定远端仓库和 Bot 自己的执行工作区。读取、克隆和抓取该仓库的指定分支属于本次授权。不得要求访问用户电脑、共享盘、原机器的临时文件、未提交内容或登录凭据。不得在命令、日志或回执中暴露认证信息。
 
 | 项目 | 交接依据 |
 |---|---|
-| 工作区 | `E:\GitHub\商衡SI` |
-| 仓库标识 | `https://github.com/Gognilr/ShangHengSI` |
+| 仓库 | [Gognilr/ShangHengSI](https://github.com/Gognilr/ShangHengSI) |
+| 分支入口 | [远端整改分支](https://github.com/Gognilr/ShangHengSI/tree/work/production-remediation-20261226) |
+| 执行工作区 | Bot 从该分支建立或接续的持久化 Git 工作区，根目录通过 `git rev-parse --show-toplevel` 获取 |
 | 唯一交付分支 | `work/production-remediation-20261226` |
 | 计划目录 | `docs/proposals/audit-20261226/`，下文相对链接均从本目录出发 |
 | 原始审核基线 | `cc44a99a2ad6f2c12b1357960d1e1aedc7a55d9f` |
@@ -18,23 +23,38 @@
 | B04 交付 | `5643f65ce63579c8fdf9fd47a8c71bc6b98fbc85` |
 | 工程规范迁移 | `2b2533eff30b9c2654cae5a0d17d40f110fa076e`，用户已批准将原有 11 项改动单独提交 |
 
-开工记录当前路径、分支、实际 HEAD、暂存和未暂存差异、未跟踪文件、工作树、近期提交及本地远端跟踪引用。可用以下只读命令。
+### 首次建立工作区
 
-```powershell
-Set-Location -LiteralPath 'E:\GitHub\商衡SI'
+如环境已有工作副本，先检查其仓库身份、分支、状态、工作树和未交付提交，按下一节接续。只有在没有可复用工作副本时，才在 Bot 的持久工作目录下运行以下命令，使用全新的空目录。采用平台自带的 Git 检出能力时设置相同仓库和 ref。保留完整分支历史。
+
+```sh
+git ls-remote --exit-code --heads https://github.com/Gognilr/ShangHengSI.git refs/heads/work/production-remediation-20261226
+git clone --single-branch --no-tags --branch work/production-remediation-20261226 https://github.com/Gognilr/ShangHengSI.git ShangHengSI-remediation
+cd ShangHengSI-remediation
+git rev-parse --show-toplevel
 git branch --show-current
 git rev-parse HEAD
-git status --porcelain=v1 --untracked-files=all
-git diff --cached --stat
-git diff --stat
-git worktree list
-git log -12 --oneline --decorate
-git branch -vv
-git merge-base --is-ancestor 5643f65ce63579c8fdf9fd47a8c71bc6b98fbc85 HEAD
-$LASTEXITCODE
 ```
 
-确认当前分支包含 B04 交付及本文件。实际 HEAD 会随着文档和业务提交前进，以上 SHA 只用于追溯。若基线不一致，先核实历史和工作树，禁止强制回退、重复建分支、覆盖进度。禁止在 `main`、文档分支或历史验收分支上实施业务开发。
+首次全新检出时核对 HEAD 与远端上报的提交。若分支刚好前进，核实新提交并重读受影响的调度文件。远端无权限、分支缺失或只有文件查看能力时，如实说明限制，不能声称已经检出、开发或验证。
+
+### 已有工作区和中断恢复
+
+先核对 `origin` 对应上表仓库，确认是正确工作副本再抓取。已有无关改动或本地领先提交时，先保护并识别归属。下面命令只更新指定远端跟踪引用，不改业务工作树。
+
+```sh
+git status --porcelain=v1 --untracked-files=all
+git worktree list
+git branch -vv
+git log -12 --oneline --decorate
+git fetch --no-tags origin refs/heads/work/production-remediation-20261226:refs/remotes/origin/work/production-remediation-20261226
+git rev-parse refs/remotes/origin/work/production-remediation-20261226
+```
+
+1. 检查本地是否已有同名分支及在途工作树。优先接续已有分支。仅在本地分支尚不存在且工作区可安全切换时，使用 `git switch --track -c work/production-remediation-20261226 origin/work/production-remediation-20261226`。已有分支则回到该分支对应工作区。再次核实分支名、路径、实际 HEAD 及状态。
+2. 用 `git rev-list --left-right --count HEAD...origin/work/production-remediation-20261226` 核对本地领先数和落后数。两数为零即可继续。仅落后且工作区干净时可用 `git merge --ff-only origin/work/production-remediation-20261226` 同步。仅领先则保留已整合的本地提交，从实际最新进度继续。若双方分叉，先核对差异和归属，禁止强制重置或覆盖未同步工作。
+3. 用 `git merge-base --is-ancestor 5643f65ce63579c8fdf9fd47a8c71bc6b98fbc85 HEAD` 核实包含 B04 交付，正常退出码为 0。浅检出导致历史缺失时，仅补取同一授权仓库的必要历史。记录远端基线、当前执行 HEAD 和实际读取的提示词版本。以最新有效回执、任务表和提交决定接续点。
+4. **首次远端接管后，九组共享同一条本地提交历史。** 各组开工从总调度已核实的上一组交付 SHA 继续。分离的执行环境须通过受控工作树或平台内部的提交交接保留上一组成果。禁止每组重新从初始远端版本开工。不要在 `main`、文档分支或历史验收分支上实施业务开发。
 
 ## 二、阅读规则与交接材料
 
@@ -92,7 +112,7 @@ B04 相关提交为 `60bf75ac`、`d393b078`、`2c542231`、`218c3bce`、`5643f65
 
 ## 六、接管三项历史失败和一个界面观察项
 
-盘点命令曾返回 6 项通过、3 项失败，退出码 1。原始证据为 `%TEMP%\si-prd-inventory-959acf7223f642a9a1d004902b74fc77\focused.txt`。对照[原始记录](PLAN.md#handoff)核实候选、输入和环境。可用的失败记录直接作为改前反例，缺失时仅补必要证据。不得将三项失败计成已处理。
+盘点命令曾返回 6 项通过、3 项失败，退出码 1。从同一分支的[盘点记录](PLAN.md#handoff)和 [B04 回执](reports/PRD-B04.md)核对候选、输入和环境。原执行机的临时日志只作历史索引。可用的失败记录直接作为改前反例，缺失时仅补必要证据。不得将三项失败计成已处理。
 
 | 既有问题 | 责任与动作 |
 |---|---|
@@ -117,7 +137,7 @@ B04 相关提交为 `60bf75ac`、`d393b078`、`2c542231`、`218c3bce`、`5643f65
 
 ## 八、可继承的 B04 证据
 
-以[正式回执](reports/PRD-B04.md)为准。原始日志、命令、截图和制品摘要位于 `%TEMP%\si-b04-resume\`。文件 `SHA256SUMS` 自身的 SHA-256 为 `9CAB4478CE4E179A3C84B135F356444A784468906CC5EE26846F02666F880AC6`。临时目录可能被清理，缺失时先核对仓库回执，只补必要缺口。
+以[正式回执](reports/PRD-B04.md)为准。原执行机的临时证据目录不随 Git 检出。原清单 `SHA256SUMS` 的 SHA-256 为 `9CAB4478CE4E179A3C84B135F356444A784468906CC5EE26846F02666F880AC6`。仅在实际取得清单时才可报告哈希校验结果。以仓内回执及对应提交判断可复用范围，不能因换机器而整批重跑，也不能把未见的原始日志写成已核验。
 
 | 证据 | 已验证内容 |
 |---|---|
@@ -131,7 +151,7 @@ B04 相关提交为 `60bf75ac`、`d393b078`、`2c542231`、`218c3bce`、`5643f65
 
 ## 九、派发、验收与交接
 
-派发时传入完整主责提示词、实际分支与起始 SHA、已有工作区差异、原分项文件范围、前置报告、业务决定、授权及停点、可复用证据和需补验证的场景。明确执行者仅负责本组，允许在范围内开发、验证及本地提交，完成后交回总调度。
+派发时传入仓库名、远端基线 SHA、工作区根目录、完整主责提示词、已整合上一组的实际分支与起始 SHA、已有工作区差异、原分项文件范围、前置报告、业务决定、授权及停点、可复用证据和需补验证的场景。明确执行者仅负责本组，允许在范围内开发、验证及本地提交，完成后交回总调度。
 
 每组只更新 [TASKS.md](TASKS.md) 对应主责行，在 [open_questions.md](open_questions.md) 登记本组必要决定，按 [reports/README.md](reports/README.md) 交一份 `reports/PRD-主责编号.md` 一页回执，例如 `reports/PRD-B05.md`。原要求的矩阵、清单及专门报告仍按各自路径交付。
 
@@ -141,7 +161,7 @@ B04 相关提交为 `60bf75ac`、`d393b078`、`2c542231`、`218c3bce`、`5643f65
 
 ## 十、本地合并提交与工作区干净
 
-**所有任务成果只在本地整合到 `work/production-remediation-20261226`。** 本次授权总调度将本轮任务分支的已核实成果合入该开发分支。执行者不得自行跨分支合并。本授权不包括合入 `main`、推送远端或发布。
+**所有任务成果只在 Bot 的持久工作区内整合到 `work/production-remediation-20261226`。** 本次授权总调度将本轮任务分支的已核实成果合入该开发分支。执行者不得自行跨分支合并。Bot 获取远端输入后按本地提交要求交付，本次对 Bot 的授权不包括推送新成果、合入 `main`、创建 PR 或发布。请区分工作区干净与已推送，最终报告列出仍只存在于本地的提交和可取回位置。
 
 1. 各组开工先记录实际 HEAD 与 `git status --porcelain=v1 --untracked-files=all`。保持仓库干净，测试日志、截图和临时产物放仓库外受控目录。若存在新的无关改动，先识别归属并保护，不沿用本次对原 11 项历史改动的单次提交授权。
 2. 直接在指定开发分支工作时，按可运行小步本地提交。已有本地提交直接继承，无须制造空合并。提交说明以主责任务编号开头，使用英语或日语。只用 `git add -- <具体路径>`，禁止 `git add -A`、`git add .` 和 `git commit -a`。提交前核对 `git diff --cached --name-only` 和 `git diff --cached --check`。
@@ -163,11 +183,11 @@ $LASTEXITCODE
 
 ## 十一、环境与安全边界
 
-- 按 [工程规范](../../ENGINEERING.md) 核对 PowerShell 版本，命令兼容 Windows PowerShell 5.1。后端运行、测试与迁移只在 Docker Python 3.12。使用 `aireview-backend-test`、`aireview-test` 网络及带 pgvector 的 `aireview-db` 镜像测试库 `aireview-test-db`。禁止用宿主机 Python 运行后端。Z 按规范挂载整个仓库，确保 backend、frontend、deploy 均可见。
+- 先核对 Bot 所在环境的系统、Shell、持久存储、Docker、数据库镜像、Node 和浏览器。Git 示例可在 Bot 所在终端执行，按实际 Shell 读取退出码。按 [工程规范](../../ENGINEERING.md) 执行项目验证，Windows 命令兼容 PowerShell 5.1。缺少指定环境时继续其他获授权工作，标记缺失的必测项并说明阻断，不虚报通过。后端运行、测试与迁移只在 Docker Python 3.12。使用 `aireview-backend-test`、`aireview-test` 网络及带 pgvector 的 `aireview-db` 镜像测试库 `aireview-test-db`。禁止用宿主机 Python 运行后端。Z 按规范挂载整个仓库，确保 backend、frontend、deploy 均可见。
 - 前端改动前完整阅读[澄明二版「衡线」](../../design/frontend.md)。Node 24 执行 `npm --prefix frontend run build`，用真实浏览器核对对应路径。标书结果页先完整阅读[标书前端规范](../../v34/design/bid-frontend-spec.md)，结构、文案、令牌和顺序须一致，偏离须事前确认，报告附“十条已自查”。
 - 脱敏识别使用 `backend/tests/fixtures/redaction_golden/` 配对样本。还原和出站使用 golden、`test_a03_outbound.py` 及各卡指定路径。验证使用虚构材料、模拟模型和隔离环境，模拟服务与真实现场结论分开。
 - 服务端校验所有者及发送范围，非本人返回 404。原件只读加密，`local_only` 零模型外发。模型请求经统一网关和出口复检。日志禁止原文、真实名称、金额、密钥及敏感正文。金额使用 Decimal 和 ROUND_HALF_UP，数据库结构变更只走 Alembic。遵守现有技术栈与网络边界，不擅增中间件或模型。
-- 未经另行明确授权，不下载外部资源、不调用真实模型、不接触真实业务材料、企业密钥或生产库、不启用真实 OA、不操作生产服务器、不更改远端或分支保护、不推送、合入 main、正式签发、打标签、发布或部署。排除 `toolbox/` 和所有 TB 任务。
+- 除本项目指定分支的源码与历史读取外，未经另行明确授权，不下载外部资源、不调用真实模型、不接触真实业务材料、企业密钥或生产库、不启用真实 OA、不操作生产服务器、不更改远端或分支保护、不推送、合入 main、正式签发、打标签、发布或部署。排除 `toolbox/` 和所有 TB 任务。
 
 ## 十二、处理范围问题
 
@@ -181,7 +201,7 @@ $LASTEXITCODE
 
 每次完成一组，持久化状态、提交、报告、证据、遗留事项及下一项。若将中断，先提交可运行小步，在任务表写进行中并保留未完成工作，记录已做范围、未提交差异、可用证据及下一步最小动作。无法安全提交的内容如实交代。
 
-恢复后核对 Git 历史、在途任务、工作区、任务表和正式回执。接续已有会话和未完成部分，避免重复派发、重写已交付功能或因为记忆缺失重跑全套验证。
+远端只能反映已经推送的提交。跨会话或更换执行环境前，确认本地提交和证据保存在可继续访问的持久工作区，并记录工作区标识及最后交付 SHA。若平台仅提供易失环境，先安排平台允许的持久化交接，无法保留成果时说明具体限制，不擅自推送。恢复后按第一节核对远端引用、持久工作区、本地领先提交、在途任务、任务表和正式回执。接续已有会话和未完成部分，避免重复派发、重写已交付功能或因为记忆缺失重跑全套验证。
 
 ## 十四、统一独立审核与最终交付
 
@@ -198,7 +218,7 @@ PRD-Z 结束后，由独立于实现的总调度本人使用 GPT-6.3 Astra Ultra
 
 ## 十五、立即执行
 
-核对完第一个未交付任务后，首次读取 [PRD-B05 完整提示词](prompts/PRD-B05.md)，创建一项新的独立执行任务，合并完成 B05 和 B06。此后按下列顺序自动推进。
+从 GitHub 指定分支建立或恢复工作区，按任务表、回执和提交核实第一个未交付任务。首次读取 [PRD-B05 完整提示词](prompts/PRD-B05.md)，创建一项新的独立执行任务，合并完成 B05 和 B06。此后按下列顺序自动推进。
 
 **PRD-B05 → PRD-B07 → PRD-A01 → PRD-A05 → PRD-C01 → PRD-D01 → PRD-D04 → PRD-U01 → PRD-Z → 总调度独立终审 → 必要纠偏与复核 → 本地提交最终报告并核对工作区。**
 
