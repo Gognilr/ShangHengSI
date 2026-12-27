@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app.audit import service as audit
+from app.auth.service import authenticate
 from app.config import get_settings
 from app.db.session import get_db
 from app.security.errors import AppError
@@ -192,6 +193,28 @@ async def start_upgrade(
     db: Session = Depends(get_db),
 ):
     response.headers["Cache-Control"] = "no-store"
+    matched = _ARCHIVE_RE.fullmatch(body.filename)
+    if not matched:
+        raise AppError(422, "SERVER_RELEASE_FILENAME", "发布包文件名不符合 aireview-<版本>.tar.gz 规范")
+    version = matched.group(1)
+    if not staging_root().is_dir():
+        raise AppError(503, "SERVER_RELEASE_UNAVAILABLE", "服务器升级目录（deploy/server-staging）尚未挂载")
+    current = get_settings().app_version
+    if _valid_version(current) and _version_key(version) <= _version_key(current):
+        raise AppError(409, "SERVER_RELEASE_CONFLICT", "目标版本不高于当前运行版本")
+    user = authenticate(db, ctx.user.username, body.password, client_ip(request), record_login=False)
+    if user.must_change_password:
+        raise AppError(403, "PASSWORD_CHANGE_REQUIRED", "请先修改密码")
+    source = staging_root() / body.filename
+    if source.is_symlink() or not source.is_file():
+        raise AppError(404, "SERVER_RELEASE_NOT_FOUND", "服务器升级目录中未找到该发布包，请刷新列表")
+    st = source.stat()
+    if st.st_size <= 0 or st.st_size > _MAX_SIZE:
+        raise AppError(413, "SERVER_RELEASE_SIZE", "发布包大小异常")
+    actual_sha256 = await run_in_threadpool(_file_sha256, source, st)
+    if actual_sha256 != body.sha256:
+        raise AppError(409, "SERVER_RELEASE_CHANGED", "发布包内容已变化，请刷新列表后重新确认")
+
     audit.record(db, "server_release_upgrade_refused", user_id=ctx.user.id,
                  target_type="server_release", detail={"reason": "signed_channel_required"},
                  ip=client_ip(request))

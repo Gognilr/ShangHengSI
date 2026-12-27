@@ -1,310 +1,205 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { platform } from '@/platform'
 import { ApiError } from '@/api/http'
-import {
-  opsApi,
-  type ServerUpgradeJob,
-  type StagedServerList,
-  type StagedServerPackage,
-} from '@/api/ops'
+import { opsApi, type StagedRelease, type ReleasePreflight } from '@/api/ops'
+import { useAuthStore } from '@/stores/auth'
+import { formatDateTime } from '@/utils/time'
+import ReleaseExecution from '@/components/ops/ReleaseExecution.vue'
 import SettingSection from '@/components/SettingSection.vue'
 import SiBadge from '@/components/ui/SiBadge.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
-import { formatDateTimeMinute } from '@/utils/time'
-
-const emit = defineEmits<{ upgraded: [] }>()
-
-const staged = ref<StagedServerList | null>(null)
-const selectedName = ref('')
-const password = ref('')
-const loading = ref(false)
-const busy = ref(false)
-const confirmation = ref(false)
-const error = ref('')
-const receipt = ref('')
-const activeJob = ref<ServerUpgradeJob | null>(null)
-const reconnecting = ref(false)
-let pollTimer: ReturnType<typeof setTimeout> | undefined
-let alive = true
-
-const items = computed(() => staged.value?.items ?? [])
-const recentJobs = computed(() => staged.value?.recent_jobs ?? [])
-const selected = computed<StagedServerPackage | null>(() =>
-  items.value.find(item => item.filename === selectedName.value) ?? null,
-)
-const running = computed(() => activeJob.value?.state === 'running')
-const canUpgrade = computed(() =>
-  Boolean(staged.value?.available && selected.value?.upgradable && !busy.value && !running.value),
-)
-const message = (e: unknown) => (e instanceof ApiError || e instanceof Error ? e.message : String(e))
-
-function formatSize(bytes: number) {
-  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`
-  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${bytes} B`
+const auth = useAuthStore()
+const scope = computed(() => auth.can('sys.ops') ? auth.user?.id ?? '' : '')
+let epoch=0
+defineEmits<{ upgraded: [] }>()
+const uuid=(s:unknown):s is string=>typeof s==='string' && /^[0-9a-f]{32}$/.test(s)
+function bytes(v:number){ return new Intl.NumberFormat('zh-CN',{style:'unit',unit:'byte'}).format(v) }
+// 离线包不在浏览器解压/验签。用户选中的 File 按服务端确认的偏移分段，绝不自动重放未知回执。
+const releaseOpen=ref(false), objects=ref<StagedRelease[]>([]), listKnown=ref(false)
+const releaseError=ref(''), releaseNote=ref(''), releaseBusy=ref<'list'|'upload'|'check'|'delete'|''>('')
+const limits=ref({chunk:0,max:0}), resumeId=ref(''), removeId=ref('')
+const localArchive=shallowRef<File|null>(null), localSignature=shallowRef<File|null>(null), inputKey=ref(0)
+const report=ref<ReleasePreflight|null>(null), reviewed=ref<string[]>([])
+let transfer:AbortController|undefined
+const chunkLimit=32*1024*1024, totalLimit=12*1024**3
+const checkNames={signature:'离线签名与 SHA-256',archive:'受控归档内容',version:'目标版本',base_images:'沿用的基础镜像',disk:'部署磁盘空间',backup:'备份状态',caddy:'Caddy 配置差异',pve_snapshot:'PVE 快照',maintenance_window:'停机窗口',recovery:'恢复指引'} as const
+const reasons:Record<string,string>={SIGNATURE_VERIFIED:'签名可信，摘要与本包相符',ARCHIVE_VERIFIED:'受控归档结构已核对',VERSION_NEWER:'目标版本高于当前版本',VERSION_NOT_NEWER:'目标版本不高于当前版本',BASE_VERSION_MISMATCH:'无法沿用当前基础版本',HOST_EVIDENCE_MISSING:'尚未取得可信宿主证据',BASE_IMAGES_VERIFIED:'已核对沿用的基础镜像',BASE_IMAGES_MISSING:'缺少所需基础镜像',DISK_SUFFICIENT:'可用空间满足要求',DISK_INSUFFICIENT:'可用空间不足',BACKUP_VERIFIED:'已取得备份成功记录，仍需核对恢复可用性',BACKUP_NOT_VERIFIED:'未取得符合要求的备份记录',CADDY_UNCHANGED:'未发现需人工处理的配置差异',CADDY_REVIEW_REQUIRED:'存在配置差异、待处理 .new 或无法排除差异，须人工核对后重新预检',PVE_SNAPSHOT_REQUIRED:'现场创建并记录可回退的快照',WINDOW_CONFIRMATION_REQUIRED:'由业务负责人批准停机窗口',SSH_RECOVERY_GUIDE:'由有权限的运维人员核对恢复手册'}
+const checkRows=computed(()=>Object.entries(checkNames).map(([id,label])=>{
+  const found=report.value?.checks.filter(c=>c.id===id) ?? [], c=found.length===1?found[0]:undefined
+  const known=c && Object.hasOwn(reasons,c.code) && ['pass','manual','blocked'].includes(c.state)
+  return {id,label,state:known?c!.state:'blocked',reason:known?reasons[c!.code]:'未取得可核对的结论'}
+}))
+const shapeKnown=computed(()=>report.value?.checks.length===Object.keys(checkNames).length && report.value.checks.every(c=>Object.hasOwn(checkNames,c.id)))
+const manualSteps=['pve_snapshot','maintenance_window','recovery']
+const manualOnly=computed(()=>shapeKnown.value && report.value?.state==='manual_review' && report.value.remote_execution===false
+  && checkRows.value.every(r=>r.state===(manualSteps.includes(r.id)?'manual':'pass')))
+const caddyOnly=computed(()=>shapeKnown.value && report.value?.remote_execution===false && report.value?.state==='blocked' && checkRows.value.some(r=>r.id==='caddy'&&r.state==='blocked')
+  && report.value.checks.some(c=>c.id==='caddy'&&c.code==='CADDY_REVIEW_REQUIRED')
+  && checkRows.value.every(r=>r.id==='caddy' || (manualSteps.includes(r.id) ? r.state==='manual' : r.state==='pass')))
+const onsite=[
+  ['snapshot','已在 PVE 创建可回退快照，并记录其标识。'],
+  ['backup','已核对最近备份、校验结果、对应密钥和恢复验证记录。'],
+  ['window','已获业务停机窗口批准，通知使用方并确认在途任务已收尾。'],
+  ['recovery','已核对恢复手册、回退负责人和独立 SSH 管理路径；遇 Caddy 差异先人工核对。'],
+] as const
+function clearPicks(){localArchive.value=null;localSignature.value=null;resumeId.value='';++inputKey.value}
+function clearReport(){report.value=null;reviewed.value=[]}
+function releaseReset(){transfer?.abort();transfer=undefined;releaseOpen.value=false;objects.value=[];listKnown.value=false;limits.value={chunk:0,max:0};releaseBusy.value='';releaseError.value='';releaseNote.value='';removeId.value='';clearPicks();clearReport()}
+function validRelease(r:StagedRelease) {return !!r && uuid(r.id) && /^[0-9a-f]{64}$/.test(r.sha256) && Number.isSafeInteger(r.expected_bytes) && r.expected_bytes>0 && Number.isSafeInteger(r.received_bytes) && r.received_bytes>=0 && r.received_bytes<=r.expected_bytes && (r.state==='uploading' || (r.state==='staged' && r.received_bytes===r.expected_bytes))}
+function record(r:StagedRelease) {objects.value=[r,...objects.value.filter(x=>x.id!==r.id)]}
+async function listReleases(){
+  if(!scope.value || releaseBusy.value) return
+  releaseOpen.value=true;releaseBusy.value='list';releaseError.value='';releaseNote.value='';listKnown.value=false;clearReport()
+  const n=epoch
+  let sole:StagedRelease|undefined
+  try {const list=await opsApi.packages();if(n!==epoch)return
+    if(!Array.isArray(list.items)||!list.items.every(validRelease)||!Number.isSafeInteger(list.chunk_bytes)||list.chunk_bytes<=0||!Number.isSafeInteger(list.max_bytes)||list.max_bytes<=0) throw new Error('shape')
+    objects.value=list.items;limits.value={chunk:Math.min(list.chunk_bytes,chunkLimit),max:Math.min(list.max_bytes,totalLimit)};listKnown.value=true
+    if(objects.value.length===1 && objects.value[0]?.state==='staged') sole=objects.value[0]
+    if(resumeId.value && !objects.value.some(r=>r.id===resumeId.value && r.state==='uploading')) clearPicks()
+  } catch{if(n===epoch){objects.value=[];releaseError.value='未取得可用暂存列表。请检查权限和连接后刷新。'}}
+  finally{if(n===epoch)releaseBusy.value=''}
+  if(sole && n===epoch)await checkRelease(sole)
 }
-
-function stopPoll() {
-  clearTimeout(pollTimer)
-  pollTimer = undefined
+function pickRelease(event:Event, sig:boolean) {
+  const file=(event.target as HTMLInputElement).files?.[0] ?? null
+  if(sig)localSignature.value=file;else localArchive.value=file
+  clearReport();releaseNote.value='';releaseError.value=''
 }
-
-function schedulePoll(jobId: string) {
-  stopPoll()
-  if (!alive) return
-  pollTimer = setTimeout(() => void pollJob(jobId), 3000)
-}
-
-async function pollJob(jobId: string) {
-  stopPoll()
-  if (!alive) return
-  try {
-    const job = await opsApi.serverUpgradeJob(jobId)
-    if (!alive) return
-    reconnecting.value = false
-    activeJob.value = job
-    if (job.state === 'running') {
-      schedulePoll(jobId)
-    } else if (job.state === 'succeeded') {
-      receipt.value = job.message || `服务器已升级至 V${job.to_version}`
-      error.value = ''
-      await refresh()
-      emit('upgraded')
-    } else {
-      error.value = job.message || '服务器升级未成功完成，请检查服务器日志'
-      await refresh()
-    }
-  } catch {
-    if (!alive) return
-    // 应用容器在升级切换期间会短暂重启，断线后继续轮询同一任务，不重复提交。
-    reconnecting.value = true
-    schedulePoll(jobId)
+function resume(r:StagedRelease){if(releaseBusy.value || r.state!=='uploading')return;clearPicks();resumeId.value=r.id;clearReport();releaseError.value='';releaseNote.value='请重新选择同一份归档。将从服务器已确认的偏移继续，不会重新上传已接收的块。'}
+function releaseProblem(e:unknown){
+  if(e instanceof ApiError) {
+    if(e.status===403) return '没有暂存或检查更新包的权限。'
+    if(e.status===422) return '服务器拒绝此包：签名、文件摘要、格式或归档内容未通过核验。'
+    if(e.status===503) return '未取得受信任公钥或可靠的部署证据，请联系密钥保管人或运维负责人。'
+    if(e.status===409 || e.status===413) return '包状态、上传偏移或暂存配额不符。'
   }
+  return '没有取得可验证的服务端回执。'
 }
-
-async function refresh() {
-  loading.value = true
-  if (!running.value) error.value = ''
-  try {
-    const res = await opsApi.stagedServerReleases()
-    if (!alive) return
-    staged.value = res
-    if (!res.items.some(item => item.filename === selectedName.value)) {
-      const preferred = res.items.find(item => item.upgradable) ?? res.items[0]
-      selectedName.value = preferred?.filename ?? ''
+const canUpload=computed(()=>listKnown.value && !releaseBusy.value && !!localArchive.value && (!!resumeId.value || !!localSignature.value))
+async function uploadRelease(){
+  if(!scope.value || !canUpload.value || !localArchive.value)return
+  const archive=localArchive.value, sig=localSignature.value, n=epoch, prev=objects.value.find(r=>r.id===resumeId.value)
+  clearReport();releaseNote.value='';releaseError.value=''
+  if(!archive.size || archive.size>limits.value.max){releaseError.value='归档为空或超过当前暂存上限。';return}
+  if(resumeId.value && (!prev || prev.state!=='uploading' || prev.expected_bytes!==archive.size)){releaseError.value='所选归档大小与这次暂存记录不同。';return}
+  const ctl=new AbortController();transfer=ctl;releaseBusy.value='upload';const done=platform.lifecycle.acquireBusyGuard('upload')
+  let staged:StagedRelease|undefined
+  try{
+    let row=prev
+    if(!row){
+      if(!sig || sig.size<=0 || sig.size>4096 || !sig.name.toLowerCase().endsWith('.sig')){releaseError.value='请选择随包提供的 .sig 签名文件（最多 4 KiB），不要选择密钥。';return}
+      const text=await sig.text();if(n!==epoch || ctl.signal.aborted)return
+      let envelope:Record<string,unknown>
+      try{envelope=JSON.parse(text)}catch{releaseError.value='签名文件须为发布工具生成的 JSON；不会上传密钥或其他文件。';return}
+      if(!envelope || typeof envelope!=='object' || Array.isArray(envelope) || Object.keys(envelope).sort().join(',')!=='schema,sha256,signature,size_bytes'
+        || envelope.schema!=='shanghengsi-server-release-v1' || typeof envelope.sha256!=='string' || !/^[0-9a-f]{64}$/.test(envelope.sha256) || envelope.size_bytes!==archive.size
+        || typeof envelope.signature!=='string' || !/^[A-Za-z0-9+/]{86}==$/.test(envelope.signature)){
+        releaseError.value='签名信封与所选归档不符。请选择原包及配套 .sig；不接受私钥或公钥。';return
+      }
+      row=await opsApi.stage(text)
+      if(n!==epoch||ctl.signal.aborted)return
+      if(!validRelease(row)||row.sha256!==envelope.sha256||row.expected_bytes!==archive.size)throw new Error('ack')
     }
-    if (res.active_job && res.active_job.state === 'running') {
-      activeJob.value = res.active_job
-      schedulePoll(res.active_job.job_id)
+    record(row);resumeId.value=row.id
+    while(row.received_bytes<archive.size){
+      const offset=row.received_bytes,end=Math.min(archive.size,offset+limits.value.chunk)
+      const ack=await opsApi.append(row.id,archive.slice(offset,end),offset,ctl.signal)
+      if(n!==epoch || ctl.signal.aborted)return
+      if(!validRelease(ack)||ack.id!==row.id||ack.sha256!==row.sha256||ack.expected_bytes!==archive.size||ack.received_bytes!==end)throw new Error('offset')
+      row=ack;record(row)
     }
-  } catch (e) {
-    if (alive) error.value = message(e)
-  } finally {
-    if (alive) loading.value = false
-  }
+    if(row.state!=='staged')throw new Error('not staged')
+    clearPicks();staged=row
+  }catch(e){if(n===epoch){listKnown.value=false;releaseError.value=releaseProblem(e)+'请先刷新暂存列表，再决定是否续传。不会自动重试。'}}
+  finally{done();if(n===epoch){releaseBusy.value='';transfer=undefined}}
+  if(staged && n===epoch)await checkRelease(staged)
 }
-
-onMounted(refresh)
-onBeforeUnmount(() => {
-  alive = false
-  stopPoll()
-})
-
-function openConfirmation() {
-  if (!canUpgrade.value) return
-  error.value = ''
-  password.value = ''
-  confirmation.value = true
+async function checkRelease(r:StagedRelease){
+  if(!scope.value||!listKnown.value||releaseBusy.value||r.state!=='staged')return
+  const n=epoch;clearReport();releaseBusy.value='check';releaseError.value='';releaseNote.value=''
+  try{const v=await opsApi.preflight(r.id);if(n!==epoch)return
+    if(v.package_id!==r.id||v.sha256!==r.sha256||v.remote_execution!==false||!['manual_review','blocked'].includes(v.state)||!Array.isArray(v.checks)) throw new Error('shape')
+    report.value=v
+  }catch(e){if(n===epoch)releaseError.value=releaseProblem(e)+'未获可用预检报告，不应进行升级。'}
+  finally{if(n===epoch)releaseBusy.value=''}
 }
-
-function closeConfirmation() {
-  confirmation.value = false
-  password.value = ''
+function closeRemove(visible:boolean){if(!visible)removeId.value=''}
+async function deleteRelease(){
+  const id=removeId.value
+  if(!scope.value||!uuid(id)||releaseBusy.value || !listKnown.value)return
+  const n=epoch;removeId.value='';releaseBusy.value='delete';releaseNote.value='';releaseError.value=''
+  try {await opsApi.discardPackage(id);if(n===epoch){objects.value=objects.value.filter(r=>r.id!==id);if(resumeId.value===id)clearPicks();clearReport();releaseNote.value='已移除该暂存包，不影响现有服务。'}}
+  catch(e){if(n===epoch){listKnown.value=false;releaseError.value=releaseProblem(e)+'请刷新暂存列表核对。'}}
+  finally{if(n===epoch)releaseBusy.value=''}
 }
-
-async function upgrade() {
-  const target = selected.value
-  if (!target || !target.upgradable || !password.value || busy.value || running.value) return
-  busy.value = true
-  error.value = ''
-  receipt.value = ''
-  try {
-    const job = await opsApi.startServerUpgrade({
-      filename: target.filename,
-      sha256: target.sha256,
-      password: password.value,
-    })
-    password.value = ''
-    confirmation.value = false
-    activeJob.value = job
-    reconnecting.value = false
-    schedulePoll(job.job_id)
-  } catch (e) {
-    error.value = message(e)
-  } finally {
-    busy.value = false
-    password.value = ''
-  }
-}
-
-const jobStateText: Record<ServerUpgradeJob['state'], string> = {
-  running: '升级中',
-  succeeded: '成功',
-  failed: '失败',
-  interrupted: '中断',
-}
+watch(scope,()=>{++epoch;releaseReset()})
+onBeforeUnmount(()=>{++epoch;releaseReset()})
 </script>
-
 <template>
-  <SettingSection
-    title="升级服务器"
-    description="将服务器发布包放入固定升级目录后，在此核对版本并输入管理员密码即可升级，升级前会自动执行数据库与原件备份。"
-    stacked
-  >
-    <div class="controls">
-      <span v-if="staged?.current_version" class="current-ver">当前线上版本：V{{ staged.current_version }}</span>
-      <el-button size="small" :loading="loading" :disabled="busy || running" @click="refresh">刷新升级目录</el-button>
-    </div>
-
-    <SiNotice v-if="error && !confirmation" type="warning" :title="error" :closable="false" />
-    <SiNotice v-if="receipt" type="success" :title="receipt" :closable="false" />
-    <SiNotice
-      v-if="running && activeJob"
-      type="info"
-      :title="`正在升级服务器：V${activeJob.from_version || staged?.current_version || '?'} → V${activeJob.to_version}`"
-      :description="reconnecting ? '服务正在重启切换中，等待恢复连接并读取最终结果…' : activeJob.stage"
-      :closable="false"
-    />
-
-    <p v-if="staged && !staged.staging_ready" class="hint">
-      服务器尚未挂载升级目录（<code>deploy/server-staging</code>）。
-    </p>
-    <p v-else-if="staged && !staged.runner_ready" class="hint">
-      宿主机尚未启动升级服务。请在服务器部署目录运行 <code>sudo bash ops-agent/install_server_upgrade.sh</code> 后刷新。
-    </p>
-
-    <template v-else-if="staged">
-      <p v-if="!items.length" class="hint">
-        服务器升级目录中暂无待升级发布包。请将 <code>aireview-版本号.tar.gz</code>（或增量包）放入 <code>deploy/server-staging/</code> 后点击刷新。
-      </p>
-      <div v-else class="pkg-list" role="radiogroup" aria-label="服务器升级目录中的发布包">
-        <label
-          v-for="item in items"
-          :key="item.filename"
-          class="pkg-card"
-          :class="{ selected: item.filename === selectedName, disabled: !item.upgradable }"
-        >
-          <input
-            v-model="selectedName"
-            type="radio"
-            name="staged-server-package"
-            :value="item.filename"
-            :disabled="busy || running"
-          />
-          <div class="pkg-body">
-            <div class="pkg-head">
-              <strong>{{ item.filename }}</strong>
-              <SiBadge :tone="item.upgradable ? 'ok' : 'neutral'">
-                {{ item.upgradable ? `可升级 · V${item.version}` : (item.reason || `V${item.version}`) }}
-              </SiBadge>
-              <SiBadge tone="neutral">{{ item.incremental ? '增量包' : '完整包' }}</SiBadge>
-            </div>
-            <div class="pkg-meta">
-              <span>大小 {{ formatSize(item.size) }}</span>
-              <span>放入时间 {{ formatDateTimeMinute(item.modified_at) }}</span>
-            </div>
-            <div class="pkg-sha">SHA-256：{{ item.sha256 }}</div>
+    <SettingSection title="离线更新包" description="暂存和预检不会安装。受控升级需要另行确认；桌面客户端更新使用独立通道。" stacked>
+      <template #actions><el-button :disabled="!!releaseBusy" @click="listReleases">{{ releaseOpen ? '刷新暂存列表' : '管理离线更新包' }}</el-button></template>
+      <template v-if="releaseOpen">
+        <p v-if="releaseBusy==='list'" role="status">正在读取本人暂存的更新包…</p>
+        <SiNotice v-if="releaseError" type="warning" :closable="false" :title="releaseError" />
+        <p v-if="releaseNote" aria-live="polite">{{ releaseNote }}</p>
+        <template v-if="listKnown">
+          <h3>{{ resumeId ? '继续已有暂存' : '暂存新包' }}</h3>
+          <p class="muted">选择服务器包与 Ed25519 配套 .sig；不是 Windows 代码签名，不上传密钥。上限 {{ bytes(limits.max) }}。此处不解压或运行更新包。</p>
+          <fieldset :key="inputKey" class="release-input" :disabled="!!releaseBusy">
+            <legend class="sr-only">选择离线发布材料</legend>
+            <label>离线发布包<input type="file" accept=".tar.gz,.tgz" aria-label="离线发布包" @change="pickRelease($event,false)"></label>
+            <label v-if="!resumeId">配套签名文件<input type="file" accept=".sig" aria-label="配套签名文件" @change="pickRelease($event,true)"></label>
+          </fieldset>
+          <div class="ctrls"><el-button type="primary" :disabled="!canUpload" @click="uploadRelease">{{ resumeId ? '继续上传' : '暂存更新包' }}</el-button>
+            <el-button v-if="resumeId" :disabled="!!releaseBusy" link @click="clearPicks">改选新包</el-button>
           </div>
-        </label>
-      </div>
-
-      <div v-if="selected" class="controls">
-        <el-button type="primary" :loading="busy" :disabled="!canUpgrade" @click="openConfirmation">
-          确认是此文件并升级 V{{ selected.version }}
-        </el-button>
-      </div>
-    </template>
-
-    <details v-if="recentJobs.length" class="history">
-      <summary>最近服务器升级记录（{{ recentJobs.length }}）</summary>
-      <ul class="history-list">
-        <li v-for="j in recentJobs" :key="j.job_id">
-          <span>V{{ j.from_version || '?' }} → V{{ j.to_version }}</span>
-          <SiBadge :tone="j.state === 'succeeded' ? 'ok' : j.state === 'running' ? 'neutral' : 'warn'">
-            {{ jobStateText[j.state] }}
-          </SiBadge>
-          <span class="hint">{{ formatDateTimeMinute(j.started_at) }}</span>
-          <span v-if="j.message" class="hint">{{ j.message }}</span>
-        </li>
-      </ul>
-    </details>
-  </SettingSection>
-
-  <el-dialog
-    v-model="confirmation"
-    title="确认升级服务器"
-    width="min(460px, calc(100vw - 32px))"
-    align-center
-    append-to-body
-    :close-on-click-modal="false"
-    :close-on-press-escape="!busy"
-    :show-close="!busy"
-    @closed="closeConfirmation"
-  >
-    <form v-if="selected" @submit.prevent="upgrade">
-      <p>确认使用以下发布包升级服务器（升级前自动备份，切换期间页面会短暂断线重连）：</p>
-      <div class="confirm-box">
-        <div>
-          <strong>{{ selected.filename }}</strong>
-          （V{{ staged?.current_version || '?' }} → V{{ selected.version }}，{{ formatSize(selected.size) }}）
+          <p v-if="releaseBusy==='upload'" role="status">正分块上传到公司服务器；列表显示已确认接收量。</p>
+          <h3>本人暂存的包</h3>
+          <p v-if="!objects.length" class="muted">暂无更新包。</p>
+          <ul class="rows"><li v-for="r in objects" :key="r.id">
+            <div class="package-meta"><b>{{ r.sha256.slice(0,12) }}… <span>{{ r.state==='staged'?'已收全 · 尚须预检':'上传未完成' }}</span></b>
+              <span>{{ bytes(r.received_bytes) }} / {{ bytes(r.expected_bytes) }} · {{ formatDateTime(r.expires_at) }} 到期</span>
+              <details><summary>完整 SHA-256</summary><code>{{ r.sha256 }}</code></details>
+            </div>
+            <div class="ctrls"><el-button v-if="r.state==='staged'" size="small" :disabled="!!releaseBusy" @click="checkRelease(r)">运行预检</el-button>
+              <el-button v-else size="small" :disabled="!!releaseBusy" @click="resume(r)">选择此包续传</el-button>
+              <el-button size="small" :disabled="!!releaseBusy" @click="removeId=r.id">移除暂存包</el-button></div>
+          </li></ul>
+        </template>
+        <p v-if="releaseBusy==='check'" role="status">正在核对签名、版本、归档内容与部署前置条件…</p>
+        <div v-if="report" class="preflight">
+          <SiNotice :type="manualOnly?'info':'warning'" :closable="false" :title="manualOnly?'技术预检已返回，仍须现场核对':caddyOnly?'Caddy 配置待核对，不能直接启动服务':'预检有阻塞，不能进入部署'" description="没有安装、重启或更改现有部署。预检不是发布授权。" />
+          <h3>服务器 {{ report.installed_version || '当前版本未核实' }} → {{ report.version || '目标版本未知' }}</h3>
+          <p class="release-announcement">{{ report.announcement || '此包未随附本版升级公告，请核对发布说明。' }}</p>
+          <p>目标版本 {{ report.version || '未知' }} · 基础版本 {{ report.base_version || '未指定' }} · 检查于 {{ formatDateTime(report.checked_at) }}</p>
+          <ul class="rows"><li v-for="c in checkRows" :key="c.id"><b>{{ c.label }}</b><SiBadge :tone="c.state==='pass'?'ok':c.state==='manual'?'neutral':'warn'">{{ c.state==='pass'?'已核对':c.state==='manual'?'现场核对':'阻塞' }}</SiBadge><span>{{ c.reason }}</span></li></ul>
+          <h3>人工部署前必核对</h3>
+          <p class="muted">以下勾选仅供本次核对，不会创建快照、补做备份、批准停机或触发执行。</p>
+          <fieldset><legend class="sr-only">现场核对清单</legend><label v-for="[key,label] in onsite" :key="key" class="check-row"><input v-model="reviewed" type="checkbox" :value="key">{{ label }}</label></fieldset>
+          <p v-if="caddyOnly">先核对配置。仅当宿主支持受控暂停并能复核完整配置时，才可准备此次升级。</p>
+          <p v-else-if="!manualOnly">先处理上方阻塞并重新预检；不要据此包开始部署。</p>
+          <p v-else-if="reviewed.length<onsite.length">仍有 {{ onsite.length-reviewed.length }} 项现场条件待核对。</p>
+          <p v-else>本页清单已勾选，尚未执行升级。由负责人另行决定是否进入已批准的停机窗口。</p>
         </div>
-        <div class="pkg-sha">SHA-256：{{ selected.sha256 }}</div>
-      </div>
-      <p class="hint">请输入当前管理员密码确认升级：</p>
-      <el-input
-        v-model="password"
-        type="password"
-        show-password
-        aria-label="当前管理员密码"
-        autocomplete="current-password"
-        :disabled="busy"
-      />
-      <SiNotice v-if="error" class="field" type="warning" :title="error" :closable="false" />
-      <div class="controls dialog-actions">
-        <el-button :disabled="busy" @click="closeConfirmation">取消</el-button>
-        <el-button type="primary" native-type="submit" :loading="busy" :disabled="!password">确认升级</el-button>
-      </div>
-    </form>
-  </el-dialog>
+        <details><summary>SSH 人工操作与恢复指引</summary>
+          <ol class="handoff"><li>先看随发布材料附带的《运维说明》第 11 节「升级」和第 10 节「恢复与恢复失败怎么办」。预检有阻塞、签名不可信或未获现场授权时不要开始。</li>
+            <li>有权限的运维人员应独立核对 SSH 主机指纹、公钥信任与完整 SHA-256，确认快照、备份及停机窗口。记录本次任务和配置差异，不得覆盖现有运行目录。</li>
+            <li>条件齐备后从本页提交同一份已签名包。SSH 用于独立核对、配置审阅与恢复，不直接运行解包脚本。</li>
+            <li>若出现 <code>Caddyfile.new</code> 或 <code>caddy/*.new</code>，暂停后续操作，人工核对并验证配置。健康检查失败时保留现状与日志，按恢复手册处理，不自动覆写数据库。</li></ol>
+        </details>
+      </template>
+      <ReleaseExecution :key="scope" :owner="scope" :open="releaseOpen" :report="report"
+        :eligible="Boolean(manualOnly || caddyOnly)" :attested="reviewed.length===onsite.length" />
+    </SettingSection>
+    <el-dialog :model-value="!!removeId" title="移除这份暂存包？" width="min(440px, 94vw)" :close-on-click-modal="false" @update:model-value="closeRemove">
+      <p>仅删除本人在专用暂存区的包（SHA-256 前缀 {{ objects.find(r=>r.id===removeId)?.sha256.slice(0,12) }}）。不删除已部署版本或备份；如需再用，请重新上传。</p>
+      <template #footer><el-button @click="removeId=''">取消</el-button><el-button type="primary" @click="deleteRelease">确认移除</el-button></template>
+    </el-dialog>
 </template>
-
 <style scoped>
-.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-.current-ver { font: var(--si-font-body); font-weight: 600; color: var(--si-ink-1); }
-.dialog-actions { justify-content: flex-end; margin-top: 20px; }
-.field { display: grid; gap: 4px; margin: 12px 0; max-width: 560px; }
-.hint { color: var(--si-ink-3); font: var(--si-font-body); overflow-wrap: anywhere; }
-.pkg-list { display: grid; gap: 8px; max-width: 680px; margin: 8px 0; }
-.pkg-card {
-  display: flex; align-items: flex-start; gap: 10px;
-  padding: 10px 12px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-md);
-  background: var(--si-surface-1); cursor: pointer;
-}
-.pkg-card input { accent-color: var(--si-brand); margin-top: 3px; }
-.pkg-card.selected { border-color: var(--si-brand); background: var(--si-card-2); }
-.pkg-card.disabled { opacity: 0.72; }
-.pkg-body { display: grid; gap: 4px; flex: 1; min-width: 0; }
-.pkg-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.pkg-meta { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--si-ink-3); }
-.pkg-sha { font-family: var(--si-font-mono); font-size: 11px; color: var(--si-ink-3); word-break: break-all; }
-.confirm-box {
-  display: grid; gap: 4px; margin: 10px 0 12px; padding: 10px 12px;
-  border: 1px solid var(--si-hair); border-radius: var(--si-radius-md);
-  background: var(--si-card-2);
-}
-.history { margin-top: 8px; }
-.history summary { cursor: pointer; color: var(--si-brand); font: var(--si-font-body); }
-.history-list { list-style: none; padding: 0; margin: 8px 0 0; display: grid; gap: 6px; }
-.history-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font: var(--si-font-body); }
+.rows{list-style:none;padding:0}.rows li,.ctrls{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.release-input,.check-row{display:grid;gap:8px;margin-block:8px}.check-row{display:flex}
+.package-meta{display:grid;overflow-wrap:anywhere}.release-announcement{white-space:pre-line}
 </style>

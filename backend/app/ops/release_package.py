@@ -4,6 +4,7 @@ import binascii
 import gzip
 import hashlib
 import json
+import platform
 import re
 import tarfile
 import zlib
@@ -221,7 +222,7 @@ def _images(src, version):
                 rootfs = obj.get("rootfs")
                 ids = rootfs.get("diff_ids") if isinstance(rootfs, dict) and rootfs.get("type") == "layers" else None
                 if isinstance(ids, list) and all(isinstance(i,str) and re.fullmatch("sha256:"+HEX, i) for i in ids):
-                    configs[name] = len(ids)
+                    configs[name] = (len(ids), obj["architecture"])
         if name.startswith("blobs/sha256/"):
             _require(name.rsplit("/",1)[1] == hashes[name], "IMAGE_MANIFEST")
     _scan(src, member, cap=MAX_EXPANDED, max_entries=8192, image=True)
@@ -236,7 +237,8 @@ def _images(src, version):
         _require(type(names) is list and 0 < len(names) <= len(NAMES) and type(layers) is list and
                  all(type(p) is str and p in hashes and re.fullmatch(fr"blobs/sha256/{HEX}|{HEX}/layer\.tar", p)
                      for p in layers), "IMAGE_MANIFEST")
-        _require(configs.get(config) == len(layers), "IMAGE_MANIFEST")
+        arch = {"x86_64":"amd64","amd64":"amd64","aarch64":"arm64","arm64":"arm64"}.get(platform.machine().lower())
+        _require(arch and configs.get(config) == (len(layers),arch), "IMAGE_MANIFEST")
         for tag in names:
             _require(type(tag) is str, "IMAGE_MANIFEST")
             tag = tag.removeprefix("docker.io/library/")
