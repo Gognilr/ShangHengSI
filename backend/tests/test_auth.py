@@ -411,9 +411,10 @@ def test_create_admin_command(cli_db, api, db_sessionmaker, capsys):
     u = _user(db_sessionmaker, "root_admin")
     from app.security.permissions import user_permissions, CODES
     with db_sessionmaker() as s:
-        # 即使兼任全部内置角色，标书初审及 V39Q-06 四项权限仍须另授。
+        # 兼任全部内置角色也不默认获得标书初审、V39Q-06 四项权限或拆分出的发票审计查阅权。
         assert user_permissions(s, u.id) == set(CODES) - {
-            "use.bid", "use.invoice_folder", "content.invoice_audit", "sys.invoice_oa", "sys.ops",
+            "use.bid", "use.invoice_folder", "content.invoice_audit", "content.invoice_audit_view",
+            "sys.invoice_oa", "sys.ops",
         }
     assert u.must_change_password is True
     assert u.display_name == "管理员"
