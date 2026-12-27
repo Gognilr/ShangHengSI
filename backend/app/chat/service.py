@@ -595,8 +595,12 @@ def send(db: Session, task: Task, user: User, message: str, decisions: list[dict
         if exc.code == 'BLOCKED' and exc.reasons:
             text = '本次请求被发送前复检拦截：' + gateway.describe_reasons(exc.reasons)
         raise AppError(status, code, text) from None
-    # 网关记录已经独立提交。仅对同任务、本人且未清理的成功调用写入加密上下文，
-    # 和聊天消息一同提交；如期间被清理，不得复活证据。
+    # 网关记录已经独立提交。先锁任务再锁调用，与原件清理顺序一致；
+    # 仅对同任务、本人且未清理的成功调用写入加密上下文，和聊天消息一同提交。
+    # 如期间被清理，不得复活证据。
+    locked_task = db.scalar(select(Task).where(Task.id == task.id, Task.owner_id == user.id).with_for_update())
+    if locked_task is None:
+        raise AppError(404, "TASK_NOT_FOUND", "任务不存在")
     accepted = db.scalar(select(LlmCall).where(LlmCall.id == result.llm_call_id,
                          LlmCall.task_id == task.id, LlmCall.user_id == user.id,
                          LlmCall.purpose == "chat", LlmCall.status == "sent",
