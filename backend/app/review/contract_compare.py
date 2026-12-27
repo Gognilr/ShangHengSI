@@ -111,7 +111,8 @@ def export_contract_comparison(baseline: UploadFile, revised: UploadFile) -> byt
         changes = [change, *change['members']]
         old_loc, old_text = _side(changes, 'baseline', 'ins')
         new_loc, new_text = _side(changes, 'revised', 'del')
-        label = _CHANGE_LABELS[change['detail_type'] or change['type']]
+        label = ("位置与文字改动" if change["type"] == "move" and any(s["t"] != "eq" for s in change["segs"])
+                 else _CHANGE_LABELS[change["detail_type"] or change["type"]])
         if change['members'] or change['visibility']:
             label += '\n' + (change['brief']['text'] if change['members'] else change['visibility'])
         trace = '已留修订痕迹\n未留痕' if change['mixed'] else '未留痕' if change['untracked'] else '已留修订痕迹'

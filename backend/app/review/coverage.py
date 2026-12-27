@@ -49,6 +49,22 @@ def gap_count(parts):
     return sum(state in _GAPS for part in parts for state in part["states"].values())
 
 
+def inherited_parts(base, loc_map):
+    """仅沿用原证据。增量回复不是对缺失要求的新答复，不能销项。"""
+    raw = base.coverage or {}
+    previous = []
+    for part in raw.get("request_parts", []):
+        states = {k: v for k, v in part["states"].items() if v in _GAPS}
+        if not states:
+            continue
+        record = {**part, "states": states, "origin_run_no": part.get("origin_run_no", base.run_no)}
+        current = part.get("current_range", [part["first_loc"], part["last_loc"]])
+        record["current_range"] = [loc_map[x] for x in current] if current and all(x in loc_map for x in current) else []
+        previous.append(record)
+    unknown = raw.get("unknown_partial_origin") or (base.run_no if base.status == "partial" and not previous else None)
+    return previous, unknown
+
+
 def gap_notes(parts):
     for part in parts:
         counts = part["states"]
@@ -60,7 +76,10 @@ def gap_notes(parts):
                 where += "；外发行字符 " + "、".join(
                     f"{s['loc']} 第 {s['start'] + 1}～{s['end']} 字" for s in part["slices"])
             unit = "组" if part["kind"] == "group" else "段"
-            yield f"第 {part['index']} {unit}" + (f"（{where}）" if where else "") + "，" + "；".join(messages)
+            origin = f"沿用第 {part['origin_run_no']} 轮：" if "origin_run_no" in part else ""
+            if origin and not part.get("current_range"):
+                where += "；本稿位置未核实"
+            yield origin + f"第 {part['index']} {unit}" + (f"（{where}）" if where else "") + "，" + "；".join(messages)
 
 
 def build_coverage(db: Session, task: Task, ctx: ReviewContext, review: ValidatedReview | None,
@@ -162,6 +181,8 @@ def describe(coverage: dict, file_names: dict[int, str]) -> list[str]:
     if isinstance(delta, dict):
         notes.append(delta_note(delta))
     notes.extend(gap_notes(coverage.get("request_parts", [])))
+    if unknown := coverage.get("unknown_partial_origin"):
+        notes.append(f"第 {unknown} 轮只有部分结果，未保留完整分段依据；本轮只审变化，不能认定已补齐，请全文重审。")
     template=coverage.get('template',{})
     if template.get('blocked'):
         notes.append('公司范本对照未通过出口复检，本次未发送')

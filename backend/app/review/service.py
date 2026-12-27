@@ -994,7 +994,10 @@ def run_detail(db: DbSession, run: ReviewRun, *, include_pages=False) -> RunDeta
                 if k not in {"rules_proof_v1", "local_proof_v1", "result_sources_v1"}} if run.receipt else None)
     if receipt is not None and "request_parts" in (run.coverage or {}):
         from app.review.coverage import gap_count
-        receipt["coverage_gap_count"] = gap_count(run.coverage["request_parts"])
+        if not run.coverage.get("unknown_partial_origin"):
+            receipt["coverage_gap_count"] = gap_count(run.coverage["request_parts"])
+        else:
+            receipt["coverage_scope_unknown"] = True
     detail = RunDetail(
         receipt=receipt,
         template=snapshot(db,run),

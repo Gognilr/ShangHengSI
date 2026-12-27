@@ -328,13 +328,15 @@ def _save_delta(db: Session, run: ReviewRun, task: Task, ctx: ReviewContext, rev
     run.failed_chunks = failed
     summary = ValidatedReview(run.doc_summary, results, [], run.sanctions_level, run.sanctions_reasons)
     coverage = build_coverage(db, task, ctx, summary, chunk_count, failed)
+    coverage["request_parts"] = plan.inherited
+    coverage["unknown_partial_origin"] = plan.unknown_partial_origin
     coverage["requirements"]["total"] = len(results)
     coverage["delta"] = {**plan.coverage(), "new": sum(r.carry == "new" for r in rows),
                          "persists": sum(r.carry in ("persists", "unchanged") for r in rows),
                          "resolved": len(done)}
     run.coverage = coverage
     unable = any(r.verdict == "unable" for r in results)
-    run.status = "partial" if failed or unable else "completed"
+    run.status = "partial" if failed or unable or plan.inherited or plan.unknown_partial_origin else "completed"
     run.error_message = _partial_message(failed) if failed else None
     run.finished_at = now
     task.error_message = None

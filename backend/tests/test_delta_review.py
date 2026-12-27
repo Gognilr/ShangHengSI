@@ -326,3 +326,18 @@ def test_v395_b03_explicit_reference_and_originals(files_dir, session_client, db
     assert c.put(f"{BASE}/{sid}/files/{two['id']}/draft", headers=h, json={"prev_file_id": None}).status_code == 200
     assert c.post(url + "check", headers=h, json=body).status_code == 409
     assert len(model) == calls
+
+
+def test_base_gap_origin_survives_two_drafts_without_relabeling_as_answered():
+    from types import SimpleNamespace
+    from app.review.coverage import inherited_parts, gap_count
+    part = dict(index=2, kind="chunk", first_loc="F1-P3", last_loc="F1-P4",
+                states={"C-01": "issue", "C-02": "unanswered", "C-03": "failed"})
+    original = SimpleNamespace(run_no=1, status="partial", coverage={"request_parts": [part]})
+    inherited, unknown = inherited_parts(original, {"F1-P3": "F2-P7", "F1-P4": "F2-P8"})
+    assert not unknown and gap_count(inherited) == 2 and inherited[0]["origin_run_no"] == 1
+    assert inherited[0]["current_range"] == ["F2-P7", "F2-P8"] and part["states"]["C-01"] == "issue"
+    changed = SimpleNamespace(run_no=2, status="partial", coverage={"request_parts": inherited})
+    again, unknown = inherited_parts(changed, {})
+    assert again[0]["origin_run_no"] == 1 and not again[0]["current_range"] and gap_count(again) == 2
+    assert inherited_parts(SimpleNamespace(run_no=3, status="partial", coverage={}), {}) == ([], 3)
