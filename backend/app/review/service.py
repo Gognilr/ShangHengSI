@@ -559,7 +559,7 @@ def _launch(db: DbSession, task: Task, user: User, ip: str | None, *, stance: st
         created_by=user.id, queued_at=queued_at, receipt={**_receipt(db, task, model.display_name, file_ids), "rules_proof_v1": proof},
         file_ids=file_ids, material_version=task.material_version, use_shared_clauses=use_template and delta is None,
         scope="delta" if delta is not None else "full", base_run_id=delta.base_run.id if delta is not None else None,
-        map_enc=map_snapshot(db, task.id),
+        map_enc=map_snapshot(db, task.id, ctx.outbound_text + "\n" + (user_note or "")),
         outbound_fingerprint=ready_fingerprint,
     )
     from app.checks.service import local_evidence
@@ -591,11 +591,14 @@ def _receipt(db, task, model_label, file_ids):
     from app.parsing.xlsx import WARN_HIDDEN_SHEET
     from app.redaction.engine import suspect_views
 
-    protected = dict(db.execute(select(RedactionItem.category, func.count()).where(
-        RedactionItem.task_id == task.id).group_by(RedactionItem.category)).all())
     files = list(db.scalars(select(TaskFile).where(TaskFile.task_id == task.id)))
     if file_ids is not None:
         files = [f for f in files if str(f.id) in {str(fid) for fid in file_ids}]
+    locs = set(db.scalars(select(DocNode.loc).where(DocNode.task_id == task.id,
+        DocNode.file_id.in_([f.id for f in files]), DocNode.part == "body")))
+    locs.add("NOTE")
+    protected = dict(db.execute(select(RedactionItem.category, func.count()).where(
+        RedactionItem.task_id == task.id, RedactionItem.loc.in_(locs)).group_by(RedactionItem.category)).all())
     # V39Q-31 时期的 DOCX（含旧格式 Word 转换后）解析曾过滤掉未审提示。仅给本轮所选文件补计，
     # 只查分区与文件 ID，不读取正文或回写旧文件、旧回执。
     missing_warning = [f.id for f in files if f.ext in ("docx", "doc", "wps", "rtf") and WARN_HEADER_FOOTER not in (f.warnings or [])]
@@ -615,7 +618,7 @@ def _receipt(db, task, model_label, file_ids):
             if match:
                 not_sent['images'] += int(match[1])
     return dict(model=model_label, protected=protected, protected_total=sum(protected.values()),
-                kept=sum(v['kept_by'] is not None for v in suspect_views(db, task)),
+                kept=sum(v['kept_by'] is not None for v in suspect_views(db, task, locs=locs)),
                 date_shifted=load_date_pairs(db, task.id) is not None,
                 ratios_sent=False, files=len(files), not_sent=not_sent,
                 sent_at=None, calls=0, chars=0, rechecks=0, blocked=0, dispatches=0)
@@ -693,8 +696,16 @@ class _View:
         self.condition_anchors: dict[str, tuple[str, str | None]] = {}
         # invented：模型写出的、合乎代号文法但对照表里没有的代号（V36-R-04，单列以便比较各模型改写代号的程度）
         self.restore_stats = dict(restored=0, marked=0, invented=0)
-        self.file_names = dict(db.execute(select(TaskFile.seq, TaskFile.original_name)
-                                          .where(TaskFile.task_id == task_id)).all())
+        query = select(TaskFile.id, TaskFile.seq, TaskFile.original_name).where(TaskFile.task_id == task_id)
+        if run is not None:
+            try:
+                ids = [uuid.UUID(str(fid)) for fid in (run.file_ids or [])]
+            except (TypeError, ValueError):
+                ids = []
+            query = query.where(TaskFile.id.in_(ids), TaskFile.original_deleted_at.is_(None))
+        files = list(db.execute(query))
+        self.file_names = {f.seq: f.original_name for f in files}
+        self.location_files = [f.id for f in files]
 
     def text(self, value: str | None) -> str | None:
         return self.checked(value).text if value else value
@@ -733,6 +744,8 @@ class _View:
                        TaskFile.doc_type == "contract", TaskFile.original_deleted_at.is_(None), TaskFile.parse_error.is_(None),
                        DocNode.part == "body", DocNode.kind.in_(("paragraph", "list_item", "ocr_block")),
                        DocNode.text_enc.is_not(None)))
+        if self.condition_run.file_ids is None:
+            return
         if self.condition_run.file_ids is not None:
             try:
                 scoped = [uuid.UUID(str(i)) for i in self.condition_run.file_ids]
@@ -770,7 +783,7 @@ class _View:
             return {}
         rows = {r.loc: r for r in self.db.execute(
             select(DocNode.loc, DocNode.file_id, DocNode.clause_no, DocNode.page, DocNode.sheet, DocNode.cell_ref, DocNode.part)
-            .where(DocNode.task_id == self.task_id).order_by(DocNode.file_id, DocNode.ord))}
+            .where(DocNode.task_id == self.task_id, DocNode.file_id.in_(self.location_files)).order_by(DocNode.file_id, DocNode.ord))}
         parents = {}
         page_clauses = {}
         nearest = {}

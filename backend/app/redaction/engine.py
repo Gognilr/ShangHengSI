@@ -2391,7 +2391,7 @@ def _flat(text: str) -> str:
     return text.replace("\r", " ").replace("\n", " ")
 
 
-def suspect_views(db: Session, task: Task) -> list[dict]:
+def suspect_views(db: Session, task: Task, *, locs=None) -> list[dict]:
     """疑似遗漏列表：[{id, loc, reason, decision, category, text, before, after}]，pending 在前，其余按文档顺序。
 
     text 为疑似遗漏的原文，before / after 为同一节点中前后各最多 30 个字符的原文（换行换成空格），只用于第二步显示。
@@ -2407,7 +2407,7 @@ def suspect_views(db: Session, task: Task) -> list[dict]:
     out = []
     groups = {}
     for r in suspects:
-        if r.decision == 'replace' or r.loc not in texts:
+        if r.decision == 'replace' or r.loc not in texts or (locs is not None and r.loc not in locs):
             continue  # 已处理替换沿用原有列表行为；其来源行只参与本地数量统计。
         t = texts.get(r.loc, "")
         key = P.normalize(t[r.char_start:r.char_end])
@@ -2611,10 +2611,14 @@ def _restorable(mapping: dict[str, str]) -> dict[str, str]:
     return {k: v for k, v in mapping.items() if "#" not in k and not k.startswith('@')}
 
 
-def map_snapshot(db: Session, task_id: uuid.UUID) -> bytes | None:
-    """建轮次时保存的对照表快照：与 redaction_maps 同一份密文（V36-R-03）。"""
-    row = db.get(RedactionMap, task_id)
-    return row.map_enc if row is not None else None
+def map_snapshot(db: Session, task_id: uuid.UUID, material: str) -> bytes:
+    """只保留确认材料中出现的代号与平移日期，不带其他文件的值或任务偏移密钥。"""
+    scoped = {}
+    for key, value in _load_full_map(db, task_id).items():
+        token = key.partition("#")[0]
+        if token and not token.startswith("@") and token in material:
+            scoped[key] = value
+    return crypto.encrypt_text(json.dumps(scoped, ensure_ascii=False, sort_keys=True))
 
 
 def snapshot_map(blob: bytes | None, current: dict[str, str]) -> dict[str, str]:
