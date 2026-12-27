@@ -17,7 +17,7 @@
 | 执行任务 | 集中交付 | 原分项顺序 | 验收组数 | 直接前置回执 | 状态与报告 |
 |---|---|---|---:|---|---|
 | [PRD-B05](prompts/PRD-B05.md) | 选材、规则快照与历史还原 | [B05](PLAN.md#prd-b05) → [B06](PLAN.md#prd-b06) | 4 | B01、A03 | 已完成（2026-12-28，GPT-6.2 Astra，4项隔离工程签认；两次受影响复验26/26、11/11，独立B07和现场另验，[回执](reports/PRD-B05.md)） |
-| [PRD-B07](prompts/PRD-B07.md) | 外发与历史回放独立复验 | [B07](PLAN.md#prd-b07) | 1 | B01、A03、B02、B03、B04、B05 | 未启动 |
+| [PRD-B07](prompts/PRD-B07.md) | 外发与历史回放独立复验 | [B07](PLAN.md#prd-b07) | 1 | B01、A03、B02、B03、B04、B05 | 进行中（2026-12-28，GPT-6.2 Astra Medium，已核继承证据、五入口同批实收待本机隔离回放；[回执](reports/PRD-B07.md)） |
 | [PRD-A01](prompts/PRD-A01.md) | 持续集成、升级与恢复 | [A01](PLAN.md#prd-a01) → [A04](PLAN.md#prd-a04) | 4 | 00 | 未启动 |
 | [PRD-A05](prompts/PRD-A05.md) | 独立打印与制品许可 | [A05](PLAN.md#prd-a05) → [A06](PLAN.md#prd-a06) | 3 | 00 | 未启动 |
 | [PRD-C01](prompts/PRD-C01.md) | 合同覆盖、复审、引用与执行恢复 | [C01](PLAN.md#prd-c01) → [C02](PLAN.md#prd-c02) → [C03](PLAN.md#prd-c03) → [C04](PLAN.md#prd-c04) | 9 | B05 | 未启动 |
