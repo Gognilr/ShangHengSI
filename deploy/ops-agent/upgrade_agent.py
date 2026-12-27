@@ -219,7 +219,7 @@ def template_baseline():
 
 def config_snapshot(job,current,expected):
     # 固定七项、只读现场配置；差异和备份仅放在宿主私有目录，不进业务日志。
-    folder=ROOT/("config-"+job["job_id"])
+    folder=ROOT/("config-"+job["job_id"]+"-"+hashlib.sha256(json.dumps(current,sort_keys=True).encode()).hexdigest()[:16])
     if folder.exists():
         trusted(folder)
         return
@@ -306,6 +306,72 @@ def deployed_paths(job):
                 else:
                     with secure_open(dst): pass
 
+def pre_key_probe(job, app_id):
+    # 随作业固定的虚构标记；前后用产品接口验证同一把密钥，不读取历史业务文件。
+    marker="SHSI-A04-"+job["job_id"]
+    raw,_=ops._run(["exec",app_id,"python","-c",
+        "import sys;from app.security.crypto import encrypt;print(encrypt(sys.argv[1].encode()).hex())",marker],
+        limit=512,timeout=30)
+    cipher=raw.strip()
+    check(re.fullmatch(rb"[0-9a-f]{80,480}",cipher),"FAILED")
+    dest=ROOT/job["job_id"]/"synthetic.cipher"
+    write_new(dest,cipher)
+
+def business_probe(job,inv):
+    # 所有输入固定或为本次作业的虚构标记；不读取用户任务和报告，不调用模型。
+    marker="SHSI-A04-"+job["job_id"]
+    cipher=small(ROOT/job["job_id"]/"synthetic.cipher",512,private=True).decode()
+    app_check="""import sys,http.client,json
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from alembic.runtime.migration import MigrationContext
+from app.db.session import get_engine
+from app.security.crypto import decrypt
+with get_engine().connect() as db:
+    heads=set(MigrationContext.configure(db).get_current_heads())
+wanted=set(ScriptDirectory.from_config(Config('/srv/backend/alembic.ini')).get_heads())
+if not wanted or heads!=wanted: raise SystemExit(1)
+if decrypt(bytes.fromhex(sys.argv[1])) != sys.argv[2].encode(): raise SystemExit(1)
+conn=http.client.HTTPConnection('127.0.0.1',8000,timeout=7)
+conn.request('GET','/api/v1/auth/me'); response=conn.getresponse()
+if response.status!=401 or not isinstance(json.loads(response.read(8192)),dict): raise SystemExit(1)
+"""
+    ops._run(["exec",inv["app"][0],"python","-c",app_check,cipher,marker],limit=512,timeout=45)
+    convert_check=r"""import sys,io
+from app.parsing.legacy import convert
+from docx import Document
+mark=sys.argv[1]
+doc=Document(io.BytesIO(convert(("{\\rtf1\\ansi "+mark+"}").encode(),"rtf")))
+if mark not in [p.text.strip() for p in doc.paragraphs]: raise SystemExit(1)
+"""
+    ops._run(["exec",inv["worker"][0],"python","-c",convert_check,marker],limit=512,timeout=330)
+    # 不能仅凭进程存在认定 worker 正常：排入实际离线备份队列，等待本次 job 完成。
+    queue_check="""import time
+from sqlalchemy import select,func
+from app.backup.job import enqueue_backup
+from app.db.models import BackupRecord,Job
+from app.db.session import get_sessionmaker
+sm=get_sessionmaker()
+with sm() as db:
+    job=enqueue_backup(db,trigger='manual',user_id=None)
+    if job is None: raise SystemExit(1)
+    db.flush(); jid=job.id
+    last=db.scalar(select(func.max(BackupRecord.id))) or 0
+    db.commit()
+deadline=time.monotonic()+3600
+while time.monotonic()<deadline:
+    with sm() as db:
+        item=db.get(Job,jid)
+        if item is None or item.status=='failed': raise SystemExit(1)
+        if item.status=='done':
+            results=db.scalars(select(BackupRecord).where(BackupRecord.id>last,BackupRecord.trigger=='manual')).all()
+            if len(results)!=1 or results[0].status!='success' or not results[0].size_bytes: raise SystemExit(1)
+            break
+    time.sleep(2)
+else: raise SystemExit(1)
+"""
+    ops._run(["exec",inv["app"][0],"python","-c",queue_check],limit=512,timeout=3650)
+
 def quiesce(job):
     # 在途备份可能耗时；停机前重读宿主磁盘/版本/镜像证据及当前信任锚。
     info=package.ReleaseInfo(**json.loads(small(ROOT/job["job_id"]/"evidence.json",16384)))
@@ -313,6 +379,7 @@ def quiesce(job):
     docker=ops.Docker()
     inv=docker.inventory()
     check(all(inv[n][0] and inv[n][1]["state"]=="running" for n in ("db","worker","app")))
+    pre_key_probe(job,inv["app"][0])
     with docker.idle(inv["db"][0]):
         gate(job)
         # 竞态边界：db/jobs 写锁跨越 app + worker 停止；只停本部署已验证的两个实例。
@@ -346,6 +413,7 @@ def run(job,lock):
               and inv["app"][1]["health"]=="healthy"
               and all(v in target["images"].get(n,[]) for n,v in {
                 **info.built_images, **{n:x[1] for n,x in info.reused_images.items()}}.items()),"FAILED")
+        business_probe(job,inv)
         baseline=ROOT/"managed-caddy.json"
         fd,tmp=tempfile.mkstemp(prefix=".baseline-",dir=ROOT)
         with os.fdopen(fd,"w") as f:
