@@ -399,7 +399,7 @@ def call_model(db: Session, *, model_id: int, purpose: str, messages: list[dict]
                task_title: str | None = None, run_id: uuid.UUID | None = None,
                json_mode: bool | None = None, timeout_s: float | None = None,
                retry: bool = True, on_send=None, on_delta=None, on_content=None, on_attempt=None,
-               on_admitted=None) -> ModelResult:
+               on_admitted=None, compare_material: tuple[str, ...] | None = None) -> ModelResult:
     """on_send：审核每次尝试前检查分段停止信号；on_admitted：本次调用首次获准后才更新审核进度。
     on_delta：给出时流式接收回复，以本次尝试累计收到的字数回调（审核中“已收到约 n 字”，V31-U5F-03）；
     上限检查、出口复检、记录与重试和非流式完全相同。"""
@@ -407,7 +407,7 @@ def call_model(db: Session, *, model_id: int, purpose: str, messages: list[dict]
                         user_id=user_id, task_id=task_id, task_title=task_title, run_id=run_id,
                         json_mode=json_mode, timeout_s=timeout_s, retry=retry,
                         on_send=on_send, on_delta=on_delta, on_content=on_content, on_attempt=on_attempt,
-                        on_admitted=on_admitted)
+                        on_admitted=on_admitted, compare_material=compare_material)
 
 
 def _refuse_local_only(db: Session, task_id: uuid.UUID | None, user_id: uuid.UUID | None) -> None:

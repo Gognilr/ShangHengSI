@@ -525,6 +525,13 @@ def quote_tables(nodes, *, grids=None):
                         (table.total_row is None or r < table.total_row) and not table._is_subtotal_row(r)
                         and any(c in cells and cells[c].text.strip() for c in cols["name"]))
             items = [_detail_item(table, r, labels, cols) for r in sorted(rows)]
+            if calculation is not table:
+                # 已有明确组成列（主机/辅机等）按原算术规则求和；保留可见值供核对，
+                # 组成价与独立单价/规格口径不同，不能加入规律统计。
+                items = [it._replace(price=parse_number(calculation.text(r, "price")),
+                                     key=(*it.key[:-1], ("组成单价之和",)),
+                                     reason=it.reason + "；组成单价之和仅供算术核对")
+                         for r, it in zip(sorted(rows), items)]
             out.append((table, info, items))
     return out, results
 
@@ -836,6 +843,35 @@ def _tax_totals(totals, pairs, tax_included, table_total):
     return out
 
 
+def _total_currency(totals, tables):
+    """同一明确金额列可以给本列合计裸数继承币种；独立不明金额不从别的文件/行推断。"""
+    known_by_loc = {}
+    for _, cur, n in totals:
+        if cur:
+            known_by_loc.setdefault(n.loc, set()).add(cur)
+    # 仅在总金额自身所在物理列读取表头币种，不能取表内第一处币种。
+    for table, _, _ in tables:
+        label = table.rows.get(table.header, {}).get(table.columns.get(table.amount))
+        if label is None:
+            continue
+        currencies = {_CURRENCY[m[0].upper()] for m in _CURRENCY_TOKEN.finditer(label.text) if m[0].upper() in _CURRENCY}
+        if len(currencies) != 1:
+            continue
+        for cell in (table.node(r, table.amount) for r in table.rows):
+            if cell is not None:
+                own = {_CURRENCY[m[0].upper()] for m in _CURRENCY_TOKEN.finditer(cell.text) if m[0].upper() in _CURRENCY}
+                if not own or own == currencies:
+                    known_by_loc.setdefault(cell.loc, set()).update(currencies)
+    resolved = set()
+    for _, cur, n in totals:
+        if cur is not None:
+            resolved.add(cur)
+        else:
+            options = known_by_loc.get(n.loc, set())
+            resolved.add(next(iter(options)) if len(options) == 1 else None)
+    return next(iter(resolved)) if len(resolved) == 1 else None
+
+
 def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, manual=None, *,
             mode="fixed", rate_limit=None, tax_included=None, tender_nodes=(), per_bidder_grids=None):
     """返回 (报价分析 JSON, 线索, 每家 {总价, 币种, 多个总价, 表, L 结果, 异常低价})。bidders 为按录入顺序的 id；
@@ -866,8 +902,7 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
         distinct = sorted({v if rate else rounded(v) for v, _c, _n in totals})
         separate_scopes = not rate and separate_quote_scopes(nodes, totals)
         total = distinct[0] if len(distinct) == 1 else None
-        currencies = {c for _v, c, _n in totals}
-        currency_found = next(iter(currencies)) if len(currencies) == 1 else None
+        currency_found = _total_currency(totals, tables)
         if not distinct and table_total is not None:
             currency_found = main[1].currency
         facts[b] = {"total": total if total is not None else (table_total if not distinct else None),
