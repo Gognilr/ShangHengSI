@@ -40,12 +40,13 @@ def capture(db, task, files, messages):
     """只从服务器组装且实际发出的文件块获取物理行；原始值仅本次任务内存使用。"""
     from sqlalchemy import select
     from app.assistant.meeting import render
-    from app.bid.pricing import _basis_columns, _detail_item
-    from app.checks.amounts import _scan_tables
+    from app.bid.pricing import _basis_columns, _detail_item, _FIELDS
+    from app.checks.amounts import _scan_tables, column_kind
     from app.checks.model import CheckNode
     from app.db.models import DocNode
     from app.parsing.model import LOW_OCR_CONF
     from app.redaction.outbound import escape_document_tags
+    from app.redaction.tables import table_cell
     from app.security.crypto import decrypt_text
 
     evidence, material, basis_ids = {}, [], {}
@@ -62,7 +63,9 @@ def capture(db, task, files, messages):
         red = {n.loc: n.redacted_text or "" for n in records}
         nodes = [CheckNode(n.loc, decrypt_text(n.text_enc), file.seq, None, ocr_conf=n.ocr_conf)
                  for n in records if n.text_enc]
-        for table in _scan_tables(nodes, grids=[file.docx_grid] if file.docx_grid else None):
+        scanned = _scan_tables(nodes, grids=[file.docx_grid] if file.docx_grid else None)
+        processed = {node.loc for table in scanned for row in table.rows.values() for node in row.values()}
+        for table in scanned:
             labels, cols = _basis_columns(table)
             # 与标书横表一致：有分项身份的合价清单即使缺整列单价，也属于覆盖分母。
             # 仅识别不到分项身份的非明细表不当作有效报价表。
@@ -98,6 +101,37 @@ def capture(db, task, files, messages):
                                ("分项名称待核" if not aliases else "") or
                                ("扫描识读待核" if any(n.ocr_conf is not None and n.ocr_conf < LOW_OCR_CONF for n in cells.values()) else "")),
                     "values": values})
+        # 共用算术扫描器要求单价或数量+金额；只有「品名/金额」的明细不会返回 _Table。
+        # 对未进入该扫描器的物理表只确认明确表头和真实行位置，不猜测金额、数量或计价口径。
+        physical = {}
+        for node in nodes:
+            cell = table_cell(node.loc)
+            if cell and node.loc not in processed:
+                table, col, r = cell
+                physical.setdefault(table, {}).setdefault(r, {})[col] = node
+        for rows in physical.values():
+            for header, cells in sorted(rows.items()):
+                if header > 10:
+                    break
+                names = [c for c, n in cells.items() if re.fullmatch(_FIELDS["name"], n.text.strip(), re.I)
+                         or re.fullmatch(r"(?:项目|产品|设备|材料|商品|货物)名称", n.text.strip())]
+                amounts = [c for c, n in cells.items() if column_kind(n.text) in ("amount", "amount_incl", "amount_excl")]
+                if len(names) != 1 or len(amounts) != 1:
+                    continue
+                for r, detail in sorted(rows.items()):
+                    if r <= header:
+                        continue
+                    name = detail.get(names[0])
+                    amount = detail.get(amounts[0])
+                    if name is None or not name.text.strip() or re.fullmatch(r"(?:合计|总计|小计|total)", name.text.strip(), re.I):
+                        continue
+                    if amount is None or not amount.text.strip():
+                        continue
+                    aliases = {red.get(name.loc, "").strip()} - {""}
+                    evidence[file.seq].append({"aliases": aliases, "unit": "", "qty": "",
+                        "source": amount.loc, "amount_source": amount.loc, "basis": None, "currency": None,
+                        "reason": "没有单价与数量的金额明细，待核原件", "values": {}})
+                break
     return evidence, tuple(material)
 
 

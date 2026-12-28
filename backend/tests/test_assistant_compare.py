@@ -292,7 +292,8 @@ def test_d05_old_comparison_without_accepted_call_not_rebuilt():
     assert not calculate(old, MAPPING)["rows"][0]["minimum_files"]
     assert all(q["unit_price"] is None for q in calculate(old, MAPPING)["rows"][0]["quotes"])
 
-def test_d05_amount_only_second_table_cannot_disappear_from_comparison(conversation, db_sessionmaker, monkeypatch):
+@pytest.mark.parametrize("has_qty", [True, False])
+def test_d05_amount_only_second_table_cannot_disappear_from_comparison(conversation, db_sessionmaker, monkeypatch, has_qty):
     """固定2家：甲泵100另有安装费30；乙泵120。模型漏掉甲的整张只有合价的明细表。"""
     import io
     from openpyxl import load_workbook
@@ -308,7 +309,8 @@ def test_d05_amount_only_second_table_cannot_disappear_from_comparison(conversat
             tables = [[["编码", "品名", "规格", "单位", "标段", "数量", "含税单价(USD)", "合价"],
                        ["P01", "虚构泵", "X1", "件", "一标段", "1", f"[[PRICE_{f.seq}]]", f"[[AMT_{f.seq}]]"]]]
             if f.seq == 1:
-                tables.append([["品名", "数量", "金额(USD)"], ["安装费", "1", "[[AMT_3]]"]])
+                tables.append([["品名", "数量", "金额(USD)"], ["安装费", "1", "[[AMT_3]]"]] if has_qty
+                              else [["品名", "金额(USD)"], ["安装费", "[[AMT_3]]"]])
             for t, lines in enumerate(tables, 1):
                 for r, values in enumerate(lines, 1):
                     for col, value in enumerate(values, 1):
@@ -334,13 +336,14 @@ def test_d05_amount_only_second_table_cannot_disappear_from_comparison(conversat
     pump, omitted = comparison["rows"]
     assert pump["item"] == "虚构泵" and pump["minimum_files"] == [1]  # 仅泵本身可比较；不等于整份报价较低
     assert omitted["item"] == "安装费" and omitted["minimum_files"] == []
-    assert omitted["quotes"][0]["source"] == "F1-T2-R2-C3" and omitted["quotes"][0]["amount"] is None
+    source = "F1-T2-R2-C3" if has_qty else "F1-T2-R2-C2"
+    assert omitted["quotes"][0]["source"] == source and omitted["quotes"][0]["amount"] is None
     assert comparison["totals"]["1"]["status"] == "不完整" and comparison["totals"]["1"]["amount"] is None
     export = c.get(f"{BASE}/{tid}/messages/{mid}/export?format=xlsx")
     assert export.status_code == 200
     rows = list(load_workbook(io.BytesIO(export.content)).active.values)
     fee, = [row for row in rows if row[0] == "安装费"]
-    assert fee[3:6] == (None, None, None) and fee[6] == "F1-T2-R2-C3" and fee[8] == "F1-T2-R2-C3"
+    assert fee[3:6] == (None, None, None) and fee[6] == source and fee[8] == source
     total, = [row for row in rows if row[0] == "合计" and row[1] == "文件 1"]
     assert total[4] == "不完整"
 
