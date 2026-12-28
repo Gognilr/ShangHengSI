@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "signaling": {
+    "wss_url": "wss://assist.internal.example/ws/signal",
+    "trusted_ca_pem_path": "certs/enterprise-root-ca.pem",
+    "verify_tls_cert": true,
+    "client_agent_header": "ShangHeng-Assist-Managed/0.1",
+    "connect_window_seconds": 20,
+    "allow_manual_server_override": false
+  },
+  "network": {
+    "ice_servers": [],
+    "allowed_cidrs": [
+      "10.0.0.0/8",
+      "172.16.0.0/12",
+      "192.168.0.0/16"
+    ],
+    "allow_upnp": false,
+    "allow_stun": false,
+    "allow_turn": false,
+    "allow_relay": false,
+    "allow_hole_punching": false,
+    "allow_legacy_fallback": false,
+    "require_direct_encrypted_udp": true,
+    "fail_closed_on_direct_error": true
+  },
+  "capture_and_input": {
+    "single_screen_only": true,
+    "max_stream_height": 1080,
+    "fallback_stream_height": 720,
+    "preserve_host_resolution": true,
+    "downgrade_to_view_only_on_coord_mismatch": true,
+    "stop_on_uac_secure_desktop": true,
+    "stop_on_screen_lock": true,
+    "stop_on_display_change": true,
+    "clear_last_frame_on_stop": true,
+    "never_disable_local_input": true,
+    "never_hide_status_bar": true
+  },
+  "disabled_features": {
+    "standalone_login": false,
+    "unattended_access": false,
+    "auto_reconnect": false,
+    "file_transfer": false,
+    "clipboard_sync": false,
+    "remote_command": false,
+    "audio": false,
+    "screen_recording": false,
+    "version_check": false,
+    "auto_update": false,
+    "external_ntp": false,
+    "telemetry": false,
+    "crash_report": false
+  }
+}

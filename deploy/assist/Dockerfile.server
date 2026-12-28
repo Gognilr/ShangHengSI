@@ -1,0 +1,23 @@
+# 商衡 SI 远程协助 · 官方 CrossDesk Server 离线构建 Dockerfile（SI-02B）
+# 锁定上游提交：crossdesk-server@eb23af9d8d4a358a4befd5005108dc42de3e18a6
+# 按仓库安全规范，本 Dockerfile 不在构建期联网克隆 GitHub；
+# 需在用户授权联网后，于隔离环境准备离线二进制或已编译产物并放入 deploy/assist/vendor/。
+#
+# 预期离线产物（放置于 deploy/assist/vendor/）：
+#   - crossdesk-server-linux-amd64（对应 eb23af9d8d4a358a4befd5005108dc42de3e18a6，已校验 SHA-256）
+
+FROM alpine:latest
+
+RUN addgroup -g 10003 -S crossdesk \
+    && adduser -u 10003 -S -G crossdesk -H crossdesk \
+    && mkdir -p /srv/crossdesk-server /var/lib/crossdesk-server \
+    && chown -R 10003:10003 /srv/crossdesk-server /var/lib/crossdesk-server
+
+COPY vendor/crossdesk-server-linux-amd64 /srv/crossdesk-server/crossdesk-server
+RUN chmod 0555 /srv/crossdesk-server/crossdesk-server
+
+USER 10003:10003
+WORKDIR /srv/crossdesk-server
+
+EXPOSE 9090
+ENTRYPOINT ["/srv/crossdesk-server/crossdesk-server"]

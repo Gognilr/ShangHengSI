@@ -1,0 +1,59 @@
+# CrossDesk / MiniRTC / CrossDesk Server 上游受控裁剪索引（SI-02B）
+
+本文档记录方案 C 所锁定的三个上游仓库提交及其必须落实的受控裁剪点。
+按商衡 SI 仓库安全规则，**未获用户明确授权前不联网拉取上游源码**；待获准后在隔离构建环境按本清单应用裁剪并产出离线二进制，再将摘要回填至 `desktop/assist/manifest.json`。
+
+## 1. 锁定上游版本
+
+| 组件 | 上游仓库 | 固定提交 |
+|---|---|---|
+| CrossDesk 客户端 | `https://github.com/kunkundi/crossdesk` | `545db6a8cc44bacee61cafe74e55b479e78885a1` |
+| MiniRTC 传输库 | `https://github.com/kunkundi/minirtc` | `6b7ea04c2f2de679970b514b7fea739253d271d6` |
+| CrossDesk Server | `https://github.com/kunkundi/crossdesk-server` | `eb23af9d8d4a358a4befd5005108dc42de3e18a6` |
+
+## 2. CrossDesk 客户端裁剪点（`crossdesk@545db6a8`）
+
+1. **移除公网默认地址与切服入口**
+   - 位置：`apps/desktop/src/config_center/config_center.h`（L294–L319）
+   - 要求：清空所有公网默认信令/中继地址；禁止读取或保存手填服务器地址；只从企业包固化的 `assist-runtime-config.json` 与 `start_session` 载荷读取唯一内网 `wss://` 地址与受信企业 CA 路径；强制开启 TLS 证书校验。
+2. **彻底移除版本检查与外联探测**
+   - 位置：`apps/desktop/src/version_checker/version_checker.cpp`（L190–L213）
+   - 要求：编译期与运行期双禁用版本检查、自动更新、外部 NTP 校时、遥测、诊断与崩溃上报，确保进程生命周期内零公网 DNS/TCP/UDP 尝试。
+3. **无常驻 UI 与待机零行为**
+   - 要求：以普通用户权限（`asInvoker`）独立子进程 `shangheng-assist-agent.exe` 启动，不安装 Windows 服务、不注册开机自启、不创建托盘图标或独立登录窗。
+   - `--mode probe` 仅返回组件版本与本机显示器列表元数据（编号、分辨率、缩放比例、主屏标记），不联网、不截屏、不生成缩略图、不监听端口。
+   - `--mode session` 启动后阻塞读取 `stdin` NDJSON；在收到合法 `start_session` 指令且员工端确认状态条已显示前，不连接官方信令、不初始化采集与输入模块；`stdin` 关闭（EOF）时立即停止并退出（退出码 15）。
+4. **移除非必要远控能力与强制员工优先权**
+   - 禁用功能：无人值守、固定密码登录、自动重连、文件传输、剪贴板同步、远程命令、音频采集/播放、录屏。
+   - 员工端（`role=target`）输入注入层强约束：
+     - `granted_mode=view_only` 时直接丢弃一切远端键鼠事件；
+     - 收到 `downgrade_mode` 指令后，先在本地输入通道原子置为只看并立即生效，再向壳回报 `mode_changed`；
+     - 禁止任何对端指令隐藏状态条、禁用本机键鼠输入或操作确认/结束窗口。
+5. **Windows 单屏、高分屏缩放与安全桌面约束**
+   - 多屏环境仅采集员工选定的单一 `screen_id`，禁止管理员侧切屏；显示器拓扑或分辨率变化立即清空最后一帧、停止采集并上报 `screen_changed`。
+   - 2K/4K 或低配机输出码流等比缩放至 1080p（或降级 720p），保持原桌面分辨率与物理坐标映射；若坐标映射校验异常，立即降级为 `view_only` 并上报 `capture_degraded`。
+   - 检测到 UAC 安全桌面、锁屏或切换用户（`OpenInputDesktop` 切换/会话锁屏）时，立即清空最后一帧、停止采集与输入并上报 `uac_or_locked` 退出（退出码 14）；不提权操作安全桌面。
+6. **结束与资源释放**
+   - 收到 `stop_session`、续期返回 `should_stop=true`、续期失联超 15 秒或到达 `max_deadline_unix` 时：立即停采集、停输入、清空画面缓冲、若存在未消费的一次性官方邀请则立即向信令撤销、关闭所有 socket 并上报 `stopped`。
+
+## 3. MiniRTC 网络策略收紧点（`minirtc@6b7ea04c`）
+
+1. **ICE 候选与传输限制**
+   - 位置：`src/ice/ice_agent.cpp`（L350–L434）
+   - 要求：
+     - 强制忽略任何非空外部 STUN/TURN 列表，结合配置 `ice_servers: []` 仅收集本地 `host` 候选；
+     - 严格过滤 `host` 候选地址：只允许属于 `allowed_cidrs` 且匹配商衡核准的 `local_expected_ip` / `peer_expected_ip` 的内网地址；
+     - 彻底关闭 UPnP 端口映射、`srflx`/`prflx` 公网打洞、中继转发（TURN relay）与旧版协议降级；
+     - 仅在获准两台内网电脑之间执行本地连通性检查与加密 UDP 直传；直连不通时直接失败退出（退出码 13），禁止回退中继或公网探测。
+
+## 4. CrossDesk Server 内网部署配置点（`crossdesk-server@eb23af9d`）
+
+1. **单次邀请与撤销复用**
+   - 参考：`src/signal_negotiation.cpp`（L1300–L1396，含 `once` 模式 L1340–L1391）。
+   - 官方 `once` 模式默认有效期 10 分钟；商衡不在信令层放宽时长，而是由受管组件与商衡后端强制 20 秒建连窗口，超时或取消立即调用官方撤销逻辑。
+2. **显式空 ICE 列表**
+   - 参考：`docs/DEPLOYMENT.md`（L85–L99）。
+   - 必须在 `deploy/assist/compose.yml` 中显式设置 `CROSSDESK_ICE_SERVERS="[]"`（留空会恢复上游默认公网地址）。
+3. **关闭后台、Web 控制端、公开统计与 Coturn / Updater**
+   - 参考：`compose.yaml`（L50–L87）、`docs/NATIVE.md`（L61–L70）、`docs/DEPLOYMENT.md`（L160–L172）、`docs/UPDATES.md`（L19–L25）。
+   - 仅部署信令服务本体与必要本地存储；不部署 Coturn、升级程序、管理后台、Web 控制端和公开统计接口；通过前置 Caddy TLS 仅放行受管桌面组件 WSS 路径并校验受管标识头。

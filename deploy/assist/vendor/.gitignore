@@ -1,0 +1,9 @@
+# 离线编译或导入的 crossdesk-server 二进制不提交到 Git 仓库
+# 请在用户授权获取 eb23af9d8d4a358a4befd5005108dc42de3e18a6 后放置于此并校验 SHA-256
+crossdesk-server-linux-amd64
+*.tar
+*.tar.gz
+*.crt
+*.key
+*.pem
+!.gitignore

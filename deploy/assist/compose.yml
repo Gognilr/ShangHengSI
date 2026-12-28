@@ -1,0 +1,93 @@
+# 商衡 SI 局域网远程协助 · 官方 CrossDesk Server 独立内网信令部署清单（SI-02B）
+# 严格按方案 C 裁剪自 crossdesk-server@eb23af9d（compose.yaml#L50-L87）：
+# - 只保留信令本体与必要本地存储，不装 Coturn、不装更新器、不开管理后台/Web 远控/公开统计；
+# - 显式设置 CROSSDESK_ICE_SERVERS="[]"（留空会恢复公网默认值）；
+# - 独立网络与独立卷，不接触商衡主站数据库、文件卷、登录令牌、模型密钥或外网出口。
+name: shangheng-assist-signaling
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+services:
+  # 前置内网 TLS/WSS 网关：只开放受管桌面组件 WSS 入口，拦截管理后台、Web 远控与公开统计
+  gateway:
+    image: caddy:2.11.7
+    logging: *logging
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
+    environment:
+      ASSIST_SITE_ADDRESS: ${ASSIST_SITE_ADDRESS:-assist.internal.example}
+      ASSIST_TLS_CERT: ${ASSIST_TLS_CERT:-/etc/caddy/certs/site.crt}
+      ASSIST_TLS_KEY: ${ASSIST_TLS_KEY:-/etc/caddy/certs/site.key}
+      ASSIST_CLIENT_HEADER_VALUE: ${ASSIST_CLIENT_HEADER_VALUE:-ShangHeng-Assist-Managed/0.1}
+      TZ: Asia/Shanghai
+    ports:
+      # 仅监听内网指定 IP 的 HTTPS/WSS 端口，不暴露 HTTP 80，不暴露信令原始端口
+      - "${ASSIST_BIND_IP:-127.0.0.1}:${ASSIST_HTTPS_PORT:-8445}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${ASSIST_CERTS_DIR:-./certs}:/etc/caddy/certs:ro
+    tmpfs:
+      - /data:size=16m,mode=0700
+      - /config:size=16m,mode=0700
+      - /tmp:size=16m,mode=1777
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
+    networks:
+      - assist_internal
+    depends_on:
+      - signaling
+
+  # 官方 CrossDesk Server 信令本体（断外网，仅通过内部网络接受 gateway 转发的受管 WSS）
+  signaling:
+    image: shangheng-assist-crossdesk-server:${ASSIST_SERVER_VERSION:-eb23af9d}
+    build:
+      context: .
+      dockerfile: Dockerfile.server
+    logging: *logging
+    restart: unless-stopped
+    read_only: true
+    user: "10003:10003"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      # 必须显式设为空数组 []；留空会恢复上游默认公网 STUN/TURN 列表（DEPLOYMENT.md#L85-L99）
+      CROSSDESK_ICE_SERVERS: "[]"
+      # 关闭管理后台（NATIVE.md#L61-L70）、Web 远控、公开统计（DEPLOYMENT.md#L160-L172）与自动更新
+      CROSSDESK_ADMIN_ENABLED: "false"
+      CROSSDESK_WEB_CLIENT_ENABLED: "false"
+      CROSSDESK_PUBLIC_STATS_ENABLED: "false"
+      CROSSDESK_UPDATE_CHECK_ENABLED: "false"
+      CROSSDESK_TELEMETRY_ENABLED: "false"
+      CROSSDESK_COTURN_ENABLED: "false"
+      # 仅在内部网络监听明文 WS，由前置 Caddy 终结企业受信 TLS
+      CROSSDESK_LISTEN_ADDR: "0.0.0.0:9090"
+      CROSSDESK_DATA_DIR: "/var/lib/crossdesk-server"
+      TZ: Asia/Shanghai
+    volumes:
+      - assist_signaling_data:/var/lib/crossdesk-server
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
+    networks:
+      - assist_internal
+
+networks:
+  # 内部隔离网络，无公网出站路由，且不接入商衡主站或匿名工具箱网络
+  assist_internal:
+    driver: bridge
+    internal: true
+
+volumes:
+  # 独立本地存储，不挂载商衡主站数据库、原件卷或密钥卷
+  assist_signaling_data:
+    driver: local

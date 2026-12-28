@@ -1,0 +1,166 @@
+{
+  "schema_version": 1,
+  "transport": "stdio_ndjson",
+  "encoding": "utf-8",
+  "secret_handling": {
+    "allow_secrets_in_argv": false,
+    "allow_secrets_in_env": false,
+    "allow_secrets_in_files": false,
+    "allow_secrets_in_logs": false,
+    "allow_secrets_in_webview": false,
+    "invite_secret_channel": "stdin_json_only"
+  },
+  "cli_invocation": {
+    "allowed_flags": [
+      "--mode",
+      "--config"
+    ],
+    "modes": {
+      "probe": {
+        "description": "离线可用性与显示器元数据探针（不联网、不采集画面、不监听端口、不生成缩略图）",
+        "network_access": false,
+        "screen_capture": false,
+        "exit_after_response": true
+      },
+      "session": {
+        "description": "受管协助会话进程（启动后等待 stdin 的 start_session 指令；收到合法授权前不连接 WSS、不采集画面）",
+        "stdin_eof_action": "immediate_stop_and_exit"
+      }
+    }
+  },
+  "shell_to_agent_commands": {
+    "start_session": {
+      "description": "仅在员工本机接受且商衡后端核准后，由桌面壳经 stdin 注入单次授权上下文",
+      "required_fields": [
+        "type",
+        "session_id",
+        "role",
+        "granted_mode",
+        "screen_id",
+        "signaling_wss_url",
+        "trusted_ca_pem_path",
+        "allowed_cidrs",
+        "local_expected_ip",
+        "peer_expected_ip",
+        "connect_deadline_unix",
+        "max_deadline_unix",
+        "once_invite_context"
+      ],
+      "field_constraints": {
+        "role": ["admin", "target"],
+        "granted_mode": ["view_only", "control"],
+        "once_invite_context": "对象内含官方单次邀请所需临时凭据，仅驻留进程内存，用后即焚，超时或取消立即向官方信令撤销"
+      },
+      "target_preconditions": [
+        "status_bar_visible_confirmed",
+        "authorization_verified",
+        "peer_identity_and_encryption_verified"
+      ]
+    },
+    "downgrade_mode": {
+      "description": "员工端点击收回控制或后端续期返回降权时，立即在本机截断键鼠输入",
+      "required_fields": ["type", "session_id", "granted_mode"],
+      "allowed_granted_modes": ["view_only"]
+    },
+    "sync_lease": {
+      "description": "每 5 秒同步 SI-02A /heartbeat 续期结果；失联超 15 秒或 should_stop=true 立即停机",
+      "required_fields": [
+        "type",
+        "session_id",
+        "granted_mode",
+        "remaining_seconds",
+        "should_stop"
+      ],
+      "optional_fields": ["end_reason"]
+    },
+    "stop_session": {
+      "description": "立即停止采集与输入、清空最后一帧、撤销未用官方邀请并释放网络与句柄",
+      "required_fields": ["type", "session_id", "reason"],
+      "allowed_reasons": [
+        "admin_cancelled",
+        "target_rejected",
+        "admin_ended",
+        "target_ended",
+        "idle_timeout",
+        "screen_locked",
+        "connect_failed",
+        "client_exit",
+        "uac_secure_desktop",
+        "display_changed",
+        "lease_expired",
+        "shell_exiting"
+      ]
+    }
+  },
+  "agent_to_shell_events": {
+    "probe_result": {
+      "required_fields": [
+        "type",
+        "available",
+        "component_version",
+        "reason",
+        "displays"
+      ],
+      "display_item_fields": [
+        "screen_id",
+        "label",
+        "width",
+        "height",
+        "scale_percent",
+        "is_primary"
+      ]
+    },
+    "connecting": {
+      "required_fields": ["type", "session_id", "timestamp_unix"]
+    },
+    "connected": {
+      "required_fields": [
+        "type",
+        "session_id",
+        "granted_mode",
+        "screen_id",
+        "peer_ip",
+        "direct_udp_encrypted",
+        "capture_width",
+        "capture_height",
+        "timestamp_unix"
+      ]
+    },
+    "mode_changed": {
+      "required_fields": ["type", "session_id", "granted_mode", "enforced_locally", "timestamp_unix"]
+    },
+    "capture_degraded": {
+      "required_fields": ["type", "session_id", "reason", "downgraded_to_view_only", "timestamp_unix"]
+    },
+    "uac_or_locked": {
+      "required_fields": ["type", "session_id", "reason", "frame_cleared", "timestamp_unix"]
+    },
+    "screen_changed": {
+      "required_fields": ["type", "session_id", "reason", "frame_cleared", "timestamp_unix"]
+    },
+    "error": {
+      "required_fields": ["type", "session_id", "code", "message", "fatal", "timestamp_unix"]
+    },
+    "stopped": {
+      "required_fields": [
+        "type",
+        "session_id",
+        "reason",
+        "frame_cleared",
+        "capture_stopped",
+        "input_stopped",
+        "invite_revoked",
+        "timestamp_unix"
+      ]
+    }
+  },
+  "exit_codes": {
+    "0": "正常结束并已释放全部资源",
+    "10": "离线配置缺失或校验失败",
+    "11": "证书校验失败或信令地址不在允许范围",
+    "12": "未授权、超时或建连窗过期",
+    "13": "局域网直连失败（禁止中继与打洞，直接结束）",
+    "14": "UAC 安全桌面、锁屏或显示器变化触发强制停止",
+    "15": "桌面壳管道关闭（stdin EOF）触发自停释放"
+  }
+}

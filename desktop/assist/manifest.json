@@ -1,0 +1,119 @@
+{
+  "schema_version": 1,
+  "component_id": "shangheng-assist-crossdesk",
+  "component_version": "0.1.0-si02b",
+  "architecture": "scheme_c_official_intranet_signaling",
+  "build_status": "pending_offline_build",
+  "build_status_reason": "待用户授权联网获取固定提交的上游源码后，在隔离 Windows x64 构建机完成离线编译并回填 SHA-256；未构建前桌面壳必须上报 component_ready=false。",
+  "upstream": {
+    "crossdesk": {
+      "repo": "https://github.com/kunkundi/crossdesk",
+      "commit": "545db6a8cc44bacee61cafe74e55b479e78885a1",
+      "role": "受管 Windows 原生远程协助客户端（仅保留单屏查看与获准键鼠控制）"
+    },
+    "minirtc": {
+      "repo": "https://github.com/kunkundi/minirtc",
+      "commit": "6b7ea04c2f2de679970b514b7fea739253d271d6",
+      "role": "内网直连加密 UDP 传输层（关闭 UPnP/打洞/公网 STUN/TURN/中继/旧端降级）"
+    },
+    "crossdesk_server": {
+      "repo": "https://github.com/kunkundi/crossdesk-server",
+      "commit": "eb23af9d8d4a358a4befd5005108dc42de3e18a6",
+      "role": "独立部署内网官方信令服务（复用 once 单次邀请与撤销，不接触媒体流）"
+    }
+  },
+  "bundle_layout": {
+    "source_dir": "desktop/assist/runtime",
+    "tauri_resource_dir": "resources/assist",
+    "entrypoint_relative_path": "shangheng-assist-agent.exe",
+    "config_relative_path": "assist-runtime-config.json",
+    "process_model": {
+      "privilege_level": "as_invoker_standard_user",
+      "install_windows_service": false,
+      "exit_with_shell": true,
+      "idle_behavior": {
+        "capture_screen": false,
+        "listen_network": false,
+        "connect_signaling": false,
+        "tray_or_standalone_ui": false
+      }
+    }
+  },
+  "artifacts": [
+    {
+      "path": "shangheng-assist-agent.exe",
+      "kind": "executable",
+      "required": true,
+      "arch": "x86_64-pc-windows-msvc",
+      "sha256": null,
+      "status": "pending_offline_build"
+    },
+    {
+      "path": "minirtc.dll",
+      "kind": "shared_library",
+      "required": true,
+      "arch": "x86_64-pc-windows-msvc",
+      "sha256": null,
+      "status": "pending_offline_build"
+    },
+    {
+      "path": "vcruntime140.dll",
+      "kind": "runtime_dependency",
+      "required": true,
+      "arch": "x86_64-pc-windows-msvc",
+      "sha256": null,
+      "status": "pending_offline_build"
+    },
+    {
+      "path": "msvcp140.dll",
+      "kind": "runtime_dependency",
+      "required": true,
+      "arch": "x86_64-pc-windows-msvc",
+      "sha256": null,
+      "status": "pending_offline_build"
+    }
+  ],
+  "enforced_capabilities": {
+    "view_only_supported": true,
+    "control_supported": true,
+    "single_screen_only": true,
+    "high_dpi_scale_targets": [1080, 720],
+    "preserve_host_resolution": true,
+    "downgrade_on_coordinate_mismatch": true,
+    "stop_on_uac_or_lock_or_display_change": true
+  },
+  "disabled_features": [
+    "public_default_server",
+    "manual_server_input",
+    "standalone_login",
+    "fixed_password_unattended",
+    "auto_reconnect",
+    "version_check",
+    "auto_update",
+    "external_ntp",
+    "telemetry",
+    "crash_report",
+    "file_transfer",
+    "clipboard_sync",
+    "remote_shell_or_command",
+    "audio_capture_or_playback",
+    "screen_recording",
+    "upnp",
+    "stun",
+    "turn",
+    "relay",
+    "hole_punching",
+    "legacy_protocol_fallback",
+    "disable_local_input",
+    "hide_status_bar"
+  ],
+  "si02a_alignment": {
+    "invite_ttl_seconds": 60,
+    "connect_window_seconds": 20,
+    "heartbeat_interval_seconds": 5,
+    "heartbeat_loss_timeout_seconds": 15,
+    "idle_remind_seconds": 300,
+    "idle_confirm_seconds": 30,
+    "max_session_seconds": 1800
+  }
+}

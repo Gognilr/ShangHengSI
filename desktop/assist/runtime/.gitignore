@@ -1,0 +1,11 @@
+# 离线编译产出的受管 CrossDesk 原生组件二进制与 DLL 不提交到 Git 仓库
+# 请将隔离构建机编译产物放入本目录，并通过 desktop/assist/validator.py 校验 SHA-256
+*.exe
+*.dll
+*.pdb
+*.lib
+*.so
+*.dylib
+assist-runtime-config.json
+!README.md
+!.gitignore

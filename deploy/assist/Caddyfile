@@ -1,0 +1,49 @@
+{
+	auto_https disable_redirects
+	admin off
+}
+
+# 商衡 SI 远程协助官方信令内网 WSS 网关（SI-02B）
+# 仅放行受管 Windows 桌面组件的 WSS 协商请求；
+# 明确阻断管理后台、Web 控制端、公开统计接口、更新接口及普通浏览器直接访问。
+https://{$ASSIST_SITE_ADDRESS:assist.internal.example} {
+	tls {$ASSIST_TLS_CERT:/etc/caddy/certs/site.crt} {$ASSIST_TLS_KEY:/etc/caddy/certs/site.key}
+
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		X-Frame-Options DENY
+		Cache-Control no-store
+	}
+
+	# 1. 显式拦截管理后台、Web 远控、公开统计与升级路径
+	@forbidden_paths path /admin /admin/* /web /web/* /metrics /metrics/* /stats /stats/* /api/stats /api/stats/* /update /update/* /updates/*
+	handle @forbidden_paths {
+		respond "接口已禁用" 403
+	}
+
+	# 2. 仅允许携带受管组件标识且为 WebSocket 升级的信令连接
+	@managed_signal_ws {
+		path /ws/signal /ws/signal/*
+		header Connection *Upgrade*
+		header Upgrade websocket
+		header X-ShangHeng-Assist-Client {$ASSIST_CLIENT_HEADER_VALUE:ShangHeng-Assist-Managed/0.1}
+	}
+	handle @managed_signal_ws {
+		reverse_proxy signaling:9090 {
+			flush_interval -1
+			header_up -Cookie
+			header_up -Authorization
+		}
+	}
+
+	# 3. 拦截未携带受管标识的普通浏览器、CLI 或独立客户端探测
+	handle /ws/* {
+		respond "仅限受管桌面协助组件接入" 403
+	}
+
+	# 4. 其余所有路径一律拒绝，不提供 Web 首页或目录浏览
+	handle {
+		respond "未开放的访问路径" 404
+	}
+}
