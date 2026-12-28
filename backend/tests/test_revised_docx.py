@@ -124,12 +124,18 @@ def rev_case(make_user, db_sessionmaker, request):
             task_id=task.id,
             map_enc=crypto.encrypt_text(json.dumps({"[客户_A]": "星河虚构公司"})),
         ))
+        # B05 之后历史轮不能从当前任务对照表补入缺失证据。此虚构已完成轮
+        # 本来就代表有明确选材、已冻结还原证据的正常成功审核。
+        from app.redaction.engine import map_snapshot
         run = ReviewRun(
             task_id=task.id, run_no=1, status="completed", stance="purchase", source="incoming",
             main_doc_type="contract", created_by=user.id,
+            file_ids=[str(file.id)], map_enc=map_snapshot(db, task.id, "[客户_A]应按期交付"),
         )
         db.add(run)
         db.flush()
+
+        original_by_loc = {n.loc: n.text for n in parsed.nodes}
 
         def add_finding(seq, loc, quote_orig, suggested, *, cite_status="verified", missing=False,
                         handling="adopted", discussed=None, use_discussed=False):
@@ -137,6 +143,8 @@ def rev_case(make_user, db_sessionmaker, request):
                 task_id=task.id, run_id=run.id, seq=seq, title=f"问题{seq}", category="legal",
                 severity="high", locs=[loc] if loc else [], missing=missing, cite_status=cite_status,
                 quote_model=quote_orig, quote_orig_enc=crypto.encrypt_text(quote_orig) if quote_orig else None,
+                quote_snapshot_enc=(crypto.encrypt_text(original_by_loc[loc])
+                                    if cite_status == "verified" and loc in original_by_loc else None),
                 problem="风险说明", suggestion="修改建议", suggested_text=suggested,
                 discussed_text=discussed, use_discussed=use_discussed,
                 basis="虚构依据", handling_status=handling,
@@ -179,8 +187,13 @@ def rev_case(make_user, db_sessionmaker, request):
     return user, task.id, run.id, file.id, digest, data, f_ids
 
 
-def test_preview_reasons_and_conflicts(rev_case, login):
-    user, _, rid, _, digest, _, f_ids = rev_case
+def test_preview_reasons_and_conflicts(rev_case, login, db_sessionmaker):
+    user, tid, rid, _, digest, _, f_ids = rev_case
+    # 新稿的任务映射改变后，旧轮跨 run 原句的复原仍须与其冻结证据一致。
+    with db_sessionmaker() as db:
+        mapping = db.scalar(select(RedactionMap).where(RedactionMap.task_id == tid))
+        mapping.map_enc = crypto.encrypt_text(json.dumps({"[客户_A]": "另一虚构主体"}))
+        db.commit()
     client, csrf = login(user.username)
     headers = {"X-CSRF-Token": csrf}
     resp = client.post(f"/api/v1/runs/{rid}/revisions/preview", json={"file_seq": 1}, headers=headers)
