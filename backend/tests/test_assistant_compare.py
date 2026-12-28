@@ -176,14 +176,15 @@ def test_t50_7_10_non_stream_compare_end_to_end(conversation, db_sessionmaker, m
     assert len(requests) == 1
 
 
-def test_compare_does_not_retry_http_failure(conversation, db_sessionmaker, monkeypatch):
+@pytest.mark.parametrize("http_status, expected", [(503, "DELIVERY_UNKNOWN"), (403, "HTTP_ERROR")])
+def test_compare_does_not_retry_http_failure(conversation, db_sessionmaker, monkeypatch, http_status, expected):
     c, h, tid, _ = conversation
     body = compare_input(db_sessionmaker, tid)
     requests = []
 
     def handle(request):
         requests.append(request)
-        return httpx.Response(503, text="虚构错误")
+        return httpx.Response(http_status, text="虚构错误")
 
     monkeypatch.setattr(gateway, "TRANSPORT", httpx.MockTransport(handle))
     response = c.post(f"{BASE}/{tid}/messages", headers=h, json=body)
@@ -192,7 +193,19 @@ def test_compare_does_not_retry_http_failure(conversation, db_sessionmaker, monk
     assert len(requests) == 1
     with db_sessionmaker() as db:
         reply = db.get(AssistantMessage, response.json()["assistant"]["id"])
-        assert (reply.status, reply.error_code) == ("failed", "HTTP_ERROR")
+        assert (reply.status, reply.error_code) == ("failed", expected)
+        assert not reply.content_redacted and "compare" not in reply.extras
+        calls = list(db.scalars(select(LlmCall).where(LlmCall.task_id == uuid.UUID(tid), LlmCall.purpose == "assist")))
+        assert len(calls) == 1
+        call = calls[0]
+        assert (call.status, call.error_code) == ("error", expected)
+        assert call.cost is None and call.tokens_in == call.tokens_out == 0
+        assert call.request_text_enc is call.response_text_enc is call.restore_enc is None
+    shown = next(m for m in c.get(f"{BASE}/{tid}/messages").json()["items"] if m["id"] == response.json()["assistant"]["id"])
+    assert shown.get("compare") is None and not shown["content"]
+    assert shown["error"] == gateway.MESSAGES[expected]
+    if http_status == 503:
+        assert "不明" in shown["error"] and "核对" in shown["error"] and "重试" in shown["error"]
 
 
 def test_d05_confirmed_file_and_row_codes_at_assistant_and_export(conversation, db_sessionmaker, monkeypatch):
