@@ -18,6 +18,7 @@ def capture(db, task, files, messages):
     from app.checks.amounts import _scan_tables
     from app.checks.model import CheckNode
     from app.db.models import DocNode
+    from app.parsing.model import LOW_OCR_CONF
     from app.redaction.outbound import escape_document_tags
     from app.security.crypto import decrypt_text
 
@@ -60,7 +61,7 @@ def capture(db, task, files, messages):
                 quantity = table.node(r, "qty")
                 evidence[file.seq].append({"aliases": aliases, "unit": unit, "qty": red.get(quantity.loc, "") if quantity else "",
                     "source": item.node.loc, "basis": basis_ids.setdefault(item.key, len(basis_ids) + 1),
-                    "currency": next(iter(item.key[5]), None), "reason": item.reason or ("扫描识读待核" if any(n.ocr_conf is not None and n.ocr_conf < 0.8 for n in cells.values()) else ""),
+                    "currency": next(iter(item.key[5]), None), "reason": item.reason or ("扫描识读待核" if any(n.ocr_conf is not None and n.ocr_conf < LOW_OCR_CONF for n in cells.values()) else ""),
                     "values": values})
     return evidence, tuple(material)
 
