@@ -19,7 +19,17 @@ def _amount_currency(table, labels, row, expected):
     label = labels.get(table.columns.get(table.amount), "")
     if n is None or len(amount_columns) != 1 or not expected:
         return None
-    raw = label + " " + n.text
+    import unicodedata
+    raw = label + " " + unicodedata.normalize("NFKC", n.text)
+    # 不认带其它单位、口径或额外倍率的数字文本（例如“100分”）。
+    naked = _CURRENCY_TOKEN.sub("", unicodedata.normalize("NFKC", n.text)).strip()
+    if not re.fullmatch(r"[+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)", naked):
+        return None
+    label_without_currency = _CURRENCY_TOKEN.sub("", label)
+    label_without_currency = re.sub(r"[()\s]", "", label_without_currency)
+    if not re.fullmatch(r"(?:不含税|含税|未税)?(?:金额|合价|总价|小计|总额|amount|total|subtotal)",
+                        label_without_currency, re.I):
+        return None
     if re.search(r"[百千万亿]|\b(?:thousand|million|billion)\b", raw, re.I):
         return None
     currencies = {_CURRENCY[m[0].upper()] for m in _CURRENCY_TOKEN.finditer(raw) if m[0].upper() in _CURRENCY}
