@@ -785,9 +785,18 @@ def test_prd_d01_cross_file_threshold_conflict_is_not_inferred_from_file_order(o
     c, h, _ = owner
     base = ROOT + "/" + c.post(ROOT, headers=h, json=BODY).json()["id"]
     # 无标题补遗，不能仅根据它在上传顺序中居后即断言优先。
+    clauses = lambda: [r for r in c.get(base + "/requirements", headers=h).json()["items"] if "交货期" in r["text"]]
+    original_id = None
     for file, days in (("虚构招标正文.docx", 30), ("虚构补遗.docx", 20)):
         assert c.post(base + "/files", headers=h, files={"files": (file, _summary_doc(f"★ 交货期不得超过{days}日历天。"))}).status_code == 200
         drain(db_sessionmaker, base)
+        if days == 30:
+            [original] = clauses()
+            original_id = original["id"]
+        else:
+            current = clauses()
+            assert len(current) == 2 and next(r for r in current if "30" in r["text"])["id"] == original_id
+            assert len({r["locs"][0]["file_id"] for r in current}) == 2
     assert c.post(base + "/files", headers=h, files={"files": ("虚构投标.docx", _summary_doc("投标交货期：25日历天。"))},
                   data={"groups": json.dumps([BIDDERS[0]], ensure_ascii=False)}).status_code == 200
     drain(db_sessionmaker, base)
@@ -799,3 +808,14 @@ def test_prd_d01_cross_file_threshold_conflict_is_not_inferred_from_file_order(o
     cells = [r for r in result["cells"] if r["requirement_id"] in ids]
     assert len(cells) == 2 and all(r["verdict"] == "unclear" and "不同招标文件" in r["reason"] for r in cells)
     assert not any(i["type"] == "delivery_max" for i in result["items"])
+    # 原同源结论验完后再补传文字完全等价的第三份材料，保留编号、合并新出处，不重复造行。
+    assert c.post(base + "/reopen", headers=h).status_code == 200
+    assert c.post(base + "/files", headers=h, files={"files": ("虚构同义补充.docx", _summary_doc("★ 交货期不得超过30日历天。"))}).status_code == 200
+    drain(db_sessionmaker, base)
+    current = clauses()
+    assert len(current) == 2
+    row = next(r for r in current if "30" in r["text"])
+    assert row["id"] == original_id and len({loc["file_id"] for loc in row["locs"]}) == 2
+    assert c.get(base, headers=h).json()["stage"] == "preparing"
+    drain(db_sessionmaker, base)
+    assert clauses() == current  # 同源重复读取不会重复添加出处或要求

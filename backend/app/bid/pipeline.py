@@ -93,12 +93,13 @@ def _meta(file, data, parsed, password=None):
 
 
 def _auto_extract(db, task, tender_parsed):
-    """首次生成清单；补传后单独更新名单，保留用户已核对的条款。"""
+    """首次生成清单；补传成功后仅增量抽取新来源，保留已有人工编辑并刷新名单。"""
     from app.bid import requirements
     project = db.get(BidProject, task.id)
     if requirements.load_state(project).get("extracted_from") is None and requirements.parsed_tender_ids(db, task.id):
         requirements.extract(db, task)
     else:
+        requirements.sync_added_requirements(db, task)
         requirements.refresh_invitees(db, project, force=tender_parsed)
 
 
