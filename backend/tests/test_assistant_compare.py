@@ -13,6 +13,7 @@ from app.security import crypto
 from app.llm import gateway
 from tests.review_support import configure_model, env  # noqa: F401
 from tests.test_assistant_chat import BASE, conversation, run  # noqa: F401
+from tests.test_tasks_api import files_dir  # noqa: F401
 
 MAPPING = {"[[ORG_1]]": "虚构甲公司", "[[ORG_2]]": "虚构乙公司", "[[PRICE_1]]": "USD 10.00",
            "[[PRICE_2]]": "USD 12.50", "[[AMT_1]]": "USD 1000.00", "[[AMT_2]]": "USD 1250.00"}
@@ -398,3 +399,69 @@ def test_d05_amount_column_uses_its_own_currency_and_scale(conversation, db_sess
     else:
         assert q["amount"] is None and first["minimum_files"] == []
         assert comp["totals"]["1"]["amount"] is None and comp["totals"]["1"]["status"] == "不完整"
+
+def test_d05_uploaded_quotes_use_actual_sent_codes_and_export(files_dir, conversation, db_sessionmaker, monkeypatch):
+    """真实上传、解析、确认、请求与导出；模型替身仅从实际发送的所选文件单元格读取代号。"""
+    import io
+    import re
+    from docx import Document
+    from openpyxl import load_workbook
+    from tests.test_assistant_sessions import parse
+
+    c, h, _, _ = conversation
+    fresh = c.post(BASE, headers=h)
+    assert fresh.status_code == 201
+    tid = fresh.json()["id"]
+    uploads = []
+    for index, prices in ((1, ("100.00", "200.00")), (2, ("120.00", "240.00"))):
+        doc = Document()
+        rows = [["编码", "品名", "规格", "单位", "标段", "数量", "含税单价（元）", "金额（元）"],
+                ["P01", "虚构泵", "DN80", "件", "一标段", "2", *prices]]
+        for row, values in zip(doc.add_table(rows=2, cols=8).rows, rows):
+            for cell, value in zip(row.cells, values):
+                cell.text = value
+        raw = io.BytesIO()
+        doc.save(raw)
+        uploads.append(("files", (f"虚构报价{index}.docx", raw.getvalue(), "application/octet-stream")))
+    uploaded = c.post(f"{BASE}/{tid}/files", headers=h, files=uploads)
+    assert uploaded.status_code == 200, uploaded.text
+    parse(db_sessionmaker, tid)
+    confirmed = c.post(f"{BASE}/{tid}/confirm", headers=h)
+    assert confirmed.status_code == 200, confirmed.text
+    file_ids = [f["id"] for f in confirmed.json()["files"]]
+    seen = []
+
+    def model(req):
+        sent = json.loads(req.content)["messages"][1]["content"]
+        def field(seq, col, prefix):
+            cell = re.search(r"⟦F" + str(seq) + r"-T1-R2-C" + str(col) + r"⟧([^\n]*)", sent)
+            assert cell, (seq, col)
+            code = re.findall(r"\[\[" + prefix + r"_\d+\]\]", cell[1])
+            assert len(code) == 1, (seq, col)
+            return code[0]
+        response = {"suppliers": [{"file": n, "name": f"文件 {n}", "currency": "CNY", "terms": ""} for n in (1, 2)],
+                    "rows": [{"item": "虚构泵", "unit": "件", "quotes": [
+                        {"file": seq, "qty": "2", "unit_price": field(seq, 7, "PRICE"), "amount": field(seq, 8, "AMT")}
+                        for seq in (1, 2)]}], "notes": ""}
+        seen.append(True)
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(response, ensure_ascii=False)}}],
+                                         "usage": {"prompt_tokens": 12, "completion_tokens": 8}})
+
+    monkeypatch.setattr(gateway, "TRANSPORT", httpx.MockTransport(model))
+    request = c.post(f"{BASE}/{tid}/messages", headers=h, json={"template": "compare", "params": {"file_ids": file_ids}})
+    assert request.status_code == 201, request.text
+    mid = request.json()["assistant"]["id"]
+    run(db_sessionmaker, tid)
+    assert seen == [True]
+    reply = next(m for m in c.get(f"{BASE}/{tid}/messages").json()["items"] if m["id"] == mid)
+    assert reply["status"] == "done"
+    row, = reply["compare"]["rows"]
+    assert row["minimum_files"] == [1]
+    assert [Decimal(q["unit_price"]) for q in row["quotes"]] == [Decimal("100"), Decimal("120")]
+    assert [Decimal(q["amount"]) for q in row["quotes"]] == [Decimal("200"), Decimal("240")]
+    assert Decimal(row["quotes"][1]["difference_pct"]) == Decimal(20)
+    export = c.get(f"{BASE}/{tid}/messages/{mid}/export?format=xlsx")
+    assert export.status_code == 200
+    sheet = load_workbook(io.BytesIO(export.content)).active
+    assert sheet["D2"].value == 100 and sheet["E2"].value == 200
+    assert sheet["G2"].value == "F1-T1-R2-C7" and sheet["I2"].value == "F1-T1-R2-C8"
