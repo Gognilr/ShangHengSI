@@ -6,13 +6,14 @@ import pytest
 import uuid
 import httpx
 from sqlalchemy import select
-from app.db.models import AssistantMessage, DocNode, LlmCall, TaskFile
+from app.db.models import AssistantMessage, DocNode, LlmCall, RedactionItem, TaskFile
 from app.db.base import utcnow
 from app.redaction import engine
 from app.security import crypto
 from app.llm import gateway
 from tests.review_support import configure_model, env  # noqa: F401
 from tests.test_assistant_chat import BASE, conversation, run  # noqa: F401
+from tests.test_tasks_api import files_dir  # noqa: F401
 
 MAPPING = {"[[ORG_1]]": "虚构甲公司", "[[ORG_2]]": "虚构乙公司", "[[PRICE_1]]": "USD 10.00",
            "[[PRICE_2]]": "USD 12.50", "[[AMT_1]]": "USD 1000.00", "[[AMT_2]]": "USD 1250.00"}
@@ -109,12 +110,23 @@ def test_large_scale_difference_preserves_decimal_precision():
     assert result["rows"][0]["quotes"][1]["difference_pct"] == expected
 
 
+def confirmed_cell(db, tid, file, loc, order, raw, red):
+    """构造一致的已确认替换位置：原始单元、代号文本与替换区间必须来自同一行。"""
+    db.add(DocNode(task_id=uuid.UUID(tid), file_id=file.id, loc=loc, ord=order, kind="table_cell",
+                   part="body", text_enc=crypto.encrypt_text(raw), redacted_text=red))
+    if red.startswith(("[[PRICE_", "[[AMT_")):
+        db.add(RedactionItem(task_id=uuid.UUID(tid), loc=loc, char_start=0, char_end=len(raw),
+                             category="PRICE" if red.startswith("[[PRICE_") else "AMOUNT",
+                             placeholder=red, detected_by="amount"))
+
+
 def compare_input(sm, tid):
     with sm() as db:
         first = db.scalar(select(TaskFile).where(TaskFile.task_id == uuid.UUID(tid)))
         node = db.scalar(select(DocNode).where(DocNode.file_id == first.id))
         node.text_enc = crypto.encrypt_text("虚构分项报价")
         node.redacted_text = "虚构分项报价"
+        db.query(RedactionItem).filter(RedactionItem.task_id == uuid.UUID(tid)).delete()
         second = TaskFile(task_id=uuid.UUID(tid), seq=2, is_main=False, original_name="虚构第二家.xlsx", ext="xlsx",
                           size_bytes=1, sha256="0" * 64, storage_key=uuid.uuid4().hex, confirmed_at=utcnow())
         db.add(second)
@@ -126,9 +138,7 @@ def compare_input(sm, tid):
             for r, values in enumerate(lines, 1):
                 for col, value in enumerate(values, 1):
                     original = MAPPING.get(value, value)
-                    db.add(DocNode(task_id=uuid.UUID(tid), file_id=f.id, loc=f"F{f.seq}-T1-R{r}-C{col}",
-                                   ord=r*10+col, kind="table_cell", part="body",
-                                   text_enc=crypto.encrypt_text(original), redacted_text=value))
+                    confirmed_cell(db, tid, f, f"F{f.seq}-T1-R{r}-C{col}", r*10+col, original, value)
         engine.write_full_map(db, uuid.UUID(tid), MAPPING)
         db.commit()
         return {"template": "compare", "params": {"file_ids": [str(first.id), str(second.id)]}}
@@ -175,14 +185,15 @@ def test_t50_7_10_non_stream_compare_end_to_end(conversation, db_sessionmaker, m
     assert len(requests) == 1
 
 
-def test_compare_does_not_retry_http_failure(conversation, db_sessionmaker, monkeypatch):
+@pytest.mark.parametrize("http_status, expected", [(503, "DELIVERY_UNKNOWN"), (403, "HTTP_ERROR")])
+def test_compare_does_not_retry_http_failure(conversation, db_sessionmaker, monkeypatch, http_status, expected):
     c, h, tid, _ = conversation
     body = compare_input(db_sessionmaker, tid)
     requests = []
 
     def handle(request):
         requests.append(request)
-        return httpx.Response(503, text="虚构错误")
+        return httpx.Response(http_status, text="虚构错误")
 
     monkeypatch.setattr(gateway, "TRANSPORT", httpx.MockTransport(handle))
     response = c.post(f"{BASE}/{tid}/messages", headers=h, json=body)
@@ -191,7 +202,19 @@ def test_compare_does_not_retry_http_failure(conversation, db_sessionmaker, monk
     assert len(requests) == 1
     with db_sessionmaker() as db:
         reply = db.get(AssistantMessage, response.json()["assistant"]["id"])
-        assert (reply.status, reply.error_code) == ("failed", "HTTP_ERROR")
+        assert (reply.status, reply.error_code) == ("failed", expected)
+        assert not reply.content_redacted and "compare" not in reply.extras
+        calls = list(db.scalars(select(LlmCall).where(LlmCall.task_id == uuid.UUID(tid), LlmCall.purpose == "assist")))
+        assert len(calls) == 1
+        call = calls[0]
+        assert (call.status, call.error_code) == ("error", expected)
+        assert call.cost is None and call.tokens_in == call.tokens_out == 0
+        assert call.request_text_enc is call.response_text_enc is call.restore_enc is None
+    shown = next(m for m in c.get(f"{BASE}/{tid}/messages").json()["items"] if m["id"] == response.json()["assistant"]["id"])
+    assert shown.get("compare") is None and not shown["content"]
+    assert shown["error"] == gateway.MESSAGES[expected]
+    if http_status == 503:
+        assert "不明" in shown["error"] and "核对" in shown["error"] and "重试" in shown["error"]
 
 
 def test_d05_confirmed_file_and_row_codes_at_assistant_and_export(conversation, db_sessionmaker, monkeypatch):
@@ -207,6 +230,7 @@ def test_d05_confirmed_file_and_row_codes_at_assistant_and_export(conversation, 
         # 仅对模型替身加大本次测试读入预算，以容纳两张完整虚构清单；生产配置不改。
         configure_model(db, "model.chunk_chars", 250000)
         files = list(db.scalars(select(TaskFile).where(TaskFile.task_id == uuid.UUID(tid)).order_by(TaskFile.seq)))
+        db.query(RedactionItem).filter(RedactionItem.task_id == uuid.UUID(tid)).delete()
         for f in files:
             db.query(DocNode).filter(DocNode.file_id == f.id).delete()
             order = range(1, 302) if f.seq == 1 else reversed(range(1, 303))
@@ -225,8 +249,7 @@ def test_d05_confirmed_file_and_row_codes_at_assistant_and_export(conversation, 
                     loc = f"F{f.seq}-T1-R{r}-C{col}"
                     if col == 7 and r > 1:
                         places[f.seq, line[0]] = loc
-                    db.add(DocNode(task_id=uuid.UUID(tid), file_id=f.id, loc=loc, ord=r*10+col, kind="table_cell",
-                                   part="body", text_enc=crypto.encrypt_text(raw), redacted_text=red))
+                    confirmed_cell(db, tid, f, loc, r*10+col, raw, red)
                 if r > 1:
                     quotes.setdefault(line[0], {})[f.seq] = {"file": f.seq, "qty": "2", **model}
         engine.write_full_map(db, uuid.UUID(tid), values)
@@ -304,6 +327,7 @@ def test_d05_amount_only_second_table_cannot_disappear_from_comparison(conversat
                "[[PRICE_2]]": "USD 120.00", "[[AMT_2]]": "USD 120.00", "[[AMT_3]]": "USD 30.00"}
     with db_sessionmaker() as db:
         files = list(db.scalars(select(TaskFile).where(TaskFile.task_id == uuid.UUID(tid)).order_by(TaskFile.seq)))
+        db.query(RedactionItem).filter(RedactionItem.task_id == uuid.UUID(tid)).delete()
         for f in files:
             db.query(DocNode).filter(DocNode.file_id == f.id).delete()
             tables = [[["编码", "品名", "规格", "单位", "标段", "数量", "含税单价(USD)", "合价"],
@@ -314,9 +338,8 @@ def test_d05_amount_only_second_table_cannot_disappear_from_comparison(conversat
             for t, lines in enumerate(tables, 1):
                 for r, values in enumerate(lines, 1):
                     for col, value in enumerate(values, 1):
-                        db.add(DocNode(task_id=uuid.UUID(tid), file_id=f.id, loc=f"F{f.seq}-T{t}-R{r}-C{col}",
-                                       ord=t*100+r*10+col, kind="table_cell", part="body",
-                                       text_enc=crypto.encrypt_text(mapping.get(value, value)), redacted_text=value))
+                        confirmed_cell(db, tid, f, f"F{f.seq}-T{t}-R{r}-C{col}", t*100+r*10+col,
+                                       mapping.get(value, value), value)
         engine.write_full_map(db, uuid.UUID(tid), mapping)
         db.commit()
     answer = data()
@@ -363,6 +386,7 @@ def test_d05_amount_column_uses_its_own_currency_and_scale(conversation, db_sess
               "[[AMT_1]]": amount_value, "[[AMT_2]]": "12000"}
     with db_sessionmaker() as db:
         files = list(db.scalars(select(TaskFile).where(TaskFile.task_id == uuid.UUID(tid)).order_by(TaskFile.seq)))
+        db.query(RedactionItem).filter(RedactionItem.task_id == uuid.UUID(tid)).delete()
         for f in files:
             db.query(DocNode).filter(DocNode.file_id == f.id).delete()
             labels = ["编码", "品名", "规格", "单位", "标段", "数量", "含税单价（元）",
@@ -370,9 +394,8 @@ def test_d05_amount_column_uses_its_own_currency_and_scale(conversation, db_sess
             content = ["P01", "虚构泵", "X1", "件", "一标段", "1", f"[[PRICE_{f.seq}]]", f"[[AMT_{f.seq}]]"]
             for r, line in enumerate([labels, content], 1):
                 for col, raw in enumerate(line, 1):
-                    db.add(DocNode(task_id=uuid.UUID(tid), file_id=f.id, loc=f"F{f.seq}-T1-R{r}-C{col}",
-                                   ord=r*10+col, kind="table_cell", part="body",
-                                   text_enc=crypto.encrypt_text(values.get(raw, raw)), redacted_text=raw))
+                    confirmed_cell(db, tid, f, f"F{f.seq}-T1-R{r}-C{col}", r*10+col,
+                                   values.get(raw, raw), raw)
         engine.write_full_map(db, uuid.UUID(tid), values)
         db.commit()
     answer = data(currency="CNY")
@@ -398,3 +421,71 @@ def test_d05_amount_column_uses_its_own_currency_and_scale(conversation, db_sess
     else:
         assert q["amount"] is None and first["minimum_files"] == []
         assert comp["totals"]["1"]["amount"] is None and comp["totals"]["1"]["status"] == "不完整"
+
+@pytest.mark.parametrize("qty", [1, 2])
+def test_d05_uploaded_quotes_use_actual_sent_codes_and_export(files_dir, conversation, db_sessionmaker, monkeypatch, qty):
+    """真实上传、解析、确认、请求与导出；模型替身仅从实际发送的所选文件单元格读取代号。"""
+    import io
+    import re
+    from docx import Document
+    from openpyxl import load_workbook
+    from tests.test_assistant_sessions import parse
+
+    c, h, _, _ = conversation
+    fresh = c.post(BASE, headers=h)
+    assert fresh.status_code == 201
+    tid = fresh.json()["id"]
+    uploads = []
+    for index, price in ((1, Decimal("100")), (2, Decimal("120"))):
+        prices = (f"{price:.2f}", f"{price * qty:.2f}")
+        doc = Document()
+        rows = [["编码", "品名", "规格", "单位", "标段", "数量", "含税单价（元）", "金额（元）"],
+                ["P01", "虚构泵", "DN80", "件", "一标段", str(qty), *prices]]
+        for row, values in zip(doc.add_table(rows=2, cols=8).rows, rows):
+            for cell, value in zip(row.cells, values):
+                cell.text = value
+        raw = io.BytesIO()
+        doc.save(raw)
+        uploads.append(("files", (f"虚构报价{index}.docx", raw.getvalue(), "application/octet-stream")))
+    uploaded = c.post(f"{BASE}/{tid}/files", headers=h, files=uploads)
+    assert uploaded.status_code == 200, uploaded.text
+    parse(db_sessionmaker, tid)
+    confirmed = c.post(f"{BASE}/{tid}/confirm", headers=h)
+    assert confirmed.status_code == 200, confirmed.text
+    file_ids = [f["id"] for f in confirmed.json()["files"]]
+    seen = []
+
+    def model(req):
+        sent = json.loads(req.content)["messages"][1]["content"]
+        def field(seq, col, prefix):
+            cell = re.search(r"⟦F" + str(seq) + r"-T1-R2-C" + str(col) + r"⟧([^\n]*)", sent)
+            assert cell, (seq, col)
+            code = re.findall(r"\[\[" + prefix + r"_\d+\]\]", cell[1])
+            assert len(code) == 1, (seq, col)
+            return code[0]
+        response = {"suppliers": [{"file": n, "name": f"文件 {n}", "currency": "CNY", "terms": ""} for n in (1, 2)],
+                    "rows": [{"item": "虚构泵", "unit": "件", "quotes": [
+                        {"file": seq, "qty": str(qty), "unit_price": field(seq, 7, "PRICE"), "amount": field(seq, 8, "AMT")}
+                        for seq in (1, 2)]}], "notes": ""}
+        seen.append(True)
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(response, ensure_ascii=False)}}],
+                                         "usage": {"prompt_tokens": 12, "completion_tokens": 8}})
+
+    monkeypatch.setattr(gateway, "TRANSPORT", httpx.MockTransport(model))
+    request = c.post(f"{BASE}/{tid}/messages", headers=h, json={"template": "compare", "params": {"file_ids": file_ids}})
+    assert request.status_code == 201, request.text
+    mid = request.json()["assistant"]["id"]
+    run(db_sessionmaker, tid)
+    assert seen == [True]
+    reply = next(m for m in c.get(f"{BASE}/{tid}/messages").json()["items"] if m["id"] == mid)
+    assert reply["status"] == "done"
+    row, = reply["compare"]["rows"]
+    assert row["minimum_files"] == [1]
+    assert [Decimal(q["unit_price"]) for q in row["quotes"]] == [Decimal("100"), Decimal("120")]
+    assert [Decimal(q["amount"]) for q in row["quotes"]] == [Decimal("100") * qty, Decimal("120") * qty]
+    assert Decimal(row["quotes"][1]["difference_pct"]) == Decimal(20)
+    export = c.get(f"{BASE}/{tid}/messages/{mid}/export?format=xlsx")
+    assert export.status_code == 200
+    sheet = load_workbook(io.BytesIO(export.content)).active
+    assert sheet["D2"].value == 100 and sheet["E2"].value == 100 * qty
+    assert sheet["G2"].value == "F1-T1-R2-C7" and sheet["I2"].value == "F1-T1-R2-C8"
