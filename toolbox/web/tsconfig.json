@@ -1,0 +1,36 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "jsx": "preserve",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "esModuleInterop": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": ["vite/client"],
+    "paths": {
+      "@tb/*": ["./src/*"],
+      "@/platform": ["./src/shims/platform.ts"],
+      "@/utils/save": ["./src/shims/save.ts"],
+      "@/api/invoice": ["./src/shims/invoiceTypes.ts"],
+      "@/components/ui/SiNotice.vue": ["../../frontend/src/components/ui/SiNotice.vue"],
+      "@/*": ["../../frontend/src/*"]
+    }
+  },
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.d.ts",
+    "src/**/*.vue",
+    "tests/**/*.ts",
+    "../../frontend/src/components/invoice/localSources.ts",
+    "../../frontend/src/components/invoice/liveSnapshot.ts",
+    "../../frontend/src/components/invoice/print/**/*.ts",
+    "../../frontend/src/components/invoice/print/**/*.d.ts",
+    "../../frontend/src/components/invoice/print/**/*.vue",
+    "../../frontend/src/components/ui/SiNotice.vue"
+  ]
+}

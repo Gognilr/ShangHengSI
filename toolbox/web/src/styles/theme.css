@@ -1,0 +1,196 @@
+/*
+ * 商衡 SI 匿名工具箱设计令牌（遵循 docs/design/frontend.md 澄明二版「衡线」浅色规范）。
+ * 全部十六进制颜色集中写在本文件，页面与组件只使用 CSS 变量。
+ */
+:root {
+  /* 中性色（4.1 浅冷灰画布 + 白色卡片） */
+  --si-bg-canvas: #F3F6F9;
+  --si-bg-side: #FFFFFF;
+  --si-sunken: #EAEEF3;
+  --si-stage: #EAEEF3;
+  --si-surface-1: #FFFFFF;
+  --si-surface-2: #F1F4F8;
+  --si-card-2: #F8FAFC;
+  --si-surface-pop: #FFFFFF;
+  --si-field: #FFFFFF;
+  --si-paper: #FFFFFF;
+  --si-paper-ink: #1B2433;
+  --si-paper-ink-2: #334155;
+  --si-hair: #E1E6ED;
+  --si-hair-strong: #C9D2DD;
+  --si-hair-faint: #EDF1F5;
+  --si-ink-1: #0E1726;
+  --si-ink-2: #334155;
+  --si-ink-3: #5E6B7E;
+  --si-ink-4: #94A0B2;
+  --si-ink-5: #BCC5D1;
+  --si-white: #FFFFFF;
+
+  --si-hover-bg: rgba(30, 70, 120, .055);
+  --si-select-bg: rgba(30, 70, 120, .095);
+
+  /* 衡青（主色 / 本机安全标识） */
+  --si-brand: #078A76;
+  --si-blue-press: #066F60;
+  --si-brand-2: #10A58C;
+  --si-blue-ink: #05695B;
+  --si-blue-tint: #E6F7F2;
+  --si-brand-line: #A6EAD9;
+  --si-focus: #10A58C;
+
+  /* 语义色 */
+  --si-danger: #E5484D;
+  --si-danger-soft: #FFEEEF;
+  --si-danger-ink: #B4232F;
+  --si-danger-line: #FFC9CC;
+  --si-warn: #F2A20C;
+  --si-warn-soft: #FFF5DD;
+  --si-warn-ink: #8F4F00;
+  --si-warn-line: #FBDB95;
+  --si-info: #1E95E0;
+  --si-info-soft: #E9F5FD;
+  --si-info-ink: #0B67A3;
+  --si-ok: #1FA05A;
+  --si-ok-soft: #E8F8EE;
+  --si-ok-ink: #137A43;
+
+  /* 三项工具识别色（PDF 内网蓝、CAD 本机青、发票票赭） */
+  --si-m-pdf: #1E95E0;
+  --si-m-pdf-soft: #E6F3FC;
+  --si-m-cad: #10A58C;
+  --si-m-cad-soft: #E3F7F1;
+  --si-m-inv: #9A5B3C;
+  --si-m-inv-soft: #F6ECE6;
+
+  /* 阴影、圆角与字号 */
+  --si-shadow-1: 0 1px 2px rgba(15, 23, 42, .04), 0 1px 3px rgba(15, 35, 60, .04);
+  --si-shadow-2: 0 12px 28px -12px rgba(15, 35, 60, .18), 0 3px 8px -3px rgba(15, 35, 60, .08);
+  --si-paper-shadow: 0 1px 3px rgba(15, 23, 42, .06), 0 16px 36px -14px rgba(15, 35, 60, .18);
+  --si-ring: 0 0 0 3px rgba(16, 165, 140, .22);
+  --si-btn-shadow: 0 1px 2px rgba(7, 138, 118, .25);
+
+  --si-radius-xs: 6px;
+  --si-radius-sm: 10px;
+  --si-radius-md: 14px;
+  --si-radius-lg: 18px;
+  --si-radius-pill: 999px;
+
+  --si-font-sans: "SI Sans", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+  --si-font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  --si-font-body: 400 14px/22px var(--si-font-sans);
+  --si-font-reading: 400 15px/26px var(--si-font-sans);
+  --si-font-aux: 400 13px/20px var(--si-font-sans);
+  --si-font-label: 500 12px/16px var(--si-font-sans);
+
+  /* 覆盖 Element Plus 品牌色为衡青 */
+  --el-color-primary: var(--si-brand);
+  --el-color-primary-light-3: var(--si-brand-2);
+  --el-color-primary-light-9: var(--si-blue-tint);
+  --el-color-primary-dark-2: var(--si-blue-press);
+  --el-border-color: var(--si-hair);
+  --el-border-radius-base: var(--si-radius-sm);
+  --el-font-family: var(--si-font-sans);
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  background: var(--si-bg-canvas);
+  color: var(--si-ink-2);
+  font: var(--si-font-body);
+  -webkit-font-smoothing: antialiased;
+  font-variant-numeric: tabular-nums;
+}
+
+#app {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.tb-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: var(--si-radius-sm);
+  border: 1px solid var(--si-hair-strong);
+  background: var(--si-surface-1);
+  color: var(--si-ink-1);
+  font: var(--si-font-body);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 180ms ease, border-color 180ms ease, transform 180ms ease;
+}
+.tb-btn:hover:not(:disabled) {
+  background: var(--si-surface-2);
+  border-color: var(--si-ink-4);
+}
+.tb-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--si-ring);
+}
+.tb-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+.tb-btn-primary {
+  background: var(--si-brand);
+  border-color: var(--si-brand);
+  color: var(--si-white);
+  box-shadow: var(--si-btn-shadow);
+}
+.tb-btn-primary:hover:not(:disabled) {
+  background: var(--si-blue-press);
+  border-color: var(--si-blue-press);
+}
+.tb-btn-danger {
+  color: var(--si-danger-ink);
+  border-color: var(--si-danger-line);
+  background: var(--si-danger-soft);
+}
+.tb-btn-danger:hover:not(:disabled) {
+  border-color: var(--si-danger);
+}
+.tb-btn-sm {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 13px;
+}
+
+.tb-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: var(--si-radius-pill);
+  font: var(--si-font-label);
+  white-space: nowrap;
+}
+.tb-pill-local {
+  background: var(--si-blue-tint);
+  color: var(--si-blue-ink);
+}
+.tb-pill-lan {
+  background: var(--si-info-soft);
+  color: var(--si-info-ink);
+}
+.tb-pill-warn {
+  background: var(--si-warn-soft);
+  color: var(--si-warn-ink);
+}
+.tb-pill-danger {
+  background: var(--si-danger-soft);
+  color: var(--si-danger-ink);
+}
+.tb-pill-ok {
+  background: var(--si-ok-soft);
+  color: var(--si-ok-ink);
+}

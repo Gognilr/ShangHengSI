@@ -30,6 +30,8 @@ const props = defineProps<{
   rows: readonly InvoiceRow[]
   visible: boolean
   hiddenFaces: ReadonlySet<string>
+  /** 匿名工具箱模式：所有偏好仅留存当前页面内存，不读写 localStorage。 */
+  ephemeralPrefs?: boolean
 }>()
 const locked = defineModel<boolean>('locked', { required: true })
 const emit = defineEmits<{ select: [face: InvoiceFace, selected: boolean]; remove: [face: InvoiceFace] }>()
@@ -204,14 +206,17 @@ interface PrintPrefs {
   strictPaper: boolean
 }
 function loadPrintPrefs(): PrintPrefs {
-  try {
-    const raw = localStorage.getItem(PRINT_PREFS_KEY)
-    if (raw) return { printerName: '', printMode: 'confirm', duplex: false, collate: true, compatFlat: false, strictPaper: false, ...JSON.parse(raw) }
-  } catch { /* ignore */ }
+  if (!props.ephemeralPrefs) {
+    try {
+      const raw = localStorage.getItem(PRINT_PREFS_KEY)
+      if (raw) return { printerName: '', printMode: 'confirm', duplex: false, collate: true, compatFlat: false, strictPaper: false, ...JSON.parse(raw) }
+    } catch { /* ignore */ }
+  }
   return { printerName: '', printMode: 'confirm', duplex: false, collate: true, compatFlat: false, strictPaper: false }
 }
 const printPrefs = reactive<PrintPrefs>(loadPrintPrefs())
 watch(printPrefs, val => {
+  if (props.ephemeralPrefs) return
   try { localStorage.setItem(PRINT_PREFS_KEY, JSON.stringify(val)) } catch { /* ignore */ }
 }, { deep: true })
 
@@ -239,10 +244,12 @@ async function refreshPrinters() {
 // 宽屏右侧常驻参数面板，窄屏自动用抽屉
 const isWide = ref(typeof window !== 'undefined' ? window.innerWidth >= 1280 : true)
 const paramsOpen = ref<boolean>((() => {
-  try {
-    const saved = localStorage.getItem(PARAMS_OPEN_KEY)
-    if (saved !== null) return saved === '1'
-  } catch { /* ignore */ }
+  if (!props.ephemeralPrefs) {
+    try {
+      const saved = localStorage.getItem(PARAMS_OPEN_KEY)
+      if (saved !== null) return saved === '1'
+    } catch { /* ignore */ }
+  }
   return true
 })())
 const paramsTab = ref<'layout' | 'print'>('layout')
@@ -254,6 +261,7 @@ onMounted(() => {
 })
 onUnmounted(() => window.removeEventListener('resize', onResize))
 watch(paramsOpen, val => {
+  if (props.ephemeralPrefs) return
   try { localStorage.setItem(PARAMS_OPEN_KEY, val ? '1' : '0') } catch { /* ignore */ }
 })
 
@@ -950,7 +958,7 @@ watch(active, async () => {
         </template>
       </el-dialog>
 
-      <InvoiceSummaryModal v-model="summaryOpen" :items="checkedSummaryItems"
+      <InvoiceSummaryModal v-model="summaryOpen" :items="checkedSummaryItems" :ephemeral-prefs="props.ephemeralPrefs"
         @edit-meta="updateMeta" @edit-copies="(t, n) => { t.copies = n }" />
     </template>
     <p v-else-if="engine.reading.value" role="status">正在本机读取票面</p>

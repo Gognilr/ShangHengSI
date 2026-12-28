@@ -275,7 +275,7 @@ export function useInvoicePrint() {
       const blob = await composePdf(sheets, signal, copies, opts.collate ?? true)
       signal.throwIfAborted()
       await printPdfInIframe(blob, signal)
-      return { success: true, message: '已调起打印对话框' }
+      return { success: true, message: '已打开打印窗口' }
     })
   }
 

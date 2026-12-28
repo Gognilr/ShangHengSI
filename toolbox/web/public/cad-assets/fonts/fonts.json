@@ -1,0 +1,140 @@
+﻿[
+    {
+        "file":  "arial.woff",
+        "name":  [
+                     "arial"
+                 ],
+        "type":  "mesh"
+    },
+    {
+        "file":  "gbcbig.shx",
+        "name":  [
+                     "gbcbig"
+                 ],
+        "type":  "shx",
+        "encoding":  "gbk"
+    },
+    {
+        "file":  "gbeitc.shx",
+        "name":  [
+                     "gbeitc"
+                 ],
+        "type":  "shx"
+    },
+    {
+        "file":  "gbenor.shx",
+        "name":  [
+                     "gbenor"
+                 ],
+        "type":  "shx"
+    },
+    {
+        "file":  "hztxt.shx",
+        "name":  [
+                     "hztxt"
+                 ],
+        "type":  "shx",
+        "encoding":  "gbk"
+    },
+    {
+        "file":  "isocp.shx",
+        "name":  [
+                     "isocp"
+                 ],
+        "type":  "shx"
+    },
+    {
+        "file":  "isoct.shx",
+        "name":  [
+                     "isoct"
+                 ],
+        "type":  "shx"
+    },
+    {
+        "file":  "romans.shx",
+        "name":  [
+                     "romans"
+                 ],
+        "type":  "shx"
+    },
+    {
+        "file":  "simfang.woff",
+        "name":  [
+                     "simfang",
+                     "FangSong",
+                     "FangSong_GB2312‌",
+                     "仿宋",
+                     "仿宋_GB2312",
+                     "华文仿宋"
+                 ],
+        "type":  "mesh",
+        "sliced":  {
+                       "version":  1,
+                       "id":  "a254ef98655e",
+                       "manifest":  "simfang/manifest.bin.gz",
+                       "slices":  "simfang/s{nn}.ttf.gz",
+                       "count":  67
+                   }
+    },
+    {
+        "file":  "simhei.woff",
+        "name":  [
+                     "simhei",
+                     "黑体"
+                 ],
+        "type":  "mesh",
+        "sliced":  {
+                       "version":  1,
+                       "id":  "6fd60f9d05a9",
+                       "manifest":  "simhei/manifest.bin.gz",
+                       "slices":  "simhei/s{nn}.ttf.gz",
+                       "count":  56
+                   }
+    },
+    {
+        "file":  "simkai.woff",
+        "name":  [
+                     "simkai",
+                     "楷体"
+                 ],
+        "type":  "mesh",
+        "sliced":  {
+                       "version":  1,
+                       "id":  "2fee35946111",
+                       "manifest":  "simkai/manifest.bin.gz",
+                       "slices":  "simkai/s{nn}.ttf.gz",
+                       "count":  32
+                   }
+    },
+    {
+        "file":  "simplex.shx",
+        "name":  [
+                     "simplex"
+                 ],
+        "type":  "shx"
+    },
+    {
+        "file":  "simsun.woff",
+        "name":  [
+                     "simsun",
+                     "宋体",
+                     "中易宋体",
+                     "微软宋体"
+                 ],
+        "type":  "mesh",
+        "sliced":  {
+                       "version":  1,
+                       "id":  "61c4c4c9a611",
+                       "manifest":  "simsun/manifest.bin.gz",
+                       "slices":  "simsun/s{nn}.ttf.gz",
+                       "count":  68
+                   }
+    },
+    {
+        "file":  "txt.shx",
+        "name":  [
+                     "txt"
+                 ],
+        "type":  "shx"
+    }
+]

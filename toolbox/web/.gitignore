@@ -1,0 +1,8 @@
+node_modules/
+dist/
+public/invoice-print/
+public/cad-assets/workers/
+public/cad-assets/fonts/*.woff
+public/cad-assets/fonts/*.shx
+public/cad-assets/templates/
+*.tsbuildinfo

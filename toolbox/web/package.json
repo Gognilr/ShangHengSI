@@ -1,0 +1,43 @@
+{
+  "name": "shangheng-toolbox-web",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "sync:assets": "node scripts/sync-assets.mjs",
+    "dev": "npm run sync:assets && vite",
+    "typecheck": "vue-tsc --noEmit",
+    "build": "npm run sync:assets && vue-tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@lucide/vue": "1.57.0",
+    "@mlightcad/cad-pdf-core": "1.9.0",
+    "@mlightcad/cad-pdf-plugin": "1.9.0",
+    "@mlightcad/cad-simple-viewer": "1.9.0",
+    "@mlightcad/data-model": "1.17.7",
+    "@mlightcad/libredwg-converter": "3.17.9",
+    "@mlightcad/mtext-parser": "1.5.8",
+    "@mlightcad/mtext-renderer": "0.15.0",
+    "@mlightcad/pdf-renderer": "1.9.0",
+    "@mlightcad/three-renderer": "1.9.0",
+    "@velipso/polybool": "1.1.1",
+    "element-plus": "2.14.7",
+    "lodash-es": "4.17.21",
+    "pdfjs-dist": "6.4.299",
+    "three": "0.186.1",
+    "vue": "3.5.44",
+    "vue-router": "5.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "@vitejs/plugin-vue": "6.0.10",
+    "@vue/test-utils": "2.4.6",
+    "jsdom": "26.1.0",
+    "typescript": "5.9.3",
+    "vite": "8.3.4",
+    "vitest": "3.2.4",
+    "vue-tsc": "3.3.13"
+  }
+}

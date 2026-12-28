@@ -31,31 +31,36 @@ const ALL_COLUMNS: SummaryColumn[] = [
 
 const STORAGE_KEY = 'si-invoice-summary-cols-v1'
 
-function loadCols(): string[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY)
-    if (raw) {
-      const parsed = JSON.parse(raw)
-      if (Array.isArray(parsed) && parsed.length) return parsed
-    }
-  } catch { /* ignore */ }
+function loadCols(ephemeral = false): string[] {
+  if (!ephemeral) {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY)
+      if (raw) {
+        const parsed = JSON.parse(raw)
+        if (Array.isArray(parsed) && parsed.length) return parsed
+      }
+    } catch { /* ignore */ }
+  }
   return ALL_COLUMNS.filter(c => c.defaultOn).map(c => c.key)
 }
 
 const visible = defineModel<boolean>({ required: true })
 const props = defineProps<{
   items: ReadonlyArray<{ ticket: Ticket; meta: TicketMeta }>
+  /** 匿名工具箱模式：显示列偏好仅留存页面内存，不读写 localStorage。 */
+  ephemeralPrefs?: boolean
 }>()
 const emit = defineEmits<{
   editMeta: [key: string, field: keyof TicketMeta, value: string]
   editCopies: [ticket: Ticket, copies: number]
 }>()
 
-const activeCols = ref<string[]>(loadCols())
+const activeCols = ref<string[]>(loadCols(props.ephemeralPrefs))
 const initialSnapshot = ref(new Map<string, Record<string, string>>())
 const exporting = ref(false)
 
 watch(activeCols, val => {
+  if (props.ephemeralPrefs) return
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(val)) } catch { /* ignore */ }
 }, { deep: true })
 
