@@ -18,7 +18,6 @@ from openpyxl.utils.cell import column_index_from_string
 from app.checks.amounts import _CURRENCY_TOKEN, _check_table, _scan_tables
 from app.checks.numbers import CENT, money, parse_number, parse_rate, rounded
 from app.redaction.detect import _CURRENCY, find_amounts
-from app.redaction.normalize import normalize_value
 from app.redaction.tables import table_cell
 
 MIN_ITEMS = 5
@@ -33,7 +32,6 @@ _QUOTE_HEADING = re.compile(r"投标函|投标书|(?:开标|投标)一览表|报
 _SERVICE_LABEL = re.compile(r"报价(?!单位|人|有效|咨询|要求|文件|表|单)|小写|评价费(?:用)?|服务费|合同价|项目费用|费用报价|总价|合计|￥|¥")
 _NOT_TOTAL = re.compile(r"最高限价|控制价|保证金|不含税|分项|单价|历史合同|业绩合同")
 _BARE_MONEY = re.compile(r"^[\s:：()（）]*(?:小写[\s:：()（）]*)?([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)(万?元|万)?[\s。；;()（）]*$")
-_NAME = re.compile(r"名称|品名|货物|设备|品目|项目|内容|规格|型号")
 _STRIP = re.compile(r"[\W_]+")
 _SUB_LIST = re.compile(r"(?:不)?含在(?:投标)?总价内|单独报价|(?:备品备件|备件|专用工具|工具)(?:价格)?清单")
 _MOTOR_SCOPE = re.compile(r"([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)\s*元\s*[（(](不?含电机)(?:价格|价)?[）)]")
@@ -356,14 +354,6 @@ def labelled_totals(nodes, *, grids=None):
             if not (id(n) in column_hits and (n.file_seq, table_cell(n.loc)[0]) in summarized)]
 
 
-def _name_col(table):
-    for row in range(max(1, table.header - 2), table.header + 1):
-        for col, node in sorted(table.rows.get(row, {}).items()):
-            if _NAME.search(node.text) and col not in table.columns.values():
-                return col
-    return None
-
-
 def separate_quote_scopes(nodes, totals):
     """只有明确标题或含电机说明能区分报价口径时，才不按重复总价处理；不猜测合计。"""
     def scope(text, extra=False):
@@ -509,7 +499,8 @@ def _detail_item(table, row, labels, cols):
     ):
         problems.append("计价类型或倍率不明")
     key = (code, names, specs, units, lots, tuple(sorted(currencies)), tuple(sorted(taxes)), tuple(str(v.normalize()) for v in rate_values if v is not None), types or ("单价",))
-    return _QuoteItem(key, name, parse_number(table.text(row, "price")) if price_count == 1 else None, parse_number(table.text(row, table.amount)),
+    return _QuoteItem(key, name, parse_number(table.text(row, "price")) if price_count == 1 else None,
+                      parse_number(table.text(row, table.amount)),
                       source, "；".join(problems))
 
 
