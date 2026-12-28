@@ -4155,7 +4155,26 @@ fn render_slot_numbers(
 }
 
 /// Render watermark text as a single PNG tile, optionally rotated.
-/// Returns (png_bytes, width_px, height_px) or None.
+/// 实际字体宽高和旋转图层均在分配前检查，不截断用户文字。
+fn watermark_bitmap_size(w: u32, h: u32, angle: f32) -> Result<(u32, u32), String> {
+    let fits = |w: u32, h: u32| w > 0 && h > 0 && w <= 16_384 && h <= 16_384
+        && u64::from(w) * u64::from(h) <= 16_000_000;
+    let exceeded = || "水印尺寸过大，请缩短水印或调小字号后重新输出（文字已保留）".to_string();
+    if !fits(w, h) || !angle.is_finite() || angle.abs() > 90.0 {
+        return Err(exceeded());
+    }
+    let (rw, rh) = if angle.abs() > 0.1 {
+        let rad = angle * std::f32::consts::PI / 180.0;
+        ((w as f32 * rad.cos().abs() + h as f32 * rad.sin().abs()).ceil() as u32,
+         (w as f32 * rad.sin().abs() + h as f32 * rad.cos().abs()).ceil() as u32)
+    } else { (w, h) };
+    if !fits(rw, rh) {
+        return Err(exceeded());
+    }
+    Ok((rw, rh))
+}
+
+/// Returns (png_bytes, width_px, height_px), or a user-visible error.
 fn render_watermark(
     font: &Option<ab_glyph::FontArc>,
     watermark_text: &str,
@@ -4163,13 +4182,15 @@ fn render_watermark(
     opacity: f32,
     font_size_mm: f32,
     angle_deg: f32,
-) -> Option<(Vec<u8>, u32, u32)> {
+) -> Result<(Vec<u8>, u32, u32), String> {
     // 水印是用户填写的正文，不记录到日志。
-    if watermark_text.is_empty() || font.is_none() {
-        return None;
+    if watermark_text.is_empty() || watermark_text.len() > 1024
+        || !font_size_mm.is_finite() || !(5.0..=50.0).contains(&font_size_mm)
+        || !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+        return Err("水印文字或参数超限，请核对文字、字号和透明度（文字已保留）".to_string());
     }
 
-    let font = font.as_ref().unwrap();
+    let font = font.as_ref().ok_or_else(|| "系统缺少可用中文水印字体，无法完成水印输出".to_string())?;
 
     let (r, g, b) = parse_hex_color(color).unwrap_or((0.5, 0.5, 0.5));
 
@@ -4179,6 +4200,9 @@ fn render_watermark(
 
     // 兼容旧配置的 CRLF/CR，保留中间和首尾空行；每一行独立居中。
     let normalized = watermark_text.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.chars().count() > 256 || normalized.split('\n').count() > 12 {
+        return Err("水印文字过长，请缩短后重新输出（文字已保留）".to_string());
+    }
     let lines: Vec<(&str, f32)> = normalized.split('\n').map(|line| {
         let width = line.chars().map(|c| scaled_font.h_advance(font.glyph_id(c))).sum::<f32>();
         (line, width)
@@ -4189,6 +4213,7 @@ fn render_watermark(
     let first_line_height = (font_size * 1.5).ceil();
     let tile_w = (text_width * 1.2).ceil().max(1.0) as u32;
     let tile_h = (first_line_height + (lines.len() - 1) as f32 * line_height).ceil().max(1.0) as u32;
+    let (rotated_w, rotated_h) = watermark_bitmap_size(tile_w, tile_h, angle_deg)?;
     let mut img = image::RgbaImage::new(tile_w, tile_h);
 
     let text_color = [
@@ -4234,8 +4259,8 @@ fn render_watermark(
         let sin_a = angle_rad.sin();
         let cx = tile_w as f32 / 2.0;
         let cy = tile_h as f32 / 2.0;
-        let new_w = ((tile_w as f32 * cos_a.abs()) + (tile_h as f32 * sin_a.abs())).ceil() as u32;
-        let new_h = ((tile_w as f32 * sin_a.abs()) + (tile_h as f32 * cos_a.abs())).ceil() as u32;
+        let new_w = rotated_w;
+        let new_h = rotated_h;
         let mut rotated = image::RgbaImage::new(new_w, new_h);
         for y in 0..tile_h {
             for x in 0..tile_w {
@@ -4265,10 +4290,40 @@ fn render_watermark(
     let final_h = rotated.height();
 
     let mut png_buf = Vec::new();
-    if rotated.write_to(&mut std::io::Cursor::new(&mut png_buf), image::ImageFormat::Png).is_ok() {
-        Some((png_buf, final_w, final_h))
-    } else {
-        None
+    rotated.write_to(&mut std::io::Cursor::new(&mut png_buf), image::ImageFormat::Png)
+        .map_err(|_| "水印图像编码失败，无法完成输出".to_string())?;
+    Ok((png_buf, final_w, final_h))
+}
+
+#[cfg(test)]
+mod watermark_tests {
+    use super::*;
+
+    #[test]
+    fn watermark_checks_source_and_rotated_bounds_without_allocation() {
+        assert_eq!(watermark_bitmap_size(100, 50, 0.0).unwrap(), (100, 50));
+        assert_eq!(watermark_bitmap_size(100, 50, -30.0).unwrap(), (112, 94));
+        assert!(watermark_bitmap_size(16_385, 1, 0.0).is_err());
+        // 原图预算内，45° 后超过预算：只核数字，不建立大图。
+        assert!(watermark_bitmap_size(6_000, 100, 45.0).is_err());
+        assert!(render_watermark(&None, "已打印", "#123456", 0.2, 15.0, -30.0).is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn watermark_cjk_two_lines_and_rotation_keep_alpha() {
+        let font = Some(load_system_font().expect("实机验收需具有 simhei.ttf"));
+        let text = "样张 < 8 &amp; \"甲\"-乙 >\n第二行";
+        // 小样、正常字号下真实栅格化；缩小位图，不做极限负载。
+        let (png, w, h) = render_watermark(&font, text, "#123456", 0.2, 5.0, 0.0).unwrap();
+        let (single, _, sh) = render_watermark(&font, "已打印", "#123456", 0.2, 5.0, 0.0).unwrap();
+        assert!(!single.is_empty());
+        assert!(h > sh);
+        let image = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert!(image.pixels().any(|p| p[3] > 0));
+        assert!(image.pixels().all(|p| p[3] <= 51));
+        let (_, rw, rh) = render_watermark(&font, text, "#123456", 0.2, 5.0, -30.0).unwrap();
+        assert_eq!((rw, rh), watermark_bitmap_size(w, h, -30.0).unwrap());
     }
 }
 
@@ -4789,6 +4844,10 @@ fn generate_pdf_from_layout_inner(
     match generate_pdf_passthrough(request, output_path, on_progress, &sources) {
         Ok(()) => return Ok(font_warning),
         Err(e) => {
+            // printpdf 回退不保证水印。明确启用非空水印时，保留原错误，不输出无水印文件。
+            if request.settings.watermark && request.settings.watermark_text.as_ref().map_or(false, |s| !s.is_empty()) {
+                return Err(e);
+            }
             log::warn!("lopdf直通失败，回退printpdf渲染管道: {}", e);
             // Continue with printpdf pipeline below
         }
@@ -6550,7 +6609,8 @@ fn generate_pdf_passthrough(
                 let wm_opacity = request.settings.watermark_opacity;
                 let wm_size = request.settings.watermark_size;
                 let wm_angle = request.settings.watermark_angle;
-                if let Some((png_bytes, _w, _h)) = render_watermark(&text_font, &wm_text, &wm_color, wm_opacity, wm_size, wm_angle) {
+                {
+                    let (png_bytes, _w, _h) = render_watermark(&text_font, &wm_text, &wm_color, wm_opacity, wm_size, wm_angle)?;
                     match image::load_from_memory(&png_bytes) {
                         Ok(rgba_img) => {
                             let rgba_img = rgba_img.to_rgba8();
@@ -6650,19 +6710,17 @@ fn generate_pdf_passthrough(
                                 wm_ops.push(Operation { operator: "Q".into(), operands: vec![] });
 
                                 let wm_content = lopdf::content::Content { operations: wm_ops };
-                                if let Ok(wm_bytes) = wm_content.encode() {
-                                    if !content_bytes.is_empty() {
-                                        content_bytes.push(b'\n');
-                                    }
-                                    content_bytes.extend_from_slice(&wm_bytes);
-                                    xobj_names.push((name.into_bytes(), wm_xobj_id));
+                                let wm_bytes = wm_content.encode()
+                                    .map_err(|_| "水印版面编码失败，无法完成输出".to_string())?;
+                                if !content_bytes.is_empty() {
+                                    content_bytes.push(b'\n');
                                 }
+                                content_bytes.extend_from_slice(&wm_bytes);
+                                xobj_names.push((name.into_bytes(), wm_xobj_id));
                             }
                             log::info!("lopdf hybrid: page {} watermark added", page_idx);
                         }
-                        Err(e) => {
-                            log::warn!("lopdf hybrid: page {} watermark decode failed: {}", page_idx, e);
-                        }
+                        Err(_) => return Err("水印图像解码失败，无法完成输出".to_string()),
                     }
                 }
             }
