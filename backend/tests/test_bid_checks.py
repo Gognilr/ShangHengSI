@@ -785,6 +785,22 @@ def test_prd_d01_cross_file_threshold_conflict_is_not_inferred_from_file_order(o
     performance_b = entry("p2", "f2", "类似业绩至少3份，单项合同金额不低于人民币50万元。", "performance", {"performance_count": 3, "performance_amount": "500000.00"})
     assert conflicts(performance_a, performance_b) == {"p1", "p2"}
 
+    # 新增来源的纯合并计划：保留人工停用/填写的旧行，不让旧选择覆盖源自新文件的要求。
+    def existing(rid, *, enabled=True, param_enc=None, method="local", text="交货期不得超过30日历天。"):
+        return SimpleNamespace(id=rid, enabled=enabled, param_enc=param_enc, method=method, source="marked",
+                               group="substantive", text_enc=crypto.encrypt_text(text),
+                               locs=[{"file_id": "old", "loc": rid, "start": 0, "end": 20}])
+    new_hit = R.Hit("substantive", "交货期不得超过30日历天。", [{"file_id": "new", "loc": "N1", "start": 0, "end": 20}], True, False)
+    untouched = existing("old1")
+    updates, inserts = R.plan_added_rules([untouched], [new_hit], "local_only")
+    assert updates == {"old1": new_hit.locs} and not inserts and untouched.locs[0]["file_id"] == "old"
+    for changed in (existing("old1", enabled=False), existing("old1", param_enc=b"edited"),
+                    existing("old1", method="manual"), existing("old1", text="交货期不得超过25日历天。")):
+        updates, inserts = R.plan_added_rules([changed], [new_hit], "local_only")
+        assert not updates and len(inserts) == 1 and inserts[0].locs == new_hit.locs and changed.locs[0]["file_id"] == "old"
+    same_source = R.Hit(new_hit.group, new_hit.text, untouched.locs, True, False)
+    assert R.plan_added_rules([untouched], [same_source], "local_only") == ({}, [])
+
     c, h, _ = owner
     base = ROOT + "/" + c.post(ROOT, headers=h, json=BODY).json()["id"]
     # 无标题补遗，不能仅根据它在上传顺序中居后即断言优先。

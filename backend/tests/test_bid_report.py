@@ -307,8 +307,34 @@ def test_history_type_filter_and_search(owner, db_sessionmaker):
     c.post("/api/v1/assistant/sessions", headers=h, json={"purpose": "chat"})
     rows = c.get("/api/v1/assistant/sessions/history").json()["items"]
     bid = next(i for i in rows if i["id"] == tid)
-    assert bid["kind"] == "bid" and bid["stage"] == "checked" and bid["high_count"] == 1 and bid["pending_count"] == 0
+    assert bid["kind"] == "bid" and bid["stage"] == "checked" and bid["high_count"] == 1
     assert bid["file_count"] == 10 and not bid["reviewing"]
+    # 历史待核不是原始问题行数或旧版恒为零：与当前项目的唯一处置键及同范围 Word 一致。
+    def review_keys(result):
+        conclusion = result["conclusion"]
+        rows = {r["id"]: r for r in conclusion["findings"]}
+        for action in conclusion["project_summary"]["manual_actions"]:
+            rows.setdefault(action["key"], action)
+        return {key for key, row in rows.items() if row["review_state"] == "pending"}
+
+    check = c.get(base + "/check", headers=h).json()
+    pending = review_keys(check)
+    assert pending and bid["pending_count"] == len(pending) == check["conclusion"]["project_summary"]["review_progress"]["pending"]
+    report = _front_text(c.get(base + "/report", headers=h, params={"scope": "full"}).content)
+    assert f"本报告范围：待核实 {len(pending)} 项" in report
+    # 实际处置接口逐条标记同批事项，保留严重事实而不是抹掉问题；待核归零才显示零。
+    keys = sorted(pending)
+    for j, key in enumerate(keys):
+        status = "clarify" if j == 0 else "confirmed"
+        response = c.put(base + "/marks", headers=h, json={"key": key, "status": status})
+        assert response.status_code == 200, (key, response.status_code)
+        assert len(review_keys(response.json())) == len(keys) - j - 1
+    check = c.get(base + "/check", headers=h).json()
+    assert not review_keys(check)
+    after = next(i for i in c.get("/api/v1/assistant/sessions/history").json()["items"] if i["id"] == tid)
+    assert after["high_count"] == 1 and after["pending_count"] == 0
+    report = _front_text(c.get(base + "/report", headers=h, params={"scope": "full"}).content)
+    assert f"本报告范围：待核实 0 项，已确认 {len(keys) - 1} 项，已排除 0 项，需澄清 1 项" in report
     only = c.get("/api/v1/assistant/sessions/history", params={"type": "bid"}).json()
     assert [i["id"] for i in only["items"]] == [tid]
     assert all(i["kind"] != "bid" for i in c.get("/api/v1/assistant/sessions/history", params={"type": "review"}).json()["items"])
