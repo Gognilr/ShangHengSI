@@ -3,8 +3,13 @@ import { desktopPlatform, isDesktopRuntime } from './desktop'
 import { webPlatform } from './web'
 
 export type {
+  AssistActiveSessionSummary,
+  AssistConfirmInviteParams,
+  AssistConfirmInviteResult,
   DesktopAppInfo,
+  DesktopAssistStatus,
   InvoiceWatchState,
+  PlatformAssist,
   PlatformInvoiceFolder,
   DesktopNotifyPayload,
   DesktopSaveResult,

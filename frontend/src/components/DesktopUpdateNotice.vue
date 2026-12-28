@@ -9,6 +9,7 @@ import { platform, type DesktopUpdateCheckResult } from '@/platform'
 const props = defineProps<{ collapsed: boolean }>()
 
 const info = ref<DesktopUpdateCheckResult | null>(null)
+const updatesDisabled = ref(false)
 const dismissedVersion = ref('')
 const dialogOpen = ref(false)
 const checking = ref(false)
@@ -25,6 +26,7 @@ const hasNewVersion = computed(() => {
 const canAutoInstall = computed(() => info.value?.status === 'available')
 const showPill = computed(() =>
   platform.isDesktop
+  && !updatesDisabled.value
   && hasNewVersion.value
   && info.value?.latestVersion !== dismissedVersion.value,
 )
@@ -62,7 +64,7 @@ function applyResult(res: DesktopUpdateCheckResult, openIfManual: boolean) {
 }
 
 async function checkUpdate(manual = false) {
-  if (!platform.isDesktop || checking.value || installing.value) return
+  if (!platform.isDesktop || updatesDisabled.value || checking.value || installing.value) return
   checking.value = true
   if (manual) {
     installError.value = ''
@@ -105,8 +107,13 @@ defineExpose({
   versionLabel,
 })
 
-onMounted(() => {
+onMounted(async () => {
   if (!platform.isDesktop) return
+  const appInfo = await platform.app.getAppInfo()
+  if (appInfo?.updatesDisabled) {
+    updatesDisabled.value = true
+    return
+  }
   stopAvailable = platform.updater.onAvailable(res => applyResult(res, false))
   stopRequested = platform.updater.onCheckRequested(() => void checkUpdate(true))
   void checkUpdate(false)
@@ -121,7 +128,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <template v-if="platform.isDesktop">
+  <template v-if="platform.isDesktop && !updatesDisabled">
     <div v-if="showPill && !props.collapsed" class="update-pill" role="status">
       <button type="button" class="pill-main" @click="openDialog">
         <ArrowUpCircle :size="16" :stroke-width="1.9" aria-hidden="true" />

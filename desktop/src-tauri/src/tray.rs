@@ -44,7 +44,7 @@ pub fn update_tray_status(app: &AppHandle, status: &TrayStatus) {
 
 struct MenuState {
     logout: MenuItem<Wry>,
-    update: MenuItem<Wry>,
+    update: Option<MenuItem<Wry>>,
 }
 
 pub(crate) fn set_logged_in(app: &AppHandle, logged_in: bool) {
@@ -60,7 +60,9 @@ fn tooltip_for_configuration(configured: bool) -> &'static str {
 }
 
 pub(crate) fn set_server_configured(app: &AppHandle, configured: bool) {
-    let _ = app.state::<MenuState>().update.set_enabled(configured);
+    if let Some(ref update) = app.state::<MenuState>().update {
+        let _ = update.set_enabled(configured);
+    }
     set_logged_in(app, false);
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let _ = tray.set_tooltip(Some(tooltip_for_configuration(configured)));
@@ -113,10 +115,14 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     )
     .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
     let configured = app.state::<crate::AppState>().effective.read().is_ok_and(|cfg| cfg.is_some());
-    let check_update = MenuItem::with_id(
-        app, MENU_CHECK_UPDATE, "检查更新", configured, None::<&str>,
-    )
-    .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
+    let check_update = if cfg!(feature = "enterprise-install") {
+        None
+    } else {
+        Some(
+            MenuItem::with_id(app, MENU_CHECK_UPDATE, "检查更新", configured, None::<&str>)
+                .map_err(|e| format!("创建托盘菜单失败: {e}"))?,
+        )
+    };
 
     let sep1 = PredefinedMenuItem::separator(app).map_err(|e| format!("创建分隔线失败: {e}"))?;
 
@@ -141,19 +147,34 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     let quit = MenuItem::with_id(app, MENU_QUIT, "完全退出商衡SI", true, None::<&str>)
         .map_err(|e| format!("创建托盘菜单失败: {e}"))?;
 
-    let menu = Menu::with_items(
-        app,
-        &[
-            &show,
-            &sep1,
-            &settings,
-            &check_update,
-            &autostart_item,
-            &sep2,
-            &logout,
-            &quit,
-        ],
-    )
+    let menu = if let Some(ref update_item) = check_update {
+        Menu::with_items(
+            app,
+            &[
+                &show,
+                &sep1,
+                &settings,
+                update_item,
+                &autostart_item,
+                &sep2,
+                &logout,
+                &quit,
+            ],
+        )
+    } else {
+        Menu::with_items(
+            app,
+            &[
+                &show,
+                &sep1,
+                &settings,
+                &autostart_item,
+                &sep2,
+                &logout,
+                &quit,
+            ],
+        )
+    }
     .map_err(|e| format!("组装托盘菜单失败: {e}"))?;
 
     app.manage(MenuState { logout, update: check_update });

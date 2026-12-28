@@ -15,6 +15,14 @@ import {
   type AuditRow,
   type UserRow,
 } from '@/api/admin'
+import {
+  ASSIST_MODE_LABELS,
+  ASSIST_REASON_LABELS,
+  ASSIST_SESSION_STATUS_LABELS,
+  assistApi,
+  assistEndReasonLabel,
+  type AssistSession,
+} from '@/api/assist'
 import { ApiError } from '@/api/http'
 import { useAuthStore } from '@/stores/auth'
 import EmptyState from '@/components/EmptyState.vue'
@@ -292,6 +300,29 @@ function searchAudit() {
   void loadAudit()
 }
 
+// ---- ⑥ 远程协助记录（复用 sys.audit 权限，仅展示会话元数据） ----
+const assistRows = ref<AssistSession[]>([])
+const assistTotal = ref(0)
+const assistPage = ref(1)
+const assistLoading = ref(false)
+const assistLoaded = ref(false)
+const assistError = ref('')
+
+async function loadAssistAudit() {
+  assistLoading.value = true
+  assistError.value = ''
+  try {
+    const res = await assistApi.listAudit({ page: assistPage.value, page_size: 20 })
+    assistRows.value = res.items
+    assistTotal.value = res.total
+  } catch (e) {
+    assistError.value = `加载失败：${errText(e, '请刷新页面')}`
+  } finally {
+    assistLoading.value = false
+    assistLoaded.value = true
+  }
+}
+
 // ---- 主图（二版 6.28）：存储构成分段条、未来 30 天到期时间轴、备份状态一行 ----
 const forecast = ref<RetentionForecast | null>(null)
 async function loadForecast() { try { forecast.value = await adminDataApi.retentionForecast() } catch { forecast.value = null } }
@@ -325,6 +356,7 @@ onMounted(async () => {
   if (canAudit.value) {
     void loadLogs()
     void loadAudit()
+    void loadAssistAudit()
   }
   if (!canAudit.value || !auth.can('sys.accounts')) return
   try {
@@ -525,6 +557,59 @@ onBeforeUnmount(stopPolling)
       </el-table>
       <el-pagination v-if="auditTotal > 20" v-model:current-page="auditPage" class="pager" :page-size="20" :total="auditTotal" layout="total, prev, pager, next" @current-change="loadAudit" />
     </SettingSection>
+
+      <SettingSection v-if="canAudit" title="远程协助记录" description="按会话记录局域网远程协助的发起人、受助终端、权限变更与结束原因，不含画面、键鼠输入或协商原文。" stacked>
+        <SiNotice v-if="assistError" type="error" :closable="false" :title="assistError" />
+        <TableSkeleton v-if="!assistLoaded" :columns="['155px', '130px', '150px', '120px', '110px', '1fr']" />
+        <el-table v-else v-loading="assistLoading" :data="assistRows" size="small" :max-height="tableMax">
+          <template #empty><EmptyState compact title="暂无远程协助记录" description="仅在管理员通过 Windows 桌面客户端发起局域网远程协助后产生记录。" /></template>
+          <el-table-column label="发起时间" width="155" class-name="num">
+            <template #default="{ row }">{{ formatDateTime(row.created_at) }}</template>
+          </el-table-column>
+          <el-table-column label="管理员 / 终端" min-width="150">
+            <template #default="{ row }">
+              <div>{{ row.admin_display_name || row.admin_username || '—' }}</div>
+              <div class="hint">{{ row.admin_device_name }}<template v-if="row.admin_ip"> · {{ row.admin_ip }}</template></div>
+            </template>
+          </el-table-column>
+          <el-table-column label="受助人员 / 终端" min-width="150">
+            <template #default="{ row }">
+              <div>{{ row.target_display_name || row.target_username || '—' }}</div>
+              <div class="hint">{{ row.target_device_name }}<template v-if="row.target_ip"> · {{ row.target_ip }}</template></div>
+            </template>
+          </el-table-column>
+          <el-table-column label="原因" width="120">
+            <template #default="{ row }">{{ ASSIST_REASON_LABELS[row.reason_category] ?? row.reason_category }}</template>
+          </el-table-column>
+          <el-table-column label="申请 / 批准权限" width="145">
+            <template #default="{ row }">
+              {{ ASSIST_MODE_LABELS[row.requested_mode] ?? row.requested_mode }} / {{ row.granted_mode ? (ASSIST_MODE_LABELS[row.granted_mode] ?? row.granted_mode) : '未批准' }}
+            </template>
+          </el-table-column>
+          <el-table-column label="状态" width="88">
+            <template #default="{ row }">
+              <SiBadge :tone="row.status === 'active' ? 'success' : row.status === 'ended' ? 'neutral' : 'info'">
+                {{ ASSIST_SESSION_STATUS_LABELS[row.status] ?? row.status }}
+              </SiBadge>
+            </template>
+          </el-table-column>
+          <el-table-column label="结束时间 / 原因" min-width="180">
+            <template #default="{ row }">
+              <div v-if="row.ended_at" class="num">{{ formatDateTime(row.ended_at) }}</div>
+              <div class="hint">{{ assistEndReasonLabel(row.end_reason) }}</div>
+            </template>
+          </el-table-column>
+        </el-table>
+        <el-pagination
+          v-if="assistTotal > 20"
+          v-model:current-page="assistPage"
+          class="pager"
+          :page-size="20"
+          :total="assistTotal"
+          layout="total, prev, pager, next"
+          @current-change="loadAssistAudit"
+        />
+      </SettingSection>
     </div>
     <el-drawer v-model="auditDrawer" title="审计日志详情" size="min(560px, 100vw)" @closed="selectedAudit = null">
       <template v-if="selectedAudit">

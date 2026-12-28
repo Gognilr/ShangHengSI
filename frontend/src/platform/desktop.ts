@@ -1,6 +1,9 @@
 import type {
+  AssistConfirmInviteParams,
+  AssistConfirmInviteResult,
   BoundOriginal, StorageMode,
   BusyGuardKind,
+  DesktopAssistStatus,
   InvoiceWatchState,
   DesktopAppInfo,
   DesktopNotifyPayload,
@@ -141,6 +144,36 @@ export const desktopPlatform: PlatformAdapter = {
     status: ownerId => invokeDesktop<InvoiceWatchState>('desktop_invoice_status', { ownerId }),
     bind: (ownerId, recursive) => invokeDesktop<InvoiceWatchState>('desktop_invoice_bind', { ownerId, recursive }),
     pause: (ownerId, paused) => invokeDesktop<InvoiceWatchState>('desktop_invoice_pause', { ownerId, paused }),
+  },
+  assist: {
+    async getStatus(): Promise<DesktopAssistStatus> {
+      try {
+        return await invokeDesktop<DesktopAssistStatus>('desktop_assist_status')
+      } catch {
+        return {
+          supported: false,
+          componentReady: false,
+          unavailableReason: '当前桌面端暂未启用远程协助能力',
+        }
+      }
+    },
+    async confirmInvite(params: AssistConfirmInviteParams): Promise<AssistConfirmInviteResult> {
+      return await invokeDesktop<AssistConfirmInviteResult>('desktop_assist_confirm_invite', {
+        targetDeviceSessionId: params.targetDeviceSessionId,
+        requestedMode: params.requestedMode,
+        reasonCategory: params.reasonCategory,
+      })
+    },
+    async endSession(sessionId: string, reason?: string): Promise<void> {
+      await invokeDesktop<void>('desktop_assist_end_session', { sessionId, reason })
+    },
+    onStateChanged(handler: (status: DesktopAssistStatus) => void) {
+      return listenEvent('desktop:assist-state', (payload: unknown) => {
+        if (payload && typeof payload === 'object' && 'supported' in payload) {
+          handler(payload as DesktopAssistStatus)
+        }
+      })
+    },
   },
   deviceSession: {
     async bindAfterLogin(bindCode: string, keepLogin: boolean) {

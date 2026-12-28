@@ -1,4 +1,4 @@
-# Enterprise manual installer only. The receipt and staging directory stay private.
+﻿# Enterprise manual installer only. The receipt and staging directory stay private.
 [CmdletBinding()]
 param(
   [Parameter(Mandatory)][string]$ServerUrl,
@@ -6,6 +6,11 @@ param(
   [Parameter(Mandatory)][string]$TauriCli,
   [Parameter(Mandatory)][string]$OutDir,
   [string]$SiteCaPath,
+  [string]$AssistSignalingUrl,
+  [string[]]$AssistAllowedCidrs = @('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'),
+  [string]$AssistRuntimeDir,
+  [string]$WebView2InstallerPath,
+  [switch]$RequireAssistBuilt,
   [string]$SevenZip = "$env:ProgramFiles\7-Zip\7z.exe"
 )
 $ErrorActionPreference = 'Stop'
@@ -63,7 +68,87 @@ function Probe([string]$file, [string]$expected, [int]$code) {
     if ($child.ExitCode -ne $code) { throw 'Packaged application did not prove its default and override precedence' }
   } finally { $child.Dispose() }
 }
+
 $null = New-Item -ItemType Directory -Path $out
+
+# 装配并校验 SI-02B 远程协助离线组件与运行时配置（在仓库外私有暂存目录生成，不污染工作区）
+$assistDir = Join-Path $desktop 'assist'
+$assistManifestPath = Join-Path $assistDir 'manifest.json'
+$assistManifest = Get-Content -Raw -Encoding UTF8 -LiteralPath $assistManifestPath | ConvertFrom-Json
+$assistStage = Join-Path $out 'assist-stage'
+$null = New-Item -ItemType Directory -Path $assistStage
+Copy-Item -LiteralPath $assistManifestPath -Destination (Join-Path $assistStage 'manifest.json')
+
+$assistConfigPath = Join-Path $assistStage 'assist-runtime-config.json'
+$assistTpl = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $assistDir 'config.template.json') | ConvertFrom-Json
+if ($AssistSignalingUrl) {
+  if ($AssistSignalingUrl -notmatch '^wss://[^/\\?#@\s]+(/[^\s]*)?$') {
+    throw 'AssistSignalingUrl must be a fixed intranet wss:// URL'
+  }
+  $assistTpl.signaling.wss_url = $AssistSignalingUrl.Trim()
+}
+$assistTpl.network.allowed_cidrs = @($AssistAllowedCidrs)
+$assistTpl.network.ice_servers = @()
+if ($ca) {
+  Copy-Item -LiteralPath $ca -Destination (Join-Path $assistStage 'enterprise-ca.crt')
+  $assistTpl.signaling.trusted_ca_pem_path = 'resources/assist/enterprise-ca.crt'
+}
+$assistTpl | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 -LiteralPath $assistConfigPath
+
+$assistStatus = [string]$assistManifest.build_status
+$assistArtifacts = @{}
+$runtimeSource = if ($AssistRuntimeDir) { (Get-Item -LiteralPath $AssistRuntimeDir -ErrorAction Stop).FullName } else { Join-Path $assistDir 'runtime' }
+if ($assistStatus -eq 'ready') {
+  foreach ($art in $assistManifest.artifacts) {
+    $srcFile = Join-Path $runtimeSource $art.path
+    if (!(Test-Path -LiteralPath $srcFile)) {
+      throw "Missing required assist runtime artifact: $srcFile"
+    }
+    $actualSha = Digest $srcFile
+    if (!$art.sha256 -or $actualSha -ne $art.sha256.ToLowerInvariant()) {
+      throw "Assist artifact SHA-256 mismatch for $($art.path)"
+    }
+    Copy-Item -LiteralPath $srcFile -Destination (Join-Path $assistStage $art.path)
+    $assistArtifacts[$art.path] = $actualSha
+  }
+} elseif ($RequireAssistBuilt) {
+  throw "Assist component is not built (build_status=$assistStatus). Complete offline build first or omit -RequireAssistBuilt."
+}
+
+$extraTauriConfig = Join-Path $out 'tauri-assist-override.json'
+$bundleResources = [ordered]@{
+  'tools/pdfium.dll' = 'tools/pdfium.dll'
+  'tools/PDFium-LICENSE.txt' = 'tools/PDFium-LICENSE.txt'
+  'tools/PDFium-VERSION.txt' = 'tools/PDFium-VERSION.txt'
+  (Join-Path $assistStage 'manifest.json') = 'resources/assist/manifest.json'
+  $assistConfigPath = 'resources/assist/assist-runtime-config.json'
+}
+if ($ca) {
+  $bundleResources[(Join-Path $assistStage 'enterprise-ca.crt')] = 'resources/assist/enterprise-ca.crt'
+}
+foreach ($rel in $assistArtifacts.Keys) {
+  $bundleResources[(Join-Path $assistStage $rel)] = "resources/assist/$rel"
+}
+$webview2Sha = $null
+$windowsBundleOverride = [ordered]@{}
+if ($WebView2InstallerPath) {
+  $wv2 = (Get-Item -LiteralPath $WebView2InstallerPath -ErrorAction Stop).FullName
+  $webview2Sha = Digest $wv2
+  $windowsBundleOverride['webviewInstallMode'] = [ordered]@{
+    type = 'offlineInstaller'
+    path = $wv2
+  }
+}
+$overrideObj = [ordered]@{
+  bundle = [ordered]@{
+    resources = $bundleResources
+  }
+}
+if ($windowsBundleOverride.Count -gt 0) {
+  $overrideObj.bundle['windows'] = $windowsBundleOverride
+}
+$overrideObj | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 -LiteralPath $extraTauriConfig
+
 $old = @{}
 foreach ($name in 'CARGO_TARGET_DIR','SHANGHENG_DEFAULT_SERVER_URL','SHANGHENG_SITE_CA_PATH','SHANGHENG_UPDATER_PUBKEY_PATH','SHANGHENG_VERIFY_ORIGIN') {
   $old[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
@@ -77,7 +162,7 @@ try {
   $target = 'x86_64-pc-windows-msvc'
   & cargo test --locked --manifest-path src-tauri/Cargo.toml --features enterprise-install --target $target --lib
   if ($LASTEXITCODE -ne 0) { throw 'Desktop unit tests failed' }
-  & $cli build --ci --bundles nsis --features enterprise-install --target $target '--' '--locked'
+  & $cli build --ci --bundles nsis --features enterprise-install --target $target --config $extraTauriConfig '--' '--locked'
   if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed' }
   $release = "$env:CARGO_TARGET_DIR\$target\release"
   $setup = @(Get-ChildItem -LiteralPath "$release\bundle\nsis" -Filter '*setup.exe' -File)
@@ -102,9 +187,14 @@ try {
   [ordered]@{
     version=$version; commit=$commit; origin=$origin; installer=$name
     installer_sha256=$digest; application_sha256=$payload; updater_public_key_sha256=(Digest $key)
+    updates_disabled=$true
+    assist_component_status=$assistStatus
+    assist_manifest_sha256=(Digest $assistManifestPath)
+    assist_artifacts=$assistArtifacts
+    webview2_offline_sha256=$webview2Sha
     blank_profile_and_override='passed'; native_first_login='pending'; channel='manual'
-  } | ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath "$out\private-receipt.json"
-  Write-Host 'Packaged EXE probe passed. Native clean-account launch is still required.'
+  } | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 -LiteralPath "$out\private-receipt.json"
+  Write-Host "Packaged EXE probe passed (assist_component_status=$assistStatus, updates_disabled=true). Native clean-account launch is still required."
 } finally {
   Pop-Location
   foreach ($name in $old.Keys) { [Environment]::SetEnvironmentVariable($name, $old[$name], 'Process') }

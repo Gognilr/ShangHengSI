@@ -255,9 +255,12 @@ export const AUDIT_ACTION: Dict = {
   law_update: '修改法规信息',
   template_create: '创建公司范本', template_update: '修改公司范本',
   template_delete: '删除公司范本', template_clause_update: '修改范本条款',
+  assist_invite: '发起远程协助', assist_cancel: '撤回协助邀请', assist_reject: '拒绝远程协助',
+  assist_accept: '同意远程协助', assist_connect: '建立协助连接', assist_downgrade: '收回协助控制权',
+  assist_end: '结束远程协助',
 }
 export const auditActionLabel = pick(AUDIT_ACTION)
-export const AUDIT_TARGET: Dict = { user: '账号', task: '任务', run: '审核轮次', finding: '问题', setting: '设置', term: '敏感词', backup: '备份', company_requirement: '审核要求', law_import: '法规更新', law: '法规', template: '公司范本', kb_doc: '知识库文档' }
+export const AUDIT_TARGET: Dict = { user: '账号', task: '任务', run: '审核轮次', finding: '问题', setting: '设置', term: '敏感词', backup: '备份', company_requirement: '审核要求', law_import: '法规更新', law: '法规', template: '公司范本', kb_doc: '知识库文档', assist_session: '远程协助会话' }
 export const auditTargetLabel = pick(AUDIT_TARGET)
 /** 对照视图与手动补充共用的类别色组。 */
 export const REDACTION_KIND: Record<string, string> = {

@@ -196,6 +196,60 @@ pub(crate) fn folder_request(
     Ok((status, bytes))
 }
 
+/// 远程协助专用的固定同源设备端点（不接受业务页面传入任意路径或凭据）。
+pub(crate) enum AssistEndpoint<'a> {
+    Presence,
+    DeviceConfirm,
+    Decision(&'a str),
+    Heartbeat(&'a str),
+    End(&'a str),
+}
+
+pub(crate) fn assist_request(
+    cfg: &EffectiveConfig,
+    token: &str,
+    endpoint: AssistEndpoint<'_>,
+    body: Option<&[u8]>,
+) -> Result<(u16, Vec<u8>), String> {
+    let path = match endpoint {
+        AssistEndpoint::Presence => "/api/v1/assist/presence".to_string(),
+        AssistEndpoint::DeviceConfirm => "/api/v1/assist/device/confirm".to_string(),
+        AssistEndpoint::Decision(id) => {
+            if !crate::invoice_folder::uuid_text(id) {
+                return Err("协助会话编号格式无效".into());
+            }
+            format!("/api/v1/assist/sessions/{id}/decision")
+        }
+        AssistEndpoint::Heartbeat(id) => {
+            if !crate::invoice_folder::uuid_text(id) {
+                return Err("协助会话编号格式无效".into());
+            }
+            format!("/api/v1/assist/sessions/{id}/heartbeat")
+        }
+        AssistEndpoint::End(id) => {
+            if !crate::invoice_folder::uuid_text(id) {
+                return Err("协助会话编号格式无效".into());
+            }
+            format!("/api/v1/assist/sessions/{id}/end")
+        }
+    };
+    let mut bytes = Vec::new();
+    let status = https_request_sink(
+        cfg,
+        "POST",
+        &path,
+        body,
+        Some("Content-Type: application/json\r\n"),
+        Some(token),
+        2 * 1024 * 1024,
+        &mut |part| {
+            bytes.extend_from_slice(part);
+            Ok(())
+        },
+    )?;
+    Ok((status, bytes))
+}
+
 /// 通过本机受控 WinHTTP（配置企业 CA 时仅信其根） 流式下载同源 HTTPS 资源至本地文件，返回 `(status, bytes_written, sha256_hex)`。
 pub fn https_download_to_file(
     cfg: &EffectiveConfig,

@@ -6,6 +6,8 @@
 export interface DesktopAppInfo {
   version: string
   identifier: string
+  /** 企业离线包编译期停用应用内自动检查与更新入口。 */
+  updatesDisabled?: boolean
 }
 
 export interface DesktopServerInfo {
@@ -175,9 +177,52 @@ export interface PlatformOriginals {
   upload(ownerId: string, conversationId: string, prevFileId?: string): Promise<BoundOriginal>
   action(ownerId: string, conversationId: string, fileId: string, expectedSha256: string, action: OriginalAction): Promise<BoundOriginal>
 }
+export interface AssistActiveSessionSummary {
+  sessionId: string
+  role: 'admin' | 'target'
+  status: 'pending' | 'accepted' | 'active'
+  peerDisplayName: string
+  peerDeviceName: string
+  peerIp?: string | null
+  requestedMode: 'view_only' | 'control'
+  grantedMode?: 'view_only' | 'control' | null
+  screenId?: string | null
+  screenLabel?: string | null
+  remainingSeconds?: number | null
+}
+
+export interface DesktopAssistStatus {
+  supported: boolean
+  componentReady: boolean
+  componentVersion?: string | null
+  unavailableReason?: string | null
+  activeSession?: AssistActiveSessionSummary | null
+  lastEndedReason?: string | null
+}
+
+export interface AssistConfirmInviteParams {
+  targetDeviceSessionId: string
+  requestedMode: 'view_only' | 'control'
+  reasonCategory: string
+}
+
+export interface AssistConfirmInviteResult {
+  confirmToken: string
+  expiresAt: string
+}
+
+/** 管理员端远程协助最小平台契约（员工确认仅走 Windows 原生弹窗，不暴露给 WebView）。 */
+export interface PlatformAssist {
+  getStatus(): Promise<DesktopAssistStatus>
+  confirmInvite(params: AssistConfirmInviteParams): Promise<AssistConfirmInviteResult>
+  endSession(sessionId: string, reason?: string): Promise<void>
+  onStateChanged(handler: (status: DesktopAssistStatus) => void): () => void
+}
+
 export interface PlatformAdapter {
   readonly originals: PlatformOriginals
   readonly invoiceFolder: PlatformInvoiceFolder
+  readonly assist: PlatformAssist
   readonly isDesktop: boolean
   readonly deviceSession: PlatformDeviceSession
   readonly app: PlatformApp

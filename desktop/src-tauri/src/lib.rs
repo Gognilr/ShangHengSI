@@ -1,3 +1,4 @@
+pub mod assist;
 pub mod autostart;
 pub mod cert;
 #[cfg(windows)]
@@ -68,6 +69,7 @@ pub struct AppState {
 pub struct DesktopAppInfo {
     pub version: String,
     pub identifier: String,
+    pub updates_disabled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -133,7 +135,10 @@ fn register_remote_capability(app: &AppHandle, origin: &str) -> Result<(), Strin
         .permission("allow-desktop-invoice-pause")
         .permission("allow-desktop-invoice-status")
         .permission("allow-desktop-invoice-ledger")
-        .permission("allow-desktop-invoice-take-notification");
+        .permission("allow-desktop-invoice-take-notification")
+        .permission("allow-desktop-assist-status")
+        .permission("allow-desktop-assist-confirm-invite")
+        .permission("allow-desktop-assist-end-session");
 
     app.add_capability(cap)
         .map_err(|e| format!("注册远端同源安全白名单失败: {e}"))
@@ -422,8 +427,9 @@ pub fn logout_and_reload(app: &AppHandle) {
     tauri::async_runtime::spawn_blocking(move || {
         app.state::<invoice_folder::Runtime>().clear();
         let state = app.state::<AppState>();
-        state.lifecycle.reset_for_logout();
         let cfg = state.effective.read().ok().and_then(|g| g.clone());
+        app.state::<assist::AssistRuntime>().stop_all(cfg.as_ref(), "client_exit");
+        state.lifecycle.reset_for_logout();
         if let Some(cfg) = cfg.as_ref() {
             session::logout_device(cfg);
             if let (Some(win), Ok(url)) = (app.get_webview_window("main"), cfg.login_url()) {
@@ -445,6 +451,8 @@ pub fn logout_and_reload(app: &AppHandle) {
 pub fn request_explicit_quit(app: &AppHandle) {
     let state = app.state::<AppState>();
     state.explicit_quit.store(true, Ordering::SeqCst);
+    let cfg = state.effective.read().ok().and_then(|g| g.clone());
+    app.state::<assist::AssistRuntime>().stop_all(cfg.as_ref(), "client_exit");
     app.exit(0);
 }
 
@@ -452,6 +460,9 @@ pub fn request_explicit_quit(app: &AppHandle) {
 /// - 若公司服务器主窗口已加载，则唤醒主窗口并交给应用内界面显示温和更新提醒与确认弹窗；
 /// - 仅在尚未配置服务器或主窗口暂不可用时，使用轻量原生提示兜底。
 pub fn trigger_tray_update_check(app: &AppHandle) {
+    if cfg!(feature = "enterprise-install") {
+        return;
+    }
     let app = app.clone();
     std::thread::spawn(move || {
         wake_main_window(&app);
@@ -536,6 +547,7 @@ fn desktop_get_app_info() -> DesktopAppInfo {
     DesktopAppInfo {
         version: APP_VERSION.to_string(),
         identifier: APP_IDENTIFIER.to_string(),
+        updates_disabled: cfg!(feature = "enterprise-install"),
     }
 }
 
@@ -612,6 +624,8 @@ async fn desktop_request_resume_ticket(app: AppHandle) -> Result<Option<String>,
 #[tauri::command]
 fn desktop_clear_device_credential(app: AppHandle, state: State<'_, AppState>, keep_login: Option<bool>) -> Result<(), String> {
     app.state::<invoice_folder::Runtime>().clear();
+    let cfg_opt = state.effective.read().ok().and_then(|g| g.clone());
+    app.state::<assist::AssistRuntime>().stop_all(cfg_opt.as_ref(), "client_exit");
     state.lifecycle.reset_for_logout();
     if let Ok(guard) = state.effective.read() {
         if let Some(cfg) = guard.as_ref() {
@@ -780,6 +794,19 @@ fn desktop_notify(app: AppHandle, payload: NotifyPayload) -> SafeNotification {
 
 #[tauri::command]
 async fn desktop_check_update(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
+    if cfg!(feature = "enterprise-install") {
+        return Ok(UpdateCheckResult {
+            status: UpdateCheckStatus::Unconfigured,
+            current_version: APP_VERSION.to_string(),
+            latest_version: None,
+            server_version: None,
+            min_server_version: None,
+            min_client_version: None,
+            notes: None,
+            package_size: None,
+            message: "企业离线安装包已停用在线检查更新，请联系系统管理员获取新版本。".into(),
+        });
+    }
     let cfg = state
         .effective
         .read()
@@ -857,6 +884,9 @@ fn install_if_quiet(app:&AppHandle,cfg:&EffectiveConfig,confirmed:&update::Updat
 
 #[tauri::command]
 async fn desktop_install_update(app:AppHandle,window:tauri::WebviewWindow,state:State<'_,AppState>)->Result<String,String>{
+    if cfg!(feature = "enterprise-install") {
+        return Err("企业离线安装包已停用应用内自动更新".into());
+    }
     let cfg=state.effective.read().map_err(|_|"读取服务器配置失败")?.clone().ok_or("尚未配置公司服务器地址")?;
     if window.label() != "main" || !window.url().is_ok_and(|u| is_same_origin(u.as_str(), &cfg.origin)) {
         return Err("仅允许从当前公司服务器主窗口发起更新".into());
@@ -926,6 +956,7 @@ fn save_server_and_reconnect(app: &AppHandle, server_url: String, ca_pem: Option
     // 切换服务器或证书前：注销旧设备会话、清除旧 DPAPI 凭据与生命周期状态
     state.lifecycle.reset_for_logout();
     let old_cfg = state.effective.read().ok().and_then(|g| g.clone());
+    app.state::<assist::AssistRuntime>().stop_all(old_cfg.as_ref(), "client_exit");
     if let Some(old) = old_cfg {
         session::logout_device(&old);
     }
@@ -963,6 +994,7 @@ fn reset_server_and_reconnect(app: &AppHandle) -> Result<(), String> {
     app.state::<invoice_folder::Runtime>().clear();
     state.lifecycle.reset_for_logout();
     let old_cfg = state.effective.read().ok().and_then(|g| g.clone());
+    app.state::<assist::AssistRuntime>().stop_all(old_cfg.as_ref(), "client_exit");
     if let Some(old) = old_cfg {
         session::logout_device(&old);
     }
@@ -996,6 +1028,9 @@ pub fn run() {
             invoice_folder::desktop_invoice_status,
             invoice_folder::desktop_invoice_ledger,
             invoice_folder::desktop_invoice_take_notification,
+            assist::desktop_assist_status,
+            assist::desktop_assist_confirm_invite,
+            assist::desktop_assist_end_session,
             desktop_get_app_info,
             desktop_get_server_info,
             desktop_open_server_settings,
@@ -1064,9 +1099,13 @@ pub fn run() {
             app.manage(publication::Selection::default());
             app.manage(file_binding::BindingRuntime::default());
             app.manage(invoice_folder::Runtime::default());
+            app.manage(assist::AssistRuntime::default());
             invoice_folder::start(app.handle().clone());
+            assist::start(app.handle().clone());
             tray::setup_tray(app.handle())?;
-            start_automatic_update_checks(app.handle().clone());
+            if !cfg!(feature = "enterprise-install") {
+                start_automatic_update_checks(app.handle().clone());
+            }
             // 开机静默自启时不预创建 WebView2 主窗口（零渲染进程内存），待用户点击托盘时按需创建
             if !start_hidden {
                 create_or_recreate_main_window(

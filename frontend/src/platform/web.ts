@@ -9,6 +9,24 @@ export const webPlatform: PlatformAdapter = {
     action: async () => ({status: 'unbound'}),
   },
   invoiceFolder: { ledger: async () => null, takeNotification: async () => null, onWake: () => () => {}, status: async () => null, bind: async () => null, pause: async () => null },
+  assist: {
+    async getStatus() {
+      return {
+        supported: false,
+        componentReady: false,
+        unavailableReason: '仅 Windows 桌面客户端支持发起远程协助',
+      }
+    },
+    async confirmInvite() {
+      throw new Error('仅 Windows 桌面客户端支持发起远程协助')
+    },
+    async endSession() {
+      // 浏览器端无原生协助进程
+    },
+    onStateChanged() {
+      return () => {}
+    },
+  },
   deviceSession: {
     async bindAfterLogin() {
       return false
