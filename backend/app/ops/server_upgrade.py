@@ -6,6 +6,7 @@ import re
 import socket
 import struct
 import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated
@@ -174,7 +175,7 @@ async def list_staged(response: Response):
         runner_ready = False
     items = await run_in_threadpool(_scan_staged_packages, current) if staging_ready else []
     return {
-        "available": False,
+        "available": staging_ready and runner_ready,
         "staging_ready": staging_ready,
         "runner_ready": runner_ready,
         "current_version": current if _valid_version(current) else None,
@@ -215,11 +216,32 @@ async def start_upgrade(
     if actual_sha256 != body.sha256:
         raise AppError(409, "SERVER_RELEASE_CHANGED", "发布包内容已变化，请刷新列表后重新确认")
 
-    audit.record(db, "server_release_upgrade_refused", user_id=ctx.user.id,
-                 target_type="server_release", detail={"reason": "signed_channel_required"},
-                 ip=client_ip(request))
+    job_id = uuid.uuid4().hex
+    res = await run_in_threadpool(
+        _call_runner,
+        {"action": "start", "job_id": job_id, "filename": body.filename, "sha256": actual_sha256},
+        timeout=10.0,
+    )
+    if not res.get("ok"):
+        code = res.get("code")
+        msg = res.get("message") or "无法启动服务器升级"
+        if code == "BUSY":
+            raise AppError(409, "SERVER_UPGRADE_BUSY", msg)
+        if code == "NOT_FOUND":
+            raise AppError(404, "SERVER_RELEASE_NOT_FOUND", msg)
+        raise AppError(422, "SERVER_UPGRADE_REJECTED", msg)
+
+    audit.record(
+        db,
+        "server_release_upgrade_started",
+        user_id=user.id,
+        target_type="server_release",
+        target_id=version,
+        detail={"job_id": job_id, "filename": body.filename, "sha256": actual_sha256},
+        ip=client_ip(request),
+    )
     db.commit()
-    raise AppError(410, "SIGNED_CHANNEL_REQUIRED", "旧升级入口已停用，请使用离线更新包预检和受控执行。")
+    return res["job"]
 
 
 @router.get(_ADMIN + "/jobs/{job_id}", dependencies=[Depends(_ops)])

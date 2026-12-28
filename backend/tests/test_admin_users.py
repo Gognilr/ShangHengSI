@@ -291,21 +291,26 @@ def test_concurrent_demotion_only_one_succeeds(make_user, login):
 # ---------------------------------------------------------------- 账号受控恢复（PRD-A02 / P1-12）
 
 
-def test_legacy_reset_password_disabled_and_never_changes_password(admin, make_user, login, new_client, db_sessionmaker):
-    """P1-12：彻底禁止管理员代设临时密码，调用旧接口返回 403 且绝不修改原密码。"""
+def test_reset_password_sets_temp_password_and_revokes_sessions(admin, make_user, login, new_client, db_sessionmaker):
+    """内部使用模式：允许管理员直接重设临时密码，立即吊销旧会话并要求下次登录修改密码。"""
     c, csrf = admin
     u = make_user("alice")
     alice_client, _ = login("alice")
+    # 弱密码被拒绝
+    bad = c.post(f"{USERS}/{u.id}/reset-password", json={"new_password": "123"}, headers=_hdr(csrf))
+    assert bad.status_code == 422
     r = c.post(f"{USERS}/{u.id}/reset-password", json={"new_password": NEW_PASSWORD}, headers=_hdr(csrf))
-    assert r.status_code == 403 and r.json()["code"] == "ADMIN_PASSWORD_RESET_DISABLED"
-    # 旧会话未被破坏，原密码仍有效，管理员代设的新密码绝不可登录
-    assert alice_client.get(ME).status_code == 200
+    assert r.status_code == 204
+    # 旧会话立即失效，原密码失效，新临时密码可登录且须改密
+    assert alice_client.get(ME).status_code == 401
     assert new_client().post(
-        f"{API_PREFIX}/auth/login", json={"username": "alice", "password": NEW_PASSWORD}
+        f"{API_PREFIX}/auth/login", json={"username": "alice", "password": DEFAULT_PASSWORD}
     ).status_code == 401
-    with db_sessionmaker() as s:
-        actions = list(s.scalars(select(AuditLog.action).where(AuditLog.action == "recovery_legacy_reset_blocked")))
-        assert len(actions) == 1
+    ok = new_client().post(
+        f"{API_PREFIX}/auth/login", json={"username": "alice", "password": NEW_PASSWORD}
+    )
+    assert ok.status_code == 200 and ok.json()["user"]["must_change_password"] is True
+    assert _audits(db_sessionmaker, "user_update")[-1] == {"fields": ["password"]}
 
 
 def test_prd_a02_controlled_recovery_lifecycle_and_owner_isolation(admin, make_user, login, new_client, db_sessionmaker):
@@ -473,7 +478,7 @@ def test_audit_never_contains_passwords(admin, make_user, db_sessionmaker, accou
     u = make_user("alice")
     assert _create(c, csrf, organization=account_organization).status_code == 201
     r = c.post(f"{USERS}/{u.id}/reset-password", json={"new_password": NEW_PASSWORD}, headers=_hdr(csrf))
-    assert r.status_code == 403
+    assert r.status_code == 204
     c.patch(f"{USERS}/{u.id}", json={"display_name": "艾丽丝"}, headers=_hdr(csrf))
     with db_sessionmaker() as s:
         dump = " ".join(f"{r.action} {r.target_type} {r.target_id} {r.detail}" for r in s.scalars(select(AuditLog)))

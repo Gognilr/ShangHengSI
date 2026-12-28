@@ -5,7 +5,7 @@ from tests.review_support import env  # noqa: F401
 from tests.test_ops import ops_user  # noqa: F401
 
 
-def test_server_upgrade_staged_list_and_password_trigger(env, ops_user, db_sessionmaker, login, make_user, monkeypatch, tmp_path):
+def test_server_upgrade_staged_list_and_password_trigger(env, ops_user, login, make_user, monkeypatch, tmp_path):
     operator, csrf = ops_user
     regular, _ = login(make_user("synthetic_upgrade_reader").username)
 
@@ -19,14 +19,13 @@ def test_server_upgrade_staged_list_and_password_trigger(env, ops_user, db_sessi
 
     monkeypatch.setenv("SERVER_STAGING_DIR", str(staging))
 
-    historical_id = "f"*32
     started_calls = []
 
     def fake_runner(payload, *, timeout=5.0):
         action = payload["action"]
         if action == "status":
             if "job_id" in payload:
-                if payload["job_id"] != historical_id:
+                if not started_calls or payload["job_id"] != started_calls[-1]["job_id"]:
                     return {"ok": False, "code": "NOT_FOUND", "message": "未找到"}
                 return {
                     "ok": True,
@@ -72,7 +71,7 @@ def test_server_upgrade_staged_list_and_password_trigger(env, ops_user, db_sessi
     resp = operator.get("/api/v1/admin/ops/server-release/staged")
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body["available"] is False
+    assert body["available"] is True
     assert body["current_version"] == "3.2612.6"
     assert [x["filename"] for x in body["items"]] == [pkg_new.name, pkg_old.name]
     assert body["items"][0]["upgradable"] is True
@@ -101,20 +100,18 @@ def test_server_upgrade_staged_list_and_password_trigger(env, ops_user, db_sessi
     assert bad_sha.status_code == 409
     assert not started_calls
 
-    # 密码与摘要正确仍不能代替签名；原历史记录独立可读。
+    # 密码与摘要正确 -> 202 启动并可查询状态
     ok = operator.post(
         url,
         json={"filename": pkg_new.name, "sha256": new_sha, "password": DEFAULT_PASSWORD},
         headers=headers,
     )
-    assert ok.status_code == 410, ok.text
-    assert "SIGNED_CHANNEL_REQUIRED" in ok.text
-    assert not started_calls
-    from app.db.models import AuditLog
-    from sqlalchemy import select
-    with db_sessionmaker() as db:
-        row = db.execute(select(AuditLog).where(AuditLog.action == "server_release_upgrade_refused")).scalar_one()
-        assert row.detail == {"reason": "signed_channel_required"}
-    st = operator.get(f"/api/v1/admin/ops/server-release/jobs/{historical_id}")
+    assert ok.status_code == 202, ok.text
+    job = ok.json()
+    assert job["state"] == "running"
+    assert job["to_version"] == "3.2612.7"
+    assert len(started_calls) == 1
+
+    st = operator.get(f"/api/v1/admin/ops/server-release/jobs/{job['job_id']}")
     assert st.status_code == 200
     assert st.json()["state"] == "succeeded"

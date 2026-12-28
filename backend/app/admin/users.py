@@ -238,9 +238,9 @@ class UserPatchIn(BaseModel):
 
 
 class ResetPasswordIn(BaseModel):
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
-    new_password: Optional[str] = Field(default=None, max_length=MAX_LENGTH * 2)
+    new_password: str = Field(..., max_length=MAX_LENGTH * 2)
 
 
 def _recovery_out(
@@ -447,29 +447,24 @@ def update_user(
 @router.post("/users/{uid}/reset-password", status_code=status.HTTP_204_NO_CONTENT)
 def reset_password(
     uid: str,
+    body: ResetPasswordIn,
     request: Request,
-    body: Optional[ResetPasswordIn] = None,
     admin: User = Depends(_perm),
     db: DbSession = Depends(get_db),
 ) -> Response:
-    """已禁用管理员代设临时密码接口（PRD-A02 / P1-12），防止管理员单方接管他人账号与历史原件。"""
-    del body
+    """内部使用模式：允许账号管理员直接重设临时密码，立即退出旧会话并要求下次登录修改密码。"""
     user = _load_user(db, uid)
-    audit.record(
-        db,
-        "recovery_legacy_reset_blocked",
-        user_id=admin.id,
-        target_type="user",
-        target_id=str(user.id),
-        detail={"reason_code": "admin_password_reset_disabled"},
-        ip=client_ip(request),
-    )
+    validate_password_strength(body.new_password)
+    user.password_hash = hash_password(body.new_password)
+    user.must_change_password = True
+    user.failed_login_count = 0
+    user.locked_until = None
+    delete_user_sessions(db, user.id)
+    _cancel_active_recoveries(db, user.id, utcnow())
+    audit.record(db, "user_update", user_id=admin.id, target_type="user", target_id=str(user.id),
+                 detail={"fields": ["password"]}, ip=client_ip(request))
     db.commit()
-    raise AppError(
-        403,
-        "ADMIN_PASSWORD_RESET_DISABLED",
-        "已禁止管理员代设临时登录密码，请使用受控账号恢复流程",
-    )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/users/{uid}/recovery", response_model=AccountRecoveryStateOut)

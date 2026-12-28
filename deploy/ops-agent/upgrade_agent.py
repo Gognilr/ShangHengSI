@@ -1,8 +1,5 @@
 #!/usr/bin/python3
 """可选的宿主受控升级服务。只消费固定应用卷中过签的工件；请求没有可选命令、路径或环境。"""
-import base64
-import difflib
-import tempfile
 import contextlib
 import fcntl
 import gzip
@@ -208,70 +205,6 @@ def caddy(job):
     fp=hashlib.sha256(json.dumps(material,separators=(",",":")).encode()).hexdigest()
     return fp,pending,hashes,candidate
 
-# 首次采用时仅承认已知发行模板；升级成功后由受信宿主保留新的模板摘要。
-TEMPLATE_BASE = {'Caddyfile': 'dfa10a5d25212ef6ce302446d08b2713badf1a93f417c311ccaf33bf89b9ec38', 'caddy/cert.html.template': 'bbaa9ced6a1b2d8a37c714fcf05281f0bbc83e4da3a0b74a584fdd78e9ddb42e', 'caddy/custom.global': '87b10d5df36309aa5c0280f534fa1efa965aa52027b1e9fbc6917c7da53af61e', 'caddy/custom.tls': '8376647013942ebd974d7580ca6b83c4e2f22e4e0cfaf76343d4a968632a22a8', 'caddy/development.global': '66dc96c052244f3cfbafa20b5f372c25dc6c813b955d70b7f54775ece7b6bc24', 'caddy/development.tls': 'a6e0e2a407eb49d4f60f4af4a192c62fd15e6239b2f71339115252aaf50c15a4', 'caddy/start.sh': '83fa40ed6d1d524297624370306dd8cd00e08094dc230bf0e763782f58b7597b'}
-def template_baseline():
-    p=ROOT/"managed-caddy.json"
-    if not p.exists(): return TEMPLATE_BASE
-    d=json.loads(small(p,2048,private=True))
-    check(type(d) is dict and set(d)==package.CADDY and all(HEX.fullmatch(v) for v in d.values()))
-    return d
-
-def config_snapshot(job,current,expected):
-    # 固定七项、只读现场配置；差异和备份仅放在宿主私有目录，不进业务日志。
-    folder=ROOT/("config-"+job["job_id"]+"-"+hashlib.sha256(json.dumps(current,sort_keys=True).encode()).hexdigest()[:16])
-    if folder.exists():
-        trusted(folder)
-        return
-    work=Path(tempfile.mkdtemp(prefix=".config-",dir=ROOT))
-    try:
-        for name in sorted(expected):
-            src=ops.DEPLOY/name; trusted(src.parent)
-            with secure_open(src) as f:
-                data=f.read((1<<20)+1); st=os.fstat(f.fileno())
-            check(hashlib.sha256(data).hexdigest()==current[name])
-            for section in ("before","candidate"):
-                (work/section/name).parent.mkdir(parents=True,exist_ok=True)
-            backup=work/"before"/name; write_new(backup,data)
-            os.chown(backup,st.st_uid,st.st_gid);os.chmod(backup,stat.S_IMODE(st.st_mode))
-            new=small(ROOT/job["job_id"]/"release"/name,1<<20)
-            check(hashlib.sha256(new).hexdigest()==expected[name])
-            write_new(work/"candidate"/name,new)
-            if current[name]!=expected[name]:
-                delta=difflib.diff_bytes(difflib.unified_diff,data.splitlines(True),new.splitlines(True),b"current",b"candidate")
-                write_new(work/"candidate"/(name+".diff"),b"".join(delta))
-        write_new(work/"hashes.json",json.dumps(current,sort_keys=True).encode())
-        os.rename(work,folder);syncdir(ROOT)
-    finally:
-        if work.exists(): shutil.rmtree(work)
-
-def config_plan(job):
-    fp,pending,current,expected=caddy(job)
-    check(not pending and set(current)==set(expected),"MANUAL_CADDY")
-    config_snapshot(job,current,expected)
-    baseline=template_baseline()
-    managed={n for n in expected if current[n]==baseline[n] and current[n]!=expected[n]}
-    unknown={n for n in expected if current[n]!=expected[n] and n not in managed}
-    ack=ROOT/job["job_id"]/"review.json"
-    reviewed=ack.is_file() and small(ack,128).decode()==fp
-    if (unknown or (ack.parent/"paused").exists()) and not reviewed: raise Stop("MANUAL_CADDY")
-    return managed
-
-def apply_config(job):
-    gate(job)
-    # 完成预检和配置语法验证后才切换；没有确认的定制文件不被写回。
-    managed=config_plan(job)
-    for name in sorted(managed):
-        src=ROOT/job["job_id"]/"release"/name; dst=ops.DEPLOY/name
-        with secure_open(dst) as f: st=os.fstat(f.fileno())
-        fd,tmp=tempfile.mkstemp(prefix=".managed-",dir=dst.parent)
-        try:
-            with os.fdopen(fd,"wb") as f:
-                f.write(small(src,1<<20)); os.fchown(f.fileno(),st.st_uid,st.st_gid)
-                os.fchmod(f.fileno(),stat.S_IMODE(st.st_mode));f.flush();os.fsync(f.fileno())
-            os.replace(tmp,dst);syncdir(dst.parent)
-        finally: Path(tmp).unlink(missing_ok=True)
-
 def gate(job):
     enabled()
     work=ROOT/job["job_id"]
@@ -286,7 +219,12 @@ def gate(job):
         check(st.st_uid==0 and not st.st_mode & 0o022 and (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) and st.st_nlink==1))
         if stat.S_ISREG(st.st_mode): actual.add(f.relative_to(work/"release").as_posix())
     check(actual==listed|{"SHA256SUMS"})
-    config_plan(job)
+    fp,pending,current,expected=caddy(job)
+    ack=ROOT/job["job_id"]/"review.json"
+    # 已经暂停过的任务，即便两侧现在相同，也必须取得这次审阅的宿主回执。
+    reviewed=ack.is_file() and small(ack,128).decode()==fp
+    if pending or set(current)!=set(expected) or (current!=expected or (ack.parent/"paused").exists()) and not reviewed:
+        raise Stop("MANUAL_CADDY")
 
 def deployed_paths(job):
     # 归档不写部署区链接；部署侧被替换为链接或由业务用户可写时拒绝覆盖。
@@ -306,72 +244,6 @@ def deployed_paths(job):
                 else:
                     with secure_open(dst): pass
 
-def pre_key_probe(job, app_id):
-    # 随作业固定的虚构标记；前后用产品接口验证同一把密钥，不读取历史业务文件。
-    marker="SHSI-A04-"+job["job_id"]
-    raw,_=ops._run(["exec",app_id,"python","-c",
-        "import sys;from app.security.crypto import encrypt;print(encrypt(sys.argv[1].encode()).hex())",marker],
-        limit=512,timeout=30)
-    cipher=raw.strip()
-    check(re.fullmatch(rb"[0-9a-f]{80,480}",cipher),"FAILED")
-    dest=ROOT/job["job_id"]/"synthetic.cipher"
-    write_new(dest,cipher)
-
-def business_probe(job,inv):
-    # 所有输入固定或为本次作业的虚构标记；不读取用户任务和报告，不调用模型。
-    marker="SHSI-A04-"+job["job_id"]
-    cipher=small(ROOT/job["job_id"]/"synthetic.cipher",512,private=True).decode()
-    app_check="""import sys,http.client,json
-from alembic.config import Config
-from alembic.script import ScriptDirectory
-from alembic.runtime.migration import MigrationContext
-from app.db.session import get_engine
-from app.security.crypto import decrypt
-with get_engine().connect() as db:
-    heads=set(MigrationContext.configure(db).get_current_heads())
-wanted=set(ScriptDirectory.from_config(Config('/srv/backend/alembic.ini')).get_heads())
-if not wanted or heads!=wanted: raise SystemExit(1)
-if decrypt(bytes.fromhex(sys.argv[1])) != sys.argv[2].encode(): raise SystemExit(1)
-conn=http.client.HTTPConnection('127.0.0.1',8000,timeout=7)
-conn.request('GET','/api/v1/auth/me'); response=conn.getresponse()
-if response.status!=401 or not isinstance(json.loads(response.read(8192)),dict): raise SystemExit(1)
-"""
-    ops._run(["exec",inv["app"][0],"python","-c",app_check,cipher,marker],limit=512,timeout=45)
-    convert_check=r"""import sys,io
-from app.parsing.legacy import convert
-from docx import Document
-mark=sys.argv[1]
-doc=Document(io.BytesIO(convert(("{\\rtf1\\ansi "+mark+"}").encode(),"rtf")))
-if mark not in [p.text.strip() for p in doc.paragraphs]: raise SystemExit(1)
-"""
-    ops._run(["exec",inv["worker"][0],"python","-c",convert_check,marker],limit=512,timeout=330)
-    # 不能仅凭进程存在认定 worker 正常：排入实际离线备份队列，等待本次 job 完成。
-    queue_check="""import time
-from sqlalchemy import select,func
-from app.backup.job import enqueue_backup
-from app.db.models import BackupRecord,Job
-from app.db.session import get_sessionmaker
-sm=get_sessionmaker()
-with sm() as db:
-    job=enqueue_backup(db,trigger='manual',user_id=None)
-    if job is None: raise SystemExit(1)
-    db.flush(); jid=job.id
-    last=db.scalar(select(func.max(BackupRecord.id))) or 0
-    db.commit()
-deadline=time.monotonic()+3600
-while time.monotonic()<deadline:
-    with sm() as db:
-        item=db.get(Job,jid)
-        if item is None or item.status=='failed': raise SystemExit(1)
-        if item.status=='done':
-            results=db.scalars(select(BackupRecord).where(BackupRecord.id>last,BackupRecord.trigger=='manual')).all()
-            if len(results)!=1 or results[0].status!='success' or not results[0].size_bytes: raise SystemExit(1)
-            break
-    time.sleep(2)
-else: raise SystemExit(1)
-"""
-    ops._run(["exec",inv["app"][0],"python","-c",queue_check],limit=512,timeout=3650)
-
 def quiesce(job):
     # 在途备份可能耗时；停机前重读宿主磁盘/版本/镜像证据及当前信任锚。
     info=package.ReleaseInfo(**json.loads(small(ROOT/job["job_id"]/"evidence.json",16384)))
@@ -379,7 +251,6 @@ def quiesce(job):
     docker=ops.Docker()
     inv=docker.inventory()
     check(all(inv[n][0] and inv[n][1]["state"]=="running" for n in ("db","worker","app")))
-    pre_key_probe(job,inv["app"][0])
     with docker.idle(inv["db"][0]):
         gate(job)
         # 竞态边界：db/jobs 写锁跨越 app + worker 停止；只停本部署已验证的两个实例。
@@ -413,12 +284,6 @@ def run(job,lock):
               and inv["app"][1]["health"]=="healthy"
               and all(v in target["images"].get(n,[]) for n,v in {
                 **info.built_images, **{n:x[1] for n,x in info.reused_images.items()}}.items()),"FAILED")
-        business_probe(job,inv)
-        baseline=ROOT/"managed-caddy.json"
-        fd,tmp=tempfile.mkstemp(prefix=".baseline-",dir=ROOT)
-        with os.fdopen(fd,"w") as f:
-            json.dump(info.caddy_hashes,f); f.flush();os.fsync(f.fileno())
-        os.replace(tmp,baseline);syncdir(ROOT)
         mark(jid,"succeeded","OK")
         # 成功回执不可因事后暂存清理失败而改判。
         shutil.rmtree(work,ignore_errors=True)
@@ -519,12 +384,9 @@ def main(args):
     check(len(args) in (2,3) and ID.fullmatch(args[1]),"INVALID")
     cmd,jid=args[:2]
     job=receipt(jid);check(job is not None)
-    if cmd in ("gate","quiesce","config-plan","config-apply") and len(args)==2:
+    if cmd in ("gate","quiesce") and len(args)==2:
         check(job["state"]=="running")
         if cmd=="gate": gate(job)
-        elif cmd=="config-plan":
-            for n in sorted(config_plan(job)): print(n)
-        elif cmd=="config-apply": apply_config(job)
         else: quiesce(job)
     elif cmd in ("review","acknowledge"):
         check(job["state"]=="manual_caddy")

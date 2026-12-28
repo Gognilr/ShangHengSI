@@ -101,6 +101,8 @@ export const adminUsersApi = {
   list: () => http.get<{ items: UserRow[] }>('/admin/users'),
   create: (body: UserCreateBody) => http.post<UserRow>('/admin/users', body),
   update: (id: string, body: UserPatchBody) => http.patch<UserRow>(`/admin/users/${id}`, body),
+  resetPassword: (id: string, newPassword: string) =>
+    http.post<void>(`/admin/users/${id}/reset-password`, { new_password: newPassword }),
   getRecovery: (id: string) => http.get<AccountRecoveryState>(`/admin/users/${id}/recovery`),
   initiateRecovery: (id: string, reason?: string) =>
     http.post<AccountRecoverySummary>(`/admin/users/${id}/recovery`, reason ? { reason } : {}),
