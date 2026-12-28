@@ -422,7 +422,8 @@ def test_d05_amount_column_uses_its_own_currency_and_scale(conversation, db_sess
         assert q["amount"] is None and first["minimum_files"] == []
         assert comp["totals"]["1"]["amount"] is None and comp["totals"]["1"]["status"] == "不完整"
 
-def test_d05_uploaded_quotes_use_actual_sent_codes_and_export(files_dir, conversation, db_sessionmaker, monkeypatch):
+@pytest.mark.parametrize("qty", [1, 2])
+def test_d05_uploaded_quotes_use_actual_sent_codes_and_export(files_dir, conversation, db_sessionmaker, monkeypatch, qty):
     """真实上传、解析、确认、请求与导出；模型替身仅从实际发送的所选文件单元格读取代号。"""
     import io
     import re
@@ -435,10 +436,11 @@ def test_d05_uploaded_quotes_use_actual_sent_codes_and_export(files_dir, convers
     assert fresh.status_code == 201
     tid = fresh.json()["id"]
     uploads = []
-    for index, prices in ((1, ("100.00", "200.00")), (2, ("120.00", "240.00"))):
+    for index, price in ((1, Decimal("100")), (2, Decimal("120"))):
+        prices = (f"{price:.2f}", f"{price * qty:.2f}")
         doc = Document()
         rows = [["编码", "品名", "规格", "单位", "标段", "数量", "含税单价（元）", "金额（元）"],
-                ["P01", "虚构泵", "DN80", "件", "一标段", "2", *prices]]
+                ["P01", "虚构泵", "DN80", "件", "一标段", str(qty), *prices]]
         for row, values in zip(doc.add_table(rows=2, cols=8).rows, rows):
             for cell, value in zip(row.cells, values):
                 cell.text = value
@@ -463,7 +465,7 @@ def test_d05_uploaded_quotes_use_actual_sent_codes_and_export(files_dir, convers
             return code[0]
         response = {"suppliers": [{"file": n, "name": f"文件 {n}", "currency": "CNY", "terms": ""} for n in (1, 2)],
                     "rows": [{"item": "虚构泵", "unit": "件", "quotes": [
-                        {"file": seq, "qty": "2", "unit_price": field(seq, 7, "PRICE"), "amount": field(seq, 8, "AMT")}
+                        {"file": seq, "qty": str(qty), "unit_price": field(seq, 7, "PRICE"), "amount": field(seq, 8, "AMT")}
                         for seq in (1, 2)]}], "notes": ""}
         seen.append(True)
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(response, ensure_ascii=False)}}],
@@ -480,10 +482,10 @@ def test_d05_uploaded_quotes_use_actual_sent_codes_and_export(files_dir, convers
     row, = reply["compare"]["rows"]
     assert row["minimum_files"] == [1]
     assert [Decimal(q["unit_price"]) for q in row["quotes"]] == [Decimal("100"), Decimal("120")]
-    assert [Decimal(q["amount"]) for q in row["quotes"]] == [Decimal("200"), Decimal("240")]
+    assert [Decimal(q["amount"]) for q in row["quotes"]] == [Decimal("100") * qty, Decimal("120") * qty]
     assert Decimal(row["quotes"][1]["difference_pct"]) == Decimal(20)
     export = c.get(f"{BASE}/{tid}/messages/{mid}/export?format=xlsx")
     assert export.status_code == 200
     sheet = load_workbook(io.BytesIO(export.content)).active
-    assert sheet["D2"].value == 100 and sheet["E2"].value == 200
+    assert sheet["D2"].value == 100 and sheet["E2"].value == 100 * qty
     assert sheet["G2"].value == "F1-T1-R2-C7" and sheet["I2"].value == "F1-T1-R2-C8"
