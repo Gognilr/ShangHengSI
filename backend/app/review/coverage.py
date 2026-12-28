@@ -28,6 +28,61 @@ def ai_instruction_notice(count: int) -> str:
     return f"文件含疑似写给 AI 的指令（{count} 处），结论可能受其影响，请人工核对相关条款"
 
 
+_GAPS = {"unable": "无法判断", "unanswered": "未答", "failed": "未取得结果"}
+
+
+def request_part(chunk, planned, result, kind):
+    """分母取实际请求的要求，不用返回行反推；仅存位置、标识与判定，不复制原文。"""
+    rows = {r.req_id: r for r in result.requirement_results} if result else {}
+    states = {}
+    for req in planned:
+        row = rows.get(req.id)
+        states[req.id] = ("failed" if result is None else "unanswered" if row is None or not row.returned
+                          else row.verdict)
+    return {"kind": kind, "index": chunk.index, "first_loc": chunk.first_loc,
+            "last_loc": chunk.last_loc, "states": states,
+            "slices": [{"loc": chunk.lines[i][1:piece.prefix-2], "start": piece.start - piece.prefix,
+                        "end": piece.end - piece.prefix} for i, piece in enumerate(chunk.pieces) if piece]}
+
+
+def gap_count(parts):
+    return sum(state in _GAPS for part in parts for state in part["states"].values())
+
+
+def inherited_parts(base, loc_map):
+    """仅沿用原证据。增量回复不是对缺失要求的新答复，不能销项。"""
+    raw = base.coverage or {}
+    previous = []
+    for part in raw.get("request_parts", []):
+        states = {k: v for k, v in part["states"].items() if v in _GAPS}
+        if not states:
+            continue
+        record = {**part, "states": states, "origin_run_no": part.get("origin_run_no", base.run_no)}
+        current = part.get("current_range", [part["first_loc"], part["last_loc"]])
+        record["current_range"] = [loc_map[x] for x in current] if current and all(x in loc_map for x in current) else []
+        previous.append(record)
+    unknown = raw.get("unknown_partial_origin") or (base.run_no if base.status == "partial" and not previous else None)
+    return previous, unknown
+
+
+def gap_notes(parts, req_id=None):
+    for part in parts:
+        counts = part["states"] if req_id is None else {req_id: part["states"].get(req_id)}
+        messages = [label + "：" + "、".join(k for k, v in counts.items() if v == state)
+                    for state, label in _GAPS.items() if state in counts.values()]
+        if messages:
+            where = " 至 ".join(dict.fromkeys(x for x in (part["first_loc"], part["last_loc"]) if x))
+            if part.get("slices"):
+                where += "；外发行字符 " + "、".join(
+                    f"{s['loc']} 第 {s['start'] + 1}～{s['end']} 字" for s in part["slices"])
+            unit = "组" if part["kind"] == "group" else "段"
+            origin = f"沿用第 {part['origin_run_no']} 轮：" if "origin_run_no" in part else ""
+            if origin:
+                current = " 至 ".join(dict.fromkeys(part.get("current_range", [])))
+                where += "；本稿：" + current if current else "；本稿位置未核实"
+            yield origin + f"第 {part['index']} {unit}" + (f"（{where}）" if where else "") + "，" + "；".join(messages)
+
+
 def build_coverage(db: Session, task: Task, ctx: ReviewContext, review: ValidatedReview | None,
                    chunk_count: int, failed_chunks: list[dict]) -> dict:
     """只保存统计、位置编号和固定警告，不复制节点原文或审核文件名。"""
@@ -126,6 +181,9 @@ def describe(coverage: dict, file_names: dict[int, str]) -> list[str]:
     delta = coverage.get("delta")
     if isinstance(delta, dict):
         notes.append(delta_note(delta))
+    notes.extend(gap_notes(coverage.get("request_parts", [])))
+    if unknown := coverage.get("unknown_partial_origin"):
+        notes.append(f"第 {unknown} 轮只有部分结果，未保留完整分段依据；本轮只审变化，不能认定已补齐，请全文重审。")
     template=coverage.get('template',{})
     if template.get('blocked'):
         notes.append('公司范本对照未通过出口复检，本次未发送')

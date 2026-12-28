@@ -26,7 +26,9 @@ def side_text(change: dict) -> tuple[str, str]:
             return '（无）', text
         if change['type'] == 'del':
             return text, '（本稿已删除）'
-        return f"{change.get('prev_clause') or ''} {text}".strip(), f"{change['clause']} {text}".strip()
+        old = ''.join(s['s'] for s in segs if s['t'] in ('eq', 'del'))
+        new = ''.join(s['s'] for s in segs if s['t'] in ('eq', 'ins'))
+        return f"{change.get('prev_clause') or ''} {old}".strip(), f"{change['clause']} {new}".strip()
     first = next(i for i, s in enumerate(segs) if s['t'] != 'eq')
     last = max(i for i, s in enumerate(segs) if s['t'] != 'eq')
     head = segs[first - 1]['s'][-12:] if first > 0 and segs[first - 1]['t'] == 'eq' else ''
@@ -36,6 +38,10 @@ def side_text(change: dict) -> tuple[str, str]:
     lead = '…' if first == 1 and len(segs[0]['s']) > 12 else ''
     trail = '…' if last + 1 < len(segs) and len(segs[last + 1]['s']) > 12 else ''
     return lead + head + old + tail + trail, lead + head + new + tail + trail
+
+
+def change_type(change):
+    return "位置与文字改动" if drafts.moved_text_changed(change) else TYPE[change["type"]]
 
 
 def trace_label(change: dict) -> str:
@@ -49,7 +55,7 @@ def trace_label(change: dict) -> str:
 def comment_text(change: dict) -> str:
     old, new = side_text(change)
     trace = '' if change['untracked'] is None else ' · 未留痕' if change['untracked'] else ' · 已留痕'
-    return f"【对方改动 · {TYPE[change['type']]}{trace}】原文：{old}　本稿：{new}\n—— 商衡SI 多稿对比"
+    return f"【对方改动 · {change_type(change)}{trace}】原文：{old}　本稿：{new}\n—— 商衡SI 多稿对比"
 
 
 def _stem(name: str) -> str:
@@ -89,7 +95,7 @@ def build_diff_table(db, task: Task, file: TaskFile) -> tuple[str, bytes]:
             old, new = side_text(c)
             bold = bool(c['untracked'])
             row = table.add_row().cells
-            for cell, text, width in zip(row, (f"{TYPE[c['type']]}　{c['clause'] or '—'}", old, new, trace_label(c)), widths):
+            for cell, text, width in zip(row, (f"{change_type(c)}　{c['clause'] or '—'}", old, new, trace_label(c)), widths):
                 cell.width = width
                 _font(cell.paragraphs[0].add_run(_clean(text)), 10, bold)
     stream = io.BytesIO()

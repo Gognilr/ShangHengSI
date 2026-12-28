@@ -11,7 +11,7 @@ import json
 import logging
 import re
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from unicodedata import normalize
 
 from sqlalchemy import delete, select, update
@@ -116,6 +116,31 @@ def _save(project, state):
     project.model_enc = crypto.encrypt_text(json.dumps(state, ensure_ascii=False))
 
 
+def previous_cells_view(db, task, state=None):
+    """同一授权项目的上次判断，只读展示；绝不参与当前判定。"""
+    if task.policy == "local_only":
+        return []
+    state = _state(_project(db, task)) if state is None else state
+    previous = state.get("previous_cells", {})
+    if not previous:
+        return []
+    names = {str(b.id): crypto.decrypt_text(b.name_enc) for b in _bidders(db, task)}
+    reqs = {str(r.id): r.seq for r in db.scalars(select(BidRequirement).where(BidRequirement.task_id == task.id))}
+    current = {(str(c.bidder_id), str(c.requirement_id)): c for c in db.scalars(select(BidCell).where(
+        BidCell.task_id == task.id, BidCell.source == "model"))}
+    out = []
+    for key, value in previous.items():
+        bid, _, rid = key.partition(":")
+        if bid not in names or rid not in reqs or not isinstance(value, dict):
+            continue
+        cell = current.get((bid, rid))
+        out.append({"bidder_id": bid, "bidder": names[bid], "requirement_id": rid, "seq": reqs[rid],
+                    "previous_verdict": value.get("verdict"), "previous_reason": value.get("reason") or "",
+                    "previous_cite": value.get("cite"), "current_verdict": cell.verdict if cell else None,
+                    "current_reason": crypto.decrypt_text(cell.reason_enc) if cell and cell.reason_enc else ""})
+    return sorted(out, key=lambda row: (row["bidder_id"], row["seq"]))
+
+
 def model_requirements(db, task):
     """模型补查只查 ★ 与否决条款中本机判断不了的（V35-E-01）。"""
     from app.bid.requirements import KEY_GROUPS
@@ -151,7 +176,8 @@ def start(db, task):
     if problem is not None:
         raise problem
     project.model_state, project.model_error = "preparing", None
-    project.model_enc = None
+    previous = _state(project).get("previous_cells", {})
+    _save(project, {"previous_cells": previous})
     jobs.enqueue(db, "bid", {"task_id": str(task.id), "stage": "snippets"})
 
 
@@ -215,9 +241,11 @@ def view(db, task) -> dict:
            "ocr": {"done": done, "total": total}, "receipt": None, "bidders": [], "requirements": [], "sent_count": sent_count(db, task.id)}
     if task.policy == "local_only":
         return out
+    state = _state(project)
+    out["previous_cells"] = previous_cells_view(db, task, state)
+    out["notes"] = state.get("notes", [])
     if project.model_state in ("awaiting", "failed") and originals_expired(db, task.id):
         return {**out, "state": "failed", "error": ORIGINAL_EXPIRED_MSG}
-    state = _state(project)
     if not state.get("batches") or project.model_state not in ("awaiting", "failed", "running", "done"):
         return out
     names = {str(b.id): crypto.decrypt_text(b.name_enc) for b in _bidders(db, task)}
@@ -255,9 +283,12 @@ def receipt(db, task, state):
         left = remaining_calls(db, task.owner_id, model.id)
     except AppError:
         left = {"monthly": None, "daily": None}
+    notes = list(state.get("notes", []))
+    if any(v is not None and v < len(todo) for v in left.values()):
+        notes.append(f"本次需 {len(todo)} 次调用，剩余额度不足；未确认不会发送，部分候选不能视为已检查")
     return {"snippets": sum(len(s) for s in state["snippets"].values()), "chars": state.get("chars", 0),
             "protected": state.get("protected", 0), "calls": len(todo), "total_calls": len(state["batches"]),
-            "remaining": left, "notes": state.get("notes", [])}
+            "remaining": left, "notes": notes}
 
 
 def progress(db, task) -> dict:
@@ -527,6 +558,10 @@ def retrieve(requirements, per_bidder, matrix=None, queries=None, *, qualificati
                 types = _cert_types(text)
                 cert_anchor = next((s for s in scores if s[1] in certificates
                                     and (not types or types & certificates[s[1]])), None)
+                if cert_anchor is None and types:
+                    fallback = next((i for i in eligible if i in certificates and types & certificates[i]), None)
+                    if fallback is not None:
+                        cert_anchor = (0.0, fallback)
             # 保留得分最高的同类证照短页，豁免相对分截断，与报价页共用现有候选名额。
             reserved = {s[1]: s for s in (quote_anchor, cert_anchor) if s is not None}
             if reserved:
@@ -731,12 +766,15 @@ def prepare(db, task):
     rows = model_requirements(db, task)
     bidders = [b for b in _bidders(db, task)]
     nodes = _bid_nodes(db, task)
+    missing_bidders = sum(not nodes.get(b.id) for b in bidders)
     bidders = [b for b in bidders if nodes.get(b.id)]
     per = {b.id: passages(nodes[b.id]) for b in bidders}
     texts = {str(r.id): crypto.decrypt_text(r.text_enc) for r in rows}
     flat = [p for b in bidders for p in per[b.id]]
     matrix, engine = _embed(db, task, flat) if flat and texts else (None, None)
     notes = []
+    if missing_bidders:
+        notes.append(f"{missing_bidders} 家没有可检索的投标正文，未参与本次模型补查，请人工核对")
     queries = None
     if matrix is not None:
         split, offset = {}, 0
@@ -747,8 +785,18 @@ def prepare(db, task):
         queries = dict(zip(texts, engine.embed(list(texts.values()), "query")))
     else:
         notes.append("向量模型不可用，片段只按关键词检索，可能漏掉写法不同的内容")
-    qualifications = {str(r.id) for r in rows if r.group == "qualification"}
+    qualifications = {str(r.id) for r in rows if _cert_types(texts[str(r.id)])}
     links = retrieve(list(texts.items()), per, matrix, queries, qualifications=qualifications)
+    # 明确实际短页缺口，不把无候选等同于证照不存在。
+    missing_short = missing_bidders * len(qualifications)
+    for bid, req_links in links.items():
+        short_pages = _short_certificate_passages(per[bid])
+        for rid in qualifications:
+            types = _cert_types(texts[rid])
+            if not any(i in short_pages and types & short_pages[i] for i in req_links.get(rid, [])):
+                missing_short += 1
+    if missing_short:
+        notes.append(f"{missing_short} 处证照要求未检索到同类短页候选；不能据此判断证照不存在，须核对原件")
     # 去重编号：同一家的同一片段只发一次
     snippets, link_ids, chosen = {}, {}, {}
     for b in bidders:
@@ -776,15 +824,26 @@ def prepare(db, task):
     _write_redacted(db, {ids[loc]: text for loc, text in red_nodes.items() if loc in ids})
     requirements = {str(r.id): {"n": f"R{i}", "group": r.group, "text": red_reqs[str(r.id)]} for i, r in enumerate(rows, 1)}
     state = {"requirements": requirements, "snippets": snippets, "links": link_ids,
-             "codes": {str(b.id): f"[投标人{b.code}]" for b in bidders}, "protected": protected, "done": []}
+             "codes": {str(b.id): f"[投标人{b.code}]" for b in bidders}, "protected": protected, "done": [],
+             "material_version": task.material_version, "requirements_version": project.requirements_version,
+             "previous_cells": _state(project).get("previous_cells", {})}
     state["batches"] = _batches(state, red_nodes)
+    if state.get("budget_blocked"):
+        notes.append("单条要求超出待发字数上限；本次未准备发送，请人工核对该要求")
+    if omissions := state.get("budget_omissions"):
+        notes.append(f"{len(omissions)} 处要求因字数上限省略部分片段（含可能的证照短页）；遗漏内容不作否决依据")
     state["chars"] = sum(len(m["content"]) for i in range(len(state["batches"])) for m in _messages(state, i, red_nodes))
     done, total = ocr_progress({f.id: f for f in db.scalars(select(TaskFile).where(TaskFile.task_id == task.id))})
     if total > done:
         notes.append(f"扫描页识别中 {done} / {total}，尚未识别的页不在检索范围内；识别完成后可“重新准备”")
     state["notes"] = notes
     _save(project, state)
-    project.model_state, project.model_error = "awaiting", None
+    if state.get("budget_blocked"):
+        project.model_state, project.model_error = "failed", "单条要求或正文超出补查字数上限，未发送"
+    elif not state["batches"]:
+        project.model_state, project.model_error = "failed", "没有可补查的投标材料，未发送"
+    else:
+        project.model_state, project.model_error = "awaiting", None
     logger.info("标书模型核对片段已准备 task=%s 投标人=%s 片段=%s 批次=%s", task.id, len(bidders),
                 sum(len(s) for s in snippets.values()), len(state["batches"]))
 
@@ -813,21 +872,42 @@ def _snippet_text(snippet, red):
 
 
 def _batches(state, red):
-    """按家合并：一家的全部要求尽量一次发完，超过字数上限时分批。"""
+    """按家分批，一条超预算则保守限量或中止；预览与发送共用最终候选。"""
     out = []
+    budget = CHUNK - 256  # 预留投标人、分批标题与片段编号固定开销
+    omissions = []
     for bid, links in state["links"].items():
         sizes = {s["id"]: len(_snippet_text(s, red)) + 8 for s in state["snippets"][bid]}
         current, size, seen = None, 0, set()
         for rid, ids in links.items():
-            cost = len(state["requirements"][rid]["text"]) + 40 + sum(sizes[i] for i in ids if i not in seen)
-            if current is None or (current["reqs"] and size + cost > CHUNK):
+            fixed = len(state["requirements"][rid]["text"]) + 40
+            if fixed > budget:
+                state["budget_blocked"] = True
+                return []
+            kept = list(ids)
+            while kept and fixed + sum(sizes[i] for i in kept) > budget:
+                kept.pop()
+            if kept != ids:
+                omissions.append({"bidder_id": bid, "requirement_id": rid, "count": len(ids) - len(kept)})
+                links[rid] = kept
+            cost = fixed + sum(sizes[i] for i in kept if i not in seen)
+            if current is None or (current["reqs"] and size + cost > budget):
                 current, size, seen = {"bidder_id": bid, "reqs": [], "snippets": []}, 0, set()
                 out.append(current)
-                cost = len(state["requirements"][rid]["text"]) + 40 + sum(sizes[i] for i in ids)
+                cost = fixed + sum(sizes[i] for i in kept)
             current["reqs"].append(rid)
-            current["snippets"] += [i for i in ids if i not in seen]
-            seen.update(ids)
+            current["snippets"] += [i for i in kept if i not in seen]
+            seen.update(kept)
             size += cost
+    state["budget_omissions"] = omissions
+    for bid, snippets in state["snippets"].items():
+        used = {i for batch in out if batch["bidder_id"] == bid for i in batch["snippets"]}
+        state["snippets"][bid] = [s for s in snippets if s["id"] in used]
+    # 估算不替代最终正文的真实字数校验。
+    trial = {**state, "batches": out}
+    if any(len(_messages(trial, i, red)[1]["content"]) > CHUNK for i in range(len(out))):
+        state["budget_blocked"] = True
+        return []
     return out
 
 
@@ -858,6 +938,9 @@ def _messages(state, index, red):
 
 def messages(db, task, state, index):
     """由数据库中的片段脱敏文本重新生成第 index 批的消息（确认与发送时都重新生成）。"""
+    if (state.get("material_version") != task.material_version
+            or state.get("requirements_version") != _project(db, task).requirements_version):
+        raise _Stale
     snippets = {s["id"]: s for s in state["snippets"][state["batches"][index]["bidder_id"]]}
     locs = [l for sid in state["batches"][index]["snippets"] for l in snippets[sid]["locs"]]
     # 历史待发片段可能引用非正文，缺失任何位置均走 _Stale，整批退回重新准备。
@@ -892,6 +975,9 @@ def apply(db, task, state, index, items):
     """校验一批的模型输出并写入单元格与问题条目；返回写入的单元格数。不提交。
     引文须出自所引片段（quote 校验），对不上的仍记录判断，标“待核实”。"""
     from app.redaction import engine as E
+    if (state.get("material_version") != task.material_version
+            or state.get("requirements_version") != _project(db, task).requirements_version):
+        raise _Stale
     batch = state["batches"][index]
     bid = batch["bidder_id"]
     bidder_uuid = uuid.UUID(bid)
@@ -907,6 +993,44 @@ def apply(db, task, state, index, items):
     old_cells = {(c.requirement_id, c.bidder_id): c for c in db.scalars(select(BidCell).where(
         BidCell.task_id == task.id, BidCell.bidder_id == bidder_uuid, BidCell.source == "model"))}
     old_items = {}
+    # 批次整体校验：缺答、重复或混入其他投标人的片段均不得沿用陈旧单元格。
+    identities = []
+    invalid = False
+    for item in items:
+        if not isinstance(item, dict):
+            invalid = True
+            continue
+        rid = by_n.get(str(item.get("req") or "").strip("[] "))
+        verdict = VERDICTS.get(str(item.get("verdict") or "").strip())
+        raw = item.get("snippet") or []
+        raw = raw if isinstance(raw, list) else re.split(r"[,，、\s]+", str(raw))
+        declared = str(item.get("bidder_id") or bid)
+        if rid not in reqs or verdict is None or declared != bid or any(str(ref).strip("[] ") not in snippets for ref in raw if ref):
+            invalid = True
+        identities.append(rid)
+    actual = Counter(identities)
+    if invalid or set(actual) != set(batch["reqs"]) or any(n != 1 for n in actual.values()):
+        # 旧值留在加密批次记录中以便核查，当前态整体降为待核，旧严重/提示不残留。
+        history = state.setdefault("previous_cells", {})
+        for rid in batch["reqs"]:
+            if rid not in reqs:
+                continue
+            key = (uuid.UUID(rid), bidder_uuid)
+            cell = old_cells.get(key)
+            if cell is None:
+                cell = BidCell(task_id=task.id, requirement_id=key[0], bidder_id=bidder_uuid, source="model")
+                db.add(cell)
+            else:
+                old_reason = crypto.decrypt_text(cell.reason_enc) if cell.reason_enc else ""
+                if not old_reason.startswith("该批补查缺答、重复或身份不符"):
+                    history[f"{bid}:{rid}"] = {"verdict": cell.verdict, "cite": cell.cite,
+                        "locs": cell.locs, "reason": old_reason}
+            cell.verdict, cell.cite, cell.locs = "unclear", "unverified", []
+            cell.reason_enc = crypto.encrypt_text("该批补查缺答、重复或身份不符，等待人工核对；不沿用上次判断")
+        for it in db.scalars(select(BidItem).where(BidItem.task_id == task.id, BidItem.source == "model")):
+            if it.bidder_ids == [bid] and str(it.requirement_id) in batch["reqs"]:
+                db.delete(it)
+        return 0
     for it in db.scalars(select(BidItem).where(BidItem.task_id == task.id, BidItem.source == "model")):
         if it.bidder_ids == [bid] and str(it.requirement_id) in batch["reqs"]:
             db.delete(it)
@@ -950,6 +1074,9 @@ def apply(db, task, state, index, items):
                 source = nodes.get(where[0], ("", ""))[0]
         place = [{"file_id": snippets_file(snippets, l), "loc": l, "page": pages.get(l)} for l in where]
         reason = snippet_refs(check(str(item.get("reason") or "").strip(), mapping, bid=True).text, own)[:500]
+        budget_gap = any(g["bidder_id"] == bid and g["requirement_id"] == rid for g in state.get("budget_omissions", []))
+        if budget_gap and verdict in ("yes", "no"):
+            scope_gap = scope_gap or "该要求有片段因字数上限未发送，不能确定响应情况"
         adjusted = scope_gap and verdict in ("yes", "no")
         cell = old_cells.pop((uuid.UUID(rid), bidder_uuid), None)
         if cell is None:
@@ -970,7 +1097,10 @@ def apply(db, task, state, index, items):
             rows.append({"label": "所引片段" + ("（引文未能在片段中核实）" if cite == "unverified" else ""),
                          "places": {bid: [{**place[0], "excerpt": excerpt}]}})
         if verdict == "no":
+            from app.bid.certificates import is_certificate_requirement
             gap = scope_gap or _nonresponse_evidence_gap(cite, reason)
+            if is_certificate_requirement(text):
+                gap = gap or "证照严重等级只由本机核实的适用条款、日期及同类原件证据确定"
             article = _VETO.get(group) if gap is None else None
             title = "响应待核实" if gap else "疑似未响应"
             if gap:
@@ -1057,8 +1187,16 @@ def run(db, task):
         state = _state(project)
         try:
             written = apply(db, task, state, index, items)
+        except _Stale:
+            _fail(db, task_id, "补查材料有变化，请重新准备")
+            return
         except (ValueError, TypeError, AttributeError):
             _fail(db, task_id, "模型返回的内容无法识别，可再次确认继续未完成的部分")
+            return
+        if written != len(state["batches"][index]["reqs"]):
+            project.model_state, project.model_error = "failed", "该批补查缺答、重复或身份不符，已转待核，可再次确认补查"
+            _save(project, state)
+            db.commit()
             return
         state.setdefault("done", []).append(index)
         _save(project, state)

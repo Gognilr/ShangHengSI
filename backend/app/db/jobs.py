@@ -21,6 +21,7 @@ STALE_AFTER = timedelta(minutes=15)
 PARSE_INTERNAL_MSG = "解析时发生内部错误，请重新上传；仍然失败请联系管理员"
 REVIEW_INTERNAL_MSG = "审核时发生内部错误，请重新审核；仍然失败请联系管理员"
 BACKUP_INTERRUPTED_MSG = "备份中断"
+REVIEW_RECOVERY_MSG = "审核执行中断，未自动重发。请核对已发送的分组、模型账单和结果后再决定是否重新审核。"
 
 
 def make_worker_id(index: int) -> str:
@@ -71,20 +72,28 @@ def claim(db: Session, worker_id: str, types: tuple[str, ...], *, bid_ocr: bool 
     return job
 
 
-def heartbeat(db: Session, job_id: int) -> None:
-    db.execute(update(Job).where(Job.id == job_id, Job.status == "running").values(heartbeat_at=func.now()))
+def _claimed(job_id, lease):
+    conditions = [Job.id == job_id]
+    if lease is not None:
+        owner, attempt = lease
+        conditions.extend((Job.status == "running", Job.locked_by == owner, Job.attempts == attempt))
+    return conditions
+
+
+def heartbeat(db: Session, job_id: int, *, lease=None) -> None:
+    db.execute(update(Job).where(*_claimed(job_id, lease), Job.status == "running").values(heartbeat_at=func.now()))
     db.commit()
 
 
-def complete(db: Session, job_id: int) -> None:
-    db.execute(update(Job).where(Job.id == job_id).values(status="done", finished_at=func.now()))
+def complete(db: Session, job_id: int, *, lease=None) -> None:
+    db.execute(update(Job).where(*_claimed(job_id, lease)).values(status="done", finished_at=func.now()))
     db.commit()
 
 
-def fail(db: Session, job_id: int, error_code: str) -> None:
+def fail(db: Session, job_id: int, error_code: str, *, lease=None) -> None:
     """置 failed，并按 finalize_failed 收尾业务状态。error_code 只能是异常类名或错误码，不得带消息内容。"""
     job = db.execute(
-        update(Job).where(Job.id == job_id)
+        update(Job).where(*_claimed(job_id, lease))
         .values(status="failed", last_error=error_code, finished_at=func.now())
         .returning(Job.type, Job.payload)
     ).one_or_none()
@@ -169,10 +178,13 @@ def finalize_failed(db: Session, job_type: str, payload: object) -> None:
 def requeue_stale(db: Session, *, stale_after: timedelta = STALE_AFTER) -> int:
     """心跳超时的 running 任务：未用完次数的置回 queued，否则置 failed。返回处理的条数。"""
     cutoff = func.now() - stale_after
+    stamp = func.coalesce(Job.heartbeat_at, Job.created_at)
+    # 启动时其他任务可以立即恢复，不允许用 0 秒超时抢占另一个还在发送的审核 worker。
+    review_cutoff = func.now() - max(stale_after, STALE_AFTER)
     stale = (
         db.execute(
             select(Job)
-            .where(Job.status == "running", func.coalesce(Job.heartbeat_at, Job.created_at) < cutoff)
+            .where(Job.status == "running", stamp < cutoff, (Job.type != "review") | (stamp < review_cutoff))
             .with_for_update(skip_locked=True)
         )
         .scalars()
@@ -180,6 +192,19 @@ def requeue_stale(db: Session, *, stale_after: timedelta = STALE_AFTER) -> int:
     )
     for job in stale:
         job.locked_by = None
+        rid = _uuid(job.payload, "run_id") if job.type == "review" else None
+        if rid is not None:
+            # 与网关准入同序锁任务和轮次。当前证据不支持按分组重放；不凭计数猜哪组未发。
+            tid = db.scalar(select(ReviewRun.task_id).where(ReviewRun.id == rid))
+            task = db.get(Task, tid, with_for_update=True) if tid else None
+            run = db.get(ReviewRun, rid, with_for_update=True, populate_existing=True) if task else None
+            if run is not None and run.status == "running":
+                db.execute(delete(Finding).where(Finding.run_id == rid, Finding.seq < 0))
+                run.status, run.error_message, run.finished_at = "failed", REVIEW_RECOVERY_MSG, utcnow()
+                job.status, job.last_error, job.finished_at = "failed", "HEARTBEAT_TIMEOUT", func.now()
+                if task.status == "reviewing" and task.latest_run_id in (None, rid):
+                    task.status, task.last_activity_at = "reviewed", utcnow()
+                continue
         if job.attempts < job.max_attempts:
             job.status = "queued"
         else:

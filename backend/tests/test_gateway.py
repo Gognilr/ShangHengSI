@@ -267,35 +267,83 @@ def test_rescan_blocks_unreplaced_phone_without_task(gw, db_sessionmaker, monkey
     assert [r.category for r in exc.value.reasons] == ["PHONE"]
 
 
-def test_retries_then_success(gw, db_sessionmaker, monkeypatch):
-    requests = use(monkeypatch, ["http_500", "timeout", "normal"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_retries_then_success(gw, db_sessionmaker, monkeypatch, stream):
+    # 明确未建立连接及明确 HTTP 拒收仍允许有限重试。未发的一次不冒充模型实际接收。
+    attempts, delivered = [], []
+    normal = mock_transport("normal", delivered)
+    def handle(req):
+        attempts.append(req)
+        if len(attempts) == 1:
+            raise httpx.ConnectTimeout("fictional connect timeout", request=req)
+        if len(attempts) == 2:
+            return httpx.Response(429, json={"error": {"message": "fictional rejection"}})
+        return normal.handle_request(req)
+    monkeypatch.setattr(gateway, "TRANSPORT", httpx.MockTransport(handle))
     with db_sessionmaker() as db:
-        r = call_model(db, purpose="review", messages=REVIEW_MESSAGES)
+        r = call_model(db, purpose="review", messages=REVIEW_MESSAGES,
+                       on_delta=(lambda _: None) if stream else None)
         rows = calls(db)
-    assert gw == [10, 30]  # 间隔 10 秒、30 秒
-    assert len(requests) == 3 and [c.status for c in rows] == ["error", "error", "sent"]
-    assert rows[0].error_message == "模型服务调用失败（HTTP 500）" and rows[1].error_message == "模型服务响应超时"
+        assert usage.monthly_sent_calls(db) == 1  # 明确未发/拒收不是有效完成
+    assert gw == [10, 30]
+    assert len(attempts) == 3 and len(delivered) == 1
+    assert all(json.loads(req.content)["messages"] == REVIEW_MESSAGES for req in attempts)
+    assert [c.status for c in rows] == ["error", "error", "sent"]
+    assert [c.error_code for c in rows] == ["NOT_SENT", "HTTP_ERROR", None]
     assert r.llm_call_id == rows[2].id
-    with db_sessionmaker() as db:
-        assert usage.monthly_sent_calls(db) == 1  # 重试失败的不计入用量
 
 
-@pytest.mark.parametrize("mode,code", [("http_500", "HTTP_ERROR"), ("timeout", "TIMEOUT")])
-def test_retries_exhausted(gw, db_sessionmaker, monkeypatch, mode, code):
-    requests = use(monkeypatch, mode)
+def test_retries_exhausted(gw, db_sessionmaker, monkeypatch):
+    requests = []
+    def handle(req):
+        requests.append(req)
+        raise httpx.ConnectError("fictional connect error", request=req)
+    monkeypatch.setattr(gateway, "TRANSPORT", httpx.MockTransport(handle))
     with db_sessionmaker() as db:
         with pytest.raises(GatewayError) as exc:
             call_model(db, purpose="review", messages=REVIEW_MESSAGES)
-        assert exc.value.code == code and len(requests) == 3
+        assert exc.value.code == "NOT_SENT" and len(requests) == 3 and gw == [10, 30]
         assert [c.status for c in calls(db)] == ["error"] * 3
         assert exc.value.llm_call_id == calls(db)[-1].id
+        assert usage.monthly_sent_calls(db) == 0
+
+
+@pytest.mark.parametrize("mode", ["http_500", "timeout"])
+def test_unknown_delivery_stops_before_automatic_retry_and_holds_quota(gw, db_sessionmaker, monkeypatch, make_user, mode):
+    # 用原 500/ReadTimeout/正常响应序列与原审核消息。若代码有误重发，替身会回复合法 JSON。
+    requests = use(monkeypatch, ["http_500", "timeout", "normal"] if mode == "http_500" else ["timeout", "normal"])
+    user = make_user("uncertain")
+    with db_sessionmaker() as db:
+        configure(db, "model.monthly_call_cap", 1)
+        configure(db, "model.user_daily_cap", 1)
+        db.commit()
+        with pytest.raises(GatewayError) as exc:
+            call_model(db, purpose="review", messages=REVIEW_MESSAGES, user_id=user.id)
+        assert exc.value.code == "DELIVERY_UNKNOWN" and gw == []
+        (row,) = calls(db)
+        assert row.id == exc.value.llm_call_id and row.status == "error"
+        assert row.error_code == "DELIVERY_UNKNOWN" and row.cost is None
+        assert row.tokens_in == row.tokens_out == 0  # 未取得用量，不能补记成功或推断费用
+        assert row.request_text_enc is row.response_text_enc is None
+        assert row.request_text is row.response_text is None
+        assert usage.monthly_usage(db)["calls"] == 0
+        assert usage.remaining_calls(db, user.id, 1) == {"monthly": 0, "daily": 0}
+        with pytest.raises(GatewayError) as capped:
+            call_model(db, purpose="review", messages=REVIEW_MESSAGES, user_id=user.id)
+        assert capped.value.code == "CAP_REACHED"
+        assert len(calls(db)) == 1
+    assert len(requests) == 1 and json.loads(requests[0].content)["messages"] == REVIEW_MESSAGES
 
 
 @pytest.mark.parametrize("retry", [False, True])
 def test_local_only_uses_latest_policy_before_send(gw, db_sessionmaker, make_user, monkeypatch, retry):
     """策略切换早于流式发送或自动重试时，旧会话缓存不能放行。"""
     user = make_user("alice")
-    requests = use(monkeypatch, "http_500")
+    requests = []
+    def handle(req):
+        requests.append(req)
+        raise httpx.ConnectTimeout("fictional connect timeout", request=req)
+    monkeypatch.setattr(gateway, "TRANSPORT", httpx.MockTransport(handle))
     with db_sessionmaker() as db:
         task = Task(owner_id=user.id, title="虚构测试", stance="sales", source="outgoing",
                     policy="ai", status="reviewing")
@@ -335,7 +383,7 @@ def test_retry_false_sends_once(gw, db_sessionmaker, monkeypatch):
     with db_sessionmaker() as db:
         with pytest.raises(GatewayError) as exc:
             call_model(db, purpose="chat", messages=REVIEW_MESSAGES, retry=False)
-        assert exc.value.code == "HTTP_ERROR" and len(requests) == 1 and gw == []
+        assert exc.value.code == "DELIVERY_UNKNOWN" and len(requests) == 1 and gw == []
         assert [c.status for c in calls(db)] == ["error"]
 
 
@@ -405,10 +453,14 @@ def test_prd_a03_migrate_legacy_outbound_bodies_and_retry(gw, db_sessionmaker):
 
 
 def test_bad_response_shape(gw, db_sessionmaker, monkeypatch):
-    monkeypatch.setattr(gateway, "TRANSPORT", httpx.MockTransport(lambda r: httpx.Response(200, text="<html>gateway</html>")))
+    requests = []
+    def handle(req):
+        requests.append(req)
+        return httpx.Response(200, text="<html>gateway</html>")
+    monkeypatch.setattr(gateway, "TRANSPORT", httpx.MockTransport(handle))
     with db_sessionmaker() as db, pytest.raises(GatewayError) as exc:
         call_model(db, purpose="review", messages=REVIEW_MESSAGES)
-    assert exc.value.code == "BAD_RESPONSE"
+    assert exc.value.code == "DELIVERY_UNKNOWN" and len(requests) == 1 and gw == []
 
 
 def test_non_json_content_is_returned_for_validation(gw, db_sessionmaker, monkeypatch):

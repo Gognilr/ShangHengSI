@@ -176,6 +176,10 @@ def test_delta_review_three_drafts(files_dir, session_client, db_sessionmaker, m
     assert carry == {"付款期限过长": "resolved", "交货期限未约定起算": "unchanged", "缺少验收条款": "persists",
                      "质量保证期起算不明": "new"}
     assert d2["findings"][-1]["carry"] == "resolved" and d2["findings"][-1]["carry_note"] == "模拟依据"
+    # 付款方式只截了旧句开头；即使两稿都出现该短语，已改的完整原条款不能沿用旧“逐字”。
+    assert next(f for f in d1["findings"] if f["title"] == "付款期限过长")["cite_status"] == "verified"
+    assert d2["findings"][-1]["cite_status"] == "unverified"
+    assert next(f for f in d2["findings"] if f["title"] == "交货期限未约定起算")["cite_status"] == "verified"
     assert d2["scope"] == "delta" and d2["base_run_no"] == 1 and d2["draft_no"] == 2
     assert d2["coverage"]["notes"][0].startswith("增量复审：对照第 1 稿，审核了变化的")
     assert d2["coverage"]["summary"].startswith("增量复审沿用第 1 轮的逐条结论")
@@ -326,3 +330,18 @@ def test_v395_b03_explicit_reference_and_originals(files_dir, session_client, db
     assert c.put(f"{BASE}/{sid}/files/{two['id']}/draft", headers=h, json={"prev_file_id": None}).status_code == 200
     assert c.post(url + "check", headers=h, json=body).status_code == 409
     assert len(model) == calls
+
+
+def test_base_gap_origin_survives_two_drafts_without_relabeling_as_answered():
+    from types import SimpleNamespace
+    from app.review.coverage import inherited_parts, gap_count
+    part = dict(index=2, kind="chunk", first_loc="F1-P3", last_loc="F1-P4",
+                states={"C-01": "issue", "C-02": "unanswered", "C-03": "failed"})
+    original = SimpleNamespace(run_no=1, status="partial", coverage={"request_parts": [part]})
+    inherited, unknown = inherited_parts(original, {"F1-P3": "F2-P7", "F1-P4": "F2-P8"})
+    assert not unknown and gap_count(inherited) == 2 and inherited[0]["origin_run_no"] == 1
+    assert inherited[0]["current_range"] == ["F2-P7", "F2-P8"] and part["states"]["C-01"] == "issue"
+    changed = SimpleNamespace(run_no=2, status="partial", coverage={"request_parts": inherited})
+    again, unknown = inherited_parts(changed, {})
+    assert again[0]["origin_run_no"] == 1 and not again[0]["current_range"] and gap_count(again) == 2
+    assert inherited_parts(SimpleNamespace(run_no=3, status="partial", coverage={}), {}) == ([], 3)

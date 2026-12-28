@@ -95,6 +95,7 @@ class Sanctions(BaseModel):
 
 
 class RequirementResultOut(BaseModel):
+    coverage_notes: list[str] = []
     req_id: str
     req_source: str
     req_text: str
@@ -990,8 +991,18 @@ def run_detail(db: DbSession, run: ReviewRun, *, include_pages=False) -> RunDeta
     reasons = (sources or {}).get("sanctions", [])
     req_sources = (sources or {}).get("requirements", {})
     note_sources = (sources or {}).get("requirement_notes", req_sources)
+    from app.review.coverage import gap_notes
+    parts = (run.coverage or {}).get("request_parts", [])
+    receipt = ({k: v for k, v in run.receipt.items()
+                if k not in {"rules_proof_v1", "local_proof_v1", "result_sources_v1"}} if run.receipt else None)
+    if receipt is not None and "request_parts" in (run.coverage or {}):
+        from app.review.coverage import gap_count
+        if not run.coverage.get("unknown_partial_origin"):
+            receipt["coverage_gap_count"] = gap_count(run.coverage["request_parts"])
+        else:
+            receipt["coverage_scope_unknown"] = True
     detail = RunDetail(
-        receipt=({k: v for k, v in run.receipt.items() if k not in {"rules_proof_v1", "local_proof_v1", "result_sources_v1"}} if run.receipt else run.receipt),
+        receipt=receipt,
         template=snapshot(db,run),
         id=run.id, task_id=run.task_id, run_no=run.run_no, status=run.status, error_message=run.error_message,
         stance=run.stance, source=run.source, user_note=view.text(run.user_note), main_doc_type=run.main_doc_type,
@@ -1003,7 +1014,7 @@ def run_detail(db: DbSession, run: ReviewRun, *, include_pages=False) -> RunDeta
         sanctions=Sanctions(level=run.sanctions_level,
                             reasons=[resolved(str(r), reasons[i] if i < len(reasons) else [] if sources is not None else None) or ""
                                      for i, r in enumerate(run.sanctions_reasons or [])]),
-        requirement_results=[RequirementResultOut(req_id=r.req_id, req_source=r.req_source, req_text=resolved(r.req_text, req_sources.get(r.req_id, []) if sources is not None else None) or "",
+        requirement_results=[RequirementResultOut(coverage_notes=list(gap_notes(parts, r.req_id)), req_id=r.req_id, req_source=r.req_source, req_text=resolved(r.req_text, req_sources.get(r.req_id, []) if sources is not None else None) or "",
                                                   dimension=r.dimension, verdict=r.verdict, note=resolved(r.note, note_sources.get(r.req_id, []) if sources is not None else None),
                                                   unable_reason=normalize_unable_reason(r.verdict, r.unable_reason))
                              for r in results],

@@ -227,16 +227,58 @@ def _quote_original(quote, node):
     return node.text[min(a for a, b in ranges):max(b for a, b in ranges)] if ranges else None
 
 
-def _cite_status(f: FindingOut, locs: list[str], nodes: dict[str, DocNodeView]) -> str:
-    if f.missing:
-        return "missing"
-    if not locs or not f.quote:
-        return "unverified"
-    texts = [with_clause_no(nodes[loc].redacted_text, nodes[loc].clause_no) for loc in locs]
-    candidates = list(texts)
-    if len(texts) > 1:  # 引用可能跨越多个位置：带编号和不带编号两种拼法都比较
-        candidates += ["".join(texts), "".join(nodes[loc].redacted_text for loc in locs)]
-    return "verified" if any(quote_matches(f.quote, t) for t in candidates) else "unverified"
+_VALUE_TOKEN = re.compile(
+    r"\[[^\[\]\n]+\]|"
+    r"\d{4}(?:[-./年]\d{1,2})(?:[-./月]\d{1,2}[日号]?)?|"
+    r"(?:(?:人民币|美元|欧元|USD|CNY|EUR|[¥￥$€])\s*)?[+\-＋－−]?"
+    r"[零〇一二三四五六七八九十百千万亿两\d]+(?:[,，]\d{3})*(?:[.．]\d+)?[十百千万亿]*"
+    r"(?:\s*(?:[%％‰‱]|人民币|美元|欧元|港元|元|工作日|自然日|日历日|个月|日|天|周|年))?"
+)
+_NEGATIVE_LEAD = re.compile(
+    r"(?:不(?:得|能|应当|应|可以|可|准|许|必)?|未(?:经|获|能)?|无(?:须|需|权)?|禁(?:止)?|勿|严禁|免(?:于|除)?|非"
+    r"|\b(?:not|never|without)(?:\s+be)?)\s*$", re.I)
+
+
+def _safe_quote_edges(text, at, end):
+    # 要求字符本身严格匹配，再防止从否定词中间/之后起引或截取数值、单位、日期或代号的一半。
+    if _NEGATIVE_LEAD.search(text[max(0, at - 24):at]):
+        return False
+    for m in _VALUE_TOKEN.finditer(text):
+        lo, hi = m.span()
+        while lo < hi and text[lo].isspace():
+            lo += 1
+        if lo < at < hi or lo < end < hi:
+            return False
+    for i in (at, end):
+        if 0 < i < len(text) and text[i-1].isascii() and text[i].isascii() and text[i-1].isalpha() and text[i].isalpha():
+            return False
+    return True
+
+
+def _verified_loc(quote, locs, nodes, chunk):
+    """逐字连续且能唯一回指真实节点。相似、跨段拼接、汇总生成文字都不是逐字证据。"""
+    if not quote or not quote.strip() or not locs:
+        return None
+    claimed = set(locs)
+    file_ids = {loc.partition("-")[0] for loc in locs}
+    hit = None
+    for loc, node in nodes.items():
+        if node.part != "body" or node.target_loc or loc.partition("-")[0] not in file_ids:
+            continue
+        text = with_clause_no(node.redacted_text, node.clause_no)
+        at = text.find(quote)
+        if at < 0:
+            continue
+        if hit is not None or text.find(quote, at + 1) >= 0 or not _safe_quote_edges(text, at, at + len(quote)):
+            return None
+        hit = loc
+    if hit not in claimed:
+        return None
+    if chunk is not None and chunk.pieces:
+        prefix = f"[{hit}] "
+        if not any(line.startswith(prefix) and quote in line[len(prefix):] for line in chunk.lines):
+            return None
+    return hit
 
 
 # ---------------------------------------------------------------- 主流程
@@ -364,10 +406,12 @@ def validate_output(raw: str, ctx: ReviewContext, nodes: dict[str, DocNodeView],
     findings = []
     for f in out.findings:
         locs = list(dict.fromkeys(loc.strip() for loc in f.locs if loc.strip() in allowed))  # 第 3 条
-        status = _cite_status(f, locs, nodes)  # 第 4 条
+        matched = None if f.missing else _verified_loc(f.quote, locs, nodes, chunk)
+        status = "missing" if f.missing else "verified" if matched else "unverified"
         snapshot = original = None
-        if status == "verified":  # 第 5 条：按第一个 loc 取原文快照
-            first = nodes[locs[0]]
+        if matched:
+            locs = [matched, *(loc for loc in locs if loc != matched)]
+            first = nodes[matched]
             snapshot = with_clause_no(first.text, first.clause_no)
             original = _quote_original(f.quote, first)
         # 汇总行回到表头。
@@ -404,6 +448,7 @@ class ChunkOutcome:
     error: str | None = None  # 失败原因（给用户看的中文，不含原文）
     tokens_in: int = 0  # 失败分段已消耗的 token（成功分段的在 review 中）
     tokens_out: int = 0
+    request_parts: list[dict] = field(default_factory=list)
 
 
 def merge_reviews(ctx: ReviewContext, outcomes: list[ChunkOutcome]) -> ValidatedReview:
@@ -523,6 +568,9 @@ class FindingStream:
             i = self.pos
             while i < len(text) and text[i].isspace():
                 i += 1
+            if i == len(text):
+                self.pos = i
+                return
             if self.state == "start" and text[i] == "`" and len(text) - i < 3:
                 return
             if self.state == "start" and text[i:i + 3] == "```":

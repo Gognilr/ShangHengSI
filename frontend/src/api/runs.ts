@@ -31,6 +31,7 @@ export interface RunListItem {
 }
 
 export interface RequirementResult {
+  coverage_notes?: string[]
   req_id: string
   req_source: string
   req_text: string
@@ -115,6 +116,8 @@ export type Carry = 'new' | 'persists' | 'unchanged' | 'resolved'
 
 /** 外发回执（SPEC 18.29）：只有数字、布尔与模型显示名；旧轮次为 null。 */
 export interface RunReceipt {
+  coverage_gap_count?: number
+  coverage_scope_unknown?: boolean
   model: string | null
   protected: Record<string, number>
   protected_total: number

@@ -30,8 +30,8 @@ from app.db.models import DocNode, Finding, LlmCall, RequirementResult, ReviewRu
 from app.llm.gateway import GatewayError, describe_reasons
 from app.redaction.leaks import public_review_block, review_fingerprint
 from app.redaction.recheck import recheck_context
-from app.review.chunking import Chunk, effective_limit, outbound_lines, split_chunks
-from app.review.coverage import build_coverage
+from app.review.chunking import BodyLimitError, Chunk, effective_limit, outbound_lines, split_chunks
+from app.review.coverage import build_coverage, gap_count, request_part
 from app.review.prompt import ReviewContext, build_messages, split_outbound
 from app.review.requirements import Requirement, group_requirements
 from app.review.service import build_context, review_input_options, rules_proof
@@ -138,7 +138,7 @@ def _ordered(db: Session, task_id: uuid.UUID, findings: list) -> list:
 
 
 def _save(db: Session, run_id: uuid.UUID, ctx: ReviewContext, review: ValidatedReview, *, chunk_count: int = 1,
-          failed: list[dict] | None = None) -> None:
+          failed: list[dict] | None = None, request_parts: list[dict] | None = None) -> None:
     failed = failed or []
     found = _reload(db, run_id)
     if found is None:
@@ -193,9 +193,10 @@ def _save(db: Session, run_id: uuid.UUID, ctx: ReviewContext, review: ValidatedR
     run.tokens_out += review.tokens_out
     run.chunk_count = chunk_count
     run.failed_chunks = failed
-    run.coverage = build_coverage(db, task, ctx, review, chunk_count, failed)
+    run.coverage = {**build_coverage(db, task, ctx, review, chunk_count, failed),
+                    "request_parts": request_parts or []}
     unable = any(r.verdict == "unable" for r in review.requirement_results)
-    run.status = "partial" if failed or unable else "completed"
+    run.status = "partial" if failed or unable or gap_count(request_parts or []) else "completed"
     run.error_message = _partial_message(failed) if failed else None
     run.finished_at = now
     if task.kind != "assistant":  # 会话的状态不随审核轮次变化（V32-A-02）
@@ -232,6 +233,7 @@ def _save_delta(db: Session, run: ReviewRun, task: Task, ctx: ReviewContext, rev
     base = db.get(ReviewRun, plan.base_run.id)
     olds = {f.id: f for f in db.scalars(select(Finding).where(Finding.run_id == base.id))}
     rows: list[Finding] = []
+    checked_nodes = None
     for prior in plan.priors:
         old = olds.get(prior.finding_id)
         if old is None or prior.action == "drop":
@@ -244,6 +246,19 @@ def _save_delta(db: Session, run: ReviewRun, task: Task, ctx: ReviewContext, rev
             carry, note = ("persists", NOTE_IGNORED) if prior.touched else ("unchanged", None)
         row = Finding(run_id=run.id, task_id=task.id, seq=0, locs=prior.locs, carry=carry, carry_note=note,
                       prev_finding_id=old.id, **{k: getattr(old, k) for k in _CARRIED})
+        if row.cite_status == "verified":
+            # 上轮的“逐字”不是本稿的证明：本轮必须在选中的真实文件中唯一命中，
+            # 且整条原句快照相同；不能用旧代号在另一稿还原或用最新材料填历史。
+            from app.parsing.model import with_clause_no
+            from app.review.validate import _verified_loc
+            if checked_nodes is None:
+                checked_nodes = load_node_views(db, task.id, file_ids=ctx.file_ids) if ctx.file_ids else {}
+            hit = _verified_loc(old.quote_model, prior.locs, checked_nodes, None)
+            if (not hit or not old.quote_snapshot_enc
+                    or crypto.decrypt_text(old.quote_snapshot_enc) != with_clause_no(checked_nodes[hit].text, checked_nodes[hit].clause_no)):
+                row.cite_status, row.quote_snapshot_enc, row.quote_orig_enc = "unverified", None, None
+            else:
+                row.locs = [hit, *(loc for loc in prior.locs if loc != hit)]
         rows.append(row)
     kept = [r for r in rows if r.carry != "resolved"]
     for f in review.findings:
@@ -327,13 +342,15 @@ def _save_delta(db: Session, run: ReviewRun, task: Task, ctx: ReviewContext, rev
     run.failed_chunks = failed
     summary = ValidatedReview(run.doc_summary, results, [], run.sanctions_level, run.sanctions_reasons)
     coverage = build_coverage(db, task, ctx, summary, chunk_count, failed)
+    coverage["request_parts"] = plan.inherited
+    coverage["unknown_partial_origin"] = plan.unknown_partial_origin
     coverage["requirements"]["total"] = len(results)
     coverage["delta"] = {**plan.coverage(), "new": sum(r.carry == "new" for r in rows),
                          "persists": sum(r.carry in ("persists", "unchanged") for r in rows),
                          "resolved": len(done)}
     run.coverage = coverage
     unable = any(r.verdict == "unable" for r in results)
-    run.status = "partial" if failed or unable else "completed"
+    run.status = "partial" if failed or unable or plan.inherited or plan.unknown_partial_origin else "completed"
     run.error_message = _partial_message(failed) if failed else None
     run.finished_at = now
     task.error_message = None
@@ -353,7 +370,7 @@ def run_review(db: Session, run_id: uuid.UUID) -> None:
     task = db.get(Task, run.task_id) if run is not None else None
     if run is None or task is None:  # 已删除
         return
-    if run.status not in ("queued", "running"):  # 重复投递；running 是 worker 异常退出后的重新入队
+    if run.status != "queued":  # 同轮重复投递不重开；运行中失联由队列核对，不整轮重发。
         return
     if task.policy != "ai":  # A-04：创建轮次的接口已拦截，这里是第二道防线
         _finish(db, run_id, status="failed", message=MSG_LOCAL_ONLY, task_status="reviewed")
@@ -420,6 +437,12 @@ def run_review(db: Session, run_id: uuid.UUID) -> None:
         chunks = split_chunks(outbound_lines(body, ctx.boundary_locs),
                               effective_limit(model.chunk_chars))
         total = len(chunks)
+        if any(chunk.pieces for chunk in chunks):
+            # 在断开原行之前对未拆分的完整消息做一次本机复检；实际每段照常复检。
+            full = Chunk(1, 1, [], "", "", frozenset())
+            fingerprint = review_fingerprint(base_messages, recheck_context(db, task.id), *options)
+            if not _precheck_all(db, run_id, [(full, ctx)], fingerprint):
+                return
         nodes = load_node_views(db, task.id, ctx.quote_tables, file_ids=ctx.file_ids)
         from app.standards.compare import start as start_templates
         start_templates(db,ctx,run,nodes)
@@ -441,18 +464,24 @@ def run_review(db: Session, run_id: uuid.UUID) -> None:
             outcomes = _send_chunks(db, run_id, prepared, nodes, total, fingerprint)
         if outcomes is None:  # 网关拦截（已置 blocked），或轮次 / 任务已删除
             return
+    except BodyLimitError as exc:
+        loc = str(exc) or "无定位行"
+        _finish(db, run_id, status="failed", message=f"正文 {loc} 的不可拆分内容超过上限，未发送本轮请求",
+                task_status="reviewed")
+        return
     except Exception:
         _finish(db, run_id, status="failed", message=MSG_INTERNAL, task_status="reviewed")
         raise  # job 记为 failed，last_error 只有异常类名
+    parts = [part for outcome in outcomes for part in outcome.request_parts]
     failed = _failed_chunks(outcomes)
     if len(failed) == total:
-        coverage = build_coverage(db, task, ctx, None, total, failed)
+        coverage = {**build_coverage(db, task, ctx, None, total, failed), "request_parts": parts}
         _finish(db, run_id, status="failed", message=outcomes[0].error or MSG_INTERNAL, task_status="reviewed",
                 tokens_in=sum(o.tokens_in for o in outcomes), tokens_out=sum(o.tokens_out for o in outcomes),
                 chunk_count=total, failed=failed if total > 1 else [], coverage=coverage)
         return
     review = outcomes[0].review if total == 1 else merge_reviews(ctx, outcomes)
-    _save(db, run_id, ctx, review, chunk_count=total, failed=failed)
+    _save(db, run_id, ctx, review, chunk_count=total, failed=failed, request_parts=parts)
 
 
 def _set_progress(db: Session, run_id: uuid.UUID, done: int, total: int) -> bool:
@@ -552,11 +581,12 @@ def _send_dimensions(db: Session, run_id: uuid.UUID, prepared: tuple[Chunk, Revi
     outcomes = _send_chunks(db, run_id, requests, nodes, len(requests), fingerprint, dimensions=True)
     if outcomes is None:
         return None
+    parts = [part for o in outcomes for part in o.request_parts]
     if all(o.review is None for o in outcomes):
         return [ChunkOutcome(chunk, None, outcomes[0].error,
-                             sum(o.tokens_in for o in outcomes), sum(o.tokens_out for o in outcomes))]
+                             sum(o.tokens_in for o in outcomes), sum(o.tokens_out for o in outcomes), parts)]
     # 失败组的要求由 merge_reviews 补 unable；成功组照常保留，不伪报“未做跨分段检查”。
-    return [ChunkOutcome(chunk, merge_reviews(ctx, outcomes))]
+    return [ChunkOutcome(chunk, merge_reviews(ctx, outcomes), request_parts=parts)]
 
 
 def _send_chunks(db: Session, run_id: uuid.UUID, prepared: list[tuple[Chunk, ReviewContext]],
@@ -681,6 +711,10 @@ def _send_chunks(db: Session, run_id: uuid.UUID, prepared: list[tuple[Chunk, Rev
         return None
     if any(r is None for r in results) or _reload(db, run_id) is None:
         return None  # 轮次或任务已被删除
+    for (chunk, snapshot), outcome in zip(prepared, results, strict=True):
+        if snapshot.delta is None:  # 增量请求不是对整份要求表的再回答。
+            outcome.request_parts = [request_part(chunk, snapshot.requirements, outcome.review,
+                                                  "group" if dimensions else "chunk")]
     return results
 
 

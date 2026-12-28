@@ -12,6 +12,7 @@ const props = defineProps<{ projectId: string; stateKey: string; lookup: number 
 const emit = defineEmits<{ changed: [] }>()
 const data = ref<BidModelView>(), error = ref(''), busy = ref(false), open = ref(false)
 const sentOpen = ref(false)
+const historicalLabel = (state: string | null) => ({ yes: "响应", no: "疑似不响应", missing: "未找到", unclear: "待核" } as Record<string, string>)[state ?? ""] ?? "无本轮判断"
 const tab = ref(''), view = ref<'original' | 'ai'>('ai'), showReqs = ref(false)
 const viewOptions: { label: string; value: 'original' | 'ai' }[] = [{ label: '模型将看到的', value: 'ai' }, { label: '原文', value: 'original' }]
 const tabs = computed(() => data.value?.bidders.map(b => ({ value: b.id, label: `${b.name}（${b.code.slice(1, -1)}）` })) ?? [])
@@ -103,6 +104,18 @@ const hidden = computed(() => !!data.value && !data.value.state && !ocrPending.v
         <span>结果已并入问题清单，带“模型补查”徽标，请核实</span>
       </template>
       <span v-if="notEnough && awaiting" class="err">剩余调用次数不足，请联系管理员。</span>
+      <ul v-if="data.notes?.length" class="d-notes"><li v-for="note in data.notes" :key="note">{{ note }}</li></ul>
+      <details v-if="data.previous_cells?.length">
+        <summary>查看上次判断（{{ data.previous_cells.length }} 项，仅供历史核对）</summary>
+        <ul class="d-notes">
+          <li v-for="row in data.previous_cells" :key="`${row.bidder_id}:${row.requirement_id}`">
+            <b>{{ row.bidder }} · 要求 {{ row.seq }}</b>
+            <div>上次：{{ historicalLabel(row.previous_verdict) }}<template v-if="row.previous_cite === 'unverified'"> · 引文待核实</template> · {{ row.previous_reason }}</div>
+            <div>本轮：{{ historicalLabel(row.current_verdict) }} · {{ row.current_reason }}</div>
+          </li>
+        </ul>
+        <span>历史判断不代替本轮结果。</span>
+      </details>
       <span v-if="error" class="err" role="alert">{{ error }}</span>
       <span class="links">
         <button v-if="awaiting" type="button" class="link" @click="open = true">查看将发送的内容</button>

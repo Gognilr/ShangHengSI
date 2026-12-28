@@ -4,9 +4,11 @@
 其余都算提示。“不是问题”记在项目结论的 dismissed 中，可撤销；条目键为 item: / cell: / case: / sign: 加标识。
 """
 import re
+import hashlib
+import json
 from collections import defaultdict
 
-from app.bid.certificates import verified_item
+from app.bid.certificates import is_certificate_requirement, verified_item
 from app.bid.compliance import TERM_LABELS
 
 KEY_CLAUSES = {"veto", "substantive"}  # ★ 与否决条款
@@ -84,11 +86,46 @@ _ACTIONS = {
 }
 
 
-def _cases(items, order, shorts, dismissed, baseline):
+_PRICING_IDENTITY_VERSION = "bid-pricing-evidence-v1"
+
+
+def _evidence_key(item, row, pair, *, result_version=None, row_index=0):
+    """证据内容及定位的稳定标识，不以投标人组合或结果行号代替证据。"""
+    data = pair_row(row, pair)
+    if item["type"] == "pricing":
+        # 双家分项规律由实际参与统计的全量业务键、原件文件/物理行和准确价格生成摘要。
+        # 展示用的小样本会截断或交换左右，绝不可用它证明跨轮证据未变。
+        digest, count = row.get("identity_digest"), row.get("identity_count")
+        if (row.get("identity_version") == _PRICING_IDENTITY_VERSION
+                and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+                and type(count) is int and count > 0):
+            identity = [sorted(pair), item["type"], item["level"], row.get("label"),
+                        _PRICING_IDENTITY_VERSION, count, digest]
+        else:
+            # 无全量来源的旧线索只能在本次已提交检查内保存人工处置。
+            # 重新初审即便旧 BidItem ID 被沿用，检查版本变了也须重新待核。
+            identity = [sorted(pair), item["type"], item["level"], "pricing-current-result-only",
+                        result_version, str(item["id"]), row_index, data]
+    else:
+        # 两侧对象按所属投标人排序，不依赖录入顺序；其他结构保持原文，不猜测等价。
+        if all(isinstance(data.get(k), dict) and data[k].get("bidder_id") for k in ("left", "right")):
+            data = dict(data)
+            data["left"], data["right"] = sorted((data["left"], data["right"]), key=lambda v: v["bidder_id"])
+        identity = [sorted(pair), item["type"], item["level"], data]
+    return hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _cases(items, order, shorts, dismissed, baseline, review, *, result_version=None):
     """只归并同一对投标人的直接事实。三家总价序列不是三条两两异常。"""
     pairs = defaultdict(list)
+    previous = {}
+    known = {k for state in ("dismissed", "confirmed", "clarify") for k in review.get(state, [])}
+    for key, fingerprints in review.get("case_evidence", {}).items():
+        if key in known:
+            for fingerprint in fingerprints:
+                previous[fingerprint] = key
     for item in items:
-        if item["kind"] != "clue" or f"item:{item['id']}" in dismissed:
+        if item["kind"] != "clue" or (item["type"] != "pricing" and f"item:{item['id']}" in dismissed):
             continue
         members = sorted(set(item["bidder_ids"]) & order.keys(), key=order.get)
         if len(members) != 2 or len(set(item["bidder_ids"])) != 2:
@@ -97,14 +134,17 @@ def _cases(items, order, shorts, dismissed, baseline):
         pair = tuple(members)
         for index, row in enumerate(item["rows"]):
             priority = _priority(item, pair_row(row, pair))
-            pairs[pair].append({"item_id": str(item["id"]), "row": index, "type": item["type"],
+            fingerprint = _evidence_key(item, row, pair, result_version=result_version, row_index=index)
+            pairs[pair, previous.get(fingerprint)].append({"item_id": str(item["id"]), "row": index, "type": item["type"],
+                                "fingerprint": fingerprint,
                                 "priority": priority, "article": None, "fact": _fact(item, row),
                                 "bidder_ids": members, "normal": item.get("normal")})
     cases = []
-    for pair, evidence in pairs.items():
+    for (pair, previous_key), evidence in pairs.items():
         evidence.sort(key=lambda r: (PRIORITIES.index(r["priority"]), r["type"], r["fact"], r["item_id"], r["row"]))
         lead = evidence[0]
-        cases.append({"id": "case:" + ":".join(pair), "bidder_ids": list(pair),
+        key = previous_key or "case:" + hashlib.sha256(":".join(sorted({r["fingerprint"] for r in evidence})).encode()).hexdigest()
+        cases.append({"id": key, "bidder_ids": list(pair),
                       "title": f"{shorts[pair[0]]}与{shorts[pair[1]]}：{lead['fact']}", "article": "",
                       "level": "hint", "priority": lead["priority"], "strong_pairs": [],
                       "next_action": ("核对账户用途及实际付款凭证；投标文件写有同一账号不等于保证金来自同一账户。"
@@ -172,7 +212,7 @@ def _collusion(view, out, total, materials=None):
     compared = view.get("compared")
     finished = {"clues", "pricing", "similar"} <= set(view.get("steps", []))
     pending = [e for e in out["hint"] if e["category"] == "串标线索"]
-    pairs = sum(bool(e["case_id"]) for e in pending)
+    pairs = len({tuple(sorted(e["bidder_ids"])) for e in pending if e["case_id"]})
     # 已剔除或未纳入本次结果的材料不能由项目当前文件列表反推。
     status = (view.get("ocr_result") or {}).get("state")
     coverage = "unknown" if materials is None or compared is None or not finished or status == "unknown" else (
@@ -198,7 +238,7 @@ def _collusion(view, out, total, materials=None):
             "pending_pairs": pairs, "text": msg}
 
 
-def build(view, bidders, *, local_only=False, model_state=None, dismissed=(), baseline=None):
+def build(view, bidders, *, local_only=False, model_state=None, dismissed=(), baseline=None, review=None):
     dismissed = set(dismissed)
     order = {bid: i for i, bid in enumerate(bidders)}
     shorts = short_names(bidders)
@@ -206,7 +246,8 @@ def build(view, bidders, *, local_only=False, model_state=None, dismissed=(), ba
     items = view["items"]
     price_data = view.get("pricing") or {}
     pricing = price_data.get("bidders", {})
-    cases = _cases(items, order, shorts, dismissed, baseline or {})
+    cases = _cases(items, order, shorts, dismissed, baseline or {}, review or {},
+                   result_version=(view.get("ocr_result") or {}).get("version"))
     case_items = {e["item_id"] for case in cases for e in case["evidence"]}
     out = {"severe": [], "hint": [], "dismissed": []}
 
@@ -253,7 +294,7 @@ def build(view, bidders, *, local_only=False, model_state=None, dismissed=(), ba
         level = _issue_level(item)
         category = "否决" if level == "severe" else "报价" if kind in PRICE_ISSUES else "其他"
         add("item:" + iid, ids, title, category, level, article=item["article"], item_id=iid, source=item["source"],
-            requirement_id=req_id if kind == "cert_expired" else None)
+            requirement_id=req_id)
         if req_id and (kind != "cert_expired" or level == "severe"):
             covered.add((req_id, ids[0]))
 
@@ -269,7 +310,8 @@ def build(view, bidders, *, local_only=False, model_state=None, dismissed=(), ba
         if verdict == "no":
             title = f"未响应“{term}”（条款 {req['seq']}）"
             # 模型判断：引文核实且没有“响应待核实”的证据缺口才算严重
-            sure = cell["source"] == "local" or (cell["cite"] != "unverified" and (item is None or item["level"] == "veto"))
+            sure = cell["source"] == "local" or (not is_certificate_requirement(req["text"])
+                    and cell["cite"] != "unverified" and item is not None and item["level"] == "veto")
             level = "severe" if key_clause and sure else "hint"
             if not sure:
                 title += "，引文待核实"

@@ -175,6 +175,7 @@ def test_quote_shapes_through_check_and_word(owner, db_sessionmaker):
     assert pricing["bidders"][ids[0]]["total"] == "339.00"
     assert pricing["bidders"][ids[0]]["tax_pairs"][0]["ok"]
     assert pricing["items"][0]["prices"][ids[1]] == "165.00"
+    assert pricing["items"][0]["comparable"] is False and "组成单价之和" in pricing["items"][0]["reason"]
     assert not {"multi_total", "row_calc", "sum_total"} & {i["type"] for i in result["items"]}
     issue = next(i for i in result["items"] if i["type"] == "tax_calc")
     assert issue["bidder_ids"] == [ids[2]] and issue["rows"][0]["places"]
@@ -306,8 +307,34 @@ def test_history_type_filter_and_search(owner, db_sessionmaker):
     c.post("/api/v1/assistant/sessions", headers=h, json={"purpose": "chat"})
     rows = c.get("/api/v1/assistant/sessions/history").json()["items"]
     bid = next(i for i in rows if i["id"] == tid)
-    assert bid["kind"] == "bid" and bid["stage"] == "checked" and bid["high_count"] == 1 and bid["pending_count"] == 0
+    assert bid["kind"] == "bid" and bid["stage"] == "checked" and bid["high_count"] == 1
     assert bid["file_count"] == 10 and not bid["reviewing"]
+    # 历史待核不是原始问题行数或旧版恒为零：与当前项目的唯一处置键及同范围 Word 一致。
+    def review_keys(result):
+        conclusion = result["conclusion"]
+        rows = {r["id"]: r for r in conclusion["findings"]}
+        for action in conclusion["project_summary"]["manual_actions"]:
+            rows.setdefault(action["key"], action)
+        return {key for key, row in rows.items() if row["review_state"] == "pending"}
+
+    check = c.get(base + "/check", headers=h).json()
+    pending = review_keys(check)
+    assert pending and bid["pending_count"] == len(pending) == check["conclusion"]["project_summary"]["review_progress"]["pending"]
+    report = _front_text(c.get(base + "/report", headers=h, params={"scope": "full"}).content)
+    assert f"本报告范围：待核实 {len(pending)} 项" in report
+    # 实际处置接口逐条标记同批事项，保留严重事实而不是抹掉问题；待核归零才显示零。
+    keys = sorted(pending)
+    for j, key in enumerate(keys):
+        status = "clarify" if j == 0 else "confirmed"
+        response = c.put(base + "/marks", headers=h, json={"key": key, "status": status})
+        assert response.status_code == 200, (key, response.status_code)
+        assert len(review_keys(response.json())) == len(keys) - j - 1
+    check = c.get(base + "/check", headers=h).json()
+    assert not review_keys(check)
+    after = next(i for i in c.get("/api/v1/assistant/sessions/history").json()["items"] if i["id"] == tid)
+    assert after["high_count"] == 1 and after["pending_count"] == 0
+    report = _front_text(c.get(base + "/report", headers=h, params={"scope": "full"}).content)
+    assert f"本报告范围：待核实 0 项，已确认 {len(keys) - 1} 项，已排除 0 项，需澄清 1 项" in report
     only = c.get("/api/v1/assistant/sessions/history", params={"type": "bid"}).json()
     assert [i["id"] for i in only["items"]] == [tid]
     assert all(i["kind"] != "bid" for i in c.get("/api/v1/assistant/sessions/history", params={"type": "review"}).json()["items"])
@@ -631,3 +658,35 @@ def test_prd_b04_interrupted_refresh_keeps_committed_coverage(owner, db_sessionm
     assert "有效文字 1" in "".join(live["warnings"])
     text = _text(c.get(base + "/report", headers=h).content)
     assert "待识别 2" in text and "有效文字 1" not in text
+
+
+
+def test_d04_quote_union_at_check_and_excel_routes(owner, db_sessionmaker):
+    from openpyxl import Workbook, load_workbook
+    from tests.test_bid_checks import _checked
+    from tests.test_v38_bid_and_consistency import d04_quote_lines
+
+    uploads = []
+    for seq, order in ((1, range(1, 302)), (2, reversed(range(1, 303)))):
+        book = Workbook()
+        for row in d04_quote_lines(seq, order):
+            book.active.append(row)
+        raw = io.BytesIO()
+        book.save(raw)
+        uploads.append((f"虚构报价{seq}.xlsx", raw.getvalue()))
+    c, headers, _ = owner
+    base, _, ids = _checked(c, headers, db_sessionmaker, uploads)
+    pricing = c.get(base + "/check").json()["pricing"]
+    r = c.get(base + "/report", params={"scope": "pricing_xlsx"})
+    assert r.status_code == 200 and r.headers["Cache-Control"] == "no-store"
+    sheet = load_workbook(io.BytesIO(r.content))["分项报价对齐表"]
+    rows = list(sheet.values)[1:]
+    assert pricing["coverage"]["total"] == len(pricing["items"]) == 305
+    for item, exported in zip(pricing["items"], rows, strict=False):
+        name, basis, left, right, note, l_source, r_source = exported[:7]
+        assert (name, basis, left, right) == (item["name"], item["basis"], *(item["prices"].get(i) for i in ids))
+        assert (l_source, r_source) == tuple(item["sources"].get(i) for i in ids)
+        assert note == (item["reason"] or "同口径可比")
+    assert rows[305][:4] == ("已识别分项", 305, "已列", 305)
+    assert rows[305][4:8] == ("不可比", 8, "未列", 0)
+    assert "K302" in rows[304][1] and rows[304][5] is None and rows[304][6]

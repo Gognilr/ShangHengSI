@@ -86,6 +86,12 @@ def test_ordered_pairing_uses_best_match_and_finds_real_short_move():
     assert [(c['type'], c['prev_loc'], c['loc']) for c in changes if c['type'] != 'add'] == [
         ('del', 'F1-P1', None), ('mod', 'F1-P2', 'F2-P9'), ('move', 'F1-P3', 'F2-P11'),
     ]
+    from app.review.drafts import moved_text_changed
+    from app.export.diff_docx import side_text, change_type
+    move = next(c for c in changes if c['type'] == 'move')
+    assert moved_text_changed(move) and change_type(move) == '位置与文字改动'
+    old_text, new_text = side_text(move)
+    assert '沿海交接' in old_text and '沿海移交' in new_text
 
 
 def test_inserted_clause_groups_numbering_but_keeps_each_delta_position():

@@ -20,7 +20,7 @@ from app.db.models import (
     ReviewRun,
     Task,
 )
-from app.llm.gateway import read_call_request_text
+from app.llm.gateway import MESSAGES, read_call_request_text
 from app.redaction import engine
 from app.review import job, service
 from app.security import crypto
@@ -493,15 +493,17 @@ def test_gateway_blocks_format_retry_without_resending(db_sessionmaker, owner, r
     assert len(requests) == 1
 
 
-def test_http_500_retries_then_fails(db_sessionmaker, owner, ready_task, llm):
+def test_http_500_stops_without_retry(db_sessionmaker, owner, ready_task, llm):
     task = ready_task(owner)
     requests = llm("http_500")
     run = new_run(db_sessionmaker, task, owner)
     run_job(db_sessionmaker, run.id)
-    assert len(requests) == 3  # 首次 + 重试 2 次
+    assert len(requests) == 1  # 上游可能已处理，不得自动重发
     r = get_run(db_sessionmaker, run.id)
-    assert (r.status, r.error_message) == ("failed", "模型服务调用失败（HTTP 500）")
-    assert [c.status for c in llm_calls(db_sessionmaker)] == ["error"] * 3
+    assert (r.status, r.error_message) == ("failed", MESSAGES["DELIVERY_UNKNOWN"])
+    row, = llm_calls(db_sessionmaker)
+    assert (row.status, row.error_code, row.cost) == ("error", "DELIVERY_UNKNOWN", None)
+    assert r.receipt["calls"] == 0 and r.receipt["dispatches"] == r.receipt["rechecks"] == 1
     with db_sessionmaker() as db:
         assert db.get(Task, task.id).status == "reviewed"
 
@@ -770,8 +772,8 @@ def test_chunk_failure_gives_partial(db_sessionmaker, owner, ready_task, llm):
     r = get_run(db_sessionmaker, run.id)
     assert r.status == "partial" and r.error_message == "第 2 段审核失败，结果不完整"
     (f,) = r.failed_chunks
-    assert f["index"] == 2 and f["reason"] == "模型服务调用失败（HTTP 500）" and f["first_loc"] and f["last_loc"]
-    assert [chunk_of(q) for q in requests].count(2) == 3  # 首次 + 重试 2 次，之后继续第 3 段
+    assert f["index"] == 2 and f["reason"] == MESSAGES["DELIVERY_UNKNOWN"] and f["first_loc"] and f["last_loc"]
+    assert [chunk_of(q) for q in requests].count(2) == 1  # 失败段不重发，其余不同分组保留原行为
     assert max(chunk_of(q) for q in requests) == r.chunk_count
     with db_sessionmaker() as db:
         assert db.get(Task, task.id).status == "reviewed"
@@ -794,7 +796,7 @@ def test_all_chunks_fail(db_sessionmaker, owner, ready_task, llm):
     run = new_run(db_sessionmaker, task, owner)
     run_job(db_sessionmaker, run.id)
     r = get_run(db_sessionmaker, run.id)
-    assert (r.status, r.error_message) == ("failed", "模型服务调用失败（HTTP 500）")
+    assert (r.status, r.error_message) == ("failed", MESSAGES["DELIVERY_UNKNOWN"])
     assert [f["index"] for f in r.failed_chunks] == list(range(1, r.chunk_count + 1))
     assert r.coverage["requirements"]["total"] > 0
     assert (r.coverage["requirements"]["issue"], r.coverage["requirements"]["ok"],
@@ -905,7 +907,8 @@ def test_q72_finding_on_quote_summary_line(db_sessionmaker, owner, ready_task, l
         (f,) = db.scalars(select(Finding).where(Finding.run_id == run.id)).all()
         tables = engine.build_outbound(db, db.get(Task, task.id)).quote_tables
         assert len(tables) == 1 and f.locs == [tables[0].first_loc]
-        assert f.cite_status == "verified" and crypto.decrypt_text(f.quote_snapshot_enc).startswith("【报价明细表")
+        # 表格汇总是系统生成文字；保留表头定位，不冒用原文件逐字核实状态。
+        assert f.cite_status == "unverified" and f.quote_snapshot_enc is None and f.quote_orig_enc is None
         stored_run = db.get(ReviewRun, run.id)
         assert stored_run.coverage["quote_tables"] == []
         detail = service.run_detail(db, stored_run)
@@ -1159,3 +1162,41 @@ def test_l06_conditions_only_on_final_owner_projection(db_sessionmaker, owner, r
         assert saved == json.dumps(db.get(Finding, fid).law_verification, ensure_ascii=False, sort_keys=True)
         assert db.scalar(select(func.count()).select_from(LlmCall).where(LlmCall.run_id == run.id)) == 1
     assert len(requests) == 1 and sent_prompt == requests[0].content and b'condition_checks' not in sent_prompt
+
+
+def test_chunk_gap_survives_serious_issue_in_receipt_requirements_and_word(db_sessionmaker, owner, ready_task, llm):
+    import io
+    from docx import Document
+    from app.export.report_docx import build_run_report
+    task = chunked_task(db_sessionmaker, owner, ready_task)
+    def mutate(output, messages):
+        no = int(re.search(r"分段：第 (\d+)/", messages[1]["content"])[1])
+        rows = output["requirement_results"]
+        target = rows[0]["req_id"]
+        for row in rows:
+            row["verdict"] = "ok"
+        if no == 1:
+            rows[0]["verdict"] = "issue"
+            output["findings"][0].update(req_ids=[target], severity="高")
+        else:
+            output["findings"] = []
+            if no == 2:
+                output["requirement_results"] = rows[1:]
+            else:
+                rows[0]["verdict"] = "na"
+    requests = llm(handler=custom_reply(mutate))
+    run = new_run(db_sessionmaker, task, owner)
+    run_job(db_sessionmaker, run.id)
+    with db_sessionmaker() as db:
+        row = db.get(ReviewRun, run.id)
+        detail = service.run_detail(db, row)
+        assert row.status == "partial" and row.chunk_count >= 3 and len(requests) == row.chunk_count
+        assert len(detail.findings) == 1 and detail.findings[0].severity == "high"
+        by_req = {r.req_id: r for r in detail.requirement_results}
+        req = by_req[detail.findings[0].req_ids[0]]
+        assert req.verdict == "issue" and detail.receipt["coverage_gap_count"] == 1
+        [note] = req.coverage_notes
+        assert note in detail.coverage["notes"] and "第 2 段" in note and "未答" in note
+        assert row.coverage["request_parts"][1]["first_loc"] in note
+        _, data = build_run_report(db, row, owner)
+        assert note in [p.text for p in Document(io.BytesIO(data)).paragraphs]

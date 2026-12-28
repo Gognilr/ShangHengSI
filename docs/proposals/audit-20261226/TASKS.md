@@ -20,9 +20,9 @@
 | [PRD-B07](prompts/PRD-B07.md) | 外发与历史回放独立复验 | [B07](PLAN.md#prd-b07) | 1 | B01、A03、B02、B03、B04、B05 | 已完成（2026-12-28，GPT-6.2 Astra Medium，五入口同批4/4独立隔离回放，生产及现场另验，[回执](reports/PRD-B07.md)） |
 | [PRD-A01](prompts/PRD-A01.md) | 持续集成、升级与恢复 | [A01](PLAN.md#prd-a01) → [A04](PLAN.md#prd-a04) | 4 | 00 | 进行中（候选已提交，6/6 定向隔离通过；真实浏览器、Q02 远端及 Q05 隔离 VM 未核验，[回执](reports/PRD-A01.md)） |
 | [PRD-A05](prompts/PRD-A05.md) | 独立打印与制品许可 | [A05](PLAN.md#prd-a05) → [A06](PLAN.md#prd-a06) | 3 | 00 | 进行中（2026-12-28，隔离执行者；水印完整工程候选，原生/浏览器真验及 Q06 实物／签收待补，[回执](reports/PRD-A05.md)） |
-| [PRD-C01](prompts/PRD-C01.md) | 合同覆盖、复审、引用与执行恢复 | [C01](PLAN.md#prd-c01) → [C02](PLAN.md#prd-c02) → [C03](PLAN.md#prd-c03) → [C04](PLAN.md#prd-c04) | 9 | B05 | 未启动 |
-| [PRD-D01](prompts/PRD-D01.md) | 招标要求、证照、严重项与人工处置 | [D01](PLAN.md#prd-d01) → [D02](PLAN.md#prd-d02) → [D03](PLAN.md#prd-d03) | 8 | 00 | 未启动 |
-| [PRD-D04](prompts/PRD-D04.md) | 报价横表与助手比价 | [D04](PLAN.md#prd-d04) → [D05](PLAN.md#prd-d05) | 3 | 00、B05 | 未启动 |
+| [PRD-C01](prompts/PRD-C01.md) | 合同覆盖、复审、引用与执行恢复 | [C01](PLAN.md#prd-c01) → [C02](PLAN.md#prd-c02) → [C03](PLAN.md#prd-c03) → [C04](PLAN.md#prd-c04) | 9 | B05 | 进行中（候选已冻结，9 项未签；见[回执](reports/PRD-C01.md)） |
+| [PRD-D01](prompts/PRD-D01.md) | 招标要求、证照、严重项与人工处置 | [D01](PLAN.md#prd-d01) → [D02](PLAN.md#prd-d02) → [D03](PLAN.md#prd-d03) | 8 | 00 | 进行中（云端独立执行者，源码候选，隔离验收未运行，[报告](reports/PRD-D01.md)） |
+| [PRD-D04](prompts/PRD-D04.md) | 报价横表与助手比价 | [D04](PLAN.md#prd-d04) → [D05](PLAN.md#prd-d05) | 3 | 00、B05 | 进行中（D04/D05 源码候选，D05 最小扩围已批；正式隔离测试、锁定构建/浏览器未验，[回执](reports/PRD-D04.md)） |
 | [PRD-U01](prompts/PRD-U01.md) | 工作台、长文阅读与说明校正 | [U01](PLAN.md#prd-u01) → [U02](PLAN.md#prd-u02) → [U03](PLAN.md#prd-u03) | 6 | A03、B05、C01、00、A02、A01、A05、B07、D01、D04 | 未启动 |
 | [PRD-Z](prompts/PRD-Z.md) | 同一候选联合验收 | [Z](PLAN.md#prd-z) | 1 | A01、A05、C01、D04、U01 | 未启动 |
 

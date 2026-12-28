@@ -208,10 +208,29 @@ def test_project_summary_tracks_committed_check(owner, db_sessionmaker, scenario
         assert db.scalar(select(func.count()).select_from(LlmCall)) == 0
 
 
+def _with_quote_basis(blob):
+    """仅给已知正常对照补明确口径，不改变其原数量、单价和金额。"""
+    from docx import Document
+    from docx.shared import Cm
+    from io import BytesIO
+    doc = Document(BytesIO(blob))
+    for table in doc.tables:
+        if [c.text for c in table.rows[0].cells] != ["序号", "货物名称", "数量", "单价（元）", "金额（元）"]:
+            continue
+        table.cell(0, 3).text = "含税单价（元）"
+        for title, content in (("规格", "原型甲"), ("单位", "件"), ("标段", "第一标段")):
+            col = table.add_column(Cm(2))
+            for i, c in enumerate(col.cells):
+                c.text = title if i == 0 else content if i + 1 < len(col.cells) else ""
+    out = BytesIO()
+    doc.save(out)
+    return out.getvalue()
+
+
 def test_local_check_two_similar_pricing_compliance(owner, db_sessionmaker):
     """V34-B-04：相似段落、报价规律与确定性符合项；照抄招标文件的句子不报。"""
     c, h, _ = owner
-    base, project, (a, b, x) = _checked(c, h, db_sessionmaker, [(f"投标文件{i}.docx", bid2(i)) for i in range(3)])
+    base, project, (a, b, x) = _checked(c, h, db_sessionmaker, [(f"投标文件{i}.docx", _with_quote_basis(bid2(i))) for i in range(3)])
     assert project["stage"] == "checked"
     result = c.get(base + "/check").json()
     assert result["steps"] == ["clues", "pricing", "similar"]
@@ -308,7 +327,7 @@ def test_shared_external_names_typos_and_fractional_tails(owner, db_sessionmaker
             _quote_table(doc, [Decimal(p) for p in prices])
         stream = BytesIO()
         doc.save(stream)
-        return stream.getvalue()
+        return _with_quote_basis(stream.getvalue()) if prices else stream.getvalue()
 
     c, h, _ = owner
     a_price = ["103.27", "207.38", "317.62", "402.13", "517.27", "691.41"]
@@ -584,7 +603,7 @@ def test_bid_clues_keep_bidder_evidence_and_skip_issuer_and_trade_aliases():
 def test_dismiss_reopen_and_signing(owner, db_sessionmaker):
     """V35-E-01：唯一的人工操作“不是问题”可撤销，返回修改材料、重新初审后保留；签章页标为缺章即为严重问题。"""
     c, h, _ = owner
-    base, _project, (a, b, x) = _checked(c, h, db_sessionmaker, [(f"投标文件{i}.docx", bid2(i)) for i in range(3)])
+    base, _project, (a, b, x) = _checked(c, h, db_sessionmaker, [(f"投标文件{i}.docx", _with_quote_basis(bid2(i))) for i in range(3)])
     result = c.get(base + "/check").json()
     entry = next(e for e in result["conclusion"]["severe"] if e["bidder_ids"] == [x] and e["item_id"])
     out = c.put(base + "/dismissed", headers=h, json={"key": entry["id"], "dismissed": True}).json()["conclusion"]
@@ -707,3 +726,115 @@ def test_old_fragment_read_as_unverified_without_hiding_proven_difference():
     assert [c["verdict"] for c in view["cells"]] == ["unclear","no"]
     assert view["items"][0]["rows"][0]["places"]["a"][0]["loc"] == "F1-PG2-B3"
     assert "10.00" not in view["items"][0]["rows"][0]["value"]
+
+
+@pytest.mark.parametrize("limits", [(30, 20), (20, 30)])
+def test_prd_d01_each_term_requirement_is_compared_in_own_order(owner, db_sessionmaker, limits):
+    from io import BytesIO
+    from docx import Document
+
+    def document(*lines):
+        doc = Document()
+        for line in lines:
+            doc.add_paragraph(line)
+        stream = BytesIO()
+        doc.save(stream)
+        return stream.getvalue()
+
+    c, h, _ = owner
+    base, _, _ = _checked(c, h, db_sessionmaker, [("虚构投标.docx", document("投标交货期：25日历天。"))],
+                          tender_bytes=document(*(f"★ 交货期不得超过{limit}日历天。" for limit in limits)))
+    result = c.get(base + "/check", headers=h).json()
+    reqs = {r["id"]: r for r in result["requirements"]}
+    cells = {reqs[cell["requirement_id"]]["text"]: cell for cell in result["cells"] if cell["requirement_id"] in reqs}
+    assert next(cell for text, cell in cells.items() if "30" in text)["verdict"] == "yes"
+    failed = next(cell for text, cell in cells.items() if "20" in text)
+    assert failed["verdict"] == "no" and failed["locs"]
+    issues = [item for item in result["items"] if item["type"] == "delivery_max"]
+    assert len(issues) == 1 and issues[0]["requirement_id"] == failed["requirement_id"]
+
+
+def test_prd_d01_cross_file_threshold_conflict_is_not_inferred_from_file_order(owner, db_sessionmaker):
+    """同一责任对象跨文件阈值无适用依据；同文件、同值、不同责任对象和标段对照。"""
+    import json
+    from types import SimpleNamespace
+    from app.bid import requirements as R
+    from app.security import crypto
+
+    def entry(rid, file, text, kind, param, *, scope=None):
+        ref = {"file_id": file, "loc": rid}
+        if scope:
+            ref["scope"] = scope
+        return SimpleNamespace(id=rid, text_enc=crypto.encrypt_text(text), locs=[ref]), kind, param
+
+    def term(rid, file, days, **kw):
+        return entry(rid, file, f"交货期不得超过{days}日历天。", "delivery_max", {"delivery_max": f"{days}天"}, **kw)
+
+    def conflicts(*rows):
+        locs = {(r.locs[0]["file_id"], r.locs[0]["loc"]): r.locs[0].get("scope", "") for r, _, _ in rows}
+        return R.conflicting_parameter_sources(rows, locs)
+
+    a, b = term("a", "f1", 30), term("b", "f2", 20)
+    assert conflicts(a, b) == conflicts(b, a) == {"a", "b"}
+    assert not conflicts(a, term("b", "f1", 20))
+    assert not conflicts(a, term("b", "f2", 30))
+    assert not conflicts(term("a", "f1", 30, scope="lot_a"), term("b", "f2", 20, scope="lot_b"))
+    other = entry("b", "f2", "交货期不得超过20日历天。仅用于备用设备。", "delivery_max", {"delivery_max": "20天"})
+    assert not conflicts(a, other)
+    performance_a = entry("p1", "f1", "类似业绩至少2份，单项合同金额不低于人民币50万元。", "performance", {"performance_count": 2, "performance_amount": "500000.00"})
+    performance_b = entry("p2", "f2", "类似业绩至少3份，单项合同金额不低于人民币50万元。", "performance", {"performance_count": 3, "performance_amount": "500000.00"})
+    assert conflicts(performance_a, performance_b) == {"p1", "p2"}
+
+    # 新增来源的纯合并计划：保留人工停用/填写的旧行，不让旧选择覆盖源自新文件的要求。
+    def existing(rid, *, enabled=True, param_enc=None, method="local", text="交货期不得超过30日历天。"):
+        return SimpleNamespace(id=rid, enabled=enabled, param_enc=param_enc, method=method, source="marked",
+                               group="substantive", text_enc=crypto.encrypt_text(text),
+                               locs=[{"file_id": "old", "loc": rid, "start": 0, "end": 20}])
+    new_hit = R.Hit("substantive", "交货期不得超过30日历天。", [{"file_id": "new", "loc": "N1", "start": 0, "end": 20}], True, False)
+    untouched = existing("old1")
+    updates, inserts = R.plan_added_rules([untouched], [new_hit], "local_only")
+    assert updates == {"old1": new_hit.locs} and not inserts and untouched.locs[0]["file_id"] == "old"
+    for changed in (existing("old1", enabled=False), existing("old1", param_enc=b"edited"),
+                    existing("old1", method="manual"), existing("old1", text="交货期不得超过25日历天。")):
+        updates, inserts = R.plan_added_rules([changed], [new_hit], "local_only")
+        assert not updates and len(inserts) == 1 and inserts[0].locs == new_hit.locs and changed.locs[0]["file_id"] == "old"
+    same_source = R.Hit(new_hit.group, new_hit.text, untouched.locs, True, False)
+    assert R.plan_added_rules([untouched], [same_source], "local_only") == ({}, [])
+
+    c, h, _ = owner
+    base = ROOT + "/" + c.post(ROOT, headers=h, json=BODY).json()["id"]
+    # 无标题补遗，不能仅根据它在上传顺序中居后即断言优先。
+    clauses = lambda: [r for r in c.get(base + "/requirements", headers=h).json()["items"] if "交货期" in r["text"]]
+    original_id = None
+    for file, days in (("虚构招标正文.docx", 30), ("虚构补遗.docx", 20)):
+        assert c.post(base + "/files", headers=h, files={"files": (file, _summary_doc(f"★ 交货期不得超过{days}日历天。"))}).status_code == 200
+        drain(db_sessionmaker, base)
+        if days == 30:
+            [original] = clauses()
+            original_id = original["id"]
+        else:
+            current = clauses()
+            assert len(current) == 2 and next(r for r in current if "30" in r["text"])["id"] == original_id
+            assert len({r["locs"][0]["file_id"] for r in current}) == 2
+    assert c.post(base + "/files", headers=h, files={"files": ("虚构投标.docx", _summary_doc("投标交货期：25日历天。"))},
+                  data={"groups": json.dumps([BIDDERS[0]], ensure_ascii=False)}).status_code == 200
+    drain(db_sessionmaker, base)
+    assert c.post(base + "/confirm", headers=h).json()["stage"] == "ready"
+    assert c.post(base + "/check", headers=h).json()["stage"] == "checking"
+    _jobs(db_sessionmaker, base, "check")
+    result = c.get(base + "/check", headers=h).json()
+    ids = {r["id"] for r in result["requirements"] if "交货期" in r["text"]}
+    cells = [r for r in result["cells"] if r["requirement_id"] in ids]
+    assert len(cells) == 2 and all(r["verdict"] == "unclear" and "不同招标文件" in r["reason"] for r in cells)
+    assert not any(i["type"] == "delivery_max" for i in result["items"])
+    # 原同源结论验完后再补传文字完全等价的第三份材料，保留编号、合并新出处，不重复造行。
+    assert c.post(base + "/reopen", headers=h).status_code == 200
+    assert c.post(base + "/files", headers=h, files={"files": ("虚构同义补充.docx", _summary_doc("★ 交货期不得超过30日历天。"))}).status_code == 200
+    drain(db_sessionmaker, base)
+    current = clauses()
+    assert len(current) == 2
+    row = next(r for r in current if "30" in r["text"])
+    assert row["id"] == original_id and len({loc["file_id"] for loc in row["locs"]}) == 2
+    assert c.get(base, headers=h).json()["stage"] == "preparing"
+    drain(db_sessionmaker, base)
+    assert clauses() == current  # 同源重复读取不会重复添加出处或要求

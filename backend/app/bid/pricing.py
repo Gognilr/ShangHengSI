@@ -1,7 +1,7 @@
 """报价表、投标总价与报价规律（bid.md 3.1，第四十条（四））。全部用 Decimal（ROUND_HALF_UP），不记录金额日志。
 
 报价表识别复用审核的 L-01、L-02（app.checks.amounts）；投标总价取“投标总价 / 投标报价”等标签后的小写金额。
-分项按品名归一化对齐（对不上且行数相同时按行序），两两计算单价比值的变异系数、差额与尾数习惯。
+分项按有证据的身份与计价口径对齐，两两计算单价比值的变异系数、差额与尾数习惯。
 各家总价另做比较（V34Q-27）：最高 / 最低 / 平均、比最低价高、偏离平均、异常低价提示与总价等差 / 等比线索；
 只有唯一总价、币种一致的投标人参加比较。投标人仍按录入顺序排列，不提供按价格排序。
 """
@@ -11,13 +11,13 @@ from collections import Counter
 from dataclasses import replace
 from decimal import Decimal, ROUND_HALF_UP, localcontext
 from itertools import combinations
+from typing import NamedTuple
 
 from openpyxl.utils.cell import column_index_from_string
 
 from app.checks.amounts import _CURRENCY_TOKEN, _check_table, _scan_tables
 from app.checks.numbers import CENT, money, parse_number, parse_rate, rounded
 from app.redaction.detect import _CURRENCY, find_amounts
-from app.redaction.normalize import normalize_value
 from app.redaction.tables import table_cell
 
 MIN_ITEMS = 5
@@ -32,7 +32,6 @@ _QUOTE_HEADING = re.compile(r"投标函|投标书|(?:开标|投标)一览表|报
 _SERVICE_LABEL = re.compile(r"报价(?!单位|人|有效|咨询|要求|文件|表|单)|小写|评价费(?:用)?|服务费|合同价|项目费用|费用报价|总价|合计|￥|¥")
 _NOT_TOTAL = re.compile(r"最高限价|控制价|保证金|不含税|分项|单价|历史合同|业绩合同")
 _BARE_MONEY = re.compile(r"^[\s:：()（）]*(?:小写[\s:：()（）]*)?([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)(万?元|万)?[\s。；;()（）]*$")
-_NAME = re.compile(r"名称|品名|货物|设备|品目|项目|内容|规格|型号")
 _STRIP = re.compile(r"[\W_]+")
 _SUB_LIST = re.compile(r"(?:不)?含在(?:投标)?总价内|单独报价|(?:备品备件|备件|专用工具|工具)(?:价格)?清单")
 _MOTOR_SCOPE = re.compile(r"([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)\s*元\s*[（(](不?含电机)(?:价格|价)?[）)]")
@@ -355,14 +354,6 @@ def labelled_totals(nodes, *, grids=None):
             if not (id(n) in column_hits and (n.file_seq, table_cell(n.loc)[0]) in summarized)]
 
 
-def _name_col(table):
-    for row in range(max(1, table.header - 2), table.header + 1):
-        for col, node in sorted(table.rows.get(row, {}).items()):
-            if _NAME.search(node.text) and col not in table.columns.values():
-                return col
-    return None
-
-
 def separate_quote_scopes(nodes, totals):
     """只有明确标题或含电机说明能区分报价口径时，才不按重复总价处理；不猜测合计。"""
     def scope(text, extra=False):
@@ -433,54 +424,190 @@ def _component_table(table):
     return replace(table, rows=rows)
 
 
+class _QuoteItem(NamedTuple):
+    key: tuple
+    name: str
+    price: Decimal | None
+    amount: Decimal | None
+    node: object
+    reason: str
+
+
+_FIELDS = {
+    "code": r"(?:项目|物料|商品|产品)?编码|物料号|项目编号|货号|SKU",
+    "name": r"品名|名称|品目|产品|货物|设备|项目|item|description",
+    "spec": r"规格|型号|材质|specification|model",
+    "unit": r"单位|计量单位|unit",
+    "lot": r"标段|包号|分包|lot",
+    "tax": r"税费口径|税务口径|含税口径|税口径",
+    "tax_rate": r"(?:增值)?税率",
+    "type": r"计价类型|报价类型|价格类型",
+    "currency": r"币种|货币|currency",
+}
+
+
+def _basis_columns(table):
+    labels = {c: unicodedata.normalize("NFKC", n.text).strip()
+              for c, n in table.rows[table.header].items()}
+    columns = {kind: [c for c, label in labels.items() if re.fullmatch(pattern, label, re.I)
+                      or kind == "name" and re.fullmatch(r"(?:项目|产品|设备|材料|商品|货物)名称", label)
+                      or kind == "spec" and label in ("规格型号", "型号规格")]
+               for kind, pattern in _FIELDS.items()}
+    return labels, columns
+
+
+def _detail_item(table, row, labels, cols):
+    cells = table.rows[row]
+
+    def value(kind):
+        return tuple(unicodedata.normalize("NFC", cells[c].text.strip()) if c in cells else ""
+                     for c in cols[kind])
+
+    label = labels.get(table.columns.get("price"), "")
+    price_node = table.node(row, "price")
+    source = price_node or table.node(row, table.amount) or next(iter(cells.values()))
+    code, names, specs, units, lots = (value(k) for k in ("code", "name", "spec", "unit", "lot"))
+    cur_text = " ".join((*value("currency"), label, price_node.text if price_node else ""))
+    currencies = {_CURRENCY[m[0].upper()] for m in _CURRENCY_TOKEN.finditer(cur_text) if m[0].upper() in _CURRENCY}
+    tax_text = " ".join((*value("tax"), label))
+    taxes = set(re.findall(r"不含税|未税|含税", tax_text))
+    taxes = {"不含税" if t == "未税" else t for t in taxes}
+    name = names[0] if len(names) == 1 else ""
+    problems = []
+    if not name or any(len(cols[k]) > 1 for k in ("name", "code", "unit", "lot", "currency", "tax")):
+        problems.append("名称或表头不明确")
+    if (not code and not specs) or any(not x for x in (*code, *specs)):
+        problems.append("编码或规格不明")
+    if not units or not all(units):
+        problems.append("计量单位不明")
+    if not lots or not all(lots):
+        problems.append("标段不明")
+    if len(currencies) != 1:
+        problems.append("币种不明")
+    if len(taxes) != 1:
+        problems.append("税费口径不明")
+    price_count = sum(bool(re.search(r"单价|unit\s*price", t, re.I)) for t in labels.values())
+    extra = _CURRENCY_TOKEN.sub("", re.sub(r"不含税|含税|未税|单价|unit\s*price", "", label, flags=re.I))
+    rate, types = value("tax_rate"), value("type")
+    rate_values = tuple(parse_rate(r) for r in rate)
+    if rate and (len(rate) != 1 or not rate[0].endswith(("%", "％")) or rate_values[0] is None):
+        problems.append("税率字段不明")
+    if types and (len(types) != 1 or types[0] not in ("单价", "固定单价", "综合单价")):
+        problems.append("计价类型不明")
+    if extra.strip(" ()") or price_count != 1 or re.search(r"[百千万亿]", label) or not re.fullmatch(
+        r"(?:不含税|含税|未税)?单价(?:\s*[(][^()]*[)])?|unit\s*price(?:\s*[(][^()]*[)])?", label, re.I
+    ):
+        problems.append("计价类型或倍率不明")
+    key = (code, names, specs, units, lots, tuple(sorted(currencies)), tuple(sorted(taxes)), tuple(str(v.normalize()) for v in rate_values if v is not None), types or ("单价",))
+    return _QuoteItem(key, name, parse_number(table.text(row, "price")) if price_count == 1 else None,
+                      parse_number(table.text(row, table.amount)),
+                      source, "；".join(problems))
+
+
 def quote_tables(nodes, *, grids=None):
     """已识别的报价表：[(表, 检查结果, 分项 [(键, 名称, 单价, 金额, node)])]；以及 L-01、L-02 结果。"""
     out, results = [], []
     with localcontext() as ctx:
         ctx.prec = max(28, sum(len(n.text) for n in nodes) + 8)
         for table in _scan_tables(nodes, grids=grids):
-            if not table.recognized:
+            labels, cols = _basis_columns(table)
+            if not table.recognized and not cols["name"]:
                 continue
-            calculation = _component_table(table)
+            calculation = _component_table(table) if table.recognized else table
             info, found = _check_table(calculation)
             if calculation is not table:
                 for result in found:
                     result.detail = result.detail.replace('× 单价', '× 各组成单价之和')
             results += [r for r in found if (r.unsure or r.code) in ("L-01", "L-02")]  # 含扫描识读降级的（V34-D-02）
-            col = _name_col(table)
-            items = []
-            for row in table.data_rows:
-                name = table.rows[row][col].text.strip() if col is not None and col in table.rows[row] else ""
-                price, amount = parse_number(calculation.text(row, "price")), parse_number(table.text(row, table.amount))
-                if price is None and amount is None:
-                    continue
-                node = table.node(row, "price") or table.node(row, table.amount)
-                items.append((_STRIP.sub("", normalize_value(name)), name, price, amount, node))
+            # 有品名却漏填价格的一行也必须占据分母；排除小计及合计后的表尾。
+            rows = set(table.data_rows)
+            rows.update(r for r, cells in table.rows.items() if r > table.header and
+                        (table.total_row is None or r < table.total_row) and not table._is_subtotal_row(r)
+                        and any(c in cells and cells[c].text.strip() for c in cols["name"]))
+            items = [_detail_item(table, r, labels, cols) for r in sorted(rows)]
+            if calculation is not table:
+                # 已有明确组成列（主机/辅机等）按原算术规则求和；保留可见值供核对，
+                # 组成价与独立单价/规格口径不同，不能加入规律统计。
+                items = [it._replace(price=parse_number(calculation.text(r, "price")),
+                                     key=(*it.key[:-1], ("组成单价之和",)),
+                                     reason=it.reason + "；组成单价之和仅供算术核对")
+                         for r, it in zip(sorted(rows), items)]
             out.append((table, info, items))
     return out, results
 
 
 def _main(tables):
     """分项最多的报价表作为主表（同样多时取有合计行的、靠前的）。"""
-    if not tables:
-        return None
-    return max(tables, key=lambda t: (len(t[2]), t[1].total is not None))
+    return max((t for t in tables if t[0].recognized), key=lambda t: (len(t[2]), t[1].total is not None), default=None)
 
 
 def _value(item):
-    return item[2] if item[2] is not None else item[3]
+    return item[2]
 
 
-def align(a_items, b_items):
-    """按品名对齐；对上的不足 5 项且两表分项数相同（同一份分项清单）时按行序对齐。返回 ([(a, b)], 方式)。"""
-    b_by = {}
-    for it in b_items:
-        if it[0]:
-            b_by.setdefault(it[0], it)
-    pairs = [(it, b_by[it[0]]) for it in a_items if it[0] and it[0] in b_by]
-    if len(pairs) < MIN_ITEMS and len(a_items) == len(b_items) >= MIN_ITEMS:
-        return list(zip(a_items, b_items)), "row"
-    return pairs, "name"
+def _matrix(entries):
+    """按完整键而非行序建立唯一来源；有重复身份时不随意取第一格。"""
+    grouped = {}
+    for bid, items in entries.items():
+        for it in items:
+            grouped.setdefault(it.key, {}).setdefault(bid, []).append(it)
+    rows, matched = [], {b: {} for b in entries}
+    fixed = set()
+    for key, bidders in sorted(grouped.items()):
+        ambiguous = any(len(items) != 1 for items in bidders.values())
+        members = sorted(((b, it) for b, items in bidders.items() for it in items),
+                         key=lambda pair: (str(pair[0]), pair[1].node.loc))
+        separate = ambiguous or any(it.reason for _, it in members)
+        groups = [[m] for m in members] if separate else [members]
+        for group in groups:
+            reasons = []
+            if ambiguous:
+                reasons.append("同一投标人有重复分项")
+            prices, sources = {}, {}
+            for bid, it in group:
+                if it.reason:
+                    reasons.append(it.reason)
+                if it.price is None or it.price <= 0:
+                    reasons.append("缺少可参与比值分析的正单价")
+                elif not separate:
+                    matched[bid][key] = it
+                prices[str(bid)] = money(it.price) if it.price is not None else None
+                sources[str(bid)] = it.node.loc
+            valid = sum(key in matched[b] for b, _ in group)
+            if len(group) < 2:
+                reasons.append("未匹配其他投标人的同口径分项")
+            if 0 < valid < len(group):
+                reasons.append("只按有有效单价的投标人比较")
+            is_fixed = (len(entries) >= 3 and valid == len(entries) and
+                        len({it.price for _, it in group}) == 1)
+            if is_fixed:
+                fixed.add(key)
+            basis = " · ".join("/".join(values) for values in key if values)
+            rows.append({"name": group[0][1].name or "名称未识别", "basis": basis, "prices": prices,
+                         "sources": sources, "reason": "；".join(dict.fromkeys(reasons)),
+                         "comparable": valid >= 2, "fixed": is_fixed})
+    return rows, matched, fixed
+
+
+def _pricing_identity(pairs, a, b):
+    """供排除决定继承使用：完整命中项及两个真实来源的稳定内容摘要，绝非展示截断。"""
+    import hashlib
+    import json
+    result = {"identity_count": len(pairs)}
+    rows = []
+    for x, y in pairs:
+        sides = {}
+        for bid, item in ((a, x), (b, y)):
+            node = item.node
+            if item.price is None or not getattr(node, "file_id", None) or not getattr(node, "loc", None):
+                return result
+            sides[str(bid)] = {"file_id": str(node.file_id), "loc": node.loc,
+                               "page": getattr(node, "page", None), "value": _trim(item.price)}
+        rows.append(json.dumps({"key": x.key, "sides": sides}, ensure_ascii=False,
+                               sort_keys=True, separators=(",", ":")))
+    encoded = json.dumps(sorted(rows), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return {**result, "identity_version": "bid-pricing-evidence-v1",
+            "identity_digest": hashlib.sha256(encoded).hexdigest()}
 
 
 def _tail(value):
@@ -716,6 +843,35 @@ def _tax_totals(totals, pairs, tax_included, table_total):
     return out
 
 
+def _total_currency(totals, tables):
+    """同一明确金额列可以给本列合计裸数继承币种；独立不明金额不从别的文件/行推断。"""
+    known_by_loc = {}
+    for _, cur, n in totals:
+        if cur:
+            known_by_loc.setdefault(n.loc, set()).add(cur)
+    # 仅在总金额自身所在物理列读取表头币种，不能取表内第一处币种。
+    for table, _, _ in tables:
+        label = table.rows.get(table.header, {}).get(table.columns.get(table.amount))
+        if label is None:
+            continue
+        currencies = {_CURRENCY[m[0].upper()] for m in _CURRENCY_TOKEN.finditer(label.text) if m[0].upper() in _CURRENCY}
+        if len(currencies) != 1:
+            continue
+        for cell in (table.node(r, table.amount) for r in table.rows):
+            if cell is not None:
+                own = {_CURRENCY[m[0].upper()] for m in _CURRENCY_TOKEN.finditer(cell.text) if m[0].upper() in _CURRENCY}
+                if not own or own == currencies:
+                    known_by_loc.setdefault(cell.loc, set()).update(currencies)
+    resolved = set()
+    for _, cur, n in totals:
+        if cur is not None:
+            resolved.add(cur)
+        else:
+            options = known_by_loc.get(n.loc, set())
+            resolved.add(next(iter(options)) if len(options) == 1 else None)
+    return next(iter(resolved)) if len(resolved) == 1 else None
+
+
 def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, manual=None, *,
             mode="fixed", rate_limit=None, tax_included=None, tender_nodes=(), per_bidder_grids=None):
     """返回 (报价分析 JSON, 线索, 每家 {总价, 币种, 多个总价, 表, L 结果, 异常低价})。bidders 为按录入顺序的 id；
@@ -727,10 +883,12 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
                            "quote_mode": mode, "quote_label": label,
                            "rate_limit": rate_text(rate_limit) if rate_limit is not None else None,
                            "rate_limit_label": RATE_LIMIT_LABELS.get(mode)}
+    entries = {}
     for b in bidders:
         nodes = per_bidder_nodes.get(b, [])
         grids = (per_bidder_grids or {}).get(b)
         tables, results = ([], []) if rate else quote_tables(nodes, grids=grids)
+        entries[b] = [it for _, _, items in tables for it in items]
         main = _main(tables)
         table_total = None
         if main is not None:
@@ -744,7 +902,7 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
         distinct = sorted({v if rate else rounded(v) for v, _c, _n in totals})
         separate_scopes = not rate and separate_quote_scopes(nodes, totals)
         total = distinct[0] if len(distinct) == 1 else None
-        currency_found = next((c for _v, c, _n in totals if c), None)
+        currency_found = _total_currency(totals, tables)
         if not distinct and table_total is not None:
             currency_found = main[1].currency
         facts[b] = {"total": total if total is not None else (table_total if not distinct else None),
@@ -802,7 +960,7 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
         if delta and ceiling and (difference := Decimal(delta.replace(",", ""))) > 0:
             percent = (difference * 100 / ceiling).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
             row["ceiling_reason"] = f"超最高限价 +{delta}（+{percent}%）"
-    # 总价比较：只有唯一总价、币种与关键参数一致（或未写币种）的参加；多个总价的不参加
+    # 金额总价须有唯一币种；费率不使用币种。
     eligible = {}
     for b in bidders:
         f, row = facts[b], analysis["bidders"][str(b)]
@@ -810,7 +968,9 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
         if len(f["distinct"]) > 1 and f.get("manual_total") is None:
             row["not_compared"] = ("不同范围报价，未参加比较" if f['separate_scopes'] else
                                    f"多个{label if rate else '总价'}，未参加比较")
-        elif f["total"] is not None and f["currency"] not in (None, currency or "CNY"):
+        elif not rate and f["total"] is not None and not f["currency"]:
+            row["not_compared"] = "币种不明，未参加比较"
+        elif not rate and f["total"] is not None and f["currency"] != (currency or "CNY"):
             row["not_compared"] = f"币种为 {f['currency']}，未参加比较"
         elif f["total"] is not None:
             eligible[b] = f["total"]
@@ -821,51 +981,51 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
                                                      "vs_mean": None, "low_price": None})
         facts[b]["low_price"] = fields.get(b, {}).get("low_price")
     # 各家都填同一价格的分项（多为招标文件给定的暂列金额、固定单价）不参与规律比对
-    keyed = {b: {it[0]: _value(it) for it in facts[b]["main"][2] if it[0]} for b in bidders if facts[b]["main"]}
-    fixed = set()
-    if len(keyed) >= 3:
-        common = set.intersection(*(set(v) for v in keyed.values()))
-        fixed = {k for k in common if len({rounded(v[k]) for v in keyed.values() if v[k] is not None}) == 1}
+    rows, by_bid_key, fixed = _matrix(entries)
+    analysis["items"] = rows
+    analysis["coverage"] = {"total": len(rows), "available": len(rows),
+                            "incomparable": sum(not r["comparable"] for r in rows), "remaining": 0}
     clues = []
     tender_prices = None
     for a, b in combinations(bidders, 2):
-        ma, mb = facts[a]["main"], facts[b]["main"]
-        if ma is None or mb is None:
+        if not entries[a] or not entries[b]:
             continue
-        pairs, how = align(ma[2], mb[2])
+        keys = sorted(by_bid_key[a].keys() & by_bid_key[b].keys())
+        pairs, how = [(by_bid_key[a][k], by_bid_key[b][k]) for k in keys], "basis"
         found = pattern(pairs, fixed)
         stat = {"a": str(a), "b": str(b), "aligned": len(pairs), "aligned_by": how, **(ratio_stats(pairs, fixed) or {})}
         if found:
             level, label, numbers = found
             stat |= numbers | {"level": level, "label": label}
-            shown = [(x, y) for x, y in pairs[:20] if _value(x) is not None and _value(y) is not None]
+            participating = [(x, y) for x, y in pairs if x.key not in fixed]
+            shown = participating[:20]
             if place:
                 # 和展示的分项顺序一致。单独存位置，旧线索的排除键继续有效。
                 stat["pattern_places"] = {
                     str(bid): [place(pair[side][4]) if pair[side][4] is not None else None for pair in shown]
                     for side, bid in enumerate((a, b))
                 }
-            rows = [{"label": "分项单价", "value": f"对齐 {numbers['n']} 项（{'按行序' if how == 'row' else '按品名'}）",
+            rows = [{"label": "分项单价", "value": f"对齐 {numbers['n']} 项（按同口径）",
                      "items": [{"name": x[1] or y[1], "left": money(_value(x)), "right": money(_value(y))}
-                               for x, y in shown]}]
+                               for x, y in shown], **_pricing_identity(participating, a, b)}]
             clues.append({"ids": (a, b), "level": level, "title": label, "rows": rows})
-        if how == "name" and facts[a]["currency"] in (None, currency or "CNY") and facts[b]["currency"] in (None, currency or "CNY"):
-            unique_b = Counter(it[0] for it in mb[2])
-            named_pairs = [(x, y) for x, y in pairs if unique_b[y[0]] == 1]
+        if facts[a]["currency"] in (None, currency or "CNY") and facts[b]["currency"] in (None, currency or "CNY"):
+            named_pairs = pairs
             matched = _fractional_tail_pattern(named_pairs, fixed, tender_prices or {})
             if matched and tender_prices is None:
                 tender_prices = {}
-                for _, _, entries in quote_tables(tender_nodes)[0]:
-                    for key, _, price, _, _ in entries:
+                for _, _, tender_entries in quote_tables(tender_nodes)[0]:
+                    for key, _, price, _, _, _ in tender_entries:
                         if key and price is not None:
                             tender_prices.setdefault(key, set()).add(price)
                 matched = _fractional_tail_pattern(named_pairs, fixed, tender_prices)
             if matched:
                 label = "分项单价小数尾数共现"
-                rows = [{"label": label, "value": f"{len(matched)} 项不同单价的小数尾数按品名对齐后相同",
+                rows = [{"label": label, "value": f"{len(matched)} 项不同单价的小数尾数按同口径对齐后相同",
                          "items": [{"name": x[1], "left": money(x[2]), "right": money(y[2])} for x, y in matched[:12]],
                          "places": {str(a): [place(x[4]) for x, _ in matched[:5]],
-                                    str(b): [place(y[4]) for _, y in matched[:5]]} if place else {}}]
+                                    str(b): [place(y[4]) for _, y in matched[:5]]} if place else {},
+                         **_pricing_identity(matched, a, b)}]
                 clues.append({"ids": (a, b), "level": "medium", "title": label, "rows": rows})
                 if not found:
                     stat |= {"level": "medium", "label": label}
@@ -885,20 +1045,4 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
         rows = [{"label": f"{label}（从低到高）", "value": "、".join(display(eligible[b]) for b in ids), "places": places}]
         clues.append({"ids": tuple(sorted(ids, key=order.get)), "level": "medium", "title": title, "rows": rows})
         analysis["total_patterns"].append({"ids": [str(b) for b in ids], "kind": how, "step": step, "level": "medium"})
-    # 分项对齐表（以第一家有报价表的为基准，最多 300 行）
-    base = next((b for b in bidders if facts[b]["main"]), None)
-    if base is not None:
-        matched = {}
-        for other in bidders:
-            if other != base and facts[other]["main"] is not None:
-                pairs, how = align(facts[base]["main"][2], facts[other]["main"][2])
-                matched[other] = {id(x): y for x, y in pairs}
-                analysis["aligned_by"][str(other)] = how
-        for it in facts[base]["main"][2][:300]:
-            prices = {str(base): money(_value(it)) if _value(it) is not None else None}
-            for other, found in matched.items():
-                y = found.get(id(it))
-                prices[str(other)] = money(_value(y)) if y is not None and _value(y) is not None else None
-            analysis["items"].append({"name": it[1], "prices": prices, "fixed": it[0] in fixed})
-        analysis["base"] = str(base)
     return analysis, clues, facts

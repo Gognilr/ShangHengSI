@@ -19,7 +19,18 @@ def clean_record(value):
         out[state] = sorted(keys)
     notes = value.get("notes")
     out["notes"] = {k: v[:200] for k, v in notes.items() if isinstance(v, str) and v} if isinstance(notes, dict) else {}
+    case_evidence = value.get("case_evidence")
+    out["case_evidence"] = {key: [fingerprint for fingerprint in fingerprints if isinstance(fingerprint, str)]
+                            for key, fingerprints in case_evidence.items()
+                            if isinstance(key, str) and isinstance(fingerprints, list)} if isinstance(case_evidence, dict) else {}
     return out
+
+
+def bind_case(record, conclusion, key):
+    case = next((c for c in conclusion.get("cases", []) if c["id"] == key), None)
+    if case:
+        record.setdefault("case_evidence", {})[key] = sorted({r["fingerprint"] for r in case["evidence"]})
+        record.setdefault("case_history", {})[key] = {"title": case["title"], "facts": [r["fact"] for r in case["evidence"]]}
 
 
 def action_key(a):
@@ -49,8 +60,17 @@ def project_review(conclusion, record):
             apply(row, row["key"])
     project["review_progress"] = {
         "done": sum(key in states for key in known), "total": len(known),
+        "pending": sum(key not in states for key in known),
+        "confirmed": sum(states.get(key) == "confirmed" for key in known),
+        "dismissed": sum(states.get(key) == "dismissed" for key in known),
         "clarify": sum(states.get(key) == "clarify" for key in known),
+        "raw_clue_rows": sum(len(e.get("evidence", [])) for e in conclusion["findings"] if e.get("kind") == "clue"),
     }
+    # 旧键无法确认对应的证据，不将其处置应用于新证据；历史仍留原键、状态与备注。
+    snapshots = record.get("case_history", {}) if isinstance(record.get("case_history"), dict) else {}
+    project["historical_review"] = [{"key": key, "status": status, "note": notes.get(key),
+                                     "snapshot": snapshots.get(key)}
+                                    for key, status in states.items() if key not in known]
 
 
 def update(record, key, *, status=None, note=None, writes_note=False):

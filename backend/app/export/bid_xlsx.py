@@ -4,6 +4,7 @@ import re
 from collections import Counter
 
 from openpyxl import Workbook
+from openpyxl.cell import Cell
 from openpyxl.styles import Alignment, Font
 
 from app.export.bid_docx import _Data
@@ -16,14 +17,16 @@ _RESPONSE = {"yes": "列有响应", "no": "疑似未响应", "missing": "本机�
 
 def _write(ws, values):
     # 即使外部文件给的投标人/报价以 “=” 开头，也只输出 Excel 字符串。
-    row = ws.max_row + (1 if ws["A1"].value is not None else 0)
-    cells = [ws.cell(row, i + 1) for i in range(len(values))]
-    for c, value in zip(cells, values):
+    cells = []
+    for value in values:
         if isinstance(value, str):
-            c.value = re.sub(r"[\x00-\x08\x0B\x0C\x0E-\x1F]", "", value)[:32767]
-            c.data_type = "s"
+            cell = Cell(ws, value=re.sub(r"[\x00-\x08\x0B\x0C\x0E-\x1F]", "", value)[:32767])
+            cell.data_type = "s"
+            cells.append(cell)
         else:
-            c.value = value
+            cells.append(value)
+    # Worksheet.append 维护当前行；不要按每一行重新遍历整张表求 max_row。
+    ws.append(cells)
 
 
 def build_pricing_xlsx(db, task, user):
@@ -37,6 +40,9 @@ def build_pricing_xlsx(db, task, user):
     critical = {str(r["id"]): r for r in view["requirements"] if r["group"] in ("veto", "substantive")}
     cells = {(str(c["bidder_id"]), str(c["requirement_id"])): c for c in view["cells"]}
 
+    if len(pricing.get("items") or ()) + len(pricing.get("pairs") or ()) + 3 > 1048576 or 2 * len(ids) + 3 > 16384:
+        from app.security.errors import AppError
+        raise AppError(422, "PRICING_XLSX_TOO_LARGE", "分项数量或投标人数超出 Excel 单表上限，未导出；请分项目核对。")
     book = Workbook()  # 不用 write_only，后者会为 sheet 创建临时写入器。
     ws = book.active
     ws.title = "报价与关键项汇总"
@@ -71,14 +77,23 @@ def build_pricing_xlsx(db, task, user):
     for i, width in enumerate((30, 24, 18, 16, 25, 28, 38, 42), 1):
         ws.column_dimensions[get_column_letter(i)].width = width
     detail = book.create_sheet("分项报价对齐表")
-    _write(detail, ("分项", "口径", *(data.name(b) for b in ids)))
-    for r in (pricing.get("items") or [])[:300]:
-        _write(detail, (r["name"], "固定价分项" if r["fixed"] else "", *(r["prices"].get(b) for b in ids)))
-    if len(pricing.get("items") or []) > 300:
-        _write(detail, ("仅列前 300 条原对齐分项。",))
-    _write(detail, ("报价分项比值", "投标人 A", "投标人 B", "对齐数", "平均比值", "变异系数"))
-    for pair in pricing.get("pairs", []):
-        _write(detail, ("分项比值", data.name(pair["a"]), data.name(pair["b"]), pair["aligned"], pair.get("mean_ratio"), pair.get("cv")))
+    coverage = pricing.get("coverage")
+    # 旧轮次从未记录完整分母和对齐证据；不能将旧首家前 300 项当作全量。
+    if coverage is None:
+        _write(detail, ("旧版记录没有逐行口径与覆盖凭据；请重新执行报价检查后导出。",))
+    else:
+        _write(detail, ("分项", "口径", *(data.name(b) for b in ids), "核对说明",
+                        *(f"{data.name(b)}来源" for b in ids)))
+        for r in pricing["items"]:
+            _write(detail, (r["name"], r["basis"], *(r["prices"].get(b) for b in ids),
+                            r["reason"] or ("固定价分项" if r["fixed"] else "同口径可比"),
+                            *(r["sources"].get(b) for b in ids)))
+        _write(detail, ("已识别分项", coverage["total"], "已列", coverage["available"], "不可比",
+                        coverage["incomparable"], "未列", coverage["remaining"]))
+        _write(detail, ("报价分项比值", "投标人 A", "投标人 B", "同口径有效单价数", "平均比值", "变异系数", "规律样本数（剔除固定价）"))
+        for pair in pricing.get("pairs", []):
+            _write(detail, ("分项比值", data.name(pair["a"]), data.name(pair["b"]), pair["aligned"],
+                            pair.get("mean_ratio"), pair.get("cv"), pair.get("n")))
     detail.freeze_panes = "C2"
     for i in range(1, detail.max_column + 1):
         detail.column_dimensions[get_column_letter(i)].width = 31 if i == 1 else 24

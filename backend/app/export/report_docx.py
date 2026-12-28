@@ -206,6 +206,8 @@ def _changes(doc, db, run, main):
     doc.add_paragraph(f"对照第 {run.coverage['delta'].get('prev_no')} 稿：修改 {summary.get('mod', 0)} 处 · "
                       f"新增 {summary.get('add', 0)} 段 · 删除 {summary.get('del', 0)} 段 · 位置调整 {summary.get('move', 0)} 处 · "
                       f"未留痕 {summary.get('untracked', 0)} 处")
+    if summary.get("moved_and_edited"):
+        doc.add_paragraph(f"其中 {summary['moved_and_edited']} 处移位后文字也有改动。")
     base = db.get(ReviewRun, run.base_run_id) if run.base_run_id is not None else None
     prev = delta_mod.main_file(db, base) if base is not None and base.task_id == run.task_id else None
     old = drafts.body_nodes(db, prev) if prev is not None else None

@@ -56,6 +56,8 @@ class DeltaPlan:
     head: str = ""  # 【主体说明】（及日期平移说明）
     lines: list[str] = field(default_factory=list)  # 【待审核文件 · 变化】的各行
     locs: set[str] = field(default_factory=set)  # 本次发送的本稿位置
+    inherited: list[dict] = field(default_factory=list)
+    unknown_partial_origin: int | None = None
     boundaries: set[str] = field(default_factory=set)
     priors: list[Prior] = field(default_factory=list)
 
@@ -175,6 +177,8 @@ def plan(db: Session, task: Task, file: TaskFile, *, stance: str | None = None,
     old_clauses = first_level([SimpleNamespace(**vars(n), part="body") for n in old])
     old_clause_of = {loc: i for i, c in enumerate(old_clauses) for loc in c.locs}
     loc_map = result["map"]
+    from app.review.coverage import inherited_parts
+    out.inherited, out.unknown_partial_origin = inherited_parts(base, loc_map)
     prev_rows = {r.loc: r for r in db.execute(select(DocNode.loc, DocNode.redacted_text)
                                               .where(DocNode.file_id == prev.id, DocNode.part == "body"))}
     prev_text = lambda loc: escape_document_tags(" ".join((prev_rows[loc].redacted_text or "").split())) \
@@ -182,6 +186,7 @@ def plan(db: Session, task: Task, file: TaskFile, *, stance: str | None = None,
 
     substantive = [c for c in result["changes"] if c["type"] != "format"]
     out.identical = not substantive
+    out.summary = {**out.summary, "moved_and_edited": sum(drafts.moved_text_changed(c) for c in substantive)}
     changed: set[int] = set()
     deleted_clauses: dict[int, list[str]] = {}
     before: dict[str, list[str]] = {}  # 本稿某段之前要插的说明（删除的段落）
@@ -209,7 +214,9 @@ def plan(db: Session, task: Task, file: TaskFile, *, stance: str | None = None,
         changed.add(clause_of.get(c["loc"], -1))
         changed_chars += sum(len(s["s"]) for s in c["segs"] if s["t"] != "eq") if c["type"] == "mod" \
             else len(c["segs"][0]["s"])
-        if c["type"] == "mod":
+        if drafts.moved_text_changed(c):
+            after.setdefault(c["loc"], []).append(f"（此段移位且改字；上一稿此段：{prev_text(c['prev_loc'])}）")
+        elif c["type"] == "mod":
             after.setdefault(c["loc"], []).append(f"（上一稿此段：{prev_text(c['prev_loc'])}）")
         elif c["type"] == "add":
             after.setdefault(c["loc"], []).append("（此段为本稿新增）")
@@ -241,7 +248,7 @@ def plan(db: Session, task: Task, file: TaskFile, *, stance: str | None = None,
 
     # 上轮问题分三类（4.2）
     old_labels = dict(zip((n.loc for n in old), drafts._labels(old)))
-    has_new_text = any(c["type"] in ("add", "mod") for c in substantive)
+    has_new_text = any(c["type"] in ("add", "mod") or drafts.moved_text_changed(c) for c in substantive)
     prefix = f"F{prev.seq}-"
     pn = 0
     for f in db.scalars(select(Finding).where(Finding.run_id == base.id, Finding.seq > 0).order_by(Finding.seq)):

@@ -156,6 +156,11 @@ def _segments(p: str, a: str, trace: _Trace, has_revision: bool, *, literal: boo
     return segs
 
 
+def moved_text_changed(change: dict) -> bool:
+    """位置相关不代表文字相同，复用实际对照的编辑片段。"""
+    return change["type"] == "move" and any(seg["t"] != "eq" for seg in change["segs"])
+
+
 def _brief(segs: list[dict]) -> dict:
     """一句摘录：变化前的 8 字上下文、旧文字、新文字（各最多 30 字）。"""
     ctx, old, new, seen = '', '', '', False

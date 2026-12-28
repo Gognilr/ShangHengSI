@@ -237,8 +237,35 @@ def test_quote_across_two_locs_and_auto_numbering():
         finding(quote="第1条 总则", locs=["F1-P2"], title="a"),  # 自动编号不在 text 中，按显示文字比较
         finding(quote="定义与解释本合同中的“货物”指合同附件所列产品", locs=["F1-P3", "F1-P4"], title="b"),
     ]), ctx, nodes)
-    assert [f.cite_status for f in v.findings] == ["verified", "verified"]
+    assert [f.cite_status for f in v.findings] == ["verified", "unverified"]
     assert v.findings[0].quote_snapshot == "第1条 总则"
+
+
+def test_exact_quote_follows_second_location_and_rejects_changed_terms():
+    ctx, _ = sample("contract_basic")
+    docs = {"F1-P1": "第一次交付只核对数量。", "F1-P2": "本附件约定，验收不得晚于交货后30日。"}
+    nodes = {k: DocNodeView(k, v, v) for k, v in docs.items()}
+    def resolve(q):
+        return validate_output(make(findings=[finding(quote=q, locs=list(docs), title="模拟核对")]), ctx, nodes).findings[0]
+    exact = resolve("验收不得晚于交货后30日")
+    assert exact.locs[0] == "F1-P2" and exact.quote_snapshot == docs["F1-P2"] and exact.cite_status == "verified"
+    for q in ("验收得晚于交货后30日", "验收不得晚于交货后60日", "数量。本附件约定"):
+        assert resolve(q).cite_status == "unverified" and resolve(q).quote_snapshot is None
+    nodes["F1-P3"] = DocNodeView("F1-P3", docs["F1-P2"], docs["F1-P2"])
+    assert resolve("验收不得晚于交货后30日").cite_status == "unverified"
+
+
+def test_contiguous_quote_cannot_clip_negation_amount_date_or_percentage():
+    ctx, _ = sample("contract_basic")
+    text = "乙方不得付款；价款为3000元；折扣比例12.5%；交期为2026-10-19；还应支付3000元；卖方负责验收。"
+    nodes = {"F1-P8": DocNodeView("F1-P8", text, text)}
+    def read(q):
+        row, = validate_output(make(findings=[finding(quote=q, locs=["F1-P8"])]), ctx, nodes).findings
+        return row.cite_status, row.quote_snapshot
+    for q in ("得付款", "付款", "价款为300", "支付300", "000元", "折扣比例12", "交期为2026-10", "10-19"):
+        assert read(q) == ("unverified", None)
+    for q in ("乙方不得付款", "价款为3000元", "支付3000元", "折扣比例12.5%", "交期为2026-10-19", "负责验收"):
+        assert read(q) == ("verified", text)
 
 
 def test_duplicate_findings_merged():
@@ -318,6 +345,20 @@ def configured(tmp_path, monkeypatch, db_sessionmaker, make_user):
     crypto.get_master_key.cache_clear()
 
 
+def test_review_stream_blank_and_split_fence_does_not_repeat_dispatch(configured, db_sessionmaker, monkeypatch):
+    from tests.test_gateway_stream import transport
+    user, ctx, run = configured
+    raw = reply(ctx)
+    ticks = chr(96)
+    requests = transport(monkeypatch, [" ", "\n\n", ticks, ticks, ticks + "json\n", "\n", raw, "\n" + ticks * 3])
+    hits = []
+    with db_sessionmaker() as db:
+        checked = review_once(db, ctx, run=run, user_id=user.id, on_delta=lambda _: None, on_finding=hits.append)
+        assert db.get(ReviewRun, run.id).receipt["dispatches"] == 1
+        assert db.scalar(select(func.count()).select_from(LlmCall)) == 1
+    assert len(requests) == 1 and len(checked.llm_call_ids) == 1 and len(hits) == len(checked.findings) == 1
+
+
 def test_review_once_retries_once_on_bad_output(configured, db_sessionmaker, monkeypatch):
     user, ctx, run = configured
     requests = []
@@ -372,8 +413,8 @@ def test_q72_summary_loc_mapped_to_table_header():
                                  "【报价明细表：共 3 行，产品 A、B，币种 USD】", None, target_loc="F1-T1-R1-C1")
     raw = make(findings=[finding(locs=["F1-T1"], quote="共 3 行，产品 A、B")])
     (f,) = validate_output(raw, ctx, nodes).findings
-    assert f.locs == ["F1-T1-R1-C1"] and f.cite_status == "verified"
-    assert f.quote_snapshot == "【报价明细表：共 3 行，产品 A、B，币种 USD】"
+    assert f.locs == ["F1-T1-R1-C1"] and f.cite_status == "unverified"
+    assert f.quote_snapshot is None and f.quote_original is None
     # 汇总行和它的表头单元格同时被引用时只保留一个位置
     raw = make(findings=[finding(locs=["F1-T1", "F1-T1-R1-C1"], quote="共 3 行")])
     nodes["F1-T1-R1-C1"] = DocNodeView("F1-T1-R1-C1", "品名", "品名")
@@ -463,3 +504,29 @@ def test_f01_catch_all_finding_merged_into_other_group():
     assert [(x.title, x.req_ids, x.severity) for x in out] == [
         ("单方解除权", ["C-07", "G-12"], "high"), ("预付无担保", ["C-02"], "medium"),
         ("发票未约定", ["C-16"], "medium"), ("期限含糊", ["G-02"], "medium")]
+
+
+def test_coverage_keeps_planned_holes_independently_of_best_verdict():
+    from app.review.coverage import request_part, gap_count, describe
+    from app.review.validate import ChunkOutcome, merge_reviews
+
+    ctx, nodes = sample("contract_basic")
+    ctx.requirements = ctx.requirements[:2]
+    a, b = (r.id for r in ctx.requirements)
+    outcomes = []
+    for no, results in enumerate((
+        [{"req_id": a, "verdict": "ok"}, {"req_id": b, "verdict": "issue"}],
+        [],
+        [{"req_id": a, "verdict": "na"}, {"req_id": b, "verdict": "ok"}],
+    ), 1):
+        chunk = _chunk(no, 3, [f"F1-P{no}"])
+        current = validate_output(make(results=results, findings=[]), ctx, nodes)
+        outcomes.append(ChunkOutcome(chunk, current))
+    parts = [request_part(o.chunk, ctx.requirements, o.review, "chunk") for o in outcomes]
+    best = merge_reviews(ctx, outcomes)
+    assert [r.verdict for r in best.requirement_results] == ["ok", "issue"]
+    assert [p["states"][a] for p in parts] == ["ok", "unanswered", "na"]
+    assert gap_count(parts) == 2 and gap_count(parts[:1]) == 0
+    assert any("F1-P2" in s and a in s and b in s for s in describe({"request_parts": parts}, {}))
+    failed_group = request_part(outcomes[0].chunk, ctx.requirements[:1], None, "group")
+    assert failed_group["states"] == {a: "failed"} and gap_count([failed_group]) == 1
