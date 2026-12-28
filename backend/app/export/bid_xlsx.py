@@ -68,7 +68,7 @@ def build_pricing_xlsx(db, task, user):
         amounts = p.get("totals_found") or []
         quote = "多处不同报价：" + " / ".join(amounts) if len(amounts) > 1 else q or "未识别"
         _write(ws, (data.name(bid), quote, p.get("tax_basis") or "未记录", p.get("tax_rate") or " / ".join(rates) or "未记录",
-                    "旧项目比较含人工录入" if mixed else p.get("vs_mean") or "未纳入比较", check,
+                    p.get("not_compared") or ("旧项目比较含人工录入" if mixed else p.get("vs_mean") or "未纳入比较"), check,
                     "；".join(f"{k} {n} 条" for k, n in verdicts.items()) or "无启用的关键条款",
                     "有未读或识读缺口，需对照原件" if gaps else summary.get("coverage_note") or "以本次纳入材料为限"))
     _write(ws, ("仅供初审人员对照原件；不作价格排名、自动否决或中标推荐。",))
