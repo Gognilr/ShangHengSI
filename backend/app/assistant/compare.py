@@ -10,6 +10,22 @@ from app.redaction.restore import restore
 NOTICE = "价格由本地从文件中还原计算，未发送给模型"
 
 
+def _amount_currency(table, labels, row, expected):
+    """金额列自身必须提供明确、未缩放且与单价一致的币种；不借单价标签推断。"""
+    from app.checks.amounts import column_kind
+    amount_columns = [c for c, label in labels.items() if column_kind(label) in
+                      ("amount", "amount_excl", "amount_incl")]
+    n = table.node(row, table.amount)
+    label = labels.get(table.columns.get(table.amount), "")
+    if n is None or len(amount_columns) != 1 or not expected:
+        return None
+    raw = label + " " + n.text
+    if re.search(r"[百千万亿]|\b(?:thousand|million|billion)\b", raw, re.I):
+        return None
+    currencies = {_CURRENCY[m[0].upper()] for m in _CURRENCY_TOKEN.finditer(raw) if m[0].upper() in _CURRENCY}
+    return expected if currencies == {expected} else None
+
+
 def capture(db, task, files, messages):
     """只从服务器组装且实际发出的文件块获取物理行；原始值仅本次任务内存使用。"""
     from sqlalchemy import select
@@ -52,8 +68,12 @@ def capture(db, task, files, messages):
                     continue
                 # 不使用金额查行；只取当前确定表头位置中的唯一原文代号。
                 values = {}
+                currency = next(iter(item.key[5]), None)
+                amount_currency = _amount_currency(table, labels, r, currency)
                 for field, kind, prefix, number in (("unit_price", "price", "PRICE", item.price),
                                                      ("amount", table.amount, "AMT", item.amount)):
+                    if field == "amount" and amount_currency is None:
+                        continue
                     n = table.node(r, kind)
                     text = red.get(n.loc, "") if n else ""
                     codes = re.findall(r"\[\[" + prefix + r"_\d+\]\]", text)
@@ -63,7 +83,8 @@ def capture(db, task, files, messages):
                 quantity = table.node(r, "qty")
                 evidence[file.seq].append({"aliases": aliases, "unit": unit, "qty": red.get(quantity.loc, "") if quantity else "",
                     "source": item.node.loc, "basis": basis_ids.setdefault(item.key, len(basis_ids) + 1),
-                    "currency": next(iter(item.key[5]), None), "reason": ("报价表缺列，待核原件" if not table.recognized else item.reason or
+                    "currency": currency, "reason": ("报价表缺列，待核原件" if not table.recognized else item.reason or
+                               ("金额列币种或倍率待核" if amount_currency is None else "") or
                                ("分项名称待核" if not aliases else "") or
                                ("扫描识读待核" if any(n.ocr_conf is not None and n.ocr_conf < LOW_OCR_CONF for n in cells.values()) else "")),
                     "values": values})
