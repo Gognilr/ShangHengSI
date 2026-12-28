@@ -22,7 +22,7 @@
 | [PRD-A05](prompts/PRD-A05.md) | 独立打印与制品许可 | [A05](PLAN.md#prd-a05) → [A06](PLAN.md#prd-a06) | 3 | 00 | 进行中（2026-12-28，隔离执行者；独立 Edge 浏览器/后备PDF已验，主站浏览器/Windows原生及 Q06 实物／签收待补，[回执](reports/PRD-A05.md)） |
 | [PRD-C01](prompts/PRD-C01.md) | 合同覆盖、复审、引用与执行恢复 | [C01](PLAN.md#prd-c01) → [C02](PLAN.md#prd-c02) → [C03](PLAN.md#prd-c03) → [C04](PLAN.md#prd-c04) | 9 | B05 | 进行中（已按候选复核合同与Word原失败、Q11不明送达/403；跨段事实覆盖、额度原子预占及真实UI门未全部满足），[回执](reports/PRD-C01.md) |
 | [PRD-D01](prompts/PRD-D01.md) | 招标要求、证照、严重项与人工处置 | [D01](PLAN.md#prd-d01) → [D02](PLAN.md#prd-d02) → [D03](PLAN.md#prd-d03) | 8 | 00 | 进行中（实际补传30/20冲突及同义第三来源已过；新材料不沿用旧处置；8项组验收未整体签认），[回执](reports/PRD-D01.md) |
-| [PRD-D04](prompts/PRD-D04.md) | 报价横表与助手比价 | [D04](PLAN.md#prd-d04) → [D05](PLAN.md#prd-d05) | 3 | 00、B05 | 进行中（305行与实际Edge分页、两个入口及助手逐格价/额通过；6d4ce926专项13/13；混合税务总价另查，整组未签），[回执](reports/PRD-D04.md) |
+| [PRD-D04](prompts/PRD-D04.md) | 报价横表与助手比价 | [D04](PLAN.md#prd-d04) → [D05](PLAN.md#prd-d05) | 3 | 00、B05 | 进行中（305行与实际Edge分页、两个入口及助手逐格价/额通过；6d4ce926专项13/13；明确含税/未税或异标段的总价错比较已从2红3绿修为同输入5/5，广泛财务口径待业务决定，整组未签），[回执](reports/PRD-D04.md) |
 | [PRD-U01](prompts/PRD-U01.md) | 工作台、长文阅读与说明校正 | [U01](PLAN.md#prd-u01) → [U02](PLAN.md#prd-u02) → [U03](PLAN.md#prd-u03) | 6 | A03、B05、C01、00、A02、A01、A05、B07、D01、D04 | 进行中（2026-12-28，云端执行者；统一候选作本机隔离构建及局部浏览器补验；U01完整历史、U02前后性能/现场、U03定稿待验；[回执](reports/PRD-U01.md)） |
 | [PRD-Z](prompts/PRD-Z.md) | 同一候选联合验收 | [Z](PLAN.md#prd-z) | 1 | A01、A05、C01、D04、U01 | 未启动 |
 
