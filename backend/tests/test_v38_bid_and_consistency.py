@@ -459,3 +459,11 @@ def test_d04_union_preserves_all_sources_without_positional_or_total_fallback():
     unknown = {seq: [BidNode(f"F{seq}-P1", f"投标总价：{1000 * seq}", seq, None)] for seq in (1, 2)}
     totals = analyze([1, 2], unknown)[0]
     assert totals["compare"] is None and all(v["not_compared"] for v in totals["bidders"].values())
+
+    # 整列单价缺失的合价清单仍可追到原文，但不可混入单价与规律计算。
+    amount_only = {1: [BidNode(f"F1-T1-R{r}-C{col}", v, 1, None)
+                       for r, cells in enumerate([["品名", "数量", "合价"], ["虚构独有零件", "2", "30.00"]], 1)
+                       for col, v in enumerate(cells, 1)]}
+    saved = analyze([1], amount_only)[0]
+    assert saved["coverage"]["total"] == 1 and saved["items"][0]["prices"]["1"] is None
+    assert saved["items"][0]["sources"]["1"] == "F1-T1-R2-C3"

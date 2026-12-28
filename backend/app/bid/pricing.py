@@ -444,12 +444,14 @@ class _QuoteItem(NamedTuple):
 
 
 _FIELDS = {
-    "code": r"编码|物料号|项目编号|货号|SKU",
+    "code": r"(?:项目|物料|商品|产品)?编码|物料号|项目编号|货号|SKU",
     "name": r"品名|名称|品目|产品|货物|设备|项目|item|description",
     "spec": r"规格|型号|材质|specification|model",
     "unit": r"单位|计量单位|unit",
     "lot": r"标段|包号|分包|lot",
     "tax": r"税费口径|税务口径|含税口径|税口径",
+    "tax_rate": r"(?:增值)?税率",
+    "type": r"计价类型|报价类型|价格类型",
     "currency": r"币种|货币|currency",
 }
 
@@ -495,12 +497,19 @@ def _detail_item(table, row, labels, cols):
     if len(taxes) != 1:
         problems.append("税费口径不明")
     price_count = sum(bool(re.search(r"单价|unit\s*price", t, re.I)) for t in labels.values())
-    if price_count != 1 or "万元" in label or "千元" in label or not re.fullmatch(
+    extra = _CURRENCY_TOKEN.sub("", re.sub(r"不含税|含税|未税|单价|unit\s*price", "", label, flags=re.I))
+    rate, types = value("tax_rate"), value("type")
+    rate_values = tuple(parse_rate(r) for r in rate)
+    if rate and (len(rate) != 1 or not rate[0].endswith(("%", "％")) or rate_values[0] is None):
+        problems.append("税率字段不明")
+    if types and (len(types) != 1 or types[0] not in ("单价", "固定单价", "综合单价")):
+        problems.append("计价类型不明")
+    if extra.strip(" ()") or price_count != 1 or re.search(r"[百千万亿]", label) or not re.fullmatch(
         r"(?:不含税|含税|未税)?单价(?:\s*[(][^()]*[)])?|unit\s*price(?:\s*[(][^()]*[)])?", label, re.I
     ):
         problems.append("计价类型或倍率不明")
-    key = (code, names, specs, units, lots, tuple(sorted(currencies)), tuple(sorted(taxes)), ("单价",))
-    return _QuoteItem(key, name, parse_number(table.text(row, "price")), parse_number(table.text(row, table.amount)),
+    key = (code, names, specs, units, lots, tuple(sorted(currencies)), tuple(sorted(taxes)), tuple(str(v.normalize()) for v in rate_values if v is not None), types or ("单价",))
+    return _QuoteItem(key, name, parse_number(table.text(row, "price")) if price_count == 1 else None, parse_number(table.text(row, table.amount)),
                       source, "；".join(problems))
 
 
@@ -510,15 +519,15 @@ def quote_tables(nodes, *, grids=None):
     with localcontext() as ctx:
         ctx.prec = max(28, sum(len(n.text) for n in nodes) + 8)
         for table in _scan_tables(nodes, grids=grids):
-            if not table.recognized:
+            labels, cols = _basis_columns(table)
+            if not table.recognized and not cols["name"]:
                 continue
-            calculation = _component_table(table)
+            calculation = _component_table(table) if table.recognized else table
             info, found = _check_table(calculation)
             if calculation is not table:
                 for result in found:
                     result.detail = result.detail.replace('× 单价', '× 各组成单价之和')
             results += [r for r in found if (r.unsure or r.code) in ("L-01", "L-02")]  # 含扫描识读降级的（V34-D-02）
-            labels, cols = _basis_columns(table)
             # 有品名却漏填价格的一行也必须占据分母；排除小计及合计后的表尾。
             rows = set(table.data_rows)
             rows.update(r for r, cells in table.rows.items() if r > table.header and
@@ -531,9 +540,7 @@ def quote_tables(nodes, *, grids=None):
 
 def _main(tables):
     """分项最多的报价表作为主表（同样多时取有合计行的、靠前的）。"""
-    if not tables:
-        return None
-    return max(tables, key=lambda t: (len(t[2]), t[1].total is not None))
+    return max((t for t in tables if t[0].recognized), key=lambda t: (len(t[2]), t[1].total is not None), default=None)
 
 
 def _value(item):

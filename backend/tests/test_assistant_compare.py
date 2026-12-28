@@ -206,7 +206,7 @@ def test_d05_confirmed_file_and_row_codes_at_assistant_and_export(conversation, 
                     loc = f"F{f.seq}-T1-R{r}-C{col}"
                     if col == 7 and r > 1:
                         places[f.seq, line[0]] = loc
-                    db.add(DocNode(task_id=uuid.UUID(tid), file_id=f.id, loc=loc, ord=r*10+col, kind="cell",
+                    db.add(DocNode(task_id=uuid.UUID(tid), file_id=f.id, loc=loc, ord=r*10+col, kind="table_cell",
                                    part="body", text_enc=crypto.encrypt_text(raw), redacted_text=red))
                 if r > 1:
                     quotes.setdefault(line[0], {})[f.seq] = {"file": f.seq, "qty": "2", **model}
