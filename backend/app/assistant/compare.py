@@ -38,7 +38,9 @@ def capture(db, task, files, messages):
                  for n in records if n.text_enc]
         for table in _scan_tables(nodes, grids=[file.docx_grid] if file.docx_grid else None):
             labels, cols = _basis_columns(table)
-            if not table.recognized:
+            # 与标书横表一致：有分项身份的合价清单即使缺整列单价，也属于覆盖分母。
+            # 仅识别不到分项身份的非明细表不当作有效报价表。
+            if not table.recognized and not cols["name"]:
                 continue
             for r, cells in sorted(table.rows.items()):
                 if r <= table.header or (table.total_row is not None and r >= table.total_row) or table._is_subtotal_row(r):
@@ -46,7 +48,7 @@ def capture(db, task, files, messages):
                 item = _detail_item(table, r, labels, cols)
                 aliases = {red.get(cells[c].loc, "").strip() for c in cols["name"] + cols["code"] if c in cells}
                 aliases.discard("")
-                if not aliases:
+                if not aliases and r not in table.data_rows:
                     continue
                 # 不使用金额查行；只取当前确定表头位置中的唯一原文代号。
                 values = {}
@@ -61,7 +63,9 @@ def capture(db, task, files, messages):
                 quantity = table.node(r, "qty")
                 evidence[file.seq].append({"aliases": aliases, "unit": unit, "qty": red.get(quantity.loc, "") if quantity else "",
                     "source": item.node.loc, "basis": basis_ids.setdefault(item.key, len(basis_ids) + 1),
-                    "currency": next(iter(item.key[5]), None), "reason": item.reason or ("扫描识读待核" if any(n.ocr_conf is not None and n.ocr_conf < LOW_OCR_CONF for n in cells.values()) else ""),
+                    "currency": next(iter(item.key[5]), None), "reason": ("报价表缺列，待核原件" if not table.recognized else item.reason or
+                               ("分项名称待核" if not aliases else "") or
+                               ("扫描识读待核" if any(n.ocr_conf is not None and n.ocr_conf < LOW_OCR_CONF for n in cells.values()) else "")),
                     "values": values})
     return evidence, tuple(material)
 
@@ -158,6 +162,16 @@ def normalize(payload, mapping: dict[str, str], file_seqs: list[int], *, evidenc
                 quote["verified"] = False
     covered = {str(seq): bool(entries) and all(used[seq, e["source"]] == 1 for e in entries)
                for seq, entries in (evidence or {}).items()}
+    # 模型漏答的原件行仍逐行列出来源与待核状态。不能用回补的占位行修饰覆盖率。
+    for seq, entries in sorted((evidence or {}).items()):
+        for entry in entries:
+            if used[seq, entry["source"]] != 0:
+                continue
+            aliases = sorted(entry["aliases"])
+            rows.append({"item": aliases[0] if aliases else "未识别分项", "unit": entry["unit"],
+                         "quotes": [{"file": seq, "qty": entry.get("qty", ""), "unit_price": None,
+                                     "amount": None, "source": entry["source"], "basis": entry.get("basis"),
+                                     "currency": entry.get("currency"), "verified": False}]})
     # 模型的公司名和结论不能替代文件身份；显示文件编号。
     for supplier in suppliers:
         supplier.update(name=f"文件 {supplier['file']}", terms="")
