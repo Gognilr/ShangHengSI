@@ -872,6 +872,59 @@ def _total_currency(totals, tables):
     return next(iter(resolved)) if len(resolved) == 1 else None
 
 
+def _explicit_total_basis(fact, row):
+    """只认同一实际总价原文中的明示税口径，或已定位的配套价税事实；不从其他材料猜。"""
+    basis = row.get("tax_basis")
+    if basis not in ("含税", "不含税") or row.get("manual_total"):
+        return None
+    total = fact.get("total")
+    if total is None:
+        return None
+    # 已识别的配套税价须恰好对应当次所显示的总价和口径，不借独立金额对证明。
+    if row.get("tax_pairs") and any(
+        rounded((net if basis == "不含税" else gross)[0]) == rounded(total)
+        for net, _, gross, _ in fact.get("tax_totals", ())
+    ):
+        return basis
+    for value, _, node in fact["totals"]:
+        if rounded(value) != rounded(total):
+            continue
+        text = unicodedata.normalize("NFKC", node.text)
+        found = set(re.findall(r"不含(?:增值)?税(?!率)|(?<!不)含(?:增值)?税(?!率)", text))
+        normalized = {v.replace("增值", "") for v in found}
+        if normalized == {basis}:
+            return basis
+    return None
+
+
+def _explicit_total_lot(fact):
+    """仅将同一总价标签明确写明的数字标段视为范围证据，不猜标题、附件或简称。"""
+    if fact.get("total") is None or fact.get("manual_total") is not None:
+        return None
+    # 汉字一至九、十至九十九与对应阿拉伯数字等价。
+    digits = "零一二三四五六七八九"
+    found = set()
+    for value, _, node in fact["totals"]:
+        if rounded(value) != rounded(fact["total"]):
+            continue
+        text = unicodedata.normalize("NFKC", node.text).strip()
+        m = re.match(r"^第?([0-9]{1,2}|[一二三四五六七八九]?十[一二三四五六七八九]?|[一二三四五六七八九])"
+                     r"标段[\s：:、（(）)]*(?:投标总价|投标总报价|投标报价总金额|总投标价)", text)
+        if not m:
+            continue
+        token = m[1]
+        if token.isdecimal():
+            number = int(token)
+        elif "十" in token:
+            left, right = token.split("十")
+            number = (digits.index(left) if left else 1) * 10 + (digits.index(right) if right else 0)
+        else:
+            number = digits.index(token)
+        if number:
+            found.add(number)
+    return next(iter(found)) if len(found) == 1 else None
+
+
 def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, manual=None, *,
             mode="fixed", rate_limit=None, tax_included=None, tender_nodes=(), per_bidder_grids=None):
     """返回 (报价分析 JSON, 线索, 每家 {总价, 币种, 多个总价, 表, L 结果, 异常低价})。bidders 为按录入顺序的 id；
@@ -974,6 +1027,21 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
             row["not_compared"] = f"币种为 {f['currency']}，未参加比较"
         elif f["total"] is not None:
             eligible[b] = f["total"]
+    # Q13 未定业务口径时，明确冲突即暂停书面总价的整组均价、排名和规律。
+    # 不按猜测挑某个税率/标段子组，也不将无冲突的历史未知口径一概改成不可比。
+    if not rate and len(eligible) >= 2:
+        bases = {_explicit_total_basis(facts[b], analysis["bidders"][str(b)]) for b in eligible} - {None}
+        lots = {_explicit_total_lot(facts[b]) for b in eligible} - {None}
+        conflicts = []
+        if len(bases) > 1:
+            conflicts.append("明确含税口径不同")
+        if len(lots) > 1:
+            conflicts.append("明确标段不同")
+        if conflicts:
+            why = "、".join(conflicts) + "，书面总价未参加比较"
+            for b in eligible:
+                analysis["bidders"][str(b)]["not_compared"] = why
+            eligible.clear()
     summary, fields = compare(eligible, rate=rate)
     analysis["compare"] = summary
     for b in bidders:
