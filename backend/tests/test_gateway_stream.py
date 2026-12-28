@@ -210,3 +210,31 @@ def test_review_streams_through_call_model(env, db_sessionmaker, monkeypatch):
         assert scoped_call(db, model_id=2, purpose="review", messages=[{"role": "user", "content": "问题"}],
                                   on_delta=seen.append).content == "整段"
     assert seen == [2]
+
+
+@pytest.mark.parametrize("failure", [httpx.ReadTimeout, httpx.ReadError, None], ids=["timeout", "disconnect", "truncated"])
+def test_review_stream_uncertain_terminal_does_not_repeat(env, db_sessionmaker, monkeypatch, failure):
+    class Interrupted(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+            if failure is not None:
+                raise failure("fictional interruption")
+            # 无完成标记的 EOF：不能据部分内容判定成功或未发。
+    requests, seen = [], []
+    def handle(req):
+        requests.append(req)
+        if len(requests) == 1:
+            return httpx.Response(200, stream=Interrupted())
+        return httpx.Response(200, stream=Events(["valid"]))
+    monkeypatch.setattr(gateway, "TRANSPORT", httpx.MockTransport(handle))
+    monkeypatch.setattr(gateway, "RETRY_DELAYS", (0, 0))
+    with db_sessionmaker() as db:
+        with pytest.raises(gateway.GatewayError) as exc:
+            scoped_call(db, model_id=1, purpose="review", messages=[{"role": "user", "content": "普通问题"}],
+                        on_delta=lambda _: None, on_content=seen.append)
+        assert exc.value.code == "DELIVERY_UNKNOWN"
+        row, = db.scalars(select(LlmCall)).all()
+        assert row.id == exc.value.llm_call_id and row.status == "error" and row.cost is None
+        assert row.error_code == "DELIVERY_UNKNOWN" and row.request_text_enc is row.response_text_enc is None
+        assert row.request_text is row.response_text is None
+    assert len(requests) == 1 and seen == ["partial"]

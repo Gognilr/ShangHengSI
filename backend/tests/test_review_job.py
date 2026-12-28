@@ -20,7 +20,7 @@ from app.db.models import (
     ReviewRun,
     Task,
 )
-from app.llm.gateway import read_call_request_text
+from app.llm.gateway import MESSAGES, read_call_request_text
 from app.redaction import engine
 from app.review import job, service
 from app.security import crypto
@@ -493,15 +493,17 @@ def test_gateway_blocks_format_retry_without_resending(db_sessionmaker, owner, r
     assert len(requests) == 1
 
 
-def test_http_500_retries_then_fails(db_sessionmaker, owner, ready_task, llm):
+def test_http_500_stops_without_retry(db_sessionmaker, owner, ready_task, llm):
     task = ready_task(owner)
     requests = llm("http_500")
     run = new_run(db_sessionmaker, task, owner)
     run_job(db_sessionmaker, run.id)
-    assert len(requests) == 3  # 首次 + 重试 2 次
+    assert len(requests) == 1  # 上游可能已处理，不得自动重发
     r = get_run(db_sessionmaker, run.id)
-    assert (r.status, r.error_message) == ("failed", "模型服务调用失败（HTTP 500）")
-    assert [c.status for c in llm_calls(db_sessionmaker)] == ["error"] * 3
+    assert (r.status, r.error_message) == ("failed", MESSAGES["DELIVERY_UNKNOWN"])
+    row, = llm_calls(db_sessionmaker)
+    assert (row.status, row.error_code, row.cost) == ("error", "DELIVERY_UNKNOWN", None)
+    assert r.receipt["calls"] == 0 and r.receipt["dispatches"] == r.receipt["rechecks"] == 1
     with db_sessionmaker() as db:
         assert db.get(Task, task.id).status == "reviewed"
 
@@ -770,8 +772,8 @@ def test_chunk_failure_gives_partial(db_sessionmaker, owner, ready_task, llm):
     r = get_run(db_sessionmaker, run.id)
     assert r.status == "partial" and r.error_message == "第 2 段审核失败，结果不完整"
     (f,) = r.failed_chunks
-    assert f["index"] == 2 and f["reason"] == "模型服务调用失败（HTTP 500）" and f["first_loc"] and f["last_loc"]
-    assert [chunk_of(q) for q in requests].count(2) == 3  # 首次 + 重试 2 次，之后继续第 3 段
+    assert f["index"] == 2 and f["reason"] == MESSAGES["DELIVERY_UNKNOWN"] and f["first_loc"] and f["last_loc"]
+    assert [chunk_of(q) for q in requests].count(2) == 1  # 失败段不重发，其余不同分组保留原行为
     assert max(chunk_of(q) for q in requests) == r.chunk_count
     with db_sessionmaker() as db:
         assert db.get(Task, task.id).status == "reviewed"
@@ -794,7 +796,7 @@ def test_all_chunks_fail(db_sessionmaker, owner, ready_task, llm):
     run = new_run(db_sessionmaker, task, owner)
     run_job(db_sessionmaker, run.id)
     r = get_run(db_sessionmaker, run.id)
-    assert (r.status, r.error_message) == ("failed", "模型服务调用失败（HTTP 500）")
+    assert (r.status, r.error_message) == ("failed", MESSAGES["DELIVERY_UNKNOWN"])
     assert [f["index"] for f in r.failed_chunks] == list(range(1, r.chunk_count + 1))
     assert r.coverage["requirements"]["total"] > 0
     assert (r.coverage["requirements"]["issue"], r.coverage["requirements"]["ok"],
