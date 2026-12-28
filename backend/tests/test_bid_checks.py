@@ -208,10 +208,29 @@ def test_project_summary_tracks_committed_check(owner, db_sessionmaker, scenario
         assert db.scalar(select(func.count()).select_from(LlmCall)) == 0
 
 
+def _with_quote_basis(blob):
+    """仅给已知正常对照补明确口径，不改变其原数量、单价和金额。"""
+    from docx import Document
+    from docx.shared import Cm
+    from io import BytesIO
+    doc = Document(BytesIO(blob))
+    for table in doc.tables:
+        if [c.text for c in table.rows[0].cells] != ["序号", "货物名称", "数量", "单价（元）", "金额（元）"]:
+            continue
+        table.cell(0, 3).text = "含税单价（元）"
+        for title, content in (("规格", "原型甲"), ("单位", "件"), ("标段", "第一标段")):
+            col = table.add_column(Cm(2))
+            for i, c in enumerate(col.cells):
+                c.text = title if i == 0 else content if i + 1 < len(col.cells) else ""
+    out = BytesIO()
+    doc.save(out)
+    return out.getvalue()
+
+
 def test_local_check_two_similar_pricing_compliance(owner, db_sessionmaker):
     """V34-B-04：相似段落、报价规律与确定性符合项；照抄招标文件的句子不报。"""
     c, h, _ = owner
-    base, project, (a, b, x) = _checked(c, h, db_sessionmaker, [(f"投标文件{i}.docx", bid2(i)) for i in range(3)])
+    base, project, (a, b, x) = _checked(c, h, db_sessionmaker, [(f"投标文件{i}.docx", _with_quote_basis(bid2(i))) for i in range(3)])
     assert project["stage"] == "checked"
     result = c.get(base + "/check").json()
     assert result["steps"] == ["clues", "pricing", "similar"]
@@ -308,7 +327,7 @@ def test_shared_external_names_typos_and_fractional_tails(owner, db_sessionmaker
             _quote_table(doc, [Decimal(p) for p in prices])
         stream = BytesIO()
         doc.save(stream)
-        return stream.getvalue()
+        return _with_quote_basis(stream.getvalue()) if prices else stream.getvalue()
 
     c, h, _ = owner
     a_price = ["103.27", "207.38", "317.62", "402.13", "517.27", "691.41"]
@@ -584,7 +603,7 @@ def test_bid_clues_keep_bidder_evidence_and_skip_issuer_and_trade_aliases():
 def test_dismiss_reopen_and_signing(owner, db_sessionmaker):
     """V35-E-01：唯一的人工操作“不是问题”可撤销，返回修改材料、重新初审后保留；签章页标为缺章即为严重问题。"""
     c, h, _ = owner
-    base, _project, (a, b, x) = _checked(c, h, db_sessionmaker, [(f"投标文件{i}.docx", bid2(i)) for i in range(3)])
+    base, _project, (a, b, x) = _checked(c, h, db_sessionmaker, [(f"投标文件{i}.docx", _with_quote_basis(bid2(i))) for i in range(3)])
     result = c.get(base + "/check").json()
     entry = next(e for e in result["conclusion"]["severe"] if e["bidder_ids"] == [x] and e["item_id"])
     out = c.put(base + "/dismissed", headers=h, json={"key": entry["id"], "dismissed": True}).json()["conclusion"]

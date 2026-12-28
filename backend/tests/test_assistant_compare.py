@@ -26,9 +26,23 @@ def data(currency="USD", price="[[PRICE_2]]"):
                 {"file": 2, "qty": "100", "unit_price": price, "amount": "[[AMT_2]]"}]}], "notes": "交期不同"}
 
 
+def evidence_for(mapping):
+    """独立纯函数控制：行来源由测试夹具给出，不把模型声明当证据。"""
+    result = {}
+    for seq in (1, 2):
+        price, amount = f"[[PRICE_{seq}]]", f"[[AMT_{seq}]]"
+        from app.checks.numbers import parse_number
+        currency = "EUR" if seq == 2 and not mapping[price].startswith("USD") and not mapping[amount].startswith("USD") else "USD"
+        result[seq] = [{"aliases": {"虚构不锈钢管304"}, "unit": "米", "qty": "100",
+                        "source": f"F{seq}-T1-R2-C7", "basis": 1 if currency == "USD" else 2,
+                        "currency": currency, "reason": "",
+                        "values": {"unit_price": (price, parse_number(mapping[price])), "amount": (amount, parse_number(mapping[amount]))}}]
+    return result
+
+
 def test_t50_7_decimal_min_difference_and_totals():
     from app.assistant.compare import normalize, calculate
-    normalized = normalize(json.dumps(data()), MAPPING, [1, 2])
+    normalized = normalize(json.dumps(data()), MAPPING, [1, 2], evidence=evidence_for(MAPPING))
     result = calculate(normalized, MAPPING)
     row = result["rows"][0]
     assert row["minimum_files"] == [1]
@@ -43,7 +57,7 @@ def test_t50_7_decimal_min_difference_and_totals():
 @pytest.mark.parametrize("price", ["12.5", "[[PRICE_99]]", "[[AMT_2]]", 12.5])
 def test_t50_8_literal_or_unknown_prices_unverifiable(price):
     from app.assistant.compare import normalize, calculate
-    result = calculate(normalize(data(price=price), MAPPING, [1, 2]), MAPPING)
+    result = calculate(normalize(data(price=price), MAPPING, [1, 2], evidence=evidence_for(MAPPING)), MAPPING)
     assert result["rows"][0]["quotes"][1]["status"] == "无法核对"
     assert result["totals"][2]["status"] == "不完整"
 
@@ -51,7 +65,7 @@ def test_t50_8_literal_or_unknown_prices_unverifiable(price):
 def test_t50_9_different_currencies():
     from app.assistant.compare import normalize, calculate
     mapping = {**MAPPING, "[[PRICE_2]]": "12.50", "[[AMT_2]]": "1250.00"}
-    result = calculate(normalize(data(currency="EUR"), mapping, [1, 2]), mapping)
+    result = calculate(normalize(data(currency="EUR"), mapping, [1, 2], evidence=evidence_for(mapping)), mapping)
     assert result["rows"][0]["status"] == "币种不同"
     assert all(q["difference_pct"] is None for q in result["rows"][0]["quotes"])
 
@@ -66,19 +80,19 @@ def test_t50_10_invalid_json_or_file_reference(payload):
 def test_zero_price_does_not_divide_by_zero():
     from app.assistant.compare import normalize, calculate
     mapping = {**MAPPING, "[[PRICE_1]]": "USD 0.00"}
-    result = calculate(normalize(data(), mapping, [1, 2]), mapping)
+    result = calculate(normalize(data(), mapping, [1, 2], evidence=evidence_for(mapping)), mapping)
     assert result["rows"][0]["minimum_files"] == [1]
     assert all(q["difference_pct"] is None for q in result["rows"][0]["quotes"])
 
 
 def test_source_currency_precedes_model_currency_and_incomplete_has_no_minimum():
     from app.assistant.compare import normalize, calculate
-    result = calculate(normalize(data(currency="EUR"), MAPPING, [1, 2]), MAPPING)
+    result = calculate(normalize(data(currency="EUR"), MAPPING, [1, 2], evidence=evidence_for(MAPPING)), MAPPING)
     assert result["rows"][0]["status"] == "可核对"
     assert result["rows"][0]["quotes"][1]["currency"] == "USD"
     missing = data()
     missing["rows"][0]["quotes"].pop()
-    result = calculate(normalize(missing, MAPPING, [1, 2]), MAPPING)
+    result = calculate(normalize(missing, MAPPING, [1, 2], evidence=evidence_for(MAPPING)), MAPPING)
     assert result["rows"][0]["minimum_files"] == []
     assert result["totals"][2]["status"] == "不完整"
 
@@ -88,7 +102,7 @@ def test_large_scale_difference_preserves_decimal_precision():
     from app.assistant.compare import normalize, calculate
     tiny = "0." + "0" * 39 + "1"
     mapping = {**MAPPING, "[[PRICE_1]]": "USD " + tiny, "[[PRICE_2]]": "USD 1.00"}
-    result = calculate(normalize(data(), mapping, [1, 2]), mapping)
+    result = calculate(normalize(data(), mapping, [1, 2], evidence=evidence_for(mapping)), mapping)
     with localcontext() as ctx:
         ctx.prec = 100
         expected = ((Decimal(1) - Decimal(tiny)) / Decimal(tiny) * Decimal(100)).quantize(Decimal("0.1"))
@@ -99,15 +113,22 @@ def compare_input(sm, tid):
     with sm() as db:
         first = db.scalar(select(TaskFile).where(TaskFile.task_id == uuid.UUID(tid)))
         node = db.scalar(select(DocNode).where(DocNode.file_id == first.id))
-        node.text_enc = crypto.encrypt_text("USD 10.00 / USD 1000.00")
-        node.redacted_text = "USD [[PRICE_1]] / USD [[AMT_1]]"
+        node.text_enc = crypto.encrypt_text("虚构分项报价")
+        node.redacted_text = "虚构分项报价"
         second = TaskFile(task_id=uuid.UUID(tid), seq=2, is_main=False, original_name="虚构第二家.xlsx", ext="xlsx",
                           size_bytes=1, sha256="0" * 64, storage_key=uuid.uuid4().hex, confirmed_at=utcnow())
         db.add(second)
         db.flush()
-        db.add(DocNode(task_id=uuid.UUID(tid), file_id=second.id, loc="F2-P1", ord=1, kind="paragraph", part="body",
-                       text_enc=crypto.encrypt_text("USD 12.50 / USD 1250.00"),
-                       redacted_text="USD [[PRICE_2]] / USD [[AMT_2]]"))
+        for f in (first, second):
+            price, amount = f"[[PRICE_{f.seq}]]", f"[[AMT_{f.seq}]]"
+            lines = [["编码", "品名", "规格", "单位", "标段", "数量", "含税单价(USD)", "合价"],
+                     ["K001", "虚构不锈钢管304", "304", "米", "一标段", "100", price, amount]]
+            for r, values in enumerate(lines, 1):
+                for col, value in enumerate(values, 1):
+                    original = MAPPING.get(value, value)
+                    db.add(DocNode(task_id=uuid.UUID(tid), file_id=f.id, loc=f"F{f.seq}-T1-R{r}-C{col}",
+                                   ord=r*10+col, kind="table_cell", part="body",
+                                   text_enc=crypto.encrypt_text(original), redacted_text=value))
         engine.write_full_map(db, uuid.UUID(tid), MAPPING)
         db.commit()
         return {"template": "compare", "params": {"file_ids": [str(first.id), str(second.id)]}}
@@ -171,3 +192,100 @@ def test_compare_does_not_retry_http_failure(conversation, db_sessionmaker, monk
     with db_sessionmaker() as db:
         reply = db.get(AssistantMessage, response.json()["assistant"]["id"])
         assert (reply.status, reply.error_code) == ("failed", "HTTP_ERROR")
+
+
+def test_d05_confirmed_file_and_row_codes_at_assistant_and_export(conversation, db_sessionmaker, monkeypatch):
+    """同一组 D04 两份虚构报价，模拟模型在一轮内给出四种对照；不允许只按合法代号或金额判归属。"""
+    import io
+    from openpyxl import load_workbook
+    from tests.test_v38_bid_and_consistency import d04_quote_lines
+
+    c, h, tid, _ = conversation
+    body = compare_input(db_sessionmaker, tid)
+    quotes, values, tokens, places = {}, {}, {}, {}
+    with db_sessionmaker() as db:
+        # 仅对模型替身加大本次测试读入预算，以容纳两张完整虚构清单；生产配置不改。
+        configure_model(db, "model.chunk_chars", 250000)
+        files = list(db.scalars(select(TaskFile).where(TaskFile.task_id == uuid.UUID(tid)).order_by(TaskFile.seq)))
+        for f in files:
+            db.query(DocNode).filter(DocNode.file_id == f.id).delete()
+            order = range(1, 302) if f.seq == 1 else reversed(range(1, 303))
+            for r, line in enumerate(d04_quote_lines(f.seq, order), 1):
+                model = {}
+                for col, raw in enumerate(line, 1):
+                    prefix = {7: "PRICE", 8: "AMT"}.get(col) if r > 1 else None
+                    red = raw
+                    if prefix and raw:
+                        key = prefix, raw
+                        if key not in tokens:
+                            tokens[key] = f"[[{prefix}_{len(tokens)+1}]]"
+                            values[tokens[key]] = raw
+                        red = tokens[key]
+                        model["unit_price" if col == 7 else "amount"] = red
+                    loc = f"F{f.seq}-T1-R{r}-C{col}"
+                    if col == 7 and r > 1:
+                        places[f.seq, line[0]] = loc
+                    db.add(DocNode(task_id=uuid.UUID(tid), file_id=f.id, loc=loc, ord=r*10+col, kind="table_cell",
+                                   part="body", text_enc=crypto.encrypt_text(raw), redacted_text=red))
+                if r > 1:
+                    quotes.setdefault(line[0], {})[f.seq] = {"file": f.seq, "qty": "2", **model}
+        engine.write_full_map(db, uuid.UUID(tid), values)
+        db.commit()
+
+    # K003 跨家交换，K004/K005 同文件互换；K001/K002 合法的同价异品共享了同一真实代号。
+    def exchange(old, new):
+        a, b = quotes[old[0]][old[1]], quotes[new[0]][new[1]]
+        a["unit_price"], b["unit_price"] = b["unit_price"], a["unit_price"]
+    exchange(("K003", 1), ("K003", 2))
+    exchange(("K004", 1), ("K005", 1))
+    response = {"suppliers": [{"file": f, "name": f"文件 {f}", "currency": "CNY", "terms": ""} for f in (1, 2)],
+                "rows": [{"item": key, "unit": "件", "quotes": list(q.values())} for key, q in sorted(quotes.items())],
+                "notes": ""}
+    calls = []
+    def model(req):
+        calls.append(req)
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(response, ensure_ascii=False)}}],
+                                         "usage": {"prompt_tokens": 32, "completion_tokens": 16}})
+    monkeypatch.setattr(gateway, "TRANSPORT", httpx.MockTransport(model))
+    created = c.post(f"{BASE}/{tid}/messages", headers=h, json=body)
+    assert created.status_code == 201, created.text
+    mid = created.json()["assistant"]["id"]
+    run(db_sessionmaker, tid)
+    assert len(calls) == 1
+    reply = next(m for m in c.get(f"{BASE}/{tid}/messages").json()["items"] if m["id"] == mid)
+    assert reply["status"] == "done"
+    by = {r["item"]: r for r in reply["compare"]["rows"]}
+    assert len(by) == 302
+    for key in ("K001", "K002"):
+        assert sorted(by[key]["minimum_files"]) == [1, 2]
+        assert all(Decimal(q["unit_price"]) == 12 and Decimal(q["amount"]) == 24 for q in by[key]["quotes"])
+    for key in ("K003", "K004", "K005", "K008", "K009", "K010", "K011", "K302"):
+        assert by[key]["minimum_files"] == []
+        assert all(q["difference_pct"] is None for q in by[key]["quotes"])
+    assert by["K301"]["minimum_files"] == [1]
+    export = c.get(f"{BASE}/{tid}/messages/{mid}/export?format=xlsx")
+    assert export.status_code == 200
+    cells = list(load_workbook(io.BytesIO(export.content)).active.values)
+    for key in ("K001", "K002", "K003", "K301"):
+        actual = [r for r in cells if r[0] == key]
+        assert len(actual) == 2
+        for q in by[key]["quotes"]:
+            assert q["source"] == places[q["file"], key]
+            row, = [r for r in actual if q["source"] in r]
+            assert row[3] == (Decimal(q["unit_price"]) if q["unit_price"] is not None else None)
+    # 同一文件同一合法代号不能被新映射静默改写。旧回执不足时可降级，不允许借实时值。
+    with db_sessionmaker() as db:
+        engine.write_full_map(db, uuid.UUID(tid), {**values, tokens["PRICE", "12.00"]: "999.99"})
+        db.commit()
+    replay = next(m for m in c.get(f"{BASE}/{tid}/messages").json()["items"] if m["id"] == mid)
+    first = next(r for r in replay["compare"]["rows"] if r["item"] == "K001")
+    assert all(q["unit_price"] is None or Decimal(q["unit_price"]) == 12 for q in first["quotes"])
+
+
+
+def test_d05_old_comparison_without_accepted_call_not_rebuilt():
+    from app.assistant.compare import normalize, calculate
+    old = normalize(data(), MAPPING, [1, 2], evidence=evidence_for(MAPPING))
+    old.pop("provenance")
+    assert not calculate(old, MAPPING)["rows"][0]["minimum_files"]
+    assert all(q["unit_price"] is None for q in calculate(old, MAPPING)["rows"][0]["quotes"])

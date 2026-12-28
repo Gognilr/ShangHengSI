@@ -140,8 +140,9 @@ export interface BidPricing {
   compare?: { n: number; highest: string; lowest: string; mean: string; spread_pct: string | null } | null
   /** 三家及以上总价等差 / 等比（ids 按金额从低到高） */
   total_patterns?: { ids: string[]; kind: 'diff' | 'ratio'; step: string; level: BidLevel }[]
-  items: { name: string; prices: Record<string, string | null>; fixed: boolean }[]
-  pairs: { a: string; b: string; aligned: number; aligned_by: 'name' | 'row'; n?: number; mean_ratio?: string; cv?: string; level?: BidLevel; label?: string }[]
+  items: { name: string; prices: Record<string, string | null>; fixed: boolean; basis?: string; comparable?: boolean; sources?: Record<string,string>; reason?: string }[]
+  coverage?: {total:number; available:number; incomparable:number; remaining:number}
+  pairs: { a: string; b: string; aligned: number; aligned_by: 'name' | 'row' | 'basis'; n?: number; mean_ratio?: string; cv?: string; level?: BidLevel; label?: string }[]
   aligned_by: Record<string, 'name' | 'row'>; base?: string
   /** 可选的显式分包数据；旧接口未提供时不得推断谁未投。 */
   lots?: { id:string;name:string;bidders:Record<string,{participation:'bid'|'not_bid'|'unknown';gross?:string|null;net?:string|null}> }[]

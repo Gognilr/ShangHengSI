@@ -244,7 +244,9 @@ test('两条核查路径：关键原件、低置信折叠、独立证据对及�
       {requirement_id:'r1',bidder_id:'C',verdict:'yes',locs:[place('F3',2,'c2')],source:'local',cite:'verified'}]
     const q=(total,file_id,mean)=>({total,totals_found:[total],currency:'CNY',tax_basis:'含税',tax_rate:'13%',table:null,over_ceiling:null,vs_mean:mean,source:{page:2,file_id,label:'报价'}})
     data.pricing={quote_mode:'fixed',bidders:{A:q('1,600.00','F1','+14.29%'),B:{...q('1,000.00','F2','-28.57%'),tax_rate:'3%',low_price:{others_mean:'1,600.00',others:2,below_pct:'37.50%'}},C:q('1,600.00','F3','+14.29%')},
-      compare:{n:3,mean:'1,400.00'},items:[{name:'安装调试',prices:{A:'500.00',B:'800.00'},fixed:false}],pairs:[]}
+      compare:{n:3,mean:'1,400.00'},coverage:{total:305,available:305,incomparable:1,remaining:0},
+      items:Array.from({length:305},(_,i)=>i===304 ? {name:'末行独有件',basis:'K302 · 件',prices:{B:'12.00'},sources:{B:'F2-T1-R2-C7'},fixed:false,reason:'未匹配其他投标人的同口径分项'} :
+      {name:'虚构设备'+i,basis:'第一标段',prices:{A:'12.00',B:'15.00'},sources:{A:'F1-S1-G'+(i+2),B:'F2-S1-G'+(306-i)},fixed:false}),pairs:[]}
     await page.setViewportSize({width:1366,height:768})
     await page.evaluate(()=>localStorage.setItem('si.appearance',JSON.stringify({shell:'light',fx:'off',fs:'md'})))
     await page.reload(); await manual.waitFor()
@@ -310,6 +312,18 @@ test('两条核查路径：关键原件、低置信折叠、独立证据对及�
     await matrix.getByText('原件口径：含税 13%',{exact:true}).first().waitFor()
     await matrix.getByRole('rowheader',{name:'偏离试算同口径均价'}).waitFor()
     await matrix.getByText(/原检查已列低价线索/).waitFor()
+    await matrix.getByText('查看分项报价对齐明细').click()
+    const detailTable=matrix.getByRole('region',{name:'分项报价对齐表'})
+    assert.equal(await detailTable.locator('tbody tr').count(),50)
+    await matrix.getByRole('button',{name:'下一页'}).click()
+    assert.match(await detailTable.locator('tbody tr').first().innerText(),/虚构设备50/)
+    const itemSearch=matrix.getByRole('searchbox',{name:'查找分项'})
+    await itemSearch.fill('K302')
+    assert.equal(await detailTable.locator('tbody tr').count(),1)
+    assert.match(await detailTable.innerText(),/末行独有件/)
+    assert.match(await detailTable.innerText(),/F2-T1-R2-C7/)
+    await itemSearch.fill('')
+    await matrix.getByText('查看分项报价对齐明细').click()
     await capture(page,'v40-1366-light-pricing')
     await page.setViewportSize({width:1024,height:768}); assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
     await capture(page,'09-p0-pricing-1024')

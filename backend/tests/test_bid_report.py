@@ -631,3 +631,35 @@ def test_prd_b04_interrupted_refresh_keeps_committed_coverage(owner, db_sessionm
     assert "有效文字 1" in "".join(live["warnings"])
     text = _text(c.get(base + "/report", headers=h).content)
     assert "待识别 2" in text and "有效文字 1" not in text
+
+
+
+def test_d04_quote_union_at_check_and_excel_routes(owner, db_sessionmaker):
+    from openpyxl import Workbook, load_workbook
+    from tests.test_bid_checks import _checked
+    from tests.test_v38_bid_and_consistency import d04_quote_lines
+
+    uploads = []
+    for seq, order in ((1, range(1, 302)), (2, reversed(range(1, 303)))):
+        book = Workbook()
+        for row in d04_quote_lines(seq, order):
+            book.active.append(row)
+        raw = io.BytesIO()
+        book.save(raw)
+        uploads.append((f"虚构报价{seq}.xlsx", raw.getvalue()))
+    c, headers, _ = owner
+    base, _, ids = _checked(c, headers, db_sessionmaker, uploads)
+    pricing = c.get(base + "/check").json()["pricing"]
+    r = c.get(base + "/report", params={"scope": "pricing_xlsx"})
+    assert r.status_code == 200 and r.headers["Cache-Control"] == "no-store"
+    sheet = load_workbook(io.BytesIO(r.content))["分项报价对齐表"]
+    rows = list(sheet.values)[1:]
+    assert pricing["coverage"]["total"] == len(pricing["items"]) == 305
+    for item, exported in zip(pricing["items"], rows, strict=False):
+        name, basis, left, right, note, l_source, r_source = exported[:7]
+        assert (name, basis, left, right) == (item["name"], item["basis"], *(item["prices"].get(i) for i in ids))
+        assert (l_source, r_source) == tuple(item["sources"].get(i) for i in ids)
+        assert note == (item["reason"] or "同口径可比")
+    assert rows[305][:4] == ("已识别分项", 305, "已列", 305)
+    assert rows[305][4:8] == ("不可比", 8, "未列", 0)
+    assert "K302" in rows[304][1] and rows[304][5] is None and rows[304][6]

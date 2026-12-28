@@ -342,6 +342,10 @@ def _located(message) -> bool:
 
 
 def _message_mapping(db: Session, task: Task, message: AssistantMessage) -> dict:
+    if message.role == "assistant" and message.template == "compare":
+        from app.assistant.compare import accepted_mapping
+        result = message.extras.get("compare") or {}
+        return accepted_mapping(db, task, result.get("call_id"), result.get("file_ids"))
     target = message.params.get("target")
     if message.role == "assistant" and message.template == "translate" and isinstance(target, str):
         from app.assistant.translate import target_mapping

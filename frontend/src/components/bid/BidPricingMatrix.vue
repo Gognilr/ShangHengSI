@@ -166,7 +166,18 @@ const chartPoints = computed(() => {
   })
 })
 const axisY = computed(() => Math.max(54, 36 + 19 * Math.max(...chartPoints.value.map(p => p.tier), 0)))
-const aligned = computed(() => pricing.value?.items.slice(0, 300) ?? [])
+const itemQuery = ref('')
+const itemPage = ref(1)
+const pageSize = 50
+const allItems = computed(() => pricing.value?.coverage ? pricing.value.items : [])
+const filteredItems = computed(() => {
+  const q = itemQuery.value.trim().toLocaleLowerCase()
+  return allItems.value.filter(r => (!props.bidder || r.sources?.[props.bidder]) &&
+    (!q || [r.name, r.basis, r.reason, ...Object.values(r.sources ?? {})].join(' ').toLocaleLowerCase().includes(q)))
+})
+const lastPage = computed(() => Math.max(1, Math.ceil(filteredItems.value.length / pageSize)))
+watch([itemQuery, () => props.bidder, () => props.project.id, allItems], () => { itemPage.value = 1 })
+const aligned = computed(() => filteredItems.value.slice((itemPage.value - 1) * pageSize, itemPage.value * pageSize))
 const pairs = computed(() => (pricing.value?.pairs ?? []).filter(p => bidders.value.some(b => b.id === p.a) || bidders.value.some(b => b.id === p.b)))
 const detail = ref<{ title: string; findings: BidFinding[] }>()
 const focus = ref<HTMLElement>()
@@ -343,19 +354,26 @@ const canOpenQuote = (id: string) => {
         </div>
       </details>
 
-      <details v-if="aligned.length || pairs.length" class="fold-item">
+      <details v-if="pricing" class="fold-item">
         <summary><span>查看分项报价对齐明细</span><span class="fold-note">按需展开原件与数据</span></summary>
         <div class="fold-body">
-          <p v-if="pricing && pricing.items.length > 300" class="quiet">仅显示前 300 条分项。</p>
+          <p v-if="!pricing?.coverage" class="quiet">旧版记录缺少逐行口径与完整分母，请重新执行报价检查。</p>
+          <template v-else>
+            <p class="quiet">共识别 {{ pricing.coverage.total }} 项，不可比 {{ pricing.coverage.incomparable }} 项；筛选命中 {{ filteredItems.length }} 项，本页 {{ aligned.length }} 项，后续 {{ Math.max(0, filteredItems.length - itemPage * pageSize) }} 项。导出包含全部已识别分项。</p>
+            <label>查找分项 <input v-model="itemQuery" type="search" placeholder="名称、口径或来源" /></label>
+            <button type="button" :disabled="itemPage === 1" @click="itemPage--">上一页</button>
+            <span aria-live="polite">{{ itemPage }} / {{ lastPage }}</span>
+            <button type="button" :disabled="itemPage >= lastPage" @click="itemPage++">下一页</button>
+          </template>
           <div v-if="aligned.length" class="scroll matrix-scroll" tabindex="0" role="region" aria-label="分项报价对齐表">
             <table class="tri-table" :style="{ '--bidder-cols': Math.max(1, bidders.length) }">
               <thead><tr><th scope="col" class="sticky-col">分项</th><th v-for="b in bidders" :key="b.id" scope="col" :class="['bidder-col', 'col-hd', colTone(b.id)]">{{ b.code }} {{ b.short || b.name }}</th></tr></thead>
-              <tbody><tr v-for="(v, i) in aligned" :key="i"><th scope="row" class="sticky-col">{{ v.name }}<small v-if="v.fixed">固定价分项</small></th>
-                <td v-for="b in bidders" :key="b.id" :class="['bidder-col', colTone(b.id), { quiet: v.fixed }]">{{ v.prices[b.id] ?? '—' }}</td></tr></tbody>
+              <tbody><tr v-for="(v, i) in aligned" :key="i"><th scope="row" class="sticky-col">{{ v.name }}<small>{{ v.basis }}</small><small v-if="v.reason">{{ v.reason }}</small><small v-if="v.fixed">固定价分项</small></th>
+                <td v-for="b in bidders" :key="b.id" :class="['bidder-col', colTone(b.id), { quiet: v.fixed }]">{{ v.prices[b.id] ?? (v.sources?.[b.id] ? '未识别单价' : '未匹配') }}<small v-if="v.sources?.[b.id]">{{ v.sources[b.id] }}</small></td></tr></tbody>
             </table>
           </div>
-          <ul v-if="pairs.length" class="pairs">
-            <li v-for="(p, i) in pairs" :key="i">{{ ctx.shorts.value[p.a] }} 与 {{ ctx.shorts.value[p.b] }} · 对齐 {{ p.aligned }} 项<template v-if="p.mean_ratio"> · 平均比值 {{ p.mean_ratio }}</template><template v-if="p.cv"> · 变异系数 {{ p.cv }}</template></li>
+          <ul v-if="pricing?.coverage && pairs.length" class="pairs">
+            <li v-for="(p, i) in pairs" :key="i">{{ ctx.shorts.value[p.a] }} 与 {{ ctx.shorts.value[p.b] }} · 同口径有效单价 {{ p.aligned }} 项<template v-if="p.mean_ratio"> · 规律样本 {{ p.n }} 项，平均比值 {{ p.mean_ratio }}</template><template v-if="p.cv"> · 变异系数 {{ p.cv }}</template></li>
           </ul>
         </div>
       </details>

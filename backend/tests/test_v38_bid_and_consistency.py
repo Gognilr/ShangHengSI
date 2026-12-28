@@ -407,3 +407,63 @@ def test_consistency_spanned_merged_total_and_run_table_checks_on_scanned_invoic
         findings = list(db.scalars(select(LocalFinding).where(LocalFinding.task_id == task.id)))
         # 虚构扫描报价表金额计算正确，不应出现高危误报
         assert not any(f.check_code in ("L-01", "L-02") and f.severity == "high" for f in findings)
+
+
+def d04_quote_lines(seq, numbers):
+    lines = [["编码", "品名", "规格", "单位", "标段", "数量", "含税单价(CNY)", "合价"]]
+    for i in numbers:
+        number = 12 if i in (1, 2) else 500 + i * 3 + seq
+        lines.append([f"K{i:03}", "虚构设备", "X.1" if seq != 2 or i != 8 else "X1",
+                      "件" if seq != 2 or i != 9 else "套", "甲段" if seq != 2 or i != 10 else "乙段",
+                      "2", "" if seq == 2 and i == 11 else f"{number}.00", f"{2 * number}.00"])
+    return lines
+
+
+def test_d04_union_preserves_all_sources_without_positional_or_total_fallback():
+    from app.bid.compliance import BidNode
+    from app.bid.pricing import analyze
+
+    def parts(seq, numbers, tbl=1):
+        return [BidNode(f"F{seq}-T{tbl}-R{r}-C{c}", v, seq, None)
+                for r, row in enumerate(d04_quote_lines(seq, numbers), 1) for c, v in enumerate(row, 1)]
+
+    sources = {"a": parts(1, range(1, 302)), "b": parts(2, reversed(range(1, 303)))}
+    first = analyze(["a", "b"], sources, None, None)[0]
+    second = analyze(["b", "a"], sources, None, None)[0]
+    rows = first["items"]
+    assert rows == second["items"]
+    assert first["coverage"] == {"total": 305, "available": 305, "incomparable": 8, "remaining": 0}
+    assert first["pairs"][0]["aligned"] == 297
+    missing = next(r for r in rows if "K011" in r["basis"])
+    assert missing["prices"]["b"] is None and "单价" in missing["reason"]
+    exclusive = next(r for r in rows if "K302" in r["basis"])
+    assert set(exclusive["sources"]) == {"b"} and exclusive["sources"]["b"].startswith("F2-")
+    assert sum("K008" in r["basis"] for r in rows) == 2
+
+    # 第三家两张表：不再仅取主表；三对都要用相同的行键索引。
+    sources["c"] = parts(3, [1, 2, 3]) + parts(3, [998], tbl=2)
+    triple = analyze(["a", "b", "c"], sources, None, None)[0]
+    assert {(p["a"], p["b"]): p["aligned"] for p in triple["pairs"]} == {
+        ("a", "b"): 297, ("a", "c"): 3, ("b", "c"): 3}
+    assert next(r for r in triple["items"] if "K998" in r["basis"])["sources"]["c"].startswith("F3-T2")
+    assert triple["coverage"]["total"] == 306
+
+    # 原始旧五列表只有名称、数量、单价和金额，不借用行序填入规格/税价等缺失事实。
+    old = {seq: [BidNode(f"F{seq}-T1-R{r}-C{c}", value, seq, None)
+                 for r, line in enumerate([["序号", "货物名称", "数量", "单价（元）", "金额（元）"],
+                    *[[str(i), f"示范仪器部件{i}", "2", "12.00", "24.00"] for i in range(1, 7)]], 1)
+                 for c, value in enumerate(line, 1)] for seq in (1, 2)}
+    legacy = analyze([1, 2], old)[0]
+    assert legacy["coverage"]["incomparable"] == 12 and legacy["pairs"][0]["aligned"] == 0
+    assert all("税费口径不明" in r["reason"] for r in legacy["items"])
+    unknown = {seq: [BidNode(f"F{seq}-P1", f"投标总价：{1000 * seq}", seq, None)] for seq in (1, 2)}
+    totals = analyze([1, 2], unknown)[0]
+    assert totals["compare"] is None and all(v["not_compared"] for v in totals["bidders"].values())
+
+    # 整列单价缺失的合价清单仍可追到原文，但不可混入单价与规律计算。
+    amount_only = {1: [BidNode(f"F1-T1-R{r}-C{col}", v, 1, None)
+                       for r, cells in enumerate([["品名", "数量", "合价"], ["虚构独有零件", "2", "30.00"]], 1)
+                       for col, v in enumerate(cells, 1)]}
+    saved = analyze([1], amount_only)[0]
+    assert saved["coverage"]["total"] == 1 and saved["items"][0]["prices"]["1"] is None
+    assert saved["items"][0]["sources"]["1"] == "F1-T1-R2-C3"
