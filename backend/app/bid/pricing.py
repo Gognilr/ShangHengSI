@@ -582,6 +582,27 @@ def _matrix(entries):
     return rows, matched, fixed
 
 
+def _pricing_identity(pairs, a, b):
+    """供排除决定继承使用：完整命中项及两个真实来源的稳定内容摘要，绝非展示截断。"""
+    import hashlib
+    import json
+    result = {"identity_count": len(pairs)}
+    rows = []
+    for x, y in pairs:
+        sides = {}
+        for bid, item in ((a, x), (b, y)):
+            node = item.node
+            if item.price is None or not getattr(node, "file_id", None) or not getattr(node, "loc", None):
+                return result
+            sides[str(bid)] = {"file_id": str(node.file_id), "loc": node.loc,
+                               "page": getattr(node, "page", None), "value": _trim(item.price)}
+        rows.append(json.dumps({"key": x.key, "sides": sides}, ensure_ascii=False,
+                               sort_keys=True, separators=(",", ":")))
+    encoded = json.dumps(sorted(rows), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return {**result, "identity_version": "bid-pricing-evidence-v1",
+            "identity_digest": hashlib.sha256(encoded).hexdigest()}
+
+
 def _tail(value):
     q = rounded(value)
     return int(q) % 10 if q == q.to_integral_value() else None
@@ -941,7 +962,8 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
         if found:
             level, label, numbers = found
             stat |= numbers | {"level": level, "label": label}
-            shown = [(x, y) for x, y in pairs if x.key not in fixed][:20]
+            participating = [(x, y) for x, y in pairs if x.key not in fixed]
+            shown = participating[:20]
             if place:
                 # 和展示的分项顺序一致。单独存位置，旧线索的排除键继续有效。
                 stat["pattern_places"] = {
@@ -950,7 +972,7 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
                 }
             rows = [{"label": "分项单价", "value": f"对齐 {numbers['n']} 项（按同口径）",
                      "items": [{"name": x[1] or y[1], "left": money(_value(x)), "right": money(_value(y))}
-                               for x, y in shown]}]
+                               for x, y in shown], **_pricing_identity(participating, a, b)}]
             clues.append({"ids": (a, b), "level": level, "title": label, "rows": rows})
         if facts[a]["currency"] in (None, currency or "CNY") and facts[b]["currency"] in (None, currency or "CNY"):
             named_pairs = pairs
@@ -967,7 +989,8 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
                 rows = [{"label": label, "value": f"{len(matched)} 项不同单价的小数尾数按同口径对齐后相同",
                          "items": [{"name": x[1], "left": money(x[2]), "right": money(y[2])} for x, y in matched[:12]],
                          "places": {str(a): [place(x[4]) for x, _ in matched[:5]],
-                                    str(b): [place(y[4]) for _, y in matched[:5]]} if place else {}}]
+                                    str(b): [place(y[4]) for _, y in matched[:5]]} if place else {},
+                         **_pricing_identity(matched, a, b)}]
                 clues.append({"ids": (a, b), "level": "medium", "title": label, "rows": rows})
                 if not found:
                     stat |= {"level": "medium", "label": label}
