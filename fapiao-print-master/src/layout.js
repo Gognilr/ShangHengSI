@@ -512,6 +512,8 @@ function fillPreviewWatermarks(root, settings, overview) {
     var s = sheet ? sheet.settings : settings;
     node.textContent = typeof s.watermarkText === 'string' ? s.watermarkText : '';
     node.style.whiteSpace = 'pre';
+    node.style.textAlign = 'center';
+    node.style.lineHeight = '1.2';
     node.style.color = /^#[0-9a-f]{6}$/i.test(s.watermarkColor) ? s.watermarkColor : '#ff0000';
     node.style.opacity = s.watermarkOpacity;
     node.style.fontSize = (Number(s.watermarkSize) * MM2PX * Number(node.dataset.wmScale)) + 'px';

@@ -924,6 +924,27 @@ async function doSavePdf(fromPage, toPage) {
 /**
  * Browser fallback: open print dialog in new window
  */
+// 只给已填票面槽位添加水印；空槽与双面分隔空页不添加。
+function fillPrintWatermarks(doc, s) {
+  if (!s.watermark || s.photoMode || typeof s.watermarkText !== 'string' || !s.watermarkText) return;
+  doc.querySelectorAll('.page > .slot').forEach(function(slot) {
+    var node = doc.createElement('div');
+    node.className = 'watermark';
+    node.textContent = s.watermarkText;
+    Object.assign(node.style, {
+      position: 'absolute', top: '50%', left: '50%', zIndex: '10',
+      pointerEvents: 'none', whiteSpace: 'pre', textAlign: 'center',
+      fontWeight: '900', lineHeight: '1.2',
+      color: /^#[0-9a-f]{6}$/i.test(s.watermarkColor) ? s.watermarkColor : '#ff0000',
+      opacity: s.watermarkOpacity,
+      fontSize: Number(s.watermarkSize) + 'mm',
+      transform: 'translate(-50%,-50%) rotate(' + Number(s.watermarkAngle) + 'deg)',
+      printColorAdjust: 'exact', webkitPrintColorAdjust: 'exact'
+    });
+    slot.appendChild(node);
+  });
+}
+
 function fallbackPrint(files, s) {
   var w = window.open('', '_blank');
   if (!w) { alert('弹出窗口被阻止'); return; }
@@ -1076,7 +1097,10 @@ function fallbackPrint(files, s) {
   html += '</body></html>';
   w.document.write(html);
   w.document.close();
-  w.onload = function() { setTimeout(function() { w.print(); }, 500); };
+  fillPrintWatermarks(w.document, s);
+  var printWhenReady = function() { setTimeout(function() { w.print(); }, 500); };
+  if (w.document.readyState === 'complete') printWhenReady();
+  else w.onload = printWhenReady;
 }
 
 /**

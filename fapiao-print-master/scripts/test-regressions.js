@@ -871,10 +871,44 @@ async function run() {
     const overview = [{ settings:s, label:'甲' }, { settings:{...s,watermarkText:'乙'}, label:'乙' }];
     host.innerHTML = buildAllPagesGridHtml([[f],[f]], s, 0, 720, 'selectAllPreviewPage', null, overview);
     fillPreviewWatermarks(host, s, overview);
-    return [single, read()];
+    const all = read();
+
+    // 经实际设置保存/回读，不只直接调用渲染函数。
+    const input = document.getElementById('wmText');
+    const previous = localStorage.getItem('ticketchan-settings');
+    const settings = collectSettings();
+    let reloaded;
+    try {
+      input.value = text;
+      const saved = collectSettings();
+      localStorage.setItem('ticketchan-settings', JSON.stringify(saved));
+      input.value = '';
+      loadSettings();
+      reloaded = [input.tagName, input.value, collectSettings().wmText];
+    } finally {
+      localStorage.setItem('ticketchan-settings', JSON.stringify(settings));
+      loadSettings();
+      if (previous === null) localStorage.removeItem('ticketchan-settings');
+      else localStorage.setItem('ticketchan-settings', previous);
+    }
+
+    // 后备打印文档与生产代码相同的已占槽位节点；留一张空白双面分隔页。
+    const doc = document.implementation.createHTMLDocument('虚构打印');
+    doc.body.innerHTML = '<div class="page"><div class="slot"><img></div></div><div class="page"></div>';
+    fillPrintWatermarks(doc, {...s, photoMode:false});
+    const printMarks = Array.from(doc.querySelectorAll('.watermark'), n =>
+      [n.textContent, n.childElementCount, n.style.whiteSpace, n.style.opacity, n.style.transform]);
+    const blank = doc.querySelectorAll('.page')[1].childElementCount;
+    const photos = document.implementation.createHTMLDocument('相纸');
+    photos.body.innerHTML = '<div class="page"><div class="slot"><img></div></div>';
+    fillPrintWatermarks(photos, {...s, photoMode:true});
+    return [single, all, reloaded, printMarks, blank, photos.querySelectorAll('.watermark').length];
+
   }, literal);
   const literalMark = [literal, 0, 'pre', '0.2'];
-  equal(marks, [[literalMark], [literalMark, ['乙', 0, 'pre', '0.2']]], '单页与逐页总览水印逐字保留，不增加子元素');
+  equal(marks.slice(0, 2), [[literalMark], [literalMark, ['乙', 0, 'pre', '0.2']]], '单页与逐页总览水印逐字保留，不增加子元素');
+  equal(marks[2], ['TEXTAREA', literal, literal], '水印多行输入和历史配置回读保持原字');
+  equal(marks.slice(3), [[literalMark.concat('translate(-50%,-50%) rotate(-30deg)')], 0, 0], '后备打印已占槽位逐字、角度、透明度一致；空页及相纸无水印');
 
   const names = await evaluate(() => {
     function invoice(rows) {

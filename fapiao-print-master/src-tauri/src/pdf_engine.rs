@@ -4164,9 +4164,7 @@ fn render_watermark(
     font_size_mm: f32,
     angle_deg: f32,
 ) -> Option<(Vec<u8>, u32, u32)> {
-    log::info!("render_watermark: text='{}', color='{}', opacity={}, font_size={}mm, angle={}",
-        watermark_text, color, opacity, font_size_mm, angle_deg);
-
+    // 水印是用户填写的正文，不记录到日志。
     if watermark_text.is_empty() || font.is_none() {
         return None;
     }
@@ -4179,14 +4177,18 @@ fn render_watermark(
     let font_size = (font_size_mm * px_per_mm) as f32;
     let scaled_font = font.as_scaled(font_size);
 
-    let mut text_width = 0.0f32;
-    for c in watermark_text.chars() {
-        text_width += scaled_font.h_advance(font.glyph_id(c));
-    }
-    let text_height = font_size;
-
-    let tile_w = (text_width * 1.2).ceil() as u32;
-    let tile_h = (text_height * 1.5).ceil() as u32;
+    // 兼容旧配置的 CRLF/CR，保留中间和首尾空行；每一行独立居中。
+    let normalized = watermark_text.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<(&str, f32)> = normalized.split('\n').map(|line| {
+        let width = line.chars().map(|c| scaled_font.h_advance(font.glyph_id(c))).sum::<f32>();
+        (line, width)
+    }).collect();
+    let text_width = lines.iter().map(|(_, width)| *width).fold(0.0f32, f32::max);
+    let line_height = font_size * 1.2;
+    // 保留原单行 tile 的尺寸、首行基线及旋转中心。
+    let first_line_height = (font_size * 1.5).ceil();
+    let tile_w = (text_width * 1.2).ceil().max(1.0) as u32;
+    let tile_h = (first_line_height + (lines.len() - 1) as f32 * line_height).ceil().max(1.0) as u32;
     let mut img = image::RgbaImage::new(tile_w, tile_h);
 
     let text_color = [
@@ -4196,34 +4198,34 @@ fn render_watermark(
         (opacity * 255.0) as u8,
     ];
 
-    let x_start = (tile_w as f32 - text_width) / 2.0;
-    let y_baseline = tile_h as f32 * 0.65;
-
-    let mut x = x_start;
-    for c in watermark_text.chars() {
-        let glyph_id = font.glyph_id(c);
-        let glyph = ab_glyph::Glyph {
-            id: glyph_id,
-            scale: font_size.into(),
-            position: ab_glyph::point(x, y_baseline),
-        };
-        if let Some(q) = font.outline_glyph(glyph) {
-            let bb = q.px_bounds();
-            let x_draw = bb.min.x;
-            let y_draw = bb.min.y;
-            q.draw(|gx, gy, v| {
-                let px = (x_draw + gx as f32) as i32;
-                let py = (y_draw + gy as f32) as i32;
-                if px >= 0 && py >= 0 && (px as u32) < img.width() && (py as u32) < img.height() {
-                    let alpha = (v * text_color[3] as f32) as u8;
-                    let pixel = img.get_pixel_mut(px as u32, py as u32);
-                    if alpha > pixel[3] {
-                        *pixel = image::Rgba([text_color[0], text_color[1], text_color[2], alpha]);
+    for (line_index, (line, width)) in lines.iter().enumerate() {
+        let mut x = (tile_w as f32 - *width) / 2.0;
+        let y_baseline = first_line_height * 0.65 + line_index as f32 * line_height;
+        for c in line.chars() {
+            let glyph_id = font.glyph_id(c);
+            let glyph = ab_glyph::Glyph {
+                id: glyph_id,
+                scale: font_size.into(),
+                position: ab_glyph::point(x, y_baseline),
+            };
+            if let Some(q) = font.outline_glyph(glyph) {
+                let bb = q.px_bounds();
+                let x_draw = bb.min.x;
+                let y_draw = bb.min.y;
+                q.draw(|gx, gy, v| {
+                    let px = (x_draw + gx as f32) as i32;
+                    let py = (y_draw + gy as f32) as i32;
+                    if px >= 0 && py >= 0 && (px as u32) < img.width() && (py as u32) < img.height() {
+                        let alpha = (v * text_color[3] as f32) as u8;
+                        let pixel = img.get_pixel_mut(px as u32, py as u32);
+                        if alpha > pixel[3] {
+                            *pixel = image::Rgba([text_color[0], text_color[1], text_color[2], alpha]);
+                        }
                     }
-                }
-            });
+                });
+            }
+            x += scaled_font.h_advance(glyph_id);
         }
-        x += scaled_font.h_advance(glyph_id);
     }
 
     let rotated = if angle_deg.abs() > 0.1 {
