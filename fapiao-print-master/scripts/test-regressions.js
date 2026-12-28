@@ -902,13 +902,19 @@ async function run() {
     const photos = document.implementation.createHTMLDocument('相纸');
     photos.body.innerHTML = '<div class="page"><div class="slot"><img></div></div>';
     fillPrintWatermarks(photos, {...s, photoMode:true});
-    return [single, all, reloaded, printMarks, blank, photos.querySelectorAll('.watermark').length];
+    // 同一个短虚构文本，按正常字号可输出；字号调至上限时只判预算，不分配位图。
+    const budget = [watermarkOutputError({...s,photoMode:false}),
+      Boolean(watermarkOutputError({...s,photoMode:false,watermarkSize:50})),
+      watermarkOutputError({...s,photoMode:false,watermarkText:'已打印',watermarkSize:50}),
+      watermarkOutputError({...s,photoMode:false,watermark:false,watermarkSize:50})];
+    return [single, all, reloaded, printMarks, blank, photos.querySelectorAll('.watermark').length, budget];
 
   }, literal);
   const literalMark = [literal, 0, 'pre', '0.2'];
   equal(marks.slice(0, 2), [[literalMark], [literalMark, ['乙', 0, 'pre', '0.2']]], '单页与逐页总览水印逐字保留，不增加子元素');
   equal(marks[2], ['TEXTAREA', literal, literal], '水印多行输入和历史配置回读保持原字');
-  equal(marks.slice(3), [[literalMark.concat('translate(-50%,-50%) rotate(-30deg)')], 0, 0], '后备打印已占槽位逐字、角度、透明度一致；空页及相纸无水印');
+  equal(marks.slice(3, 6), [[literalMark.concat('translate(-50%,-50%) rotate(-30deg)')], 0, 0], '后备打印已占槽位逐字、角度、透明度一致；空页及相纸无水印');
+  equal(marks[6], ['', true, '', ''], '同文字提高字号超限提示，短单行和关闭水印不误阻断');
 
   const names = await evaluate(() => {
     function invoice(rows) {

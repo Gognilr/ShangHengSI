@@ -307,10 +307,45 @@ async function listenPdfProgress() {
  * - PDF reader mode: generate PDF → ShellExecute print via default reader
  * - Direct/SumatraPDF mode: SumatraPDF silent print
  */
+// 常规输出前做保守的 300 DPI 栅格预算估计；旧配置完整保留，不自动截断。
+function watermarkOutputError(s) {
+  if (!s.watermark || s.photoMode || !s.watermarkText) return '';
+  var error = '水印文字过长或字号、角度较大，请缩短水印或调小字号后再输出（文字已保留）。';
+  if (typeof s.watermarkText !== 'string' || s.watermarkText.length > 512) return error;
+  var text = s.watermarkText.replace(/\r\n?/g, '\n');
+  var lines = text.split('\n');
+  if (lines.length > 12 || Array.from(text).length > 256) return error;
+  // ASCII 估计 1em、其他字符 1.2em；实际字形由原生字体决定。
+  var longest = Math.max.apply(null, lines.map(function(line) {
+    return Array.from(line).reduce(function(sum,ch) { return sum + (ch.codePointAt(0)<128 ? 1 : 1.2); }, 0);
+  }));
+  var mm = Number(s.watermarkSize), angle = Number(s.watermarkAngle);
+  if (!Number.isFinite(mm) || mm < 5 || mm > 50 || !Number.isFinite(angle) || Math.abs(angle) > 90) return error;
+  var px = mm * 300 / 25.4;
+  var w = Math.max(1, Math.ceil(longest * px * 1.2));
+  var h = Math.ceil(Math.ceil(px * 1.5) + (lines.length - 1) * px * 1.2);
+  var rad = angle * Math.PI / 180;
+  var rw = Math.abs(angle) <= .1 ? w : Math.ceil(w * Math.abs(Math.cos(rad)) + h * Math.abs(Math.sin(rad)));
+  var rh = Math.abs(angle) <= .1 ? h : Math.ceil(w * Math.abs(Math.sin(rad)) + h * Math.abs(Math.cos(rad)));
+  return Math.max(w,h,rw,rh) > 16384 || w*h > 16000000 || rw*rh > 16000000 ? error : '';
+}
+
+function syncWatermarkOutputHint(settings) {
+  var message = watermarkOutputError(settings);
+  var hint = document.getElementById('wmLimitHint');
+  hint.textContent = message;
+  hint.hidden = !message;
+  return message;
+}
+
 function canOutputPaper() {
-  if (document.getElementById('paperSize').value !== 'custom' || hasValidCustomPaper()) return true;
-  toast('请先填写有效的自定义纸张宽度和高度。');
-  return false;
+  if (document.getElementById('paperSize').value === 'custom' && !hasValidCustomPaper()) {
+    toast('请先填写有效的自定义纸张宽度和高度。');
+    return false;
+  }
+  var message = syncWatermarkOutputHint(getSettings());
+  if (message) { toast(message); return false; }
+  return true;
 }
 
 var failedPrintSettings = null;
@@ -946,6 +981,8 @@ function fillPrintWatermarks(doc, s) {
 }
 
 function fallbackPrint(files, s) {
+  var message = watermarkOutputError(s);
+  if (message) { toast(message); return; }
   var w = window.open('', '_blank');
   if (!w) { alert('弹出窗口被阻止'); return; }
   var pages = buildPages(files, s);

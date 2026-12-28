@@ -4733,6 +4733,7 @@ function updatePreview() {
   var totalCopies = checkedList.reduce(function(sum, f) { return sum + Math.max(1, f.copies || 1); }, 0);
   document.getElementById('stFiles').textContent = checkedList.length + ' 张' + (totalCopies > checkedList.length ? '（共 ' + totalCopies + ' 份）' : '');
   var settings = getSettings();
+  syncWatermarkOutputHint(settings);
   var stLayoutText;
   if (inAutoGroup) {
     stLayoutText = overview ? '按组排版' : inPendingGroup ? '待确认' : (settings.rows + '\u00D7' + settings.cols);
@@ -5285,6 +5286,12 @@ function loadSettings() {
   if (o.wmColor) document.getElementById('wmColor').value = o.wmColor;
   if (o.wmAngle != null) { document.getElementById('wmAngle').value = o.wmAngle; document.getElementById('wmAngleN').value = o.wmAngle; }
   if (o.wmSize != null) { document.getElementById('wmSize').value = o.wmSize; document.getElementById('wmSizeN').value = o.wmSize; }
+  syncWatermarkOutputHint({
+    watermark: S.feat.watermark, photoMode: S.feat.photoMode,
+    watermarkText: document.getElementById('wmText').value,
+    watermarkSize: document.getElementById('wmSize').value,
+    watermarkAngle: document.getElementById('wmAngle').value
+  });
   // 清晰度优化参数（阈值与四个增强滑块，含数字副本）
   var enhanceIds = { enhanceMinDpi: 1, enhanceGamma: 1, enhanceAmount: 1, enhanceQuality: 1 };
   Object.keys(enhanceIds).forEach(function(id) {
