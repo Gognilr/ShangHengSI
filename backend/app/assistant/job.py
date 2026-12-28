@@ -59,15 +59,20 @@ def handle_assist(db: Session, payload: dict) -> None:
             return
         if template == "compare":
             messages = prompt.build_messages(db, task, user_row, references=references, model_id=model_id)
-            seqs = [file.seq for file in prompt.selected_files(db, task, params)]
+            from app.assistant.compare import accepted_mapping, capture, normalize
+            files = prompt.selected_files(db, task, params)
+            seqs, file_ids = [f.seq for f in files], [str(f.id) for f in files]
+            evidence, material = capture(db, task, files, messages)
             row.status = "streaming"
             db.commit()
             outcome = gateway.call_model(db, model_id=model_id, purpose="assist", messages=messages, user_id=owner_id,
-                                         task_id=tid, task_title=title, json_mode=True, retry=False)
+                                         task_id=tid, task_title=title, json_mode=True, retry=False,
+                                         compare_material=material or None)
             compare_tokens = (outcome.tokens_in, outcome.tokens_out)
             try:
-                from app.assistant.compare import normalize
-                comparison = normalize(outcome.content, engine.load_redaction_map(db, tid), seqs)
+                mapping = accepted_mapping(db, task, outcome.llm_call_id, file_ids)
+                comparison = normalize(outcome.content, mapping, seqs, evidence=evidence)
+                comparison["call_id"], comparison["file_ids"] = outcome.llm_call_id, file_ids
             except (ValueError, TypeError, KeyError):
                 raise gateway.GatewayError("BAD_RESPONSE") from None
             row = db.scalar(select(AssistantMessage).where(AssistantMessage.id == mid).with_for_update()

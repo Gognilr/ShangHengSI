@@ -312,6 +312,13 @@ class _Recorder:
                 task = s.scalar(select(Task).where(Task.id == base["task_id"]).with_for_update())
                 # 会话标题取自用户第一句原话或会议主题，未脱敏；外发记录只写用途（V31Q-113）。
                 base["task_title"] = ASSIST_TITLES.get(task.purpose, "智能助手") if task is not None else None
+                if fields.get("restore_enc") is not None:
+                    from sqlalchemy import exists
+                    from app.db.models import TaskFile
+                    if task is None or task.owner_id != base["user_id"] or s.scalar(select(exists().where(
+                        TaskFile.task_id == task.id, TaskFile.original_deleted_at.is_not(None)
+                    ))):
+                        fields["restore_enc"] = None
             elif base.get("task_id") is not None:
                 # 审核任务的主文件名常含对方公司名，管理员只应看到脱敏后的外发内容：同样只写用途（V31Q-115）
                 base["task_title"] = REVIEW_TITLE
@@ -463,6 +470,7 @@ def _call_config(
     on_content=None,
     on_attempt=None,
     on_admitted=None,
+    compare_material: tuple[str, ...] | None = None,
 ) -> ModelResult:
     """调用模型。成功返回 ModelResult；失败抛出 GatewayError（code 见 MESSAGES）。
 
@@ -471,6 +479,12 @@ def _call_config(
     if purpose not in ("review", "chat", "test", "assist", "bid"):
         raise ValueError("purpose")
     _refuse_local_only(db, task_id, user_id)
+    if compare_material is not None and (
+        purpose != "assist" or json_mode is not True or task_id is None or not compare_material
+        or len(messages) < 2 or messages[1]["role"] != "user"
+        or any(block not in messages[1]["content"] for block in compare_material)
+    ):
+        raise ValueError("compare_material")
     if purpose == "assist":
         retry = False  # 比价由用户手动重试，不能因 JSON 对齐失败或网络错误重复计费。
     if not all(isinstance(m.get("content"), str) and isinstance(m.get("role"), str) for m in messages):
@@ -528,6 +542,10 @@ def _call_config(
         if purpose in ("review", "chat") and task_id is not None:
             from app.redaction.engine import map_snapshot
             restore_enc = map_snapshot(db, task_id, "\n".join(m["content"] for m in messages if m["role"] == "user"))
+        elif compare_material is not None:
+            # 比价只冻结实际发出的所选文件块；不复制历史对话、提问或知识库代号。
+            from app.redaction.engine import map_snapshot
+            restore_enc = map_snapshot(db, task_id, "\n".join(compare_material))
         started = time.monotonic()
         outcome = _send_once(cfg, url, headers, request_text, on_delta, on_content) if on_content is not None else _send_once(cfg, url, headers, request_text, on_delta)
         duration = int((time.monotonic() - started) * 1000)

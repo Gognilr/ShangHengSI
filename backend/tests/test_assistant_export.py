@@ -58,18 +58,37 @@ def test_t52_2_5_markdown_xlsx_and_no_table(conversation, db_sessionmaker):
     assert response.status_code == 409 and response.json()['code'] == 'NO_TABLE'
 
 
-def test_t52_3_comparison_numeric_xlsx(conversation, db_sessionmaker):
-    from tests.test_assistant_compare import compare_input, data, MAPPING
-    from app.assistant.compare import normalize
-    c, _, tid, _ = conversation
-    compare_input(db_sessionmaker, tid)
-    mid = message(db_sessionmaker, tid, template='compare', extras={'compare': normalize(data(), MAPPING, [1, 2])})
+def test_t52_3_comparison_numeric_xlsx(conversation, db_sessionmaker, monkeypatch):
+    import httpx
+    import json
+    from tests.test_assistant_compare import compare_input, data, run
+    from app.llm import gateway
+    c, h, tid, _ = conversation
+    request = compare_input(db_sessionmaker, tid)
+    monkeypatch.setattr(gateway, "TRANSPORT", httpx.MockTransport(lambda req: httpx.Response(
+        200, json={"choices": [{"message": {"content": json.dumps(data())}}],
+                   "usage": {"prompt_tokens": 12, "completion_tokens": 8}})))
+    ready = c.post(f"{BASE}/{tid}/messages", headers=h, json=request)
+    assert ready.status_code == 201, ready.text
+    mid = ready.json()["assistant"]["id"]
+    run(db_sessionmaker, tid)
     response = c.get(url(tid, mid, 'xlsx'))
     assert response.status_code == 200, response.text
     sheet = load_workbook(io.BytesIO(response.content)).active
     numbers = [cell.value for row in sheet for cell in row if cell.data_type == 'n']
     assert 10 in numbers and 12.5 in numbers and 1000 in numbers and 1250 in numbers
     assert any(cell.data_type == 'n' and cell.value == 0.25 and '%' in cell.number_format for row in sheet for cell in row)
+    assert sheet["G2"].value == "F1-T1-R2-C7"
+    with db_sessionmaker() as db:
+        call = db.scalar(select(LlmCall).where(LlmCall.task_id == uuid.UUID(tid), LlmCall.purpose == "assist"))
+        assert call.restore_enc
+        call.restore_enc = None
+        call.body_cleared_at = utcnow()
+        db.commit()
+    expired = c.get(url(tid, mid, "xlsx"))
+    assert expired.status_code == 200
+    stale = load_workbook(io.BytesIO(expired.content)).active
+    assert stale["D2"].value is None and stale["E2"].value is None and stale["F2"].value is None
 
 
 def test_t52_4_translation_bilingual_and_draft_only(conversation, db_sessionmaker):
