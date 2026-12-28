@@ -60,3 +60,5 @@ tests/test_runs_api.py::test_flow_receipt_timeout_and_history
 tests/test_revised_docx.py::test_preview_reasons_and_conflicts
 tests/test_revised_docx.py::test_generate_single_cross_run_same_para_table_and_dual_state
 ```
+
+**统一隔离交接：2026-12-28。** b1202811 受影响后端用例74/84；b52d1361 的Word历史修订来源已以对应冻结轮次复验，不用当前映射回填历史。22487eb9 Q11 15选择器→20项、19过1失败；其中本卡13个选择器通过，唯一旧助手503期望随后在6d4ce926经503送达不明/403明确拒绝两正反实测关闭。两者仅调用一次，不虚构成功或费用；不将局部通过提升为最后额度并发、取消、跨段事实及整个历史界面通过。
