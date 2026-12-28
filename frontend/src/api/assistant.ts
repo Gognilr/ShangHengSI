@@ -128,7 +128,12 @@ export interface ReturnResult {
 }
 export interface ParseProgress { phase?: 'files' | 'detect'; files?: Record<string, { stage: string; done: number | null; total: number | null }> }
 export interface SessionPage { items: SessionItem[]; total: number; page: number; page_size: number; kb_enabled?: boolean; asr_enabled: boolean; mt_enabled: boolean }
-export interface Quote { file: number; unit_price: string | null; amount: string | null; currency: string | null; difference_pct: string | null; status: string; qty: string }
+export interface Quote {
+  file: number; unit_price: string | null; amount: string | null; currency: string | null
+  difference_pct: string | null; status: string; qty: string
+  /** 服务端核对的物理来源；旧回复可能没有，不能从另一列或当前材料推断。 */
+  source?: string | null; amount_source?: string | null
+}
 export interface Comparison {
   notice: string; notes: string; suppliers: { file: number; name: string; terms: string }[]
   rows: { item: string; unit: string; quotes: Quote[]; minimum_files: number[]; status: string }[]
