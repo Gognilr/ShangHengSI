@@ -223,14 +223,14 @@ def _listen_jobs(session_factory: sessionmaker[Session], stop: threading.Event, 
 
 
 @contextmanager
-def _heartbeating(session_factory: sessionmaker[Session], job_id: int, interval: float) -> Iterator[None]:
+def _heartbeating(session_factory: sessionmaker[Session], job_id: int, interval: float, *, lease=None) -> Iterator[None]:
     done = threading.Event()
 
     def beat() -> None:
         while not done.wait(interval):
             try:
                 with session_factory() as db:
-                    jobs.heartbeat(db, job_id)
+                    jobs.heartbeat(db, job_id, lease=lease)
             except Exception as exc:  # noqa: BLE001
                 logger.error("job %s 心跳失败: %s", job_id, type(exc).__name__)
 
@@ -249,6 +249,7 @@ def process_job(
     job_type: str,
     payload: dict,
     *,
+    lease=None,
     heartbeat_seconds: float = HEARTBEAT_SECONDS,
 ) -> None:
     """执行一条已取到的任务，并把结果（done / failed）写回 jobs 表。"""
@@ -260,7 +261,7 @@ def process_job(
         error_code = "NO_HANDLER"
     else:
         try:
-            with _heartbeating(session_factory, job_id, heartbeat_seconds), parsing_priority(
+            with _heartbeating(session_factory, job_id, heartbeat_seconds, lease=lease), parsing_priority(
                     job_type in ('parse', 'law_import', 'kb_import')):
                 with session_factory() as db:
                     handler(db, payload)
@@ -268,9 +269,9 @@ def process_job(
             error_code = type(exc).__name__
     with session_factory() as db:
         if error_code is None:
-            jobs.complete(db, job_id)
+            jobs.complete(db, job_id, lease=lease)
         else:
-            jobs.fail(db, job_id, error_code)
+            jobs.fail(db, job_id, error_code, lease=lease)
     ms = int((time.monotonic() - started) * 1000)
     cid = f"job-{job_id}"
     if error_code is None:
@@ -298,6 +299,7 @@ def _worker_loop(
             with session_factory() as db:
                 job = jobs.claim(db, worker_id, claim_types, bid_ocr=bid_ocr)
                 claimed = (job.id, job.type, job.payload) if job else None
+                lease = (worker_id, job.attempts) if job and job.type == "review" else None
         except Exception as exc:  # noqa: BLE001  数据库暂时不可用时等待后重试
             logger.error("取任务失败: %s", type(exc).__name__)
             stop.wait(idle_seconds)
@@ -309,7 +311,7 @@ def _worker_loop(
                 )
             continue
         try:
-            process_job(session_factory, *claimed, heartbeat_seconds=heartbeat_seconds)
+            process_job(session_factory, *claimed, lease=lease, heartbeat_seconds=heartbeat_seconds)
         except Exception as exc:  # noqa: BLE001  写回结果失败：保持 running，由心跳超时机制重新入队
             logger.error("job %s 写回结果失败: %s", claimed[0], type(exc).__name__)
 

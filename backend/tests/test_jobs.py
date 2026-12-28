@@ -343,3 +343,28 @@ def test_bid_ocr_routing_and_stale_check_finalization(db_sessionmaker, make_user
         snippet = jobs.enqueue(db, "bid", {"task_id": str(tid), "stage": "snippets"})
         jobs.fail(db, snippet.id, "RuntimeError")
         assert project.model_state == "failed" and project.model_enc is None
+
+
+def test_live_review_keeps_lease_and_expired_uncertain_run_is_never_requeued(db_sessionmaker, make_user):
+    owner = make_user("receipt_owner")
+    tid = _task(db_sessionmaker, owner, status="reviewing")
+    rid = _run(db_sessionmaker, owner, tid, status="running")
+    jid = _add(db_sessionmaker, "review", {"run_id": str(rid)})
+    with db_sessionmaker() as db:
+        locked = jobs.claim(db, "original", ("review",))
+        lease = (locked.locked_by, locked.attempts)
+        r = db.get(ReviewRun, rid)
+        r.receipt = {"dispatches": 2, "calls": 1}
+        db.commit()
+        assert jobs.requeue_stale(db, stale_after=timedelta(0)) == 0
+        assert jobs.claim(db, "replacement", ("review",)) is None
+        _age(db_sessionmaker, jid, 16)
+        assert jobs.requeue_stale(db) == 1
+        assert jobs.claim(db, "replacement", ("review",)) is None
+        jobs.heartbeat(db, jid, lease=lease)
+        jobs.complete(db, jid, lease=lease)
+        jobs.fail(db, jid, "LATE", lease=lease)
+        run = db.get(ReviewRun, rid, populate_existing=True)
+        assert run.status == "failed" and run.error_message == jobs.REVIEW_RECOVERY_MSG
+        assert run.receipt == {"dispatches": 2, "calls": 1}
+        assert db.get(Job, jid, populate_existing=True).last_error == "HEARTBEAT_TIMEOUT"

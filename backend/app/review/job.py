@@ -356,7 +356,7 @@ def run_review(db: Session, run_id: uuid.UUID) -> None:
     task = db.get(Task, run.task_id) if run is not None else None
     if run is None or task is None:  # 已删除
         return
-    if run.status not in ("queued", "running"):  # 重复投递；running 是 worker 异常退出后的重新入队
+    if run.status != "queued":  # 同轮重复投递不重开；运行中失联由队列核对，不整轮重发。
         return
     if task.policy != "ai":  # A-04：创建轮次的接口已拦截，这里是第二道防线
         _finish(db, run_id, status="failed", message=MSG_LOCAL_ONLY, task_status="reviewed")
