@@ -31,6 +31,7 @@ export interface RunListItem {
 }
 
 export interface RequirementResult {
+  coverage_notes?: string[]
   req_id: string
   req_source: string
   req_text: string

@@ -75,7 +75,8 @@ function openSent() {
           <dd>{{ notSent }}</dd>
           <template v-if="receipt.coverage_scope_unknown"><dt>审核覆盖</dt><dd>基准轮只有部分结果，原覆盖范围未核实。</dd></template>
           <template v-else-if="receipt.coverage_gap_count !== undefined"><dt>审核覆盖</dt>
-            <dd>有 {{ receipt.coverage_gap_count }} 处要求未取得可判定结论，详见覆盖说明。</dd></template>
+            <dd v-if="receipt.coverage_gap_count">有 {{ receipt.coverage_gap_count }} 处未答、失败或无法判断，详见覆盖说明。</dd>
+            <dd v-else>覆盖记录中未列出缺口。</dd></template>
           <dt>出口复检</dt>
           <dd>{{ receipt.rechecks }} 次 · 拦截 {{ receipt.blocked }} 次</dd>
           <dt>服务器还原</dt>

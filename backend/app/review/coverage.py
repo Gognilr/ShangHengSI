@@ -65,9 +65,9 @@ def inherited_parts(base, loc_map):
     return previous, unknown
 
 
-def gap_notes(parts):
+def gap_notes(parts, req_id=None):
     for part in parts:
-        counts = part["states"]
+        counts = part["states"] if req_id is None else {req_id: part["states"].get(req_id)}
         messages = [label + "：" + "、".join(k for k, v in counts.items() if v == state)
                     for state, label in _GAPS.items() if state in counts.values()]
         if messages:
@@ -77,8 +77,9 @@ def gap_notes(parts):
                     f"{s['loc']} 第 {s['start'] + 1}～{s['end']} 字" for s in part["slices"])
             unit = "组" if part["kind"] == "group" else "段"
             origin = f"沿用第 {part['origin_run_no']} 轮：" if "origin_run_no" in part else ""
-            if origin and not part.get("current_range"):
-                where += "；本稿位置未核实"
+            if origin:
+                current = " 至 ".join(dict.fromkeys(part.get("current_range", [])))
+                where += "；本稿：" + current if current else "；本稿位置未核实"
             yield origin + f"第 {part['index']} {unit}" + (f"（{where}）" if where else "") + "，" + "；".join(messages)
 
 

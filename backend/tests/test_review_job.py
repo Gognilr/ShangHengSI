@@ -1160,3 +1160,41 @@ def test_l06_conditions_only_on_final_owner_projection(db_sessionmaker, owner, r
         assert saved == json.dumps(db.get(Finding, fid).law_verification, ensure_ascii=False, sort_keys=True)
         assert db.scalar(select(func.count()).select_from(LlmCall).where(LlmCall.run_id == run.id)) == 1
     assert len(requests) == 1 and sent_prompt == requests[0].content and b'condition_checks' not in sent_prompt
+
+
+def test_chunk_gap_survives_serious_issue_in_receipt_requirements_and_word(db_sessionmaker, owner, ready_task, llm):
+    import io
+    from docx import Document
+    from app.export.report_docx import build_run_report
+    task = chunked_task(db_sessionmaker, owner, ready_task)
+    def mutate(output, messages):
+        no = int(re.search(r"分段：第 (\d+)/", messages[1]["content"])[1])
+        rows = output["requirement_results"]
+        target = rows[0]["req_id"]
+        for row in rows:
+            row["verdict"] = "ok"
+        if no == 1:
+            rows[0]["verdict"] = "issue"
+            output["findings"][0].update(req_ids=[target], severity="高")
+        else:
+            output["findings"] = []
+            if no == 2:
+                output["requirement_results"] = rows[1:]
+            else:
+                rows[0]["verdict"] = "na"
+    requests = llm(handler=custom_reply(mutate))
+    run = new_run(db_sessionmaker, task, owner)
+    run_job(db_sessionmaker, run.id)
+    with db_sessionmaker() as db:
+        row = db.get(ReviewRun, run.id)
+        detail = service.run_detail(db, row)
+        assert row.status == "partial" and row.chunk_count >= 3 and len(requests) == row.chunk_count
+        assert len(detail.findings) == 1 and detail.findings[0].severity == "high"
+        by_req = {r.req_id: r for r in detail.requirement_results}
+        req = by_req[detail.findings[0].req_ids[0]]
+        assert req.verdict == "issue" and detail.receipt["coverage_gap_count"] == 1
+        [note] = req.coverage_notes
+        assert note in detail.coverage["notes"] and "第 2 段" in note and "未答" in note
+        assert row.coverage["request_parts"][1]["first_loc"] in note
+        _, data = build_run_report(db, row, owner)
+        assert note in [p.text for p in Document(io.BytesIO(data)).paragraphs]

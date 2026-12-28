@@ -31,6 +31,7 @@ function prefill(r: RequirementResult) {
         <span v-if="r.verdict === 'unable' && r.unable_reason" class="reason">{{ unableReasonLabel(r.unable_reason) }}</span>
       </div>
       <button type="button" class="text" :class="{ open: expanded.has(r.req_id) }" :aria-expanded="expanded.has(r.req_id)" @click="toggle(r.req_id)">{{ r.req_text }}</button>
+      <p v-for="note in r.coverage_notes" :key="note" class="note">{{ note }}</p>
       <p v-if="r.note" class="note">{{ r.note }}</p>
       <el-button v-if="r.verdict === 'unable' && r.unable_reason === 'redacted' && askEnabled" link type="primary" size="small" class="ask" @click="emit('ask', prefill(r))">补充信息后追问</el-button>
     </li>

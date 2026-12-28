@@ -227,6 +227,34 @@ def _quote_original(quote, node):
     return node.text[min(a for a, b in ranges):max(b for a, b in ranges)] if ranges else None
 
 
+_VALUE_TOKEN = re.compile(
+    r"\[[^\[\]\n]+\]|"
+    r"\d{4}(?:[-./年]\d{1,2})(?:[-./月]\d{1,2}[日号]?)?|"
+    r"(?:(?:人民币|美元|欧元|USD|CNY|EUR|[¥￥$€])\s*)?[+\-＋－−]?"
+    r"[零〇一二三四五六七八九十百千万亿两\d]+(?:[,，]\d{3})*(?:[.．]\d+)?[十百千万亿]*"
+    r"(?:\s*(?:[%％‰‱]|人民币|美元|欧元|港元|元|工作日|自然日|日历日|个月|日|天|周|年))?"
+)
+_NEGATIVE_LEAD = re.compile(
+    r"(?:不(?:得|能|应当|应|可以|可|准|许|必)?|未(?:经|获|能)?|无(?:须|需|权)?|禁(?:止)?|勿|严禁|免(?:于|除)?|非"
+    r"|\b(?:not|never|without)(?:\s+be)?)\s*$", re.I)
+
+
+def _safe_quote_edges(text, at, end):
+    # 要求字符本身严格匹配，再防止从否定词中间/之后起引或截取数值、单位、日期或代号的一半。
+    if _NEGATIVE_LEAD.search(text[max(0, at - 24):at]):
+        return False
+    for m in _VALUE_TOKEN.finditer(text):
+        lo, hi = m.span()
+        while lo < hi and text[lo].isspace():
+            lo += 1
+        if lo < at < hi or lo < end < hi:
+            return False
+    for i in (at, end):
+        if 0 < i < len(text) and text[i-1].isascii() and text[i].isascii() and text[i-1].isalpha() and text[i].isalpha():
+            return False
+    return True
+
+
 def _verified_loc(quote, locs, nodes, chunk):
     """逐字连续且能唯一回指真实节点。相似、跨段拼接、汇总生成文字都不是逐字证据。"""
     if not quote or not quote.strip() or not locs:
@@ -241,7 +269,7 @@ def _verified_loc(quote, locs, nodes, chunk):
         at = text.find(quote)
         if at < 0:
             continue
-        if hit is not None or text.find(quote, at + 1) >= 0:
+        if hit is not None or text.find(quote, at + 1) >= 0 or not _safe_quote_edges(text, at, at + len(quote)):
             return None
         hit = loc
     if hit not in claimed:
