@@ -176,6 +176,10 @@ def test_delta_review_three_drafts(files_dir, session_client, db_sessionmaker, m
     assert carry == {"付款期限过长": "resolved", "交货期限未约定起算": "unchanged", "缺少验收条款": "persists",
                      "质量保证期起算不明": "new"}
     assert d2["findings"][-1]["carry"] == "resolved" and d2["findings"][-1]["carry_note"] == "模拟依据"
+    # 付款方式只截了旧句开头；即使两稿都出现该短语，已改的完整原条款不能沿用旧“逐字”。
+    assert next(f for f in d1["findings"] if f["title"] == "付款期限过长")["cite_status"] == "verified"
+    assert d2["findings"][-1]["cite_status"] == "unverified"
+    assert next(f for f in d2["findings"] if f["title"] == "交货期限未约定起算")["cite_status"] == "verified"
     assert d2["scope"] == "delta" and d2["base_run_no"] == 1 and d2["draft_no"] == 2
     assert d2["coverage"]["notes"][0].startswith("增量复审：对照第 1 稿，审核了变化的")
     assert d2["coverage"]["summary"].startswith("增量复审沿用第 1 轮的逐条结论")

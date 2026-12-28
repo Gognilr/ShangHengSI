@@ -257,14 +257,14 @@ def test_exact_quote_follows_second_location_and_rejects_changed_terms():
 
 def test_contiguous_quote_cannot_clip_negation_amount_date_or_percentage():
     ctx, _ = sample("contract_basic")
-    text = "乙方不得付款；价款为3000元；折扣比例12.5%；交期为2026-10-19；卖方负责验收。"
+    text = "乙方不得付款；价款为3000元；折扣比例12.5%；交期为2026-10-19；还应支付3000元；卖方负责验收。"
     nodes = {"F1-P8": DocNodeView("F1-P8", text, text)}
     def read(q):
         row, = validate_output(make(findings=[finding(quote=q, locs=["F1-P8"])]), ctx, nodes).findings
         return row.cite_status, row.quote_snapshot
-    for q in ("得付款", "付款", "价款为300", "000元", "折扣比例12", "交期为2026-10", "10-19"):
+    for q in ("得付款", "付款", "价款为300", "支付300", "000元", "折扣比例12", "交期为2026-10", "10-19"):
         assert read(q) == ("unverified", None)
-    for q in ("乙方不得付款", "价款为3000元", "折扣比例12.5%", "交期为2026-10-19", "负责验收"):
+    for q in ("乙方不得付款", "价款为3000元", "支付3000元", "折扣比例12.5%", "交期为2026-10-19", "负责验收"):
         assert read(q) == ("verified", text)
 
 

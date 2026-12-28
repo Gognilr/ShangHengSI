@@ -233,6 +233,7 @@ def _save_delta(db: Session, run: ReviewRun, task: Task, ctx: ReviewContext, rev
     base = db.get(ReviewRun, plan.base_run.id)
     olds = {f.id: f for f in db.scalars(select(Finding).where(Finding.run_id == base.id))}
     rows: list[Finding] = []
+    checked_nodes = None
     for prior in plan.priors:
         old = olds.get(prior.finding_id)
         if old is None or prior.action == "drop":
@@ -245,6 +246,19 @@ def _save_delta(db: Session, run: ReviewRun, task: Task, ctx: ReviewContext, rev
             carry, note = ("persists", NOTE_IGNORED) if prior.touched else ("unchanged", None)
         row = Finding(run_id=run.id, task_id=task.id, seq=0, locs=prior.locs, carry=carry, carry_note=note,
                       prev_finding_id=old.id, **{k: getattr(old, k) for k in _CARRIED})
+        if row.cite_status == "verified":
+            # 上轮的“逐字”不是本稿的证明：本轮必须在选中的真实文件中唯一命中，
+            # 且整条原句快照相同；不能用旧代号在另一稿还原或用最新材料填历史。
+            from app.parsing.model import with_clause_no
+            from app.review.validate import _verified_loc
+            if checked_nodes is None:
+                checked_nodes = load_node_views(db, task.id, file_ids=ctx.file_ids) if ctx.file_ids else {}
+            hit = _verified_loc(old.quote_model, prior.locs, checked_nodes, None)
+            if (not hit or not old.quote_snapshot_enc
+                    or crypto.decrypt_text(old.quote_snapshot_enc) != with_clause_no(checked_nodes[hit].text, checked_nodes[hit].clause_no)):
+                row.cite_status, row.quote_snapshot_enc, row.quote_orig_enc = "unverified", None, None
+            else:
+                row.locs = [hit, *(loc for loc in prior.locs if loc != hit)]
         rows.append(row)
     kept = [r for r in rows if r.carry != "resolved"]
     for f in review.findings:
