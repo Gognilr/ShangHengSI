@@ -255,7 +255,9 @@ def test_d05_confirmed_file_and_row_codes_at_assistant_and_export(conversation, 
     reply = next(m for m in c.get(f"{BASE}/{tid}/messages").json()["items"] if m["id"] == mid)
     assert reply["status"] == "done"
     by = {r["item"]: r for r in reply["compare"]["rows"]}
-    assert len(by) == 302
+    assert len(by) == 303  # K009 的乙家计量单位不同，未被模型归属的物理行另列
+    gap, = [r for r in by.values() if r["item"].startswith("K009（未核对原件行：")]
+    assert gap["minimum_files"] == [] and gap["quotes"][0]["source"] == places[2, "K009"]
     for key in ("K001", "K002"):
         assert sorted(by[key]["minimum_files"]) == [1, 2]
         assert all(Decimal(q["unit_price"]) == 12 and Decimal(q["amount"]) == 24 for q in by[key]["quotes"])

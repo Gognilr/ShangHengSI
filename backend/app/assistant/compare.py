@@ -163,12 +163,17 @@ def normalize(payload, mapping: dict[str, str], file_seqs: list[int], *, evidenc
     covered = {str(seq): bool(entries) and all(used[seq, e["source"]] == 1 for e in entries)
                for seq, entries in (evidence or {}).items()}
     # 模型漏答的原件行仍逐行列出来源与待核状态。不能用回补的占位行修饰覆盖率。
+    labels = {row["item"] for row in rows}
     for seq, entries in sorted((evidence or {}).items()):
         for entry in entries:
             if used[seq, entry["source"]] != 0:
                 continue
             aliases = sorted(entry["aliases"])
-            rows.append({"item": aliases[0] if aliases else "未识别分项", "unit": entry["unit"],
+            label = aliases[0] if aliases else "未识别分项"
+            if label in labels:
+                label += "（未核对原件行：" + entry["source"] + "）"
+            labels.add(label)
+            rows.append({"item": label, "unit": entry["unit"],
                          "quotes": [{"file": seq, "qty": entry.get("qty", ""), "unit_price": None,
                                      "amount": None, "source": entry["source"], "basis": entry.get("basis"),
                                      "currency": entry.get("currency"), "verified": False}]})
