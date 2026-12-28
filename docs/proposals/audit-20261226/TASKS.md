@@ -23,7 +23,7 @@
 | [PRD-C01](prompts/PRD-C01.md) | 合同覆盖、复审、引用与执行恢复 | [C01](PLAN.md#prd-c01) → [C02](PLAN.md#prd-c02) → [C03](PLAN.md#prd-c03) → [C04](PLAN.md#prd-c04) | 9 | B05 | 进行中（已按候选复核合同与Word原失败、Q11不明送达/403；跨段事实覆盖、额度原子预占及真实UI门未全部满足），[回执](reports/PRD-C01.md) |
 | [PRD-D01](prompts/PRD-D01.md) | 招标要求、证照、严重项与人工处置 | [D01](PLAN.md#prd-d01) → [D02](PLAN.md#prd-d02) → [D03](PLAN.md#prd-d03) | 8 | 00 | 进行中（实际补传30/20冲突及同义第三来源已过；新材料不沿用旧处置；8项组验收未整体签认），[回执](reports/PRD-D01.md) |
 | [PRD-D04](prompts/PRD-D04.md) | 报价横表与助手比价 | [D04](PLAN.md#prd-d04) → [D05](PLAN.md#prd-d05) | 3 | 00、B05 | 进行中（305行与实际Edge分页、两个入口及助手逐格价/额通过；6d4ce926专项13/13；混合税务总价另查，整组未签），[回执](reports/PRD-D04.md) |
-| [PRD-U01](prompts/PRD-U01.md) | 工作台、长文阅读与说明校正 | [U01](PLAN.md#prd-u01) → [U02](PLAN.md#prd-u02) → [U03](PLAN.md#prd-u03) | 6 | A03、B05、C01、00、A02、A01、A05、B07、D01、D04 | 进行中（2026-12-28，云端执行者；局部样式及 13 项草稿，实际构建/浏览器、U02 性能及 U03 定稿待验；[回执](reports/PRD-U01.md)） |
+| [PRD-U01](prompts/PRD-U01.md) | 工作台、长文阅读与说明校正 | [U01](PLAN.md#prd-u01) → [U02](PLAN.md#prd-u02) → [U03](PLAN.md#prd-u03) | 6 | A03、B05、C01、00、A02、A01、A05、B07、D01、D04 | 进行中（2026-12-28，云端执行者；统一候选作本机隔离构建及局部浏览器补验；U01完整历史、U02前后性能/现场、U03定稿待验；[回执](reports/PRD-U01.md)） |
 | [PRD-Z](prompts/PRD-Z.md) | 同一候选联合验收 | [Z](PLAN.md#prd-z) | 1 | A01、A05、C01、D04、U01 | 未启动 |
 
 表内前置按主责编号去重。同组依赖按左至右落实。B07 和 Z 各自独立验收。Z 交付后由总调度独立终审、复核必要纠偏并交付 `reports/FINAL-REVIEW.md`。工具箱单独立项。
