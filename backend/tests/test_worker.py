@@ -387,6 +387,12 @@ def test_default_worker_thread_groups(monkeypatch):
 
     monkeypatch.setattr(worker.threading, "Thread", Thread)
     worker.run_worker(None, stop)
+    from app.invoice_folder import quick_batch
+    pg_workers = [t for t in threads if t["target"] is worker._worker_loop]
+    quick = [t for t in threads if t["target"] is quick_batch.run_worker]
+    assert len(threads) == len(pg_workers) + 1 and len(quick) == 1
+    assert quick[0]["name"] == "worker-invoice-quick" and quick[0]["args"] == (None, stop)
+    threads = pg_workers
     assert [t["args"][-1] for t in threads].count(("review",)) == 8
     assert [t["args"][-1] for t in threads].count(("parse", "law_import", "bid")) == 2
     assert [t["args"][-1] for t in threads].count(("invoice",)) == 1

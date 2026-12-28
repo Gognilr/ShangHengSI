@@ -540,6 +540,9 @@ class FindingStream:
             i = self.pos
             while i < len(text) and text[i].isspace():
                 i += 1
+            if i == len(text):
+                self.pos = i
+                return
             if self.state == "start" and text[i] == "`" and len(text) - i < 3:
                 return
             if self.state == "start" and text[i:i + 3] == "```":

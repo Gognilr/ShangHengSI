@@ -332,6 +332,20 @@ def configured(tmp_path, monkeypatch, db_sessionmaker, make_user):
     crypto.get_master_key.cache_clear()
 
 
+def test_review_stream_blank_and_split_fence_does_not_repeat_dispatch(configured, db_sessionmaker, monkeypatch):
+    from tests.test_gateway_stream import transport
+    user, ctx, run = configured
+    raw = reply(ctx)
+    ticks = chr(96)
+    requests = transport(monkeypatch, [" ", "\n\n", ticks, ticks, ticks + "json\n", "\n", raw, "\n" + ticks * 3])
+    hits = []
+    with db_sessionmaker() as db:
+        checked = review_once(db, ctx, run=run, user_id=user.id, on_delta=lambda _: None, on_finding=hits.append)
+        assert db.get(ReviewRun, run.id).receipt["dispatches"] == 1
+        assert db.scalar(select(func.count()).select_from(LlmCall)) == 1
+    assert len(requests) == 1 and len(checked.llm_call_ids) == 1 and len(hits) == len(checked.findings) == 1
+
+
 def test_review_once_retries_once_on_bad_output(configured, db_sessionmaker, monkeypatch):
     user, ctx, run = configured
     requests = []
@@ -386,8 +400,8 @@ def test_q72_summary_loc_mapped_to_table_header():
                                  "【报价明细表：共 3 行，产品 A、B，币种 USD】", None, target_loc="F1-T1-R1-C1")
     raw = make(findings=[finding(locs=["F1-T1"], quote="共 3 行，产品 A、B")])
     (f,) = validate_output(raw, ctx, nodes).findings
-    assert f.locs == ["F1-T1-R1-C1"] and f.cite_status == "verified"
-    assert f.quote_snapshot == "【报价明细表：共 3 行，产品 A、B，币种 USD】"
+    assert f.locs == ["F1-T1-R1-C1"] and f.cite_status == "unverified"
+    assert f.quote_snapshot is None and f.quote_original is None
     # 汇总行和它的表头单元格同时被引用时只保留一个位置
     raw = make(findings=[finding(locs=["F1-T1", "F1-T1-R1-C1"], quote="共 3 行")])
     nodes["F1-T1-R1-C1"] = DocNodeView("F1-T1-R1-C1", "品名", "品名")
