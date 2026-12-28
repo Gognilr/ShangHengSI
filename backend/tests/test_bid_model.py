@@ -379,6 +379,8 @@ def test_model_quote_golden(owner, db_sessionmaker):
         node.text_enc = crypto.encrypt_text(original)
         db.flush()
         rid = batch["reqs"][0]
+        # 引文专项仅冻结一条预期要求，批次完整性由 D02 专项测试核对。
+        batch["reqs"] = [rid]
         results = []
         for case in GOLDEN["quotes"]["cases"]:
             model.apply(db, task, state, 0, [{"req": state["requirements"][rid]["n"], "verdict": "响应",
@@ -442,3 +444,50 @@ def test_close_snippets_only_rewrites_confirmed_spans(monkeypatch):
         return R.recheck(text, real_values=list(mapping.values()), terms=terms, placeholders=list(mapping))
     assert blocked(texts["a"]) and blocked(M.join(["b", "c"], texts)) and blocked(texts["d"])  # 仍由出口拦截
     assert not blocked(texts["e"]) and not blocked(texts["f"])
+
+
+def test_prd_d02_missing_and_duplicate_batch_cannot_reuse_old_model_decision(owner, db_sessionmaker):
+    from app.bid import model
+    from app.db.models import BidCell
+    c, h, _ = owner
+    base = _prepared(c, h, db_sessionmaker)
+    tid = uuid.UUID(base.rsplit("/", 1)[-1])
+    with db_sessionmaker() as db:
+        task = db.get(Task, tid)
+        state = model._state(model._project(db, task))
+        batch = state["batches"][0]
+        bid = uuid.UUID(batch["bidder_id"])
+        rid = uuid.UUID(batch["reqs"][0])
+        db.add(BidCell(task_id=tid, requirement_id=rid, bidder_id=bid, source="model", verdict="no",
+                       cite="verified", reason_enc=crypto.encrypt_text("旧判断依据不足"), locs=[]))
+        db.flush()
+        valid = [{"req": state["requirements"][r]["n"], "verdict": "missing", "reason": "尚未找到"} for r in batch["reqs"]]
+        for invalid in ([], valid[:-1], valid + valid[:1], [dict(valid[0], bidder_id="wrong")] + valid[1:]):
+            assert model.apply(db, task, state, 0, invalid) == 0
+            db.flush()
+            cells = db.scalars(select(BidCell).where(BidCell.task_id == tid, BidCell.bidder_id == bid,
+                                                     BidCell.source == "model")).all()
+            assert len(cells) == len(batch["reqs"]) and all(cell.verdict == "unclear" for cell in cells)
+        assert model.apply(db, task, state, 0, valid) == len(valid)
+        assert state["previous_cells"][f"{bid}:{rid}"]["verdict"] == "no"
+        db.flush()
+        history = model.previous_cells_view(db, task, state)
+        row = next(r for r in history if r["bidder_id"] == str(bid) and r["requirement_id"] == str(rid))
+        assert row["previous_verdict"] == "no" and row["current_verdict"] == "missing"
+        assert row["previous_reason"] == "旧判断依据不足"
+        state["previous_cells"][f"{uuid.uuid4()}:{rid}"] = state["previous_cells"][f"{bid}:{rid}"]
+        assert all(r["bidder_id"] == str(bid) for r in model.previous_cells_view(db, task, state))
+
+
+def test_prd_d02_oversized_short_page_never_silently_sent(monkeypatch):
+    from app.bid import model
+    monkeypatch.setattr(model, "CHUNK", 500)
+    state = {"requirements": {"r": {"n": "R1", "group": "veto", "text": "营业执照须有效"}},
+             "links": {"b": {"r": ["A1"]}}, "snippets": {"b": [{"id": "A1", "locs": ["P1"]}]},
+             "codes": {"b": "[投标人A]"}}
+    state["batches"] = model._batches(state, {"P1": "虚构证照字段" * 100})
+    assert state["budget_omissions"] == [{"bidder_id": "b", "requirement_id": "r", "count": 1}]
+    assert state["snippets"]["b"] == [] and state["links"]["b"]["r"] == []
+    assert len(model._messages(state, 0, {})[1]["content"]) <= model.CHUNK
+    state["requirements"]["r"]["text"] = "虚构超长要求" * 100
+    assert model._batches(state, {}) == [] and state["budget_blocked"]

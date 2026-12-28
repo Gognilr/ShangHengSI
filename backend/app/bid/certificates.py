@@ -37,6 +37,10 @@ def located(n):
     return bool(n.file_id and n.loc and not (n.ocr_conf is not None and n.ocr_conf < LOW_OCR_CONF))
 
 
+def is_certificate_requirement(text):
+    return bool(kinds(text) or re.search(r"证书|执照|许可证|资质证|认证|资格证", text or ""))
+
+
 def kinds(text):
     return {key for key, pat in TYPES.items() if re.search(pat, text, re.I)}
 

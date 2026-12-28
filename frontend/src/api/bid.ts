@@ -52,11 +52,15 @@ export interface BidModelView {
   bidders: { id: string; name: string; code: string; snippets: BidSnippet[] }[]
   requirements: { id: string; n: string; group: BidGroup; text: string; ai_text: string }[]
   sent_count?: number
+  notes?: string[]
+  previous_cells?: { bidder_id: string; bidder: string; requirement_id: string; seq: number;
+    previous_verdict: string | null; previous_reason: string; previous_cite: string | null;
+    current_verdict: string | null; current_reason: string }[]
 }
 export type BidGroup = 'qualification' | 'substantive' | 'veto' | 'pricing' | 'validity' | 'signing' | 'general' | 'format'
 export type BidMethod = 'local' | 'model' | 'manual'
 export type BidExtractState = null | 'redacting' | 'awaiting' | 'extracting' | 'done' | 'failed'
-export interface BidLoc { file_id: string; loc: string; start: number; end: number }
+export interface BidLoc { file_id: string; loc: string; start: number; end: number; scope?: string }
 /** ★ / 否决条款的比对参数（V35-E-01）：工期类一项，或类似业绩四项 */
 export type BidParamKind = 'construction_max' | 'delivery_max' | 'warranty_min' | 'defect_min' | 'performance'
 export type BidParam = Record<string, string | number | null>
@@ -76,7 +80,7 @@ export interface BidRequirements {
   invitees: BidInvitee[]; invitees_edited: boolean
   quote_mode: BidQuoteMode
   extracted: boolean; tender_changed: boolean; items: BidRequirement[]; company_checks: string[]
-  counts: { star: BidCount; veto: BidCount }; version: number
+  counts: { star: BidCount; veto: BidCount }; excluded_markers?: (BidLoc & { kind: "star" | "veto"; text: string; reason: string })[]; version: number
   extract_state: BidExtractState; extract_error: string | null; stage: BidStage
   receipt: { chars: number; calls: number; protected: number; remaining: { monthly: number | null; daily: number | null } } | null
   sent_count?: number
@@ -183,7 +187,7 @@ export interface BidScopeSummary {
   state: string; counts: { files: number; bidders: number; tender_files: number; bid_files: number } | null
   checks: BidScopeCheck[]; manual_actions: BidManualAction[]
   finding_count: number; excluded_count?: number; first_finding_id: string | null; next_action: string | null
-  review_progress?: { done: number; total: number; clarify: number }
+  review_progress?: { done: number; total: number; clarify: number; pending?: number; confirmed?: number; dismissed?: number; raw_clue_rows?: number }
   coverage_note?: string; scans?: { done: number; total: number }
 }
 export interface BidCase {

@@ -172,7 +172,8 @@ def _first_locations(d, entry):
 def _front(doc, d: _Data, scope: str):
     summary = d.view["conclusion"]["project_summary"]
     full = scope == "full"
-    findings = [e for e in d.findings.values() if not e["dismissed"] and (full or e["kind"] == "clue")]
+    scope_findings = [e for e in d.findings.values() if full or e["kind"] == "clue"]
+    findings = [e for e in scope_findings if e.get("review_state", "pending") == "pending"]
     actions = [a for a in summary["manual_actions"] if full or not a.get("check") or a["check"] == "comparison"]
     counts = summary["counts"]
     _sub(doc, "本次摘要")
@@ -202,8 +203,16 @@ def _front(doc, d: _Data, scope: str):
         details = " · ".join(filter(None, (STATE[row["state"]], row["basis"], _scope_counts(row), removed)))
         _para(doc, f"{row['title']} · 全项目 · {details}", size=9.5)
     _sub(doc, "待核实事项")
+    # 同一后端处置投影，去除已和发现事项共用键的人工核对项。
+    scope_rows = {e["id"]: e for e in scope_findings}
+    for action in actions:
+        scope_rows.setdefault(action["key"], action)
+    state_counts = {status: sum(r.get("review_state", "pending") == status for r in scope_rows.values())
+                    for status in ("pending", "confirmed", "dismissed", "clarify")}
+    _para(doc, f"本报告范围：待核实 {state_counts['pending']} 项，已确认 {state_counts['confirmed']} 项，"
+               f"已排除 {state_counts['dismissed']} 项，需澄清 {state_counts['clarify']} 项。", size=9.5)
     if findings:
-        first = d.findings[summary["first_finding_id"]] if full else findings[0]
+        first = findings[0]
         _para(doc, f"{len(findings)} 条{'跨家线索' if not full else '待核实事项'} · 首条：{_clip(first['title'], 110)} · {SOURCE[first['source']]}", size=9.5)
         if locations := _first_locations(d, first):
             _para(doc, locations, size=9.5)
@@ -259,6 +268,9 @@ def _coverage(doc, d: _Data):
         notes.append("本项目只做本地检查，未调用模型。")
     elif d.project.model_state == "done":
         notes.append("模型补查只覆盖检索出的相关片段，未检索到的内容可能被遗漏；引文待核实的请对照原件。")
+    if d.task.policy != "local_only":
+        from app.bid import model
+        notes.extend(model._state(d.project).get("notes", []))
     notes.append("清单未列出的事项不代表投标文件没有问题。")
     for n in notes:
         _para(doc, "· " + n, indent=12)
@@ -558,6 +570,17 @@ def build_bid_report(db, task: Task, user: User, scope: str = "full") -> tuple[s
         for action in actions:
             _para(doc, _action_text(d, action), size=9.5)
     if scope == "full":
+        from app.bid import model
+        previous = model.previous_cells_view(db, task)
+        if previous:
+            _heading(doc, "模型补查上次判断（仅供历史核对）")
+            _para(doc, "历史判断不替代本轮结果；缺答、重复或身份不符的本轮事项保持待核。")
+            labels = {"yes": "响应", "no": "疑似不响应", "missing": "未找到", "unclear": "待核"}
+            _table(doc, ("投标人 / 要求", "上次判断及理由", "本轮判断及理由"),
+                   [(f"{r['bidder']} / 要求 {r['seq']}",
+                     labels.get(r["previous_verdict"], "无历史判断") + " · " + r["previous_reason"],
+                     labels.get(r["current_verdict"], "无本轮判断") + " · " + r["current_reason"]) for r in previous],
+                   (5.0, 10.8, 10.8))
         _appendix(doc, d)
     _para(doc, DECLARATION, size=9)
     data = io.BytesIO()

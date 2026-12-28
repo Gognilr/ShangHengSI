@@ -232,11 +232,20 @@ const notEnough = computed(() => {
             </li>
           </ul>
           <ul v-if="showMissing" class="missing">
-            <li v-for="m in data.counts[showMissing].missing" :key="`${m.loc}:${m.start}`">
+            <li v-for="m in data.counts[showMissing].missing" :key="`${m.file_id}:${m.loc}:${m.start}`">
               <button type="button" class="quote" @click="openSource(m, $event)">{{ m.text }}</button>
               <el-button size="small" text :disabled="locked" @click="startAdd(m, m.text)">加入</el-button>
             </li>
           </ul>
+          <details v-if="data.excluded_markers?.length">
+            <summary>原文标记另有 {{ data.excluded_markers.length }} 处因格式范本排除</summary>
+            <ul class="missing">
+              <li v-for="m in data.excluded_markers" :key="`${m.kind}:${m.file_id}:${m.loc}:${m.start}`">
+                <button type="button" class="quote" @click="openSource(m, $event)">{{ m.text }}</button>
+                <span>{{ m.reason }}</span>
+              </li>
+            </ul>
+          </details>
         </section>
       </template>
       <div class="material-summary">

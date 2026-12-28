@@ -16,6 +16,7 @@ def test_severe_hint_cases_and_dismissed():
             item("author", "clue", "props", "strong", "bc", ["作者 / 最后保存者"]),
             item("software", "clue", "props", "weak", "de", ["生成软件相同"]),
             item("price", "issue", "multi_total", "hint", "d", ["不同范围报价"]),
+            item("response", "issue", "model_response", "veto", "e", ["明确反向证据"]) | {"requirement_id": "r2", "source": "model"},
             item("cert", "issue", "cert_expired", "general", "d", ["证书有效期"]),
         ],
         "requirements": [
@@ -35,13 +36,25 @@ def test_severe_hint_cases_and_dismissed():
     assert cases["a", "b"]["priority"] == "priority" and cases["b", "c"]["priority"] == "reference"
     assert all(c["level"] == "hint" and not c["article"] and not c["strong_pairs"] for c in cases.values())
     assert {e["id"] for e in out["severe"]} == {"cell:r2:e", "sign:f:3"}
-    assert {e["id"] for e in out["hint"]} == {"item:cert", "item:price", "cell:r3:a", "case:a:b", "case:b:c", "case:d:e"}
+    assert {e["id"] for e in out["hint"]} == {"item:cert", "item:price", "cell:r3:a", *(c["id"] for c in cases.values())}
     assert [b["severe"] for b in out["bidders"]] == [0, 0, 1, 0, 1]
     assert all(e["bidder_ids"] == ["b", "c"] for e in cases["b", "c"]["evidence"])
     # 原组的排除不传给新对子；一对的排除也不影响另一对。
-    review = build(view, names, dismissed={"case:a:b"})
-    assert "case:b:c" in {e["id"] for e in review["hint"]}
-    assert {e["id"] for e in review["dismissed"]} == {"case:a:b"}
+    from app.bid.review_marks import bind_case, clean_record
+    key = cases["a", "b"]["id"]
+    record = clean_record({"dismissed": [key]})
+    bind_case(record, out, key)
+    review = build(view, names, dismissed={key}, review=record)
+    assert cases["b", "c"]["id"] in {e["id"] for e in review["hint"]}
+    assert {e["id"] for e in review["dismissed"]} == {key}
+    # 相同两家新增独立线索时，旧证据保持排除，新线索另成待核事项。
+    new = item("new", "clue", "mixed", "strong", "ab", ["新证据"])
+    expanded = {**view, "items": [*view["items"], new]}
+    after_add = build(expanded, names, dismissed={key}, review=record)
+    assert {e["id"] for e in after_add["dismissed"]} == {key}
+    assert any(c["id"] != key and c["bidder_ids"] == ["a", "b"] and c["evidence"][0]["item_id"] == "new" for c in after_add["cases"])
+    legacy = build(view, names, dismissed={"case:a:b"})
+    assert not legacy["dismissed"]
     for why in ("low_ocr", "historical"):
         pos = view["items"][0]["rows"][0]["places"]["a"][0]
         pos.pop("text_origin", None)

@@ -707,3 +707,79 @@ def test_old_fragment_read_as_unverified_without_hiding_proven_difference():
     assert [c["verdict"] for c in view["cells"]] == ["unclear","no"]
     assert view["items"][0]["rows"][0]["places"]["a"][0]["loc"] == "F1-PG2-B3"
     assert "10.00" not in view["items"][0]["rows"][0]["value"]
+
+
+@pytest.mark.parametrize("limits", [(30, 20), (20, 30)])
+def test_prd_d01_each_term_requirement_is_compared_in_own_order(owner, db_sessionmaker, limits):
+    from io import BytesIO
+    from docx import Document
+
+    def document(*lines):
+        doc = Document()
+        for line in lines:
+            doc.add_paragraph(line)
+        stream = BytesIO()
+        doc.save(stream)
+        return stream.getvalue()
+
+    c, h, _ = owner
+    base, _, _ = _checked(c, h, db_sessionmaker, [("虚构投标.docx", document("投标交货期：25日历天。"))],
+                          tender_bytes=document(*(f"★ 交货期不得超过{limit}日历天。" for limit in limits)))
+    result = c.get(base + "/check", headers=h).json()
+    reqs = {r["id"]: r for r in result["requirements"]}
+    cells = {reqs[cell["requirement_id"]]["text"]: cell for cell in result["cells"] if cell["requirement_id"] in reqs}
+    assert next(cell for text, cell in cells.items() if "30" in text)["verdict"] == "yes"
+    failed = next(cell for text, cell in cells.items() if "20" in text)
+    assert failed["verdict"] == "no" and failed["locs"]
+    issues = [item for item in result["items"] if item["type"] == "delivery_max"]
+    assert len(issues) == 1 and issues[0]["requirement_id"] == failed["requirement_id"]
+
+
+def test_prd_d01_cross_file_threshold_conflict_is_not_inferred_from_file_order(owner, db_sessionmaker):
+    """同一责任对象跨文件阈值无适用依据；同文件、同值、不同责任对象和标段对照。"""
+    import json
+    from types import SimpleNamespace
+    from app.bid import requirements as R
+    from app.security import crypto
+
+    def entry(rid, file, text, kind, param, *, scope=None):
+        ref = {"file_id": file, "loc": rid}
+        if scope:
+            ref["scope"] = scope
+        return SimpleNamespace(id=rid, text_enc=crypto.encrypt_text(text), locs=[ref]), kind, param
+
+    def term(rid, file, days, **kw):
+        return entry(rid, file, f"交货期不得超过{days}日历天。", "delivery_max", {"delivery_max": f"{days}天"}, **kw)
+
+    def conflicts(*rows):
+        locs = {(r.locs[0]["file_id"], r.locs[0]["loc"]): r.locs[0].get("scope", "") for r, _, _ in rows}
+        return R.conflicting_parameter_sources(rows, locs)
+
+    a, b = term("a", "f1", 30), term("b", "f2", 20)
+    assert conflicts(a, b) == conflicts(b, a) == {"a", "b"}
+    assert not conflicts(a, term("b", "f1", 20))
+    assert not conflicts(a, term("b", "f2", 30))
+    assert not conflicts(term("a", "f1", 30, scope="lot_a"), term("b", "f2", 20, scope="lot_b"))
+    other = entry("b", "f2", "交货期不得超过20日历天。仅用于备用设备。", "delivery_max", {"delivery_max": "20天"})
+    assert not conflicts(a, other)
+    performance_a = entry("p1", "f1", "类似业绩至少2份，单项合同金额不低于人民币50万元。", "performance", {"performance_count": 2, "performance_amount": "500000.00"})
+    performance_b = entry("p2", "f2", "类似业绩至少3份，单项合同金额不低于人民币50万元。", "performance", {"performance_count": 3, "performance_amount": "500000.00"})
+    assert conflicts(performance_a, performance_b) == {"p1", "p2"}
+
+    c, h, _ = owner
+    base = ROOT + "/" + c.post(ROOT, headers=h, json=BODY).json()["id"]
+    # 无标题补遗，不能仅根据它在上传顺序中居后即断言优先。
+    for file, days in (("虚构招标正文.docx", 30), ("虚构补遗.docx", 20)):
+        assert c.post(base + "/files", headers=h, files={"files": (file, _summary_doc(f"★ 交货期不得超过{days}日历天。"))}).status_code == 200
+        drain(db_sessionmaker, base)
+    assert c.post(base + "/files", headers=h, files={"files": ("虚构投标.docx", _summary_doc("投标交货期：25日历天。"))},
+                  data={"groups": json.dumps([BIDDERS[0]], ensure_ascii=False)}).status_code == 200
+    drain(db_sessionmaker, base)
+    assert c.post(base + "/confirm", headers=h).json()["stage"] == "ready"
+    assert c.post(base + "/check", headers=h).json()["stage"] == "checking"
+    _jobs(db_sessionmaker, base, "check")
+    result = c.get(base + "/check", headers=h).json()
+    ids = {r["id"] for r in result["requirements"] if "交货期" in r["text"]}
+    cells = [r for r in result["cells"] if r["requirement_id"] in ids]
+    assert len(cells) == 2 and all(r["verdict"] == "unclear" and "不同招标文件" in r["reason"] for r in cells)
+    assert not any(i["type"] == "delivery_max" for i in result["items"])

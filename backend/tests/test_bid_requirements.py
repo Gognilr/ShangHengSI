@@ -320,7 +320,8 @@ def test_supplement_near_duplicates_merge_and_snippet_ids_become_pages():
     from app.bid.model import snippet_refs
     from app.security import crypto
     row = SimpleNamespace(enabled=True, text_enc=crypto.encrypt_text("卖方须返回详细的公用工程消耗表，用电消耗应包含所有附属设备的用电消耗。"))
-    assert _same_requirement("卖方须返回详细的公用工程消耗表，其中用电消耗需包含所有附属设备的用电消耗。", [row]) is row
+    assert _same_requirement("卖方须返回详细的公用工程消耗表，其中用电消耗需包含所有附属设备的用电消耗。", [row]) is None
+    assert _same_requirement("卖方须返回详细的公用工程消耗表， 用电消耗应包含所有附属设备的用电消耗。", [row]) is row
     assert _same_requirement("工作点应在最佳效率点流量的70%～120%内。", [row]) is None
     assert _same_requirement("所有设备不带配对法兰及紧固件。", [row]) is None
     # 工况、环境数据是说明，不是要求；有要求用语的技术条目照列
@@ -332,3 +333,27 @@ def test_supplement_near_duplicates_merge_and_snippet_ids_become_pages():
     from app.bid.conclusion import _short_requirement
     assert _short_requirement({"text": "P-901A/B、P-902A/B防爆等级应满足ExdIIBT4。"}) == "P-901A/B等防爆等级应满足…"
     assert snippet_refs("与C24/C5供货范围矛盾，SH/T3406不变", {"C24": {"page": 10}, "C5": {"page": 3}}) == "与第 10 页/第 3 页供货范围矛盾，SH/T3406不变"
+
+
+def test_prd_d01_multifile_marker_coverage_and_meaning():
+    from app.bid import requirements as R
+    base = [R.Node("base", "P1", "paragraph", "★ 压力≥1.5 MPa。"),
+            R.Node("base", "P2", "paragraph", "★ 压力≤15 MPa。"),
+            R.Node("base", "P3", "heading", "第六章 投标文件格式"),
+            R.Node("base", "P4", "paragraph", "★ 格式示例。")]
+    supplement = [R.Node("supplement", "P1", "paragraph", "未提供证明即否决投标。"),
+                  R.Node("supplement", "P2", "paragraph", "★ 压力 ≥ 1.5 MPa。")]
+    for nodes in (base + supplement, supplement + base):
+        hits = R.rule_hits(nodes)
+        assert len([h for h in hits if "压力" in h.text]) == 2
+        assert len(next(h for h in hits if "≥" in h.text).locs) == 2
+        rows = [{"group": h.group, "locs": h.locs} for h in hits]
+        counts, excluded = R.marker_coverage(nodes, rows)
+        assert counts["star"]["covered"] == 3
+        assert counts["veto"]["covered"] == 1
+        assert len(excluded) == 1 and excluded[0]["file_id"] == "base" and excluded[0]["loc"] == "P4"
+        filtered = [r for r in rows if r["group"] != "veto"]
+        assert R.marker_coverage(nodes, filtered)[0]["veto"]["missing"][0]["file_id"] == "supplement"
+    scoped = [R.Node("a", "P1", "heading", "标段甲"), R.Node("a", "P2", "paragraph", "★ 交货期不得超过20天。"),
+              R.Node("b", "P1", "heading", "标段乙"), R.Node("b", "P2", "paragraph", "★ 交货期不得超过20天。")]
+    assert len(R.rule_hits(scoped)) == 2
