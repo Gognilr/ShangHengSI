@@ -525,15 +525,17 @@ def sync_added_requirements(db, task):
         _add(db, task.id, seq, hit.group, hit.text, hit.locs,
              default_method(hit.group, hit.text, task.policy), "marked")
         seq += 1
-    # 被移除的旧来源仍显式标为材料变化，交用户决定是否重新抽取，而非在这里删除人工行。
-    state["extracted_from"] = sorted(set(before) | added)
+    # 仅在新增招标文件确实产出新条款或新来源时合并 extracted_from；
+    # 若新增补遗无显式 ★/否决标记（如纯文字修订既有条款），保留 tender_changed 提醒用户核对，不静默吞掉。
     if additions or inserts:
+        state["extracted_from"] = sorted(set(before) | added)
         project.requirements_version += 1
         state["confirmed"] = False
         if project.stage == "ready":
             project.stage = "preparing"  # 新条款不能借用上次清单的确认
-    save_state(project, state)
-    return bool(additions or inserts)
+        save_state(project, state)
+        return True
+    return False
 
 
 def _covered(marker, rows):

@@ -4,7 +4,7 @@ import { bidGroupLabel, type BidCell, type BidCheck, type BidFinding, type BidPr
 import BidEvidence from './BidEvidence.vue'
 import { amount, scale, useWidth } from './charts/chart'
 import { bidderCoverageGap } from './bidCoverage'
-import { distinctRates, fileQuote, lowSide, moneyText, quoteCents, type TaxMode } from './pricingBasis'
+import { distinctRates, fileQuote, isLotConflict, lowSide, moneyText, quoteCents, type TaxMode } from './pricingBasis'
 import { bidResultsKey } from './results'
 
 const props = defineProps<{ project: BidProject; bidder: string }>()
@@ -23,8 +23,10 @@ const taxMode = ref<TaxMode>('gross')
 const lotId = ref('')
 const lots = computed(() => pricing.value?.lots ?? [])
 const selectedLot = computed(() => lots.value.find(l => l.id === lotId.value))
-const mixedRates = computed(() => !selectedLot.value && !!pricing.value && (!pricing.value.quote_mode || pricing.value.quote_mode === 'fixed') && distinctRates(Object.values(pricing.value.bidders)).length > 1)
-const basisAvailable = computed(() => !selectedLot.value && !!pricing.value && (!pricing.value.quote_mode || pricing.value.quote_mode === 'fixed') && Object.values(pricing.value.bidders).some(p => quoteCents(p, 'gross') !== null || quoteCents(p, 'net') !== null))
+const lotConflict = computed(() => Object.values(pricing.value?.bidders ?? {}).some(p => isLotConflict(p)))
+const scopeBlocked = computed(() => Object.values(pricing.value?.bidders ?? {}).some(p => !!p.not_compared))
+const mixedRates = computed(() => !selectedLot.value && !scopeBlocked.value && !!pricing.value && (!pricing.value.quote_mode || pricing.value.quote_mode === 'fixed') && distinctRates(Object.values(pricing.value.bidders)).length > 1)
+const basisAvailable = computed(() => !selectedLot.value && !lotConflict.value && !!pricing.value && (!pricing.value.quote_mode || pricing.value.quote_mode === 'fixed') && Object.values(pricing.value.bidders).some(p => quoteCents(p, 'gross') !== null || quoteCents(p, 'net') !== null))
 const useTaxBasis = ref(false)
 const basisActive = computed(() => basisAvailable.value && (mixedRates.value || useTaxBasis.value))
 function switchBasis(mode: TaxMode) { taxMode.value = mode; useTaxBasis.value = true }
@@ -87,6 +89,7 @@ function state(id: string, c?: BidCell) {
 const history = computed(() => bidders.value.flatMap(b => price(b.id)?.opening ? [{ b, entry: price(b.id)!.opening! }] : []))
 const mixed = computed(() => Object.values(pricing.value?.bidders ?? {}).some(p => p.manual_total))
 const converted = computed(() => {
+  if (lotConflict.value) return []
   const amounts = Object.entries(pricing.value?.bidders ?? {}).flatMap(([id, p]) => { const cents = quoteCents(p, taxMode.value); return p.currency && cents !== null ? [{ id, currency: p.currency, cents }] : [] })
   return new Set(amounts.map(a => a.currency)).size === 1 ? amounts : []
 })

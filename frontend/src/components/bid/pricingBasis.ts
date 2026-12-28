@@ -14,9 +14,12 @@ function rate(raw?: string) {
   const n=BigInt(m[1]!)*10000n+BigInt((m[2]??'').padEnd(4,'0'))
   return n<=1000000n ? n : null
 }
+export function isLotConflict(row?: Row) {
+  return !!row?.not_compared?.includes('标段不同')
+}
 export function fileQuote(row?: Row) { return row?.manual_total ? row.file_total : row?.total }
 export function quoteCents(row: Row | undefined, mode: TaxMode) {
-  if (!row || row.manual_total || row.totals_found.length>1) return null
+  if (!row || row.manual_total || row.totals_found.length>1 || isLotConflict(row)) return null
   const total=cents(fileQuote(row))
   if (total===null) return null
   // 识别间接分项不等于已定位报价总价，只采用与已识别总额和口径相符的真实价税对。
@@ -43,8 +46,8 @@ export function moneyText(value: bigint | null) {
 }
 export function lowSide(rows: Record<string, Row>, id:string, mode:TaxMode) {
   const mine=rows[id], amount=quoteCents(mine,mode)
-  if (!mine?.currency || amount===null) return null
-  const same=Object.entries(rows).filter(([key,p])=>key!==id && p.currency===mine.currency)
+  if (!mine?.currency || mine.not_compared || amount===null) return null
+  const same=Object.entries(rows).filter(([key,p])=>key!==id && !p.not_compared && p.currency===mine.currency)
   const rest=same.map(([,p])=>quoteCents(p,mode))
   if (rest.length<2 || rest.some(n=>n===null)) return null
   const sum=rest.reduce<bigint>((s,x)=>s+(x??0n),0n)

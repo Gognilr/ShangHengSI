@@ -244,12 +244,14 @@ def test_snippets_redacted_confirmed_and_judged(owner, db_sessionmaker, llm, mon
         calls = db.scalars(select(LlmCall.purpose).where(LlmCall.task_id == uuid.UUID(base.rsplit("/", 1)[-1]))).all()
         assert calls.count("bid") == 3
     # A-03：实际请求与外发记录都查，使用独立的 golden 标注和完整复检上下文。
+    from app.llm.gateway import read_call_request_text
     from app.redaction.recheck import recheck, recheck_context
     with db_sessionmaker() as db:
         tid = uuid.UUID(base.rsplit("/", 1)[-1])
         ctx = recheck_context(db, tid)
         records = db.scalars(select(LlmCall).where(LlmCall.task_id == tid)).all()
-        for text in [*sent, *(r.request_text for r in records)]:
+        assert records and all(r.request_text is None for r in records)
+        for text in [*sent, *(read_call_request_text(r) for r in records)]:
             assert text and not any(value in text for value in GOLDEN["must_not_send"])
             assert recheck(text, real_values=ctx.real_values, terms=ctx.terms,
                            placeholders=ctx.placeholders, kept=ctx.kept) == []

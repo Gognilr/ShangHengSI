@@ -154,7 +154,10 @@ def test_model_supplement_redacts_and_validates_quotes(owner, db_sessionmaker, l
         call = db.scalars(select(LlmCall).where(LlmCall.task_id == uuid.UUID(base.rsplit("/", 1)[-1]))).one()
         assert call.purpose == "bid"
         assert sent[0] in c.get(base + "/sent").json()[0]["text"]
+        from datetime import datetime, timezone
         call.request_text = None  # 外发正文保留期已到
+        call.request_text_enc = None
+        call.body_cleared_at = datetime.now(timezone.utc)
         db.commit()
     closed = c.post(base + "/assist/cancel", headers=h).json()
     assert closed["extract_state"] is None and closed["sent_count"] == 1
