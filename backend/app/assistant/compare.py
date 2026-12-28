@@ -92,7 +92,7 @@ def capture(db, task, files, messages):
                 unit = red.get(cells[cols["unit"][0]].loc, "") if len(cols["unit"]) == 1 and cols["unit"][0] in cells else ""
                 quantity = table.node(r, "qty")
                 evidence[file.seq].append({"aliases": aliases, "unit": unit, "qty": red.get(quantity.loc, "") if quantity else "",
-                    "source": item.node.loc, "basis": basis_ids.setdefault(item.key, len(basis_ids) + 1),
+                    "source": item.node.loc, "amount_source": table.node(r, table.amount).loc if table.node(r, table.amount) else None, "basis": basis_ids.setdefault(item.key, len(basis_ids) + 1),
                     "currency": currency, "reason": ("报价表缺列，待核原件" if not table.recognized else item.reason or
                                ("金额列币种或倍率待核" if amount_currency is None else "") or
                                ("分项名称待核" if not aliases else "") or
@@ -184,7 +184,7 @@ def normalize(payload, mapping: dict[str, str], file_seqs: list[int], *, evidenc
             if loc:
                 used[seq, loc] += 1
             quotes.append({"file": seq, "qty": entry.get("qty", ""), "unit_price": values.get("unit_price"),
-                           "amount": values.get("amount"), "source": loc, "basis": entry.get("basis"),
+                           "amount": values.get("amount"), "source": loc, "amount_source": entry.get("amount_source"), "basis": entry.get("basis"),
                            "currency": entry.get("currency"), "verified": bool(loc and len(values) == 2)})
         rows.append({"item": text(row.get("item")), "unit": text(row.get("unit")), "quotes": quotes})
     for row in rows:
@@ -206,7 +206,7 @@ def normalize(payload, mapping: dict[str, str], file_seqs: list[int], *, evidenc
             labels.add(label)
             rows.append({"item": label, "unit": entry["unit"],
                          "quotes": [{"file": seq, "qty": entry.get("qty", ""), "unit_price": None,
-                                     "amount": None, "source": entry["source"], "basis": entry.get("basis"),
+                                     "amount": None, "source": entry["source"], "amount_source": entry.get("amount_source"), "basis": entry.get("basis"),
                                      "currency": entry.get("currency"), "verified": False}]})
     # 模型的公司名和结论不能替代文件身份；显示文件编号。
     for supplier in suppliers:
@@ -238,7 +238,7 @@ def calculate(data: dict, mapping: dict[str, str]) -> dict:
             price, currency = _money(source["unit_price"], mapping, fallback) if proven else (None, None)
             amount, amount_currency = _money(source["amount"], mapping, fallback) if proven else (None, None)
             valid = price is not None and amount is not None and currency is not None and currency == amount_currency == fallback
-            quote = {"file": seq, "source": source.get("source"), "qty": restore(source["qty"], mapping), "unit_price": price if valid else None, "amount": amount if valid else None,
+            quote = {"file": seq, "source": source.get("source"), "amount_source": source.get("amount_source"), "qty": restore(source["qty"], mapping), "unit_price": price if valid else None, "amount": amount if valid else None,
                      "currency": currency, "difference_pct": None, "status": "可核对" if valid else "无法核对"}
             quotes.append(quote)
             total = totals[seq]

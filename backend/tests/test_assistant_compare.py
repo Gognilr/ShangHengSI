@@ -340,7 +340,7 @@ def test_d05_amount_only_second_table_cannot_disappear_from_comparison(conversat
     assert export.status_code == 200
     rows = list(load_workbook(io.BytesIO(export.content)).active.values)
     fee, = [row for row in rows if row[0] == "安装费"]
-    assert fee[3:6] == (None, None, None) and fee[6] == "F1-T2-R2-C3"
+    assert fee[3:6] == (None, None, None) and fee[6] == "F1-T2-R2-C3" and fee[8] == "F1-T2-R2-C3"
     total, = [row for row in rows if row[0] == "合计" and row[1] == "文件 1"]
     assert total[4] == "不完整"
 
@@ -388,7 +388,7 @@ def test_d05_amount_column_uses_its_own_currency_and_scale(conversation, db_sess
     comp = reply["compare"]
     first = comp["rows"][0]
     q = first["quotes"][0]
-    assert q["source"] == "F1-T1-R2-C7"
+    assert q["source"] == "F1-T1-R2-C7" and q["amount_source"] == "F1-T1-R2-C8"
     if valid:
         assert Decimal(q["amount"]) == 10000 and first["minimum_files"] == [1]
         assert Decimal(comp["totals"]["1"]["amount"]) == 10000
