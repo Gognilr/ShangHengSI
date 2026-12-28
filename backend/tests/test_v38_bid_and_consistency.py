@@ -506,3 +506,23 @@ def test_d04_pricing_identity_covers_non_displayed_rows_and_exact_source():
         new = identity(left, right)
         assert new["items"] == base["items"] and new["identity_digest"] != base["identity_digest"]
     assert "identity_digest" not in identity(sample(1, missing_source=True), b)
+
+
+
+def test_d04_total_currency_inherits_only_the_proven_amount_column():
+    from app.bid.compliance import BidNode
+    from app.bid.pricing import _total_currency, quote_tables
+
+    def row(r, values):
+        return [BidNode(f"F1-T1-R{r}-C{c}", v, 1, None) for c, v in enumerate(values, 1)]
+
+    nodes = (row(1, ["品名", "数量", "单价（元）", "金额（元）"]) +
+             row(2, ["虚构泵", "1", "100", "100"]) +
+             row(3, ["合计", "", "", "100"]))
+    tables = quote_tables(nodes)[0]
+    value = Decimal(100)
+    stated = BidNode("F1-P1", "投标总价：人民币100元", 1, None)
+    unknown = BidNode("F1-P2", "投标总价：100", 1, None)
+    assert _total_currency([(value, "CNY", stated), (value, None, nodes[-1])], tables) == "CNY"
+    assert _total_currency([(value, "CNY", stated), (value, None, unknown)], tables) is None
+    assert _total_currency([(value, "USD", stated), (value, None, nodes[-1])], tables) is None
