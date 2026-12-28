@@ -241,5 +241,5 @@ function open(r: HistoryItem) {
 .quick button:hover { transform: translateY(-1px); box-shadow: var(--si-shadow-1); border-color: var(--si-hair-strong); color: var(--si-ink-1); }
 .quick button.active { border-color: var(--si-brand-line); background: var(--si-blue-tint); color: var(--si-blue-ink); }
 .composer-slot { width: 100%; }
-.dock-note { margin: 8px 0 0; color: var(--si-ink-4); font: var(--si-font-caption); font-size: calc(12.5px * var(--si-fs)); text-align: center; }
+.dock-note { margin: 8px 0 0; color: var(--si-ink-2); font: var(--si-font-body); text-align: center; }
 </style>
