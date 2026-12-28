@@ -86,18 +86,36 @@ _ACTIONS = {
 }
 
 
-def _evidence_key(item, row, pair):
+_PRICING_IDENTITY_VERSION = "bid-pricing-evidence-v1"
+
+
+def _evidence_key(item, row, pair, *, result_version=None, row_index=0):
     """证据内容及定位的稳定标识，不以投标人组合或结果行号代替证据。"""
     data = pair_row(row, pair)
-    # 两侧对象按所属投标人排序，不依赖录入顺序；其他结构保持原文，不猜测等价。
-    if all(isinstance(data.get(k), dict) and data[k].get("bidder_id") for k in ("left", "right")):
-        data = dict(data)
-        data["left"], data["right"] = sorted((data["left"], data["right"]), key=lambda v: v["bidder_id"])
-    identity = [sorted(pair), item["type"], item["level"], data]
+    if item["type"] == "pricing":
+        # 双家分项规律由实际参与统计的全量业务键、原件文件/物理行和准确价格生成摘要。
+        # 展示用的小样本会截断或交换左右，绝不可用它证明跨轮证据未变。
+        digest, count = row.get("identity_digest"), row.get("identity_count")
+        if (row.get("identity_version") == _PRICING_IDENTITY_VERSION
+                and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)
+                and type(count) is int and count > 0):
+            identity = [sorted(pair), item["type"], item["level"], row.get("label"),
+                        _PRICING_IDENTITY_VERSION, count, digest]
+        else:
+            # 无全量来源的旧线索只能在本次已提交检查内保存人工处置。
+            # 重新初审即便旧 BidItem ID 被沿用，检查版本变了也须重新待核。
+            identity = [sorted(pair), item["type"], item["level"], "pricing-current-result-only",
+                        result_version, str(item["id"]), row_index, data]
+    else:
+        # 两侧对象按所属投标人排序，不依赖录入顺序；其他结构保持原文，不猜测等价。
+        if all(isinstance(data.get(k), dict) and data[k].get("bidder_id") for k in ("left", "right")):
+            data = dict(data)
+            data["left"], data["right"] = sorted((data["left"], data["right"]), key=lambda v: v["bidder_id"])
+        identity = [sorted(pair), item["type"], item["level"], data]
     return hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def _cases(items, order, shorts, dismissed, baseline, review):
+def _cases(items, order, shorts, dismissed, baseline, review, *, result_version=None):
     """只归并同一对投标人的直接事实。三家总价序列不是三条两两异常。"""
     pairs = defaultdict(list)
     previous = {}
@@ -107,7 +125,7 @@ def _cases(items, order, shorts, dismissed, baseline, review):
             for fingerprint in fingerprints:
                 previous[fingerprint] = key
     for item in items:
-        if item["kind"] != "clue" or f"item:{item['id']}" in dismissed:
+        if item["kind"] != "clue" or (item["type"] != "pricing" and f"item:{item['id']}" in dismissed):
             continue
         members = sorted(set(item["bidder_ids"]) & order.keys(), key=order.get)
         if len(members) != 2 or len(set(item["bidder_ids"])) != 2:
@@ -116,7 +134,7 @@ def _cases(items, order, shorts, dismissed, baseline, review):
         pair = tuple(members)
         for index, row in enumerate(item["rows"]):
             priority = _priority(item, pair_row(row, pair))
-            fingerprint = _evidence_key(item, row, pair)
+            fingerprint = _evidence_key(item, row, pair, result_version=result_version, row_index=index)
             pairs[pair, previous.get(fingerprint)].append({"item_id": str(item["id"]), "row": index, "type": item["type"],
                                 "fingerprint": fingerprint,
                                 "priority": priority, "article": None, "fact": _fact(item, row),
@@ -228,7 +246,8 @@ def build(view, bidders, *, local_only=False, model_state=None, dismissed=(), ba
     items = view["items"]
     price_data = view.get("pricing") or {}
     pricing = price_data.get("bidders", {})
-    cases = _cases(items, order, shorts, dismissed, baseline or {}, review or {})
+    cases = _cases(items, order, shorts, dismissed, baseline or {}, review or {},
+                   result_version=(view.get("ocr_result") or {}).get("version"))
     case_items = {e["item_id"] for case in cases for e in case["evidence"]}
     out = {"severe": [], "hint": [], "dismissed": []}
 
