@@ -637,6 +637,7 @@ def _pricing_step(db, task, bidders, nodes, files, *, quote_only=False, material
     db.execute(delete(BidCell).where(BidCell.task_id == task.id, BidCell.source == "local", BidCell.verdict != "manual"))
     tender = bid_nodes(None)
     tender_scopes = R.source_scopes([R.Node(str(n.file_id), n.loc, n.kind, n.text) for n in tender])
+    conflicting_requirements = R.conflicting_parameter_sources(requirements, tender_scopes)
     dates = certificates.opening_dates(tender)
     clauses = certificates.tender_clauses(tender, (
         (r.id, crypto.decrypt_text(r.text_enc), r.locs) for r in db.scalars(select(BidRequirement).where(
@@ -678,6 +679,9 @@ def _pricing_step(db, task, bidders, nodes, files, *, quote_only=False, material
             unresolved = (not keys or any(k not in tender_scopes for k in keys)
                           or any(l.get("scope") or tender_scopes.get(k) for l, k in zip(locs, keys))
                           or R._SCOPE.search(crypto.decrypt_text(r.text_enc)))
+            if r.id in conflicting_requirements:
+                save_cell(r, ("unclear", "不同招标文件对同一责任对象规定了不同阈值，适用关系待人工核对", []))
+                continue
             if unresolved:
                 save_cell(r, ("unclear", "招标原件、标段或补遗的适用关系待人工核对", []))
                 continue

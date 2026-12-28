@@ -105,6 +105,32 @@ def tender_term_limits(text):
                 yield key, f"{term[0]}{term[1]}"
 
 
+def threshold_subject(text, kind):
+    """仅屏蔽已经识别的阈值，其他原文全保留；不同责任对象不得合并。"""
+    text = normalize("NFKC", text)
+    spans = []
+    if kind in _TERM_LIMITS:
+        matches = list(_TERM_LIMITS[kind].finditer(text))
+        if len(matches) != 1:
+            return None
+        spans.append(matches[0].span("value"))
+    elif kind == "performance":
+        if not list(tender_performance_limits(text)):
+            return None
+        counts = list(_PERFORMANCE_COUNT.finditer(text))
+        amounts = list(_PERFORMANCE_AMOUNT.finditer(text))
+        if len(counts) != 1 or len(amounts) > 1:
+            return None
+        spans.append(counts[0].span(1))
+        if amounts:
+            spans.append((amounts[0].start(1), amounts[0].end(2)))
+    else:
+        return None
+    for start, end in sorted(spans, reverse=True):
+        text = text[:start] + "<阈值>" + text[end:]
+    return _compact(text).rstrip("。;")
+
+
 def tender_performance_limits(text):
     """只预填同一条类似业绩要求中的绝对日期和明确数值。"""
     if not _PERFORMANCE.search(text):

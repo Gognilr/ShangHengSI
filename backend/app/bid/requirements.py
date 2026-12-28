@@ -357,6 +357,31 @@ def key_params(db, task_id):
 
 # ---------------------------------------------------------------- 存取
 
+def conflicting_parameter_sources(entries, tender_scopes):
+    """同一责任对象、异文件且不同阈值：没有明确适用关系时两条均待核。"""
+    from app.bid.compliance import threshold_subject
+
+    grouped = {}
+    for row, kind, param in entries:
+        text = crypto.decrypt_text(row.text_enc)
+        locs = row.locs or []
+        keys = [(str(loc.get("file_id")), loc.get("loc")) for loc in locs]
+        if (not keys or any(key not in tender_scopes for key in keys)
+                or any(loc.get("scope") or tender_scopes.get(key) for loc, key in zip(locs, keys))
+                or _SCOPE.search(text) or not any(v is not None for v in param.values())):
+            continue
+        subject = threshold_subject(text, kind)
+        if subject is not None:
+            grouped.setdefault((kind, subject), []).append((row.id, {fid for fid, _ in keys}, param))
+    conflicts = set()
+    for rows in grouped.values():
+        for i, (rid, files, param) in enumerate(rows):
+            for other_id, other_files, other_param in rows[i + 1:]:
+                if files.isdisjoint(other_files) and param != other_param:
+                    conflicts.update((rid, other_id))
+    return conflicts
+
+
 def load_state(project) -> dict:
     """parameters_enc：报价方式、条款抽取来源、名单及名单识别来源。
     V3.4 的关键参数（values、sources）已撤下（V35-E-01），旧项目读到时只取其中的报价方式。"""
