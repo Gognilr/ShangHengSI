@@ -60,7 +60,7 @@ def capture(db, task, files, messages):
                 quantity = table.node(r, "qty")
                 evidence[file.seq].append({"aliases": aliases, "unit": unit, "qty": red.get(quantity.loc, "") if quantity else "",
                     "source": item.node.loc, "basis": basis_ids.setdefault(item.key, len(basis_ids) + 1),
-                    "currency": next(iter(item.key[5]), None), "reason": item.reason,
+                    "currency": next(iter(item.key[5]), None), "reason": item.reason or ("扫描识读待核" if any(n.ocr_conf is not None and n.ocr_conf < 0.8 for n in cells.values()) else ""),
                     "values": values})
     return evidence, tuple(material)
 
@@ -80,7 +80,11 @@ def accepted_mapping(db, task, call_id, file_ids):
         LlmCall.purpose == "assist", LlmCall.status == "sent", LlmCall.body_cleared_at.is_(None)))
     if call is None or not call.restore_enc:
         return {}
-    return snapshot_map(call.restore_enc, {})
+    from app.security.crypto import DecryptionError
+    try:
+        return snapshot_map(call.restore_enc, {})
+    except (DecryptionError, ValueError, TypeError, AttributeError):
+        return {}
 
 
 def normalize(payload, mapping: dict[str, str], file_seqs: list[int], *, evidence=None) -> dict:

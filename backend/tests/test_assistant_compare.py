@@ -280,3 +280,12 @@ def test_d05_confirmed_file_and_row_codes_at_assistant_and_export(conversation, 
     replay = next(m for m in c.get(f"{BASE}/{tid}/messages").json()["items"] if m["id"] == mid)
     first = next(r for r in replay["compare"]["rows"] if r["item"] == "K001")
     assert all(q["unit_price"] is None or Decimal(q["unit_price"]) == 12 for q in first["quotes"])
+
+
+
+def test_d05_old_comparison_without_accepted_call_not_rebuilt():
+    from app.assistant.compare import normalize, calculate
+    old = normalize(data(), MAPPING, [1, 2], evidence=evidence_for(MAPPING))
+    old.pop("provenance")
+    assert not calculate(old, MAPPING)["rows"][0]["minimum_files"]
+    assert all(q["unit_price"] is None for q in calculate(old, MAPPING)["rows"][0]["quotes"])
