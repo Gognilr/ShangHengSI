@@ -39,3 +39,24 @@ tests/test_revised_docx.py::test_preview_reasons_and_conflicts
 **E2 浏览器待核。** 三组共用 Node24 正式 build 一次；临时真实 Chromium 执行 `frontend/tests/review-result-filters-browser.cjs`（1440×900 浅色、1366×900 深色），`frontend/tests/review-session-reads-browser.cjs`（1440×900），均使用虚构接口。原两脚本不证明新增缺口：另用 E1 同份三段结果核对要求/回执的缺口与 Word 一致、基准轮可回看、唯一第二处原文定位；记录实际环境及截图。
 
 **授权与最小后续。** Q10 由合同负责人、模型管理员批准实际模型窗口、输出预留/安全余量、相关段和首次补查/跨段规则；`LlmModel.chunk_chars` 是正文字符、`max_tokens` 是输出，`extra_params` 会转交供应商，不能塞内部元数据。可先评估按模型存放在现有 `Setting.key/value` 的本地配置，未证明需要改模型表。Q11 由模型管理员、财务接口负责人确定计量维度、时区、预占有效期、取消与送达不明的批准人。无需等授权即可设计并验证“未知不自动重发”的传输分类、取锁和请求日志等防重复边界；不得先定财务结算政策。现有 `LlmCall.status` 仅 sent/blocked/error、run_id 非唯一且无分组段键；`ReviewRun` 仅 (task_id,run_no) 唯一，但有 receipt/coverage JSON；`Job` 有 locked_by/heartbeat_at/attempts/progress。应先验证复用轮次行锁和 JSON 逐组记输入摘要+成功 call_id、用有唯一主键的现有记录锁定每期/主体的额度。仅若并发与保留期实验证明不能满足再申请：`backend/app/db/models.py`、自实际 Alembic head 新建**一份**迁移、`backend/tests/test_migrations.py` 的新装/存量升级/恢复验证。未改模型管理权限、其他卡实现或旧迁移。未签发、合并、推送或发布。
+
+**E3 / 00:18 UTC follow-up（仍未签）。** 独立 `parallel/c04-unknown-followup` 从三组联合 `b1202811458e50d3c52b961fece3f17b2924af18` 开始，不改受测候选。总调度转述其隔离验收 84 项中 74 过、10 失败；C03 相邻 `test_preview_reasons_and_conflicts` 的 P2 跨 Word run（主体＋动作）为 False。源代码查明旧夹具直接写 verified + quote_orig_enc，没调用引文校验；只有任务对照表、没有本轮 map_enc/file_ids，故 B05 历史恢复严格返回空映射，讨论稿标记不能还原。提交 `9d77a934` 补虚构成功轮应有的原段快照、选材和冻结映射，并改当前任务映射成另一虚构主体；保持原 True、讨论稿来源、原始主体还原及拒止断言，产品引文与锚点规则不变。新版本待实跑。合同浏览器一项下载通知、一项本地校验读取等待仍失败；原导出、save、visibility/poll 代码与 C01 前逐字相同，未据此修改断言。
+
+C04 follow-up `bcaff71d4c0c8381a66b74a1213d04eea502441b`：原普通网关测试 `http_500 → ReadTimeout → normal` 明确期望 3 个请求。现原序列首个 500、单独 ReadTimeout、SSE 已有片段后超时/断流/无终帧均为一次尝试，写现有 `error/DELIVERY_UNKNOWN`，无错误请求/返回正文，不凭空计入 sent 或费用；保持既有复检与准入。只有明确前连接/连接池失败（NOT_SENT）或完整 425/429 拒收响应保留 10/30 秒有限重试；408/409/5xx、写/读失败及外层无效响应不能证明未处理。已完整返回内容后结构校验纠错属于另一请求，保留。未知行只按原周期/主体/审核轮口径暂保额度，不改实际成功、token 或费用统计；不是原子预占、跨期核销或已完成分组恢复。独立助手 SSE 原本单次发送，结算仍未改变；无迁移、未签 Q11。D05 比价特定构造/接口不动。改前为旧断言与静态对照，尚无新旧同环境实测。云端 `git diff --check b1202811..bcaff71d` 及 AST 6 文件 EXIT 0，锁定 Docker 模拟节点启动 EXIT 127（无 docker），未执行 pytest。合并后仅以下受影响节点（父组统一去重；参数分支保留）：
+```text
+tests/test_gateway.py::test_retries_then_success
+tests/test_gateway.py::test_retries_exhausted
+tests/test_gateway.py::test_unknown_delivery_stops_before_automatic_retry_and_holds_quota
+tests/test_gateway.py::test_local_only_uses_latest_policy_before_send
+tests/test_gateway.py::test_retry_false_sends_once
+tests/test_gateway.py::test_bad_response_shape
+tests/test_gateway_stream.py::test_review_stream_uncertain_terminal_does_not_repeat
+tests/test_gateway_stream.py::test_review_streams_through_call_model
+tests/test_review_job.py::test_http_500_stops_without_retry
+tests/test_review_job.py::test_chunk_failure_gives_partial
+tests/test_review_job.py::test_all_chunks_fail
+tests/test_review_validate.py::test_review_once_retries_once_on_bad_output
+tests/test_runs_api.py::test_flow_receipt_timeout_and_history
+tests/test_revised_docx.py::test_preview_reasons_and_conflicts
+tests/test_revised_docx.py::test_generate_single_cross_run_same_para_table_and_dual_state
+```
