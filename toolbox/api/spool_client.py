@@ -1,0 +1,285 @@
+"""与断网 PDF 容器交互的内存盘客户端与口令 Unix Socket 代理。
+
+设计约束：
+- 非敏感文件与白名单参数经共享内存盘 /spool 交换，先写 .tmp 再原子改名。
+- 口令绝不写入任何文件或日志，仅保存在本进程内存，通过 /spool/ipc/secret.sock
+  由断网 PDF 适配器凭一次性 nonce 取走即焚。
+"""
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import secrets
+import shutil
+import socket
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Protocol
+
+
+@dataclass(frozen=True)
+class ExecutionResult:
+    """PDF 适配器返回的标准执行结果。"""
+
+    ok: bool
+    output_path: Path | None = None
+    output_mime: str = ""
+    output_extension: str = ""
+    output_bytes: int = 0
+    page_count: int | None = None
+    error_code: str = ""
+    error_message: str = ""
+
+
+class PdfExecutor(Protocol):
+    """PDF 执行器抽象，生产环境为 SpoolPdfClient，测试可注入替身。"""
+
+    def is_healthy(self) -> bool: ...
+
+    def submit(
+        self,
+        job_id: str,
+        operation: str,
+        params: dict[str, Any],
+        files: list[tuple[str, bytes]],
+        secrets_payload: dict[str, str] | None,
+    ) -> None: ...
+
+    def poll(self, job_id: str) -> ExecutionResult | None: ...
+
+    def cancel(self, job_id: str) -> None: ...
+
+
+class SecretBroker:
+    """仅存内存的一次性口令分发器，通过 Unix Domain Socket 向 PDF 适配器交付。"""
+
+    def __init__(
+        self,
+        socket_path: Path,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.socket_path = Path(socket_path)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._store: dict[str, tuple[str, dict[str, str], float]] = {}
+        self._server_sock: socket.socket | None = None
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+
+    def put(self, job_id: str, payload: dict[str, str], ttl_seconds: int = 240) -> str:
+        nonce = secrets.token_urlsafe(24)
+        expires_at = self._clock() + ttl_seconds
+        with self._lock:
+            self._store[job_id] = (nonce, dict(payload), expires_at)
+        return nonce
+
+    def pop(self, job_id: str, nonce: str) -> dict[str, str] | None:
+        now = self._clock()
+        with self._lock:
+            item = self._store.get(job_id)
+            if item is None:
+                return None
+            expected_nonce, payload, expires_at = item
+            if now > expires_at:
+                self._store.pop(job_id, None)
+                return None
+            if not hmac.compare_digest(expected_nonce, nonce):
+                return None
+            self._store.pop(job_id, None)
+            return payload
+
+    def revoke(self, job_id: str) -> None:
+        with self._lock:
+            self._store.pop(job_id, None)
+
+    def purge_expired(self) -> None:
+        now = self._clock()
+        with self._lock:
+            expired = [jid for jid, (_, _, exp) in self._store.items() if now > exp]
+            for jid in expired:
+                self._store.pop(jid, None)
+
+    def start(self) -> None:
+        """启动 Unix Domain Socket 监听线程（仅 POSIX 环境）。"""
+        if not hasattr(socket, "AF_UNIX"):
+            return
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.socket_path.exists():
+            self.socket_path.unlink(missing_ok=True)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(str(self.socket_path))
+        try:
+            os.chmod(self.socket_path, 0o660)
+        except OSError:
+            pass
+        sock.listen(8)
+        sock.settimeout(0.5)
+        self._server_sock = sock
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._serve_loop, name="toolbox-secret-broker", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._server_sock is not None:
+            try:
+                self._server_sock.close()
+            except OSError:
+                pass
+            self._server_sock = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        if self.socket_path.exists():
+            try:
+                self.socket_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        with self._lock:
+            self._store.clear()
+
+    def _serve_loop(self) -> None:
+        assert self._server_sock is not None
+        while not self._stop_event.is_set():
+            try:
+                conn, _ = self._server_sock.accept()
+            except socket.timeout:
+                self.purge_expired()
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(2.0)
+                try:
+                    raw = conn.recv(4096)
+                    req = json.loads(raw.decode("utf-8"))
+                    job_id = str(req.get("job_id", ""))
+                    nonce = str(req.get("nonce", ""))
+                    payload = self.pop(job_id, nonce)
+                    if payload is None:
+                        resp = {"ok": False}
+                    else:
+                        resp = {"ok": True, "secrets": payload}
+                    conn.sendall(json.dumps(resp).encode("utf-8"))
+                except Exception:
+                    try:
+                        conn.sendall(b'{"ok":false}')
+                    except OSError:
+                        pass
+
+
+class SpoolPdfClient:
+    """基于共享内存盘 /spool 与断网 PDF 容器异步交换任务。"""
+
+    ALIVE_FILENAME = "pdf-adapter.alive"
+    ALIVE_MAX_AGE = 30.0
+
+    def __init__(
+        self,
+        spool_dir: Path,
+        secret_broker: SecretBroker,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.spool_dir = Path(spool_dir)
+        self.secret_broker = secret_broker
+        self._clock = clock
+
+    def is_healthy(self) -> bool:
+        alive = self.spool_dir / self.ALIVE_FILENAME
+        try:
+            age = self._clock() - alive.stat().st_mtime
+        except OSError:
+            return False
+        return age <= self.ALIVE_MAX_AGE
+
+    def submit(
+        self,
+        job_id: str,
+        operation: str,
+        params: dict[str, Any],
+        files: list[tuple[str, bytes]],
+        secrets_payload: dict[str, str] | None,
+    ) -> None:
+        tmp_dir = self.spool_dir / "in" / f"{job_id}.tmp"
+        final_dir = self.spool_dir / "in" / job_id
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        manifest_files: list[dict[str, Any]] = []
+        for idx, (ext, content) in enumerate(files):
+            safe_ext = "".join(ch for ch in ext.lower() if ch.isalnum() or ch == ".")
+            if not safe_ext.startswith("."):
+                safe_ext = f".{safe_ext}" if safe_ext else ".bin"
+            # 落入内存盘只使用序号文件名，绝不写入用户原始文件名
+            stored_name = f"input_{idx:02d}{safe_ext}"
+            (tmp_dir / stored_name).write_bytes(content)
+            manifest_files.append({"filename": stored_name, "bytes": len(content)})
+
+        secret_nonce: str | None = None
+        if secrets_payload:
+            secret_nonce = self.secret_broker.put(job_id, secrets_payload)
+
+        manifest = {
+            "job_id": job_id,
+            "operation": operation,
+            "params": params,
+            "files": manifest_files,
+            "has_secret": bool(secret_nonce),
+            "secret_nonce": secret_nonce,
+        }
+        (tmp_dir / "job.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+        # 原子改名交接，适配器只消费不带 .tmp 后缀的目录
+        tmp_dir.rename(final_dir)
+
+    def poll(self, job_id: str) -> ExecutionResult | None:
+        meta_path = self.spool_dir / "ready" / job_id / "result.json"
+        if not meta_path.is_file():
+            return None
+        try:
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+        if data.get("ok"):
+            out_name = str(data.get("output_filename", ""))
+            # 防路径穿越，仅允许当前目录内的普通文件名
+            if not out_name or "/" in out_name or "\\" in out_name or out_name in (".", ".."):
+                return ExecutionResult(
+                    ok=False,
+                    error_code="processing_failed",
+                    error_message="处理结果异常，请重试。",
+                )
+            out_path = self.spool_dir / "ready" / job_id / out_name
+            if not out_path.is_file():
+                return ExecutionResult(
+                    ok=False,
+                    error_code="processing_failed",
+                    error_message="处理结果不可用，请重新提交。",
+                )
+            return ExecutionResult(
+                ok=True,
+                output_path=out_path,
+                output_mime=str(data.get("output_mime", "application/octet-stream")),
+                output_extension=str(data.get("output_extension", ".bin")),
+                output_bytes=int(data.get("output_bytes", out_path.stat().st_size)),
+                page_count=data.get("page_count"),
+            )
+
+        return ExecutionResult(
+            ok=False,
+            error_code=str(data.get("error_code", "processing_failed")),
+            error_message=str(data.get("error_message", "PDF 处理失败，请检查文件后重试。")),
+        )
+
+    def cancel(self, job_id: str) -> None:
+        self.secret_broker.revoke(job_id)
+        cancel_marker = self.spool_dir / "in" / f"{job_id}.cancel"
+        try:
+            cancel_marker.parent.mkdir(parents=True, exist_ok=True)
+            cancel_marker.write_text("cancel", encoding="utf-8")
+        except OSError:
+            pass

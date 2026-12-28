@@ -1,0 +1,41 @@
+{
+	auto_https disable_redirects
+	admin off
+}
+
+# 匿名工具箱仅发布内网 HTTPS，不接受主站登录凭据，不暴露任何主站路由或 Stirling-PDF 上游界面。
+https://{$TOOLBOX_SITE_ADDRESS:toolbox.local} {
+	tls {$TOOLBOX_TLS_CERT:/etc/caddy/certs/site.crt} {$TOOLBOX_TLS_KEY:/etc/caddy/certs/site.key}
+
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		X-Frame-Options DENY
+		# 仅放行同源静态资源、Worker、WASM、Blob（供 PDF.js、CAD 与本机发票排版使用），禁止外联
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+	}
+
+	# 仅转发同源匿名工具箱 API，禁止反向代理缓冲落盘
+	handle /api/toolbox/v1/* {
+		request_body {
+			max_size 105MB
+		}
+		reverse_proxy api:8000 {
+			flush_interval -1
+			header_up -Authorization
+		}
+	}
+
+	# 明确阻断主站或其他未知 API 路径，避免落入 SPA
+	handle /api/* {
+		respond "接口不存在" 404
+	}
+
+	# 静态根目录固定指向 SI-01B 产出的 toolbox/web/dist/
+	handle {
+		root * /srv/toolbox-web
+		encode zstd gzip
+		try_files {path} /index.html
+		file_server
+	}
+}

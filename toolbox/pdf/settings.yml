@@ -1,0 +1,52 @@
+# Stirling-PDF v0.46.2 断网离线最小配置
+# 彻底停用 AI、登录、计量、遥测、更新、远程 URL 导入及 MetricsFilter / MetricsAggregatorService。
+security:
+  enableLogin: false
+  csrfDisabled: true
+  initialLogin:
+    username: ""
+    password: ""
+
+system:
+  defaultLocale: zh-CN
+  googlevisibility: false
+  enableAnalytics: false
+  enableAlphaFunctionality: false
+  showUpdate: false
+  showUpdateOnlyAdmin: true
+  customHTMLFiles: false
+  fileUploadLimit: 100MB
+
+metrics:
+  enabled: false
+
+endpoints:
+  # 仅保留任务书白名单所需的 12 项 PDF REST，停用 OCR、Office 转换、URL 导入、AI、登录和全部非白名单端点组
+  toRemove:
+    - url-to-pdf
+    - html-to-pdf
+    - markdown-to-pdf
+    - ocr-pdf
+    - file-to-pdf
+    - pdf-to-word
+    - pdf-to-presentation
+    - pdf-to-text
+    - pdf-to-html
+    - pdf-to-xml
+    - pdf-to-markdown
+    - pdf-to-csv
+    - pdf-to-pdfa
+    - auto-redact
+    - auto-rename
+    - sign
+    - cert-sign
+    - remove-cert-sign
+    - pipeline
+  groupsToRemove:
+    - LibreOffice
+    - OCR
+    - CLI
+
+ui:
+  appName: "ShangHeng-SI-PDF-Sidecar"
+  homeDescription: "Internal loopback PDF worker only"

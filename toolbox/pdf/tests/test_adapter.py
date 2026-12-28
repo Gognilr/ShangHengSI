@@ -1,0 +1,110 @@
+"""断网 PDF 适配器单元测试：白名单、回环限制、超输出中止与取消不落盘。"""
+from __future__ import annotations
+
+import http.server
+import json
+import socketserver
+import threading
+from pathlib import Path
+
+import pytest
+
+from toolbox.pdf import adapter
+
+
+def test_loopback_and_whitelist_guards(tmp_path: Path):
+    with pytest.raises(ValueError):
+        adapter._assert_loopback("http://192.168.1.10:8080")
+    with pytest.raises(ValueError):
+        adapter._assert_loopback("https://127.0.0.1:8080")
+    assert adapter._assert_loopback("http://127.0.0.1:8080") == ("127.0.0.1", 8080)
+
+    sample = tmp_path / "input_00.pdf"
+    sample.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    with pytest.raises(ValueError, match="unsupported_operation"):
+        adapter.build_stirling_request("url_to_pdf", {"url": "http://example.com"}, [sample])
+
+
+def test_output_limit_and_cancel_marker(tmp_path: Path):
+    class BigHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            body = b"%PDF-1.4\n" + b"A" * 4096
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = socketserver.TCPServer(("127.0.0.1", 0), BigHandler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        spool = tmp_path / "spool"
+        for sub in ("in", "work", "ready", "ipc"):
+            (spool / sub).mkdir(parents=True, exist_ok=True)
+
+        # 1. 输出超过上限立即中止并报错
+        jid = "a" * 32
+        in_dir = spool / "in" / jid
+        in_dir.mkdir()
+        (in_dir / "input_00.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+        (in_dir / "job.json").write_text(
+            json.dumps(
+                {
+                    "job_id": jid,
+                    "operation": "compress",
+                    "params": {"optimize_level": 2},
+                    "files": [{"filename": "input_00.pdf", "bytes": 15}],
+                    "has_secret": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        adapter.process_job_dir(
+            spool,
+            jid,
+            base_url=f"http://127.0.0.1:{port}",
+            max_output_bytes=512,
+        )
+        res = json.loads((spool / "ready" / jid / "result.json").read_text(encoding="utf-8"))
+        assert res["ok"] is False
+        assert res["error_code"] == "output_size_exceeded"
+        assert not (spool / "work" / jid).exists()
+
+        # 2. 存在取消标记时不处理且不写入 ready
+        jid2 = "b" * 32
+        in_dir2 = spool / "in" / jid2
+        in_dir2.mkdir()
+        (in_dir2 / "input_00.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+        (in_dir2 / "job.json").write_text(json.dumps({"job_id": jid2, "operation": "compress"}), encoding="utf-8")
+        (spool / "in" / f"{jid2}.cancel").write_text("cancel", encoding="utf-8")
+        adapter.process_job_dir(spool, jid2, base_url=f"http://127.0.0.1:{port}")
+        assert not (spool / "ready" / jid2).exists()
+        assert not in_dir2.exists()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_secret_broker_unix_socket_one_time_fetch(tmp_path: Path):
+    from toolbox.api.spool_client import SecretBroker
+
+    sock_path = tmp_path / "secret.sock"
+    broker = SecretBroker(sock_path)
+    broker.start()
+    try:
+        nonce = broker.put("c" * 32, {"password": "OneTimePassword#123"})
+        # 第一次通过真实 Unix Domain Socket 取出成功
+        got = adapter.fetch_job_secrets(sock_path, "c" * 32, nonce)
+        assert got == {"password": "OneTimePassword#123"}
+        # 取走即焚，第二次不可再取
+        assert adapter.fetch_job_secrets(sock_path, "c" * 32, nonce) is None
+    finally:
+        broker.stop()
+

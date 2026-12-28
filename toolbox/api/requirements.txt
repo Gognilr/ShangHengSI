@@ -1,0 +1,7 @@
+# 匿名工具箱 API 运行依赖（与主站 backend 相同的小版本锁定，独立镜像）
+fastapi==0.143.1
+pillow==12.3.0
+pydantic==2.14.1
+pypdfium2==5.14.0
+python-multipart==0.0.32
+uvicorn==0.54.0

@@ -1,0 +1,120 @@
+# 商衡 SI 匿名工具箱独立部署清单（与商衡主站完全隔离，优先独立 VM）
+# 只开放内网 HTTPS 443，不连接主站数据库、文件卷、密钥、网络、OA 或远程协助。
+name: shangheng-toolbox
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+services:
+  web:
+    image: caddy:2.11.7
+    logging: *logging
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
+    environment:
+      TOOLBOX_SITE_ADDRESS: ${TOOLBOX_SITE_ADDRESS:-toolbox.local}
+      TOOLBOX_TLS_CERT: ${TOOLBOX_TLS_CERT:-/etc/caddy/certs/site.crt}
+      TOOLBOX_TLS_KEY: ${TOOLBOX_TLS_KEY:-/etc/caddy/certs/site.key}
+      TZ: Asia/Shanghai
+    ports:
+      # 仅开放内网 HTTPS，不暴露 80 端口，不暴露上游 API 或 PDF 服务端口
+      - "${TOOLBOX_BIND_IP:-127.0.0.1}:${TOOLBOX_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${TOOLBOX_CERTS_DIR:-./certs}:/etc/caddy/certs:ro
+      # 固定读取 SI-01B 输出的静态构建产物目录
+      - ${TOOLBOX_WEB_DIST:-../web/dist}:/srv/toolbox-web:ro
+    tmpfs:
+      - /data:size=16m,mode=0700
+      - /config:size=16m,mode=0700
+      - /tmp:size=16m,mode=1777
+    mem_limit: 256m
+    cpus: 0.25
+    pids_limit: 128
+    networks:
+      - toolbox_internal
+    depends_on:
+      - api
+
+  api:
+    image: shangheng-toolbox-api:${TOOLBOX_VERSION:-dev}
+    build:
+      context: ../api
+      target: runtime
+    logging: *logging
+    restart: unless-stopped
+    read_only: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      TOOLBOX_SPOOL_DIR: /spool
+      TOOLBOX_COOKIE_SECURE: ${TOOLBOX_COOKIE_SECURE:-1}
+      TMPDIR: /spool/work
+      TZ: Asia/Shanghai
+    volumes:
+      - toolbox_spool:/spool
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    mem_limit: 512m
+    cpus: 0.5
+    pids_limit: 128
+    networks:
+      - toolbox_internal
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/toolbox/v1/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  # 断网 PDF sidecar：固定 Stirling-PDF v0.46.2，无网络接口，只通过专用内存盘 /spool 交换任务
+  pdf:
+    image: shangheng-toolbox-pdf:${TOOLBOX_VERSION:-dev}
+    build:
+      context: ../pdf
+    logging: *logging
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    user: "10002:10001"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      TOOLBOX_SPOOL_DIR: /spool
+      STIRLING_BASE_URL: http://127.0.0.1:8080
+      TMPDIR: /spool/work
+      TZ: Asia/Shanghai
+    volumes:
+      - toolbox_spool:/spool
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    mem_limit: 2560m
+    cpus: 1.5
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD", "python3", "/srv/toolbox-pdf/adapter.py", "--check"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 35s
+
+networks:
+  toolbox_internal:
+    driver: bridge
+    internal: true
+
+volumes:
+  # 1 GiB 专用内存盘（运行区 704 MiB + 两个待取位各 128 MiB + 清理预留 64 MiB）
+  # 不落普通磁盘、不进备份、重启自动清空
+  toolbox_spool:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=1g,uid=10001,gid=10001,mode=0770

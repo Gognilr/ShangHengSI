@@ -1,0 +1,3 @@
+# 离线打包的 Stirling-PDF v0.46.2 JAR 不进入 Git 仓库
+*.jar
+!.gitignore
