@@ -255,7 +255,9 @@ def test_d05_confirmed_file_and_row_codes_at_assistant_and_export(conversation, 
     reply = next(m for m in c.get(f"{BASE}/{tid}/messages").json()["items"] if m["id"] == mid)
     assert reply["status"] == "done"
     by = {r["item"]: r for r in reply["compare"]["rows"]}
-    assert len(by) == 302
+    assert len(by) == 303  # K009 的乙家计量单位不同，未被模型归属的物理行另列
+    gap, = [r for r in by.values() if r["item"].startswith("K009（未核对原件行：")]
+    assert gap["minimum_files"] == [] and gap["quotes"][0]["source"] == places[2, "K009"]
     for key in ("K001", "K002"):
         assert sorted(by[key]["minimum_files"]) == [1, 2]
         assert all(Decimal(q["unit_price"]) == 12 and Decimal(q["amount"]) == 24 for q in by[key]["quotes"])
@@ -289,3 +291,110 @@ def test_d05_old_comparison_without_accepted_call_not_rebuilt():
     old.pop("provenance")
     assert not calculate(old, MAPPING)["rows"][0]["minimum_files"]
     assert all(q["unit_price"] is None for q in calculate(old, MAPPING)["rows"][0]["quotes"])
+
+@pytest.mark.parametrize("has_qty", [True, False])
+def test_d05_amount_only_second_table_cannot_disappear_from_comparison(conversation, db_sessionmaker, monkeypatch, has_qty):
+    """固定2家：甲泵100另有安装费30；乙泵120。模型漏掉甲的整张只有合价的明细表。"""
+    import io
+    from openpyxl import load_workbook
+
+    c, h, tid, _ = conversation
+    request = compare_input(db_sessionmaker, tid)
+    mapping = {**MAPPING, "[[PRICE_1]]": "USD 100.00", "[[AMT_1]]": "USD 100.00",
+               "[[PRICE_2]]": "USD 120.00", "[[AMT_2]]": "USD 120.00", "[[AMT_3]]": "USD 30.00"}
+    with db_sessionmaker() as db:
+        files = list(db.scalars(select(TaskFile).where(TaskFile.task_id == uuid.UUID(tid)).order_by(TaskFile.seq)))
+        for f in files:
+            db.query(DocNode).filter(DocNode.file_id == f.id).delete()
+            tables = [[["编码", "品名", "规格", "单位", "标段", "数量", "含税单价(USD)", "合价"],
+                       ["P01", "虚构泵", "X1", "件", "一标段", "1", f"[[PRICE_{f.seq}]]", f"[[AMT_{f.seq}]]"]]]
+            if f.seq == 1:
+                tables.append([["品名", "数量", "金额(USD)"], ["安装费", "1", "[[AMT_3]]"]] if has_qty
+                              else [["品名", "金额(USD)"], ["安装费", "[[AMT_3]]"]])
+            for t, lines in enumerate(tables, 1):
+                for r, values in enumerate(lines, 1):
+                    for col, value in enumerate(values, 1):
+                        db.add(DocNode(task_id=uuid.UUID(tid), file_id=f.id, loc=f"F{f.seq}-T{t}-R{r}-C{col}",
+                                       ord=t*100+r*10+col, kind="table_cell", part="body",
+                                       text_enc=crypto.encrypt_text(mapping.get(value, value)), redacted_text=value))
+        engine.write_full_map(db, uuid.UUID(tid), mapping)
+        db.commit()
+    answer = data()
+    answer["rows"] = [{"item": "虚构泵", "unit": "件", "quotes": [
+        {"file": seq, "qty": "1", "unit_price": f"[[PRICE_{seq}]]", "amount": f"[[AMT_{seq}]]"} for seq in (1, 2)
+    ]}]
+    monkeypatch.setattr(gateway, "TRANSPORT", httpx.MockTransport(lambda req: httpx.Response(
+        200, json={"choices": [{"message": {"content": json.dumps(answer, ensure_ascii=False)}}],
+                   "usage": {"prompt_tokens": 12, "completion_tokens": 8}})))
+    created = c.post(f"{BASE}/{tid}/messages", headers=h, json=request)
+    assert created.status_code == 201, created.text
+    mid = created.json()["assistant"]["id"]
+    run(db_sessionmaker, tid)
+    reply = next(m for m in c.get(f"{BASE}/{tid}/messages").json()["items"] if m["id"] == mid)
+    assert reply["status"] == "done"
+    comparison = reply["compare"]
+    pump, omitted = comparison["rows"]
+    assert pump["item"] == "虚构泵" and pump["minimum_files"] == [1]  # 仅泵本身可比较；不等于整份报价较低
+    assert omitted["item"] == "安装费" and omitted["minimum_files"] == []
+    source = "F1-T2-R2-C3" if has_qty else "F1-T2-R2-C2"
+    assert omitted["quotes"][0]["source"] == source and omitted["quotes"][0]["amount"] is None
+    assert comparison["totals"]["1"]["status"] == "不完整" and comparison["totals"]["1"]["amount"] is None
+    export = c.get(f"{BASE}/{tid}/messages/{mid}/export?format=xlsx")
+    assert export.status_code == 200
+    rows = list(load_workbook(io.BytesIO(export.content)).active.values)
+    fee, = [row for row in rows if row[0] == "安装费"]
+    assert fee[3:6] == (None, None, None) and fee[6] == source and fee[8] == source
+    total, = [row for row in rows if row[0] == "合计" and row[1] == "文件 1"]
+    assert total[4] == "不完整"
+
+
+
+@pytest.mark.parametrize("amount_header, amount_value, valid", [
+    ("金额（万元）", "1", False),
+    ("金额（元）", "10000", True),
+    ("金额（USD）", "10000", False),
+    ("金额", "10000", False),
+])
+def test_d05_amount_column_uses_its_own_currency_and_scale(conversation, db_sessionmaker, monkeypatch,
+                                                         amount_header, amount_value, valid):
+    c, h, tid, _ = conversation
+    request = compare_input(db_sessionmaker, tid)
+    values = {"[[PRICE_1]]": "10000", "[[PRICE_2]]": "12000",
+              "[[AMT_1]]": amount_value, "[[AMT_2]]": "12000"}
+    with db_sessionmaker() as db:
+        files = list(db.scalars(select(TaskFile).where(TaskFile.task_id == uuid.UUID(tid)).order_by(TaskFile.seq)))
+        for f in files:
+            db.query(DocNode).filter(DocNode.file_id == f.id).delete()
+            labels = ["编码", "品名", "规格", "单位", "标段", "数量", "含税单价（元）",
+                      amount_header if f.seq == 1 else "金额（元）"]
+            content = ["P01", "虚构泵", "X1", "件", "一标段", "1", f"[[PRICE_{f.seq}]]", f"[[AMT_{f.seq}]]"]
+            for r, line in enumerate([labels, content], 1):
+                for col, raw in enumerate(line, 1):
+                    db.add(DocNode(task_id=uuid.UUID(tid), file_id=f.id, loc=f"F{f.seq}-T1-R{r}-C{col}",
+                                   ord=r*10+col, kind="table_cell", part="body",
+                                   text_enc=crypto.encrypt_text(values.get(raw, raw)), redacted_text=raw))
+        engine.write_full_map(db, uuid.UUID(tid), values)
+        db.commit()
+    answer = data(currency="CNY")
+    answer["rows"] = [{"item": "虚构泵", "unit": "件", "quotes": [
+        {"file": seq, "qty": "1", "unit_price": f"[[PRICE_{seq}]]", "amount": f"[[AMT_{seq}]]"} for seq in (1, 2)
+    ]}]
+    monkeypatch.setattr(gateway, "TRANSPORT", httpx.MockTransport(lambda req: httpx.Response(
+        200, json={"choices": [{"message": {"content": json.dumps(answer, ensure_ascii=False)}}],
+                   "usage": {"prompt_tokens": 12, "completion_tokens": 8}})))
+    created = c.post(f"{BASE}/{tid}/messages", headers=h, json=request)
+    assert created.status_code == 201
+    mid = created.json()["assistant"]["id"]
+    run(db_sessionmaker, tid)
+    reply = next(m for m in c.get(f"{BASE}/{tid}/messages").json()["items"] if m["id"] == mid)
+    assert reply["status"] == "done"
+    comp = reply["compare"]
+    first = comp["rows"][0]
+    q = first["quotes"][0]
+    assert q["source"] == "F1-T1-R2-C7" and q["amount_source"] == "F1-T1-R2-C8"
+    if valid:
+        assert Decimal(q["amount"]) == 10000 and first["minimum_files"] == [1]
+        assert Decimal(comp["totals"]["1"]["amount"]) == 10000
+    else:
+        assert q["amount"] is None and first["minimum_files"] == []
+        assert comp["totals"]["1"]["amount"] is None and comp["totals"]["1"]["status"] == "不完整"

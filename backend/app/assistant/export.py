@@ -173,7 +173,7 @@ def _translation_doc(db, task, row, view, doc, variant):
 def _comparison_rows(comparison):
     suppliers = comparison['suppliers']
     # 每项每家一行，便于数值格式保留与用户筛选。
-    headers = ['项目', '供应方', '币种', '单价', '金额', '差额百分比', '来源位置', '核对状态']
+    headers = ['项目', '供应方', '币种', '单价', '金额', '差额百分比', '来源位置', '核对状态', '金额来源位置']
     rows = []
     names = {item['file']: item['name'] for item in suppliers}
     for item in comparison['rows']:
@@ -182,10 +182,10 @@ def _comparison_rows(comparison):
                          Decimal(quote['unit_price']) if quote.get('unit_price') is not None else None,
                          Decimal(quote['amount']) if quote.get('amount') is not None else None,
                          Decimal(quote['difference_pct']) / 100 if quote.get('difference_pct') is not None else None,
-                         quote.get('source') or '来源未核实', item['status']])
+                         quote.get('source') or '来源未核实', item['status'], quote.get('amount_source') or '来源未核实'])
     for key, total in comparison['totals'].items():
         rows.append(['合计', names.get(int(key), ''), total.get('currency', ''), None,
-                     Decimal(total['amount']) if total.get('amount') is not None else total.get('status', '不完整'), None, '', total.get('status', '不完整')])
+                     Decimal(total['amount']) if total.get('amount') is not None else total.get('status', '不完整'), None, '', total.get('status', '不完整'), ''])
     return headers, rows
 
 

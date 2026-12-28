@@ -525,6 +525,13 @@ def quote_tables(nodes, *, grids=None):
                         (table.total_row is None or r < table.total_row) and not table._is_subtotal_row(r)
                         and any(c in cells and cells[c].text.strip() for c in cols["name"]))
             items = [_detail_item(table, r, labels, cols) for r in sorted(rows)]
+            if calculation is not table:
+                # 已有明确组成列（主机/辅机等）按原算术规则求和；保留可见值供核对，
+                # 组成价与独立单价/规格口径不同，不能加入规律统计。
+                items = [it._replace(price=parse_number(calculation.text(r, "price")),
+                                     key=(*it.key[:-1], ("组成单价之和",)),
+                                     reason=it.reason + "；组成单价之和仅供算术核对")
+                         for r, it in zip(sorted(rows), items)]
             out.append((table, info, items))
     return out, results
 
@@ -580,6 +587,27 @@ def _matrix(entries):
                          "sources": sources, "reason": "；".join(dict.fromkeys(reasons)),
                          "comparable": valid >= 2, "fixed": is_fixed})
     return rows, matched, fixed
+
+
+def _pricing_identity(pairs, a, b):
+    """供排除决定继承使用：完整命中项及两个真实来源的稳定内容摘要，绝非展示截断。"""
+    import hashlib
+    import json
+    result = {"identity_count": len(pairs)}
+    rows = []
+    for x, y in pairs:
+        sides = {}
+        for bid, item in ((a, x), (b, y)):
+            node = item.node
+            if item.price is None or not getattr(node, "file_id", None) or not getattr(node, "loc", None):
+                return result
+            sides[str(bid)] = {"file_id": str(node.file_id), "loc": node.loc,
+                               "page": getattr(node, "page", None), "value": _trim(item.price)}
+        rows.append(json.dumps({"key": x.key, "sides": sides}, ensure_ascii=False,
+                               sort_keys=True, separators=(",", ":")))
+    encoded = json.dumps(sorted(rows), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return {**result, "identity_version": "bid-pricing-evidence-v1",
+            "identity_digest": hashlib.sha256(encoded).hexdigest()}
 
 
 def _tail(value):
@@ -815,6 +843,35 @@ def _tax_totals(totals, pairs, tax_included, table_total):
     return out
 
 
+def _total_currency(totals, tables):
+    """同一明确金额列可以给本列合计裸数继承币种；独立不明金额不从别的文件/行推断。"""
+    known_by_loc = {}
+    for _, cur, n in totals:
+        if cur:
+            known_by_loc.setdefault(n.loc, set()).add(cur)
+    # 仅在总金额自身所在物理列读取表头币种，不能取表内第一处币种。
+    for table, _, _ in tables:
+        label = table.rows.get(table.header, {}).get(table.columns.get(table.amount))
+        if label is None:
+            continue
+        currencies = {_CURRENCY[m[0].upper()] for m in _CURRENCY_TOKEN.finditer(label.text) if m[0].upper() in _CURRENCY}
+        if len(currencies) != 1:
+            continue
+        for cell in (table.node(r, table.amount) for r in table.rows):
+            if cell is not None:
+                own = {_CURRENCY[m[0].upper()] for m in _CURRENCY_TOKEN.finditer(cell.text) if m[0].upper() in _CURRENCY}
+                if not own or own == currencies:
+                    known_by_loc.setdefault(cell.loc, set()).update(currencies)
+    resolved = set()
+    for _, cur, n in totals:
+        if cur is not None:
+            resolved.add(cur)
+        else:
+            options = known_by_loc.get(n.loc, set())
+            resolved.add(next(iter(options)) if len(options) == 1 else None)
+    return next(iter(resolved)) if len(resolved) == 1 else None
+
+
 def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, manual=None, *,
             mode="fixed", rate_limit=None, tax_included=None, tender_nodes=(), per_bidder_grids=None):
     """返回 (报价分析 JSON, 线索, 每家 {总价, 币种, 多个总价, 表, L 结果, 异常低价})。bidders 为按录入顺序的 id；
@@ -845,8 +902,7 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
         distinct = sorted({v if rate else rounded(v) for v, _c, _n in totals})
         separate_scopes = not rate and separate_quote_scopes(nodes, totals)
         total = distinct[0] if len(distinct) == 1 else None
-        currencies = {c for _v, c, _n in totals}
-        currency_found = next(iter(currencies)) if len(currencies) == 1 else None
+        currency_found = _total_currency(totals, tables)
         if not distinct and table_total is not None:
             currency_found = main[1].currency
         facts[b] = {"total": total if total is not None else (table_total if not distinct else None),
@@ -941,7 +997,8 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
         if found:
             level, label, numbers = found
             stat |= numbers | {"level": level, "label": label}
-            shown = [(x, y) for x, y in pairs if x.key not in fixed][:20]
+            participating = [(x, y) for x, y in pairs if x.key not in fixed]
+            shown = participating[:20]
             if place:
                 # 和展示的分项顺序一致。单独存位置，旧线索的排除键继续有效。
                 stat["pattern_places"] = {
@@ -950,7 +1007,7 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
                 }
             rows = [{"label": "分项单价", "value": f"对齐 {numbers['n']} 项（按同口径）",
                      "items": [{"name": x[1] or y[1], "left": money(_value(x)), "right": money(_value(y))}
-                               for x, y in shown]}]
+                               for x, y in shown], **_pricing_identity(participating, a, b)}]
             clues.append({"ids": (a, b), "level": level, "title": label, "rows": rows})
         if facts[a]["currency"] in (None, currency or "CNY") and facts[b]["currency"] in (None, currency or "CNY"):
             named_pairs = pairs
@@ -967,7 +1024,8 @@ def analyze(bidders, per_bidder_nodes, ceiling=None, currency=None, place=None, 
                 rows = [{"label": label, "value": f"{len(matched)} 项不同单价的小数尾数按同口径对齐后相同",
                          "items": [{"name": x[1], "left": money(x[2]), "right": money(y[2])} for x, y in matched[:12]],
                          "places": {str(a): [place(x[4]) for x, _ in matched[:5]],
-                                    str(b): [place(y[4]) for _, y in matched[:5]]} if place else {}}]
+                                    str(b): [place(y[4]) for _, y in matched[:5]]} if place else {},
+                         **_pricing_identity(matched, a, b)}]
                 clues.append({"ids": (a, b), "level": "medium", "title": label, "rows": rows})
                 if not found:
                     stat |= {"level": "medium", "label": label}

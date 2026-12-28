@@ -175,6 +175,7 @@ def test_quote_shapes_through_check_and_word(owner, db_sessionmaker):
     assert pricing["bidders"][ids[0]]["total"] == "339.00"
     assert pricing["bidders"][ids[0]]["tax_pairs"][0]["ok"]
     assert pricing["items"][0]["prices"][ids[1]] == "165.00"
+    assert pricing["items"][0]["comparable"] is False and "组成单价之和" in pricing["items"][0]["reason"]
     assert not {"multi_total", "row_calc", "sum_total"} & {i["type"] for i in result["items"]}
     issue = next(i for i in result["items"] if i["type"] == "tax_calc")
     assert issue["bidder_ids"] == [ids[2]] and issue["rows"][0]["places"]

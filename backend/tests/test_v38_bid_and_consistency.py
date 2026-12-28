@@ -410,7 +410,7 @@ def test_consistency_spanned_merged_total_and_run_table_checks_on_scanned_invoic
 
 
 def d04_quote_lines(seq, numbers):
-    lines = [["编码", "品名", "规格", "单位", "标段", "数量", "含税单价(CNY)", "合价"]]
+    lines = [["编码", "品名", "规格", "单位", "标段", "数量", "含税单价(CNY)", "合价(CNY)"]]
     for i in numbers:
         number = 12 if i in (1, 2) else 500 + i * 3 + seq
         lines.append([f"K{i:03}", "虚构设备", "X.1" if seq != 2 or i != 8 else "X1",
@@ -467,3 +467,62 @@ def test_d04_union_preserves_all_sources_without_positional_or_total_fallback():
     saved = analyze([1], amount_only)[0]
     assert saved["coverage"]["total"] == 1 and saved["items"][0]["prices"]["1"] is None
     assert saved["items"][0]["sources"]["1"] == "F1-T1-R2-C3"
+
+
+
+def test_d04_pricing_identity_covers_non_displayed_rows_and_exact_source():
+    from app.bid.compliance import BidNode
+    from app.bid.pricing import analyze
+
+    # 24 个有明确口径的分项，两家的价差一致。展示最多20行，摘要必须含第21行以后。
+    def sample(seq, *, changed=None, missing_source=False):
+        rows = d04_quote_lines(seq, range(20, 44))
+        for i, row in enumerate(rows[1:]):
+            row[6] = str(Decimal(100 + i) + seq)
+            row[7] = str(2 * Decimal(row[6]))
+            if changed and i == 20:
+                if changed == "spec":
+                    row[2] = "DN80"
+                elif changed == "unit":
+                    row[3] = "组"
+                elif changed == "amount":
+                    row[6] = str(Decimal(row[6]) + Decimal("0.000001"))
+        return [BidNode(f"F{seq}-T1-R{r}-C{c}", v, seq, None,
+                        file_id=None if missing_source else f"file-{seq}" if not (changed == "source" and r == 22) else "replacement-file")
+                for r, row in enumerate(rows, 1) for c, v in enumerate(row, 1)]
+
+    def identity(a, b, order=("a", "b")):
+        _, clues, _ = analyze(list(order), {"a": a, "b": b})
+        row = next(c["rows"][0] for c in clues if c["rows"][0]["label"] == "分项单价")
+        assert len(row["items"]) == 20 and row["identity_count"] == 24
+        return row
+
+    a, b = sample(1), sample(2)
+    base = identity(a, b)
+    assert len(base["identity_digest"]) == 64 and base["identity_version"] == "bid-pricing-evidence-v1"
+    assert identity(a, b, ("b", "a"))["identity_digest"] == base["identity_digest"]
+    for changed in ("spec", "unit", "amount", "source"):
+        left, right = sample(1, changed=changed), sample(2, changed=changed)
+        new = identity(left, right)
+        assert new["items"] == base["items"] and new["identity_digest"] != base["identity_digest"]
+    assert "identity_digest" not in identity(sample(1, missing_source=True), b)
+
+
+
+def test_d04_total_currency_inherits_only_the_proven_amount_column():
+    from app.bid.compliance import BidNode
+    from app.bid.pricing import _total_currency, quote_tables
+
+    def row(r, values):
+        return [BidNode(f"F1-T1-R{r}-C{c}", v, 1, None) for c, v in enumerate(values, 1)]
+
+    nodes = (row(1, ["品名", "数量", "单价（元）", "金额（元）"]) +
+             row(2, ["虚构泵", "1", "100", "100"]) +
+             row(3, ["合计", "", "", "100"]))
+    tables = quote_tables(nodes)[0]
+    value = Decimal(100)
+    stated = BidNode("F1-P1", "投标总价：人民币100元", 1, None)
+    unknown = BidNode("F1-P2", "投标总价：100", 1, None)
+    assert _total_currency([(value, "CNY", stated), (value, None, nodes[-1])], tables) == "CNY"
+    assert _total_currency([(value, "CNY", stated), (value, None, unknown)], tables) is None
+    assert _total_currency([(value, "USD", stated), (value, None, nodes[-1])], tables) is None
