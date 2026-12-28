@@ -475,6 +475,67 @@ def extract(db, task: Task) -> None:
         project.extract_state, project.extract_error = None, None
 
 
+def plan_added_rules(rows, hits, policy):
+    """只计划新增来源的要求：既有行不重建，编辑、禁用和参数不由新来源覆盖。"""
+    def covers(old, new):
+        return (old.get("file_id") == new.get("file_id") and old.get("loc") == new.get("loc")
+                and old.get("start", 0) <= new.get("start", 0) and old.get("end", 0) >= new.get("end", 0))
+
+    def key(group, text, locs):
+        return group, _dedupe_key(text), tuple(sorted({loc.get("scope", "") for loc in locs}))
+
+    additions, inserts = {}, []
+    for hit in hits:
+        locs = [loc for loc in hit.locs if not any(covers(old, loc) for row in rows for old in row.locs or [])]
+        if not locs:
+            continue
+        method = default_method(hit.group, hit.text, policy)
+        # 仅无歧义、未改写且未被停用的同义规则可合并新出处；旧人工参数/选择不传给新来源。
+        matches = [row for row in rows if row.enabled and row.source == "marked" and row.param_enc is None
+                   and row.method == method
+                   and key(row.group, crypto.decrypt_text(row.text_enc), row.locs or []) == key(hit.group, hit.text, locs)]
+        if len(matches) == 1:
+            match = matches[0]
+            additions.setdefault(match.id, []).extend(loc for loc in locs if loc not in additions.get(match.id, []))
+        else:
+            inserts.append(Hit(hit.group, hit.text, locs, hit.marked, hit.veto))
+    return additions, inserts
+
+
+def sync_added_requirements(db, task):
+    """增量抽取新解析的招标文件，保留已有行和编号；调用者持任务锁，不提交。"""
+    project = db.get(BidProject, task.id)
+    state = load_state(project)
+    before = state.get("extracted_from")
+    if before is None:
+        return False  # 首次仍走 extract 原入口
+    parsed = set(parsed_tender_ids(db, task.id))
+    added = parsed - set(before)
+    if not added:
+        return False
+    nodes = [n for n in tender_nodes(db, task.id) if n.file_id in added]
+    rows = list(db.scalars(select(BidRequirement).where(BidRequirement.task_id == task.id)
+                           .order_by(BidRequirement.seq)))
+    additions, inserts = plan_added_rules(rows, rule_hits(nodes), task.policy)
+    for row in rows:
+        if row.id in additions:
+            row.locs = [*(row.locs or []), *additions[row.id]]
+    seq = max((row.seq for row in rows), default=0) + 1
+    for hit in inserts:
+        _add(db, task.id, seq, hit.group, hit.text, hit.locs,
+             default_method(hit.group, hit.text, task.policy), "marked")
+        seq += 1
+    # 被移除的旧来源仍显式标为材料变化，交用户决定是否重新抽取，而非在这里删除人工行。
+    state["extracted_from"] = sorted(set(before) | added)
+    if additions or inserts:
+        project.requirements_version += 1
+        state["confirmed"] = False
+        if project.stage == "ready":
+            project.stage = "preparing"  # 新条款不能借用上次清单的确认
+    save_state(project, state)
+    return bool(additions or inserts)
+
+
 def _covered(marker, rows):
     _, node, s, e = marker
     for r in rows:
