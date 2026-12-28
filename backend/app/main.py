@@ -53,6 +53,8 @@ def build_api_router() -> APIRouter:
     from app.assistant.local_original import router as local_original_router
     router.include_router(local_original_router)
     router.include_router(assistant_router)
+    from app.assist.router import router as assist_router
+    router.include_router(assist_router)
     router.include_router(tasks_router)
     router.include_router(bid_router)
     router.include_router(invoice_router)

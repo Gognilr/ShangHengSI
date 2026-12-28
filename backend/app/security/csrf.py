@@ -6,13 +6,14 @@
 只有登录接口免校验：登录前还没有会话和令牌，依靠 Cookie 的 SameSite=Lax 防护（open_questions Q-05）。
 """
 import hmac
+import re
 
 from fastapi import Depends, Request
 from sqlalchemy.orm import Session as DbSession
 
 from app.db.session import get_db
 from app.security.errors import AppError
-from app.security.sessions import resolve_auth
+from app.security.sessions import extract_bearer_token, resolve_auth
 
 CSRF_HEADER = "X-CSRF-Token"
 UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -32,15 +33,30 @@ DEVICE_TOKEN_PATHS = frozenset({
     "/api/v1/invoice-folder/device/ledger",
     "/api/v1/invoice-folder/device/notifications/ack",
     "/api/v1/client/windows-publication",
+    "/api/v1/assist/presence",
+    "/api/v1/assist/device/confirm",
 })
+# 仅使用桌面 Bearer 设备令牌的动态路径（decision / heartbeat 绝不读取 Cookie）
+_ASSIST_DEVICE_ONLY_RE = re.compile(r"^/api/v1/assist/sessions/[0-9a-fA-F-]+/(decision|heartbeat)$")
+# 支持桌面 Bearer 设备令牌或 Cookie+CSRF 的结束路径（仅当携带 Bearer 头时豁免 Cookie CSRF）
+_ASSIST_END_RE = re.compile(r"^/api/v1/assist/sessions/[0-9a-fA-F-]+/end$")
 
 
 # 仍严格校验 CSRF，但读取会话时不顺延空闲过期（避免心跳让 8 小时空闲登出失效）
 NO_TOUCH_PATHS = frozenset({"/api/v1/auth/heartbeat"})
 
 
+def _is_device_token_exempt(request: Request) -> bool:
+    path = request.url.path
+    if path in DEVICE_TOKEN_PATHS or _ASSIST_DEVICE_ONLY_RE.match(path):
+        return True
+    if _ASSIST_END_RE.match(path) and extract_bearer_token(request) is not None:
+        return True
+    return False
+
+
 def csrf_guard(request: Request, db: DbSession = Depends(get_db)) -> None:
-    if request.method not in UNSAFE_METHODS or request.url.path in EXEMPT_PATHS or request.url.path in DEVICE_TOKEN_PATHS:
+    if request.method not in UNSAFE_METHODS or request.url.path in EXEMPT_PATHS or _is_device_token_exempt(request):
         return
     # 修改类请求必须已登录；未登录返回 401
     ctx = resolve_auth(request, db, touch=request.url.path not in NO_TOUCH_PATHS)

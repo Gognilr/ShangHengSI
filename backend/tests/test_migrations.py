@@ -627,3 +627,36 @@ def test_0087_review_evidence_upgrade_does_not_invent_historical_snapshots():
     finally:
         with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
             admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+
+def test_0088_remote_assist_upgrade_and_constraints():
+    """SI-02A：0087 升级到 0088 创建 assist_presences 与 assist_sessions 及状态约束，回退干净移除。"""
+    name = "aireview_test_" + uuid.uuid4().hex[:10]
+    with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE "{name}"')
+    url = _url_for(name)
+    cfg = _alembic(url)
+    try:
+        command.upgrade(cfg, "0087")
+        with psycopg.connect(url, autocommit=True) as db:
+            owner = _insert_user(db)
+        command.upgrade(cfg, "0088")
+        with psycopg.connect(url, autocommit=True) as db:
+            assert db.execute("SELECT to_regclass('assist_presences')").fetchone() == ("assist_presences",)
+            assert db.execute("SELECT to_regclass('assist_sessions')").fetchone() == ("assist_sessions",)
+            with pytest.raises(psycopg.errors.CheckViolation):
+                db.execute(
+                    "INSERT INTO assist_sessions("
+                    "admin_user_id, admin_device_name, admin_instance_id, "
+                    "target_user_id, target_device_name, target_instance_id, "
+                    "requested_mode, reason_category, status, created_at, invite_expires_at"
+                    ") VALUES (%s, 'a', 'i1', %s, 'b', 'i2', 'view_only', 'print_issue', 'bad_status', now(), now())",
+                    (owner, owner),
+                )
+        command.downgrade(cfg, "0087")
+        with psycopg.connect(url, autocommit=True) as db:
+            assert db.execute("SELECT to_regclass('assist_presences')").fetchone() == (None,)
+            assert db.execute("SELECT to_regclass('assist_sessions')").fetchone() == (None,)
+    finally:
+        with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')

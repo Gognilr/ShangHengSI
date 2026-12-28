@@ -1590,3 +1590,112 @@ class InvoiceNoticeAck(Base):
     __tablename__ = "invoice_notice_acks"
     binding_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("invoice_folder_bindings.id", ondelete="CASCADE"), primary_key=True)
     event_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("invoice_risk_events.id", ondelete="CASCADE"), primary_key=True)
+
+
+# ---- 局域网远程协助（SI-02A）：短期在线设备登记与协助会话 ----
+ASSIST_MODES = ["view_only", "control"]
+ASSIST_REASON_CATEGORIES = [
+    "print_issue",
+    "invoice_issue",
+    "cad_issue",
+    "login_issue",
+    "client_config",
+    "other",
+]
+ASSIST_STATUSES = ["pending", "accepted", "active", "ended"]
+ASSIST_END_REASONS = [
+    "admin_cancelled",
+    "target_rejected",
+    "invite_expired",
+    "connect_timeout",
+    "admin_ended",
+    "target_ended",
+    "heartbeat_timeout",
+    "max_duration_reached",
+    "idle_timeout",
+    "session_invalidated",
+    "device_changed",
+    "ip_changed",
+    "screen_locked",
+    "permission_revoked",
+    "connect_failed",
+    "client_exit",
+]
+
+
+class AssistPresence(Base):
+    """桌面端远程协助短期在线登记（不顺延登录会话有效期）。"""
+
+    __tablename__ = "assist_presences"
+
+    device_session_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("device_sessions.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    instance_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    client_version: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    component_version: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    component_ready: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
+    ip: Mapped[Optional[str]] = mapped_column(INET, nullable=True)
+    screen_locked: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    busy: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    reported_at: Mapped[datetime] = _ts_now()
+    expires_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, nullable=False, index=True)
+    # 管理员原生端对本次发起协助的 30 秒单次确认令牌（只存 SHA-256，绝不存明文）
+    confirm_token_hash: Mapped[Optional[str]] = mapped_column(CHAR(64), nullable=True)
+    confirm_payload: Mapped[Optional[dict]] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    confirm_expires_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ, nullable=True)
+
+
+class AssistSession(Base):
+    """局域网远程协助会话授权与生命周期记录（不含画面、键鼠或官方信令原文）。"""
+
+    __tablename__ = "assist_sessions"
+    __table_args__ = (
+        enum_check("requested_mode", ASSIST_MODES),
+        enum_check("granted_mode", ASSIST_MODES),
+        enum_check("reason_category", ASSIST_REASON_CATEGORIES),
+        enum_check("status", ASSIST_STATUSES),
+        enum_check("end_reason", ASSIST_END_REASONS),
+        Index("ix_assist_sessions_status_created_at", "status", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = uuid_pk()
+    admin_user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=False, index=True)
+    admin_device_session_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid, ForeignKey("device_sessions.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    admin_device_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    admin_instance_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    admin_ip: Mapped[Optional[str]] = mapped_column(INET, nullable=True)
+
+    target_user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=False, index=True)
+    target_device_session_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid, ForeignKey("device_sessions.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    target_device_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    target_instance_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_ip: Mapped[Optional[str]] = mapped_column(INET, nullable=True)
+
+    requested_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    granted_mode: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    reason_category: Mapped[str] = mapped_column(String(32), nullable=False)
+    reason_note: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    screen_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    screen_label: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+
+    status: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    end_reason: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    ended_by: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+
+    created_at: Mapped[datetime] = _ts_now()
+    invite_expires_at: Mapped[datetime] = mapped_column(TIMESTAMPTZ, nullable=False)
+    accepted_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ, nullable=True)
+    connect_expires_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ, nullable=True)
+    connected_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ, nullable=True)
+    max_expires_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ, nullable=True)
+    admin_heartbeat_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ, nullable=True)
+    target_heartbeat_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ, nullable=True)
+    ended_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ, nullable=True)
