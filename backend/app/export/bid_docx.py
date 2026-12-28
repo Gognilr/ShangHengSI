@@ -268,6 +268,9 @@ def _coverage(doc, d: _Data):
         notes.append("本项目只做本地检查，未调用模型。")
     elif d.project.model_state == "done":
         notes.append("模型补查只覆盖检索出的相关片段，未检索到的内容可能被遗漏；引文待核实的请对照原件。")
+    if d.task.policy != "local_only":
+        from app.bid import model
+        notes.extend(model._state(d.project).get("notes", []))
     notes.append("清单未列出的事项不代表投标文件没有问题。")
     for n in notes:
         _para(doc, "· " + n, indent=12)
@@ -567,6 +570,17 @@ def build_bid_report(db, task: Task, user: User, scope: str = "full") -> tuple[s
         for action in actions:
             _para(doc, _action_text(d, action), size=9.5)
     if scope == "full":
+        from app.bid import model
+        previous = model.previous_cells_view(db, task)
+        if previous:
+            _heading(doc, "模型补查上次判断（仅供历史核对）")
+            _para(doc, "历史判断不替代本轮结果；缺答、重复或身份不符的本轮事项保持待核。")
+            labels = {"yes": "响应", "no": "疑似不响应", "missing": "未找到", "unclear": "待核"}
+            _table(doc, ("投标人 / 要求", "上次判断及理由", "本轮判断及理由"),
+                   [(f"{r['bidder']} / 要求 {r['seq']}",
+                     labels.get(r["previous_verdict"], "无历史判断") + " · " + r["previous_reason"],
+                     labels.get(r["current_verdict"], "无本轮判断") + " · " + r["current_reason"]) for r in previous],
+                   (5.0, 10.8, 10.8))
         _appendix(doc, d)
     _para(doc, DECLARATION, size=9)
     data = io.BytesIO()

@@ -52,6 +52,10 @@ export interface BidModelView {
   bidders: { id: string; name: string; code: string; snippets: BidSnippet[] }[]
   requirements: { id: string; n: string; group: BidGroup; text: string; ai_text: string }[]
   sent_count?: number
+  notes?: string[]
+  previous_cells?: { bidder_id: string; bidder: string; requirement_id: string; seq: number;
+    previous_verdict: string | null; previous_reason: string; previous_cite: string | null;
+    current_verdict: string | null; current_reason: string }[]
 }
 export type BidGroup = 'qualification' | 'substantive' | 'veto' | 'pricing' | 'validity' | 'signing' | 'general' | 'format'
 export type BidMethod = 'local' | 'model' | 'manual'

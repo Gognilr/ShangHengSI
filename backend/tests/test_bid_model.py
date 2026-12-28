@@ -470,3 +470,24 @@ def test_prd_d02_missing_and_duplicate_batch_cannot_reuse_old_model_decision(own
             assert len(cells) == len(batch["reqs"]) and all(cell.verdict == "unclear" for cell in cells)
         assert model.apply(db, task, state, 0, valid) == len(valid)
         assert state["previous_cells"][f"{bid}:{rid}"]["verdict"] == "no"
+        db.flush()
+        history = model.previous_cells_view(db, task, state)
+        row = next(r for r in history if r["bidder_id"] == str(bid) and r["requirement_id"] == str(rid))
+        assert row["previous_verdict"] == "no" and row["current_verdict"] == "missing"
+        assert row["previous_reason"] == "旧判断依据不足"
+        state["previous_cells"][f"{uuid.uuid4()}:{rid}"] = state["previous_cells"][f"{bid}:{rid}"]
+        assert all(r["bidder_id"] == str(bid) for r in model.previous_cells_view(db, task, state))
+
+
+def test_prd_d02_oversized_short_page_never_silently_sent(monkeypatch):
+    from app.bid import model
+    monkeypatch.setattr(model, "CHUNK", 500)
+    state = {"requirements": {"r": {"n": "R1", "group": "veto", "text": "营业执照须有效"}},
+             "links": {"b": {"r": ["A1"]}}, "snippets": {"b": [{"id": "A1", "locs": ["P1"]}]},
+             "codes": {"b": "[投标人A]"}}
+    state["batches"] = model._batches(state, {"P1": "虚构证照字段" * 100})
+    assert state["budget_omissions"] == [{"bidder_id": "b", "requirement_id": "r", "count": 1}]
+    assert state["snippets"]["b"] == [] and state["links"]["b"]["r"] == []
+    assert len(model._messages(state, 0, {})[1]["content"]) <= model.CHUNK
+    state["requirements"]["r"]["text"] = "虚构超长要求" * 100
+    assert model._batches(state, {}) == [] and state["budget_blocked"]
