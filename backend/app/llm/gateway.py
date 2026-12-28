@@ -1,6 +1,6 @@
 """模型网关 —— 全系统唯一可以访问外网的模块（SPEC 5、11.1、11.7、17.4，设计 docs/design/M2.md 第七节）。
 
-call_model() 依次执行：读取模型 → 调用上限检查 → 出口复检 → 发送（失败重试 2 次；追问不重试）→ 每次尝试写一条 llm_calls。
+call_model() 依次执行：读取模型 → 调用上限检查 → 出口复检 → 发送（确认未送达或明确拒收时最多重试 2 次；送达不明、追问不重试）→ 每次尝试写一条 llm_calls。
 - 出口复检对全部 messages 的 content 拼接后检查（9.8）；拦截时写一条 status=blocked、request_text 为空、
   block_reason 只含类别和位置的记录，然后抛出 GatewayError("BLOCKED")，不发送。
 - 请求体：model、messages、temperature、max_tokens，json_mode 开启时加 response_format，再合并附加请求参数。
@@ -38,7 +38,7 @@ RETRY_DELAYS: tuple[float, ...] = (10, 30)  # SPEC 7.5：重试 2 次，间隔 1
 TRANSPORT: httpx.BaseTransport | None = None  # 测试中注入 httpx.MockTransport
 _RESPONSE_KEEP_CHARS = 2000  # 出错时保留的返回内容长度
 STREAM_TOTAL_SECONDS = 600
-_RETRYABLE_STATUS = {408, 409, 425, 429}
+_RETRYABLE_STATUS = {425, 429}  # 明确拒绝过早请求、请求过频；408/409/5xx 不能证明未处理。
 TEST_MESSAGE = "这是一条连接测试消息，不含任何业务数据。请只回复：OK"
 
 MESSAGES = {
@@ -50,6 +50,8 @@ MESSAGES = {
     "HTTP_ERROR": "模型服务调用失败",
     "TIMEOUT": "模型服务响应超时",
     "BAD_RESPONSE": "模型服务返回的内容无法识别",
+    "NOT_SENT": "未建立或取得模型连接，本次未发送",
+    "DELIVERY_UNKNOWN": "模型请求送达或完成状态不明，未自动重发，请核对发送记录与费用后再决定是否重试",
     "REVIEW_NOT_ACTIVE": "审核任务或轮次已失效，未发起本次模型调用",
     "TASK_NOT_ACTIVE": "任务不存在或不可访问，未发起本次模型调用",
 }
@@ -575,28 +577,46 @@ class _Failure:
     response_text: str | None = None
 
 
+def _unknown_delivery() -> _Failure:
+    # 请求可能已被对方接收或计费。只记录受控类别，不凭部分响应猜测结果或费额。
+    return _Failure(GatewayError("DELIVERY_UNKNOWN"), False)
+
+
+def _transport_failure(exc: httpx.HTTPError, *, response_started: bool) -> _Failure:
+    # 没有响应本身不能证明没发；只接受连接建立/取连接阶段的明确失败。
+    if not response_started and isinstance(exc, (httpx.ConnectTimeout, httpx.ConnectError, httpx.PoolTimeout)):
+        return _Failure(GatewayError("NOT_SENT", f"{MESSAGES['NOT_SENT']}（{type(exc).__name__}）"), True)
+    return _unknown_delivery()
+
+
+def _status_failure(resp: httpx.Response, cfg: _Config) -> _Failure:
+    # 只有完整收到的明确拒收响应才可沿用有限重试。网关 5xx 等可能在模型处理后产生。
+    detail = _error_detail(resp.text, cfg.api_key)
+    if resp.status_code >= 500 or resp.status_code in {408, 409}:
+        return _Failure(GatewayError("DELIVERY_UNKNOWN", detail=detail), False)
+    return _Failure(GatewayError("HTTP_ERROR", f"{MESSAGES['HTTP_ERROR']}（HTTP {resp.status_code}）",
+                                 detail=detail), resp.status_code in _RETRYABLE_STATUS)
+
+
 def _send_once(cfg: _Config, url: str, headers: dict, request_text: str,
                on_delta=None, on_content=None) -> tuple[str, pricing.Usage] | _Failure:
-    """发送一次。4xx（408、429 等除外）不重试：密钥错误、参数错误重试也不会成功。
-    on_delta 不为空时请求体已带 stream=true，改为流式接收，每收到一段回复就以本次累计字数回调（V31-U5F-03）。"""
+    """发送一次。按连接、响应及终帧证据判定是否允许重试，而不是只看是否超时。"""
     if on_delta is not None:
         return _send_stream(cfg, url, headers, request_text, on_delta, on_content)
+    response_started = False
     try:
         with httpx.Client(timeout=cfg.timeout_s, transport=TRANSPORT, trust_env=False,
                           follow_redirects=False) as client:
-            resp = client.post(url, content=request_text.encode("utf-8"), headers=headers)
-    except httpx.TimeoutException:
-        return _Failure(GatewayError("TIMEOUT"), True)
+            with client.stream("POST", url, content=request_text.encode("utf-8"), headers=headers) as resp:
+                response_started = True
+                resp.read()
+                if resp.status_code != 200:
+                    return _status_failure(resp, cfg)
+                return _parse_response(resp)
     except httpx.HTTPError as exc:
-        return _Failure(GatewayError("HTTP_ERROR", f"{MESSAGES['HTTP_ERROR']}（{type(exc).__name__}）"), True)
-    if resp.status_code != 200:
-        retry = resp.status_code >= 500 or resp.status_code in _RETRYABLE_STATUS
-        return _Failure(GatewayError("HTTP_ERROR", f"{MESSAGES['HTTP_ERROR']}（HTTP {resp.status_code}）",
-                                     detail=_error_detail(resp.text, cfg.api_key)), retry, resp.text)
-    try:
-        return _parse_response(resp)
+        return _transport_failure(exc, response_started=response_started)
     except (ValueError, KeyError, IndexError, TypeError):
-        return _Failure(GatewayError("BAD_RESPONSE"), True, resp.text)
+        return _unknown_delivery()
 
 
 def _send_stream(cfg: _Config, url: str, headers: dict, request_text: str,
@@ -616,21 +636,21 @@ def _send_stream(cfg: _Config, url: str, headers: dict, request_text: str,
             logger.warning("流式进度回调失败（已忽略）")
 
     total_s = max(STREAM_TOTAL_SECONDS, cfg.timeout_s)
+    response_started = False
     try:
         with httpx.Client(timeout=cfg.timeout_s, transport=TRANSPORT, trust_env=False,
                           follow_redirects=False) as client:
             with client.stream("POST", url, content=request_text.encode("utf-8"), headers=headers) as resp:
+                response_started = True
                 if resp.status_code != 200:
                     resp.read()
-                    retry = resp.status_code >= 500 or resp.status_code in _RETRYABLE_STATUS
-                    return _Failure(GatewayError("HTTP_ERROR", f"{MESSAGES['HTTP_ERROR']}（HTTP {resp.status_code}）",
-                                                 detail=_error_detail(resp.text, cfg.api_key)), retry, resp.text)
+                    return _status_failure(resp, cfg)
                 if "application/json" in resp.headers.get("content-type", ""):
                     resp.read()
                     try:
                         content, use = _parse_response(resp)
                     except (ValueError, KeyError, IndexError, TypeError):
-                        return _Failure(GatewayError("BAD_RESPONSE"), True, resp.text)
+                        return _unknown_delivery()
                     notify(len(content))
                     if on_content is not None:
                         on_content(content)
@@ -640,7 +660,7 @@ def _send_stream(cfg: _Config, url: str, headers: dict, request_text: str,
                 lines = resp.iter_lines()
                 for line in lines:
                     if time.monotonic() - started > total_s:
-                        return _Failure(GatewayError("TIMEOUT"), True, "".join(parts) or None)
+                        return _unknown_delivery()
                     if line.startswith("data:"):
                         pending.append(line[5:].lstrip(" "))
                         continue
@@ -674,18 +694,15 @@ def _send_stream(cfg: _Config, url: str, headers: dict, request_text: str,
                         if choice.get("finish_reason") is not None:
                             complete = True  # 继续读到 [DONE]，用量常在最后一个事件中
                 if not complete:
-                    return _Failure(GatewayError("BAD_RESPONSE"), True, "".join(parts) or None)
-    except httpx.TimeoutException:
-        return _Failure(GatewayError("TIMEOUT"), True, "".join(parts) or None)
+                    return _unknown_delivery()
     except httpx.HTTPError as exc:
-        return _Failure(GatewayError("HTTP_ERROR", f"{MESSAGES['HTTP_ERROR']}（{type(exc).__name__}）"), True,
-                        "".join(parts) or None)
+        return _transport_failure(exc, response_started=response_started)
     except (ValueError, KeyError, IndexError, TypeError, AttributeError):
-        return _Failure(GatewayError("BAD_RESPONSE"), True, "".join(parts) or None)
+        return _unknown_delivery()
     try:
         use = pricing.parse_usage(usage_acc)
     except (ValueError, TypeError):
-        return _Failure(GatewayError("BAD_RESPONSE"), True, "".join(parts) or None)
+        return _unknown_delivery()
     use.thinking = use.thinking or thought
     return "".join(parts), use
 
