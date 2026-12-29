@@ -19,10 +19,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     STIRLING_BASE_URL=http://127.0.0.1:8080 \
     CONFIG_DIR=/opt/stirling/configs
 
-# 仅安装运行 adapter.py 所需的 python3 与中文水印/渲染所需字体，不装 LibreOffice、OCR 或网络工具
+# 仅安装运行 adapter.py 所需的 python3、轻量流压缩工具 qpdf 与中文水印/渲染字体，不装 LibreOffice、OCR 或网络工具
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         python3 \
+        qpdf \
         fontconfig \
         fonts-wqy-microhei \
         fonts-noto-cjk \
@@ -35,6 +36,7 @@ RUN groupadd --system --gid 10001 toolbox \
     && install -d -m 0755 -o toolbox-pdf -g toolbox /opt/stirling /opt/stirling/configs /srv/toolbox-pdf
 
 COPY settings.yml /opt/stirling/configs/settings.yml
+COPY logback-console.xml /opt/stirling/configs/logback-console.xml
 COPY adapter.py /srv/toolbox-pdf/adapter.py
 COPY entrypoint.sh /srv/toolbox-pdf/entrypoint.sh
 # 离线打包好的 Stirling-PDF v0.46.2 最小 JAR（构建前由离线包准备脚本放入 vendor/）

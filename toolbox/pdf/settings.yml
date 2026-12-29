@@ -15,6 +15,7 @@ system:
   showUpdate: false
   showUpdateOnlyAdmin: true
   customHTMLFiles: false
+  enableUrlToPDF: false
   fileUploadLimit: 100MB
 
 metrics:
@@ -41,11 +42,11 @@ endpoints:
     - sign
     - cert-sign
     - remove-cert-sign
+    - repair
     - pipeline
   groupsToRemove:
     - LibreOffice
     - OCR
-    - CLI
 
 ui:
   appName: "ShangHeng-SI-PDF-Sidecar"

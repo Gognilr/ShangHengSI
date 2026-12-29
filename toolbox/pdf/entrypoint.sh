@@ -1,26 +1,38 @@
 #!/bin/sh
 set -eu
 
-SPOOL_DIR="${TOOLBOX_SPOOL_DIR:-/spool}"
-JVM_TMP="${SPOOL_DIR}/work/jvm-tmp"
-mkdir -p "${SPOOL_DIR}/in" "${SPOOL_DIR}/work" "${SPOOL_DIR}/ready" "${SPOOL_DIR}/ipc" "${JVM_TMP}"
+# 与 toolbox-api (10001:10001) 共享同组 gid=10001 的 /spool，确保新建目录/文件同组可读写执行
+umask 0007
 
-# Stirling-PDF 仅绑定回环地址 127.0.0.1:8080，临时目录计入专用内存盘
-# 显式关闭 MetricsFilter、MetricsAggregatorService、遥测、更新检查与外部网络行为
-java \
-  -Xms256m \
-  -Xmx1536m \
-  -Djava.io.tmpdir="${JVM_TMP}" \
-  -Dserver.address=127.0.0.1 \
-  -Dserver.port=8080 \
-  -Dmetrics.enabled=false \
-  -Dmanagement.metrics.enable.all=false \
-  -Dspring.task.scheduling.enabled=false \
-  -Dsystem.enableAnalytics=false \
-  -Dsystem.showUpdate=false \
-  -Dsecurity.enableLogin=false \
-  -jar /opt/stirling/Stirling-PDF.jar \
-  --spring.config.additional-location=file:/opt/stirling/configs/settings.yml &
+SPOOL_DIR="${TOOLBOX_SPOOL_DIR:-/spool}"
+JVM_TMP="/tmp/jvm-tmp"
+STIRLING_RUN_DIR="/tmp/stirling-run"
+
+mkdir -p "${SPOOL_DIR}/in" "${SPOOL_DIR}/work" "${SPOOL_DIR}/ready" "${SPOOL_DIR}/ipc" \
+  "${JVM_TMP}" "${STIRLING_RUN_DIR}/configs" "${STIRLING_RUN_DIR}/logs"
+cp /opt/stirling/configs/settings.yml "${STIRLING_RUN_DIR}/configs/settings.yml"
+
+# Stirling-PDF v0.46.2 相对 CWD 读写 ./configs 与 ./logs（忽略 CONFIG_DIR），
+# 切至私有内存 tmpfs 目录并改用控制台 Logback，确保 read_only 容器下零磁盘写入。
+# 仅绑定回环地址 127.0.0.1:8080，显式关闭登录、计量、遥测、更新检查与 URL 转 PDF。
+(
+  cd "${STIRLING_RUN_DIR}"
+  exec java \
+    -Xms256m \
+    -Xmx1536m \
+    -Djava.io.tmpdir="${JVM_TMP}" \
+    -Dlogging.config=file:/opt/stirling/configs/logback-console.xml \
+    -Dserver.address=127.0.0.1 \
+    -Dserver.port=8080 \
+    -Dmetrics.enabled=false \
+    -Dmanagement.metrics.enable.all=false \
+    -Dsystem.enableAnalytics=false \
+    -Dsystem.showUpdate=false \
+    -Dsystem.enableUrlToPDF=false \
+    -Dsecurity.enableLogin=false \
+    -jar /opt/stirling/Stirling-PDF.jar \
+    --spring.config.additional-location=file:"${STIRLING_RUN_DIR}/configs/settings.yml"
+) &
 JAVA_PID=$!
 
 python3 /srv/toolbox-pdf/adapter.py &

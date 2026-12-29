@@ -18,5 +18,5 @@ RUN pip install -r requirements.txt && pip check \
 COPY . ./api
 USER 10001:10001
 EXPOSE 8000
-# 必须单进程运行：内存队列与配额调度在单进程内严格串行
-CMD ["uvicorn", "api.app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--no-access-log", "--log-level", "warning"]
+# 必须单进程运行：内存队列与配额调度在单进程内严格串行；设 umask 0007 保证与 pdf 容器同组可读写 /spool
+CMD ["sh", "-c", "umask 0007 && exec uvicorn api.app:app --host 0.0.0.0 --port 8000 --workers 1 --no-access-log --log-level warning"]

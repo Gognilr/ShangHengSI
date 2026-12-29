@@ -203,6 +203,9 @@ def build_stirling_request(
         level = max(1, min(9, level))
         fields.append(("optimizeLevel", str(level)))
         fields.append(("expectedOutputSize", ""))
+        fields.append(("linearize", "false"))
+        fields.append(("normalize", "false"))
+        fields.append(("grayscale", "false"))
         files_part.append(("fileInput", input_files[0].name, "application/pdf", input_files[0].read_bytes()))
 
     elif operation == "watermark":
@@ -229,11 +232,13 @@ def build_stirling_request(
                 color = "#666666"
             fields.append(("customColor", color))
             fields.append(("alphabet", "chinese"))
+            fields.append(("convertPDFToImage", "false"))
         else:
             if len(input_files) < 2:
                 raise ValueError("invalid_params")
             img_path = input_files[1]
             files_part.append(("watermarkImage", img_path.name, _guess_mime(img_path.name), img_path.read_bytes()))
+            fields.append(("convertPDFToImage", "false"))
 
     elif operation == "add_password":
         pwd = (secrets_payload or {}).get("password", "")
@@ -244,9 +249,10 @@ def build_stirling_request(
         if owner_pwd:
             fields.append(("ownerPassword", owner_pwd))
         fields.append(("keyLength", "256"))
-        fields.append(("canPrint", "true" if params.get("can_print", True) else "false"))
-        fields.append(("canExtractContent", "true" if params.get("can_copy", False) else "false"))
-        fields.append(("canModify", "true" if params.get("can_modify", False) else "false"))
+        # Stirling-PDF v0.46.2 使用否定式权限参数名
+        fields.append(("preventPrinting", "false" if params.get("can_print", True) else "true"))
+        fields.append(("preventExtractContent", "false" if params.get("can_copy", False) else "true"))
+        fields.append(("preventModify", "false" if params.get("can_modify", False) else "true"))
         files_part.append(("fileInput", input_files[0].name, "application/pdf", input_files[0].read_bytes()))
 
     elif operation == "remove_password":
@@ -267,6 +273,7 @@ def build_stirling_request(
         fields.append(("singleOrMultiple", "multiple"))
         fields.append(("colorType", "color"))
         fields.append(("dpi", str(dpi)))
+        fields.append(("pageNumbers", "all"))
         files_part.append(("fileInput", input_files[0].name, "application/pdf", input_files[0].read_bytes()))
 
     elif operation == "img_to_pdf":
@@ -316,17 +323,17 @@ def _write_result_atomic(
 
 
 def check_stirling_up(base_url: str = STIRLING_BASE_URL) -> bool:
-    """探测回环地址 Stirling-PDF 服务是否就绪。"""
+    """探测回环地址 Stirling-PDF 服务是否就绪（metrics.enabled=false 时 /api/v1/info/* 返回 403）。"""
     try:
         host, port = _assert_loopback(base_url)
     except ValueError:
         return False
     conn = http.client.HTTPConnection(host, port, timeout=3)
     try:
-        conn.request("GET", "/api/v1/info/status")
+        conn.request("GET", "/")
         resp = conn.getresponse()
-        body = resp.read(1024)
-        return resp.status == 200 and (b"UP" in body or b"status" in body)
+        resp.read(256)
+        return resp.status == 200
     except OSError:
         return False
     finally:
@@ -354,7 +361,8 @@ def process_job_dir(
     _safe_remove(work_dir)
     try:
         in_dir.rename(work_dir)
-    except OSError:
+    except OSError as exc:
+        _log(f"job_claim_error job={job_id[:8]} err={type(exc).__name__} errno={exc.errno}")
         return
 
     secrets_payload: dict[str, str] | None = None
@@ -546,6 +554,9 @@ def check_health(spool_dir: Path) -> int:
 def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "--check":
         return check_health(SPOOL_DIR)
+
+    # 与 toolbox-api (10001:10001) 共享 /spool，确保组可读写执行
+    os.umask(0o007)
 
     def _on_signal(_signum: int, _frame: Any) -> None:
         global _STOP

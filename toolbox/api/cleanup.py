@@ -50,8 +50,8 @@ class CleanupManager:
             p = self.spool_dir / sub
             p.mkdir(exist_ok=True)
             try:
-                if stat.S_IMODE(p.stat().st_mode) != 0o770:
-                    p.chmod(0o770)
+                if stat.S_IMODE(p.stat().st_mode) != 0o2770:
+                    p.chmod(0o2770)
             except OSError:
                 # Windows 本地测试环境无 POSIX 权限位时忽略 chmod
                 pass

@@ -24,6 +24,27 @@ def test_loopback_and_whitelist_guards(tmp_path: Path):
     with pytest.raises(ValueError, match="unsupported_operation"):
         adapter.build_stirling_request("url_to_pdf", {"url": "http://example.com"}, [sample])
 
+    # 校验 Stirling-PDF v0.46.2 实际表单字段（否定式权限参数、compress 字段、pageNumbers）
+    _, pwd_fields, _ = adapter.build_stirling_request(
+        "add_password",
+        {"can_print": True, "can_copy": False, "can_modify": False},
+        [sample],
+        {"password": "DummyPassword!1"},
+    )
+    pwd_map = dict(pwd_fields)
+    assert pwd_map["preventPrinting"] == "false"
+    assert pwd_map["preventExtractContent"] == "true"
+    assert pwd_map["preventModify"] == "true"
+    assert "canPrint" not in pwd_map
+
+    _, img_fields, _ = adapter.build_stirling_request("pdf_to_img", {"image_format": "png"}, [sample])
+    assert dict(img_fields)["pageNumbers"] == "all"
+
+    _, comp_fields, _ = adapter.build_stirling_request("compress", {"optimize_level": 2}, [sample])
+    comp_map = dict(comp_fields)
+    assert comp_map["linearize"] == "false"
+    assert comp_map["grayscale"] == "false"
+
 
 def test_output_limit_and_cancel_marker(tmp_path: Path):
     class BigHandler(http.server.BaseHTTPRequestHandler):
