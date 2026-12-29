@@ -12,8 +12,8 @@
 
 ## 离线准备与证书挂载
 
-1. **离线镜像/二进制准备（待用户授权联网拉取上游后执行）**：
-   - 获取 `https://github.com/kunkundi/crossdesk-server` 提交 `eb23af9d8d4a358a4befd5005108dc42de3e18a6` 离线编译产物 `crossdesk-server-linux-amd64`，核对 SHA-256 后放入 `deploy/assist/vendor/`。
+1. **离线镜像与二进制准备**：
+   - 按下节编译 `crossdesk-server-linux-amd64`。装配阶段另行核准版本及 SHA-256 后放入 `deploy/assist/vendor/`。RA2-02 不覆盖原件、不启动部署栈。
    - 离线构建信令镜像：
      ```powershell
      docker build -t shangheng-assist-crossdesk-server:eb23af9d -f deploy/assist/Dockerfile.server deploy/assist
@@ -21,6 +21,27 @@
 2. **证书挂载约定**：
    - 将企业内网受信 CA 签发的站点证书与私钥放于宿主机受限目录（默认 `./certs/site.crt`、`./certs/site.key`，严禁提交到 Git 仓库）。
    - 复制 `deploy/assist/.env.example` 为 `deploy/assist/.env`，填写实际内网域名/IP、监听地址与证书路径。
+
+## RA2-02 信令离线重建和本机验证
+
+使用本地 CrossDesk Server 锁定检出。仅在一次性容器内复制、编译。原工程的 `build-server-clean.sh` 用 `--ldflags=-static`，另一个历史脚本曾就地改副本的 xmake.lua。本次沿用前者，保持上游文件不变。原构建机的 Alpine 构建镜像标签已删除，已从该构建的 BuildKit 记录恢复 Linux amd64 清单、配置及三层，按各自 SHA-256 核验。镜像内为 xmake 3.0.9、GCC 15.2.0、musl 1.2.6。不要用浮动镜像替代。
+
+本次隔离工作目录为 `desktop/assist/runtime/.ra2-02`，不入库。若构建镜像缺失，用该目录的 `builder.tar` 离线导入（SHA-256 `6feecb0fdfde5a2431879666ddcc081561d596d493d93f232484b56752bb306d`）。在 `server/source/repo.tar` 保留以本机 xmake-repo 提交 `91168dbc70d644308c06e9660c40babc594f7a69` 执行 `git archive --format=tar` 导出的配方。将原 `xmake-cache-alpine/.xmake/cache/packages/2612` 中的七个归档按文件名放到 `server/packages/`。文件名及实测摘要见 [server-inputs.lock](server-inputs.lock)。只挂本地输入，确认不用联网安装。xmake 会在输出中显示原下载 URL，容器只有回环接口。
+
+```powershell
+$si = (Resolve-Path deploy/assist).Path
+$src = 'E:\GitHub\商衡SI-assist-sources\crossdesk_server-eb23af9d'
+$work = (Resolve-Path desktop/assist/runtime/.ra2-02/server).Path
+$out = (New-Item -ItemType Directory -Path "$work\rebuild-$([guid]::NewGuid())").FullName
+$image = 'sha256:d077a88897d1d880948465b4a1ec0ca0f0d786c9888fe1db21721990e3f019f3'
+docker run --pull=never --network none --rm -v "$work\source:/offline/source:ro" -v "$work\packages:/offline/packages:ro" -v "${out}:/out" -v "${src}:/upstream:ro" -v "${si}:/si:ro" $image sh /si/build-server.sh
+if ($LASTEXITCODE) { throw '离线编译或上游测试未通过' }
+pwsh -NoProfile -File "$si\tests\once-loopback.ps1" -Server "$out\crossdesk-server-linux-amd64"
+```
+
+- [构建入口](build-server.sh) 核对八个输入，从隔离容器移除与 ninja 参数不兼容的 samurai，使用本地包编译信令和原版协商、TURN 凭据、在线状态、传输管理四项测试。全部成功后导出静态 ELF 并打印实际摘要。TURN 单测不启动中继。
+- [回环验证](tests/once-loopback.mjs) 还需本机 `node:24.14.1-slim`。测试容器使用普通用户、只读根、临时证书与临时库，严格验证 TLS，不发布端口。只连同一容器内新启动的信令，使用 Node 自带 WebSocket 和临时 Ed25519 设备身份。检查单次签发、按代撤销并查状态、新邀、消费回执与双方标识。没有使用企业设备、密钥或用户桌面。此测试不经过 Caddy、Windows 宿主、商衡授权和媒体通道。
+- 上游根 LICENSE 为 LGPL v3 文本。静态依赖包括 OpenSSL 3.3.2、SQLite 3.49.0、spdlog 1.14.1、nlohmann/json 3.11.3、带原版补丁的 Asio 1.32.0 和 websocketpp 0.8.2，Ninja 仅用于构建。交付前保留各自版权、许可文本、对应源码及原版依赖配方和补丁，核实静态分发材料。跨平台构建与分发审查分开记录。
 
 ## 启停与独立停用
 

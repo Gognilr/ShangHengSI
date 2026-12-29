@@ -1,0 +1,8 @@
+d2b8ce54d01253ed2370dbbb1a46805e00c75dc108c1c1444c9a931fd50a1548  source/repo.tar
+f1b94b80eeb00bb63a3c8cef5047d4e409df4d8a3fe502305976965827d95672  packages/asio-1-32-0.tar.gz
+6ce889d85ecdc2d8fa07408d6787e7352510750daa66b5ad44aacb47bea76755  packages/crossdesk-websocketpp-0.8.2.tar.gz
+974d6b2f4eeefa25625d34da3cb36bdcebe7fbce40f4c16ac0835fd1c0cbae17  packages/ninja-v1.13.2.tar.gz
+0d8ef5af7f9794e3263480193c491549b2ba6cc74bb018906202ada498a79406  packages/nlohmann_json-v3.11.3.tar.gz
+4cda357946f9dd5541b565dba35348d614288e88aeb499045018970c789c9d61  packages/openssl3-3.3.2.zip
+429dfdf3afc1984feb59e414353c21c110bc79609f6d7899d52f6aa388646f6d  packages/spdlog-v1.14.1.zip
+4d8bfa0b55e36951f6e5a9fb8c99f3b58990ab785c57b4f84f37d163a0672759  packages/sqlite3-3.49.0+0.tar.gz
