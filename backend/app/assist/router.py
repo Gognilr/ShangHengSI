@@ -61,7 +61,7 @@ def post_presence(body: PresenceIn, request: Request) -> PresenceOut:
     # 已有待决定邀请、活跃会话或刚结束事件时直接返回；否则若请求长轮询则释放 DB 后等待
     has_immediate_event = (
         out.pending_invite is not None
-        or out.active_session is not None
+        or bool(out.active_sessions)
         or bool(out.recent_ended)
     )
     if body.wait_seconds > 0 and not has_immediate_event:

@@ -368,7 +368,7 @@ def _build_presence_payload(
         )
 
     # 2. 当前未结束会话（双方任意角色）
-    active = db.scalar(
+    active_rows = db.scalars(
         select(AssistSession)
         .where(
             AssistSession.status.in_(OPEN_STATUSES),
@@ -377,15 +377,14 @@ def _build_presence_payload(
                 AssistSession.target_device_session_id == device_session_id,
             ),
         )
-        .order_by(AssistSession.created_at.desc())
-        .limit(1)
+        .order_by(AssistSession.created_at, AssistSession.id)
     )
-    active_out: Optional[ActiveSessionBriefOut] = None
-    if active is not None:
+    active_out = []
+    for active in active_rows:
         is_admin = active.admin_device_session_id == device_session_id
         peer_uid = active.target_user_id if is_admin else active.admin_user_id
         peer_u = db.get(User, peer_uid)
-        active_out = ActiveSessionBriefOut(
+        active_out.append(ActiveSessionBriefOut(
             session_id=active.id,
             role="admin" if is_admin else "target",
             status=active.status,  # type: ignore[arg-type]
@@ -401,7 +400,7 @@ def _build_presence_payload(
             connect_expires_at=active.connect_expires_at,
             granted_scope=active.granted_scope,
             local_ip=_ip_str(active.admin_ip if is_admin else active.target_ip),
-        )
+        ))
 
     # 3. 最近结束的会话事件（便于原生端立刻关闭邀请窗或清理状态）
     recent_cutoff = now - RECENT_ENDED_WINDOW
@@ -417,7 +416,6 @@ def _build_presence_payload(
             ),
         )
         .order_by(AssistSession.ended_at.desc())
-        .limit(5)
     ).all()
     recent_ended = [
         EndedEventOut(
@@ -434,7 +432,7 @@ def _build_presence_payload(
         presence_expires_at=presence_expires_at,
         next_poll_seconds=PRESENCE_POLL_INTERVAL_SECONDS,
         pending_invite=pending_out,
-        active_session=active_out,
+        active_sessions=active_out,
         recent_ended=recent_ended,
     )
 
@@ -740,12 +738,14 @@ def create_assist_session(
         db.commit()
         raise AppError(403, "ASSIST_NATIVE_CONFIRM_REQUIRED", "申请已变更，请重新确认")
 
-    # 结算过期会话后再校验双方忙闲
+    # 同一员工从不同设备报到也要互斥。按固定顺序锁定账号，再结算和判定双方角色。
+    db.scalars(select(User.id).where(User.id.in_([ctx.user.id, target_pres.user_id]))
+               .order_by(User.id).with_for_update()).all()
     notify_ids = settle_open_sessions(db, now)
-
-    if _open_sessions_for_user_or_device(db, user_id=ctx.user.id, device_session_id=admin_dev.id):
+    existing = _open_sessions_for_user_or_device(db, user_id=ctx.user.id, device_session_id=admin_dev.id)
+    if any(s.target_user_id == ctx.user.id or s.target_device_session_id == admin_dev.id for s in existing):
         db.commit()
-        raise AppError(409, "ASSIST_ADMIN_BUSY", "当前已有未结束的远程协助会话")
+        raise AppError(409, "ASSIST_ADMIN_BUSY", "当前正在接受远程协助")
 
     target_dev = db.get(DeviceSession, body.target_device_session_id)
     if target_dev is None or target_dev.expires_at <= now:

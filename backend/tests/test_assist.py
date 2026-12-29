@@ -250,9 +250,9 @@ def test_presence_does_not_extend_login_and_device_filtering(make_user, login, d
     assert r_self.json()["code"] == "ASSIST_SELF_TARGET"
 
 
-def _pair(adm, adm_tok, emp, emp_tok, sid, subnet):
+def _pair(adm, adm_tok, emp, emp_tok, sid, subnet, *, suffix_target=".2", offer=OFFER):
     def beat(admin, **kwargs):
-        client, token, inst, suffix = (adm, adm_tok, "a-1", ".1") if admin else (emp, emp_tok, "e-1", ".2")
+        client, token, inst, suffix = (adm, adm_tok, "a-1", ".1") if admin else (emp, emp_tok, "e-1", suffix_target)
         r = client.post(
             f"/api/v1/assist/sessions/{sid}/heartbeat",
             json={"instance_id": inst, "status_bar_visible": not admin, **kwargs},
@@ -261,15 +261,67 @@ def _pair(adm, adm_tok, emp, emp_tok, sid, subnet):
         assert r.status_code == 200
         return r.json()
 
-    assert beat(True, viewer_id=OFFER["viewer_id"])["status"] == "accepted"
-    assert beat(False)["viewer_id"] == OFFER["viewer_id"]
-    assert beat(False, handoff=OFFER)["handoff"] is None
-    assert OFFER["code"] not in adm.get(f"/api/v1/assist/sessions/{sid}").text
-    assert beat(True)["handoff"] == OFFER
+    assert beat(True, viewer_id=offer["viewer_id"])["status"] == "accepted"
+    assert beat(False)["viewer_id"] == offer["viewer_id"]
+    assert beat(False, handoff=offer)["handoff"] is None
+    assert offer["code"] not in adm.get(f"/api/v1/assist/sessions/{sid}").text
+    assert beat(True)["handoff"] == offer
     assert beat(True)["handoff"] is None
-    assert beat(False, consumed_id=OFFER["invite_id"], state="connected")["status"] == "accepted"
+    assert beat(False, consumed_id=offer["invite_id"], state="connected")["status"] == "accepted"
     assert beat(True, state="connected")["status"] == "active"
     return beat
+
+
+def test_multiple_targets_independent_leases(make_user, login, clock):
+    """同一管理端两台目标，第一台有双屏，实际入口只授权其主屏。"""
+    subnet = "10.20.3"
+    make_user("helper", role="sys_admin")
+    admin, csrf = login("helper")
+    token, _ = _bind_desktop(admin, csrf, device_name="管理机", ip=subnet + ".1")
+
+    def presence():
+        return _report_presence(admin, token, instance_id="a-1", ip=subnet + ".1").json()
+
+    presence()
+    dual = {**CAPS, "displays": [*CAPS["displays"], {
+        "screen_id": "Display1", "width": 2560, "height": 1440,
+        "scale_percent": 150, "is_primary": False,
+    }]}
+
+    def invite(device):
+        return _invite_with_native_confirm(admin, csrf, token, admin_instance_id="a-1",
+                                           admin_ip=subnet + ".1", target_device_id=device)
+
+    sessions = []
+    for name, suffix, caps in [("alpha", ".2", dual), ("beta", ".3", CAPS)]:
+        make_user(name, role="user")
+        employee, xsrf = login(name)
+        ip = subnet + suffix
+        auth, device = _bind_desktop(employee, xsrf, device_name=name, ip=ip)
+        assert _report_presence(employee, auth, instance_id="e-1", ip=ip, capabilities=caps).status_code == 200
+        created = invite(device)
+        assert created.status_code == 201, created.text
+        sid = created.json()["id"]
+        decision = employee.post(
+            f"/api/v1/assist/sessions/{sid}/decision",
+            json={"decision": "accept", "instance_id": "e-1"},
+            headers={"Authorization": f"Bearer {auth}", "X-Forwarded-For": ip},
+        )
+        assert decision.json()["granted_scope"]["displays"] == CAPS["displays"]
+        offer = OFFER if not sessions else dict(OFFER, viewer_id="C-345678912", host_id="456789123", invite_id="b" * 32)
+        beat = _pair(admin, token, employee, auth, sid, subnet, suffix_target=suffix, offer=offer)
+        sessions.append((sid, device, beat))
+    (first, device, _), (second, _, renew) = sessions
+    assert invite(device).json()["code"] == "ASSIST_TARGET_BUSY"
+    assert {s["session_id"] for s in presence()["active_sessions"]} == {first, second}
+    for _ in range(3):
+        clock.advance(seconds=5)
+        for side in (True, False):
+            assert renew(side, state="connected")["status"] == "active"
+    state = presence()
+    assert [s["session_id"] for s in state["active_sessions"]] == [second]
+    assert [(s["session_id"], s["end_reason"]) for s in state["recent_ended"]] == [(first, "heartbeat_timeout")]
+    assert renew(True, state="connected")["granted_mode"] == "view_only"
 
 
 def test_snapshot_cancel_and_topology(make_user, login, clock):

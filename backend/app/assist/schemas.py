@@ -129,7 +129,7 @@ class PresenceOut(BaseModel):
     presence_expires_at: datetime
     next_poll_seconds: int
     pending_invite: Optional[PendingInviteOut] = None
-    active_session: Optional[ActiveSessionBriefOut] = None
+    active_sessions: list[ActiveSessionBriefOut] = Field(default_factory=list)
     recent_ended: list[EndedEventOut] = Field(default_factory=list)
 
 
