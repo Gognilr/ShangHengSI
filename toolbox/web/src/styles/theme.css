@@ -1,94 +1,107 @@
 /*
- * 商衡 SI 匿名工具箱设计令牌（遵循 docs/design/frontend.md 澄明二版「衡线」浅色规范）。
- * 全部十六进制颜色集中写在本文件，页面与组件只使用 CSS 变量。
+ * 商衡 SI · 办公工具箱二期设计令牌与基础样式。
+ * 严格 1:1 遵循《页面还原与验收.md》与《页面对照册.html》的浅色定稿样式、尺寸与容器查询断点。
+ * 所有色值集中在此文件管理。
  */
 :root {
-  /* 中性色（4.1 浅冷灰画布 + 白色卡片） */
-  --si-bg-canvas: #F3F6F9;
-  --si-bg-side: #FFFFFF;
-  --si-sunken: #EAEEF3;
-  --si-stage: #EAEEF3;
-  --si-surface-1: #FFFFFF;
-  --si-surface-2: #F1F4F8;
-  --si-card-2: #F8FAFC;
-  --si-surface-pop: #FFFFFF;
-  --si-field: #FFFFFF;
-  --si-paper: #FFFFFF;
-  --si-paper-ink: #1B2433;
+  color-scheme: light;
+
+  /* 与《页面对照册.html》#si-office-tools 一致的核心浅色变量 */
+  --ink: #142439;
+  --sub: #516379;
+  --bg: #f4f7fa;
+  --paper: #ffffff;
+  --line: #dfe6ec;
+  --brand: #078a76;
+  --accent: #046d60;
+  --wash: #e7f7f2;
+  --cold: #1571b0;
+  --frost: #eaf5ff;
+  --hot: #ac5333;
+  --blush: #fdf1e9;
+  --violet: #6d5bf6;
+  --soft: #e9eef4;
+  --pos: #078673;
+  --pos-hover: #056d61;
+  --mut: #7c8da1;
+  --round: 15px;
+  --lift: 0 1px 3px #193d5906;
+  --on: #ffffff;
+  --red: #cc3d48;
+  --red-soft: #ffeeef;
+  --rows: 16px;
+  --weight: 600;
+  --ring: 0 0 0 3px rgba(16, 165, 140, 0.22);
+
+  /* 兼容复用的主站发票组件与 SiNotice 变量映射 */
+  --si-bg-canvas: var(--bg);
+  --si-bg-side: var(--paper);
+  --si-sunken: var(--soft);
+  --si-stage: var(--soft);
+  --si-surface-1: var(--paper);
+  --si-surface-2: #f1f4f8;
+  --si-card-2: #f8fafc;
+  --si-surface-pop: var(--paper);
+  --si-field: var(--paper);
+  --si-paper: var(--paper);
+  --si-paper-ink: var(--ink);
   --si-paper-ink-2: #334155;
-  --si-hair: #E1E6ED;
-  --si-hair-strong: #C9D2DD;
-  --si-hair-faint: #EDF1F5;
-  --si-ink-1: #0E1726;
+  --si-hair: var(--line);
+  --si-hair-strong: #c9d2dd;
+  --si-hair-faint: #edf1f5;
+  --si-ink-1: var(--ink);
   --si-ink-2: #334155;
-  --si-ink-3: #5E6B7E;
-  --si-ink-4: #94A0B2;
-  --si-ink-5: #BCC5D1;
-  --si-white: #FFFFFF;
-
-  --si-hover-bg: rgba(30, 70, 120, .055);
-  --si-select-bg: rgba(30, 70, 120, .095);
-
-  /* 衡青（主色 / 本机安全标识） */
-  --si-brand: #078A76;
-  --si-blue-press: #066F60;
-  --si-brand-2: #10A58C;
-  --si-blue-ink: #05695B;
-  --si-blue-tint: #E6F7F2;
-  --si-brand-line: #A6EAD9;
-  --si-focus: #10A58C;
-
-  /* 语义色 */
-  --si-danger: #E5484D;
-  --si-danger-soft: #FFEEEF;
-  --si-danger-ink: #B4232F;
-  --si-danger-line: #FFC9CC;
-  --si-warn: #F2A20C;
-  --si-warn-soft: #FFF5DD;
-  --si-warn-ink: #8F4F00;
-  --si-warn-line: #FBDB95;
-  --si-info: #1E95E0;
-  --si-info-soft: #E9F5FD;
-  --si-info-ink: #0B67A3;
-  --si-ok: #1FA05A;
-  --si-ok-soft: #E8F8EE;
-  --si-ok-ink: #137A43;
-
-  /* 三项工具识别色（PDF 内网蓝、CAD 本机青、发票票赭） */
-  --si-m-pdf: #1E95E0;
-  --si-m-pdf-soft: #E6F3FC;
-  --si-m-cad: #10A58C;
-  --si-m-cad-soft: #E3F7F1;
-  --si-m-inv: #9A5B3C;
-  --si-m-inv-soft: #F6ECE6;
-
-  /* 阴影、圆角与字号 */
-  --si-shadow-1: 0 1px 2px rgba(15, 23, 42, .04), 0 1px 3px rgba(15, 35, 60, .04);
-  --si-shadow-2: 0 12px 28px -12px rgba(15, 35, 60, .18), 0 3px 8px -3px rgba(15, 35, 60, .08);
-  --si-paper-shadow: 0 1px 3px rgba(15, 23, 42, .06), 0 16px 36px -14px rgba(15, 35, 60, .18);
-  --si-ring: 0 0 0 3px rgba(16, 165, 140, .22);
-  --si-btn-shadow: 0 1px 2px rgba(7, 138, 118, .25);
-
+  --si-ink-3: var(--sub);
+  --si-ink-4: var(--mut);
+  --si-ink-5: #bcc5d1;
+  --si-white: var(--on);
+  --si-hover-bg: rgba(30, 70, 120, 0.055);
+  --si-select-bg: rgba(30, 70, 120, 0.095);
+  --si-brand: var(--brand);
+  --si-blue-press: var(--pos-hover);
+  --si-brand-2: #10a58c;
+  --si-blue-ink: var(--accent);
+  --si-blue-tint: var(--wash);
+  --si-brand-line: #a6ead9;
+  --si-focus: #10a58c;
+  --si-danger: #e5484d;
+  --si-danger-soft: var(--red-soft);
+  --si-danger-ink: var(--red);
+  --si-danger-line: #ffc9cc;
+  --si-warn: #f2a20c;
+  --si-warn-soft: #fff5dd;
+  --si-warn-ink: #8f4f00;
+  --si-warn-line: #fbdb95;
+  --si-info: #1e95e0;
+  --si-info-soft: var(--frost);
+  --si-info-ink: var(--cold);
+  --si-ok: #1fa05a;
+  --si-ok-soft: #e8f8ee;
+  --si-ok-ink: #137a43;
+  --si-m-inv: var(--hot);
+  --si-m-inv-soft: var(--blush);
+  --si-shadow-1: var(--lift);
+  --si-shadow-2: 0 12px 28px -12px rgba(15, 35, 60, 0.18), 0 3px 8px -3px rgba(15, 35, 60, 0.08);
+  --si-paper-shadow: 0 2px 8px #142a4420;
+  --si-ring: var(--ring);
   --si-radius-xs: 6px;
   --si-radius-sm: 10px;
   --si-radius-md: 14px;
   --si-radius-lg: 18px;
   --si-radius-pill: 999px;
-
-  --si-font-sans: "SI Sans", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+  --si-font-sans: "SI Sans", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", sans-serif;
   --si-font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
-  --si-font-body: 400 14px/22px var(--si-font-sans);
+  --si-font-body: 400 14px/1.55 var(--si-font-sans);
   --si-font-reading: 400 15px/26px var(--si-font-sans);
   --si-font-aux: 400 13px/20px var(--si-font-sans);
   --si-font-label: 500 12px/16px var(--si-font-sans);
 
-  /* 覆盖 Element Plus 品牌色为衡青 */
-  --el-color-primary: var(--si-brand);
-  --el-color-primary-light-3: var(--si-brand-2);
-  --el-color-primary-light-9: var(--si-blue-tint);
-  --el-color-primary-dark-2: var(--si-blue-press);
-  --el-border-color: var(--si-hair);
-  --el-border-radius-base: var(--si-radius-sm);
+  --el-color-primary: var(--brand);
+  --el-color-primary-light-3: #10a58c;
+  --el-color-primary-light-9: var(--wash);
+  --el-color-primary-dark-2: var(--pos-hover);
+  --el-border-color: var(--line);
+  --el-border-radius-base: 10px;
   --el-font-family: var(--si-font-sans);
 }
 
@@ -100,97 +113,380 @@ html, body {
   margin: 0;
   padding: 0;
   min-height: 100%;
-  background: var(--si-bg-canvas);
-  color: var(--si-ink-2);
-  font: var(--si-font-body);
+  background: var(--bg);
+  color: var(--ink);
+  font: 400 14px/1.55 var(--si-font-sans);
   -webkit-font-smoothing: antialiased;
   font-variant-numeric: tabular-nums;
 }
 
 #app {
   min-height: 100vh;
-  display: flex;
-  flex-direction: column;
 }
 
-.tb-btn {
+/* ==========================================================================
+   #si-office-tools 核心样式（1:1 对齐《页面对照册.html》第二个 style 区域）
+   ========================================================================== */
+#si-office-tools {
+  min-height: 100vh;
+  font: 400 14px/1.55 var(--si-font-sans);
+  letter-spacing: 0;
+  color: var(--ink);
+  background: var(--bg);
+  font-variant-numeric: tabular-nums;
+  container-type: inline-size;
+  text-align: left;
+}
+#si-office-tools * { box-sizing: border-box; }
+#si-office-tools :is(h1, h2, h3, p) { color: inherit; margin: 0; font-family: inherit; line-height: 1.45; }
+#si-office-tools :is(button, select, input) { font: inherit; color: inherit; letter-spacing: inherit; }
+#si-office-tools button {
+  appearance: none;
+  border: 0;
+  padding: 0;
+  background: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  height: 36px;
-  padding: 0 14px;
-  border-radius: var(--si-radius-sm);
-  border: 1px solid var(--si-hair-strong);
-  background: var(--si-surface-1);
-  color: var(--si-ink-1);
-  font: var(--si-font-body);
-  font-weight: 500;
+  gap: 7px;
+  text-align: left;
+  line-height: 1.4;
+  min-width: 0;
   cursor: pointer;
-  transition: background-color 180ms ease, border-color 180ms ease, transform 180ms ease;
+  transition: background-color .15s, box-shadow .15s, border-color .15s, color .15s, transform .15s;
 }
-.tb-btn:hover:not(:disabled) {
-  background: var(--si-surface-2);
-  border-color: var(--si-ink-4);
-}
-.tb-btn:focus-visible {
+#si-office-tools button:focus-visible,
+#si-office-tools input:focus-visible,
+#si-office-tools select:focus-visible {
   outline: none;
-  box-shadow: var(--si-ring);
+  box-shadow: var(--ring);
 }
-.tb-btn:disabled {
-  opacity: 0.48;
-  cursor: not-allowed;
-}
-.tb-btn-primary {
-  background: var(--si-brand);
-  border-color: var(--si-brand);
-  color: var(--si-white);
-  box-shadow: var(--si-btn-shadow);
-}
-.tb-btn-primary:hover:not(:disabled) {
-  background: var(--si-blue-press);
-  border-color: var(--si-blue-press);
-}
-.tb-btn-danger {
-  color: var(--si-danger-ink);
-  border-color: var(--si-danger-line);
-  background: var(--si-danger-soft);
-}
-.tb-btn-danger:hover:not(:disabled) {
-  border-color: var(--si-danger);
-}
-.tb-btn-sm {
-  height: 30px;
-  padding: 0 10px;
-  font-size: 13px;
-}
-
-.tb-pill {
-  display: inline-flex;
-  align-items: center;
+#si-office-tools button[disabled] { opacity: .42; cursor: not-allowed; }
+#si-office-tools button:not(:disabled):hover { color: var(--accent); }
+#si-office-tools :is(b, strong, h1, h2, h3) { font-weight: var(--weight); }
+#si-office-tools svg { display: block; flex: none; max-width: 100%; }
+#si-office-tools .si-ic { width: 17px; height: 17px; flex: none; }
+#si-office-tools .si-bar, #si-office-tools .si-line { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+#si-office-tools .si-bar { justify-content: space-between; }
+#si-office-tools .si-top { padding: 0 3.6%; background: var(--paper); height: 62px; flex-wrap: nowrap; border-bottom: 1px solid var(--line); }
+#si-office-tools .si-brand { white-space: nowrap; font-weight: 650; font-size: 18px; letter-spacing: -.5px; gap: 8px; }
+#si-office-tools .si-brand .si-name { font-size: 16px; letter-spacing: .2px; font-weight: 500; border-left: 1px solid var(--line); padding-left: 15px; margin-left: 7px; }
+#si-office-tools .si-mini { color: var(--sub); font-size: 13px; }
+#si-office-tools .si-help { display: flex; gap: 20px; align-items: center; color: var(--sub); font-size: 13px; white-space: nowrap; }
+#si-office-tools .si-help > span { display: flex; align-items: center; gap: 6px; color: var(--accent); }
+#si-office-tools .si-help button { height: 36px; }
+#si-office-tools .si-main { max-width: 1240px; margin: auto; padding: 26px 3.6% 32px; }
+#si-office-tools .si-alert { background: var(--paper); padding: 16px 3.6%; border-bottom: 1px solid var(--line); display: flex; gap: 18px; font-size: 14px; color: var(--sub); align-items: flex-start; }
+#si-office-tools .si-alert b { display: block; color: var(--ink); margin-bottom: 3px; }
+#si-office-tools .si-alert > div { flex: 1; }
+#si-office-tools .si-intro { display: grid; grid-template-columns: 2.08fr 1fr 1fr; gap: 15px; }
+#si-office-tools .si-feature {
+  isolation: isolate;
+  position: relative;
+  overflow: hidden;
+  min-height: 178px;
+  text-align: left;
+  align-items: flex-start;
+  justify-content: flex-start;
+  display: flex;
+  flex-direction: column;
   gap: 5px;
-  padding: 3px 10px;
-  border-radius: var(--si-radius-pill);
-  font: var(--si-font-label);
+  padding: 22px 20px 18px;
+  border-radius: calc(var(--round) + 3px);
+  border: 1px solid color-mix(in srgb, var(--edge) 18%, var(--paper));
+  background: linear-gradient(118deg, color-mix(in srgb, var(--pale) 65%, var(--paper)), var(--pale) 76%, color-mix(in srgb, var(--pale) 90%, var(--edge)));
+  box-shadow: var(--lift);
+  --edge: var(--brand);
+  --pale: var(--wash);
+  color: var(--ink);
+}
+#si-office-tools .si-hero { padding: 25px 24px; justify-content: center; gap: 7px; }
+#si-office-tools .si-feature.si-cad { --edge: var(--cold); --pale: var(--frost); }
+#si-office-tools .si-feature.si-bill { --edge: var(--hot); --pale: var(--blush); }
+#si-office-tools .si-feature.is-dragover { border-color: var(--brand); box-shadow: var(--ring); }
+#si-office-tools .si-feature .si-art { position: absolute; bottom: 0; right: 0; width: 69%; z-index: -1; transition: transform .22s; }
+#si-office-tools .si-hero .si-art { width: 44%; right: 1%; bottom: 50%; transform: translateY(50%); }
+#si-office-tools .si-feature:not(.si-hero):hover .si-art { transform: translate(-3px, -3px); }
+#si-office-tools .si-hero:hover .si-art { transform: translateY(calc(50% - 3px)); }
+#si-office-tools .si-feature:hover { border-color: color-mix(in srgb, var(--edge) 52%, var(--paper)); }
+#si-office-tools .si-feature.si-hero:hover { color: var(--ink); }
+#si-office-tools .si-title { font-size: clamp(19px, 2.55cqw, 26px); font-weight: 650; letter-spacing: -.7px; }
+#si-office-tools .si-feature > strong { font-size: 19px; display: flex; align-items: center; gap: 5px; letter-spacing: -.25px; }
+#si-office-tools .si-feature > strong svg { width: 16px; height: 16px; }
+#si-office-tools .si-desc { color: var(--sub); font-size: 14px; }
+#si-office-tools .si-local { margin-top: auto; display: flex; gap: 5px; align-items: center; font-size: 12px; color: var(--edge); font-weight: 500; }
+#si-office-tools .si-local svg { width: 14px; height: 14px; }
+#si-office-tools .si-action, #si-office-tools .si-outline {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 7px;
+  border-radius: 10px;
+  min-height: 38px;
+  padding: 7px 15px;
+  font-weight: 500;
   white-space: nowrap;
 }
-.tb-pill-local {
-  background: var(--si-blue-tint);
-  color: var(--si-blue-ink);
+#si-office-tools .si-action { background: var(--pos); border: 1px solid transparent; color: var(--on); box-shadow: 0 2px 4px #04796b22; }
+#si-office-tools .si-hero .si-action { margin-top: 13px; padding: 9px 18px; font-size: 15px; }
+#si-office-tools .si-action:hover:not(:disabled), #si-office-tools .si-hero:hover .si-action { color: var(--on); background: var(--pos-hover); }
+#si-office-tools .si-outline { border: 1px solid var(--line); background: var(--paper); }
+#si-office-tools .si-outline:hover:not(:disabled) { border-color: var(--brand); }
+#si-office-tools .si-group { margin: 24px 0 18px; border-bottom: 1px solid var(--line); gap: 8px; }
+#si-office-tools .si-cats { display: flex; align-items: stretch; gap: clamp(18px, 3cqw, 38px); flex-wrap: wrap; }
+#si-office-tools .si-tab { position: relative; padding: 9px 0 14px; white-space: nowrap; font-size: 15px; color: var(--sub); font-weight: 500; }
+#si-office-tools .si-tab[aria-pressed=true] { color: var(--accent); font-weight: 650; }
+#si-office-tools .si-tab[aria-pressed=true]::after { content: ""; position: absolute; bottom: -1px; left: 0; right: 0; height: 3px; background: var(--brand); border-radius: 4px; }
+#si-office-tools .si-meta { display: inline-flex; gap: 6px; align-items: center; color: var(--sub); font-size: 13px; }
+#si-office-tools .si-meta svg { width: 15px; }
+#si-office-tools .si-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 13px; }
+#si-office-tools button.si-tool {
+  border-radius: var(--round);
+  border: 1px solid var(--line);
+  background: var(--paper);
+  padding: var(--rows) 14px;
+  gap: 12px;
+  justify-content: flex-start;
+  box-shadow: var(--lift);
 }
-.tb-pill-lan {
-  background: var(--si-info-soft);
-  color: var(--si-info-ink);
+#si-office-tools button.si-tool:not(:disabled):hover {
+  transform: translateY(-2px);
+  border-color: color-mix(in srgb, var(--brand) 54%, var(--line));
+  box-shadow: 0 5px 14px #05504d0c;
 }
-.tb-pill-warn {
-  background: var(--si-warn-soft);
-  color: var(--si-warn-ink);
+#si-office-tools .si-symbol { width: 44px; height: 46px; }
+#si-office-tools .si-tool b { display: block; font-size: 15px; line-height: 23px; }
+#si-office-tools .si-tool small { display: block; font-size: 13px; margin-top: 3px; color: var(--sub); line-height: 18px; }
+#si-office-tools .si-set { margin: 18px 0 11px; font-size: 16px; }
+#si-office-tools .si-return { font-size: 14px; color: var(--accent); min-height: 32px; }
+#si-office-tools .si-head { margin-bottom: 19px; }
+#si-office-tools .si-head h1 { font-size: 23px; letter-spacing: -.35px; }
+#si-office-tools .si-head h1:before { display: inline-block; content: ""; height: 16px; width: 1px; background: var(--line); margin: 0 16px 0 4px; vertical-align: -1px; }
+#si-office-tools .si-tag { display: inline-flex; align-items: center; gap: 5px; font-weight: 500; font-size: 12px; padding: 4px 9px; background: var(--frost); color: var(--cold); border-radius: 7px; }
+#si-office-tools .si-tag svg { width: 14px; height: 14px; }
+#si-office-tools .si-teal { color: var(--accent); background: var(--wash); }
+#si-office-tools .si-box { background: var(--paper); border-radius: var(--round); padding: 20px; border: 1px solid var(--line); box-shadow: var(--lift); min-width: 0; }
+#si-office-tools .si-box h2 { font-size: 17px; }
+#si-office-tools .si-filegrid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 18px 0 22px; }
+#si-office-tools .si-pick { display: flex; gap: 11px; align-items: center; border: 1px solid var(--line); border-radius: 12px; padding: 12px; justify-content: flex-start; }
+#si-office-tools .si-pick[aria-pressed=true], #si-office-tools .si-switch[aria-pressed=true] { background: var(--wash); color: var(--accent); border-color: var(--brand); }
+#si-office-tools .si-tick { display: flex; align-items: center; justify-content: center; border: 1px solid var(--line); width: 19px; height: 19px; border-radius: 5px; margin-left: auto; flex: none; background: var(--paper); }
+#si-office-tools .si-tick.on { background: var(--pos); color: var(--on); border-color: var(--pos); }
+#si-office-tools .si-type { display: inline-grid; place-items: center; width: 42px; height: 34px; flex: none; border-radius: 7px; color: var(--c); background: color-mix(in srgb, var(--c) 10%, var(--paper)); font-weight: 700; font-size: 11px; }
+#si-office-tools .si-text { min-width: 0; overflow-wrap: anywhere; flex: 1; }
+#si-office-tools .si-text b { display: block; font-size: 14px; }
+#si-office-tools .si-text small { font-size: 13px; color: var(--sub); margin-top: 3px; display: block; line-height: 18px; }
+#si-office-tools .si-chip { display: inline-flex; align-items: center; gap: 8px; padding: 7px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; font-size: 13px; max-width: 100%; }
+#si-office-tools .si-chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; }
+#si-office-tools .si-picks { margin-top: 14px; gap: 8px; }
+#si-office-tools .si-spacer { flex: 1; }
+#si-office-tools .si-split { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(280px, 1fr); gap: 18px; align-items: start; }
+#si-office-tools .si-filerow { display: flex; gap: 10px; min-height: 72px; align-items: center; border-bottom: 1px solid var(--line); }
+#si-office-tools .si-filerow:last-child { border: 0; }
+#si-office-tools .si-rows { margin: 8px 0 0; }
+#si-office-tools .si-sm { width: 29px; height: 32px; color: var(--sub); border-radius: 7px; }
+#si-office-tools .si-sm:hover:not(:disabled) { background: var(--wash); }
+#si-office-tools .si-tools { display: flex; gap: 1px; flex: none; }
+#si-office-tools .si-papers { padding: 16px; margin-top: 10px; background: var(--bg); border-radius: 10px; display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 8px; color: var(--sub); }
+#si-office-tools .si-thumb { width: 54px; height: 69px; padding: 8px 6px; background: var(--paper); box-shadow: 0 2px 6px #113b5116; border-radius: 3px; color: var(--c); font-weight: 650; font-size: 11px; text-align: center; border-top: 3px solid currentColor; }
+#si-office-tools .si-rules { height: 22px; margin-top: 7px; background: repeating-linear-gradient(to bottom, var(--line) 0 2px, transparent 2px 5px); }
+#si-office-tools .si-side { display: flex; flex-direction: column; gap: 18px; }
+#si-office-tools .si-line.si-tiny { gap: 7px; }
+#si-office-tools .si-switch { border-radius: 8px; border: 1px solid var(--line); min-height: 35px; padding: 6px 10px; font-size: 13px; flex: auto; background: var(--paper); }
+#si-office-tools .si-label { display: block; font-weight: 500; margin: 0 0 8px; }
+#si-office-tools .si-explain { font-size: 13px; line-height: 1.65; padding: 12px 14px; border-radius: 10px; color: var(--sub); background: var(--bg); }
+#si-office-tools .si-explain strong { color: var(--ink); }
+#si-office-tools .si-side .si-action { width: 100%; height: 43px; font-size: 15px; }
+#si-office-tools .si-side section + section { padding-top: 14px; border-top: 1px solid var(--line); }
+#si-office-tools .si-note { display: flex; align-items: flex-start; gap: 7px; font-size: 13px; color: var(--sub); margin-top: 10px; }
+#si-office-tools .si-stage { margin-top: 14px; display: grid; place-items: center; background: var(--soft); padding: 20px 10px; border-radius: 10px; min-height: 288px; overflow: hidden; position: relative; }
+#si-office-tools .si-sheet { position: relative; background: var(--paper); box-shadow: 0 2px 8px #142a4420; border-radius: 2px; padding: 22px 20px; width: min(100%, 252px); min-height: 290px; font-size: 10px; line-height: 1.7; color: var(--ink); }
+#si-office-tools .si-result { max-width: 650px; margin: 28px auto 16px; padding: 34px 6%; text-align: center; }
+#si-office-tools .si-result h2 { font-size: 24px; margin: 15px 0 7px; }
+#si-office-tools .si-result .si-line { justify-content: center; }
+#si-office-tools .si-result .si-file { display: flex; gap: 12px; text-align: left; padding: 16px; align-items: center; border-radius: 12px; background: var(--bg); margin: 23px 0 19px; }
+#si-office-tools .si-success { display: grid; place-items: center; width: 60px; height: 60px; margin: auto; background: var(--wash); color: var(--brand); border-radius: 50%; }
+#si-office-tools .si-success.is-warn { color: var(--hot); background: var(--blush); }
+#si-office-tools .si-success .si-ic { width: 31px; height: 31px; }
+#si-office-tools .si-trip { display: flex; gap: 15px; justify-content: center; align-items: center; color: var(--sub); margin: 32px 0 12px; }
+#si-office-tools .si-trip i { display: block; width: 35px; height: 2px; background: var(--line); }
+#si-office-tools .si-trip b { color: var(--accent); }
+#si-office-tools .si-error { color: var(--red); margin-top: 12px; font-size: 13px; }
+#si-office-tools .si-dim { opacity: .48; }
+
+/* 表单输入与折叠“更多设置”（沿用同套圆角、边框与字号） */
+#si-office-tools .si-input,
+#si-office-tools .si-select {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 13px;
 }
-.tb-pill-danger {
-  background: var(--si-danger-soft);
-  color: var(--si-danger-ink);
+#si-office-tools .si-input-inline {
+  width: 82px;
+  min-height: 35px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  text-align: center;
+  font-size: 13px;
 }
-.tb-pill-ok {
-  background: var(--si-ok-soft);
-  color: var(--si-ok-ink);
+#si-office-tools .si-more {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+#si-office-tools .si-more > summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--sub);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  user-select: none;
+}
+#si-office-tools .si-more > summary::-webkit-details-marker { display: none; }
+#si-office-tools .si-more-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 12px;
+}
+#si-office-tools .si-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink);
+  cursor: pointer;
+}
+#si-office-tools .si-check input {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--brand);
+}
+#si-office-tools .si-warn-box {
+  font-size: 13px;
+  line-height: 1.6;
+  padding: 11px 13px;
+  border-radius: 10px;
+  background: var(--blush);
+  color: var(--hot);
+  border: 1px solid color-mix(in srgb, var(--hot) 24%, var(--paper));
+}
+#si-office-tools .si-hidden-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* ==========================================================================
+   容器查询断点（严格 1:1 对齐《页面对照册.html》）
+   ========================================================================== */
+@container (max-width: 885px) {
+  #si-office-tools .si-intro { gap: 10px; grid-template-columns: 1.88fr 1fr 1fr; }
+  #si-office-tools .si-feature { padding: 17px 14px; min-height: 154px; }
+  #si-office-tools .si-desc { font-size: 13px; }
+  #si-office-tools .si-hero .si-art { width: 39%; right: -1%; }
+  #si-office-tools .si-feature > strong { font-size: 17px; }
+  #si-office-tools .si-feature:not(.si-hero) .si-art { width: 58%; }
+  #si-office-tools .si-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 11px; }
+  #si-office-tools .si-group > .si-meta { display: none; }
+  #si-office-tools .si-main { padding: 19px 2.8% 25px; }
+  #si-office-tools .si-hero .si-action { margin-top: 6px; font-size: 14px; }
+  #si-office-tools .si-split { grid-template-columns: minmax(0, 1.25fr) minmax(249px, 1fr); gap: 12px; }
+  #si-office-tools .si-box { padding: 15px; }
+  #si-office-tools .si-filegrid { gap: 9px; }
+  #si-office-tools .si-filerow { gap: 6px; }
+}
+
+@container (max-width: 690px) {
+  #si-office-tools .si-intro { grid-template-columns: 1fr 1fr; }
+  #si-office-tools .si-feature { min-height: 118px; padding: 15px; }
+  #si-office-tools .si-hero { grid-column: 1 / -1; min-height: 152px; padding: 18px; }
+  #si-office-tools .si-hero .si-art { width: 38%; max-width: 200px; right: 1%; }
+  #si-office-tools .si-feature:not(.si-hero) .si-art { width: 44%; max-width: 102px; }
+  #si-office-tools .si-feature > strong { font-size: 16px; }
+  #si-office-tools .si-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  #si-office-tools .si-top { height: 54px; }
+  #si-office-tools .si-help > span { display: none; }
+  #si-office-tools .si-brand { font-size: 16px; gap: 5px; }
+  #si-office-tools .si-brand .si-name { font-size: 15px; margin-left: 3px; padding-left: 9px; }
+  #si-office-tools .si-split, #si-office-tools .si-filegrid { grid-template-columns: minmax(0, 1fr); }
+  #si-office-tools .si-cats { justify-content: space-between; width: 100%; gap: 0; }
+  #si-office-tools .si-tab { font-size: 14px; padding: 9px 0; }
+  #si-office-tools .si-group { margin: 14px 0 13px; }
+  #si-office-tools .si-result { margin: 0; padding: 22px 12px; }
+  #si-office-tools .si-alert { flex-direction: column; gap: 10px; }
+  #si-office-tools .si-head h1 { font-size: 19px; }
+  #si-office-tools .si-head h1:before { margin: 0 9px 0 0; }
+  #si-office-tools .si-stage { min-height: 195px; }
+  #si-office-tools .si-sheet { width: 217px; min-height: 285px; padding: 16px 16px 36px; }
+}
+
+@container (max-width: 490px) {
+  #si-office-tools .si-main { padding: 14px 12px 20px; }
+  #si-office-tools .si-feature { padding: 12px; min-height: 115px; gap: 4px; }
+  #si-office-tools .si-feature.si-hero { padding: 17px 15px; min-height: 143px; gap: 5px; }
+  #si-office-tools .si-hero .si-art { right: 0; width: 36%; }
+  #si-office-tools .si-title { font-size: 19px; }
+  #si-office-tools .si-desc { font-size: 12px; }
+  #si-office-tools .si-grid { gap: 8px; }
+  #si-office-tools .si-symbol { width: 35px; height: 39px; }
+  #si-office-tools button.si-tool { padding: 13px 8px; gap: 7px; }
+  #si-office-tools .si-tool b { font-size: 14px; line-height: 1.5; }
+  #si-office-tools .si-tool small { font-size: 12px; line-height: 1.4; }
+  #si-office-tools .si-tab { font-size: 13px; }
+  #si-office-tools .si-box { padding: 13px; }
+  #si-office-tools .si-head .si-line { gap: 6px; }
+  #si-office-tools .si-alert { position: relative; padding-right: 42px; }
+  #si-office-tools .si-alert button { position: absolute; right: 12px; top: 12px; }
+  #si-office-tools .si-help { font-size: 12px; }
+  #si-office-tools .si-outline { padding: 6px 10px; }
+}
+
+@container (max-width: 370px) {
+  #si-office-tools .si-symbol { width: 30px; }
+  #si-office-tools .si-tool b { font-size: 13px; }
+  #si-office-tools .si-tool small { display: none; }
+  #si-office-tools .si-feature:not(.si-hero) .si-art { width: 39%; }
+  #si-office-tools .si-hero .si-art { width: 31%; }
+  #si-office-tools .si-brand .si-name { font-size: 14px; }
+  #si-office-tools .si-help svg { display: none; }
+  #si-office-tools .si-tab { font-size: 12px; }
+  #si-office-tools .si-desc { font-size: 12px; }
+  #si-office-tools .si-feature > strong { font-size: 15px; }
+  #si-office-tools .si-feature:not(.si-hero) { padding: 11px 8px; }
+  #si-office-tools .si-head h1 { font-size: 17px; }
+  #si-office-tools .si-tool .si-symbol { width: 26px; }
+}
+
+@container (max-width: 495px) {
+  #si-office-tools .si-papers { padding: 10px 6px; gap: 4px; }
+  #si-office-tools .si-papers svg { width: 10px; }
+  #si-office-tools .si-thumb { width: 39px; height: 53px; padding: 4px; }
+  #si-office-tools .si-filerow { display: grid; grid-template-columns: auto auto 1fr; gap: 4px 10px; padding: 10px 0 5px; align-items: center; }
+  #si-office-tools .si-filerow .si-tools { grid-column: 3; justify-content: end; gap: 9px; }
+  #si-office-tools .si-filerow .si-tools button { width: 40px; }
+  #si-office-tools .si-filerow .si-type { align-self: start; }
+  #si-office-tools .si-group .si-tab { font-weight: 500; }
+  #si-office-tools .si-tool small { display: none; }
+  #si-office-tools .si-local { background: var(--pale); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #si-office-tools * { transition: none !important; }
+}
+
+@media (pointer: coarse) {
+  #si-office-tools .si-sm { width: 38px; height: 44px; }
+  #si-office-tools .si-switch, #si-office-tools .si-tab, #si-office-tools .si-return { min-height: 44px; }
 }

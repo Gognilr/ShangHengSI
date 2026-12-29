@@ -1,16 +1,19 @@
 /**
- * 商衡 SI 匿名工具箱 API 客户端（对接 SI-01A 固定前缀 /api/toolbox/v1）。
+ * 商衡 SI 免登录办公工具箱 API 客户端（固定前缀 /api/toolbox/v1，v2 能力协商）。
  *
  * 隔离约束：
- * - 仅请求同源 /api/toolbox/v1/*，不发送任何主站凭据或自定义 Authorization 头；
+ * - 仅请求同源 /api/toolbox/v1/*，绝不发送主站 Authorization 头或访问主站接口；
  * - 匿名短会话 Cookie (si_tb_sid) 由浏览器同源自动携带；
- * - 一次性任务凭据 job_token 仅驻留页面内存，绝不写入 URL、localStorage 或 sessionStorage。
+ * - 一次性任务凭据 job_token 与口令仅驻留页面内存，绝不写入 URL、localStorage 或 sessionStorage；
+ * - 上传文件时用序号与受支持扩展名替代原始文件名，不向服务端泄露原始文件名。
  */
 
 export const TOOLBOX_API_PREFIX = '/api/toolbox/v1'
 export const JOB_TOKEN_HEADER = 'X-Toolbox-Job-Token'
 
-export type PdfOperationCode =
+export type EngineName = 'pdf' | 'office' | 'ocr' | 'mixed'
+
+export type OperationCode =
   | 'merge'
   | 'rearrange'
   | 'remove_pages'
@@ -23,16 +26,50 @@ export type PdfOperationCode =
   | 'remove_password'
   | 'pdf_to_img'
   | 'img_to_pdf'
+  | 'page_numbers'
+  | 'n_up'
+  | 'normalize_size'
+  | 'crop'
+  | 'remove_blank'
+  | 'extract_images'
+  | 'overlay'
+  | 'metadata'
+  | 'flatten'
+  | 'pdf_text'
+  | 'word_pdf'
+  | 'excel_pdf'
+  | 'slides_pdf'
+  | 'doc_docx'
+  | 'xls_xlsx'
+  | 'office_batch'
+  | 'mixed_merge'
+  | 'ocr_text'
+  | 'searchable_pdf'
+  | 'to_docx'
+  | 'to_xlsx'
+  | 'text_batch'
+
+export interface EngineStatus {
+  installed: boolean
+  available: boolean
+  reason: string | null
+}
 
 export interface ToolboxOperationSpec {
-  code: PdfOperationCode
+  code: OperationCode
   label: string
-  input_kind: 'pdf' | 'image' | 'pdf_optional_image'
+  engine: EngineName
+  available: boolean
+  reason: string | null
+  input_kind: string
+  accepted_extensions: string[]
   min_files: number
   max_files: number
   modifies_pdf: boolean
   uses_password: boolean
-  output_kind: 'pdf' | 'zip' | 'image_or_zip'
+  output_kind: 'pdf' | 'zip' | 'image_or_zip' | 'txt' | 'docx' | 'xlsx'
+  default_params?: Record<string, unknown>
+  options?: Record<string, unknown>
 }
 
 export interface PdfLimits {
@@ -56,6 +93,11 @@ export interface PdfLimits {
   max_job_lifetime_seconds: number
 }
 
+export interface OcrLimits {
+  max_pages: number
+  max_batch_files: number
+}
+
 export interface CadLimits {
   max_files: number
   max_file_bytes: number
@@ -70,10 +112,16 @@ export interface InvoiceLimits {
 }
 
 export interface ToolboxCapabilities {
+  api_version?: number
   service: {
     pdf_available: boolean
     pdf_unavailable_reason: string | null
     cleanup_degraded: boolean
+  }
+  engines: {
+    pdf: EngineStatus
+    office: EngineStatus
+    ocr: EngineStatus
   }
   session: {
     cookie_name: string
@@ -83,6 +131,7 @@ export interface ToolboxCapabilities {
   operations: ToolboxOperationSpec[]
   limits: {
     pdf: PdfLimits
+    ocr?: OcrLimits
     cad: CadLimits
     invoice: InvoiceLimits
   }
@@ -98,68 +147,101 @@ export type JobStatus =
   | 'expired'
   | 'cleaned'
 
+export interface JobWarning {
+  code: string
+  message: string
+  pages?: number[]
+  file_index?: number
+}
+
 export interface JobResultSummary {
   output_mime: string
   output_extension: string
   output_bytes: number
   input_bytes: number
   page_count: number | null
+  item_count?: number | null
   compression_reduced?: boolean
+  warnings?: JobWarning[]
+}
+
+export interface JobErrorInfo {
+  code: string
+  message: string
+  file_index?: number | null
+  page_number?: number | null
 }
 
 export interface ToolboxJob {
   job_id: string
   job_token?: string
-  operation: PdfOperationCode
+  operation: OperationCode
   status: JobStatus
+  stage?: string
   queue_position: number | null
   created_at: string
+  remaining_seconds?: number | null
   wait_deadline_at?: string | null
   upload_deadline_at?: string | null
   result_expires_at?: string | null
   max_deadline_at?: string | null
   result?: JobResultSummary | null
-  error?: { code: string; message: string } | null
+  error?: JobErrorInfo | null
 }
 
 export class ToolboxApiError extends Error {
   status: number
   code: string
+  fileIndex?: number | null
+  pageNumber?: number | null
 
-  constructor(status: number, code: string, message: string) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    fileIndex?: number | null,
+    pageNumber?: number | null,
+  ) {
     super(message)
     this.name = 'ToolboxApiError'
     this.status = status
     this.code = code
+    this.fileIndex = fileIndex
+    this.pageNumber = pageNumber
   }
 }
 
-/** 默认兜底配额（仅在 /capabilities 暂不可达时供 CAD 与发票本机限额校验使用）。 */
+/** 默认兜底配额（仅在 /capabilities 不可达时供 CAD 与发票本机限额校验使用）。 */
 export const FALLBACK_CAPABILITIES: ToolboxCapabilities = {
+  api_version: 2,
   service: {
     pdf_available: false,
-    pdf_unavailable_reason: '未能连接内网 PDF 服务，CAD 看图与发票打印仍可在本机使用。',
+    pdf_unavailable_reason: '未能连接内网处理服务，CAD 看图与发票打印仍可在本机使用。',
     cleanup_degraded: false,
+  },
+  engines: {
+    pdf: {
+      installed: true,
+      available: false,
+      reason: '未能连接内网 PDF 处理服务，CAD 看图与发票打印仍可在本机使用。',
+    },
+    office: {
+      installed: true,
+      available: false,
+      reason: '未能连接内网 Office 转换服务，请稍后重试。',
+    },
+    ocr: {
+      installed: true,
+      available: false,
+      reason: '未能连接内网识别服务，请稍后重试。',
+    },
   },
   session: {
     cookie_name: 'si_tb_sid',
     job_token_header: JOB_TOKEN_HEADER,
     ttl_seconds: 3600,
   },
-  operations: [
-    { code: 'merge', label: '合并 PDF', input_kind: 'pdf', min_files: 2, max_files: 30, modifies_pdf: true, uses_password: false, output_kind: 'pdf' },
-    { code: 'rearrange', label: '提取与重排页面', input_kind: 'pdf', min_files: 1, max_files: 1, modifies_pdf: true, uses_password: false, output_kind: 'pdf' },
-    { code: 'remove_pages', label: '删除页面', input_kind: 'pdf', min_files: 1, max_files: 1, modifies_pdf: true, uses_password: false, output_kind: 'pdf' },
-    { code: 'rotate', label: '整份旋转', input_kind: 'pdf', min_files: 1, max_files: 1, modifies_pdf: true, uses_password: false, output_kind: 'pdf' },
-    { code: 'split_pages', label: '按分割点拆分', input_kind: 'pdf', min_files: 1, max_files: 1, modifies_pdf: true, uses_password: false, output_kind: 'zip' },
-    { code: 'split_by_count', label: '按每份页数拆分', input_kind: 'pdf', min_files: 1, max_files: 1, modifies_pdf: true, uses_password: false, output_kind: 'zip' },
-    { code: 'compress', label: '压缩 PDF', input_kind: 'pdf', min_files: 1, max_files: 1, modifies_pdf: true, uses_password: false, output_kind: 'pdf' },
-    { code: 'watermark', label: '添加水印', input_kind: 'pdf_optional_image', min_files: 1, max_files: 2, modifies_pdf: true, uses_password: false, output_kind: 'pdf' },
-    { code: 'add_password', label: 'PDF 加密', input_kind: 'pdf', min_files: 1, max_files: 1, modifies_pdf: true, uses_password: true, output_kind: 'pdf' },
-    { code: 'remove_password', label: 'PDF 解密', input_kind: 'pdf', min_files: 1, max_files: 1, modifies_pdf: true, uses_password: true, output_kind: 'pdf' },
-    { code: 'pdf_to_img', label: 'PDF 转图片', input_kind: 'pdf', min_files: 1, max_files: 1, modifies_pdf: false, uses_password: false, output_kind: 'image_or_zip' },
-    { code: 'img_to_pdf', label: '图片转 PDF', input_kind: 'image', min_files: 1, max_files: 30, modifies_pdf: false, uses_password: false, output_kind: 'pdf' },
-  ],
+  operations: [],
   limits: {
     pdf: {
       max_jobs_per_session: 1,
@@ -181,6 +263,10 @@ export const FALLBACK_CAPABILITIES: ToolboxCapabilities = {
       result_ttl_seconds: 180,
       max_job_lifetime_seconds: 900,
     },
+    ocr: {
+      max_pages: 30,
+      max_batch_files: 20,
+    },
     cad: {
       max_files: 1,
       max_file_bytes: 15 * 1024 * 1024,
@@ -195,6 +281,35 @@ export const FALLBACK_CAPABILITIES: ToolboxCapabilities = {
   },
 }
 
+function safeExt(filename: string): string {
+  const idx = filename.lastIndexOf('.')
+  if (idx < 0) return '.bin'
+  const raw = filename.slice(idx).toLowerCase()
+  return /^\.[a-z0-9]{1,8}$/.test(raw) ? raw : '.bin'
+}
+
+/** 构造匿名顺序上传文件名（input_01.pdf），避免原始文件名离开浏览器。 */
+export function buildAnonymousUploadName(file: File, index: number): string {
+  const seq = String(index + 1).padStart(2, '0')
+  return `input_${seq}${safeExt(file.name)}`
+}
+
+/** 根据原件名与任务名在浏览器本机生成可读下载文件名（不依赖服务端返回名）。 */
+export function buildLocalOutputFilename(
+  toolTitle: string,
+  files: readonly File[],
+  outputExt: string,
+  multiLabel?: string,
+): string {
+  const ext = outputExt.startsWith('.') ? outputExt : `.${outputExt}`
+  if (files.length === 1) {
+    const stem = files[0].name.replace(/\.[^.]+$/, '') || '文档'
+    return `${stem}_${toolTitle}${ext}`
+  }
+  if (multiLabel) return `${multiLabel}${ext}`
+  return `${toolTitle}${ext}`
+}
+
 async function parseError(res: Response): Promise<ToolboxApiError> {
   try {
     const body = await res.json()
@@ -203,6 +318,8 @@ async function parseError(res: Response): Promise<ToolboxApiError> {
         res.status,
         String(body.error.code || 'request_failed'),
         String(body.error.message || '请求未能完成，请稍后重试。'),
+        body.error.file_index ?? null,
+        body.error.page_number ?? null,
       )
     }
   } catch {
@@ -212,18 +329,44 @@ async function parseError(res: Response): Promise<ToolboxApiError> {
 }
 
 export async function fetchCapabilities(signal?: AbortSignal): Promise<ToolboxCapabilities> {
-  const res = await fetch(`${TOOLBOX_API_PREFIX}/capabilities`, {
+  const res = await fetch(`${TOOLBOX_API_PREFIX}/capabilities?api_version=2`, {
     method: 'GET',
     credentials: 'same-origin',
     cache: 'no-store',
     signal,
   })
   if (!res.ok) throw await parseError(res)
-  return (await res.json()) as ToolboxCapabilities
+  const raw = (await res.json()) as Partial<ToolboxCapabilities>
+  return {
+    ...FALLBACK_CAPABILITIES,
+    ...raw,
+    service: { ...FALLBACK_CAPABILITIES.service, ...(raw.service || {}) },
+    engines: {
+      pdf: raw.engines?.pdf ?? {
+        installed: true,
+        available: !!raw.service?.pdf_available,
+        reason: raw.service?.pdf_unavailable_reason ?? null,
+      },
+      office: raw.engines?.office ?? { installed: false, available: false, reason: 'Office 转换服务未启用。' },
+      ocr: raw.engines?.ocr ?? { installed: false, available: false, reason: '识别服务未启用。' },
+    },
+    limits: {
+      pdf: { ...FALLBACK_CAPABILITIES.limits.pdf, ...(raw.limits?.pdf || {}) },
+      ocr: { ...FALLBACK_CAPABILITIES.limits.ocr!, ...(raw.limits?.ocr || {}) },
+      cad: { ...FALLBACK_CAPABILITIES.limits.cad, ...(raw.limits?.cad || {}) },
+      invoice: { ...FALLBACK_CAPABILITIES.limits.invoice, ...(raw.limits?.invoice || {}) },
+    },
+    operations: raw.operations ?? [],
+  }
 }
 
-export async function createPdfJob(
-  payload: { operation: PdfOperationCode; file_count: number; total_bytes_estimate: number },
+export async function createJob(
+  payload: {
+    operation: OperationCode
+    file_count: number
+    total_bytes_estimate: number
+    input_kinds?: string[]
+  },
   signal?: AbortSignal,
 ): Promise<ToolboxJob> {
   const res = await fetch(`${TOOLBOX_API_PREFIX}/jobs`, {
@@ -238,7 +381,7 @@ export async function createPdfJob(
   return (await res.json()) as ToolboxJob
 }
 
-export async function uploadPdfJobInput(
+export async function uploadJobInput(
   jobId: string,
   jobToken: string,
   files: readonly File[],
@@ -247,9 +390,9 @@ export async function uploadPdfJobInput(
   signal?: AbortSignal,
 ): Promise<ToolboxJob> {
   const form = new FormData()
-  for (const file of files) {
-    form.append('files', file, file.name)
-  }
+  files.forEach((file, idx) => {
+    form.append('files', file, buildAnonymousUploadName(file, idx))
+  })
   form.append('params', JSON.stringify(params))
   if (secrets?.password) form.append('password', secrets.password)
   if (secrets?.owner_password) form.append('owner_password', secrets.owner_password)
@@ -266,7 +409,7 @@ export async function uploadPdfJobInput(
   return (await res.json()) as ToolboxJob
 }
 
-export async function getPdfJob(jobId: string, jobToken: string, signal?: AbortSignal): Promise<ToolboxJob> {
+export async function getJob(jobId: string, jobToken: string, signal?: AbortSignal): Promise<ToolboxJob> {
   const res = await fetch(`${TOOLBOX_API_PREFIX}/jobs/${encodeURIComponent(jobId)}`, {
     method: 'GET',
     credentials: 'same-origin',
@@ -278,11 +421,11 @@ export async function getPdfJob(jobId: string, jobToken: string, signal?: AbortS
   return (await res.json()) as ToolboxJob
 }
 
-export async function downloadPdfJobResult(
+export async function downloadJobResult(
   jobId: string,
   jobToken: string,
   signal?: AbortSignal,
-): Promise<{ blob: Blob; filename: string }> {
+): Promise<{ blob: Blob; filename: string; mime: string }> {
   const res = await fetch(`${TOOLBOX_API_PREFIX}/jobs/${encodeURIComponent(jobId)}/result`, {
     method: 'GET',
     credentials: 'same-origin',
@@ -294,11 +437,12 @@ export async function downloadPdfJobResult(
   const disp = res.headers.get('content-disposition') || ''
   const match = disp.match(/filename="([^"]+)"/i)
   const filename = match?.[1] || `toolbox-result-${jobId.slice(0, 8)}.bin`
+  const mime = res.headers.get('content-type') || 'application/octet-stream'
   const blob = await res.blob()
-  return { blob, filename }
+  return { blob, filename, mime }
 }
 
-export async function cancelPdfJob(jobId: string, jobToken: string): Promise<ToolboxJob | null> {
+export async function cancelJob(jobId: string, jobToken: string): Promise<ToolboxJob | null> {
   const res = await fetch(`${TOOLBOX_API_PREFIX}/jobs/${encodeURIComponent(jobId)}`, {
     method: 'DELETE',
     credentials: 'same-origin',
@@ -313,6 +457,12 @@ export async function cancelPdfJob(jobId: string, jobToken: string): Promise<Too
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '0 B'
   if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+export function formatMinutesText(seconds?: number): string {
+  const s = seconds && seconds > 0 ? seconds : 180
+  if (s % 60 === 0) return `${Math.round(s / 60)} 分钟`
+  return `${s} 秒`
 }

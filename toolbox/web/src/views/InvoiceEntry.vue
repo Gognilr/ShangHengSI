@@ -1,27 +1,28 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
-import { ArrowLeft, Eraser, FilePlus2, HardDrive } from '@lucide/vue'
 import { localSources } from '@/components/invoice/localSources'
 import InvoiceLayout from '@/components/invoice/print/InvoiceLayout.vue'
+import InvoicePrintPreview from '@/components/invoice/print/InvoicePrintPreview.vue'
 import type { InvoiceFace } from '@/components/invoice/print/faces'
+import { arrangeInvoiceSheets, defaultPrintLayout, type PrintLayout } from '@/components/invoice/print/layout'
 import { faceKey } from '@/components/invoice/print/selection'
 import { useInvoicePrint } from '@/components/invoice/print/useInvoicePrint'
-import SiNotice from '@/components/ui/SiNotice.vue'
-import FilePicker from '../components/FilePicker.vue'
+import ToolboxIcon from '../components/ToolboxIcon.vue'
 import { formatBytes } from '../api/toolbox'
 import { useToolboxState } from '../composables/useToolboxState'
-import { getFileExtension } from '../utils/fileRouting'
+import { getFileBadgeStyle, getFileExtension } from '../utils/fileRouting'
 
-const props = defineProps<{
-  initialFiles?: File[]
-}>()
-
-const emit = defineEmits<{
-  back: []
-}>()
-
-const { capabilities, state } = useToolboxState()
+const { capabilities, selectedFiles, state, goHome, setSelectedFiles } = useToolboxState()
 const engine = useInvoicePrint()
+
+const backLabel = computed(() => {
+  if (state.returnOrigin === 'match') return '适用工具'
+  if (state.returnOrigin === 'all') return '全部工具'
+  return '首页'
+})
+
+const fileInputRef = ref<HTMLInputElement>()
+const dragOver = ref(false)
 
 const originals = shallowRef<File[]>([])
 const printSources = shallowRef(new Map<string, File>())
@@ -30,9 +31,15 @@ const removed = ref(new Set<string>())
 const overrides = ref(new Map<string, boolean>())
 const printLocked = ref(false)
 const readingFiles = ref(false)
+const exporting = ref(false)
 const error = ref('')
 const notice = ref('')
-const pickerRef = ref<InstanceType<typeof FilePicker>>()
+
+// D6 主界面快捷排版设置（映射到原组件行列配置）
+const perPage = ref<1 | 2 | 4>(2)
+const showCutLines = ref(true)
+const currentPageIdx = ref(0)
+const advancedOpen = ref(false)
 
 let localOffset = 0
 let localSession = new AbortController()
@@ -51,6 +58,39 @@ const selectedFaces = computed(() =>
 )
 const totalBytes = computed(() => originals.value.reduce((sum, f) => sum + f.size, 0))
 
+const firstBadge = computed(() => {
+  const first = originals.value[0]
+  return first ? getFileBadgeStyle(first.name) : { label: 'OFD', color: '#b45a2d' }
+})
+
+const quickLayout = computed<PrintLayout>(() => {
+  const rows = perPage.value === 1 ? 1 : 2
+  const columns = perPage.value === 4 ? 2 : 1
+  return {
+    ...defaultPrintLayout,
+    paperWidthMm: 210,
+    paperHeightMm: 297,
+    rows,
+    columns,
+    margins: { top: 8, right: 8, bottom: 8, left: 8 },
+    fit: 'shrink',
+    cutLines: showCutLines.value,
+  }
+})
+
+const quickSheets = computed(() => {
+  if (!selectedFaces.value.length) return []
+  return arrangeInvoiceSheets(selectedFaces.value, quickLayout.value)
+})
+
+const activeSheet = computed(() => quickSheets.value[currentPageIdx.value])
+
+watch(quickSheets, list => {
+  if (currentPageIdx.value >= list.length) {
+    currentPageIdx.value = Math.max(0, list.length - 1)
+  }
+})
+
 function precheckGuestInvoiceFiles(incoming: readonly File[]): string {
   if (!incoming.length) return '没有可读取的文件。'
   const limits = invoiceLimits.value
@@ -58,10 +98,10 @@ function precheckGuestInvoiceFiles(incoming: readonly File[]): string {
   for (const file of incoming) {
     const ext = getFileExtension(file.name)
     if (!allowed.has(ext)) {
-      return `“${file.name}”不是匿名发票打印支持的散件格式（仅支持 PDF、OFD、XML、JPG/JPEG、PNG）。`
+      return `“${file.name}”不是发票打印支持的格式（支持 PDF、OFD、XML、JPG/JPEG、PNG）。`
     }
     if (file.size > limits.max_single_bytes) {
-      return `“${file.name}”超过单件上限 ${formatBytes(limits.max_single_bytes)}，请拆分后重选（不转服务器处理）。`
+      return `“${file.name}”超过单件上限 ${formatBytes(limits.max_single_bytes)}，请拆分后重选。`
     }
   }
   const combinedCount = originals.value.length + incoming.length
@@ -107,6 +147,23 @@ async function appendFiles(list: File[]) {
   }
 }
 
+function triggerPick() {
+  fileInputRef.value?.click()
+}
+
+function onFileChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  const picked = input.files ? Array.from(input.files) : []
+  input.value = ''
+  if (picked.length) void appendFiles(picked)
+}
+
+function onDrop(event: DragEvent) {
+  dragOver.value = false
+  const dropped = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : []
+  if (dropped.length) void appendFiles(dropped)
+}
+
 function onSelectFace(face: InvoiceFace, selected: boolean) {
   const next = new Map(overrides.value)
   next.set(faceKey(face), selected)
@@ -117,6 +174,35 @@ function onRemoveFace(face: InvoiceFace) {
   const next = new Set(removed.value)
   next.add(faceKey(face))
   removed.value = next
+}
+
+async function handlePrintSheets() {
+  if (!quickSheets.value.length || exporting.value) return
+  exporting.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    const res = await engine.print(quickSheets.value, 1)
+    notice.value = res.message || '已打开浏览器打印预览（原件不变）。'
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : '生成排版副本失败，请重试。'
+  } finally {
+    exporting.value = false
+  }
+}
+
+async function handleDownloadCopy() {
+  if (!quickSheets.value.length || exporting.value) return
+  exporting.value = true
+  error.value = ''
+  try {
+    await engine.savePdf(quickSheets.value, '发票排版.pdf')
+    notice.value = '已开始下载排版副本（发票排版.pdf），原件不变。'
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : '导出排版副本失败。'
+  } finally {
+    exporting.value = false
+  }
 }
 
 function clearBatch() {
@@ -131,84 +217,97 @@ function clearBatch() {
   printLocked.value = false
   readingFiles.value = false
   localOffset = 0
+  currentPageIdx.value = 0
+  advancedOpen.value = false
   error.value = ''
   notice.value = ''
 }
 
-watch(() => state.clearVersion, () => {
+function handleBack() {
   clearBatch()
-})
+  setSelectedFiles([])
+  goHome(true)
+}
+
+watch(() => state.clearVersion, () => clearBatch())
 
 onMounted(() => {
-  if (props.initialFiles?.length) {
-    void appendFiles(props.initialFiles)
-  }
+  const compatible = selectedFiles.value.filter(f => /\.(pdf|ofd|xml|jpg|jpeg|png)$/i.test(f.name))
+  if (compatible.length) void appendFiles(compatible)
 })
 
 onBeforeUnmount(() => {
   clearBatch()
+  setSelectedFiles([])
 })
 </script>
 
 <template>
-  <section class="inv-entry">
-    <header class="work-bar">
-      <div class="bar-left">
-        <button type="button" class="tb-btn tb-btn-sm" @click="emit('back')">
-          <ArrowLeft :size="15" />返回首页
+  <div>
+    <input
+      ref="fileInputRef"
+      type="file"
+      multiple
+      accept=".pdf,.ofd,.xml,.jpg,.jpeg,.png"
+      class="si-hidden-input"
+      aria-label="选择发票文件"
+      @change="onFileChange"
+    />
+
+    <!-- 顶栏（D6 1:1） -->
+    <div class="si-bar si-head">
+      <div class="si-line">
+        <button type="button" class="si-return" @click="handleBack">
+          <ToolboxIcon name="arrow-left" />{{ backLabel }}
         </button>
         <h1>发票打印</h1>
-        <span class="tb-pill tb-pill-local"><HardDrive :size="12" />仅本机排版 · 不上传</span>
       </div>
-      <div class="bar-right">
-        <span v-if="originals.length" class="batch-stat">
-          已载入 {{ originals.length }} / {{ invoiceLimits.max_files }} 件 · {{ formatBytes(totalBytes) }} / {{ formatBytes(invoiceLimits.max_total_bytes) }}
-        </span>
-        <button
-          v-if="originals.length"
-          type="button"
-          class="tb-btn tb-btn-sm"
-          :disabled="readingFiles || printLocked"
-          @click="pickerRef?.openPicker()"
-        >
-          <FilePlus2 :size="15" />追加票据
-        </button>
-        <button
-          type="button"
-          class="tb-btn tb-btn-sm"
-          :disabled="!originals.length && !error"
-          @click="clearBatch"
-        >
-          <Eraser :size="15" />清空本次文件
-        </button>
-      </div>
-    </header>
-
-    <SiNotice v-if="error" type="error" title="本机发票读取或校验未通过" :description="error" />
-    <SiNotice v-if="notice" type="info" :title="notice" />
-
-    <div v-if="!originals.length" class="empty-stage">
-      <FilePicker
-        ref="pickerRef"
-        accept=".pdf,.ofd,.xml,.jpg,.jpeg,.png"
-        :multiple="true"
-        title="拖入或选择电子发票散件（仅本机排版）"
-        :hint="`支持 PDF、OFD、XML、JPG/JPEG、PNG。单件 ≤ ${formatBytes(invoiceLimits.max_single_bytes)}，累计 ≤ ${invoiceLimits.max_files} 件且合计 ≤ ${formatBytes(invoiceLimits.max_total_bytes)}。导出为 300 DPI 排版副本，不覆盖原件。`"
-        button-label="选择发票文件"
-        @select="appendFiles"
-      />
+      <span class="si-tag si-teal">
+        <ToolboxIcon name="monitor" />仅在本机
+      </span>
     </div>
 
-    <div v-else class="layout-host">
-      <div class="hidden-picker">
-        <FilePicker
-          ref="pickerRef"
-          accept=".pdf,.ofd,.xml,.jpg,.jpeg,.png"
-          :multiple="true"
-          :compact="true"
-          @select="appendFiles"
-        />
+    <!-- 空状态：选择发票 -->
+    <div
+      v-if="!originals.length"
+      class="si-box si-result"
+      :class="{ 'is-dragover': dragOver }"
+      @dragover.prevent="dragOver = true"
+      @dragleave.prevent="dragOver = false"
+      @drop.prevent="onDrop"
+    >
+      <svg class="si-art" style="width:120px;margin:0 auto 12px" viewBox="0 0 155 110" aria-hidden="true">
+        <use href="#si-inv" />
+      </svg>
+      <h2>选择要排版打印的发票</h2>
+      <div class="si-desc">
+        支持 PDF、OFD、XML、JPG/JPEG、PNG（单件 ≤ {{ formatBytes(invoiceLimits.max_single_bytes) }}，累计 ≤ {{ invoiceLimits.max_files }} 件）。
       </div>
+      <div v-if="error" class="si-error">{{ error }}</div>
+      <div class="si-line" style="margin-top:20px">
+        <button type="button" class="si-action" @click="triggerPick">选择发票文件</button>
+      </div>
+      <div class="si-mini" style="margin-top:12px">文件不上传，离开后清空本次选择</div>
+    </div>
+
+    <!-- 高级票据管理与原组件完整排版区（点击“调整票据”展开，保留去重/勾选/纸型/边距/份数等全部原能力） -->
+    <div v-else-if="advancedOpen" class="si-box">
+      <div class="si-bar" style="margin-bottom:14px">
+        <div class="si-line">
+          <h2>调整票据与完整排版</h2>
+          <span class="si-mini">已载入 {{ originals.length }} 件 · {{ formatBytes(totalBytes) }}</span>
+        </div>
+        <div class="si-line">
+          <button type="button" class="si-outline" :disabled="readingFiles || printLocked" @click="triggerPick">
+            <ToolboxIcon name="plus" />追加票据
+          </button>
+          <button type="button" class="si-outline" @click="clearBatch">清空本次文件</button>
+          <button type="button" class="si-action" @click="advancedOpen = false">返回快捷预览</button>
+        </div>
+      </div>
+
+      <div v-if="error" class="si-warn-box" style="margin-bottom:12px">{{ error }}</div>
+
       <InvoiceLayout
         v-model:locked="printLocked"
         :engine="engine"
@@ -223,57 +322,131 @@ onBeforeUnmount(() => {
         @remove="onRemoveFace"
       />
     </div>
-  </section>
+
+    <!-- D6 快捷双栏工作区（1:1 对齐 D6 原图） -->
+    <div v-else class="si-split">
+      <div class="si-box">
+        <div class="si-line">
+          <span class="si-type" :style="{ '--c': firstBadge.color }">{{ firstBadge.label }}</span>
+          <div class="si-text">
+            <b>已选 {{ selectedFaces.length || originals.length }} 张发票</b>
+            <small>A4 排版预览</small>
+          </div>
+          <button type="button" class="si-return" @click="advancedOpen = true">
+            <ToolboxIcon name="swap" />调整票据
+          </button>
+        </div>
+
+        <div v-if="error" class="si-warn-box" style="margin-top:10px">{{ error }}</div>
+
+        <div class="si-stage inv-stage">
+          <div v-if="readingFiles && !activeSheet" class="si-mini" style="padding:40px">
+            正在本机解析票面…
+          </div>
+          <div v-else-if="activeSheet" class="inv-preview-shell">
+            <InvoicePrintPreview
+              :engine="engine"
+              :sheet="activeSheet"
+              :index="currentPageIdx"
+              :reading="readingFiles"
+            />
+          </div>
+          <div v-else class="si-mini" style="padding:32px">当前没有勾选可排版的票面，请点击“调整票据”。</div>
+        </div>
+
+        <div class="si-line" style="justify-content:center;margin-top:8px">
+          <button
+            type="button"
+            class="si-sm"
+            aria-label="上一页"
+            :disabled="currentPageIdx <= 0"
+            @click="currentPageIdx -= 1"
+          >
+            <ToolboxIcon name="chevron-left" />
+          </button>
+          <span class="si-mini">排版预览　{{ quickSheets.length ? currentPageIdx + 1 : 0 }} / {{ quickSheets.length }}</span>
+          <button
+            type="button"
+            class="si-sm"
+            aria-label="下一页"
+            :disabled="currentPageIdx >= quickSheets.length - 1"
+            @click="currentPageIdx += 1"
+          >
+            <ToolboxIcon name="chevron-right" />
+          </button>
+        </div>
+      </div>
+
+      <!-- 右侧：排版设置（D6 1:1） -->
+      <aside class="si-box si-side">
+        <div class="si-bar">
+          <h2>排版设置</h2>
+        </div>
+
+        <div>
+          <span class="si-label">每张 A4 放几张票</span>
+          <div class="si-line si-tiny">
+            <button type="button" class="si-switch" :aria-pressed="perPage === 2" @click="perPage = 2">2 张</button>
+            <button type="button" class="si-switch" :aria-pressed="perPage === 1" @click="perPage = 1">1 张</button>
+            <button type="button" class="si-switch" :aria-pressed="perPage === 4" @click="perPage = 4">4 张</button>
+          </div>
+        </div>
+
+        <div>
+          <span class="si-label">裁切线</span>
+          <div class="si-line si-tiny">
+            <button type="button" class="si-switch" :aria-pressed="showCutLines" @click="showCutLines = true">显示</button>
+            <button type="button" class="si-switch" :aria-pressed="!showCutLines" @click="showCutLines = false">隐藏</button>
+          </div>
+        </div>
+
+        <div class="si-explain">打印和导出均使用排版副本，原件不变。</div>
+
+        <details class="si-more">
+          <summary>更多设置</summary>
+          <div class="si-more-body">
+            <button type="button" class="si-outline" style="width:100%" @click="triggerPick">
+              <ToolboxIcon name="plus" />追加票据
+            </button>
+            <button type="button" class="si-outline" style="width:100%" @click="handleDownloadCopy">
+              <ToolboxIcon name="download" />下载排版副本 PDF
+            </button>
+            <button type="button" class="si-outline" style="width:100%" @click="advancedOpen = true">
+              打开完整排版与去重设置
+            </button>
+          </div>
+        </details>
+
+        <div v-if="notice" class="si-mini" style="color:var(--accent)">{{ notice }}</div>
+
+        <section>
+          <div class="si-bar">
+            <b>输出副本</b>
+            <span class="si-mini">PDF</span>
+          </div>
+          <div style="overflow-wrap:anywhere;margin:5px 0 15px" class="si-mini">发票排版.pdf</div>
+          <button
+            type="button"
+            class="si-action"
+            :disabled="exporting || !quickSheets.length"
+            @click="handlePrintSheets"
+          >
+            <ToolboxIcon name="print" />{{ exporting ? '正在生成副本…' : '预览打印' }}
+          </button>
+          <div class="si-note">
+            <ToolboxIcon name="monitor" />文件不上传，离开后清空本次选择。
+          </div>
+        </section>
+      </aside>
+    </div>
+  </div>
 </template>
 
 <style scoped>
-.inv-entry {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding: 16px 24px 20px;
+.inv-stage {
+  min-height: 340px;
 }
-.work-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 16px;
-  border-radius: var(--si-radius-md);
-  border: 1px solid var(--si-hair);
-  background: var(--si-surface-1);
-}
-.bar-left, .bar-right {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-}
-.work-bar h1 {
-  margin: 0;
-  font-size: 18px;
-  line-height: 24px;
-  font-weight: 600;
-  color: var(--si-ink-1);
-}
-.batch-stat {
-  font: var(--si-font-aux);
-  color: var(--si-ink-3);
-}
-.empty-stage {
-  width: min(860px, 100%);
-  margin: 40px auto 0;
-}
-.layout-host {
-  flex: 1;
-  min-height: 620px;
-  display: flex;
-  flex-direction: column;
-}
-.hidden-picker {
-  display: none;
+.inv-preview-shell {
+  width: min(100%, 280px);
 }
 </style>
