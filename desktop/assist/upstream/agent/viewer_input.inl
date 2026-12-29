@@ -1,0 +1,313 @@
+// 此文件由 viewer_window.cpp 引入。窗口行为不改变员工端的任何权限。
+void ViewerUI::Act(int id) {
+  if (id == Disabled || id == Title || id == None) return;
+  if (id >= Fit && id <= Twice) {
+    zoom = kRatios[id - Fit];
+    pan_x = pan_y = .5;
+    ResetMenu();
+    return;
+  }
+  if (id >= Low && id <= High) {
+    quality = id;
+    Refresh();
+    return;
+  }
+  if (id >= Speed && id <= Detail) {
+    preference = id;
+    Refresh();
+    return;
+  }
+  if (id >= BindFull && id <= BindCursor) {
+    notice.clear();
+    edit = id - BindFull;
+    Refresh();
+    return;
+  }
+  switch (id) {
+    case Fullscreen:
+      ToggleFullscreen();
+      return;
+    case Minimize:
+      ResetMenu();
+      ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_MINIMIZE);
+      return;
+    case Maximize:
+      ToggleMaximize();
+      return;
+    case End:
+      SendMessageW(hwnd, WM_CLOSE, 0, 0);
+      return;
+    case Expand:
+    case Fold:
+      folded = id == Fold && !folded;
+      peek = false;
+      enter = leave = 0;
+      ResetMenu();
+      return;
+    case Scale:
+    case Picture:
+    case More:
+      anchor = id;
+      ResetMenu(menu == id ? None : id);
+      return;
+    case Stats:
+    case Input:
+    case Keys:
+    case Combos:
+      parent = menu;
+      ResetMenu(id);
+      return;
+    case Back:
+      ResetMenu(parent);
+      parent = anchor;
+      return;
+    case CloseMenu:
+      ResetMenu();
+      return;
+    case Pause:
+      if (Control()) {
+        pause = !pause;
+        UpdateTitle();
+        ResetMenu();
+      }
+      return;
+    case Local:
+    case Hidden:
+      cursor = id;
+      SendMessageW(hwnd, WM_SETCURSOR, (WPARAM)hwnd, HTCLIENT);
+      break;
+    case InvertWheel:
+      if (Control()) invert = !invert;
+      break;
+    case SystemKeys:
+      if (Control()) system_keys = !system_keys;
+      break;
+    case SideKeys:
+      if (Control()) side_keys = !side_keys;
+      break;
+    case ShowStats:
+      show_stats = !show_stats;
+      break;
+    case ResetKeys:
+      edit = -1;
+      for (auto chord : defaults) {
+        if (!RegisterHotKey(hwnd, 2, chord.mods | MOD_NOREPEAT, chord.key)) {
+          Notice(L"默认快捷键已被占用");
+          return;
+        }
+        UnregisterHotKey(hwnd, 2);
+      }
+      bindings = defaults;
+      notice.clear();
+      break;
+    case SendTab:
+    case SendDesktop:
+    case SendStart:
+    case SendEsc: {
+      if (!Control() || pause) return;
+      ResetMenu();
+      if (!CanSend(Focused())) return;
+      UINT first = id == SendTab ? VK_MENU : id == SendEsc ? VK_ESCAPE : VK_LWIN;
+      UINT second = id == SendTab ? VK_TAB : id == SendDesktop ? 'D' : 0;
+      // 明确选中的远端组合键不走本机快捷键（例如全屏时发送 Esc）。
+      auto emit = [&](UINT key, bool down) {
+        source.on_input_(
+            {{"kind", down ? "key_down" : "key_up"}, {"vk", key}, {"extended", key == VK_LWIN}});
+      };
+      emit(first, true);
+      if (second) {
+        emit(second, true);
+        emit(second, false);
+      }
+      emit(first, false);
+      return;
+    }
+  }
+  Refresh();
+}
+
+void ViewerUI::ReleaseInputs() {
+  if (source.on_input_) {
+    for (auto [key, ext] : held)
+      source.on_input_({{"kind", "key_up"}, {"vk", key}, {"extended", ext}});
+    for (auto& [button, pos] : buttons)
+      source.on_input_(
+          {{"kind", "mouse_up"}, {"button", button}, {"nx", pos.first}, {"ny", pos.second}});
+  }
+  held.clear();
+  bool release = !buttons.empty() && hwnd && GetCapture() == hwnd;
+  buttons.clear();
+  if (release) ReleaseCapture();
+}
+
+void ViewerUI::Key(UINT key, bool down, bool extended, UINT mods, bool repeat) {
+  if (!down) {
+    auto it = held.find(key);
+    if (it != held.end()) {
+      source.on_input_({{"kind", "key_up"}, {"vk", key}, {"extended", it->second}});
+      held.erase(it);
+    }
+    return;
+  }
+  if (key == VK_ESCAPE && (edit >= 0 || menu || full)) {
+    if (repeat) return;
+    if (edit >= 0) {
+      edit = -1;
+      notice.clear();
+      Refresh();
+    } else if (menu)
+      ResetMenu();
+    else
+      ToggleFullscreen();
+    return;
+  }
+  if (edit >= 0) {
+    if (repeat || key == VK_CONTROL || key == VK_MENU || key == VK_SHIFT) return;
+    if (!(mods & (MOD_CONTROL | MOD_ALT)) ||
+        !((key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9') ||
+          (key >= VK_F1 && key <= VK_F24))) {
+      Notice(L"请用 Ctrl 或 Alt 加字母、数字或功能键");
+      return;
+    }
+    Chord chord{key, mods};
+    for (int i = 0; i < 3; ++i)
+      if (i != edit && bindings[i] == chord) {
+        Notice(L"快捷键已被使用");
+        return;
+      }
+    if (!RegisterHotKey(hwnd, 2, mods | MOD_NOREPEAT, key)) {
+      Notice(L"快捷键已被占用");
+      return;
+    }
+    UnregisterHotKey(hwnd, 2);
+    bindings[edit] = chord;
+    edit = -1;
+    notice.clear();
+    Refresh();
+    return;
+  }
+  for (int i = 0; i < 3; ++i) {
+    if (bindings[i] == Chord{key, mods}) {
+      if (!repeat) {
+        ReleaseInputs();
+        Act(i == 0 ? Fullscreen : i == 1 ? Minimize : cursor == Local ? Hidden : Local);
+      }
+      return;
+    }
+  }
+  if (!CanSend(Focused()) || (mods & MOD_ALT && (key == VK_F4 || key == VK_TAB)) ||
+      (key == VK_DELETE && (mods & MOD_CONTROL) && (mods & MOD_ALT)) ||
+      (!system_keys && (key == VK_LWIN || key == VK_RWIN || key == VK_MENU)))
+    return;
+  held[key] = extended;
+  source.on_input_({{"kind", "key_down"}, {"vk", key}, {"extended", extended}});
+}
+
+void ViewerUI::Mouse(UINT msg, WPARAM w, int x, int y, bool focused) {
+  if (msg == WM_MOUSEWHEEL) {
+    POINT p{x, y};
+    ScreenToClient(hwnd, &p);
+    x = p.x;
+    y = p.y;
+    if (menu) {
+      scroll = std::clamp(scroll - (GET_WHEEL_DELTA_WPARAM(w) > 0 ? D(48) : -D(48)), 0, max_scroll);
+      Refresh();
+      return;
+    }
+  }
+  int hit = HitTest(x, y);
+  auto now = GetTickCount64();
+  if (msg == WM_MOUSEMOVE) {
+    TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd};
+    TrackMouseEvent(&track);
+    mouse_x = x;
+    mouse_y = y;
+    if (hit != hover) {
+      hover = hit;
+      hover_since = hit ? now : 0;
+      Refresh();
+    }
+    if (folded && !peek && !pressed && float_bar.Has(x, y)) {
+      if (!enter) enter = now;
+    } else
+      enter = 0;
+    if (peek && !menu && !bar.Has(x, y) && !pressed) {
+      if (!leave) leave = now;
+    } else
+      leave = 0;
+  }
+
+  if (msg == WM_LBUTTONDOWN && (hit || menu)) {
+    ReleaseInputs();
+    if (!hit || (menu && !panel.Has(x, y) && !bar.Has(x, y))) {
+      ResetMenu();
+      return;
+    }
+    pressed = hit;
+    if (hit == Grip) grab = x - float_bar.x;
+    SetCapture(hwnd);
+  }
+  if (pressed == Grip || pressed == Navigator) {
+    dragging = true;
+    enter = 0;
+    if (pressed == Grip) {
+      grip_position = std::clamp((x - grab) / double(std::max(1, cw - float_bar.w)), 0., 1.);
+    } else {
+      auto position = [](int click, int size, int shown, int all) {
+        if (shown >= all) return .5;
+        return std::clamp((double(click) * all / size - .5 * shown) / (all - shown), 0., 1.);
+      };
+      pan_x = position(x - nav.x, nav.w, view.clip.w, view.image.w);
+      pan_y = position(y - nav.y, nav.h, view.clip.h, view.image.h);
+    }
+    Refresh();
+  }
+  if (pressed) {
+    if (msg == WM_LBUTTONUP) {
+      int action = pressed;
+      pressed = None;
+      dragging = false;
+      ReleaseCapture();
+      if (hit == action && hit != Grip && hit != Navigator) Act(action);
+    }
+    return;
+  }
+  if (hit || menu || !CanSend(focused)) {
+    if (!buttons.empty()) ReleaseInputs();
+    return;
+  }
+  double nx = 0, ny = 0;
+  if (!view.Map(x, y, nx, ny)) {
+    if (!buttons.empty()) ReleaseInputs();
+    return;
+  }
+  if (msg == WM_MOUSEMOVE) {
+    for (auto& entry : buttons) entry.second = {nx, ny};
+    source.on_input_({{"kind", "mouse_move"}, {"nx", nx}, {"ny", ny}});
+  } else if (msg == WM_MOUSEWHEEL) {
+    int delta = GET_WHEEL_DELTA_WPARAM(w);
+    source.on_input_(
+        {{"kind", "mouse_wheel"}, {"nx", nx}, {"ny", ny}, {"delta", invert ? -delta : delta}});
+  } else {
+    bool down = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN ||
+                msg == WM_XBUTTONDOWN;
+    std::string button;
+    if (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP) {
+      if (!side_keys) return;
+      button = GET_XBUTTON_WPARAM(w) == XBUTTON2 ? "forward" : "back";
+    } else if (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP)
+      button = "middle";
+    else if (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP)
+      button = "right";
+    else
+      button = "left";
+    if (down) {
+      buttons[button] = {nx, ny};
+      SetCapture(hwnd);
+    } else if (!buttons.erase(button))
+      return;
+    source.on_input_(
+        {{"kind", down ? "mouse_down" : "mouse_up"}, {"button", button}, {"nx", nx}, {"ny", ny}});
+    if (buttons.empty() && GetCapture() == hwnd) ReleaseCapture();
+  }
+}

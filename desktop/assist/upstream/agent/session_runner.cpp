@@ -336,9 +336,10 @@ class SessionController {
     params.enable_srtp = true;
     params.video_content_type = MiniRtcVideoContentTypeScreenContent;
     params.video_quality = MiniRtcVideoQualityHigh;
-    params.video_frame_rate = 15;
+    // 当前单屏 GDI 路径最高支持 30 帧，实际接收帧率由查看器独立统计。
+    params.video_frame_rate = 30;
     params.video_degradation_preference =
-        MiniRtcVideoDegradationPreferenceMaintainResolution;
+        MiniRtcVideoDegradationPreferenceBalanced;
     params.on_signal_exchange = &SessionController::Exchange;
     params.user_id = "";
     params.user_data = this;
@@ -368,6 +369,7 @@ class SessionController {
       params.user_id = login_.id().c_str();
     }
     params.on_connection_status = &SessionController::OnConnectionStatusStatic;
+    if (role_ == "admin") params.on_net_status_report = &SessionController::OnNetwork;
     params.on_receive_video_frame =
         &SessionController::OnReceiveVideoFrameStatic;
     params.on_receive_data_buffer =
@@ -404,7 +406,10 @@ class SessionController {
       // 待官方消费和对端身份均已核对后，由监控线程开启获准屏。
       capture_pending_.store(true);
     } else {
-      viewer_.Start(session_id_.substr(0, 8), granted_mode_ == "control",
+      ViewerInfo info{cmd.viewer_name, cmd.viewer_device,
+                      1 + std::stoi(screen_id_.substr(7)),
+                      int(cmd.display_width), int(cmd.display_height)};
+      viewer_.Start(std::move(info), granted_mode_ == "control",
           [this](const nlohmann::json& evt) { SendControlEvent(evt); },
           [this]() { RequestStop("admin_ended", kExitOk); });
     }
@@ -414,7 +419,7 @@ class SessionController {
       if (stop_requested_.load()) return;
       const bool cap_ok = capture_.Start(
           target_display_, topology_version_, config_.max_stream_height,
-          config_.fallback_stream_height, 15,
+          config_.fallback_stream_height, 30,
           [this](const uint8_t* nv12, size_t size, uint32_t w, uint32_t h) {
             OnCapturedFrame(nv12, size, w, h);
           },
@@ -651,6 +656,27 @@ class SessionController {
     }
   }
 
+  // 不复制端点、登录标识等敏感字段。初始登录回调的零计数不是测量结果。
+  static void OnNetwork(const char*, size_t, MiniRtcTraversalMode path,
+                        const MiniRtcNetTrafficStats* report, const char* remote,
+                        size_t n, void* context) {
+    auto* self = static_cast<SessionController*>(context);
+    if (!self || !report || self->stop_requested_ || !self->connected_ ||
+        !self->MatchesPeer(remote, n) || path == MiniRtcTraversalUnknown) return;
+    ViewerStats stats;
+    stats.direct = path == MiniRtcTraversalP2P;
+    stats.encrypted = report->srtp_active;
+    stats.rtt = report->rtt_ms;
+    const auto& video = report->video_inbound_stats;
+    if (video.rtp_packet_count) {
+      stats.bitrate = video.bitrate;
+      if (video.bitrate) stats.loss = video.loss_rate;
+    }
+    stats.decoder.assign(report->video_decoder,
+        strnlen_s(report->video_decoder, sizeof(report->video_decoder)));
+    self->viewer_.UpdateNetwork(std::move(stats));
+  }
+
   static void OnReceiveVideoFrameStatic(const MiniRtcVideoFrame* video_frame,
                                         const char* remote, size_t n, const char* stream,
                                         size_t len, void* user_data) {
@@ -658,10 +684,11 @@ class SessionController {
     if (!self || !video_frame || self->stop_requested_.load() ||
         self->role_ != "admin" || !self->connected_ || !self->MatchesPeer(remote,n) ||
         !stream || std::string(stream,len) != self->screen_id_) return;
-    self->frame_width_ = video_frame->width;
-    self->frame_height_ = video_frame->height;
-    if (video_frame->data && video_frame->size > 0 && video_frame->width >= 2 &&
-        video_frame->height >= 2) {
+    const auto w = video_frame->width, h = video_frame->height;
+    if (w < 2 || h < 2 || (w | h) & 1 || w > 65535 || h > 65535) return;
+    if (video_frame->data && video_frame->size >= static_cast<size_t>(w) * h * 3 / 2) {
+      self->frame_width_ = w;
+      self->frame_height_ = h;
       self->viewer_.PushNv12Frame(
           reinterpret_cast<const uint8_t*>(video_frame->data),
           video_frame->size, video_frame->width, video_frame->height);
@@ -675,6 +702,8 @@ class SessionController {
       std::vector<uint8_t> tmp(nv12_size);
       if (video_frame->native_frame->copy_to_nv12(
               video_frame->native_frame->owner, tmp.data(), tmp.size()) == 0) {
+        self->frame_width_ = w;
+        self->frame_height_ = h;
         self->viewer_.PushNv12Frame(tmp.data(), tmp.size(), video_frame->width,
                                     video_frame->height);
       }

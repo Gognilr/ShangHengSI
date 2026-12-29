@@ -1,10 +1,12 @@
 // 虚构黑白卡只进内存，复用 MiniRTC 软件编解码及 SI-02B 查看器的像素转换。
-// 直接编入原转换函数，避免为测试改变查看器的公开接口。没有窗口、采集和网络。
+// 默认无窗口。显式传目录仅在独立桌面验证自建查看器，不采集桌面或连接网络。
 #include "../upstream/agent/viewer_window.cpp"
 #include "video/encode/openh264/openh264_encoder.h"
 #include "video/decode/openh264/openh264_decoder.h"
 
-int main() {
+#include "viewer-offline.h"
+
+int wmain(int argc, wchar_t** argv) {
   using namespace minirtc;
   constexpr int w = 320, h = 192;
   auto clock = std::make_shared<SystemClock>();
@@ -24,6 +26,7 @@ int main() {
   int frames = 0;
   bool valid = false;
   int decode_status = -1;
+  std::vector<uint8_t> decoded;
   int status = encoder.Encode(input, [&](const EncodedFrame& encoded) {
     if (encoded.FrameType() != kVideoFrameKey || !encoded.Size()) return -1;
     auto compressed = std::make_unique<ReceivedFrame>(encoded.Buffer(), encoded.Size());
@@ -34,6 +37,7 @@ int main() {
           frame->Size() != nv12.size()) return;
       std::vector<uint8_t> pixels(w * h * 4);
       shangheng::assist::ConvertNv12ToBgra(frame->Buffer(), w, h, pixels.data());
+      if (argc == 2) decoded.assign(frame->Buffer(), frame->Buffer() + frame->Size());
       const int top = (h / 4 * w + w / 2) * 4;
       const int bottom = (3 * h / 4 * w + w / 2) * 4;
       valid = pixels[top + 3] == 255 && pixels[bottom + 3] == 255;
@@ -44,5 +48,6 @@ int main() {
   });
   if (status || decode_status || frames != 1 || !valid) return 2;
   std::puts("OpenH264 320x192 IDR -> NV12 -> BGRA OK");
+  if (argc == 2) return shangheng::assist::ViewerTest::Run(argv[1], decoded, w, h);
   return 0;
 }
