@@ -197,6 +197,7 @@ class SpoolEngineClient:
         *,
         engine_name: str | None = None,
         subroot: str | None = None,
+        zone_dir: Path | None = None,
         alive_filename: str | None = None,
         secret_broker: SecretBroker | None = None,
         clock: Callable[[], float] = time.time,
@@ -205,7 +206,10 @@ class SpoolEngineClient:
         self.spool_dir = Path(spool_dir)
         self.engine_name = engine_name or self.ENGINE_NAME
         self.subroot = subroot
-        self.zone_dir = self.spool_dir / subroot if subroot else self.spool_dir
+        if zone_dir is not None:
+            self.zone_dir = Path(zone_dir)
+        else:
+            self.zone_dir = self.spool_dir / subroot if subroot else self.spool_dir
         self.alive_filename = alive_filename or self.ALIVE_FILENAME
         self.secret_broker = secret_broker
         self._clock = clock
@@ -235,6 +239,7 @@ class SpoolEngineClient:
         step: int = 1,
         remaining_seconds: int = 180,
         max_output_bytes: int = 100 * 1024 * 1024,
+        max_temp_bytes: int | None = None,
     ) -> None:
         tmp_dir = self.zone_dir / "in" / f"{job_id}.tmp"
         final_dir = self.zone_dir / "in" / job_id
@@ -266,6 +271,13 @@ class SpoolEngineClient:
         if secrets_payload and self.secret_broker is not None:
             secret_nonce = self.secret_broker.put(job_id, secrets_payload)
 
+        budget_obj: dict[str, Any] = {
+            "remaining_seconds": max(1, int(remaining_seconds)),
+            "max_output_bytes": max(1, int(max_output_bytes)),
+        }
+        if max_temp_bytes is not None:
+            budget_obj["max_temp_bytes"] = max(1, int(max_temp_bytes))
+
         manifest = {
             "schema_version": MANIFEST_SCHEMA_VERSION,
             "job_id": job_id,
@@ -274,10 +286,7 @@ class SpoolEngineClient:
             "operation": operation,
             "params": params,
             "files": manifest_files,
-            "budget": {
-                "remaining_seconds": remaining_seconds,
-                "max_output_bytes": max_output_bytes,
-            },
+            "budget": budget_obj,
             "has_secret": bool(secret_nonce),
             "secret_nonce": secret_nonce,
         }
@@ -334,6 +343,17 @@ class SpoolEngineClient:
             page_number=data.get("page_number"),
         )
 
+    def is_job_running(self, job_id: str) -> bool:
+        """检查该任务是否正在执行端运行（work/{job_id} 存在且未产出停止或完成回执）。"""
+        work_dir = self.zone_dir / "work" / job_id
+        if not work_dir.exists():
+            return False
+        if (self.zone_dir / "ready" / f"{job_id}.cancelled").is_file():
+            return False
+        if (self.zone_dir / "ready" / job_id / "result.json").is_file():
+            return False
+        return True
+
     def cancel(self, job_id: str) -> None:
         if self.secret_broker is not None:
             self.secret_broker.revoke(job_id)
@@ -346,7 +366,7 @@ class SpoolEngineClient:
 
 
 class SpoolPdfClient(SpoolEngineClient):
-    """PDF 专用断网容器客户端（兼容 SI-01A 路径 /spool/{in,work,ready,ipc}）。"""
+    """PDF 专用断网容器客户端（支持独立分区 /spool/pdf 与旧路径 /spool）。"""
 
     ALIVE_FILENAME = "pdf-adapter.alive"
     ALIVE_MAX_AGE = 30.0
@@ -357,16 +377,47 @@ class SpoolPdfClient(SpoolEngineClient):
         spool_dir: Path,
         secret_broker: SecretBroker,
         clock: Callable[[], float] = time.time,
+        zone_dir: Path | None = None,
     ) -> None:
         super().__init__(
             spool_dir=spool_dir,
             engine_name="pdf",
             subroot=None,
+            zone_dir=zone_dir,
             alive_filename=self.ALIVE_FILENAME,
             secret_broker=secret_broker,
             clock=clock,
             installed=True,
         )
+
+
+def resolve_spool_zones(spool_dir: Path) -> dict[str, Path]:
+    """解析各引擎与 API 私有分区路径（显式环境变量优先，测试单目录自动兼容）。"""
+    base = Path(spool_dir)
+    pdf_env = os.environ.get("TOOLBOX_PDF_SPOOL_DIR", "").strip()
+    office_env = os.environ.get("TOOLBOX_OFFICE_SPOOL_DIR", "").strip()
+    ocr_env = os.environ.get("TOOLBOX_OCR_SPOOL_DIR", "").strip()
+    api_env = os.environ.get("TOOLBOX_API_SPOOL_DIR", "").strip()
+
+    zones: dict[str, Path] = {}
+    if pdf_env:
+        zones["pdf"] = Path(pdf_env)
+    if office_env:
+        zones["office"] = Path(office_env)
+    if ocr_env:
+        zones["ocr"] = Path(ocr_env)
+    if api_env:
+        zones["api"] = Path(api_env)
+
+    # 若未配置任何独立分区环境变量，则沿用单目录模式（测试兼容）
+    if not zones:
+        return {}
+
+    zones.setdefault("pdf", base)
+    zones.setdefault("office", base / "office")
+    zones.setdefault("ocr", base / "ocr")
+    zones.setdefault("api", base / "api")
+    return zones
 
 
 def build_default_engine_clients(
@@ -375,16 +426,25 @@ def build_default_engine_clients(
     *,
     pdf_executor: EngineExecutor | None = None,
     clock: Callable[[], float] = time.time,
+    zone_dirs: dict[str, Path] | None = None,
 ) -> dict[str, EngineExecutor]:
     """构建三引擎客户端映射；Office 与 OCR 仅在对应环境变量显式启用时标记为已安装。"""
     office_enabled = os.environ.get("TOOLBOX_OFFICE_ENABLED", "0") == "1"
     ocr_enabled = os.environ.get("TOOLBOX_OCR_ENABLED", "0") == "1"
+    z = zone_dirs or {}
     return {
-        "pdf": pdf_executor or SpoolPdfClient(spool_dir=spool_dir, secret_broker=secret_broker, clock=clock),
+        "pdf": pdf_executor
+        or SpoolPdfClient(
+            spool_dir=spool_dir,
+            secret_broker=secret_broker,
+            clock=clock,
+            zone_dir=z.get("pdf"),
+        ),
         "office": SpoolEngineClient(
             spool_dir=spool_dir,
             engine_name="office",
-            subroot="office",
+            subroot=None if "office" in z else "office",
+            zone_dir=z.get("office"),
             alive_filename="office-worker.alive",
             clock=clock,
             installed=office_enabled,
@@ -392,7 +452,8 @@ def build_default_engine_clients(
         "ocr": SpoolEngineClient(
             spool_dir=spool_dir,
             engine_name="ocr",
-            subroot="ocr",
+            subroot=None if "ocr" in z else "ocr",
+            zone_dir=z.get("ocr"),
             alive_filename="ocr-worker.alive",
             clock=clock,
             installed=ocr_enabled,

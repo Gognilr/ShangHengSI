@@ -28,6 +28,7 @@ from .spool_client import (
     PdfExecutor,
     SecretBroker,
     build_default_engine_clients,
+    resolve_spool_zones,
 )
 
 API_PREFIX = "/api/toolbox/v1"
@@ -172,13 +173,17 @@ def create_app(
         else os.environ.get("TOOLBOX_COOKIE_SECURE", "1") != "0"
     )
 
+    zone_dirs = resolve_spool_zones(cfg_spool) if spool_dir is None else {}
+    pdf_zone = zone_dirs.get("pdf", cfg_spool)
+
     cleanup_mgr = CleanupManager(
         spool_dir=cfg_spool,
         orphan_max_age_seconds=cfg_limits.orphan_max_age_seconds,
         clock=wall_clock,
+        zone_dirs=zone_dirs or None,
     )
     secret_broker = SecretBroker(
-        socket_path=cfg_spool / "ipc" / "secret.sock",
+        socket_path=pdf_zone / "ipc" / "secret.sock",
         clock=mono_clock,
     )
     engine_clients = build_default_engine_clients(
@@ -186,6 +191,7 @@ def create_app(
         secret_broker=secret_broker,
         pdf_executor=executor,
         clock=wall_clock,
+        zone_dirs=zone_dirs or None,
     )
     if executors:
         engine_clients.update(executors)
@@ -319,8 +325,17 @@ def create_app(
                     continue
                 if spec.engine == "mixed" and not engines.get("pdf", {}).get("installed", False):
                     continue
-            op_avail, op_reason, _ = job_mgr.operation_availability(spec)
-            ops_payload.append(spec.to_capability_dict(available=op_avail, reason=op_reason))
+            cap_detail = job_mgr.operation_capability_details(spec)
+            ops_payload.append(
+                spec.to_capability_dict(
+                    available=cap_detail["available"],
+                    reason=cap_detail["reason"],
+                    availability=cap_detail["availability"],
+                    available_extensions=cap_detail["available_extensions"],
+                    conditional_engines=cap_detail["conditional_engines"],
+                    partial_reason=cap_detail["partial_reason"],
+                )
+            )
 
         return {
             "api_version": effective_version,
@@ -467,12 +482,16 @@ def create_app(
     def delete_job(
         job_id: str,
         request: Request,
+        response: Response,
         job_token: str | None = Header(default=None, alias=JOB_TOKEN_HEADER),
     ) -> dict[str, Any]:
         sid = signer.verify(request.cookies.get(SESSION_COOKIE_NAME))
         if sid is None or not job_token:
             raise ToolboxError(404, "job_not_found", "任务不存在或已过期。")
-        return job_mgr.cancel_job(job_id=job_id, session_id=sid, job_token=job_token)
+        data = job_mgr.cancel_job(job_id=job_id, session_id=sid, job_token=job_token)
+        if data.get("status") == "cancelling":
+            response.status_code = 202
+        return data
 
     return app
 

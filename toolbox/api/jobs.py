@@ -7,9 +7,11 @@
 from __future__ import annotations
 
 import hmac
+import inspect
 import logging
 import re
 import secrets
+import shutil
 import threading
 import time
 import zipfile
@@ -68,7 +70,8 @@ class ToolboxError(Exception):
 
 
 TERMINAL_STATUSES = frozenset({"failed", "cancelled", "expired", "cleaned"})
-ACTIVE_COUNT_STATUSES = frozenset({"waiting", "upload_ready", "processing", "ready"})
+ACTIVE_COUNT_STATUSES = frozenset({"waiting", "upload_ready", "processing", "cancelling", "cleanup_failed", "ready"})
+CANCEL_GRACE_SECONDS = 15.0
 
 _ENGINE_LABELS = {
     "pdf": "PDF 内网处理",
@@ -101,6 +104,7 @@ class MixedPipeline:
     page_size: str  # "a4" | "keep"
     add_page_numbers: bool
     page_number_params: dict[str, Any]
+    orientation: str = "auto"  # "auto" | "portrait" | "landscape"
     total_pages: int = 0
     phase: str = "convert_items"  # "convert_items" | "merge" | "page_numbers" | "done"
     current_item_pos: int | None = None
@@ -125,7 +129,12 @@ class JobRecord:
     max_deadline_mono: float
     upload_deadline_mono: float | None = None
     process_started_mono: float | None = None
+    process_deadline_mono: float | None = None
     result_expires_mono: float | None = None
+    cancel_requested_mono: float | None = None
+    cancel_target_status: str = "cancelled"
+    cleanup_confirmed: bool = False
+    step_counter: int = 0
 
     stage: str = "waiting"
     input_bytes: int = 0
@@ -226,6 +235,98 @@ class JobManager:
         st = self.engine_status("pdf")
         return bool(st["available"]), st["reason"]
 
+    def operation_capability_details(self, spec: OperationSpec) -> dict[str, Any]:
+        """生成面向 /capabilities 的完整依赖判定（区分可用、按输入条件可用、暂不可用与未安装）。"""
+        if self.cleanup.degraded:
+            return {
+                "available": False,
+                "availability": "unavailable",
+                "reason": "临时空间清理异常，内网处理已暂停接单，请稍后再试。",
+                "partial_reason": None,
+                "available_extensions": [],
+                "conditional_engines": [],
+            }
+
+        if not spec.implemented:
+            return {
+                "available": False,
+                "availability": "uninstalled",
+                "reason": f"{spec.label}能力尚未在当前版本启用。",
+                "partial_reason": None,
+                "available_extensions": [],
+                "conditional_engines": [],
+            }
+
+        if spec.engine != "mixed":
+            st = self.engine_status(spec.engine)
+            if not st["installed"]:
+                return {
+                    "available": False,
+                    "availability": "uninstalled",
+                    "reason": st["reason"],
+                    "partial_reason": None,
+                    "available_extensions": [],
+                    "conditional_engines": [],
+                }
+            if not st["available"]:
+                return {
+                    "available": False,
+                    "availability": "unavailable",
+                    "reason": st["reason"],
+                    "partial_reason": None,
+                    "available_extensions": [],
+                    "conditional_engines": [],
+                }
+            return {
+                "available": True,
+                "availability": "available",
+                "reason": None,
+                "partial_reason": None,
+                "available_extensions": list(spec.accepted_extensions),
+                "conditional_engines": [],
+            }
+
+        # mixed_merge：PDF 引擎为必需基础引擎，Office 引擎仅在输入含 Office 文件时按需依赖
+        pdf_st = self.engine_status("pdf")
+        office_st = self.engine_status("office")
+        if not pdf_st["available"]:
+            return {
+                "available": False,
+                "availability": "uninstalled" if not pdf_st["installed"] else "unavailable",
+                "reason": pdf_st["reason"],
+                "partial_reason": None,
+                "available_extensions": [],
+                "conditional_engines": [],
+            }
+
+        office_cond = {
+            "engine": "office",
+            "installed": bool(office_st["installed"]),
+            "available": bool(office_st["available"]),
+            "input_kinds": sorted(_OFFICE_INPUT_KINDS),
+            "extensions": list(OFFICE_EXTENSIONS),
+            "reason": office_st["reason"],
+        }
+        if office_st["available"]:
+            return {
+                "available": True,
+                "availability": "available",
+                "reason": None,
+                "partial_reason": None,
+                "available_extensions": list(spec.accepted_extensions),
+                "conditional_engines": [office_cond],
+            }
+
+        partial_msg = f"{office_st['reason'] or 'Office 文档转换服务暂不可用。'} 当前仅支持 PDF 与图片混合合并。"
+        return {
+            "available": True,
+            "availability": "conditional",
+            "reason": None,
+            "partial_reason": partial_msg,
+            "available_extensions": list(PDF_EXTENSIONS + IMAGE_EXTENSIONS),
+            "conditional_engines": [office_cond],
+        }
+
     def operation_availability(
         self,
         spec: OperationSpec,
@@ -257,9 +358,10 @@ class JobManager:
         if input_kinds:
             normalized = {str(k).strip().lower().lstrip(".") for k in input_kinds if str(k).strip()}
             if normalized & _OFFICE_INPUT_KINDS:
-                return ("office", "pdf")
+                return ("pdf", "office")
             return ("pdf",)
-        return ("pdf", "office")
+        # 未指定 input_kinds 时按基础依赖判定（PDF+图片混合不依赖 Office；上传实际文件时仍会复核 Office 依赖）
+        return ("pdf",)
 
     def _executor_for(self, engine_name: str) -> EngineExecutor:
         return self._executors.get(engine_name, self.executor)
@@ -308,27 +410,84 @@ class JobManager:
             except Exception:
                 pass
 
-    def _terminate_job(
+    def _is_job_running_on_any_engine(self, job: JobRecord) -> bool:
+        ids = [job.job_id, *job.sub_job_ids]
+        for jid in ids:
+            for ex in self._executors.values():
+                fn = getattr(ex, "is_job_running", None)
+                if callable(fn):
+                    try:
+                        if fn(jid):
+                            return True
+                    except Exception:
+                        pass
+            if self.cleanup.has_active_work(jid) and not self.cleanup.has_cancel_ack(jid):
+                return True
+        return False
+
+    def _has_cleanup_failed_jobs(self) -> bool:
+        return any(j.status == "cleanup_failed" for j in self._jobs.values())
+
+    def _finalize_cleanup(
         self,
         job: JobRecord,
-        new_status: str,
+        target_status: str,
         error_code: str = "",
         error_message: str = "",
         *,
         file_index: int | None = None,
         page_number: int | None = None,
-    ) -> None:
-        """将任务转为终态并立即释放所有槽位与清理文件。"""
-        if job.status in TERMINAL_STATUSES:
-            return
+        send_cancel_first: bool = True,
+    ) -> bool:
+        """在确认执行端已停止或无需等待执行端后，执行全区销毁并仅在确认清空后释放槽位。"""
         prev_status = job.status
-        job.status = new_status
-        job.stage = new_status
+        cancel_cb = self._cancel_all_engines if send_cancel_first else None
+        cleaned = self.cleanup.cleanup_job(
+            job.job_id,
+            cancel_callback=cancel_cb,
+            remove_cancel_marker=True,
+        )
+        for sub_id in list(job.sub_job_ids):
+            if not self.cleanup.cleanup_job(
+                sub_id,
+                cancel_callback=cancel_cb,
+                remove_cancel_marker=True,
+            ):
+                cleaned = False
+        if cleaned and self.cleanup.has_any_job_artifacts(job.job_id):
+            cleaned = False
+        for sub_id in list(job.sub_job_ids):
+            if cleaned and self.cleanup.has_any_job_artifacts(sub_id):
+                cleaned = False
+
+        if not cleaned:
+            job.status = "cleanup_failed"
+            job.stage = "cleanup_failed"
+            job.cancel_target_status = target_status
+            job.cleanup_confirmed = False
+            job.error_code = "cleanup_failed"
+            job.error_message = "临时文件清理失败，任务槽位暂未释放，请重试清理。"
+            job.output_path = None
+            job.pipeline = None
+            logger.error(
+                "job_cleanup_failed job=%s op=%s prev=%s target=%s",
+                job.job_id[:8],
+                job.operation,
+                prev_status,
+                target_status,
+            )
+            return False
+
+        job.status = target_status
+        job.stage = target_status
+        job.cleanup_confirmed = True
         job.error_code = error_code
         job.error_message = error_message
         job.error_file_index = file_index
         job.error_page_number = page_number
         job.output_path = None
+        job.sub_job_ids.clear()
+        job.pipeline = None
 
         if self._active_job_id == job.job_id:
             self._active_job_id = None
@@ -340,24 +499,151 @@ class JobManager:
         if job.job_id in self._ready_job_ids:
             self._ready_job_ids.remove(job.job_id)
 
-        cleaned = self.cleanup.cleanup_job(job.job_id, cancel_callback=self._cancel_all_engines)
-        for sub_id in list(job.sub_job_ids):
-            if not self.cleanup.cleanup_job(sub_id, cancel_callback=self._cancel_all_engines):
-                cleaned = False
-        job.sub_job_ids.clear()
-        job.pipeline = None
+        if self.cleanup.degraded and not self._has_cleanup_failed_jobs():
+            self.cleanup.try_clear_degraded()
+
         duration_ms = int((self._mono() - job.created_mono) * 1000)
         logger.info(
-            "job_terminated job=%s op=%s prev=%s status=%s size=%s duration_ms=%d cleanup_ok=%s",
+            "job_terminated job=%s op=%s prev=%s status=%s size=%s duration_ms=%d cleanup_ok=True",
             job.job_id[:8],
             job.operation,
             prev_status,
-            new_status,
+            target_status,
             size_bucket(job.input_bytes or job.total_bytes_estimate),
             duration_ms,
-            cleaned,
         )
         self._promote_waiting()
+        return True
+
+    def _try_complete_cancelling(self, job: JobRecord) -> bool:
+        """检查取消中的任务是否已停止运行；若已停（或超过取消宽限期/执行端失联）则执行最终清理。"""
+        if job.status != "cancelling":
+            return job.cleanup_confirmed
+        now = self._mono()
+        still_running = self._is_job_running_on_any_engine(job)
+        if still_running:
+            grace_exceeded = (
+                job.cancel_requested_mono is not None
+                and now - job.cancel_requested_mono >= CANCEL_GRACE_SECONDS
+            )
+            engine_unhealthy = not self._executor_for(job.engine).is_healthy()
+            if not (grace_exceeded or engine_unhealthy or now >= job.max_deadline_mono):
+                return False
+        return self._finalize_cleanup(
+            job,
+            job.cancel_target_status,
+            job.error_code,
+            job.error_message,
+            file_index=job.error_file_index,
+            page_number=job.error_page_number,
+            send_cancel_first=False,
+        )
+
+    def _terminate_job(
+        self,
+        job: JobRecord,
+        new_status: str,
+        error_code: str = "",
+        error_message: str = "",
+        *,
+        file_index: int | None = None,
+        page_number: int | None = None,
+    ) -> bool:
+        """终止任务：处理中若执行端仍在运行则先发取消标记并保持占位，确认停止后再清理释放。"""
+        if job.status in TERMINAL_STATUSES and job.cleanup_confirmed:
+            return True
+
+        prev_status = job.status
+        if prev_status == "processing":
+            # 1. 先向所有涉及引擎发送取消信号并撤销口令（绝不立即删除 .cancel 标记）
+            self._cancel_all_engines(job.job_id)
+            for sub_id in list(job.sub_job_ids):
+                self._cancel_all_engines(sub_id)
+            # 2. 立即阻断后续混合步骤
+            job.pipeline = None
+            job.cancel_requested_mono = self._mono()
+            job.cancel_target_status = new_status
+            job.error_code = error_code
+            job.error_message = error_message
+            job.error_file_index = file_index
+            job.error_page_number = page_number
+            job.output_path = None
+            # 3. 若执行端仍在运行，转入 cancelling 保持槽位不释放，等待执行端停止
+            if self._is_job_running_on_any_engine(job):
+                job.status = "cancelling"
+                job.stage = "cancelling"
+                job.cleanup_confirmed = False
+                logger.info(
+                    "job_cancel_pending job=%s op=%s target=%s",
+                    job.job_id[:8],
+                    job.operation,
+                    new_status,
+                )
+                return False
+
+        return self._finalize_cleanup(
+            job,
+            new_status,
+            error_code,
+            error_message,
+            file_index=file_index,
+            page_number=page_number,
+            send_cancel_first=(prev_status != "processing"),
+        )
+
+    def _remaining_process_seconds(self, job: JobRecord) -> int:
+        deadline = job.process_deadline_mono or job.max_deadline_mono
+        return max(0, int(deadline - self._mono()))
+
+    def _remaining_run_bytes(self) -> int:
+        total_used, _ready_used, run_used = self.cleanup.disk_usage_breakdown(self._ready_job_ids)
+        max_usable_total = max(0, self.limits.spool_total_bytes - self.limits.spool_cleanup_reserve_bytes)
+        rem_run = self.limits.spool_run_bytes - run_used
+        rem_total = max_usable_total - total_used
+        return max(0, min(rem_run, rem_total))
+
+    def _submit_to_executor(
+        self,
+        executor: EngineExecutor,
+        job: JobRecord,
+        dispatch_job_id: str,
+        operation: str,
+        params: dict[str, Any],
+        files: list[tuple[str, bytes]],
+        secrets_payload: dict[str, str] | None,
+    ) -> None:
+        """带累计剩余时间与空间预算检查的统一引擎派发入口。"""
+        rem_sec = self._remaining_process_seconds(job)
+        if rem_sec <= 0:
+            raise ToolboxError(408, "process_timeout", "任务累计处理时间已耗尽，已终止并清理。")
+
+        step_in_bytes = sum(len(b) for _, b in files)
+        rem_run_bytes = self._remaining_run_bytes()
+        if step_in_bytes > rem_run_bytes:
+            raise ToolboxError(503, "spool_full", "临时处理空间预算不足，已停止当前步骤并清理。")
+
+        step_max_out = min(self.limits.max_output_bytes, max(1, rem_run_bytes - step_in_bytes))
+        job.step_counter += 1
+
+        sig = inspect.signature(executor.submit)
+        kwargs: dict[str, Any] = {}
+        if "step" in sig.parameters:
+            kwargs["step"] = job.step_counter
+        if "remaining_seconds" in sig.parameters:
+            kwargs["remaining_seconds"] = rem_sec
+        if "max_output_bytes" in sig.parameters:
+            kwargs["max_output_bytes"] = step_max_out
+        if "max_temp_bytes" in sig.parameters:
+            kwargs["max_temp_bytes"] = rem_run_bytes
+
+        executor.submit(
+            job_id=dispatch_job_id,
+            operation=operation,
+            params=params,
+            files=files,
+            secrets_payload=secrets_payload,
+            **kwargs,
+        )
 
     def create_job(
         self,
@@ -404,10 +690,8 @@ class JobManager:
             if self._count_ip_jobs(client_ip) >= self.limits.max_jobs_per_ip:
                 raise ToolboxError(429, "ip_busy", "同一网络出口在途任务已达上限，请稍后再试。")
 
-            # 检查运行区可用空间估算
-            if self.cleanup.disk_usage_bytes() + total_bytes_estimate > self.limits.spool_run_bytes + (
-                self.limits.spool_ready_slots * self.limits.spool_ready_slot_bytes
-            ):
+            # 检查运行区可用空间预算（全局 1 GiB，预留 64 MiB 清理空间）
+            if total_bytes_estimate > self._remaining_run_bytes():
                 raise ToolboxError(503, "spool_full", "临时处理空间已满，请稍后再试。")
 
             now_mono = self._mono()
@@ -495,6 +779,28 @@ class JobManager:
             if angle not in (90, 180, 270, -90, -180, -270):
                 raise ToolboxError(400, "invalid_params", "旋转角度必须为 90° 的倍数。")
 
+        elif spec.code == "rearrange":
+            spec_str = str(out.get("page_numbers", "")).strip()
+            if not spec_str:
+                raise ToolboxError(400, "invalid_params", "请输入要提取或重排的页码顺序，如 3,1,2。")
+            if first_pdf is not None:
+                try:
+                    pages = parse_page_numbers_spec(
+                        spec_str, first_pdf.page_count, allow_all=False, allow_duplicates=True
+                    )
+                except ValueError as exc:
+                    if str(exc) == "page_out_of_range":
+                        raise ToolboxError(
+                            400,
+                            "invalid_params",
+                            f"页码超出文档范围（共 {first_pdf.page_count} 页）。",
+                        )
+                    raise ToolboxError(400, "invalid_params", "页码格式不正确，请使用如 3,1,2 或 1-3。")
+                # 严格保留用户手填顺序，绝不擅自排序
+                out["page_numbers"] = ",".join(str(p) for p in pages)
+            else:
+                out["page_numbers"] = spec_str
+
         elif spec.code == "merge":
             page_size = str(out.get("page_size", "keep")).strip().lower()
             if page_size not in ("keep", "a4"):
@@ -557,19 +863,25 @@ class JobManager:
             skip_first = bool(out.get("skip_first_page", False))
             page_spec = str(out.get("page_numbers", "all")).strip() or "all"
             if first_pdf is not None:
-                if skip_first and page_spec.lower() == "all":
-                    if first_pdf.page_count < 2:
-                        raise ToolboxError(400, "invalid_params", "当前文档只有 1 页，无法跳过封面添加页码。")
-                    page_spec = f"2-{first_pdf.page_count}"
-                elif page_spec.lower() != "all":
+                if page_spec.lower() == "all":
+                    if skip_first:
+                        if first_pdf.page_count < 2:
+                            raise ToolboxError(400, "invalid_params", "当前文档只有 1 页，无法跳过封面添加页码。")
+                        page_spec = f"2-{first_pdf.page_count}"
+                else:
                     try:
-                        parse_page_numbers_spec(page_spec, first_pdf.page_count)
+                        selected = parse_page_numbers_spec(page_spec, first_pdf.page_count)
                     except ValueError:
                         raise ToolboxError(
                             400,
                             "invalid_params",
                             f"页码应用范围无效或超出文档页数（共 {first_pdf.page_count} 页）。",
                         )
+                    if skip_first:
+                        selected = [p for p in selected if p != 1]
+                        if not selected:
+                            raise ToolboxError(400, "invalid_params", "跳过封面后没有剩余需要添加页码的页面。")
+                    page_spec = ",".join(str(p) for p in selected)
 
             margin = str(out.get("margin", "medium")).strip().lower()
             if margin not in ("small", "medium", "large", "x-large"):
@@ -615,10 +927,12 @@ class JobManager:
             out["orientation"] = orientation
 
         elif spec.code == "crop":
-            page_w, page_h = (595.28, 841.89)
-            if first_pdf is not None and first_pdf.pages:
-                page_w = first_pdf.pages[0].width_pt
-                page_h = first_pdf.pages[0].height_pt
+            pages_to_check = (
+                [(p.width_pt, p.height_pt) for p in first_pdf.pages]
+                if (first_pdf is not None and first_pdf.pages)
+                else [(595.28, 841.89)]
+            )
+            page_w, page_h = pages_to_check[0]
 
             box = out.get("box")
             if isinstance(box, dict):
@@ -631,10 +945,20 @@ class JobManager:
                     raise ToolboxError(400, "invalid_params", "裁剪框参数不完整。")
                 if bx < 0 or by < 0 or bw <= 0 or bh <= 0 or bx + bw > 1.001 or by + bh > 1.001:
                     raise ToolboxError(400, "invalid_crop_area", "裁剪框超出页面范围。")
+                for p_idx, (pw, ph) in enumerate(pages_to_check, start=1):
+                    if bw * pw < 10.0 or bh * ph < 10.0:
+                        raise ToolboxError(
+                            400,
+                            "invalid_crop_area",
+                            f"第 {p_idx} 页裁剪后剩余可视区域过小，请调大裁剪框。",
+                            page_number=p_idx,
+                        )
                 pt_x = bx * page_w
                 pt_w = bw * page_w
                 pt_h = bh * page_h
                 pt_y = max(0.0, (1.0 - by - bh) * page_h)
+                out["crop_mode"] = "box"
+                out["box"] = {"x": bx, "y": by, "width": bw, "height": bh}
             else:
                 try:
                     default_mm = float(out.get("margin_mm", 10.0))
@@ -646,13 +970,26 @@ class JobManager:
                     raise ToolboxError(400, "invalid_params", "裁剪边距必须为有效数字。")
                 if any(v < 0 or v > 100 for v in (top_mm, right_mm, bottom_mm, left_mm)):
                     raise ToolboxError(400, "invalid_params", "单边裁剪边距需在 0 至 100 毫米之间。")
+                for p_idx, (pw, ph) in enumerate(pages_to_check, start=1):
+                    rem_w = pw - (left_mm + right_mm) * MM_TO_PT
+                    rem_h = ph - (top_mm + bottom_mm) * MM_TO_PT
+                    if rem_w < 10.0 or rem_h < 10.0:
+                        raise ToolboxError(
+                            400,
+                            "invalid_crop_area",
+                            f"第 {p_idx} 页裁剪后剩余可视区域过小，请调小裁剪边距。",
+                            page_number=p_idx,
+                        )
                 pt_x = left_mm * MM_TO_PT
                 pt_y = bottom_mm * MM_TO_PT
                 pt_w = page_w - (left_mm + right_mm) * MM_TO_PT
                 pt_h = page_h - (top_mm + bottom_mm) * MM_TO_PT
+                out["crop_mode"] = "margins_mm"
+                out["top_mm"] = top_mm
+                out["right_mm"] = right_mm
+                out["bottom_mm"] = bottom_mm
+                out["left_mm"] = left_mm
 
-            if pt_w < 10.0 or pt_h < 10.0:
-                raise ToolboxError(400, "invalid_crop_area", "裁剪后剩余可视区域过小，请调小裁剪边距。")
             out["x"] = round(pt_x, 2)
             out["y"] = round(pt_y, 2)
             out["width"] = round(pt_w, 2)
@@ -775,6 +1112,9 @@ class JobManager:
             page_size = str(out.get("page_size", "a4")).strip().lower()
             if page_size not in ("a4", "keep"):
                 raise ToolboxError(400, "invalid_params", "纸张选项仅支持统一 A4（a4）或保留原尺寸（keep）。")
+            orientation = str(out.get("orientation", "auto")).strip().lower()
+            if orientation not in ("auto", "portrait", "landscape"):
+                raise ToolboxError(400, "invalid_params", "页面方向仅支持跟随原页、纵向或横向。")
             add_pn = bool(out.get("add_page_numbers", False))
             pos_raw = out.get("position", "bottom_center")
             pos_map = {"bottom_left": 7, "bottom_center": 8, "bottom_right": 9}
@@ -795,6 +1135,7 @@ class JobManager:
                 raise ToolboxError(400, "invalid_params", "起始页码必须在 1 至 9999 之间。")
             out = {
                 "page_size": page_size,
+                "orientation": orientation,
                 "add_page_numbers": add_pn,
                 "position": pos_val,
                 "starting_number": start_num,
@@ -1099,12 +1440,18 @@ class JobManager:
             job.warnings = list(preflight_warnings)
             job.status = "processing"
             job.stage = "processing"
-            job.process_started_mono = self._mono()
+            now_mono = self._mono()
+            job.process_started_mono = now_mono
+            job.process_deadline_mono = min(
+                now_mono + self.limits.process_timeout_seconds,
+                job.max_deadline_mono,
+            )
 
             if spec.code == "mixed_merge" and mixed_items is not None:
                 job.pipeline = MixedPipeline(
                     items=mixed_items,
                     page_size=str(normalized_params.get("page_size", "a4")),
+                    orientation=str(normalized_params.get("orientation", "auto")),
                     add_page_numbers=bool(normalized_params.get("add_page_numbers", False)),
                     page_number_params={
                         "position": normalized_params.get("position", 8),
@@ -1136,13 +1483,23 @@ class JobManager:
 
             executor = self._executor_for(job.engine)
             try:
-                executor.submit(
-                    job_id=job.job_id,
-                    operation=job.operation,
-                    params=normalized_params,
-                    files=files,
-                    secrets_payload=secrets_payload,
+                self._submit_to_executor(
+                    executor,
+                    job,
+                    job.job_id,
+                    job.operation,
+                    normalized_params,
+                    files,
+                    secrets_payload,
                 )
+            except ToolboxError as exc:
+                self._terminate_job(
+                    job,
+                    "expired" if exc.code == "process_timeout" else "failed",
+                    exc.code,
+                    exc.message,
+                )
+                raise
             except Exception:
                 self._terminate_job(job, "failed", "submit_failed", "派发处理任务失败，请重试。")
                 raise ToolboxError(503, "submit_failed", "派发处理任务失败，请重试。")
@@ -1178,22 +1535,26 @@ class JobManager:
                 if item.kind == "office":
                     pipe.current_sub_engine = "office"
                     ex = self._executor_for("office")
-                    ex.submit(
-                        job_id=sub_id,
-                        operation=self._office_op_for_ext(item.ext),
-                        params={"page_numbers": "all"},
-                        files=[(item.ext, item.raw_bytes)],
-                        secrets_payload=None,
+                    self._submit_to_executor(
+                        ex,
+                        job,
+                        sub_id,
+                        self._office_op_for_ext(item.ext),
+                        {"page_numbers": "all"},
+                        [(item.ext, item.raw_bytes)],
+                        None,
                     )
                 else:
                     pipe.current_sub_engine = "pdf"
                     ex = self._executor_for("pdf")
-                    ex.submit(
-                        job_id=sub_id,
-                        operation="img_to_pdf",
-                        params={"fit_option": "maintainAspectRatio"},
-                        files=[(item.ext, item.raw_bytes)],
-                        secrets_payload=None,
+                    self._submit_to_executor(
+                        ex,
+                        job,
+                        sub_id,
+                        "img_to_pdf",
+                        {"fit_option": "maintainAspectRatio"},
+                        [(item.ext, item.raw_bytes)],
+                        None,
                     )
                 return
 
@@ -1210,12 +1571,14 @@ class JobManager:
             pipe.current_sub_engine = "pdf"
             job.stage = "merging"
             ex = self._executor_for("pdf")
-            ex.submit(
-                job_id=sub_id,
-                operation="merge",
-                params={"page_size": pipe.page_size, "orientation": "auto"},
-                files=ordered_pdfs,
-                secrets_payload=None,
+            self._submit_to_executor(
+                ex,
+                job,
+                sub_id,
+                "merge",
+                {"page_size": pipe.page_size, "orientation": pipe.orientation},
+                ordered_pdfs,
+                None,
             )
             return
 
@@ -1296,7 +1659,15 @@ class JobManager:
             item.pdf_bytes = pdf_bytes
             pipe.current_sub_job_id = None
             pipe.current_sub_engine = None
-            self._advance_mixed_pipeline(job)
+            try:
+                self._advance_mixed_pipeline(job)
+            except ToolboxError as exc:
+                self._terminate_job(
+                    job,
+                    "expired" if exc.code == "process_timeout" else "failed",
+                    exc.code,
+                    exc.message,
+                )
             return
 
         if pipe.phase == "merge":
@@ -1324,13 +1695,23 @@ class JobManager:
             pipe.current_sub_job_id = next_sub
             pipe.current_sub_engine = "pdf"
             job.stage = "numbering"
-            self._executor_for("pdf").submit(
-                job_id=next_sub,
-                operation="page_numbers",
-                params=pipe.page_number_params,
-                files=[(".pdf", merged_bytes)],
-                secrets_payload=None,
-            )
+            try:
+                self._submit_to_executor(
+                    self._executor_for("pdf"),
+                    job,
+                    next_sub,
+                    "page_numbers",
+                    pipe.page_number_params,
+                    [(".pdf", merged_bytes)],
+                    None,
+                )
+            except ToolboxError as exc:
+                self._terminate_job(
+                    job,
+                    "expired" if exc.code == "process_timeout" else "failed",
+                    exc.code,
+                    exc.message,
+                )
             return
 
         if pipe.phase == "page_numbers":
@@ -1401,6 +1782,8 @@ class JobManager:
             "engine": job.engine,
             "status": job.status,
             "stage": job.stage,
+            "cleanup_confirmed": job.cleanup_confirmed,
+            "cancel_requested": job.cancel_requested_mono is not None,
             "queue_position": queue_position,
             "remaining_seconds": remaining_seconds,
             "created_at": _iso_from_wall(job.created_wall),
@@ -1438,12 +1821,32 @@ class JobManager:
             self._terminate_job(job, "cleaned")
 
     def cancel_job(self, job_id: str, session_id: str, job_token: str) -> dict[str, Any]:
-        """主动取消或删除结果，立即停止处理并清理。"""
+        """主动取消或删除结果：等待执行端停止并确认清理完成后才返回已清理。"""
         with self._lock:
             self.tick()
             job = self._require_owner(job_id, session_id, job_token)
-            if job.status not in TERMINAL_STATUSES:
-                self._terminate_job(job, "cancelled", "cancelled_by_user", "任务已取消并清理。")
+            if job.status in TERMINAL_STATUSES and job.cleanup_confirmed:
+                return self.serialize_job(job)
+            if job.status == "cancelling":
+                self._try_complete_cancelling(job)
+                if job.status == "cleanup_failed":
+                    raise ToolboxError(503, "cleanup_failed", job.error_message or "临时文件清理失败，请重试。")
+                return self.serialize_job(job)
+            if job.status == "cleanup_failed":
+                ok = self._finalize_cleanup(
+                    job,
+                    job.cancel_target_status or "cancelled",
+                    "cancelled_by_user",
+                    "任务已取消并清理。",
+                    send_cancel_first=False,
+                )
+                if not ok:
+                    raise ToolboxError(503, "cleanup_failed", job.error_message or "临时文件清理失败，请重试。")
+                return self.serialize_job(job)
+
+            self._terminate_job(job, "cancelled", "cancelled_by_user", "任务已取消并清理。")
+            if job.status == "cleanup_failed":
+                raise ToolboxError(503, "cleanup_failed", job.error_message or "临时文件清理失败，请重试。")
             return self.serialize_job(job)
 
     def _inspect_result_metadata(
@@ -1482,12 +1885,45 @@ class JobManager:
                     with zipfile.ZipFile(res.output_path, "r") as zf:
                         names = [n for n in zf.namelist() if not n.endswith("/")]
                         item_count = len(names)
-                        if spec.code == "extract_images" and item_count == 0:
-                            raise ToolboxError(
-                                422,
-                                "no_images_found",
-                                "该 PDF 中未检测到内嵌图片；如需将整页转为图片，请使用“PDF 转图片”。",
-                            )
+                        if spec.code == "extract_images":
+                            if item_count == 0:
+                                raise ToolboxError(
+                                    422,
+                                    "no_images_found",
+                                    "该 PDF 中未检测到内嵌图片；如需将整页转为图片，请使用“PDF 转图片”。",
+                                )
+                            total_uncompressed = 0
+                            total_pixels = 0
+                            for member in names:
+                                member_bytes = zf.read(member)
+                                total_uncompressed += len(member_bytes)
+                                if total_uncompressed > self.limits.max_output_bytes:
+                                    raise ToolboxError(
+                                        413,
+                                        "output_size_exceeded",
+                                        f"提取出的图片解压后总大小超过 {self.limits.max_output_bytes // (1024 * 1024)} MiB 上限，已放弃并清理。",
+                                    )
+                                try:
+                                    img_info = inspect_image_bytes(member_bytes, self.limits)
+                                except ValueError as exc:
+                                    if str(exc) == "image_pixels_exceeded":
+                                        raise ToolboxError(
+                                            413,
+                                            "image_pixels_exceeded",
+                                            "提取出的单张图片像素超过 2,400 万上限，已放弃并清理。",
+                                        )
+                                    raise ToolboxError(
+                                        500,
+                                        "corrupted_output",
+                                        "提取结果包内包含无效图片格式，已放弃并清理。",
+                                    )
+                                total_pixels += img_info.pixels
+                                if total_pixels > self.limits.max_total_image_pixels:
+                                    raise ToolboxError(
+                                        413,
+                                        "image_total_pixels_exceeded",
+                                        "提取出的图片总像素超过 1 亿上限，已放弃并清理。",
+                                    )
                         if spec.code == "office_batch":
                             if item_count == 0:
                                 raise ToolboxError(500, "corrupted_output", "批量转换未生成有效 PDF。")
@@ -1522,10 +1958,42 @@ class JobManager:
 
         return page_count, item_count
 
+    def _stage_result_to_api_ready(self, job: JobRecord, src_path: Path) -> Path:
+        """若启用了独立 API 私有待取区，将结果安全复制到 API 私有区并原子发布，彻底隔离引擎区。"""
+        api_root = self.cleanup._explicit_zones.get("api")
+        if api_root is None:
+            return src_path
+        try:
+            src_resolved = src_path.resolve()
+            api_resolved = api_root.resolve()
+            if str(src_resolved).startswith(str(api_resolved)):
+                return src_path
+        except OSError:
+            pass
+
+        size = src_path.stat().st_size
+        if size > self.limits.spool_ready_slot_bytes:
+            raise ToolboxError(
+                413,
+                "output_size_exceeded",
+                f"输出文件超过单个待取槽位 {self.limits.spool_ready_slot_bytes // (1024 * 1024)} MiB 上限，已放弃并清理。",
+            )
+        tmp_dir = api_root / "ready" / f"{job.job_id}.tmp"
+        final_dir = api_root / "ready" / job.job_id
+        self.cleanup._safe_remove(tmp_dir)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        dest_file = tmp_dir / src_path.name
+        shutil.copy2(src_path, dest_file)
+        self.cleanup._safe_remove(final_dir)
+        tmp_dir.rename(final_dir)
+        return final_dir / src_path.name
+
     def _apply_execution_result(self, job: JobRecord, res: ExecutionResult) -> None:
-        # 防复活：若任务在等待结果期间已被取消或过期，立即销毁晚到产物
-        if job.status in TERMINAL_STATUSES:
-            self.cleanup.cleanup_job(job.job_id)
+        # 防复活：若任务在等待结果期间已被取消、处于取消中、清理失败或过期，立即丢弃晚到产物
+        if job.status in TERMINAL_STATUSES or job.status in ("cancelling", "cleanup_failed"):
+            self.cleanup.cleanup_job(job.job_id, remove_cancel_marker=(job.status in TERMINAL_STATUSES))
+            for sub_id in list(job.sub_job_ids):
+                self.cleanup.cleanup_job(sub_id, remove_cancel_marker=(job.status in TERMINAL_STATUSES))
             return
 
         if not res.ok:
@@ -1551,19 +2019,25 @@ class JobManager:
         spec = ALL_OPERATIONS[job.operation]
         try:
             page_count, item_count = self._inspect_result_metadata(res, spec)
+            final_output_path = (
+                self._stage_result_to_api_ready(job, res.output_path)
+                if res.output_path is not None and res.output_path.is_file()
+                else res.output_path
+            )
         except ToolboxError as exc:
             self._terminate_job(job, "failed", exc.code, exc.message)
             return
 
-        # 结果就绪后立即删除原件与中间工作目录，仅保留 ready/{job_id}（含混合合并子步骤）
-        self.cleanup.purge_job_inputs(job.job_id)
+        # 结果就绪后立即删除各区原件与中间工作目录；若已迁入 API 私有待取区，一并清空引擎 ready
+        staged_to_api = self.cleanup._explicit_zones.get("api") is not None
+        self.cleanup.purge_job_inputs(job.job_id, include_engine_ready=staged_to_api)
         for sub_id in job.sub_job_ids:
-            self.cleanup.purge_job_inputs(sub_id)
+            self.cleanup.purge_job_inputs(sub_id, include_engine_ready=staged_to_api)
 
         now = self._mono()
         job.status = "ready"
         job.stage = "ready"
-        job.output_path = res.output_path
+        job.output_path = final_output_path
         job.output_mime = res.output_mime
         job.output_extension = res.output_extension
         job.output_bytes = res.output_bytes
@@ -1598,8 +2072,18 @@ class JobManager:
             # 1. 轮询当前正在执行的任务结果与超时
             if self._active_job_id is not None:
                 active = self._jobs.get(self._active_job_id)
-                if active is None or active.status in TERMINAL_STATUSES:
+                if active is None or (active.status in TERMINAL_STATUSES and active.cleanup_confirmed):
                     self._active_job_id = None
+                elif active.status == "cancelling":
+                    self._try_complete_cancelling(active)
+                elif active.status == "cleanup_failed":
+                    self._finalize_cleanup(
+                        active,
+                        active.cancel_target_status or "cancelled",
+                        active.error_code,
+                        active.error_message,
+                        send_cancel_first=False,
+                    )
                 elif active.status == "upload_ready":
                     if (
                         active.upload_deadline_mono is not None

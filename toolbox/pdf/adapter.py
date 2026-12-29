@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import os
@@ -17,6 +18,7 @@ import shutil
 import signal
 import socket
 import stat
+import subprocess
 import sys
 import time
 import uuid
@@ -24,6 +26,10 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
+
+MM_TO_PT = 72.0 / 25.4
+A4_SHORT_PT = 595.28
+A4_LONG_PT = 841.89
 
 SPOOL_DIR = Path(os.environ.get("TOOLBOX_SPOOL_DIR", "/spool"))
 STIRLING_BASE_URL = os.environ.get("STIRLING_BASE_URL", "http://127.0.0.1:8080")
@@ -477,6 +483,298 @@ def _write_result_atomic(
     tmp_ready.rename(final_ready)
 
 
+def _write_cancel_ack(spool_dir: Path, job_id: str) -> None:
+    """执行端确认停止后写出 ready/{job_id}.cancelled，绝不输出半成品结果。"""
+    _safe_remove(spool_dir / "ready" / f"{job_id}.tmp")
+    _safe_remove(spool_dir / "ready" / job_id)
+    ack_tmp = spool_dir / "ready" / f"{job_id}.cancelled.tmp"
+    ack_final = spool_dir / "ready" / f"{job_id}.cancelled"
+    try:
+        ack_final.parent.mkdir(parents=True, exist_ok=True)
+        ack_tmp.write_text("cancelled", encoding="utf-8")
+        ack_tmp.rename(ack_final)
+    except OSError:
+        pass
+
+
+def _qpdf_available() -> bool:
+    return shutil.which("qpdf") is not None
+
+
+def _resolve_qpdf_ref(objs: dict[str, Any], ref: str) -> dict[str, Any]:
+    entry = objs.get(f"obj:{ref}")
+    if isinstance(entry, dict) and isinstance(entry.get("value"), dict):
+        return entry["value"]
+    return {}
+
+
+def _resolve_inherited_page_attr(objs: dict[str, Any], page_ref: str, key: str) -> Any:
+    seen: set[str] = set()
+    cur = page_ref
+    while cur and cur not in seen:
+        seen.add(cur)
+        d = _resolve_qpdf_ref(objs, cur)
+        if key in d and d[key] is not None:
+            return d[key]
+        parent = d.get("/Parent")
+        cur = parent if isinstance(parent, str) else ""
+    return None
+
+
+def _normalize_box(raw_box: Any) -> tuple[float, float, float, float]:
+    if not isinstance(raw_box, list) or len(raw_box) != 4:
+        return (0.0, 0.0, A4_SHORT_PT, A4_LONG_PT)
+    vals = [float(v) for v in raw_box]
+    x0, x1 = (vals[0], vals[2]) if vals[0] <= vals[2] else (vals[2], vals[0])
+    y0, y1 = (vals[1], vals[3]) if vals[1] <= vals[3] else (vals[3], vals[1])
+    if x1 - x0 <= 0.1 or y1 - y0 <= 0.1:
+        return (0.0, 0.0, A4_SHORT_PT, A4_LONG_PT)
+    return (x0, y0, x1, y1)
+
+
+def normalize_pdf_a4_qpdf(
+    input_pdf: Path,
+    output_pdf: Path,
+    orientation: str = "auto",
+    timeout_seconds: int = 60,
+) -> None:
+    """用 qpdf --json=2 + --update-from-json 逐页无损统一 A4 尺寸（支持 auto/portrait/landscape 及旋转页）。"""
+    orient = (orientation or "auto").strip().lower()
+    if orient not in ("auto", "portrait", "landscape"):
+        raise ValueError("invalid_params")
+
+    # 先展开 PDF 1.5+ 对象流与规范化 xref，确保 --json=2 与 --update-from-json 对象号严格一一对应
+    unpacked_pdf = output_pdf.with_suffix(".qpdf-unpacked.pdf")
+    update_json_path = output_pdf.with_suffix(".qpdf-update.json")
+    try:
+        prep = subprocess.run(
+            ["qpdf", "--object-streams=disable", str(input_pdf), str(unpacked_pdf)],
+            capture_output=True,
+            timeout=max(5, timeout_seconds),
+            check=False,
+        )
+        if prep.returncode not in (0, 3) or not unpacked_pdf.is_file():
+            raise RuntimeError(f"qpdf_unpack_failed rc={prep.returncode}")
+
+        probe = subprocess.run(
+            ["qpdf", "--json=2", str(unpacked_pdf)],
+            capture_output=True,
+            timeout=max(5, timeout_seconds),
+            check=False,
+        )
+        if probe.returncode not in (0, 3):
+            raise RuntimeError(f"qpdf_inspect_failed rc={probe.returncode}")
+        doc = json.loads(probe.stdout.decode("utf-8"))
+        pages = doc.get("pages") or []
+        qpdf_arr = doc.get("qpdf") or []
+        if not pages or len(qpdf_arr) < 2 or not isinstance(qpdf_arr[1], dict):
+            raise RuntimeError("qpdf_invalid_json")
+        objs: dict[str, Any] = qpdf_arr[1]
+
+        updates: dict[str, Any] = {}
+        qpdf_header = qpdf_arr[0] if isinstance(qpdf_arr[0], dict) else {}
+        next_obj_id = int(qpdf_header.get("maxobjectid") or len(objs))
+
+        for page_meta in pages:
+            page_ref = str(page_meta.get("object", ""))
+            page_dict = dict(_resolve_qpdf_ref(objs, page_ref))
+            if not page_dict:
+                continue
+
+            raw_crop = _resolve_inherited_page_attr(objs, page_ref, "/CropBox")
+            raw_media = _resolve_inherited_page_attr(objs, page_ref, "/MediaBox")
+            x0, y0, x1, y1 = _normalize_box(raw_crop or raw_media)
+            bw = x1 - x0
+            bh = y1 - y0
+
+            raw_rot = _resolve_inherited_page_attr(objs, page_ref, "/Rotate")
+            rot = int(raw_rot or 0) % 360
+            if rot not in (0, 90, 180, 270):
+                rot = 0
+
+            vis_w, vis_h = (bh, bw) if rot in (90, 270) else (bw, bh)
+            if orient == "landscape":
+                target_w, target_h = A4_LONG_PT, A4_SHORT_PT
+            elif orient == "portrait":
+                target_w, target_h = A4_SHORT_PT, A4_LONG_PT
+            else:
+                target_w, target_h = (
+                    (A4_LONG_PT, A4_SHORT_PT) if vis_w > vis_h else (A4_SHORT_PT, A4_LONG_PT)
+                )
+
+            scale = min(target_w / vis_w, target_h / vis_h)
+            dx = (target_w - vis_w * scale) / 2.0
+            dy = (target_h - vis_h * scale) / 2.0
+
+            if rot == 0:
+                a, b, c, d, e, f = scale, 0.0, 0.0, scale, dx - x0 * scale, dy - y0 * scale
+            elif rot == 90:
+                a, b, c, d, e, f = 0.0, -scale, scale, 0.0, dx - y0 * scale, dy + x1 * scale
+            elif rot == 180:
+                a, b, c, d, e, f = -scale, 0.0, 0.0, -scale, dx + x1 * scale, dy + y1 * scale
+            else:  # 270
+                a, b, c, d, e, f = 0.0, scale, -scale, 0.0, dx + y1 * scale, dy - x0 * scale
+
+            # 包装原内容流：先应用目标仿射变换并按原可见框裁剪，确保不溢出且标准化 /Rotate=0
+            prefix_bytes = (
+                f"q\n{a:.6f} {b:.6f} {c:.6f} {d:.6f} {e:.6f} {f:.6f} cm\n"
+                f"{x0:.4f} {y0:.4f} {bw:.4f} {bh:.4f} re W n\n"
+            ).encode("ascii")
+            suffix_bytes = b"\nQ\n"
+
+            next_obj_id += 1
+            prefix_ref = f"{next_obj_id} 0 R"
+            updates[f"obj:{prefix_ref}"] = {
+                "stream": {
+                    "dict": {},
+                    "data": base64.b64encode(prefix_bytes).decode("ascii"),
+                }
+            }
+            next_obj_id += 1
+            suffix_ref = f"{next_obj_id} 0 R"
+            updates[f"obj:{suffix_ref}"] = {
+                "stream": {
+                    "dict": {},
+                    "data": base64.b64encode(suffix_bytes).decode("ascii"),
+                }
+            }
+
+            orig_contents = page_dict.get("/Contents")
+            if isinstance(orig_contents, list):
+                new_contents = [prefix_ref, *orig_contents, suffix_ref]
+            elif isinstance(orig_contents, str):
+                new_contents = [prefix_ref, orig_contents, suffix_ref]
+            else:
+                new_contents = [prefix_ref, suffix_ref]
+
+            box_out = [0, 0, round(target_w, 2), round(target_h, 2)]
+            page_dict["/MediaBox"] = box_out
+            page_dict["/CropBox"] = box_out
+            page_dict["/Rotate"] = 0
+            for stale_key in ("/TrimBox", "/BleedBox", "/ArtBox"):
+                page_dict.pop(stale_key, None)
+            page_dict["/Contents"] = new_contents
+            updates[f"obj:{page_ref}"] = {"value": page_dict}
+
+        update_payload = {"qpdf": [{"jsonversion": 2}, updates]}
+        update_json_path.write_text(json.dumps(update_payload), encoding="utf-8")
+        res = subprocess.run(
+            ["qpdf", str(unpacked_pdf), f"--update-from-json={update_json_path}", str(output_pdf)],
+            capture_output=True,
+            timeout=max(5, timeout_seconds),
+            check=False,
+        )
+        if res.returncode not in (0, 3) or not output_pdf.is_file():
+            raise RuntimeError(f"qpdf_update_failed rc={res.returncode}")
+    finally:
+        _safe_remove(update_json_path)
+        _safe_remove(unpacked_pdf)
+
+
+def crop_pdf_qpdf(
+    input_pdf: Path,
+    output_pdf: Path,
+    params: dict[str, Any],
+    timeout_seconds: int = 60,
+) -> None:
+    """用 qpdf --json=2 + --update-from-json 按可见四边毫米或归一化框逐页裁剪（支持横竖混排与旋转页）。"""
+    unpacked_pdf = output_pdf.with_suffix(".qpdf-unpacked.pdf")
+    update_json_path = output_pdf.with_suffix(".qpdf-crop.json")
+    try:
+        prep = subprocess.run(
+            ["qpdf", "--object-streams=disable", str(input_pdf), str(unpacked_pdf)],
+            capture_output=True,
+            timeout=max(5, timeout_seconds),
+            check=False,
+        )
+        if prep.returncode not in (0, 3) or not unpacked_pdf.is_file():
+            raise RuntimeError(f"qpdf_unpack_failed rc={prep.returncode}")
+
+        probe = subprocess.run(
+            ["qpdf", "--json=2", str(unpacked_pdf)],
+            capture_output=True,
+            timeout=max(5, timeout_seconds),
+            check=False,
+        )
+        if probe.returncode not in (0, 3):
+            raise RuntimeError(f"qpdf_inspect_failed rc={probe.returncode}")
+        doc = json.loads(probe.stdout.decode("utf-8"))
+        pages = doc.get("pages") or []
+        qpdf_arr = doc.get("qpdf") or []
+        if not pages or len(qpdf_arr) < 2 or not isinstance(qpdf_arr[1], dict):
+            raise RuntimeError("qpdf_invalid_json")
+        objs: dict[str, Any] = qpdf_arr[1]
+
+        crop_mode = str(params.get("crop_mode", "")).strip().lower()
+        box = params.get("box")
+        if not crop_mode:
+            crop_mode = "box" if isinstance(box, dict) else "margins_mm"
+
+        updates: dict[str, Any] = {}
+        for page_meta in pages:
+            page_ref = str(page_meta.get("object", ""))
+            page_dict = dict(_resolve_qpdf_ref(objs, page_ref))
+            if not page_dict:
+                continue
+
+            raw_crop = _resolve_inherited_page_attr(objs, page_ref, "/CropBox")
+            raw_media = _resolve_inherited_page_attr(objs, page_ref, "/MediaBox")
+            x0, y0, x1, y1 = _normalize_box(raw_crop or raw_media)
+            bw = x1 - x0
+            bh = y1 - y0
+            raw_rot = _resolve_inherited_page_attr(objs, page_ref, "/Rotate")
+            rot = int(raw_rot or 0) % 360
+            if rot not in (0, 90, 180, 270):
+                rot = 0
+            vis_w, vis_h = (bh, bw) if rot in (90, 270) else (bw, bh)
+
+            if crop_mode == "box" and isinstance(box, dict):
+                bx = float(box["x"])
+                by = float(box["y"])
+                bw_n = float(box["width"])
+                bh_n = float(box["height"])
+                left_pt = bx * vis_w
+                right_pt = max(0.0, (1.0 - bx - bw_n) * vis_w)
+                top_pt = by * vis_h
+                bottom_pt = max(0.0, (1.0 - by - bh_n) * vis_h)
+            else:
+                default_mm = float(params.get("margin_mm", 10.0))
+                top_pt = float(params.get("top_mm", default_mm)) * MM_TO_PT
+                right_pt = float(params.get("right_mm", default_mm)) * MM_TO_PT
+                bottom_pt = float(params.get("bottom_mm", default_mm)) * MM_TO_PT
+                left_pt = float(params.get("left_mm", default_mm)) * MM_TO_PT
+
+            if vis_w - left_pt - right_pt < 10.0 or vis_h - top_pt - bottom_pt < 10.0:
+                raise ValueError("invalid_crop_area")
+
+            # 将可见四边 (left_pt, right_pt, top_pt, bottom_pt) 精确映射到物理坐标系
+            if rot == 0:
+                nx0, ny0, nx1, ny1 = x0 + left_pt, y0 + bottom_pt, x1 - right_pt, y1 - top_pt
+            elif rot == 90:
+                nx0, ny0, nx1, ny1 = x0 + top_pt, y0 + left_pt, x1 - bottom_pt, y1 - right_pt
+            elif rot == 180:
+                nx0, ny0, nx1, ny1 = x0 + right_pt, y0 + top_pt, x1 - left_pt, y1 - bottom_pt
+            else:  # 270
+                nx0, ny0, nx1, ny1 = x0 + bottom_pt, y0 + right_pt, x1 - top_pt, y1 - left_pt
+
+            page_dict["/CropBox"] = [round(nx0, 2), round(ny0, 2), round(nx1, 2), round(ny1, 2)]
+            updates[f"obj:{page_ref}"] = {"value": page_dict}
+
+        update_payload = {"qpdf": [{"jsonversion": 2}, updates]}
+        update_json_path.write_text(json.dumps(update_payload), encoding="utf-8")
+        res = subprocess.run(
+            ["qpdf", str(unpacked_pdf), f"--update-from-json={update_json_path}", str(output_pdf)],
+            capture_output=True,
+            timeout=max(5, timeout_seconds),
+            check=False,
+        )
+        if res.returncode not in (0, 3) or not output_pdf.is_file():
+            raise RuntimeError(f"qpdf_crop_failed rc={res.returncode}")
+    finally:
+        _safe_remove(update_json_path)
+        _safe_remove(unpacked_pdf)
+
+
 def check_stirling_up(base_url: str = STIRLING_BASE_URL) -> bool:
     """探测回环地址 Stirling-PDF 服务是否就绪（metrics.enabled=false 时 /api/v1/info/* 返回 403）。"""
     try:
@@ -588,6 +886,7 @@ def process_job_dir(
 
     if cancel_marker.exists():
         _safe_remove(in_dir)
+        _write_cancel_ack(spool_dir, job_id)
         return
 
     _safe_remove(work_dir)
@@ -661,27 +960,27 @@ def process_job_dir(
                     return
                 active_inputs = [subset_path]
 
-        endpoint, fields, files_part = build_stirling_request(op, params, active_inputs, secrets_payload)
-        # 立即释放内存中的口令引用
-        secrets_payload = None
-
         out_tmp = work_dir / "output.bin"
-        ok_main, size_or_status, resp_ct, magic, err_body = _call_stirling_to_file(
-            base_url=base_url,
-            endpoint=endpoint,
-            fields=fields,
-            files_part=files_part,
-            dest_path=out_tmp,
-            cancel_marker=cancel_marker,
-            max_output_bytes=eff_max_out,
-            timeout_seconds=eff_timeout,
-        )
-        fields.clear()
+        used_local_qpdf = False
 
-        if not ok_main:
-            if resp_ct == "cancelled":
+        # 本地无损 qpdf 精确路径：统一 A4 尺寸（支持 auto/portrait/landscape 与旋转页）与逐页可见坐标裁剪
+        if op == "normalize_size" and _qpdf_available():
+            if cancel_marker.exists():
+                _write_cancel_ack(spool_dir, job_id)
                 return
-            if resp_ct == "output_size_exceeded":
+            normalize_pdf_a4_qpdf(
+                input_paths[0],
+                out_tmp,
+                orientation=str(params.get("orientation", "auto")),
+                timeout_seconds=eff_timeout,
+            )
+            if cancel_marker.exists():
+                _safe_remove(out_tmp)
+                _write_cancel_ack(spool_dir, job_id)
+                return
+            total_out = out_tmp.stat().st_size
+            if total_out > eff_max_out:
+                _safe_remove(out_tmp)
                 _write_result_atomic(
                     spool_dir,
                     job_id,
@@ -692,65 +991,171 @@ def process_job_dir(
                     },
                 )
                 return
-            if op == "remove_password" and (
-                size_or_status in (400, 401, 403, 422, 500)
-                and any(k in err_body for k in ("password", "decrypt", "invalid", "incorrect"))
-            ):
-                _write_result_atomic(
-                    spool_dir,
-                    job_id,
-                    {
-                        "ok": False,
-                        "error_code": "wrong_password",
-                        "error_message": "PDF 口令不正确，已停止解密，请核对后重试。",
-                    },
-                )
-            else:
-                _write_result_atomic(
-                    spool_dir,
-                    job_id,
-                    {
-                        "ok": False,
-                        "error_code": "processing_failed",
-                        "error_message": "PDF 处理失败，请检查文件是否损坏或受保护后重试。",
-                    },
-                )
-            return
+            resp_ct = "application/pdf"
+            magic = out_tmp.read_bytes()[:16]
+            used_local_qpdf = True
 
-        total_out = size_or_status
-
-        # 特殊预定义二步操作 2：merge 选择“统一 A4”时，接通同一 normalize_size 标准化步骤
-        if op == "merge" and str(params.get("page_size", "keep")).lower() == "a4":
-            merged_tmp = work_dir / "merged_step1.pdf"
-            out_tmp.rename(merged_tmp)
-            norm_ep, norm_fields, norm_files = build_stirling_request(
-                "normalize_size",
-                {"page_size": "A4", "orientation": params.get("orientation", "auto")},
-                [merged_tmp],
+        elif op == "crop" and _qpdf_available() and (
+            "crop_mode" in params
+            or "top_mm" in params
+            or "margin_mm" in params
+            or isinstance(params.get("box"), dict)
+        ):
+            if cancel_marker.exists():
+                _write_cancel_ack(spool_dir, job_id)
+                return
+            crop_pdf_qpdf(
+                input_paths[0],
+                out_tmp,
+                params,
+                timeout_seconds=eff_timeout,
             )
-            ok_norm, norm_size, norm_ct, norm_magic, _ = _call_stirling_to_file(
+            if cancel_marker.exists():
+                _safe_remove(out_tmp)
+                _write_cancel_ack(spool_dir, job_id)
+                return
+            total_out = out_tmp.stat().st_size
+            if total_out > eff_max_out:
+                _safe_remove(out_tmp)
+                _write_result_atomic(
+                    spool_dir,
+                    job_id,
+                    {
+                        "ok": False,
+                        "error_code": "output_size_exceeded",
+                        "error_message": "输出结果超过 100 MiB 上限，已放弃并清理。",
+                    },
+                )
+                return
+            resp_ct = "application/pdf"
+            magic = out_tmp.read_bytes()[:16]
+            used_local_qpdf = True
+
+        if not used_local_qpdf:
+            endpoint, fields, files_part = build_stirling_request(op, params, active_inputs, secrets_payload)
+            # 立即释放内存中的口令引用
+            secrets_payload = None
+
+            ok_main, size_or_status, resp_ct, magic, err_body = _call_stirling_to_file(
                 base_url=base_url,
-                endpoint=norm_ep,
-                fields=norm_fields,
-                files_part=norm_files,
+                endpoint=endpoint,
+                fields=fields,
+                files_part=files_part,
                 dest_path=out_tmp,
                 cancel_marker=cancel_marker,
                 max_output_bytes=eff_max_out,
                 timeout_seconds=max(5, int(eff_timeout - (time.monotonic() - started))),
             )
-            _safe_remove(merged_tmp)
-            if not ok_norm:
-                if norm_ct == "cancelled":
+            fields.clear()
+
+            if not ok_main:
+                if resp_ct == "cancelled":
+                    _write_cancel_ack(spool_dir, job_id)
                     return
-                code = "output_size_exceeded" if norm_ct == "output_size_exceeded" else "processing_failed"
-                msg = (
-                    "输出结果超过 100 MiB 上限，已放弃并清理。"
-                    if code == "output_size_exceeded"
-                    else "合并后统一 A4 尺寸失败，请重试。"
-                )
-                _write_result_atomic(spool_dir, job_id, {"ok": False, "error_code": code, "error_message": msg})
+                if resp_ct == "output_size_exceeded":
+                    _write_result_atomic(
+                        spool_dir,
+                        job_id,
+                        {
+                            "ok": False,
+                            "error_code": "output_size_exceeded",
+                            "error_message": "输出结果超过 100 MiB 上限，已放弃并清理。",
+                        },
+                    )
+                    return
+                if op == "remove_password" and (
+                    size_or_status in (400, 401, 403, 422, 500)
+                    and any(k in err_body for k in ("password", "decrypt", "invalid", "incorrect"))
+                ):
+                    _write_result_atomic(
+                        spool_dir,
+                        job_id,
+                        {
+                            "ok": False,
+                            "error_code": "wrong_password",
+                            "error_message": "PDF 口令不正确，已停止解密，请核对后重试。",
+                        },
+                    )
+                else:
+                    _write_result_atomic(
+                        spool_dir,
+                        job_id,
+                        {
+                            "ok": False,
+                            "error_code": "processing_failed",
+                            "error_message": "PDF 处理失败，请检查文件是否损坏或受保护后重试。",
+                        },
+                    )
                 return
-            total_out, resp_ct, magic = norm_size, norm_ct, norm_magic
+
+            total_out = size_or_status
+
+        # 特殊预定义二步操作 2：merge 选择“统一 A4”时，接通同一 normalize_size 标准化步骤
+        if op == "merge" and str(params.get("page_size", "keep")).lower() == "a4":
+            if cancel_marker.exists():
+                _safe_remove(out_tmp)
+                _write_cancel_ack(spool_dir, job_id)
+                return
+            merged_tmp = work_dir / "merged_step1.pdf"
+            out_tmp.rename(merged_tmp)
+            rem_sec = max(5, int(eff_timeout - (time.monotonic() - started)))
+            if _qpdf_available():
+                normalize_pdf_a4_qpdf(
+                    merged_tmp,
+                    out_tmp,
+                    orientation=str(params.get("orientation", "auto")),
+                    timeout_seconds=rem_sec,
+                )
+                _safe_remove(merged_tmp)
+                if cancel_marker.exists():
+                    _safe_remove(out_tmp)
+                    _write_cancel_ack(spool_dir, job_id)
+                    return
+                total_out = out_tmp.stat().st_size
+                if total_out > eff_max_out:
+                    _safe_remove(out_tmp)
+                    _write_result_atomic(
+                        spool_dir,
+                        job_id,
+                        {
+                            "ok": False,
+                            "error_code": "output_size_exceeded",
+                            "error_message": "输出结果超过 100 MiB 上限，已放弃并清理。",
+                        },
+                    )
+                    return
+                resp_ct = "application/pdf"
+                magic = out_tmp.read_bytes()[:16]
+            else:
+                norm_ep, norm_fields, norm_files = build_stirling_request(
+                    "normalize_size",
+                    {"page_size": "A4", "orientation": params.get("orientation", "auto")},
+                    [merged_tmp],
+                )
+                ok_norm, norm_size, norm_ct, norm_magic, _ = _call_stirling_to_file(
+                    base_url=base_url,
+                    endpoint=norm_ep,
+                    fields=norm_fields,
+                    files_part=norm_files,
+                    dest_path=out_tmp,
+                    cancel_marker=cancel_marker,
+                    max_output_bytes=eff_max_out,
+                    timeout_seconds=rem_sec,
+                )
+                _safe_remove(merged_tmp)
+                if not ok_norm:
+                    if norm_ct == "cancelled":
+                        _write_cancel_ack(spool_dir, job_id)
+                        return
+                    code = "output_size_exceeded" if norm_ct == "output_size_exceeded" else "processing_failed"
+                    msg = (
+                        "输出结果超过 100 MiB 上限，已放弃并清理。"
+                        if code == "output_size_exceeded"
+                        else "合并后统一 A4 尺寸失败，请重试。"
+                    )
+                    _write_result_atomic(spool_dir, job_id, {"ok": False, "error_code": code, "error_message": msg})
+                    return
+                total_out, resp_ct, magic = norm_size, norm_ct, norm_magic
 
         if total_out == 0:
             if op == "pdf_text":
@@ -794,6 +1199,11 @@ def process_job_dir(
                 )
                 return
 
+        if cancel_marker.exists():
+            _safe_remove(out_tmp)
+            _write_cancel_ack(spool_dir, job_id)
+            return
+
         out_mime, out_ext = _detect_output_type(resp_ct, op, magic)
         out_filename = f"result{out_ext}"
         _write_result_atomic(
@@ -822,6 +1232,7 @@ def process_job_dir(
             "unsupported_operation": "不支持的 PDF 操作。",
             "password_required": "缺少必需的口令。",
             "invalid_params": "操作参数无效，请检查后重试。",
+            "invalid_crop_area": "裁剪后剩余可视区域过小，请调小裁剪边距。",
         }
         _write_result_atomic(
             spool_dir,

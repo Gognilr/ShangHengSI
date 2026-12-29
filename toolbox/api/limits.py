@@ -65,15 +65,34 @@ class OperationSpec:
     default_params: tuple[tuple[str, Any], ...] = ()
     options: tuple[tuple[str, Any], ...] = ()
 
-    def to_capability_dict(self, *, available: bool, reason: str | None) -> dict[str, Any]:
+    def to_capability_dict(
+        self,
+        *,
+        available: bool,
+        reason: str | None,
+        availability: str | None = None,
+        available_extensions: list[str] | None = None,
+        conditional_engines: list[dict[str, Any]] | None = None,
+        partial_reason: str | None = None,
+    ) -> dict[str, Any]:
+        eff_availability = availability or ("available" if available else "unavailable")
+        eff_available_exts = (
+            list(available_extensions)
+            if available_extensions is not None
+            else (list(self.accepted_extensions) if available else [])
+        )
         return {
             "code": self.code,
             "label": self.label,
             "engine": self.engine,
             "available": available,
+            "availability": eff_availability,
             "reason": reason,
+            "partial_reason": partial_reason,
             "input_kind": self.input_kind,
             "accepted_extensions": list(self.accepted_extensions),
+            "available_extensions": eff_available_exts,
+            "conditional_engines": list(conditional_engines or []),
             "min_files": self.min_files,
             "max_files": self.max_files,
             "modifies_pdf": self.modifies_pdf,
