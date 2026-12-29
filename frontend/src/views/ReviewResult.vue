@@ -6,9 +6,10 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { confirmOnce } from '@/utils/confirmOnce'
-import { RotateCw } from '@lucide/vue'
+import { FileOutput, RotateCw } from '@lucide/vue'
 import ResultToolbar from '@/components/ResultToolbar.vue'
 import ChatPanel from '@/components/ChatPanel.vue'
+import RedactionExportDialog from '@/components/RedactionExportDialog.vue'
 import ReRunDialog from '@/components/ReRunDialog.vue'
 import SplitHandle, { readStoredWidth } from '@/components/SplitHandle.vue'
 import { findingNumbers, matchesCarry, type CarryFilter } from '@/utils/findingNumbers'
@@ -46,6 +47,7 @@ const exporting = ref('')
 const savedTick = ref(0)
 const annotationNotice = ref('')
 const rerunOpen = ref(false)
+const agentExportOpen = ref(false)
 // 刚完成的轮次第一次打开（审核中跳转时在路由 state 中带 fresh）
 const fresh = !!(history.state as { fresh?: boolean } | null)?.fresh
 // 只在第一次打开时生效：之后刷新或从历史返回不再播放
@@ -352,6 +354,7 @@ onMounted(() => {
         :export-reason="exportReason" :exporting="exporting" :saved-tick="savedTick" :deleting="deleting"
         @select-run="selectRun" @export-report="exportReport" @export-annotated="exportAnnotated" @export-revised="openRevisionDialog($event)" @remove="remove">
         <template #before-export><ChatPanel ref="chat" :key="task.id" :task-id="task.id" :disabled="deleting" /></template>
+        <el-button v-if="auth.can('use.export') && task.files.length" :disabled="deleting" @click="agentExportOpen = true"><template #icon><FileOutput :size="16" :stroke-width="1.75" /></template>脱敏稿 / 还原</el-button>
         <el-button v-if="task.status === 'reviewed' && task.policy === 'ai' && !task.files.some((f) => f.original_deleted_at)" :disabled="deleting" @click="rerunOpen = true"><template #icon><RotateCw :size="16" :stroke-width="1.75" /></template>重新审核</el-button>
       </ResultToolbar>
       <SiNotice v-if="annotationNotice" type="warning" closable :title="annotationNotice" class="annotation-notice" @close="annotationNotice = ''" />
@@ -375,6 +378,7 @@ onMounted(() => {
         </div>
       </div>
       <ReRunDialog v-model="rerunOpen" :task="task" />
+      <RedactionExportDialog v-if="auth.can('use.export')" v-model="agentExportOpen" :task-id="task.id" />
       <RevisionConfirmDialog
         v-if="run && reviseEnabled && auth.can('use.export')" :book="revisionBook"
         v-model="revisionOpen"

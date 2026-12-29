@@ -14,11 +14,12 @@ from sqlalchemy.orm import Session as DbSession
 
 from app.db.models import Party, RedactionItem, RedactionSuspect, Task, User
 from app.db.session import get_db
-from app.redaction import engine, stats
+from app.redaction import agent_export, engine, stats
 from app.redaction.outbound import docx_story_loc
 from app.security import permissions
 from app.security.deps import current_user, owned_party_task, owned_readable_task, owned_redaction_task as owned_task
 from app.security.errors import AppError, NotFoundError
+from app.security.sessions import client_ip
 from app.audit import service as audit
 
 router = APIRouter(prefix="/tasks/{id}")
@@ -140,6 +141,33 @@ class OutboundOut(BaseModel):
     text: str
     note: str | None
     material_version: int
+
+
+class AgentExportRequest(BaseModel):
+    format: Literal["md", "txt"] = "md"
+    include_locs: StrictBool = False
+    include_header: StrictBool = True
+    action: Literal["preview", "copy", "download"] = "preview"
+
+
+class AgentExportOut(BaseModel):
+    text: str
+    filename: str
+    chars: int
+    blocked: bool
+    leak_count: int
+    leaks: list["LeakOut"]
+
+
+class RestoreExternalRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=200_000)
+
+
+class RestoreExternalOut(BaseModel):
+    text: str
+    restored_count: int
+    unresolved_codes: list[str]
+    date_shifted: bool
 
 
 class LeakOut(BaseModel):
@@ -349,6 +377,52 @@ def forget_kept(body: ForgetKept, task: Task = Depends(owned_readable_task), use
 def get_outbound(task: Task = Depends(owned_task), db: DbSession = Depends(get_db)) -> OutboundOut:
     return OutboundOut(text=engine.build_outbound_text(db, task), note=task.user_note_redacted,
                        material_version=task.material_version)
+
+
+@router.post("/redaction/export", response_model=AgentExportOut)
+def export_redacted_for_agent(
+    body: AgentExportRequest, request: Request, task: Task = Depends(owned_readable_task),
+    user: User = Depends(current_user), db: DbSession = Depends(get_db),
+) -> AgentExportOut:
+    """导出脱敏稿（供外部智能体使用）：校验导出权限、强制出口复检、复制/下载时写审计日志。"""
+    permissions.check(request, db, user, "use.export")
+    result = agent_export.export_for_agent(
+        db, task, fmt=body.format, include_locs=body.include_locs, include_header=body.include_header
+    )
+    if not result.blocked and body.action in ("copy", "download"):
+        audit.record(
+            db, "redaction_export", user_id=user.id, target_type="task", target_id=str(task.id),
+            detail={
+                "format": body.format, "action": body.action,
+                "include_locs": body.include_locs, "chars": result.chars,
+            },
+            ip=client_ip(request),
+        )
+        db.commit()
+    return AgentExportOut(
+        text=result.text,
+        filename=result.filename,
+        chars=result.chars,
+        blocked=result.blocked,
+        leak_count=result.leak_count,
+        leaks=[LeakOut(**vars(x)) for x in result.leaks],
+    )
+
+
+@router.post("/redaction/restore", response_model=RestoreExternalOut)
+def restore_external_reply(
+    body: RestoreExternalRequest, request: Request, task: Task = Depends(owned_readable_task),
+    user: User = Depends(current_user), db: DbSession = Depends(get_db),
+) -> RestoreExternalOut:
+    """用当前任务的代号对照表与日期平移记录，在本机还原外部智能体的回复文本。"""
+    permissions.check(request, db, user, "use.export")
+    result = agent_export.restore_external_text(db, task, body.text)
+    return RestoreExternalOut(
+        text=result.text,
+        restored_count=result.restored_count,
+        unresolved_codes=result.unresolved_codes,
+        date_shifted=result.date_shifted,
+    )
 
 
 def _leaks(db: DbSession, task: Task) -> LeakList:

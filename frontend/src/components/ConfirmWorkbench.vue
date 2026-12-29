@@ -30,6 +30,7 @@ import LocalCheckList from '@/components/result/LocalCheckList.vue'
 import LeakPanel from '@/components/LeakPanel.vue'
 import SiThinkingDots from '@/components/ui/SiThinkingDots.vue'
 import ConfirmCanvas from '@/components/ConfirmCanvas.vue'
+import RedactionExportDialog from '@/components/RedactionExportDialog.vue'
 import RequirementsDrawer from '@/components/RequirementsDrawer.vue'
 import SplitHandle, { readStoredWidth } from '@/components/SplitHandle.vue'
 import SiCount from '@/components/ui/SiCount.vue'
@@ -788,6 +789,7 @@ const outboundLength = computed(() => outboundLoading.value || !outboundText.val
 const reqDrawer = ref(false)
 const localDrawer = ref(false)
 const outboundDrawer = ref(false)
+const agentExportOpen = ref(false)
 const generatedSource = ref('')
 const sourceSettings: Record<string, string> = {
   company_profile: 'requirements', company_requirements: 'requirements',
@@ -1134,6 +1136,7 @@ defineExpose({ focusConfirm })
           </ul>
           <div class="links">
             <el-button link type="primary" size="small" :disabled="outboundLoading || !outboundText" @click="outboundDrawer = true">{{ scope === 'delta' ? '查看将发送的变化与问题' : '查看将发送的全文' }}</el-button>
+            <el-button v-if="auth.can('use.export')" link type="primary" size="small" :disabled="outboundLoading || !outboundText" @click="agentExportOpen = true">导出脱敏稿 / 还原</el-button>
             <el-button v-if="!assistant" link type="primary" size="small" @click="localDrawer = true">本地校验 {{ localCount ?? '—' }} 条</el-button>
             <el-button v-if="!assistant" link type="primary" size="small" @click="reqDrawer = true">审核要求</el-button>
           </div>
@@ -1179,6 +1182,7 @@ defineExpose({ focusConfirm })
       <p v-if="outboundNote" class="hint">{{ outboundNote }}</p>
       <pre class="outbound">{{ outboundText }}</pre>
     </el-drawer>
+    <RedactionExportDialog v-if="auth.can('use.export')" v-model="agentExportOpen" :task-id="task.id" />
     <el-dialog v-model="helpOpen" title="键盘快捷键" width="480px" append-to-body>
       <table class="keys"><tbody><tr v-for="[key, text] in HOTKEYS" :key="key"><th>{{ key }}</th><td>{{ text }}</td></tr></tbody></table>
     </el-dialog>

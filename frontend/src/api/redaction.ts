@@ -135,6 +135,24 @@ export interface OutboundBlock {
 
 export interface ReviewCheckInput { use_template: boolean; model_id?: number; expected_material_version?: number }
 
+export type AgentExportFormat = 'md' | 'txt'
+
+export interface AgentExportOut {
+  text: string
+  filename: string
+  chars: number
+  blocked: boolean
+  leak_count: number
+  leaks: Leak[]
+}
+
+export interface RestoreExternalOut {
+  text: string
+  restored_count: number
+  unresolved_codes: string[]
+  date_shifted: boolean
+}
+
 export const redactionApi = {
   outboundBlock: (id: string) => http.get<OutboundBlock | null>(`/tasks/${id}/runs/outbound-block`),
   recheckReview: (id: string, body: ReviewCheckInput) =>
@@ -171,4 +189,12 @@ export const redactionApi = {
   /** 确认这一处可以发送（只限电话、人名等重扫命中；已替换内容与金额不可豁免）。 */
   keepLeak: (taskId: string, body: { loc: string; char_start: number; char_end: number; block_recorded_at?: string }) =>
     http.post<LeakList>(`/tasks/${taskId}/redaction/leaks/keep`, body),
+  /** 导出脱敏稿（供外部智能体使用）；出口复检有未处理项时返回 blocked=true。 */
+  exportForAgent: (
+    taskId: string,
+    body: { format: AgentExportFormat; include_locs: boolean; include_header: boolean; action: 'preview' | 'copy' | 'download' },
+  ) => http.post<AgentExportOut>(`/tasks/${taskId}/redaction/export`, body),
+  /** 用本任务对照表在本机还原外部智能体返回的带代号文本。 */
+  restoreExternal: (taskId: string, text: string) =>
+    http.post<RestoreExternalOut>(`/tasks/${taskId}/redaction/restore`, { text }),
 }
