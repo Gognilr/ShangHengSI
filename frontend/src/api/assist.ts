@@ -106,6 +106,7 @@ export const ASSIST_END_REASON_LABELS: Record<string, string> = {
   admin_cancelled: '管理员已撤回',
   target_rejected: '员工已拒绝',
   invite_timeout: '60 秒未回应自动拒绝',
+  invite_expired: '60 秒未回应自动拒绝',
   connect_timeout: '20 秒建连超时',
   admin_ended: '管理员已结束',
   target_ended: '员工已结束',
@@ -116,6 +117,7 @@ export const ASSIST_END_REASON_LABELS: Record<string, string> = {
   connect_failed: '局域网直连失败',
   client_exit: '客户端退出或注销',
   permission_revoked: '权限或登录失效',
+  session_invalidated: '账号或设备会话已失效',
   device_changed: '设备实例变化',
   ip_changed: '内网 IP 变化',
 }

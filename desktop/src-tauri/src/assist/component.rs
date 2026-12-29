@@ -11,6 +11,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -333,11 +334,76 @@ pub enum AgentEvent {
     },
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentSignalingConfig {
+    pub wss_url: String,
+    pub trusted_ca_pem_path: String,
+    #[serde(default = "default_connect_window_seconds")]
+    pub connect_window_seconds: u64,
+}
+
+fn default_connect_window_seconds() -> u64 {
+    20
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentNetworkConfig {
+    #[serde(default)]
+    pub allowed_cidrs: Vec<String>,
+}
+
+/// 离线运行时配置（对齐 `desktop/assist/config.template.json`）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentRuntimeConfig {
+    pub signaling: AgentSignalingConfig,
+    pub network: AgentNetworkConfig,
+}
+
+impl AgentRuntimeConfig {
+    /// 读取并校验受管协助组件离线配置。
+    pub fn load(config_path: &Path) -> Result<Self, String> {
+        let raw = fs::read_to_string(config_path)
+            .map_err(|e| format!("读取远程协助离线配置失败: {e}"))?;
+        let cfg: Self = serde_json::from_str(&raw)
+            .map_err(|e| format!("解析远程协助离线配置失败: {e}"))?;
+        let wss = cfg.signaling.wss_url.trim();
+        if !wss.starts_with("wss://") {
+            return Err("远程协助信令地址必须使用 wss://".into());
+        }
+        if cfg.signaling.trusted_ca_pem_path.trim().is_empty() {
+            return Err("远程协助离线配置缺少受信任根证书路径".into());
+        }
+        if cfg.network.allowed_cidrs.is_empty() {
+            return Err("远程协助离线配置缺少局域网网段白名单".into());
+        }
+        Ok(cfg)
+    }
+
+    /// 将相对证书路径按离线配置目录解析为具体路径。
+    pub fn resolve_trusted_ca_pem_path(&self, config_path: &Path) -> String {
+        let raw = self.signaling.trusted_ca_pem_path.trim();
+        let candidate = Path::new(raw);
+        if candidate.is_absolute() {
+            return raw.to_string();
+        }
+        if let Some(parent) = config_path.parent() {
+            let joined = parent.join(candidate);
+            if let Ok(canon) = joined.canonicalize() {
+                return canon.to_string_lossy().into_owned();
+            }
+            return joined.to_string_lossy().into_owned();
+        }
+        raw.to_string()
+    }
+}
+
 /// 受管会话子进程句柄：仅在员工同意且商衡核准后启动，Drop 或 stop 时确保停止并关闭 stdin。
 pub struct ManagedAgentProcess {
     session_id: String,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     child: Arc<Mutex<Option<Child>>>,
+    exited: Arc<AtomicBool>,
+    stop_requested: Arc<AtomicBool>,
 }
 
 impl ManagedAgentProcess {
@@ -348,12 +414,32 @@ impl ManagedAgentProcess {
         session_id: String,
         on_event: impl Fn(AgentEvent) + Send + 'static,
     ) -> Result<Self, String> {
+        Self::spawn_with_exit(entrypoint, config_path, session_id, on_event, |_| {})
+    }
+
+    /// 启动受管子进程并监听异常退出：当子进程在未主动 stop 情况下退出或 stdout EOF 时立即回调 `on_exit`。
+    pub fn spawn_with_exit(
+        entrypoint: &Path,
+        config_path: &Path,
+        session_id: String,
+        on_event: impl Fn(AgentEvent) + Send + 'static,
+        on_exit: impl Fn(Option<i32>) + Send + 'static,
+    ) -> Result<Self, String> {
         let mut cmd = Command::new(entrypoint);
         cmd.arg("--mode")
             .arg("session")
             .arg("--config")
-            .arg(config_path)
-            .stdin(Stdio::piped())
+            .arg(config_path);
+        Self::spawn_command(cmd, session_id, on_event, on_exit)
+    }
+
+    pub(crate) fn spawn_command(
+        mut cmd: Command,
+        session_id: String,
+        on_event: impl Fn(AgentEvent) + Send + 'static,
+        on_exit: impl Fn(Option<i32>) + Send + 'static,
+    ) -> Result<Self, String> {
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         #[cfg(windows)]
@@ -364,8 +450,14 @@ impl ManagedAgentProcess {
             .map_err(|e| format!("启动远程协助受管进程失败: {e}"))?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
+        let child_arc = Arc::new(Mutex::new(Some(child)));
+        let exited = Arc::new(AtomicBool::new(false));
+        let stop_requested = Arc::new(AtomicBool::new(false));
 
         if let Some(out) = stdout {
+            let child_watch = child_arc.clone();
+            let exited_watch = exited.clone();
+            let stop_watch = stop_requested.clone();
             std::thread::spawn(move || {
                 let reader = BufReader::new(out);
                 for line in reader.lines().map_while(Result::ok) {
@@ -377,14 +469,52 @@ impl ManagedAgentProcess {
                         on_event(evt);
                     }
                 }
+                exited_watch.store(true, Ordering::SeqCst);
+                if !stop_watch.load(Ordering::SeqCst) {
+                    let exit_code = {
+                        let mut code = None;
+                        if let Ok(mut guard) = child_watch.lock() {
+                            if let Some(c) = guard.as_mut() {
+                                let deadline = Instant::now() + Duration::from_millis(500);
+                                while Instant::now() < deadline {
+                                    if let Ok(Some(st)) = c.try_wait() {
+                                        code = st.code();
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(20));
+                                }
+                            }
+                        }
+                        code
+                    };
+                    on_exit(exit_code);
+                }
             });
         }
 
         Ok(Self {
             session_id,
             stdin: Arc::new(Mutex::new(stdin)),
-            child: Arc::new(Mutex::new(Some(child))),
+            child: child_arc,
+            exited,
+            stop_requested,
         })
+    }
+
+    /// 检查受管子进程是否已退出（用于心跳循环实时检测异常退出）。
+    pub fn is_exited(&self) -> bool {
+        if self.exited.load(Ordering::SeqCst) {
+            return true;
+        }
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(child) = guard.as_mut() {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    self.exited.store(true, Ordering::SeqCst);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn send(&self, cmd: &AgentCommand) -> Result<(), String> {
@@ -394,11 +524,14 @@ impl ManagedAgentProcess {
             return Err("协助子进程输入通道已关闭".into());
         };
         writeln!(stdin, "{line}").map_err(|e| format!("写入协助子进程失败: {e}"))?;
-        let _ = stdin.flush();
+        stdin
+            .flush()
+            .map_err(|e| format!("刷新协助子进程输入通道失败: {e}"))?;
         Ok(())
     }
 
     pub fn stop(&self, reason: &str) {
+        self.stop_requested.store(true, Ordering::SeqCst);
         let _ = self.send(&AgentCommand::StopSession {
             session_id: self.session_id.clone(),
             reason: reason.to_string(),
@@ -412,14 +545,17 @@ impl ManagedAgentProcess {
                 let deadline = Instant::now() + Duration::from_secs(2);
                 while Instant::now() < deadline {
                     if matches!(child.try_wait(), Ok(Some(_))) {
+                        self.exited.store(true, Ordering::SeqCst);
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 let _ = child.kill();
                 let _ = child.wait();
+                self.exited.store(true, Ordering::SeqCst);
             }
         }
+        self.exited.store(true, Ordering::SeqCst);
     }
 }
 
