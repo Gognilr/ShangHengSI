@@ -80,12 +80,8 @@ class AnonymousSessionSigner:
 
 
 def _client_ip(request: Request, trust_proxy_headers: bool) -> str:
+    """提取限流用客户端 IP：仅信任网关覆写的 X-Real-IP，忽略客户端可伪造的 X-Forwarded-For。"""
     if trust_proxy_headers:
-        xff = request.headers.get("x-forwarded-for", "").strip()
-        if xff:
-            first = xff.split(",")[0].strip()
-            if first:
-                return first
         xri = request.headers.get("x-real-ip", "").strip()
         if xri:
             return xri

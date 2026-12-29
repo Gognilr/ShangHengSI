@@ -264,7 +264,7 @@ def test_same_ip_two_sessions_cannot_cross_access_or_delete(toolbox_env):
     app = toolbox_env["app"]
     pdf_3p = _make_minimal_pdf(3)
     pdf_2p = _make_minimal_pdf(2)
-    same_ip = {"X-Forwarded-For": "10.20.30.40"}
+    same_ip = {"X-Real-IP": "10.20.30.40"}
 
     with TestClient(app) as client_a, TestClient(app) as client_b:
         r_a = client_a.post(
@@ -539,3 +539,85 @@ def test_cancel_expiry_and_cleanup_degraded_pause(toolbox_env):
     )
     assert r_paused.status_code == 503
     assert client.get("/api/toolbox/v1/health").json()["cleanup_degraded"] is True
+
+
+def test_spoofed_x_forwarded_for_cannot_bypass_ip_rate_limit(toolbox_env):
+    """客户端伪造 X-Forwarded-For 不能绕过单 IP 在途上限与每分钟限频。"""
+    app = toolbox_env["app"]
+    pdf_2p = _make_minimal_pdf(2)
+    payload = {"operation": "rotate", "file_count": 1, "total_bytes_estimate": len(pdf_2p)}
+
+    # 1. 网关已覆写 X-Real-IP 时，即便每次更换伪造 X-Forwarded-For 仍受同一 IP 约束
+    with TestClient(app) as c1, TestClient(app) as c2, TestClient(app) as c3:
+        r1 = c1.post(
+            "/api/toolbox/v1/jobs",
+            json=payload,
+            headers={"X-Real-IP": "10.20.30.50", "X-Forwarded-For": "198.51.100.1"},
+        )
+        assert r1.status_code == 201
+        r2 = c2.post(
+            "/api/toolbox/v1/jobs",
+            json=payload,
+            headers={"X-Real-IP": "10.20.30.50", "X-Forwarded-For": "198.51.100.2, 10.20.30.50"},
+        )
+        assert r2.status_code == 201
+
+        # 第 3 个并发在途任务应触发单 IP 在途上限（max_jobs_per_ip=2）
+        r3 = c3.post(
+            "/api/toolbox/v1/jobs",
+            json=payload,
+            headers={"X-Real-IP": "10.20.30.50", "X-Forwarded-For": "198.51.100.3"},
+        )
+        assert r3.status_code == 429
+        assert r3.json()["error"]["code"] == "ip_busy"
+
+        # 释放前 2 个任务后继续更换 X-Forwarded-For 提交，仍应触发单 IP 每分钟 6 次限频
+        assert c1.delete(
+            f"/api/toolbox/v1/jobs/{r1.json()['job_id']}",
+            headers={JOB_TOKEN_HEADER: r1.json()["job_token"]},
+        ).status_code == 200
+        assert c2.delete(
+            f"/api/toolbox/v1/jobs/{r2.json()['job_id']}",
+            headers={JOB_TOKEN_HEADER: r2.json()["job_token"]},
+        ).status_code == 200
+
+        # 此前 10.20.30.50 已有 3 次请求记录（r1/r2/r3），再发 3 次达 6 次上限，第 7 次应 429 rate_limited
+        for i in range(3):
+            r_ok = c1.post(
+                "/api/toolbox/v1/jobs",
+                json=payload,
+                headers={"X-Real-IP": "10.20.30.50", "X-Forwarded-For": f"198.51.100.{10 + i}"},
+            )
+            assert r_ok.status_code == 201
+            assert c1.delete(
+                f"/api/toolbox/v1/jobs/{r_ok.json()['job_id']}",
+                headers={JOB_TOKEN_HEADER: r_ok.json()["job_token"]},
+            ).status_code == 200
+
+        r_limited = c1.post(
+            "/api/toolbox/v1/jobs",
+            json=payload,
+            headers={"X-Real-IP": "10.20.30.50", "X-Forwarded-For": "198.51.100.99"},
+        )
+        assert r_limited.status_code == 429
+        assert r_limited.json()["error"]["code"] == "rate_limited"
+
+    # 2. 缺失 X-Real-IP 时亦不采信伪造 X-Forwarded-For，统一回退到直连对端地址
+    with TestClient(app) as d1, TestClient(app) as d2, TestClient(app) as d3:
+        assert d1.post(
+            "/api/toolbox/v1/jobs",
+            json=payload,
+            headers={"X-Forwarded-For": "203.0.113.1"},
+        ).status_code == 201
+        assert d2.post(
+            "/api/toolbox/v1/jobs",
+            json=payload,
+            headers={"X-Forwarded-For": "203.0.113.2"},
+        ).status_code == 201
+        r_direct_busy = d3.post(
+            "/api/toolbox/v1/jobs",
+            json=payload,
+            headers={"X-Forwarded-For": "203.0.113.3"},
+        )
+        assert r_direct_busy.status_code == 429
+        assert r_direct_busy.json()["error"]["code"] == "ip_busy"

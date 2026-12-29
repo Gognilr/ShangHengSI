@@ -23,6 +23,8 @@ https://{$TOOLBOX_SITE_ADDRESS:toolbox.local} {
 		reverse_proxy api:8000 {
 			flush_interval -1
 			header_up -Authorization
+			header_up -X-Forwarded-For
+			header_up X-Real-IP {remote_host}
 		}
 	}
 
