@@ -1,0 +1,46 @@
+# 商衡 SI 匿名工具箱 · Office 专用转换引擎叠加清单（TB2-02）
+# 用法：
+#   docker compose -f toolbox/deploy/compose.yml -f toolbox/deploy/compose.office.yml up -d
+#
+# 隔离约束：
+# - 仅挂载匿名工具箱专用内存盘 toolbox_spool（消费 /spool/office 子区），绝不挂载主站 convert_spool 或数据卷；
+# - network_mode: none、只读根、非 root（uid=10003, gid=10001）、cap_drop ALL；
+# - 可独立停用或恢复，不影响原 PDF 办公与本机 CAD / 发票工具。
+services:
+  api:
+    environment:
+      TOOLBOX_OFFICE_ENABLED: "1"
+
+  office:
+    image: shangheng-toolbox-office:${TOOLBOX_VERSION:-dev}
+    build:
+      context: ../office
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    user: "10003:10001"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      TOOLBOX_SPOOL_DIR: /spool
+      TOOLBOX_OFFICE_SPOOL_DIR: /spool/office
+      TMPDIR: /tmp
+      TZ: Asia/Shanghai
+    volumes:
+      - toolbox_spool:/spool
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    mem_limit: 1536m
+    cpus: 1.0
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "python", "/srv/toolbox-office/worker.py", "--check"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

@@ -469,7 +469,7 @@ RESERVED_OPERATIONS: dict[str, OperationSpec] = {
         uses_password=False,
         output_kind="pdf",
         accepted_extensions=WORD_EXTENSIONS,
-        implemented=False,
+        implemented=True,
         default_params=(("page_numbers", "all"),),
     ),
     "excel_pdf": OperationSpec(
@@ -484,8 +484,9 @@ RESERVED_OPERATIONS: dict[str, OperationSpec] = {
         uses_password=False,
         output_kind="pdf",
         accepted_extensions=EXCEL_EXTENSIONS,
-        implemented=False,
+        implemented=True,
         default_params=(("fit_to_page_width", False),),
+        options=(("fit_to_page_width", [False, True]),),
     ),
     "slides_pdf": OperationSpec(
         code="slides_pdf",
@@ -499,7 +500,7 @@ RESERVED_OPERATIONS: dict[str, OperationSpec] = {
         uses_password=False,
         output_kind="pdf",
         accepted_extensions=SLIDES_EXTENSIONS,
-        implemented=False,
+        implemented=True,
         default_params=(("page_numbers", "all"),),
     ),
     "doc_docx": OperationSpec(
@@ -514,7 +515,7 @@ RESERVED_OPERATIONS: dict[str, OperationSpec] = {
         uses_password=False,
         output_kind="docx",
         accepted_extensions=(".doc",),
-        implemented=False,
+        implemented=True,
     ),
     "xls_xlsx": OperationSpec(
         code="xls_xlsx",
@@ -528,7 +529,7 @@ RESERVED_OPERATIONS: dict[str, OperationSpec] = {
         uses_password=False,
         output_kind="xlsx",
         accepted_extensions=(".xls",),
-        implemented=False,
+        implemented=True,
     ),
     "office_batch": OperationSpec(
         code="office_batch",
@@ -542,7 +543,7 @@ RESERVED_OPERATIONS: dict[str, OperationSpec] = {
         uses_password=False,
         output_kind="zip",
         accepted_extensions=OFFICE_EXTENSIONS,
-        implemented=False,
+        implemented=True,
     ),
     "mixed_merge": OperationSpec(
         code="mixed_merge",
@@ -556,7 +557,7 @@ RESERVED_OPERATIONS: dict[str, OperationSpec] = {
         uses_password=False,
         output_kind="pdf",
         accepted_extensions=MIXED_EXTENSIONS,
-        implemented=False,
+        implemented=True,
         default_params=(("page_size", "a4"), ("add_page_numbers", False)),
         options=(
             ("page_size", ["a4", "keep"]),

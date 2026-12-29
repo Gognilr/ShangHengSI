@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+import re
 import secrets
 import threading
 import time
@@ -21,8 +22,14 @@ from typing import Any, Callable
 from .cleanup import CleanupManager
 from .limits import (
     ALL_OPERATIONS,
+    EXCEL_EXTENSIONS,
+    IMAGE_EXTENSIONS,
+    OFFICE_EXTENSIONS,
     OPERATIONS,
     OUTPUT_MIME_BY_KIND,
+    PDF_EXTENSIONS,
+    SLIDES_EXTENSIONS,
+    WORD_EXTENSIONS,
     OperationSpec,
     PdfInspection,
     RateLimiter,
@@ -32,6 +39,7 @@ from .limits import (
     parse_page_numbers_spec,
     size_bucket,
 )
+from .office_check import OfficeCheckError, inspect_office_bytes, verify_ooxml_output_bytes
 from .spool_client import EngineExecutor, ExecutionResult, PdfExecutor
 
 logger = logging.getLogger("toolbox.jobs")
@@ -73,6 +81,31 @@ _ENGINE_UNAVAILABLE_CODES = {
     "ocr": "ocr_service_unavailable",
 }
 _OFFICE_INPUT_KINDS = frozenset({"doc", "docx", "xls", "xlsx", "ppt", "pptx", "office"})
+_OFFICE_PAGE_RANGE_RE = re.compile(r"\A\d+(?:\s*-\s*\d+)?(?:\s*,\s*\d+(?:\s*-\s*\d+)?)*\Z")
+
+
+@dataclass
+class MixedItem:
+    index: int
+    kind: str  # "pdf" | "image" | "office"
+    ext: str
+    raw_bytes: bytes | None = None
+    pdf_bytes: bytes | None = None
+
+
+@dataclass
+class MixedPipeline:
+    """混合文件合并的固定两阶段编排状态（同一次任务内共享时限与配额）。"""
+
+    items: list[MixedItem]
+    page_size: str  # "a4" | "keep"
+    add_page_numbers: bool
+    page_number_params: dict[str, Any]
+    total_pages: int = 0
+    phase: str = "convert_items"  # "convert_items" | "merge" | "page_numbers" | "done"
+    current_item_pos: int | None = None
+    current_sub_job_id: str | None = None
+    current_sub_engine: str | None = None
 
 
 @dataclass
@@ -109,6 +142,8 @@ class JobRecord:
     error_file_index: int | None = None
     error_page_number: int | None = None
     downloading: bool = False
+    pipeline: MixedPipeline | None = None
+    sub_job_ids: list[str] = field(default_factory=list)
 
 
 def _iso_from_wall(wall_ts: float | None) -> str | None:
@@ -306,6 +341,11 @@ class JobManager:
             self._ready_job_ids.remove(job.job_id)
 
         cleaned = self.cleanup.cleanup_job(job.job_id, cancel_callback=self._cancel_all_engines)
+        for sub_id in list(job.sub_job_ids):
+            if not self.cleanup.cleanup_job(sub_id, cancel_callback=self._cancel_all_engines):
+                cleaned = False
+        job.sub_job_ids.clear()
+        job.pipeline = None
         duration_ms = int((self._mono() - job.created_mono) * 1000)
         logger.info(
             "job_terminated job=%s op=%s prev=%s status=%s size=%s duration_ms=%d cleanup_ok=%s",
@@ -719,6 +759,47 @@ class JobManager:
                         )
             out["page_numbers"] = page_spec
 
+        elif spec.code in ("word_pdf", "slides_pdf"):
+            page_spec = str(out.get("page_numbers", "all")).strip() or "all"
+            if page_spec.lower() != "all" and not _OFFICE_PAGE_RANGE_RE.match(page_spec):
+                raise ToolboxError(400, "invalid_params", "导出页面范围格式不正确，请使用如 1 或 1-3,5。")
+            out["page_numbers"] = "all" if page_spec.lower() == "all" else page_spec.replace(" ", "")
+
+        elif spec.code == "excel_pdf":
+            out["fit_to_page_width"] = bool(out.get("fit_to_page_width", False))
+
+        elif spec.code in ("doc_docx", "xls_xlsx", "office_batch"):
+            out = {}
+
+        elif spec.code == "mixed_merge":
+            page_size = str(out.get("page_size", "a4")).strip().lower()
+            if page_size not in ("a4", "keep"):
+                raise ToolboxError(400, "invalid_params", "纸张选项仅支持统一 A4（a4）或保留原尺寸（keep）。")
+            add_pn = bool(out.get("add_page_numbers", False))
+            pos_raw = out.get("position", "bottom_center")
+            pos_map = {"bottom_left": 7, "bottom_center": 8, "bottom_right": 9}
+            if isinstance(pos_raw, str) and pos_raw.strip().lower() in pos_map:
+                pos_val = pos_map[pos_raw.strip().lower()]
+            else:
+                try:
+                    pos_val = int(pos_raw)
+                except (TypeError, ValueError):
+                    raise ToolboxError(400, "invalid_params", "页码位置不受支持。")
+                if pos_val not in range(1, 10):
+                    raise ToolboxError(400, "invalid_params", "页码位置必须在 1 至 9 之间。")
+            try:
+                start_num = int(out.get("starting_number", 1))
+            except (TypeError, ValueError):
+                raise ToolboxError(400, "invalid_params", "起始页码必须为正整数。")
+            if start_num < 1 or start_num > 9999:
+                raise ToolboxError(400, "invalid_params", "起始页码必须在 1 至 9999 之间。")
+            out = {
+                "page_size": page_size,
+                "add_page_numbers": add_pn,
+                "position": pos_val,
+                "starting_number": start_num,
+            }
+
         return out, warnings
 
     def _validate_and_inspect_files(
@@ -727,7 +808,7 @@ class JobManager:
         files: list[tuple[str, bytes]],
         params: dict[str, Any],
         secrets_payload: dict[str, str] | None,
-    ) -> tuple[int, int, dict[str, Any], list[dict[str, Any]]]:
+    ) -> tuple[int, int, dict[str, Any], list[dict[str, Any]], list[MixedItem] | None]:
         """按实收字节核限、检查文件格式、页数、像素、电子签章只读约束及参数白名单。"""
         max_allowed = min(spec.max_files, self.limits.max_batch_files)
         if len(files) < spec.min_files or len(files) > max_allowed:
@@ -737,9 +818,14 @@ class JobManager:
         total_pages = 0
         total_pixels = 0
         pdf_infos: list[PdfInspection] = []
+        mixed_items: list[MixedItem] | None = [] if spec.input_kind == "mixed" else None
         need_page_meta = spec.code in ("crop", "overlay", "pdf_text")
+        has_office_in_mixed = False
 
-        for idx, (_ext, content) in enumerate(files):
+        for idx, (raw_ext, content) in enumerate(files):
+            ext = (raw_ext or "").strip().lower()
+            if ext and not ext.startswith("."):
+                ext = f".{ext}"
             size = len(content)
             if size <= 0:
                 raise ToolboxError(400, "unsupported_file", f"第 {idx + 1} 个文件为空，请重新选择。", file_index=idx)
@@ -758,6 +844,95 @@ class JobManager:
                     f"单批实收文件总大小不能超过 {self.limits.max_batch_bytes // (1024 * 1024)} MiB。",
                     file_index=idx,
                 )
+
+            if spec.input_kind == "office":
+                if ext not in spec.accepted_extensions:
+                    raise ToolboxError(
+                        400,
+                        "unsupported_file",
+                        f"第 {idx + 1} 个文件扩展名不在当前操作支持范围内。",
+                        file_index=idx,
+                    )
+                try:
+                    inspect_office_bytes(content, ext)
+                except OfficeCheckError as exc:
+                    status = 422 if exc.code in ("macro_not_allowed", "encrypted_office") else 400
+                    raise ToolboxError(status, exc.code, f"第 {idx + 1} 个文件：{exc.message}", file_index=idx)
+                continue
+
+            if spec.input_kind == "mixed":
+                assert mixed_items is not None
+                if ext in PDF_EXTENSIONS:
+                    try:
+                        info = inspect_pdf_bytes(content, collect_page_meta=False)
+                    except ValueError:
+                        raise ToolboxError(400, "unsupported_file", f"第 {idx + 1} 个文件不是有效的 PDF。", file_index=idx)
+                    if info.is_signed:
+                        raise ToolboxError(
+                            422,
+                            "signed_pdf_readonly",
+                            f"第 {idx + 1} 个 PDF 包含电子签章，为保护签章有效性不支持合并改写。",
+                            file_index=idx,
+                        )
+                    if info.is_encrypted:
+                        raise ToolboxError(
+                            422,
+                            "encrypted_pdf_requires_decrypt",
+                            f"第 {idx + 1} 个 PDF 已加密保护，请先解密后再合并。",
+                            file_index=idx,
+                        )
+                    total_pages += info.page_count
+                    if total_pages > self.limits.max_batch_pages:
+                        raise ToolboxError(
+                            413,
+                            "page_limit_exceeded",
+                            f"单批 PDF 总页数不能超过 {self.limits.max_batch_pages} 页。",
+                            file_index=idx,
+                        )
+                    pdf_infos.append(info)
+                    mixed_items.append(MixedItem(index=idx, kind="pdf", ext=".pdf", pdf_bytes=content))
+                elif ext in IMAGE_EXTENSIONS:
+                    try:
+                        img_info = inspect_image_bytes(content, self.limits)
+                    except ValueError as exc:
+                        if str(exc) == "image_pixels_exceeded":
+                            raise ToolboxError(
+                                413,
+                                "image_pixels_exceeded",
+                                f"第 {idx + 1} 张图片像素超过 2,400 万上限，请缩放后重试。",
+                                file_index=idx,
+                            )
+                        raise ToolboxError(
+                            400,
+                            "unsupported_file",
+                            f"第 {idx + 1} 个文件不是有效的 JPEG 或 PNG 图片。",
+                            file_index=idx,
+                        )
+                    total_pixels += img_info.pixels
+                    if total_pixels > self.limits.max_total_image_pixels:
+                        raise ToolboxError(
+                            413,
+                            "image_total_pixels_exceeded",
+                            "本批图片总像素超过 1 亿上限，请减少图片数量或分辨率。",
+                            file_index=idx,
+                        )
+                    mixed_items.append(MixedItem(index=idx, kind="image", ext=ext, raw_bytes=content))
+                elif ext in OFFICE_EXTENSIONS:
+                    has_office_in_mixed = True
+                    try:
+                        inspect_office_bytes(content, ext)
+                    except OfficeCheckError as exc:
+                        status = 422 if exc.code in ("macro_not_allowed", "encrypted_office") else 400
+                        raise ToolboxError(status, exc.code, f"第 {idx + 1} 个文件：{exc.message}", file_index=idx)
+                    mixed_items.append(MixedItem(index=idx, kind="office", ext=ext, raw_bytes=content))
+                else:
+                    raise ToolboxError(
+                        400,
+                        "unsupported_file",
+                        f"第 {idx + 1} 个文件类型不支持参与混合合并。",
+                        file_index=idx,
+                    )
+                continue
 
             expect_pdf = spec.input_kind in ("pdf", "pdf_pair") or (
                 spec.input_kind == "pdf_optional_image" and idx == 0
@@ -828,10 +1003,19 @@ class JobManager:
                     file_index=idx,
                 )
 
+        if has_office_in_mixed:
+            st = self.engine_status("office")
+            if not st["available"]:
+                raise ToolboxError(
+                    503,
+                    "office_service_unavailable",
+                    st["reason"] or "Office 文档转换服务暂不可用，无法转换混合批次中的 Office 文件。",
+                )
+
         normalized_params, preflight_warnings = self._validate_and_normalize_params(
             spec, params, pdf_infos, secrets_payload
         )
-        return total_bytes, total_pages, normalized_params, preflight_warnings
+        return total_bytes, total_pages, normalized_params, preflight_warnings, mixed_items
 
     def upload_input(
         self,
@@ -856,8 +1040,8 @@ class JobManager:
 
             spec = ALL_OPERATIONS[job.operation]
             try:
-                total_bytes, total_pages, normalized_params, preflight_warnings = self._validate_and_inspect_files(
-                    spec, files, params, secrets_payload
+                total_bytes, total_pages, normalized_params, preflight_warnings, mixed_items = (
+                    self._validate_and_inspect_files(spec, files, params, secrets_payload)
                 )
                 if not self._rate.check_and_record_bytes(job.client_ip, total_bytes):
                     raise ToolboxError(
@@ -883,6 +1067,39 @@ class JobManager:
             job.stage = "processing"
             job.process_started_mono = self._mono()
 
+            if spec.code == "mixed_merge" and mixed_items is not None:
+                job.pipeline = MixedPipeline(
+                    items=mixed_items,
+                    page_size=str(normalized_params.get("page_size", "a4")),
+                    add_page_numbers=bool(normalized_params.get("add_page_numbers", False)),
+                    page_number_params={
+                        "position": normalized_params.get("position", 8),
+                        "starting_number": normalized_params.get("starting_number", 1),
+                        "page_numbers": "all",
+                        "skip_first_page": False,
+                        "margin": "medium",
+                        "font_size": 12,
+                        "custom_text": "{n}",
+                    },
+                    total_pages=total_pages,
+                )
+                try:
+                    self._advance_mixed_pipeline(job)
+                except ToolboxError as exc:
+                    self._terminate_job(
+                        job,
+                        "failed",
+                        exc.code,
+                        exc.message,
+                        file_index=exc.file_index,
+                        page_number=exc.page_number,
+                    )
+                    raise
+                except Exception:
+                    self._terminate_job(job, "failed", "submit_failed", "派发混合合并任务失败，请重试。")
+                    raise ToolboxError(503, "submit_failed", "派发混合合并任务失败，请重试。")
+                return job
+
             executor = self._executor_for(job.engine)
             try:
                 executor.submit(
@@ -897,6 +1114,196 @@ class JobManager:
                 raise ToolboxError(503, "submit_failed", "派发处理任务失败，请重试。")
 
             return job
+
+    def _office_op_for_ext(self, ext: str) -> str:
+        if ext in WORD_EXTENSIONS:
+            return "word_pdf"
+        if ext in EXCEL_EXTENSIONS:
+            return "excel_pdf"
+        if ext in SLIDES_EXTENSIONS:
+            return "slides_pdf"
+        return "word_pdf"
+
+    def _advance_mixed_pipeline(self, job: JobRecord) -> None:
+        """按固定顺序推进混合合并的下一步（逐件转 PDF → 按序合并 → 可选加连续页码）。"""
+        pipe = job.pipeline
+        if pipe is None:
+            return
+
+        # 1. 查找下一件尚未转为 PDF 的 Office 或图片文件
+        if pipe.phase == "convert_items":
+            for pos, item in enumerate(pipe.items):
+                if item.pdf_bytes is not None:
+                    continue
+                sub_id = secrets.token_hex(16)
+                job.sub_job_ids.append(sub_id)
+                pipe.current_item_pos = pos
+                pipe.current_sub_job_id = sub_id
+                job.stage = "converting"
+                assert item.raw_bytes is not None
+                if item.kind == "office":
+                    pipe.current_sub_engine = "office"
+                    ex = self._executor_for("office")
+                    ex.submit(
+                        job_id=sub_id,
+                        operation=self._office_op_for_ext(item.ext),
+                        params={"page_numbers": "all"},
+                        files=[(item.ext, item.raw_bytes)],
+                        secrets_payload=None,
+                    )
+                else:
+                    pipe.current_sub_engine = "pdf"
+                    ex = self._executor_for("pdf")
+                    ex.submit(
+                        job_id=sub_id,
+                        operation="img_to_pdf",
+                        params={"fit_option": "maintainAspectRatio"},
+                        files=[(item.ext, item.raw_bytes)],
+                        secrets_payload=None,
+                    )
+                return
+
+            # 全部原件已转为有序 PDF，进入合并阶段
+            pipe.phase = "merge"
+            pipe.current_item_pos = None
+
+        # 2. 按原输入顺序合并全部 PDF（可选统一 A4）
+        if pipe.phase == "merge":
+            ordered_pdfs = [(".pdf", item.pdf_bytes) for item in pipe.items if item.pdf_bytes is not None]
+            sub_id = secrets.token_hex(16)
+            job.sub_job_ids.append(sub_id)
+            pipe.current_sub_job_id = sub_id
+            pipe.current_sub_engine = "pdf"
+            job.stage = "merging"
+            ex = self._executor_for("pdf")
+            ex.submit(
+                job_id=sub_id,
+                operation="merge",
+                params={"page_size": pipe.page_size, "orientation": "auto"},
+                files=ordered_pdfs,
+                secrets_payload=None,
+            )
+            return
+
+    def _poll_mixed_pipeline(self, job: JobRecord) -> None:
+        """轮询混合合并当前子步骤并在完成时自动推进或清理失败。"""
+        pipe = job.pipeline
+        if pipe is None or not pipe.current_sub_job_id or not pipe.current_sub_engine:
+            return
+        sub_id = pipe.current_sub_job_id
+        ex = self._executor_for(pipe.current_sub_engine)
+        res = ex.poll(sub_id)
+        if res is None:
+            return
+
+        if not res.ok:
+            fail_idx = (
+                pipe.items[pipe.current_item_pos].index
+                if pipe.phase == "convert_items" and pipe.current_item_pos is not None
+                else res.file_index
+            )
+            msg = res.error_message or "混合合并处理失败。"
+            if fail_idx is not None and f"第 {fail_idx + 1}" not in msg:
+                msg = f"第 {fail_idx + 1} 个文件处理失败：{msg}"
+            self._terminate_job(
+                job,
+                "failed",
+                res.error_code or "processing_failed",
+                msg,
+                file_index=fail_idx,
+                page_number=res.page_number,
+            )
+            return
+
+        if res.warnings:
+            for w in res.warnings:
+                if w not in job.warnings:
+                    job.warnings.append(w)
+
+        if pipe.phase == "convert_items":
+            assert pipe.current_item_pos is not None
+            item = pipe.items[pipe.current_item_pos]
+            if res.output_path is None or not res.output_path.is_file():
+                self._terminate_job(
+                    job,
+                    "failed",
+                    "corrupted_output",
+                    f"第 {item.index + 1} 个文件转换后未生成有效 PDF。",
+                    file_index=item.index,
+                )
+                return
+            pdf_bytes = res.output_path.read_bytes()
+            # 立即释放该步内存盘中间件与原始字节
+            self.cleanup.cleanup_job(sub_id)
+            if sub_id in job.sub_job_ids:
+                job.sub_job_ids.remove(sub_id)
+            item.raw_bytes = None
+            try:
+                info = inspect_pdf_bytes(pdf_bytes)
+            except ValueError:
+                self._terminate_job(
+                    job,
+                    "failed",
+                    "corrupted_output",
+                    f"第 {item.index + 1} 个文件转换结果校验失败。",
+                    file_index=item.index,
+                )
+                return
+            pipe.total_pages += info.page_count
+            if pipe.total_pages > self.limits.max_batch_pages:
+                self._terminate_job(
+                    job,
+                    "failed",
+                    "page_limit_exceeded",
+                    f"转换后累计总页数超过 {self.limits.max_batch_pages} 页上限，请分批合并。",
+                    file_index=item.index,
+                )
+                return
+            item.pdf_bytes = pdf_bytes
+            pipe.current_sub_job_id = None
+            pipe.current_sub_engine = None
+            self._advance_mixed_pipeline(job)
+            return
+
+        if pipe.phase == "merge":
+            # 合并完成，释放各件中间 PDF 内存
+            for item in pipe.items:
+                item.pdf_bytes = None
+            if not pipe.add_page_numbers:
+                pipe.phase = "done"
+                pipe.current_sub_job_id = None
+                pipe.current_sub_engine = None
+                self._apply_execution_result(job, res)
+                return
+
+            if res.output_path is None or not res.output_path.is_file():
+                self._terminate_job(job, "failed", "corrupted_output", "合并结果缺失，请重试。")
+                return
+            merged_bytes = res.output_path.read_bytes()
+            self.cleanup.cleanup_job(sub_id)
+            if sub_id in job.sub_job_ids:
+                job.sub_job_ids.remove(sub_id)
+
+            next_sub = secrets.token_hex(16)
+            job.sub_job_ids.append(next_sub)
+            pipe.phase = "page_numbers"
+            pipe.current_sub_job_id = next_sub
+            pipe.current_sub_engine = "pdf"
+            job.stage = "numbering"
+            self._executor_for("pdf").submit(
+                job_id=next_sub,
+                operation="page_numbers",
+                params=pipe.page_number_params,
+                files=[(".pdf", merged_bytes)],
+                secrets_payload=None,
+            )
+            return
+
+        if pipe.phase == "page_numbers":
+            pipe.phase = "done"
+            pipe.current_sub_job_id = None
+            pipe.current_sub_engine = None
+            self._apply_execution_result(job, res)
 
     def get_job(self, job_id: str, session_id: str, job_token: str) -> dict[str, Any]:
         """查询任务状态、排位、结果摘要与倒计时。"""
@@ -1019,12 +1426,23 @@ class JobManager:
         page_count = res.page_count
         item_count = res.item_count
         if res.output_path is not None and res.output_path.is_file():
-            if base_mime == "application/pdf" and page_count is None:
+            if base_mime == "application/pdf":
                 try:
                     info = inspect_pdf_bytes(res.output_path.read_bytes())
                     page_count = info.page_count
                 except ValueError:
                     raise ToolboxError(500, "corrupted_output", "生成的 PDF 结果校验失败，请重试。")
+                if page_count > self.limits.max_batch_pages:
+                    raise ToolboxError(
+                        413,
+                        "page_limit_exceeded",
+                        f"输出 PDF 页数超过 {self.limits.max_batch_pages} 页上限，已清理。",
+                    )
+            elif spec.output_kind in ("docx", "xlsx"):
+                try:
+                    verify_ooxml_output_bytes(res.output_path.read_bytes(), spec.output_kind)
+                except OfficeCheckError as exc:
+                    raise ToolboxError(500, "corrupted_output", f"生成的 {spec.output_kind.upper()} 校验失败：{exc.message}")
             elif base_mime == "application/zip":
                 try:
                     with zipfile.ZipFile(res.output_path, "r") as zf:
@@ -1036,6 +1454,13 @@ class JobManager:
                                 "no_images_found",
                                 "该 PDF 中未检测到内嵌图片；如需将整页转为图片，请使用“PDF 转图片”。",
                             )
+                        if spec.code == "office_batch":
+                            if item_count == 0:
+                                raise ToolboxError(500, "corrupted_output", "批量转换未生成有效 PDF。")
+                            for member in names:
+                                head = zf.read(member)[:1024].lstrip()
+                                if not head.startswith(b"%PDF-"):
+                                    raise ToolboxError(500, "corrupted_output", "批量打包内包含无效 PDF，已放弃。")
                 except ToolboxError:
                     raise
                 except zipfile.BadZipFile:
@@ -1084,8 +1509,10 @@ class JobManager:
             self._terminate_job(job, "failed", exc.code, exc.message)
             return
 
-        # 结果就绪后立即删除原件与中间工作目录，仅保留 ready/{job_id}
+        # 结果就绪后立即删除原件与中间工作目录，仅保留 ready/{job_id}（含混合合并子步骤）
         self.cleanup.purge_job_inputs(job.job_id)
+        for sub_id in job.sub_job_ids:
+            self.cleanup.purge_job_inputs(sub_id)
 
         now = self._mono()
         job.status = "ready"
@@ -1134,14 +1561,20 @@ class JobManager:
                     ) or now >= active.max_deadline_mono:
                         self._terminate_job(active, "expired", "upload_timeout", "上传窗口已过期，请重新提交。")
                 elif active.status == "processing":
-                    executor = self._executor_for(active.engine)
-                    res = executor.poll(active.job_id)
-                    if res is not None:
-                        self._apply_execution_result(active, res)
-                    elif (
-                        active.process_started_mono is not None
-                        and now - active.process_started_mono >= self.limits.process_timeout_seconds
-                    ) or now >= active.max_deadline_mono:
+                    if active.pipeline is not None:
+                        self._poll_mixed_pipeline(active)
+                    else:
+                        executor = self._executor_for(active.engine)
+                        res = executor.poll(active.job_id)
+                        if res is not None:
+                            self._apply_execution_result(active, res)
+                    if active.status == "processing" and (
+                        (
+                            active.process_started_mono is not None
+                            and now - active.process_started_mono >= self.limits.process_timeout_seconds
+                        )
+                        or now >= active.max_deadline_mono
+                    ):
                         self._terminate_job(active, "expired", "process_timeout", "处理超时，已终止并清理。")
 
             # 2. 检查等待队列超时
@@ -1169,12 +1602,14 @@ class JobManager:
             # 4. 推进等待队列
             self._promote_waiting()
 
-            # 5. 每 30 秒兜底巡检无主文件
+            # 5. 每 30 秒兜底巡检无主文件（保留所有在途主任务与子任务目录）
             if now - self._last_sweep_mono >= self.limits.cleanup_interval_seconds:
                 self._last_sweep_mono = now
-                active_ids = [
-                    jid for jid, j in self._jobs.items() if j.status in ACTIVE_COUNT_STATUSES
-                ]
+                active_ids: list[str] = []
+                for jid, j in self._jobs.items():
+                    if j.status in ACTIVE_COUNT_STATUSES:
+                        active_ids.append(jid)
+                        active_ids.extend(j.sub_job_ids)
                 self.cleanup.sweep_orphans(active_ids)
 
             # 6. 淘汰过久的终态内存记录（保留 30 分钟便于前端查到已清理/过期状态）
