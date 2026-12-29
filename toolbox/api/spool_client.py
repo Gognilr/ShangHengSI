@@ -241,6 +241,10 @@ class SpoolEngineClient:
         if tmp_dir.exists():
             shutil.rmtree(tmp_dir, ignore_errors=True)
         tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(tmp_dir, 0o2770)
+        except OSError:
+            pass
 
         manifest_files: list[dict[str, Any]] = []
         for idx, (ext, content) in enumerate(files):

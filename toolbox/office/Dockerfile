@@ -14,8 +14,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     LANG=C.UTF-8 \
     TZ=Asia/Shanghai
 
-# 锁定与主站 converter/Dockerfile 一致的 LibreOffice Debian 安全更新版本
-ARG LO_VERSION=4:25.2.3-2+deb13u9
+# 锁定 Debian trixie 官方安全更新版本（原 4:25.2.3-2+deb13u9 已被 trixie-security 替换为 4:26.8.3.1-0+deb13u1，记入 TB2Q-04）
+ARG LO_VERSION=4:26.8.3.1-0+deb13u1
 # 可分发中文字体与西文度量兼容字体（Debian trixie 官方源）：
 # - fonts-noto-cjk: SIL OFL 1.1（思源黑体/宋体简体中文，覆盖 GB18030 常用汉字）
 # - fonts-wqy-microhei: Apache-2.0 / GPL-3.0+ with font exception（文泉驿微米黑，与测试环境一致）

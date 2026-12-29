@@ -461,14 +461,16 @@ def process_job(zone: Path, job_dir: Path) -> str:
     """消费一个已原子交接的 Manifest v2 任务目录，返回结果状态码。"""
     job_id = job_dir.name
     work_dir = zone / "work" / job_id
+    input_dir = work_dir / "input"
     profile_base = TMP / f"tb-lo-{job_id}"
     _remove(work_dir)
     _remove(profile_base)
     started = time.monotonic()
 
     try:
+        work_dir.mkdir(parents=True, exist_ok=True)
         try:
-            job_dir.rename(work_dir)
+            job_dir.rename(input_dir)
         except FileNotFoundError:
             return "WITHDRAWN"
 
@@ -476,7 +478,7 @@ def process_job(zone: Path, job_dir: Path) -> str:
             _publish_result(zone, job_id, _fail_payload("cancelled_by_user", "任务已取消。"))
             return "CANCELLED"
 
-        manifest_path = work_dir / "job.json"
+        manifest_path = input_dir / "job.json"
         if not manifest_path.is_file():
             _publish_result(zone, job_id, _fail_payload("invalid_manifest", "任务清单缺失。"))
             return "INVALID"
@@ -501,7 +503,7 @@ def process_job(zone: Path, job_dir: Path) -> str:
         if operation in ("doc_docx", "xls_xlsx"):
             target_ext = "docx" if operation == "doc_docx" else "xlsx"
             target_mime = MIME_DOCX if operation == "doc_docx" else MIME_XLSX
-            src = work_dir / str(files_meta[0]["filename"])
+            src = input_dir / str(files_meta[0]["filename"])
             flt = build_convert_filter(src.suffix, target_ext, {})
             outdir = work_dir / "out"
             st, _ = run_soffice(src, outdir, flt, profile_base / "p0", deadline_mono, zone, job_id)
@@ -546,7 +548,7 @@ def process_job(zone: Path, job_dir: Path) -> str:
 
         # 单件转 PDF：word_pdf / excel_pdf / slides_pdf
         if operation in ("word_pdf", "excel_pdf", "slides_pdf"):
-            src = work_dir / str(files_meta[0]["filename"])
+            src = input_dir / str(files_meta[0]["filename"])
             out_pdf, pages, err = _convert_single_to_pdf(
                 src=src,
                 ext=src.suffix,
@@ -595,7 +597,7 @@ def process_job(zone: Path, job_dir: Path) -> str:
             converted_pdfs: list[tuple[str, Path]] = []
             running_bytes = 0
             for idx, meta in enumerate(files_meta):
-                src = work_dir / str(meta["filename"])
+                src = input_dir / str(meta["filename"])
                 out_pdf, _pages, err = _convert_single_to_pdf(
                     src=src,
                     ext=src.suffix,
