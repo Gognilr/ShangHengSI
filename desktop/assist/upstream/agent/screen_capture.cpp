@@ -99,11 +99,13 @@ void ConvertBgraToNv12(const uint8_t* bgra, uint32_t width, uint32_t height,
 
 ScreenCapture::~ScreenCapture() { StopAndClear(); }
 
-bool ScreenCapture::Start(const DisplayMeta& display, uint32_t max_height,
+bool ScreenCapture::Start(const DisplayMeta& display, const std::string& topology_version,
+                          uint32_t max_height,
                           uint32_t fallback_height, uint32_t fps,
                           FrameCallback on_frame,
                           InterruptCallback on_interrupt) {
   StopAndClear();
+  topology_version_ = topology_version;
   const int src_w = display.right - display.left;
   const int src_h = display.bottom - display.top;
   if (src_w < 2 || src_h < 2) return false;
@@ -177,7 +179,7 @@ void ScreenCapture::CaptureLoop(DisplayMeta initial_display,
   out_height_.store(dst_h);
 
   const auto interval = std::chrono::milliseconds(1000 / std::max(1u, fps));
-  auto last_topology_check = std::chrono::steady_clock::now();
+  auto last_topology_check = std::chrono::steady_clock::now() - std::chrono::milliseconds(300);
   int slow_frames = 0;
 
   HDC screen_dc = GetDC(nullptr);
@@ -241,6 +243,7 @@ void ScreenCapture::CaptureLoop(DisplayMeta initial_display,
       const auto current = EnumerateDisplaysOffline();
       DisplayMeta matched{};
       if (display_changed_flag_.load(std::memory_order_acquire) ||
+          TopologyVersion(current) != topology_version_ ||
           !FindDisplayById(current, initial_display.screen_id, matched) ||
           !SameGeometry(matched, initial_display)) {
         ClearBuffers();

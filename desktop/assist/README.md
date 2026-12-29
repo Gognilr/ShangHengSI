@@ -2,12 +2,14 @@
 
 本目录定义商衡 Windows 桌面端（SI-02C）与方案 C 受管 CrossDesk 原生组件之间的固定接口、离线配置边界、随包路径与构建装配流程。
 
-> RA2-02 已找回 SI-02B 的源文件与构建记录。下列 SI-02C 约定描述旧版目标。现有程序缺少完整的设备登录、双端邀请交接、首帧及撤销确认，不能按探针的可用状态放行远程协助。二期以 [CONTRACT](../../docs/proposals/si-assist-v2/CONTRACT.md) 为准。
+> RA2-03 采用协议 2 和组件 0.2.0-ra2。清单保留待装配状态。当前只允许单屏查看，操作及附加能力未开放。双机连接、撤销和画面仍需隔离实包与现场证据。二期以 [CONTRACT](../../docs/proposals/si-assist-v2/CONTRACT.md) 为准。
+>
+> 复用 MiniRTC `src/signaling/signaling_client.cpp` 的正式交换回调。对照 CrossDesk `runtime/device_login.cpp` 和 `trusted_devices.cpp` 的设备挑战，仅保留进程内身份。原 GUI 持久身份和重连不适用。信令的 once 邀请只向本次受管查看器交接一次，撤销按请求和代次检查回执，再查询状态。管理员首帧成功绘制后才上报连接。
 
 ## 目录结构
 
 - `manifest.json`：锁定上游版本（CrossDesk `545db6a8`、MiniRTC `6b7ea04c`、CrossDesk Server `eb23af9d`）、随包路径、产物 SHA-256 与功能禁用清单。
-- `protocol.json`：商衡 Tauri 桌面壳与 `shangheng-assist-agent.exe` 之间的 `stdio` NDJSON 协议契约（一次性邀请密文仅走 `stdin` JSON，严禁进入命令行、环境变量、WebView、文件或日志）。
+- `protocol.json`：商衡 Tauri 桌面壳与 `shangheng-assist-agent.exe` 之间的 `stdio` NDJSON 协议契约（一次邀请只在私有管道和双方设备心跳中交接，严禁进入命令行、环境变量、WebView、文件或日志）。
 - `config.template.json`：离线运行时配置模板（固定内网 `wss://`、企业受信 CA、显式空 ICE 列表 `[]`、私有内网 CIDR 白名单、关闭全部外联与非授权功能）。
 - `validator.py`：零外网、纯 Python 标准库校验器，用于核对清单、配置合规性及 `runtime/` 二进制 SHA-256。
 - `upstream/PATCHES.md`：三个上游仓库的逐点裁剪说明。
@@ -20,10 +22,10 @@
 2. **可用性上报**：桌面壳启动及定期向 SI-02A `POST /api/v1/assist/presence` 报到前，应检查 `resources/assist/shangheng-assist-agent.exe` 与 `manifest.json` 的可用状态并可执行 `--mode probe`（纯离线，不联网不采集）。当 `manifest.build_status != "ready"` 或二进制缺失/校验失败时，必须如实上报 `component_ready=false`（管理端将显示“组件不可用”），且不影响商衡主站登录、审查与发票打印功能。
 3. **获准后建连**：
    - 待机期间不启动会话子进程、不连接官方信令、不采集、不监听。
-   - 仅当员工在商衡原生确认窗接受邀请、选定屏幕且 SI-02A 返回核准结果、员工端状态条已显示后，壳进程再以 `--mode session --config <assist-runtime-config.json>` 启动子进程，并经 `stdin` 写入 `start_session` 指令。
+   - 仅当员工在商衡原生确认窗接受管理员申请的屏幕及权限且 SI-02A 返回核准结果、员工端状态条已显示后，壳进程再以 `--mode session --config <assist-runtime-config.json>` 启动子进程，并经 `stdin` 写入 `start_session` 指令。
 4. **续期、降权与停止**：
    - 每 5 秒将 SI-02A `POST /api/v1/assist/sessions/{id}/heartbeat` 结果经 `sync_lease` 同步给子进程；员工在状态条点击“收回控制”时立即发 `downgrade_mode`（`granted_mode="view_only"`），先本机生效再上报后端。
-   - 任一停止条件触发（员工/管理员结束、锁屏/UAC/换屏、续期失联 15s、空闲超时、30m 上限、壳退出）时发送 `stop_session` 并关闭 `stdin`，子进程须立即停采集停输入清帧并退出。
+   - 任一停止条件触发（员工/管理员结束、锁屏/UAC/换屏、续期失联 15s、双方空闲超时、壳退出）时发送 `stop_session` 并关闭 `stdin`，子进程须立即停采集停输入清帧并退出。
 
 ## RA2-02 离线重建
 
@@ -40,7 +42,7 @@ pwsh -NoProfile -File desktop/assist/tests/agent-offline.ps1 -Agent "$build\shan
 pwsh -NoProfile -File desktop/assist/tests/frame-offline.ps1 -Build $build
 ```
 
-3. 探针只枚举显示器元数据。帧测试使用内存中的 320×192 黑白图，验证实际 MiniRTC OpenH264 关键帧、解码 NV12 和查看器 BGRA 转换，不采集或传输。两项都不能确认商衡会话接通。清单仍锁定历史 EXE。对照旧件时先核摘要，再对空的运行目录执行 `upstream/build-offline.ps1 -ArtifactsDir <旧件目录>`。该脚本会复制并覆盖同名文件。勿为通过校验把新摘要写入旧清单。新版本装配与签发另行验收。
+3. 探针只枚举显示器元数据。帧测试使用内存中的 320×192 黑白图，验证实际 MiniRTC OpenH264 关键帧、解码 NV12 和查看器 BGRA 转换，不采集或传输。两项都不能确认商衡会话接通。新旧组件不兼容，装配前强制核对实物探针。勿直接覆盖历史产物。新版摘要回填、装配与签发另行验收。
 
 ### 来源及许可交接
 

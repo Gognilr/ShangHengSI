@@ -37,6 +37,7 @@ $includes = foreach ($path in Get-Content -LiteralPath "$PSScriptRoot\windows-in
     if (!(Test-Path -LiteralPath $dir -PathType Container)) { throw "缺少头文件目录 $path" }
     $dir.Replace('\','/')
 }
+$openssl = $includes | Where-Object { $_ -like '*/openssl3/*' }
 $json = $includes | Where-Object { $_ -like '*/nlohmann_json/*' }
 $build = Join-Path $assist "runtime\.ra2-02\win-$([guid]::NewGuid().ToString('N').Substring(0,8))"
 $tree = Join-Path $build 'minirtc'
@@ -70,11 +71,16 @@ try {
     Set-Location -LiteralPath $build
     $sources = Get-ChildItem -LiteralPath "$PSScriptRoot\agent" -Filter '*.cpp' -File | Sort-Object Name
     $objects = foreach ($source in $sources) { Join-Path $build "$($source.BaseName).obj" }
-    cl.exe /nologo /c /std:c++17 /O2 /MT /EHsc /utf-8 /W3 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DASIO_STANDALONE "/I$tree\src\api" "/I$json" $sources.FullName
+    cl.exe /nologo /c /std:c++17 /O2 /MT /EHsc /utf-8 /W3 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DASIO_STANDALONE "/I$tree\src\api" "/I$json" "/I$openssl" $sources.FullName
     $system = 'kernel32 user32 gdi32 ws2_32 mswsock iphlpapi crypt32 advapi32 shell32 shlwapi dnsapi secur32 bcrypt ole32 oleaut32 uuid winmm d3d11 dxgi dxguid cfgmgr32 mfplat mf mfuuid wmcodecdspuuid strmiids version winhttp ntdll netapi32 userenv psapi'
     $systemLibs = $system.Split(' ') | ForEach-Object { "$_.lib" }
     $exe = Join-Path $build 'shangheng-assist-agent.exe'
     link.exe /nologo "/OUT:$exe" /SUBSYSTEM:CONSOLE /MANIFEST:EMBED "/MANIFESTUAC:level='asInvoker' uiAccess='false'" /OPT:REF /OPT:ICF $objects "$tree\build\windows\x64\release\minirtc.lib" $libraries $systemLibs
+    # 复用同一批已核摘要的依赖验证官方设备挑战和撤销代次。测试程序不装包。
+    cl.exe /nologo /std:c++17 /O2 /MT /EHsc /utf-8 "/I$json" "/I$openssl" "/I$PSScriptRoot\agent" "$assist\tests\pairing-offline.cpp" /link $libraries $systemLibs
+    & "$build\pairing-offline.exe"
+    cl.exe /nologo /std:c++17 /O2 /MT /EHsc /utf-8 /DNOMINMAX "/I$json" "/I$openssl" "/I$PSScriptRoot\agent" "$assist\tests\pairing-loopback.cpp" /link $libraries $systemLibs
+    Write-Host '设备挑战及一次邀请离线检查通过'
     Get-FileHash -LiteralPath $exe | Format-List Path, Hash
 } finally {
     Pop-Location

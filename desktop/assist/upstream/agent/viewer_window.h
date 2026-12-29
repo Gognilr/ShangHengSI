@@ -31,6 +31,7 @@ class ViewerWindow {
   void PushNv12Frame(const uint8_t* nv12_data, size_t size, uint32_t width,
                      uint32_t height);
   void ClearAndClose();
+  bool FramePresented() const { return presented_.load(); }
 
  private:
   void ThreadMain(std::string peer_label);
@@ -38,6 +39,7 @@ class ViewerWindow {
   bool ClientPointToNorm(int x, int y, double& nx, double& ny);
   bool IsFocusedAndControlling() const;
 
+  std::atomic<bool> presented_{false};
   std::atomic<bool> running_{false};
   std::atomic<bool> allow_control_{false};
   std::atomic<bool> close_notified_{false};

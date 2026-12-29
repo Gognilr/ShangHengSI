@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "transport": "stdio_ndjson",
   "encoding": "utf-8",
   "secret_handling": {
@@ -8,7 +8,11 @@
     "allow_secrets_in_files": false,
     "allow_secrets_in_logs": false,
     "allow_secrets_in_webview": false,
-    "invite_secret_channel": "stdin_json_only"
+    "invite_secret_channel": "private_stdio_and_device_heartbeat"
+  },
+  "pairing": {
+    "handoff": ["viewer_id", "host_id", "invite_id", "code"],
+    "description": "双方用一次临时设备身份登录官方信令。管理员原生端上报查看器标识，员工端按该标识签发一次邀请。仅经私有管道及已绑定设备的心跳在内存交接。撤销须匹配代次、请求及后续查空。管理员收到首个已绘制帧才报 connected。"
   },
   "cli_invocation": {
     "allowed_flags": [
@@ -43,13 +47,15 @@
         "local_expected_ip",
         "peer_expected_ip",
         "connect_deadline_unix",
-        "max_deadline_unix",
-        "once_invite_context"
+        "protocol", "topology_version", "extras",
+        "authorization_verified", "status_bar_visible_confirmed"
       ],
       "field_constraints": {
         "role": ["admin", "target"],
-        "granted_mode": ["view_only", "control"],
-        "once_invite_context": "对象内含官方单次邀请所需临时凭据，仅驻留进程内存，用后即焚，超时或取消立即向官方信令撤销"
+        "granted_mode": ["view_only"],
+        "protocol": 2,
+        "extras": [],
+        "topology_version": "受管探针的显示器拓扑摘要，员工端启动前重验"
       },
       "target_preconditions": [
         "status_bar_visible_confirmed",
@@ -68,10 +74,10 @@
         "type",
         "session_id",
         "granted_mode",
-        "remaining_seconds",
+        "status_bar_visible_confirmed",
         "should_stop"
       ],
-      "optional_fields": ["end_reason"]
+      "optional_fields": ["end_reason", "viewer_id", "handoff"]
     },
     "stop_session": {
       "description": "立即停止采集与输入、清空最后一帧、撤销未用官方邀请并释放网络与句柄",
@@ -93,11 +99,14 @@
     }
   },
   "agent_to_shell_events": {
+    "viewer_ready": {"required_fields": ["type", "session_id", "viewer_id"]},
+    "once_issued": {"required_fields": ["type", "session_id", "handoff"]},
+    "once_consumed": {"required_fields": ["type", "session_id", "consumed_id"]},
     "probe_result": {
       "required_fields": [
         "type",
         "available",
-        "component_version",
+        "component_version", "protocol", "topology_version", "modes", "extras",
         "reason",
         "displays"
       ],

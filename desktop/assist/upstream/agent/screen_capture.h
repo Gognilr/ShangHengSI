@@ -27,7 +27,7 @@ class ScreenCapture {
   ScreenCapture() = default;
   ~ScreenCapture();
 
-  bool Start(const DisplayMeta& display, uint32_t max_height,
+  bool Start(const DisplayMeta& display, const std::string& topology_version, uint32_t max_height,
              uint32_t fallback_height, uint32_t fps, FrameCallback on_frame,
              InterruptCallback on_interrupt);
   void StopAndClear();
@@ -47,6 +47,7 @@ class ScreenCapture {
   std::atomic<uint32_t> out_height_{0};
   std::atomic<bool> display_changed_flag_{false};
 
+  std::string topology_version_;
   std::thread thread_;
   FrameCallback on_frame_;
   InterruptCallback on_interrupt_;

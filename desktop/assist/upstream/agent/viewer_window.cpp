@@ -124,10 +124,11 @@ long long __stdcall ViewerWndProcTrampoline(void* hwnd_raw, unsigned int msg,
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB;
         SetStretchBltMode(hdc, COLORONCOLOR);
-        StretchDIBits(hdc, dx, dy, dw, dh, 0, 0,
+        const int drawn = StretchDIBits(hdc, dx, dy, dw, dh, 0, 0,
                       static_cast<int>(self->frame_w_),
                       static_cast<int>(self->frame_h_),
                       self->bgra_frame_.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+        if (drawn > 0 && IsWindowVisible(hwnd) && !IsIconic(hwnd)) self->presented_.store(true);
       } else {
         FillRect(hdc, &rc, bg);
         SetBkMode(hdc, TRANSPARENT);

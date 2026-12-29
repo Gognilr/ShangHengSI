@@ -15,6 +15,7 @@
 #include "display_probe.h"
 #include "input_injector.h"
 #include "minirtc.h"
+#include "pairing.h"
 #include "screen_capture.h"
 #include "viewer_window.h"
 
@@ -22,7 +23,6 @@ namespace shangheng::assist {
 namespace {
 
 constexpr int64_t kLeaseTimeoutSeconds = 15;
-constexpr const char* kVideoStreamId = "Display0";
 constexpr const char* kControlStreamId = "control";
 
 std::string JoinCsv(const std::vector<std::string>& items) {
@@ -50,7 +50,7 @@ class SessionController {
 
     std::thread stdin_thread(&SessionController::StdinLoop, this);
 
-    // 主监控循环：检查建连窗口、会话总时长、续期心跳超时及停止请求
+    // 建连窗口与续期独立计时，持续使用没有固定截止。
     while (!stop_requested_.load(std::memory_order_acquire)) {
       std::unique_lock<std::mutex> lock(cv_mutex_);
       cv_.wait_for(lock, std::chrono::milliseconds(100),
@@ -59,21 +59,24 @@ class SessionController {
 
       if (started_.load()) {
         const int64_t now = UnixNowSeconds();
-        if (!connected_.load() && connect_deadline_unix_ > 0 &&
-            now >= connect_deadline_unix_) {
+        if (!reported_ && (now >= connect_deadline_unix_ ||
+                            Tick() >= connect_until_)) {
           lock.unlock();
           EmitError(session_id_, "DIRECT_CONNECT_TIMEOUT",
                     "局域网直连建连窗口已到期", true);
           RequestStop("connect_failed", kExitDirectConnectFailed);
           break;
         }
-        if (max_deadline_unix_ > 0 && now >= max_deadline_unix_) {
-          lock.unlock();
-          RequestStop("lease_expired", kExitOk);
-          break;
+        if (connected_ && capture_pending_.exchange(false)) BeginCapture();
+        if (stop_requested_.load()) break;
+        if (connected_ && !reported_ && (role_ == "target" ? !capture_.is_stopped() : viewer_.FramePresented())) {
+          std::lock_guard<std::mutex> state(state_mutex_);
+          EmitConnected(session_id_, granted_mode_, screen_id_, peer_expected_ip_, true,
+                        role_ == "target" ? capture_.output_width() : frame_width_.load(),
+                        role_ == "target" ? capture_.output_height() : frame_height_.load());
+          reported_ = true;
         }
-        const int64_t last_lease = last_lease_unix_.load();
-        if (last_lease > 0 && (now - last_lease) > kLeaseTimeoutSeconds) {
+        if (Tick() - last_lease_ms_.load() >= kLeaseTimeoutSeconds * 1000) {
           lock.unlock();
           RequestStop("lease_expired", kExitOk);
           break;
@@ -82,13 +85,11 @@ class SessionController {
     }
 
     if (stdin_thread.joinable()) {
-      // 等待正在进行的 StartSession 安全返回，避免主线程析构 SessionController 时产生竞态
-      {
-        std::unique_lock<std::mutex> lock(cv_mutex_);
-        cv_.wait_for(lock, std::chrono::seconds(5),
-                     [this] { return !start_in_progress_.load(); });
+      // 管道可能仍阻塞在 getline。取消同步读取并等待线程退出，不能让它访问析构后的状态。
+      while (WaitForSingleObject(stdin_thread.native_handle(), 25) == WAIT_TIMEOUT) {
+        if (reading_.load()) CancelSynchronousIo(stdin_thread.native_handle());
       }
-      stdin_thread.detach();
+      stdin_thread.join();
     }
 
     const bool had_started = started_.load();
@@ -110,6 +111,11 @@ class SessionController {
   }
 
  private:
+  static int64_t Tick() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
+
   void RequestStop(const std::string& reason, int exit_code) {
     bool expected = false;
     if (stop_requested_.compare_exchange_strong(expected, true)) {
@@ -124,7 +130,11 @@ class SessionController {
 
   void StdinLoop() {
     std::string line;
-    while (!stop_requested_.load() && std::getline(std::cin, line)) {
+    while (!stop_requested_.load()) {
+      reading_.store(true);
+      const bool got_line = !stop_requested_.load() && static_cast<bool>(std::getline(std::cin, line));
+      reading_.store(false);
+      if (!got_line || stop_requested_.load()) break;
       if (!line.empty() && line.back() == '\r') line.pop_back();
       if (line.empty()) continue;
 
@@ -138,7 +148,11 @@ class SessionController {
         continue;
       }
       const std::string type = j["type"].get<std::string>();
-      HandleCommand(type, j);
+      try {
+        HandleCommand(type, j);
+      } catch (...) {
+        RequestStop("connect_failed", kExitConfigInvalid);
+      }
     }
 
     // stdin 关闭（EOF）立即停机释放并返回退出码 15
@@ -169,10 +183,7 @@ class SessionController {
         RequestStop("connect_failed", parse_exit);
         return;
       }
-      start_in_progress_.store(true);
       StartSession(std::move(cmd));
-      start_in_progress_.store(false);
-      cv_.notify_all();
       return;
     }
 
@@ -203,9 +214,18 @@ class SessionController {
       SyncLeaseCmd cmd;
       std::string err;
       if (!ParseSyncLease(j, cmd, err) || cmd.session_id != session_id_) {
+        RequestStop("connect_failed", kExitUnauthorizedOrExpired);
         return;
       }
-      last_lease_unix_.store(UnixNowSeconds());
+      if (cmd.should_stop || (role_ == "target" && !cmd.status_bar_visible)) {
+        RequestStop(cmd.end_reason.empty() ? "lease_expired" : cmd.end_reason, kExitOk);
+        return;
+      }
+      if (Tick() - last_lease_ms_.load() >= kLeaseTimeoutSeconds * 1000 || !ReceiveBinding(cmd)) {
+        RequestStop("connect_failed", kExitUnauthorizedOrExpired);
+        return;
+      }
+      last_lease_ms_.store(Tick());
       if (cmd.granted_mode == "view_only") {
         std::string current_mode;
         {
@@ -221,11 +241,6 @@ class SessionController {
           }
           EmitModeChanged(session_id_, "view_only", true);
         }
-      }
-      if (cmd.should_stop || cmd.remaining_seconds <= 0) {
-        const std::string reason =
-            cmd.end_reason.empty() ? "lease_expired" : cmd.end_reason;
-        RequestStop(reason, kExitOk);
       }
       return;
     }
@@ -248,25 +263,13 @@ class SessionController {
       role_ = cmd.role;
       granted_mode_ = cmd.granted_mode;
       screen_id_ = cmd.screen_id;
+      topology_version_ = cmd.topology_version;
       peer_expected_ip_ = cmd.peer_expected_ip;
       local_expected_ip_ = cmd.local_expected_ip;
-      peer_label_ = cmd.peer_label;
-      local_user_id_ = cmd.local_user_id;
-      remote_user_id_ = cmd.remote_user_id;
-      invite_id_ = cmd.invite_id;
-      invite_code_ = cmd.invite_code;
       connect_deadline_unix_ = cmd.connect_deadline_unix;
-      max_deadline_unix_ = cmd.max_deadline_unix;
-      if (local_user_id_.empty()) {
-        local_user_id_ = "si_" + role_ + "_" +
-                         session_id_.substr(0, std::min<size_t>(12, session_id_.size()));
-      }
+      connect_until_ = Tick() + (connect_deadline_unix_ - UnixNowSeconds()) * 1000;
     }
-    // 立即清理原始 once_invite_context 中的临时凭据副本
-    cmd.once_invite_context.clear();
-    SecureClearString(cmd.invite_code);
-
-    last_lease_unix_.store(UnixNowSeconds());
+    last_lease_ms_.store(Tick());
     started_.store(true);
 
     // Target 端：先确认获准单屏存在且不在安全桌面/锁屏
@@ -279,7 +282,8 @@ class SessionController {
         return;
       }
       const auto displays = EnumerateDisplaysOffline();
-      if (!FindDisplayById(displays, screen_id_, target_display)) {
+      if (TopologyVersion(displays) != cmd.topology_version ||
+          !FindDisplayById(displays, screen_id_, target_display)) {
         EmitScreenChanged(session_id_, "display_changed");
         RequestStop("display_changed", kExitDesktopOrDisplayStop);
         return;
@@ -335,10 +339,34 @@ class SessionController {
     params.video_frame_rate = 15;
     params.video_degradation_preference =
         MiniRtcVideoDegradationPreferenceMaintainResolution;
-    params.user_id = local_user_id_.c_str();
+    params.on_signal_exchange = &SessionController::Exchange;
+    params.user_id = "";
     params.user_data = this;
     params.on_signal_status = &SessionController::OnSignalStatusStatic;
-    params.on_signal_message = &SessionController::OnSignalMessageStatic;
+    if (role_ == "admin") {
+      // 官方查看器先注册一次临时设备，再用同一把进程内密钥登录 C- 身份。
+      MiniRtcParams registration = params;
+      registration.on_signal_status = [](MiniRtcSignalStatus status, const char*, size_t, void* data) {
+        auto* self = static_cast<SessionController*>(data);
+        if (status == MiniRtcSignalConnecting || self->registered_.load()) return;
+        if (status == MiniRtcSignalConnected) self->registered_.store(true);
+        else self->RequestStop("connect_failed", kExitDirectConnectFailed);
+        self->cv_.notify_all();
+      };
+      auto* temporary = MiniRtcCreatePeer(&registration);
+      if (temporary && MiniRtcInit(temporary) == 0) {
+        std::unique_lock<std::mutex> lock(cv_mutex_);
+        cv_.wait_for(lock, std::chrono::seconds(4),
+                     [this] { return registered_.load() || stop_requested_.load(); });
+      }
+      if (temporary) MiniRtcDestroyPeer(&temporary);
+      if (!registered_ || stop_requested_) {
+        RequestStop("connect_failed", kExitDirectConnectFailed);
+        return;
+      }
+      login_.AsViewer();
+      params.user_id = login_.id().c_str();
+    }
     params.on_connection_status = &SessionController::OnConnectionStatusStatic;
     params.on_receive_video_frame =
         &SessionController::OnReceiveVideoFrameStatic;
@@ -358,7 +386,7 @@ class SessionController {
     }
 
     if (role_ == "target") {
-      MiniRtcAddVideoStream(peer, kVideoStreamId);
+      MiniRtcAddVideoStream(peer, screen_id_.c_str());
     }
     MiniRtcAddDataStream(peer, kControlStreamId, true);
 
@@ -373,8 +401,19 @@ class SessionController {
 
     if (role_ == "target") {
       target_display_ = target_display;
+      // 待官方消费和对端身份均已核对后，由监控线程开启获准屏。
+      capture_pending_.store(true);
+    } else {
+      viewer_.Start(session_id_.substr(0, 8), granted_mode_ == "control",
+          [this](const nlohmann::json& evt) { SendControlEvent(evt); },
+          [this]() { RequestStop("admin_ended", kExitOk); });
+    }
+  }
+
+  void BeginCapture() {
+      if (stop_requested_.load()) return;
       const bool cap_ok = capture_.Start(
-          target_display_, config_.max_stream_height,
+          target_display_, topology_version_, config_.max_stream_height,
           config_.fallback_stream_height, 15,
           [this](const uint8_t* nv12, size_t size, uint32_t w, uint32_t h) {
             OnCapturedFrame(nv12, size, w, h);
@@ -392,14 +431,6 @@ class SessionController {
         RequestStop("display_changed", kExitDesktopOrDisplayStop);
         return;
       }
-    } else {
-      const std::string label =
-          peer_label_.empty() ? session_id_.substr(0, 8) : peer_label_;
-      viewer_.Start(
-          label, granted_mode_ == "control",
-          [this](const nlohmann::json& evt) { SendControlEvent(evt); },
-          [this]() { RequestStop("admin_ended", kExitOk); });
-    }
   }
 
   void OnCapturedFrame(const uint8_t* nv12, size_t size, uint32_t w,
@@ -418,7 +449,7 @@ class SessionController {
     frame.height = h;
     const int64_t ts = MiniRtcGetSystemTimeMicros(peer);
     frame.captured_timestamp = ts > 0 ? static_cast<uint64_t>(ts) : 0;
-    MiniRtcSendVideoFrame(peer, &frame, kVideoStreamId);
+    MiniRtcSendVideoFrame(peer, &frame, screen_id_.c_str());
   }
 
   void SendControlEvent(const nlohmann::json& evt) {
@@ -438,47 +469,140 @@ class SessionController {
                                  kControlStreamId);
   }
 
-  void SendOnceInviteIssue() {
-    MiniRtcPeerPtr* peer = nullptr;
-    {
-      std::lock_guard<std::mutex> lock(peer_mutex_);
-      peer = peer_;
+  bool SendSignal(const nlohmann::json& request) {
+    auto wire = request.dump();
+    std::lock_guard<std::mutex> lock(peer_mutex_);
+    return peer_ && MiniRtcSendSignalMessage(peer_, wire.data(), wire.size()) == 0;
+  }
+
+  bool ReceiveBinding(const SyncLeaseCmd& cmd) {
+    if (cmd.viewer_id.empty() && cmd.handoff.is_null()) return true;
+    if (role_ == "target") {
+      if (!cmd.handoff.is_null() || cmd.viewer_id.rfind("C-", 0) != 0 ||
+          !DeviceId(cmd.viewer_id.substr(2))) return false;
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (once_) return remote_user_id_ == cmd.viewer_id;
+        if (!signal_connected_.load()) return true;  // 续期在签发前会重复提供查看器标识
+        remote_user_id_ = cmd.viewer_id;
+        once_ = std::make_unique<OnceInvite>(session_id_, login_.id(), remote_user_id_);
+      }
+      return SendSignal(once_->Request("issue"));
     }
-    if (!peer) return;
-    const nlohmann::json req = {{"type", "device_invite"},
-                                {"action", "issue"},
-                                {"mode", "once"},
-                                {"request_id", "si_issue_" + session_id_}};
-    const std::string wire = req.dump();
-    MiniRtcSendSignalMessage(peer, wire.data(), wire.size());
+    if (!cmd.viewer_id.empty() || !signal_connected_.load() || !cmd.handoff.is_object())
+      return false;
+    auto& offer = cmd.handoff;
+    auto host = offer.value("host_id", "");
+    auto code = offer.value("code", "");
+    if (offer.value("viewer_id", "") != login_.id() || !DeviceId(host) ||
+        !offer.contains("invite_id") || offer.value("invite_id", "").empty() ||
+        code.size() != 8 || code.find_first_not_of("23456789ABCDEFGHJKLMNPQRSTUVWXYZ") != std::string::npos)
+      return false;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      if (!remote_user_id_.empty()) return false;
+      remote_user_id_ = host;
+    }
+    auto destination = host + "@invite:" + code;
+    SecureClearString(code);
+    std::lock_guard<std::mutex> lock(peer_mutex_);
+    const bool ok = peer_ && MiniRtcJoinConnection(peer_, destination.c_str()) == 0;
+    SecureClearString(destination);
+    return ok;
   }
 
   bool TryRevokeUnusedInvite() {
-    std::string invite_id;
-    {
-      std::lock_guard<std::mutex> lock(state_mutex_);
-      if (role_ != "target" || invite_id_.empty() || invite_used_) {
+    std::unique_lock<std::mutex> lock(state_mutex_);
+    if (!once_ || !signal_connected_.load() || invite_used_) return false;
+    // 取消可能早于签发回执。只向同一设备撤销已核实的这一代。
+    if (!replies_.wait_for(lock, std::chrono::milliseconds(600),
+                           [this] { return !once_->generation().empty(); }) || invite_used_)
+      return false;
+    for (const std::string action : {"revoke", "status"}) {
+      awaiting_ = action;
+      const auto request = once_->Request(action);
+      lock.unlock();
+      if (!SendSignal(request)) return false;
+      lock.lock();
+      if (!replies_.wait_for(lock, std::chrono::milliseconds(700),
+                             [this] { return awaiting_.empty() || invite_used_; }) || invite_used_)
         return false;
+    }
+    return true;
+  }
+
+  // 通过 MiniRTC 的正式交换回调处理挑战；在传输层接收 offer/join 前核对对端。
+  static int Exchange(MiniRtcSignalExchangeStage stage, const char* data, size_t n,
+                      char* response, size_t capacity, void* context) {
+    auto* self = static_cast<SessionController*>(context);
+    try {
+      auto j = nlohmann::json::parse(data, data + n);
+      auto type = j.at("type").get<std::string>();
+      nlohmann::json reply;
+      if (stage == MiniRtcSignalExchangeStagePrepareLogin) {
+        reply = self->login_.Prepare(j);
+      } else if (type == "login_challenge") {
+        reply = self->login_.Answer(j);
+      } else if (type == "login") {
+        return self->login_.Accept(j) ? 0 : -1;
+      } else {
+        std::lock_guard<std::mutex> lock(self->state_mutex_);
+        if (type == "device_invite" && self->once_) {
+          auto& once = *self->once_;
+          if (once.Issued(j)) {
+            if (!self->stop_requested_)
+              EmitJsonLine({{"type","once_issued"}, {"session_id", self->session_id_},
+                            {"handoff", once.Offer(j)}});
+          } else if (!self->invite_used_ && once.Used(j)) {
+            self->invite_used_ = true;
+            EmitJsonLine({{"type","once_consumed"}, {"session_id", self->session_id_},
+                          {"consumed_id", once.generation()}});
+          } else if (!self->awaiting_.empty() && once.EmptyReply(j, self->awaiting_)) {
+            self->awaiting_.clear();
+          }
+          self->replies_.notify_all();
+        } else if (type == "user_join_transmission") {
+          if (self->role_ != "target" || !self->invite_used_ ||
+              j.value("status","") != "success" ||
+              j.value("user_id","") != self->remote_user_id_ ||
+              j.value("transmission_id","") != self->login_.id()) return -1;
+          self->matched_ = true;
+        } else if (type == "offer") {
+          if (self->role_ != "admin" || self->remote_user_id_.empty() ||
+              j.value("remote_user_id","") != self->remote_user_id_ ||
+              j.value("transmission_id","") != self->remote_user_id_) return -1;
+          self->matched_ = true;
+        }
+        return 0;
       }
-      invite_id = invite_id_;
+      if (!reply.is_object()) return -1;
+      auto wire = reply.dump();
+      if (wire.size() > capacity) return -1;
+      std::memcpy(response, wire.data(), wire.size());
+      return static_cast<int>(wire.size());
+    } catch (...) {
+      return -1;
     }
-    MiniRtcPeerPtr* peer = nullptr;
-    {
-      std::lock_guard<std::mutex> lock(peer_mutex_);
-      peer = peer_;
+  }
+
+  static void OnSignalStatusStatic(MiniRtcSignalStatus status, const char*,
+                                   const size_t, void* context) {
+    auto* self = static_cast<SessionController*>(context);
+    if (status == MiniRtcSignalConnecting || self->stop_requested_) return;
+    if (status != MiniRtcSignalConnected) {
+      self->signal_connected_.store(false);
+      self->RequestStop("connect_failed", kExitDirectConnectFailed);
+      return;
     }
-    if (!peer || !signal_connected_.load()) return false;
-    const nlohmann::json req = {{"type", "device_invite"},
-                                {"action", "revoke"},
-                                {"invite_id", invite_id},
-                                {"request_id", "si_revoke_" + session_id_}};
-    const std::string wire = req.dump();
-    const bool sent =
-        MiniRtcSendSignalMessage(peer, wire.data(), wire.size()) == 0;
-    if (sent) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    }
-    return sent;
+    self->signal_connected_.store(true);
+    if (self->role_ == "admin")
+      EmitJsonLine({{"type","viewer_ready"}, {"session_id",self->session_id_},
+                    {"viewer_id",self->login_.id()}});
+  }
+
+  bool MatchesPeer(const char* id, size_t n) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return matched_ && id && remote_user_id_ == std::string(id, n);
   }
 
   bool ShutdownResources() {
@@ -503,99 +627,19 @@ class SessionController {
 
   void WipeSecrets() {
     std::lock_guard<std::mutex> lock(state_mutex_);
-    SecureClearString(invite_id_);
-    SecureClearString(invite_code_);
-    SecureClearString(local_user_id_);
     SecureClearString(remote_user_id_);
   }
 
-  // MiniRTC 回调
-  static void OnSignalStatusStatic(MiniRtcSignalStatus status, const char*,
-                                   const size_t, void* user_data) {
-    auto* self = static_cast<SessionController*>(user_data);
-    if (!self || self->stop_requested_.load()) return;
-    if (status == MiniRtcSignalConnected) {
-      self->signal_connected_.store(true);
-      if (self->role_ == "target") {
-        std::string existing_id;
-        {
-          std::lock_guard<std::mutex> lock(self->state_mutex_);
-          existing_id = self->invite_id_;
-        }
-        if (existing_id.empty()) {
-          self->SendOnceInviteIssue();
-        }
-      } else {
-        std::string target;
-        {
-          std::lock_guard<std::mutex> lock(self->state_mutex_);
-          if (!self->remote_user_id_.empty()) {
-            target = self->invite_code_.empty()
-                         ? self->remote_user_id_
-                         : (self->remote_user_id_ + "@" + self->invite_code_);
-          }
-        }
-        if (!target.empty()) {
-          MiniRtcPeerPtr* peer = nullptr;
-          {
-            std::lock_guard<std::mutex> lock(self->peer_mutex_);
-            peer = self->peer_;
-          }
-          if (peer) MiniRtcJoinConnection(peer, target.c_str());
-          SecureClearString(target);
-        }
-      }
-    } else if (status == MiniRtcSignalTlsCertError) {
-      self->signal_connected_.store(false);
-      EmitError(self->session_id_, "TLS_CERT_VERIFY_FAILED",
-                "信令服务器 TLS 证书校验未通过", true);
-      self->RequestStop("connect_failed", kExitTlsOrUrlRejected);
-    } else if (status == MiniRtcSignalFailed) {
-      self->signal_connected_.store(false);
-      EmitError(self->session_id_, "SIGNAL_CONNECT_FAILED",
-                "无法连接企业内网信令服务", true);
-      self->RequestStop("connect_failed", kExitDirectConnectFailed);
-    }
-  }
-
-  static void OnSignalMessageStatic(const char* message, size_t size,
-                                    void* user_data) {
-    auto* self = static_cast<SessionController*>(user_data);
-    if (!self || !message || size == 0 || self->stop_requested_.load()) return;
-    const auto j = nlohmann::json::parse(message, message + size, nullptr, false);
-    if (j.is_discarded() || !j.is_object()) return;
-    if (j.value("type", "") == "device_invite") {
-      const std::string action = j.value("action", "");
-      if (action == "issue" && j.value("status", "") == "success") {
-        std::lock_guard<std::mutex> lock(self->state_mutex_);
-        if (j.contains("invite_id") && j["invite_id"].is_string()) {
-          self->invite_id_ = j["invite_id"].get<std::string>();
-        }
-      } else if (action == "used") {
-        std::lock_guard<std::mutex> lock(self->state_mutex_);
-        self->invite_used_ = true;
-      }
-    }
-  }
-
   static void OnConnectionStatusStatic(MiniRtcConnectionStatus status,
-                                       const char*, const size_t,
-                                       void* user_data) {
+                                       const char* remote, size_t n, void* user_data) {
     auto* self = static_cast<SessionController*>(user_data);
-    if (!self || self->stop_requested_.load()) return;
+    if (!self || self->stop_requested_) return;
     if (status == MiniRtcConnectionConnected) {
-      if (!self->connected_.exchange(true)) {
-        {
-          std::lock_guard<std::mutex> lock(self->state_mutex_);
-          self->invite_used_ = true;
-        }
-        const uint32_t w =
-            self->role_ == "target" ? self->capture_.output_width() : 0;
-        const uint32_t h =
-            self->role_ == "target" ? self->capture_.output_height() : 0;
-        EmitConnected(self->session_id_, self->granted_mode_, self->screen_id_,
-                      self->peer_expected_ip_, true, w, h);
+      if (!self->MatchesPeer(remote, n)) {
+        self->RequestStop("connect_failed", kExitUnauthorizedOrExpired);
+        return;
       }
+      self->connected_.store(true);
     } else if (status == MiniRtcConnectionFailed ||
                status == MiniRtcConnectionDisconnected ||
                status == MiniRtcConnectionProxyRelayUnavailable) {
@@ -608,13 +652,14 @@ class SessionController {
   }
 
   static void OnReceiveVideoFrameStatic(const MiniRtcVideoFrame* video_frame,
-                                        const char*, const size_t, const char*,
-                                        const size_t, void* user_data) {
+                                        const char* remote, size_t n, const char* stream,
+                                        size_t len, void* user_data) {
     auto* self = static_cast<SessionController*>(user_data);
     if (!self || !video_frame || self->stop_requested_.load() ||
-        self->role_ != "admin") {
-      return;
-    }
+        self->role_ != "admin" || !self->connected_ || !self->MatchesPeer(remote,n) ||
+        !stream || std::string(stream,len) != self->screen_id_) return;
+    self->frame_width_ = video_frame->width;
+    self->frame_height_ = video_frame->height;
     if (video_frame->data && video_frame->size > 0 && video_frame->width >= 2 &&
         video_frame->height >= 2) {
       self->viewer_.PushNv12Frame(
@@ -638,11 +683,12 @@ class SessionController {
   }
 
   static void OnReceiveDataBufferStatic(const char* data, size_t size,
-                                        const char*, const size_t, const char*,
-                                        const size_t, void* user_data) {
+                                        const char* remote, size_t n, const char* stream,
+                                        size_t len, void* user_data) {
     auto* self = static_cast<SessionController*>(user_data);
     if (!self || !data || size == 0 || self->stop_requested_.load() ||
-        self->role_ != "target") {
+        self->role_ != "target" || !self->connected_ || !self->MatchesPeer(remote,n) ||
+        !stream || std::string(stream,len) != kControlStreamId) {
       return;
     }
     const auto j = nlohmann::json::parse(data, data + size, nullptr, false);
@@ -664,14 +710,22 @@ class SessionController {
   const RuntimeConfig config_;
 
   std::atomic<bool> started_{false};
-  std::atomic<bool> start_in_progress_{false};
+  std::atomic<bool> reading_{false};
   std::atomic<bool> signal_connected_{false};
   std::atomic<bool> connected_{false};
   std::atomic<bool> stop_requested_{false};
   std::atomic<bool> resources_cleaned_{false};
   std::atomic<bool> stopped_emitted_{false};
   std::atomic<bool> invite_revoked_{false};
-  std::atomic<int64_t> last_lease_unix_{0};
+  std::atomic<int64_t> last_lease_ms_{0};
+  std::atomic<bool> registered_{false}, capture_pending_{false};
+  std::atomic<uint32_t> frame_width_{0}, frame_height_{0};
+  bool reported_ = false;
+  bool matched_ = false;
+  DeviceLogin login_;
+  std::unique_ptr<OnceInvite> once_;
+  std::condition_variable replies_;
+  std::string awaiting_;
 
   std::mutex cv_mutex_;
   std::condition_variable cv_;
@@ -680,17 +734,13 @@ class SessionController {
   std::string session_id_;
   std::string role_;
   std::string granted_mode_;
-  std::string screen_id_;
+  std::string screen_id_, topology_version_;
   std::string local_expected_ip_;
   std::string peer_expected_ip_;
-  std::string peer_label_;
-  std::string local_user_id_;
   std::string remote_user_id_;
-  std::string invite_id_;
-  std::string invite_code_;
   bool invite_used_ = false;
   int64_t connect_deadline_unix_ = 0;
-  int64_t max_deadline_unix_ = 0;
+  int64_t connect_until_ = 0;
   std::string stop_reason_;
   int exit_code_ = kExitOk;
   DisplayMeta target_display_{};

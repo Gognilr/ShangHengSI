@@ -9,7 +9,7 @@
 
 namespace shangheng::assist {
 
-constexpr const char* kComponentVersion = "0.1.0-si02b";
+constexpr const char* kComponentVersion = "0.2.0-ra2";
 
 // 协议退出码（严格对齐 desktop/assist/protocol.json）
 enum ExitCode : int {
@@ -57,14 +57,7 @@ struct StartSessionCmd {
   std::string local_expected_ip;
   std::string peer_expected_ip;
   int64_t connect_deadline_unix = 0;
-  int64_t max_deadline_unix = 0;
-  nlohmann::json once_invite_context;
-  // 可选：安全提取的邀请字段（仅驻留内存，用后清零）
-  std::string local_user_id;
-  std::string remote_user_id;
-  std::string invite_id;
-  std::string invite_code;
-  std::string peer_label;
+  std::string topology_version;
 };
 
 struct DowngradeModeCmd {
@@ -75,7 +68,9 @@ struct DowngradeModeCmd {
 struct SyncLeaseCmd {
   std::string session_id;
   std::string granted_mode;
-  int64_t remaining_seconds = 0;
+  bool status_bar_visible = false;
+  std::string viewer_id;
+  nlohmann::json handoff;
   bool should_stop = false;
   std::string end_reason;
 };
@@ -86,6 +81,7 @@ struct StopSessionCmd {
 };
 
 int64_t UnixNowSeconds();
+std::string TopologyVersion(const std::vector<DisplayMeta>& displays);
 
 // 敏感字符串内存擦除
 void SecureClearString(std::string& s);

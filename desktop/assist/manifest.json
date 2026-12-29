@@ -1,15 +1,15 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "component_id": "shangheng-assist-crossdesk",
-  "component_version": "0.1.0-si02b",
+  "component_version": "0.2.0-ra2",
   "architecture": "scheme_c_official_intranet_signaling",
-  "build_status": "ready",
-  "build_status_reason": "已完成隔离 Windows x64 构建机静态单二进制离线编译（MT 静态 CRT + 受控 minirtc 补丁）并回填 SHA-256。",
+  "build_status": "pending_offline_build",
+  "build_status_reason": "协助组件二期待完成原生界面和双机验证，请更新企业客户端。",
   "upstream": {
     "crossdesk": {
       "repo": "https://github.com/kunkundi/crossdesk",
       "commit": "545db6a8cc44bacee61cafe74e55b479e78885a1",
-      "role": "受管 Windows 原生远程协助客户端（仅保留单屏查看与获准键鼠控制）"
+      "role": "受管 Windows 原生远程协助客户端（本版本仅允许单屏查看）"
     },
     "minirtc": {
       "repo": "https://github.com/kunkundi/minirtc",
@@ -46,13 +46,13 @@
       "required": true,
       "arch": "x86_64-pc-windows-msvc",
       "crt": "static_MT",
-      "sha256": "90eefb3202f98afb6bcb46447b3047a7dcf367834d81d3e59fb8afca284b840e",
-      "status": "ready"
+      "sha256": null,
+      "status": "pending_offline_build"
     }
   ],
   "enforced_capabilities": {
     "view_only_supported": true,
-    "control_supported": true,
+    "control_supported": false,
     "single_screen_only": true,
     "high_dpi_scale_targets": [1080, 720],
     "preserve_host_resolution": true,
@@ -84,13 +84,12 @@
     "disable_local_input",
     "hide_status_bar"
   ],
-  "si02a_alignment": {
+  "timing": {
     "invite_ttl_seconds": 60,
     "connect_window_seconds": 20,
     "heartbeat_interval_seconds": 5,
     "heartbeat_loss_timeout_seconds": 15,
     "idle_remind_seconds": 300,
-    "idle_confirm_seconds": 30,
-    "max_session_seconds": 1800
+    "idle_confirm_seconds": 30
   }
 }

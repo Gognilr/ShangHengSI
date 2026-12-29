@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import ipaddress
 import json
 import sys
@@ -115,8 +116,18 @@ def is_private_or_intranet_cidr(cidr_str: str) -> bool:
 def validate_manifest(manifest: dict[str, Any]) -> list[str]:
     errors: list[str] = []
 
-    if manifest.get("schema_version") != 1:
-        errors.append("manifest.schema_version 必须为 1")
+    if manifest.get("schema_version") != 2 or manifest.get("component_version") != "0.2.0-ra2":
+        errors.append("请更新远程协助组件和协议")
+    caps = manifest.get("enforced_capabilities")
+    if (not isinstance(caps, dict) or caps.get("view_only_supported") is not True
+            or caps.get("single_screen_only") is not True or caps.get("control_supported") is not False):
+        errors.append("当前版本仅支持获准的单屏查看")
+    if manifest.get("timing") != {
+        "invite_ttl_seconds": 60, "connect_window_seconds": 20,
+        "heartbeat_interval_seconds": 5, "heartbeat_loss_timeout_seconds": 15,
+        "idle_remind_seconds": 300, "idle_confirm_seconds": 30,
+    }:
+        errors.append("协助时限与二期契约不一致")
 
     if manifest.get("architecture") != "scheme_c_official_intranet_signaling":
         errors.append("manifest.architecture 必须固定为方案 C（scheme_c_official_intranet_signaling）")
@@ -156,6 +167,8 @@ def validate_manifest(manifest: dict[str, Any]) -> list[str]:
 def validate_runtime_config(config: dict[str, Any]) -> list[str]:
     errors: list[str] = []
 
+    if config.get("schema_version") != 2:
+        errors.append("请更新协助配置")
     signaling = config.get("signaling")
     if not isinstance(signaling, dict):
         errors.append("缺少 signaling 配置段")
@@ -183,8 +196,8 @@ def validate_runtime_config(config: dict[str, Any]) -> list[str]:
             errors.append("signaling.allow_manual_server_override 必须为 false")
 
         connect_window = signaling.get("connect_window_seconds")
-        if not isinstance(connect_window, int) or not (1 <= connect_window <= 20):
-            errors.append("signaling.connect_window_seconds 必须在 1..20 秒内")
+        if connect_window != 20:
+            errors.append("signaling.connect_window_seconds 必须为 20 秒")
 
     network = config.get("network")
     if not isinstance(network, dict):
@@ -315,8 +328,7 @@ def validate_start_session_command(cmd: dict[str, Any], allowed_cidrs: list[str]
         "local_expected_ip",
         "peer_expected_ip",
         "connect_deadline_unix",
-        "max_deadline_unix",
-        "once_invite_context",
+        "protocol", "topology_version", "status_bar_visible_confirmed", "authorization_verified", "extras",
     )
     for field in required_fields:
         if field not in cmd or cmd[field] in (None, ""):
@@ -324,8 +336,8 @@ def validate_start_session_command(cmd: dict[str, Any], allowed_cidrs: list[str]
 
     if cmd.get("role") not in ("admin", "target"):
         errors.append("role 只能为 admin 或 target")
-    if cmd.get("granted_mode") not in ("view_only", "control"):
-        errors.append("granted_mode 只能为 view_only 或 control")
+    if cmd.get("granted_mode") != "view_only":
+        errors.append("当前版本仅开放 view_only")
 
     # 校验对端与本端预期 IP 必须落在已批准内网网段内
     networks = []
@@ -348,10 +360,12 @@ def validate_start_session_command(cmd: dict[str, Any], allowed_cidrs: list[str]
     if cmd.get("role") == "target" and cmd.get("status_bar_visible_confirmed") is not True:
         errors.append("员工端启动采集前必须先确认状态条已显示（status_bar_visible_confirmed=true）")
 
-    invite_ctx = cmd.get("once_invite_context")
-    if not isinstance(invite_ctx, dict) or not invite_ctx.get("invite_id"):
-        errors.append("once_invite_context 必须包含单次邀请标识 invite_id")
-
+    if cmd.get("protocol") != 2 or cmd.get("authorization_verified") is not True or cmd.get("extras") != []:
+        errors.append("协助协议或授权不匹配")
+    if not re.fullmatch(r"Display[0-9]{1,3}", str(cmd.get("screen_id"))):
+        errors.append("必须使用探针的显示器标识")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(cmd.get("topology_version"))):
+        errors.append("缺少有效拓扑版本")
     return errors
 
 

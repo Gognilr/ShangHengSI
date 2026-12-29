@@ -1,4 +1,6 @@
 #include "protocol.h"
+#include "pairing.h"
+#include <openssl/sha.h>
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -364,6 +366,11 @@ bool LoadRuntimeConfig(const std::string& config_path, RuntimeConfig& out,
     err = "missing signaling or network section";
     return false;
   }
+  if (!j.contains("schema_version") || j["schema_version"] != 2 ||
+      !j["signaling"].contains("connect_window_seconds") || j["signaling"]["connect_window_seconds"] != 20) {
+    err = "请更新远程协助配置";
+    return false;
+  }
   const auto& sig = j["signaling"];
   const auto& net = j["network"];
   if (!sig.contains("wss_url") || !sig["wss_url"].is_string() ||
@@ -441,8 +448,8 @@ bool ParseStartSession(const nlohmann::json& j, const std::string& config_path,
       "local_expected_ip",
       "peer_expected_ip",
       "connect_deadline_unix",
-      "max_deadline_unix",
-      "once_invite_context"};
+      "protocol", "topology_version", "authorization_verified", "extras",
+      "status_bar_visible_confirmed"};
   for (const char* f : kRequired) {
     if (!j.contains(f)) {
       err = std::string("start_session missing required field: ") + f;
@@ -456,8 +463,9 @@ bool ParseStartSession(const nlohmann::json& j, const std::string& config_path,
       !j["allowed_cidrs"].is_array() || !j["local_expected_ip"].is_string() ||
       !j["peer_expected_ip"].is_string() ||
       !j["connect_deadline_unix"].is_number_integer() ||
-      !j["max_deadline_unix"].is_number_integer() ||
-      !j["once_invite_context"].is_object()) {
+      !j["topology_version"].is_string() || j["protocol"] != 2 ||
+      j["authorization_verified"] != true || j["extras"] != nlohmann::json::array() ||
+      (j["role"] == "target" && j["status_bar_visible_confirmed"] != true)) {
     err = "start_session has invalid field types";
     return false;
   }
@@ -471,8 +479,12 @@ bool ParseStartSession(const nlohmann::json& j, const std::string& config_path,
   out.local_expected_ip = Trim(j["local_expected_ip"].get<std::string>());
   out.peer_expected_ip = Trim(j["peer_expected_ip"].get<std::string>());
   out.connect_deadline_unix = j["connect_deadline_unix"].get<int64_t>();
-  out.max_deadline_unix = j["max_deadline_unix"].get<int64_t>();
-  out.once_invite_context = j["once_invite_context"];
+  out.topology_version = j["topology_version"].get<std::string>();
+  if (out.topology_version.size() != 64 ||
+      out.topology_version.find_first_not_of("0123456789abcdef") != std::string::npos ||
+      out.screen_id.rfind("Display", 0) != 0 ||
+      out.screen_id.size() < 8 || out.screen_id.size() > 10 ||
+      out.screen_id.find_first_not_of("0123456789", 7) != std::string::npos) return false;
 
   if (out.session_id.empty()) {
     err = "session_id must not be empty";
@@ -482,8 +494,8 @@ bool ParseStartSession(const nlohmann::json& j, const std::string& config_path,
     err = "role must be admin or target";
     return false;
   }
-  if (out.granted_mode != "view_only" && out.granted_mode != "control") {
-    err = "granted_mode must be view_only or control";
+  if (out.granted_mode != "view_only") {
+    err = "当前版本仅开放查看";
     return false;
   }
   out.allowed_cidrs.clear();
@@ -543,33 +555,11 @@ bool ParseStartSession(const nlohmann::json& j, const std::string& config_path,
   }
 
   const int64_t now = UnixNowSeconds();
-  if (out.max_deadline_unix <= now) {
-    err = "max_deadline_unix already expired";
-    exit_code = kExitUnauthorizedOrExpired;
-    return false;
-  }
-  if (out.connect_deadline_unix <= now) {
+  if (out.connect_deadline_unix <= now || out.connect_deadline_unix > now + 20) {
     err = "connect_deadline_unix already expired";
     exit_code = kExitDirectConnectFailed;
     return false;
   }
-
-  // 提取一次性邀请上下文（仅内存驻留，绝不落盘或打日志）
-  const auto& inv = out.once_invite_context;
-  auto read_str = [&](const char* key) -> std::string {
-    if (inv.contains(key) && inv[key].is_string()) {
-      return Trim(inv[key].get<std::string>());
-    }
-    return {};
-  };
-  out.local_user_id = read_str("local_user_id");
-  out.remote_user_id = read_str("remote_user_id");
-  if (out.remote_user_id.empty()) out.remote_user_id = read_str("peer_id");
-  out.invite_id = read_str("invite_id");
-  out.invite_code = read_str("invite_code");
-  if (out.invite_code.empty()) out.invite_code = read_str("code");
-  out.peer_label = read_str("peer_label");
-  if (out.peer_label.empty()) out.peer_label = read_str("target_label");
 
   exit_code = kExitOk;
   return true;
@@ -595,15 +585,19 @@ bool ParseSyncLease(const nlohmann::json& j, SyncLeaseCmd& out,
                     std::string& err) {
   if (!j.contains("session_id") || !j["session_id"].is_string() ||
       !j.contains("granted_mode") || !j["granted_mode"].is_string() ||
-      !j.contains("remaining_seconds") ||
-      !j["remaining_seconds"].is_number_integer() ||
+      !j.contains("status_bar_visible_confirmed") ||
+      !j["status_bar_visible_confirmed"].is_boolean() ||
       !j.contains("should_stop") || !j["should_stop"].is_boolean()) {
     err = "sync_lease missing required fields";
     return false;
   }
   out.session_id = j["session_id"].get<std::string>();
   out.granted_mode = j["granted_mode"].get<std::string>();
-  out.remaining_seconds = j["remaining_seconds"].get<int64_t>();
+  if (out.granted_mode != "view_only") return false;
+  out.status_bar_visible = j["status_bar_visible_confirmed"].get<bool>();
+  if (j.contains("viewer_id") && j["viewer_id"].is_string())
+    out.viewer_id = j["viewer_id"].get<std::string>();
+  if (j.contains("handoff")) out.handoff = j["handoff"];
   out.should_stop = j["should_stop"].get<bool>();
   if (j.contains("end_reason") && j["end_reason"].is_string()) {
     out.end_reason = j["end_reason"].get<std::string>();
@@ -636,6 +630,17 @@ void EmitJsonLine(const nlohmann::json& obj) {
   std::fflush(stdout);
 }
 
+std::string TopologyVersion(const std::vector<DisplayMeta>& displays) {
+  nlohmann::json all = nlohmann::json::array();
+  for (const auto& d : displays)
+    all.push_back({d.screen_id, d.label, d.is_primary, d.left, d.top, d.right,
+                   d.bottom, d.width, d.height, d.scale_percent});
+  auto bytes = all.dump();
+  unsigned char digest[SHA256_DIGEST_LENGTH];
+  SHA256(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size(), digest);
+  return Hex(digest, sizeof(digest));
+}
+
 void EmitProbeResult(bool available, const std::string& reason,
                      const std::vector<DisplayMeta>& displays) {
   nlohmann::json arr = nlohmann::json::array();
@@ -650,6 +655,8 @@ void EmitProbeResult(bool available, const std::string& reason,
   nlohmann::json out = {{"type", "probe_result"},
                         {"available", available},
                         {"component_version", kComponentVersion},
+                        {"protocol", 2}, {"topology_version", TopologyVersion(displays)},
+                        {"modes", {"view_only"}}, {"extras", nlohmann::json::array()},
                         {"reason", reason.empty() ? nlohmann::json(nullptr)
                                                   : nlohmann::json(reason)},
                         {"displays", arr}};

@@ -33,9 +33,10 @@ function Invoke-OfflineAgent([string]$Mode, [int]$ExpectedExit, [string]$InputLi
 }
 
 $result = Invoke-OfflineAgent probe 0 | ConvertFrom-Json
-if ($result.type -ne 'probe_result' -or !$result.available -or $result.component_version -ne $expected -or
+if ($result.protocol -ne 2 -or @($result.modes).Count -ne 1 -or $result.modes[0] -ne 'view_only' -or
+    $null -eq $result.extras -or $result.extras.Count -ne 0 -or $result.topology_version -notmatch '^[0-9a-f]{64}$' -or $result.type -ne 'probe_result' -or !$result.available -or $result.component_version -ne $expected -or
     !$result.displays.Count -or ($result.displays | Where-Object { !$_.screen_id -or !$_.width -or !$_.height })) {
-    throw '探针元数据不完整'
+    throw '请更新协助组件，探针版本、能力或显示器元数据不一致'
 }
 Write-Host "探针版本 $expected，显示器数 $($result.displays.Count)"
 if (Invoke-OfflineAgent session 15) { throw '未发送命令时存在多余事件' }

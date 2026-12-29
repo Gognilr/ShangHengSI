@@ -22,12 +22,16 @@ def _load_json(name: str) -> dict:
 def test_manifest_pins_upstream_and_blocks_idle_activity(tmp_path: Path):
     manifest = _load_json("manifest.json")
     assert validator.validate_manifest(manifest) == []
-    assert manifest["build_status"] == "ready"
-
-    # 当前真实已编译二进制须通过 SHA-256 校验并报告可用
-    avail = validator.check_runtime_availability(manifest, ASSIST_DIR / "runtime")
-    assert avail["available"] is True
-    assert avail["code"] == "ok"
+    assert manifest["schema_version"] == 2
+    assert not manifest["enforced_capabilities"]["control_supported"]
+    raised = copy.deepcopy(manifest)
+    raised["enforced_capabilities"]["control_supported"] = True
+    assert validator.validate_manifest(raised)
+    assert "max_session_seconds" not in manifest["timing"]
+    legacy = {**manifest, "component_version": "0.1.0-si02b"}
+    assert validator.validate_manifest(legacy)
+    assert manifest["build_status"] == "pending_offline_build"
+    assert not validator.check_runtime_availability(manifest, ASSIST_DIR / "runtime")["available"]
 
     # 未构建清单必须明确报 component_unavailable，不能伪造可用
     pending_manifest = copy.deepcopy(manifest)
@@ -43,6 +47,10 @@ def test_manifest_pins_upstream_and_blocks_idle_activity(tmp_path: Path):
 def test_runtime_config_template_and_fail_closed_checks():
     cfg = _load_json("config.template.json")
     assert validator.validate_runtime_config(cfg) == []
+
+    shortened = copy.deepcopy(cfg)
+    shortened["signaling"]["connect_window_seconds"] = 19
+    assert validator.validate_runtime_config(shortened)
 
     # 1. 非空 ICE 服务器必须被拒
     bad_ice = copy.deepcopy(cfg)
@@ -96,7 +104,7 @@ def test_protocol_secret_boundary_and_start_session_validation():
     assert sec["allow_secrets_in_files"] is False
     assert sec["allow_secrets_in_logs"] is False
     assert sec["allow_secrets_in_webview"] is False
-    assert sec["invite_secret_channel"] == "stdin_json_only"
+    assert sec["invite_secret_channel"] == "private_stdio_and_device_heartbeat"
 
     allowed_cidrs = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
     valid_cmd = {
@@ -104,18 +112,24 @@ def test_protocol_secret_boundary_and_start_session_validation():
         "session_id": "11111111-1111-4111-8111-111111111111",
         "role": "target",
         "granted_mode": "view_only",
-        "screen_id": "DISPLAY1",
+        "screen_id": "Display0",
+        "protocol": 2,
+        "topology_version": "b" * 64,
         "signaling_wss_url": "wss://assist.internal.example/ws/signal",
         "trusted_ca_pem_path": "certs/enterprise-root-ca.pem",
         "allowed_cidrs": allowed_cidrs,
         "local_expected_ip": "192.168.10.21",
         "peer_expected_ip": "192.168.10.5",
         "connect_deadline_unix": 1800000020,
-        "max_deadline_unix": 1800001800,
         "status_bar_visible_confirmed": True,
-        "once_invite_context": {"invite_id": "once-test-001"},
+        "authorization_verified": True,
+        "extras": [],
     }
     assert validator.validate_start_session_command(valid_cmd, allowed_cidrs) == []
+
+    assert validator.validate_start_session_command({**valid_cmd, "granted_mode": "control"}, allowed_cidrs)
+    assert validator.validate_start_session_command({**valid_cmd, "protocol": 1}, allowed_cidrs)
+    assert validator.validate_start_session_command({**valid_cmd, "extras": ["files"]}, allowed_cidrs)
 
     # 员工端未确认状态条可见或对端为公网 IP 时必须拒绝
     bad_cmd = copy.deepcopy(valid_cmd)
