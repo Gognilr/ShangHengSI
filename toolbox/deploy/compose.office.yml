@@ -5,7 +5,7 @@
 # 隔离约束：
 # - 挂载独立 tmpfs 卷 toolbox_spool_office（256m, uid=10001, gid=10003, mode=2770）至 /spool/office，
 #   Office 容器仅以 10003:10003 访问自身分区，完全看不到 API 私有待取区、PDF 区与 OCR 区；
-# - 同时将过渡卷 toolbox_spool 缩减至 128m（留给未接入独立分区的 OCR），保持总临时区严格 = 1024m (1 GiB)；
+# - 接入四区独立分区后，总临时区严格 = 1024m（288m api + 352m pdf + 256m office + 128m ocr）；
 # - network_mode: none、只读根、非 root（10003:10003）、cap_drop ALL；
 # - 可独立停用或恢复，不影响普通 PDF、PDF+图片混合与本机 CAD / 发票工具。
 services:
@@ -58,10 +58,3 @@ volumes:
       type: tmpfs
       device: tmpfs
       o: size=256m,uid=10001,gid=10003,mode=2770
-  # 叠加 Office 独立分区后，过渡卷由 384m 缩至 128m（留给 03-R1 OCR），保证总计 288+352+256+128 = 1024m
-  toolbox_spool:
-    driver: local
-    driver_opts:
-      type: tmpfs
-      device: tmpfs
-      o: size=128m,uid=10001,gid=10001,mode=2770

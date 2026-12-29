@@ -89,26 +89,40 @@ class CleanupManager:
         return [r for r in self._zone_roots() if api_root is None or r != api_root]
 
     def ensure_dirs(self) -> None:
-        self.spool_dir.mkdir(parents=True, exist_ok=True)
-        for name, root in self._explicit_zones.items():
-            root.mkdir(parents=True, exist_ok=True)
-            subs = ("ready", "work") if name == "api" else SUBDIRS
-            for sub in subs:
-                p = root / sub
-                p.mkdir(exist_ok=True)
-                try:
-                    mode = 0o0700 if name == "api" else 0o2770
-                    if stat.S_IMODE(p.stat().st_mode) != mode:
-                        p.chmod(mode)
-                except OSError:
-                    pass
         if not self._explicit_zones:
+            self.spool_dir.mkdir(parents=True, exist_ok=True)
             for sub in SUBDIRS:
                 p = self.spool_dir / sub
                 p.mkdir(exist_ok=True)
                 try:
                     if stat.S_IMODE(p.stat().st_mode) != 0o2770:
                         p.chmod(0o2770)
+                except OSError:
+                    pass
+            return
+
+        for name, root in self._explicit_zones.items():
+            if not root.exists():
+                try:
+                    root.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    # 只读根文件系统下未挂载的可选引擎分片（例如单独启 PDF 时未叠加 office/ocr 卷）直接跳过
+                    if name in ("office", "ocr"):
+                        continue
+                    raise
+            subs = ("ready", "work") if name == "api" else SUBDIRS
+            for sub in subs:
+                p = root / sub
+                try:
+                    p.mkdir(exist_ok=True)
+                except OSError:
+                    if name in ("office", "ocr"):
+                        break
+                    raise
+                try:
+                    mode = 0o0700 if name == "api" else 0o2770
+                    if stat.S_IMODE(p.stat().st_mode) != mode:
+                        p.chmod(mode)
                 except OSError:
                     pass
 

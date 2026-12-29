@@ -343,7 +343,7 @@ class RecognitionUnitAndScenarioTests(unittest.TestCase):
             self.assertIn("0012", out_txt)
             self.assertFalse((zone / "work" / job_id).exists())
 
-            # 取消标记存在时不发布结果
+            # 取消标记存在时不发布 result.json，原子写出 ready/{job_id}.cancelled，且不自行删除 in/{job_id}.cancel
             job_id2 = "b" * 32
             in_dir2 = zone / "in" / job_id2
             in_dir2.mkdir(parents=True)
@@ -355,6 +355,139 @@ class RecognitionUnitAndScenarioTests(unittest.TestCase):
             (zone / "in" / f"{job_id2}.cancel").write_text("cancel", encoding="utf-8")
             worker.process_job_dir(zone, in_dir2)
             self.assertFalse((zone / "ready" / job_id2).exists())
+            self.assertTrue((zone / "ready" / f"{job_id2}.cancelled").is_file())
+            self.assertTrue((zone / "in" / f"{job_id2}.cancel").is_file())
+            self.assertFalse((zone / "work" / job_id2).exists())
+
+            # 预算 remaining_seconds=1 与 max_temp_bytes 严格遵守，不得重置为 5s
+            job_id3 = "c" * 32
+            in_dir3 = zone / "in" / job_id3
+            in_dir3.mkdir(parents=True)
+            (in_dir3 / "input_00.png").write_bytes(buf.getvalue())
+            (in_dir3 / "job.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "job_id": job_id3,
+                        "operation": "ocr_text",
+                        "params": {},
+                        "files": [{"index": 0, "filename": "input_00.png", "bytes": len(buf.getvalue())}],
+                        "budget": {
+                            "remaining_seconds": 1,
+                            "max_output_bytes": 10 * 1024 * 1024,
+                            "max_temp_bytes": 100,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            worker.process_job_dir(zone, in_dir3)
+            meta3 = json.loads((zone / "ready" / job_id3 / "result.json").read_text(encoding="utf-8"))
+            self.assertFalse(meta3["ok"])
+            self.assertEqual(meta3["error_code"], "spool_full")
+
+    def test_short_native_text_pages_preserved_and_blank_vs_mixed_warnings(self) -> None:
+        """TB2-03-R1 (03-A/B/C): 三页原生短文本逐页完整保留、不误报空页，覆盖开关 OCR、混排去重与真正空白页。"""
+        from reportlab.lib.utils import ImageReader
+        from reportlab.pdfgen import canvas
+
+        # 构造与 short.pdf 相同的三页原生短文本虚构样本（每页 18 字符 < 主站 20 字扫描阈值）
+        short_buf = io.BytesIO()
+        c = canvas.Canvas(short_buf, pagesize=(595.28, 841.89), invariant=1)
+        expected_lines = ["TB2 review sheet 1", "TB2 review sheet 2", "TB2 review sheet 3"]
+        for line in expected_lines:
+            c.setFont("Helvetica", 12)
+            c.drawString(72, 750, line)
+            c.showPage()
+        c.save()
+        short_pdf = short_buf.getvalue()
+
+        # 1. ocr_text：三页齐全、顺序正确、每行恰好一次、无 empty_pages / scanned_pages_skipped 误报
+        out_txt = pipeline.execute_operation("ocr_text", [(".pdf", short_pdf)], {"layout_mode": "paragraph"})
+        txt_str = out_txt.content.decode("utf-8")
+        self.assertEqual(out_txt.page_count, 3)
+        for line in expected_lines:
+            self.assertEqual(txt_str.count(line), 1)
+        self.assertNotIn("本页未识别到文字", txt_str)
+        self.assertEqual(out_txt.warnings, [])
+
+        # 2. text_batch（两份 short.pdf，分别开 OCR 与关 OCR）：两份输出 001.txt / 002.txt 均三页齐全、零误报
+        for enable_ocr in (True, False):
+            batch_out = pipeline.execute_operation(
+                "text_batch",
+                [(".pdf", short_pdf), (".pdf", short_pdf)],
+                {"enable_ocr": enable_ocr},
+            )
+            self.assertEqual(batch_out.item_count, 2)
+            self.assertEqual(batch_out.page_count, 6)
+            self.assertEqual(batch_out.warnings, [])
+            with zipfile.ZipFile(io.BytesIO(batch_out.content), "r") as zf:
+                self.assertEqual(sorted(zf.namelist()), ["001.txt", "002.txt"])
+                for name in ("001.txt", "002.txt"):
+                    body = zf.read(name).decode("utf-8")
+                    for line in expected_lines:
+                        self.assertEqual(body.count(line), 1)
+                    self.assertNotIn("本页未识别到文字", body)
+
+        # 3. searchable_pdf：全页均为原生短文本时返回 already_searchable，不重复叠字
+        spdf_out = pipeline.execute_operation("searchable_pdf", [(".pdf", short_pdf)], {})
+        self.assertTrue(any(w.get("code") == "already_searchable" for w in spdf_out.warnings))
+        with pdfplumber.open(io.BytesIO(spdf_out.content)) as p:
+            for idx, line in enumerate(expected_lines):
+                self.assertEqual((p.pages[idx].extract_text() or "").strip(), line)
+
+        # 4. to_docx / to_xlsx 共用路径：to_docx 保留三页短文本；无表格时 to_xlsx 明确报 no_tables_found
+        docx_out = pipeline.execute_operation("to_docx", [(".pdf", short_pdf)], {})
+        doc_obj = Document(io.BytesIO(docx_out.content))
+        joined_docx = "\n".join(pg.text for pg in doc_obj.paragraphs)
+        for line in expected_lines:
+            self.assertEqual(joined_docx.count(line), 1)
+        with self.assertRaises(pipeline.RecognitionInputError) as ctx:
+            pipeline.execute_operation("to_xlsx", [(".pdf", short_pdf)], {})
+        self.assertEqual(ctx.exception.code, "no_tables_found")
+
+        # 5. 短原生文本 + 扫描图像混排页 + 真正空白页：
+        #    P1=短原生标题 + 清晰扫描图（开 OCR 补图不重字，关 OCR 保留原生标题并提示跳过图片）；
+        #    P2=真正空白页（无字无图，准确报告 empty_pages=[2]）
+        scan_patch = _render_scanned_image(["补识别编号：MIX-0099"], size=(800, 260))
+        patch_buf = io.BytesIO()
+        scan_patch.save(patch_buf, format="PNG")
+        patch_buf.seek(0)
+        mix_buf = io.BytesIO()
+        c2 = canvas.Canvas(mix_buf, pagesize=(595.28, 841.89), invariant=1)
+        c2.setFont("Helvetica", 12)
+        c2.drawString(72, 760, "Short Native Header")
+        c2.drawImage(ImageReader(patch_buf), 72, 320, width=420, height=136)
+        c2.showPage()
+        # P2: 真正空白页
+        c2.showPage()
+        c2.save()
+        mix_pdf = mix_buf.getvalue()
+
+        mix_on = pipeline.execute_operation("ocr_text", [(".pdf", mix_pdf)], {"layout_mode": "paragraph"})
+        mix_on_txt = mix_on.content.decode("utf-8")
+        self.assertEqual(mix_on_txt.count("Short Native Header"), 1)
+        self.assertIn("MIX-0099", mix_on_txt)
+        empty_warns = [w for w in mix_on.warnings if w.get("code") == "empty_pages"]
+        self.assertEqual(len(empty_warns), 1)
+        self.assertEqual(empty_warns[0]["pages"], [2])
+
+        # 关 OCR 批量提取：P1 仍保留原生短标题 "Short Native Header"，并提示 P1 含图片已跳过；P2 报空页
+        mix_off = pipeline.execute_operation(
+            "text_batch",
+            [(".pdf", mix_pdf), (".pdf", mix_pdf)],
+            {"enable_ocr": False},
+        )
+        with zipfile.ZipFile(io.BytesIO(mix_off.content), "r") as zf:
+            first_txt = zf.read("001.txt").decode("utf-8")
+            self.assertEqual(first_txt.count("Short Native Header"), 1)
+            self.assertNotIn("MIX-0099", first_txt)
+        self.assertTrue(
+            any(w.get("code") == "scanned_pages_skipped" and w.get("file_index") == 0 and w.get("pages") == [1] for w in mix_off.warnings)
+        )
+        self.assertTrue(
+            any(w.get("code") == "empty_pages" and w.get("file_index") == 0 and w.get("pages") == [2] for w in mix_off.warnings)
+        )
 
 
 if __name__ == "__main__":

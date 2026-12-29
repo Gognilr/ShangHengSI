@@ -247,85 +247,115 @@ def recognize_pdf_bytes(
             for page_no, raw_page in enumerate(pdf.pages, start=1):
                 _check_abort(check_cancel, deadline_mono)
                 page = p.pdf._dedupe(raw_page)
-                is_scanned = p.pdf._is_scanned(page)
+                is_short_or_no_text = p.pdf._is_scanned(page)
 
                 rec_page = RecognizedPage(page_no=page_no, source_kind="text")
                 existing_boxes: list[list[float]] = []
                 items: list[tuple[tuple[int, float], str, Any]] = []
                 tbl_idx = 0
 
-                # 1. 原生文字层提取（非纯扫描页）
-                if not is_scanned:
-                    native_tables = p.pdf.extract_page_tables(page)
-                    table_boxes = [t.bbox for t in native_tables]
-                    col_lines = p.pdf._column_lines_for_text_page(page, table_boxes)
-                    split = p.ocr.split_two_columns(
-                        col_lines,
-                        float(page.width),
-                        float(page.height),
-                        get_bbox=lambda d: [d["x0"], d["top"], d["x1"], d["bottom"]],
-                        get_text=lambda d: d["text"],
-                    )
-                    if split is not None:
-                        top_lns, left_lns, right_lns, bot_lns, split_x = split
-                        body_lns = left_lns + right_lns
-                        body_top = min(ln["top"] for ln in body_lns)
-                        body_bot = max(ln["bottom"] for ln in body_lns)
-                        for t in native_tables:
-                            sec = p.pdf._section_of_box(t.bbox, body_top, body_bot, split_x)
-                            items.append(((sec, float(t.bbox[1])), "pdf_table", t))
-                            existing_boxes.append(list(t.bbox))
-                        for sec, group in ((0, top_lns), (1, left_lns), (2, right_lns), (3, bot_lns)):
-                            for ln in sorted(group, key=lambda d: (d["top"], d["x0"])):
-                                txt = ln["text"].strip()
-                                if txt and not p.model.is_app_watermark(txt):
-                                    rec_page.line_texts.append(txt)
-                            for text, bbox in p.pdf._merge_blocks(group):
-                                if not p.model.is_app_watermark(text):
-                                    items.append(((sec, bbox[1]), "text_block", (text, bbox)))
-                                    existing_boxes.append(bbox)
-                    else:
-                        for t in native_tables:
-                            items.append(((0, float(t.bbox[1])), "pdf_table", t))
-                            existing_boxes.append(list(t.bbox))
-                        raw_lines = [
-                            ln
-                            for ln in page.extract_text_lines()
-                            if ln["text"].strip() and not any(p.pdf._in_bbox(ln, b) for b in table_boxes)
-                        ]
-                        for ln in sorted(raw_lines, key=lambda d: (d["top"], d["x0"])):
+                # 1. 原生文字层优先：无论本页字数是否达到主站扫描判定阈值，均先提取可读原生文字与原生表格，
+                # 绝不因短文本（如 <20 字）直接丢弃原生文字层。
+                native_tables = p.pdf.extract_page_tables(page)
+                table_boxes = [t.bbox for t in native_tables]
+                col_lines = p.pdf._column_lines_for_text_page(page, table_boxes)
+                split = p.ocr.split_two_columns(
+                    col_lines,
+                    float(page.width),
+                    float(page.height),
+                    get_bbox=lambda d: [d["x0"], d["top"], d["x1"], d["bottom"]],
+                    get_text=lambda d: d["text"],
+                )
+                if split is not None:
+                    top_lns, left_lns, right_lns, bot_lns, split_x = split
+                    body_lns = left_lns + right_lns
+                    body_top = min(ln["top"] for ln in body_lns)
+                    body_bot = max(ln["bottom"] for ln in body_lns)
+                    for t in native_tables:
+                        sec = p.pdf._section_of_box(t.bbox, body_top, body_bot, split_x)
+                        items.append(((sec, float(t.bbox[1])), "pdf_table", t))
+                        existing_boxes.append(list(t.bbox))
+                    for sec, group in ((0, top_lns), (1, left_lns), (2, right_lns), (3, bot_lns)):
+                        for ln in sorted(group, key=lambda d: (d["top"], d["x0"])):
                             txt = ln["text"].strip()
                             if txt and not p.model.is_app_watermark(txt):
                                 rec_page.line_texts.append(txt)
-                        for text, bbox in p.pdf._merge_blocks(raw_lines):
+                        for text, bbox in p.pdf._merge_blocks(group):
                             if not p.model.is_app_watermark(text):
-                                items.append(((0, bbox[1]), "text_block", (text, bbox)))
+                                items.append(((sec, bbox[1]), "text_block", (text, bbox)))
                                 existing_boxes.append(bbox)
-                    # 把原生表格里的非空行也纳入按行输出
+                else:
                     for t in native_tables:
-                        rows_map: dict[int, list[Any]] = {}
-                        for c in t.cells:
-                            if c.text.strip():
-                                rows_map.setdefault(c.row, []).append(c)
-                        for r in sorted(rows_map):
-                            rec_page.line_texts.append(
-                                "\t".join(c.text.strip() for c in sorted(rows_map[r], key=lambda x: x.col))
-                            )
+                        items.append(((0, float(t.bbox[1])), "pdf_table", t))
+                        existing_boxes.append(list(t.bbox))
+                    raw_lines = [
+                        ln
+                        for ln in page.extract_text_lines()
+                        if ln["text"].strip() and not any(p.pdf._in_bbox(ln, b) for b in table_boxes)
+                    ]
+                    for ln in sorted(raw_lines, key=lambda d: (d["top"], d["x0"])):
+                        txt = ln["text"].strip()
+                        if txt and not p.model.is_app_watermark(txt):
+                            rec_page.line_texts.append(txt)
+                    for text, bbox in p.pdf._merge_blocks(raw_lines):
+                        if not p.model.is_app_watermark(text):
+                            items.append(((0, bbox[1]), "text_block", (text, bbox)))
+                            existing_boxes.append(bbox)
+                # 把原生表格里的非空行也纳入按行输出
+                for t in native_tables:
+                    rows_map: dict[int, list[Any]] = {}
+                    for c in t.cells:
+                        if c.text.strip():
+                            rows_map.setdefault(c.row, []).append(c)
+                    for r in sorted(rows_map):
+                        rec_page.line_texts.append(
+                            "\t".join(c.text.strip() for c in sorted(rows_map[r], key=lambda x: x.col))
+                        )
 
-                # 2. 判断是否需要 OCR（纯扫描页 / 混排页 / 含独立大图区域）
-                is_mixed = False if is_scanned else p.pdf._is_mixed(page)
-                regions = None if (is_scanned or is_mixed) else (p.pdf._image_regions(page) or None)
-                need_ocr = is_scanned or is_mixed or bool(regions)
+                has_native_text = bool(items or rec_page.line_texts)
+                # 检查页面是否包含有效面积的图像对象（过滤零宽/零高退化图元）
+                has_images = any(
+                    max(0.0, float(im["x0"])) < min(float(page.width), float(im["x1"]))
+                    and max(0.0, float(im["top"])) < min(float(page.height), float(im["bottom"]))
+                    for im in page.images
+                )
 
-                if need_ocr and not enable_ocr:
-                    if is_scanned:
+                # 2. 判断是否需要补识别：
+                # - 有原生文字且无图（哪怕短文本）：纯文本页，无需 OCR，绝不报空页或跳过；
+                # - 无原生文字且无图：真正空白页，标 empty_pages，无需白跑 OCR；
+                # - 无原生文字且有图：纯扫描页，按 enable_ocr 决定 OCR 或跳过；
+                # - 有原生文字且有图：短文本页或混排页按独立大图区域 / 混排规则补识别，并用 existing_boxes 去重，
+                #   关 OCR 时仍完整保留已提取的原生文字层，仅提示跳过了图片区域。
+                is_pure_scanned = (not has_native_text) and has_images
+                is_blank_no_image = (not has_native_text) and (not has_images)
+                is_mixed = False
+                regions = None
+                if has_native_text and has_images:
+                    if is_short_or_no_text:
+                        is_mixed = p.pdf._is_mixed(page)
+                        if not is_mixed:
+                            regions = p.pdf._image_regions(page) or None
+                            # 若短原生文本页含非整页大图但不足独立大图阈值，仍走整页去重补识别
+                            if regions is None:
+                                is_mixed = True
+                    else:
+                        is_mixed = p.pdf._is_mixed(page)
+                        if not is_mixed:
+                            regions = p.pdf._image_regions(page) or None
+                need_ocr = is_pure_scanned or is_mixed or bool(regions)
+
+                if is_blank_no_image:
+                    rec_page.empty = True
+                    empty_pages.append(page_no)
+                elif need_ocr and not enable_ocr:
+                    if is_pure_scanned:
                         rec_page.source_kind = "skipped"
                         skipped_pages.append(page_no)
                     else:
-                        # 混排页在未开启 OCR 时保留原有文字层，标出跳过的图片页
+                        # 含原生文字的混排/短文本带图页：关闭 OCR 时保留原生文字层，仅提示跳过的图片区域
                         skipped_pages.append(page_no)
                 elif need_ocr:
-                    rec_page.source_kind = "scanned" if is_scanned else "mixed"
+                    rec_page.source_kind = "scanned" if is_pure_scanned else "mixed"
                     ocr_page_count += 1
                     if pdfium_doc is None:
                         pdfium_doc = pdfium.PdfDocument(data)
@@ -404,7 +434,7 @@ def recognize_pdf_bytes(
                                     ocr_confs.append(conf)
 
                         if not ocr_confs:
-                            if not regions:
+                            if not has_native_text and not regions:
                                 rec_page.empty = True
                                 empty_pages.append(page_no)
                         elif any(c < p.model.LOW_OCR_CONF for c in ocr_confs):

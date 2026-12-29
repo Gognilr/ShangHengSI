@@ -1,9 +1,12 @@
-"""商衡 SI 匿名工具箱专用识别与文档输出服务（TB2-03）。
+"""商衡 SI 匿名工具箱专用识别与文档输出服务（TB2-03-R1）。
 
-在断网（network_mode: none）、只读根、非 root（uid=10004, gid=10001）的独立容器中运行：
-- 仅消费共享内存盘子区 /spool/ocr/{in,work,ready} 的 Manifest v2 任务；
+在断网（network_mode: none）、只读根、非 root（uid=10004, gid=10004）的独立容器中运行：
+- 仅挂载并消费独立内存盘分区 /spool/ocr/{in,work,ready} 的 Manifest v2 任务；
 - 心跳文件 /spool/ocr/ocr-worker.alive（支持 --check 健康检查与 --smoke 离线自检）；
 - 启动时核对 deploy/models.yaml 登记的 RapidOCR 模型 SHA-256，断网运行；
+- 严格遵守 Manifest v2 budget（remaining_seconds / max_output_bytes / max_temp_bytes），不重置预算；
+- 检测到 in/{job_id}.cancel 立即停止处理、清理 work/{job_id} 并原子写出 ready/{job_id}.cancelled，
+  绝不写入 result.json，亦不自行删除 in/{job_id}.cancel（由 API 确认清理后统一删除）；
 - 仅接受白名单操作码：ocr_text / searchable_pdf / to_docx / to_xlsx / text_batch；
 - 日志仅记录任务短 ID、操作码、页数、耗时与状态码，绝不记录文件名、正文或识别结果。
 """
@@ -114,6 +117,34 @@ def _is_cancelled(zone: Path, job_id: str) -> bool:
     return (zone / "in" / f"{job_id}.cancel").exists()
 
 
+def _dir_bytes(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    for root, _dirs, files in os.walk(path):
+        for fn in files:
+            try:
+                total += (Path(root) / fn).stat(follow_symlinks=False).st_size
+            except OSError:
+                pass
+    return total
+
+
+def _publish_cancelled(zone: Path, job_id: str) -> None:
+    """原子写出 ready/{job_id}.cancelled 停止确认标记，不写 result.json，不删 in/{job_id}.cancel。"""
+    ready_dir = zone / "ready"
+    ready_dir.mkdir(parents=True, exist_ok=True)
+    tmp_ack = ready_dir / f"{job_id}.cancelled.tmp"
+    final_ack = ready_dir / f"{job_id}.cancelled"
+    _remove(tmp_ack)
+    tmp_ack.write_text("cancelled", encoding="utf-8")
+    try:
+        os.chmod(tmp_ack, 0o660)
+    except OSError:
+        pass
+    tmp_ack.rename(final_ack)
+
+
 def _publish_result(
     zone: Path,
     job_id: str,
@@ -182,8 +213,10 @@ def process_job_dir(zone: Path, job_dir: Path) -> None:
 
     started = time.monotonic()
     op = "unknown"
+    cancelled_ack = False
     try:
         if _is_cancelled(zone, job_id):
+            cancelled_ack = True
             log(f"job={job_id[:8]} cancelled_before_start")
             return
 
@@ -200,9 +233,20 @@ def process_job_dir(zone: Path, job_dir: Path) -> None:
             return
 
         budget = manifest.get("budget") or {}
-        rem_sec = max(5, min(int(budget.get("remaining_seconds", DEFAULT_TIMEOUT_SECONDS)), DEFAULT_TIMEOUT_SECONDS))
-        max_out = int(budget.get("max_output_bytes", DEFAULT_MAX_OUTPUT_BYTES))
+        raw_rem = budget.get("remaining_seconds", DEFAULT_TIMEOUT_SECONDS)
+        rem_sec = max(1, min(int(raw_rem), DEFAULT_TIMEOUT_SECONDS))
+        max_out = max(1, int(budget.get("max_output_bytes", DEFAULT_MAX_OUTPUT_BYTES)))
+        raw_max_temp = budget.get("max_temp_bytes")
+        max_temp = max(1, int(raw_max_temp)) if raw_max_temp is not None else None
         deadline_mono = time.monotonic() + rem_sec
+
+        if max_temp is not None and _dir_bytes(work_dir) > max_temp:
+            _publish_result(
+                zone,
+                job_id,
+                _fail_payload("spool_full", "临时处理空间预算不足，已停止并清理。"),
+            )
+            return
 
         manifest_files = manifest.get("files") or []
         if not isinstance(manifest_files, list) or not manifest_files:
@@ -236,6 +280,7 @@ def process_job_dir(zone: Path, job_dir: Path) -> None:
         )
 
         if _is_cancelled(zone, job_id):
+            cancelled_ack = True
             log(f"job={job_id[:8]} op={op} cancelled_after_exec")
             return
 
@@ -244,6 +289,14 @@ def process_job_dir(zone: Path, job_dir: Path) -> None:
                 zone,
                 job_id,
                 _fail_payload("output_size_exceeded", "输出文件超过大小上限，已放弃并清理。"),
+            )
+            return
+
+        if max_temp is not None and (_dir_bytes(work_dir) + len(out.content)) > max_temp:
+            _publish_result(
+                zone,
+                job_id,
+                _fail_payload("spool_full", "临时处理空间预算不足，已停止并清理。"),
             )
             return
 
@@ -263,27 +316,42 @@ def process_job_dir(zone: Path, job_dir: Path) -> None:
         log(f"job={job_id[:8]} op={op} ok pages={out.page_count} bytes={len(out.content)} ms={elapsed_ms}")
 
     except RecognitionCancelledError:
+        cancelled_ack = True
         log(f"job={job_id[:8]} op={op} cancelled")
     except RecognitionTimeoutError:
-        _publish_result(zone, job_id, _fail_payload("process_timeout", "识别处理超时，请减少页数后重试。"))
-        log(f"job={job_id[:8]} op={op} timeout")
+        if _is_cancelled(zone, job_id):
+            cancelled_ack = True
+            log(f"job={job_id[:8]} op={op} cancelled_on_timeout")
+        else:
+            _publish_result(zone, job_id, _fail_payload("process_timeout", "识别处理超时，请减少页数后重试。"))
+            log(f"job={job_id[:8]} op={op} timeout")
     except RecognitionInputError as exc:
-        _publish_result(
-            zone,
-            job_id,
-            _fail_payload(exc.code, exc.message, file_index=exc.file_index, page_number=exc.page_number),
-        )
-        log(f"job={job_id[:8]} op={op} input_err={exc.code}")
+        if _is_cancelled(zone, job_id):
+            cancelled_ack = True
+            log(f"job={job_id[:8]} op={op} cancelled_on_input_err")
+        else:
+            _publish_result(
+                zone,
+                job_id,
+                _fail_payload(exc.code, exc.message, file_index=exc.file_index, page_number=exc.page_number),
+            )
+            log(f"job={job_id[:8]} op={op} input_err={exc.code}")
     except Exception as exc:  # noqa: BLE001 —— 不把底层异常原文透传给调用方或日志
-        _publish_result(
-            zone,
-            job_id,
-            _fail_payload("ocr_processing_failed", "识别处理失败，请检查文件后重试。"),
-        )
-        log(f"job={job_id[:8]} op={op} err={type(exc).__name__}")
+        if _is_cancelled(zone, job_id):
+            cancelled_ack = True
+            log(f"job={job_id[:8]} op={op} cancelled_on_err")
+        else:
+            _publish_result(
+                zone,
+                job_id,
+                _fail_payload("ocr_processing_failed", "识别处理失败，请检查文件后重试。"),
+            )
+            log(f"job={job_id[:8]} op={op} err={type(exc).__name__}")
     finally:
         _remove(work_dir)
-        _remove(zone / "in" / f"{job_id}.cancel")
+        # 严禁自行删除 in/{job_id}.cancel；若因取消停止，先清理 work 再原子写 ready/{job_id}.cancelled
+        if cancelled_ack:
+            _publish_cancelled(zone, job_id)
 
 
 def _sweep_stale(zone: Path) -> None:
@@ -328,6 +396,7 @@ def main(argv: list[str] | None = None) -> int:
     if "--smoke" in args:
         return run_smoke()
 
+    os.umask(0o007)
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 

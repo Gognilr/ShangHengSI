@@ -71,7 +71,6 @@ services:
       TMPDIR: /spool/api/work
       TZ: Asia/Shanghai
     volumes:
-      - toolbox_spool:/spool
       - toolbox_spool_api:/spool/api
       - toolbox_spool_pdf:/spool/pdf
     tmpfs:
@@ -129,9 +128,10 @@ networks:
 
 volumes:
   # 匿名临时区合计严格控制在 1 GiB（1024 MiB）内，按角色物理分区，不落盘、不进备份：
-  # - toolbox_spool_api: 288m，仅 API 私有（两份待取槽 2*128m + 32m 缓冲，mode=0700）
-  # - toolbox_spool_pdf: 352m，仅 API(gid 10002) 与 PDF 容器(10002:10002) 共享
-  # - toolbox_spool:     384m，过渡期留给未完成分区接入的 Office/OCR 分片（02-R1/03-R1 接入后拆分为 256m+128m）
+  # - toolbox_spool_api:    288m，仅 API 私有（两份待取槽 2*128m + 32m 缓冲，mode=0700）
+  # - toolbox_spool_pdf:    352m，仅 API(gid 10002) 与 PDF 容器(10002:10002) 共享
+  # - toolbox_spool_office: 256m，见 compose.office.yml（仅 API gid 10003 与 Office 10003:10003 共享）
+  # - toolbox_spool_ocr:    128m，见 compose.ocr.yml（仅 API gid 10004 与 OCR 10004:10004 共享）
   toolbox_spool_api:
     driver: local
     driver_opts:
@@ -144,9 +144,3 @@ volumes:
       type: tmpfs
       device: tmpfs
       o: size=352m,uid=10001,gid=10002,mode=2770
-  toolbox_spool:
-    driver: local
-    driver_opts:
-      type: tmpfs
-      device: tmpfs
-      o: size=384m,uid=10001,gid=10001,mode=2770

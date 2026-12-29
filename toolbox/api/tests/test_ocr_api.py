@@ -231,3 +231,79 @@ def test_ocr_operations_preflight_signed_and_single_download_cleanup(tmp_path: P
         )
         assert up4.status_code == 413
         assert up4.json()["error"]["code"] == "page_limit_exceeded"
+
+
+def test_ocr_processing_cancel_waits_for_worker_ack_and_recovers_slot(tmp_path: Path) -> None:
+    """TB2-03-R1 (03-D): OCR 处理中取消返回 202 cancelling，待 worker 写 ready/{id}.cancelled 后转 cancelled 并释放槽位。"""
+    from toolbox.api.spool_client import SpoolEngineClient
+
+    ocr_zone = tmp_path / "ocr"
+    api_zone = tmp_path / "api"
+    pdf_zone = tmp_path / "pdf"
+    ocr_ex = SpoolEngineClient(
+        spool_dir=tmp_path,
+        engine_name="ocr",
+        zone_dir=ocr_zone,
+        alive_filename="ocr-worker.alive",
+        installed=True,
+    )
+    pdf_ex = FakeEngine(tmp_path, installed=True, healthy=True)
+    off_ex = FakeEngine(tmp_path, installed=True, healthy=True)
+
+    for sub in ("in", "work", "ready"):
+        (ocr_zone / sub).mkdir(parents=True, exist_ok=True)
+    (ocr_zone / "ocr-worker.alive").touch()
+
+    app = create_app(
+        spool_dir=tmp_path,
+        executors={"pdf": pdf_ex, "office": off_ex, "ocr": ocr_ex},
+        cookie_secure=False,
+        enable_background_ticker=False,
+    )
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/toolbox/v1/jobs",
+            json={"operation": "ocr_text", "file_count": 1, "total_bytes_estimate": 1024},
+        )
+        assert r.status_code == 201
+        jid = r.json()["job_id"]
+        headers = {"X-Toolbox-Job-Token": r.json()["job_token"]}
+
+        up = client.post(
+            f"/api/toolbox/v1/jobs/{jid}/input",
+            headers=headers,
+            files=[("files", ("00.png", _make_png_bytes(), "image/png"))],
+            data={"params": "{}"},
+        )
+        assert up.status_code == 200
+        # 模拟 OCR worker 已接单并移入 work/{jid}
+        (ocr_zone / "in" / jid).rename(ocr_zone / "work" / jid)
+
+        # 取消：worker 尚未停，必须返回 202 cancelling，且保留 in/{jid}.cancel
+        d1 = client.delete(f"/api/toolbox/v1/jobs/{jid}", headers=headers)
+        assert d1.status_code == 202
+        assert d1.json()["status"] == "cancelling"
+        assert d1.json()["cleanup_confirmed"] is False
+        assert (ocr_zone / "in" / f"{jid}.cancel").is_file()
+
+        # 模拟 OCR worker 停止、清理 work/{jid} 并原子写 ready/{jid}.cancelled
+        import shutil
+
+        shutil.rmtree(ocr_zone / "work" / jid)
+        (ocr_zone / "ready" / f"{jid}.cancelled").write_text("cancelled", encoding="utf-8")
+
+        st = client.get(f"/api/toolbox/v1/jobs/{jid}", headers=headers)
+        assert st.status_code == 200
+        assert st.json()["status"] == "cancelled"
+        assert st.json()["cleanup_confirmed"] is True
+        assert not (ocr_zone / "in" / f"{jid}.cancel").exists()
+        assert not (ocr_zone / "ready" / f"{jid}.cancelled").exists()
+        assert not (api_zone / "ready" / jid).exists()
+        assert not (pdf_zone / "work" / jid).exists()
+
+        # 槽位已释放，可立即重新申请
+        r2 = client.post(
+            "/api/toolbox/v1/jobs",
+            json={"operation": "ocr_text", "file_count": 1, "total_bytes_estimate": 1024},
+        )
+        assert r2.status_code == 201
