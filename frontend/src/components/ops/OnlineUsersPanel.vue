@@ -40,7 +40,7 @@ const selected = ref<UserRow | null>(null)
 const kickingId = ref('')
 
 // 管理员端远程协助运行态
-const { desktopAssist, session, sessionError, ending, busy, showSession, endSession, dismissResult } =
+const { desktopAssist, sessions, busy, showSession, endSession, dismissResult } =
   useAdminAssist(loadAssistDevices)
 const choosing = ref(false)
 const invalidReason = ref('')
@@ -257,7 +257,7 @@ async function submitInvite() {
 }
 
 async function reinvite(ended: AssistSession) {
-  dismissResult()
+  dismissResult(ended.id)
   await load()
   if (error.value || assistError.value || assistListForbidden.value) return
   const row = visible.value.find(r => r.user.id === ended.target_user_id)
@@ -333,9 +333,11 @@ onBeforeUnmount(() => {
         description="仅系统管理员可在商衡 Windows 桌面客户端发起远程协助。" />
       <SiNotice v-else-if="!assistListForbidden && desktopAssist && !localAssistReady" type="warning"
         title="本机远程协助组件尚未就绪" :description="desktopAssist.unavailableReason || '仍可查询登录终端。'" />
-      <SiNotice v-if="sessionError && !session" type="warning" :title="sessionError" />
-      <AdminAssistSession v-if="session" :key="session.id" :session="session" :ending="ending" :error="sessionError"
-        @end="endSession" @dismiss="dismissResult" @reinvite="reinvite" />
+      <template v-for="[id, item] in sessions" :key="id">
+        <AdminAssistSession v-if="item.session" :session="item.session" :ending="item.ending" :error="item.error"
+          @end="endSession(id)" @dismiss="dismissResult(id)" @reinvite="reinvite" />
+        <SiNotice v-else-if="item.error" type="warning" :title="item.error" />
+      </template>
     </div>
     <div v-if="loading && !items.length" class="si-wait" role="status">正在读取在线人员…</div>
     <EmptyState v-else-if="!error && !visible.length" title="当前筛选下暂无人员" description="可切换筛选条件或点击右上角刷新查看最新在线状态。" />
@@ -371,7 +373,7 @@ onBeforeUnmount(() => {
     </div>
     <footer v-if="!assistListForbidden && isDesktopClient"><ShieldCheck :size="15" />发起邀请后，需要对方在电脑上确认。</footer>
 
-    <el-drawer v-if="!session || !choosing" v-model="drawerOpen" :title="choosing ? '发起远程协助' : '在线终端'"
+    <el-drawer v-if="drawerOpen || !choosing" v-model="drawerOpen" :title="choosing ? '发起远程协助' : '在线终端'"
       :modal-class="choosing ? 'assist-shade' : ''"
       class="online-drawer" size="min(450px, 96vw)" append-to-body
       :close-on-click-modal="!inviteSubmitting" :close-on-press-escape="!inviteSubmitting" :show-close="!inviteSubmitting">

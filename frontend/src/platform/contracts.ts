@@ -196,8 +196,7 @@ export interface DesktopAssistStatus {
   componentReady: boolean
   componentVersion?: string | null
   unavailableReason?: string | null
-  activeSession?: AssistActiveSessionSummary | null
-  lastEndedReason?: string | null
+  activeSessions?: AssistActiveSessionSummary[]
 }
 
 export interface AssistConfirmInviteResult {

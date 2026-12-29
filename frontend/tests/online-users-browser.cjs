@@ -35,7 +35,7 @@ users[5].active_clients.push({ session_id: 'login-web', kind: 'web', ip: '192.0.
 
 async function setup(browser, desktop = true, dark = false) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' })
-  const state = { page, devices, status: 200, posts: [], ends: [], errors: [], directoryReads: 0 }
+  const state = { sessions: new Map(), page, devices, status: 200, posts: [], ends: [], errors: [], directoryReads: 0 }
   page.setDefaultTimeout(5000)
   page.on('console', msg => {
     if (msg.type() === 'error' && !msg.text().startsWith('Failed to load resource:')) state.errors.push(msg.text())
@@ -47,7 +47,7 @@ async function setup(browser, desktop = true, dark = false) {
     window.stops = []
     if (desktop) window.__TAURI_INTERNALS__ = { invoke: async (cmd, args) => {
       if (cmd === 'desktop_get_app_info') return { updatesDisabled: true }
-      if (cmd === 'desktop_assist_status') return { supported: true, componentReady: true, activeSession: window.initialAssist }
+      if (cmd === 'desktop_assist_status') return { supported: true, componentReady: true, activeSessions: window.initialSessions || (window.initialAssist ? [window.initialAssist] : []) }
       if (cmd === 'desktop_assist_end_session') window.stops.push(args)
       if (cmd === 'desktop_assist_confirm_invite') {
         window.confirms.push(args)
@@ -93,19 +93,22 @@ async function setup(browser, desktop = true, dark = false) {
         server_time: at(17), created_at: at(0), invite_expires_at: at(60),
         requested_scope: { ...capabilities, displays: d.capabilities.displays.filter(x => invitation.screen_ids.includes(x.screen_id)) },
       }
+      state.sessions.set(json.id, json)
     } else if (p.startsWith('/assist/sessions/')) {
+      const current = state.sessions.get(p.split('/')[3])
+      assert.ok(current)
       if (p.endsWith('/end')) {
         assert.equal(request.headers()['x-csrf-token'], 'fixture')
         const { reason } = request.postDataJSON()
         state.ends.push(reason)
-        if (state.session.status !== 'ended')
-          Object.assign(state.session, { status: 'ended', end_reason: reason, ended_at: state.session.server_time })
+        if (current.status !== 'ended')
+          Object.assign(current, { status: 'ended', end_reason: reason, ended_at: current.server_time })
       } else if (state.delayRead) {
         const delay = state.delayRead
         state.delayRead = null
         return delay.resolve(() => route.fulfill({ json: delay.response }))
       }
-      json = state.session
+      json = current
     }
     return route.fulfill({ json })
   })
@@ -260,6 +263,40 @@ async function adminView(page, name, height, centered = true) {
   assert.ok(await dialog.evaluate(el => [el, ...el.querySelectorAll('.el-drawer__body, .el-dialog__body')]
     .every(node => node.scrollWidth <= node.clientWidth + 1)))
 }
+
+test('管理员同时协助两个目标，重开后只结束指定窗口', async () => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN })
+  try {
+    const state = await setup(browser)
+    const { page } = state
+    const panel = page.locator('.online-panel')
+    const bars = panel.locator('.assist-bar')
+    for (const device of ['FIN-LAPTOP', 'CAD-02']) {
+      await panel.locator('input').first().fill(device)
+      const start = button(panel, '选择电脑')
+      await start.waitFor()
+      assert.equal(await start.isEnabled(), true)
+      await start.click()
+      await page.getByRole('radio', { name: new RegExp(device) }).check()
+      await button(page, '发送邀请').click()
+      await button(page, '撤回邀请').waitFor()
+      Object.assign(state.session, { status: 'active', accepted_at: at(21), granted_mode: 'view_only',
+        granted_scope: state.session.requested_scope, connected_at: at(26), server_time: at(33) })
+      await bars.filter({ hasText: device }).waitFor()
+    }
+    const active = Array.from(state.sessions.keys(), sessionId => ({ sessionId, role: 'admin', status: 'active' }))
+    await page.addInitScript(list => { window.initialSessions = list }, active)
+    await page.reload()
+    await bars.nth(1).waitFor()
+    await button(bars.filter({ hasText: 'FIN-LAPTOP' }), '结束协助').click()
+    await button(page, '返回在线人员').click()
+    await bars.filter({ hasText: 'CAD-02' }).waitFor()
+    assert.equal(await bars.count(), 1)
+    assert.equal(state.sessions.get('invitation-2').status, 'active')
+    assert.deepEqual(await page.evaluate(() => window.stops), [{ sessionId: 'invitation-1', reason: 'admin_ended' }])
+    assert.deepEqual(state.errors, [])
+  } finally { await browser.close() }
+})
 
 test('管理员从列表选屏，等待、连接失败、重邀、拒绝，不沿用授权', async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN })
