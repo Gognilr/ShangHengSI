@@ -75,7 +75,7 @@ void ViewerUI::Paint(HDC target, bool screen) {
   if (full && cw > D(785)) bar = {(cw - D(785)) / 2, 0, D(785), bar_height};
   int offset = folded || full ? 0 : bar.h;
   Box clip{0, offset, cw, ch - offset};
-  int width = source.info_.width, height = source.info_.height;
+  int width = Display().width, height = Display().height;
   uint64_t count = 0;
   bool drew = false;
   auto now = GetTickCount64();
@@ -83,15 +83,16 @@ void ViewerUI::Paint(HDC target, bool screen) {
     std::lock_guard<std::mutex> lock(source.frame_mutex_);
     stats = source.stats_;
     if (now - stats.sampled > 3500) stats = {};
-    frame_w = source.frame_w_;
-    frame_h = source.frame_h_;
-    count = source.frames_;
+    auto& frame = source.streams_[Display().screen];
+    frame_w = frame.width;
+    frame_h = frame.height;
+    count = frame.count;
     if (width <= 0 || height <= 0) {
       width = frame_w;
       height = frame_h;
     }
     view = Viewport::Fit(clip, width, height, zoom, pan_x, pan_y);
-    if (source.running_ && !source.bgra_frame_.empty() && clip.h > 0) {
+    if (source.running_ && !frame.pixels.empty() && clip.h > 0) {
       BITMAPINFO info{};
       info.bmiHeader = {sizeof(BITMAPINFOHEADER), frame_w, -frame_h, 1, 32, BI_RGB};
       int saved = SaveDC(dc);
@@ -103,11 +104,11 @@ void ViewerUI::Paint(HDC target, bool screen) {
       if (smooth) SetBrushOrgEx(dc, 0, 0, nullptr);
       auto b = view.image;
       drew = StretchDIBits(dc, b.x, b.y, b.w, b.h, 0, 0, frame_w, frame_h,
-                           source.bgra_frame_.data(), &info, DIB_RGB_COLORS, SRCCOPY) > 0;
+                           frame.pixels.data(), &info, DIB_RGB_COLORS, SRCCOPY) > 0;
       RestoreDC(dc, saved);
       render_ms = GetTickCount64() - now;
     } else {
-      p.Text(clip, L"正在等待受助端单屏画面…", 14, White, DT_CENTER);
+      p.Text(clip, L"正在等待受助端画面…", 14, White, DT_CENTER);
     }
   }
   // 缩放后允许偶数对齐造成的两像素误差。映射存疑不再放行输入。
@@ -146,7 +147,7 @@ void ViewerUI::Paint(HDC target, bool screen) {
     p.Icon({fit.x + D(49), fit.y, D(22), fit.h}, 0xe9a6, White, 12);
     p.HitArea(fit, Fit, L"自适应窗口");
   }
-  if (Control() && !pause && source.paste_progress_) {
+  if (Control() && !Paused() && source.paste_progress_) {
     auto transfer = source.paste_progress_();
     if (transfer.active) {
       const int w = std::min(D(305), cw - D(36));
@@ -197,6 +198,14 @@ void ViewerUI::Paint(HDC target, bool screen) {
         break;
       }
   }
+  // 轮廓只标识本机活动窗口，发送操作另行检查系统前台和焦点。
+  if (!full && (main || SplitOpen()) && GetActiveWindow() == hwnd) {
+    int edge = D(2);
+    p.Fill({0, 0, cw, edge}, Brand);
+    p.Fill({0, ch - edge, cw, edge}, Brand);
+    p.Fill({0, 0, edge, ch}, Brand);
+    p.Fill({cw - edge, 0, edge, ch}, Brand);
+  }
   bool shown = BitBlt(target, 0, 0, cw, ch, dc, 0, 0, SRCCOPY) != FALSE;
   SelectObject(dc, old);
   DeleteObject(bmp);
@@ -237,7 +246,7 @@ void ViewerUI::Chrome(HDC dc) {
     return;
   }
   float_bar = {};
-  bool narrow = bar.w < D(586), compact = bar.w < D(full ? 780 : 813);
+  bool narrow = !main && bar.w < D(586), compact = bar.w < D(full ? 780 : 813);
   int row = narrow ? D(33) : D(34);
   int y = bar.y + (narrow ? D(6) : (bar.h - row) / 2);
   p.Fill(bar, White, full ? 10 : 0);
@@ -260,6 +269,16 @@ void ViewerUI::Chrome(HDC dc) {
     }
     p.HitArea(b, id, hint);
   };
+  if (main) {
+    p.Fill(bar, Surface);
+    p.Icon({bar.x + D(5), y, D(21), row}, 0xe7f4);
+    p.Text({bar.x + D(30), y, D(100), row}, L"屏幕 " + std::to_wstring(Display().screen),
+           14, Ink, DT_LEFT, true);
+    tool(Fullscreen, full ? 0xe73f : 0xe740, L"", full ? L"退出全屏" : L"全屏", 32);
+    tool(Merge, 0xe8f4, L"合并", L"合并", 64);
+    tool(SwitchHere, 0, L"切到此屏", L"切到此屏", 78);
+    return;
+  }
   if (!full)
     tool(Maximize, IsZoomed(hwnd) ? 0xe923 : 0xe922, L"", IsZoomed(hwnd) ? L"还原" : L"最大化", 32);
   tool(Minimize, 0xe921, L"", L"最小化 " + bindings[1].Label(), 32);
@@ -295,14 +314,16 @@ void ViewerUI::Chrome(HDC dc) {
   y = narrow ? D(6) : (bar.h - row) / 2;
   Box monitor{x, y, D(47), row};
   p.Fill(monitor, Pale, 8);
-  p.Icon(monitor, 0xe7f4, Brand, 15);
-  auto screen = L"屏幕 " + std::to_wstring(source.info_.screen) + L" · " +
-                Dimensions(source.info_.width, source.info_.height);
-  p.HitArea(monitor, Disabled, screen);
+  p.Icon({x, y, D(Multi() ? 32 : 47), row}, 0xe7f4, Brand, 15);
+  if (Multi()) p.Icon({x + D(29), y, D(13), row}, 0xe70d, Brand, 10);
+  auto screen = L"屏幕 " + std::to_wstring(Display().screen) + L" · " +
+                Dimensions(Display().width, Display().height);
+  p.HitArea(monitor, Multi() ? Screens : Disabled, Multi() ? L"切换显示器" : screen);
   x = monitor.right() + D(8);
-  bool control = Control() && !pause;
+  bool control = Control() && !Paused();
   int badgeWidth = D(compact ? 46 : 67);
-  int badgeX = compact ? x + D(narrow ? 91 : 72) : std::min(right - D(73), x + D(190));
+  bool with_device = Multi() && narrow && cw >= D(435);
+  int badgeX = compact ? x + D(narrow ? (with_device ? 165 : 91) : 72) : std::min(right - D(73), x + D(190));
   if (!narrow) badgeX = std::min(badgeX, right - badgeWidth - D(5));
   Box badge{badgeX, y + (row - D(compact ? 22 : 26)) / 2, badgeWidth, D(compact ? 22 : 26)};
   p.Fill(badge, control ? RGB(255, 245, 231) : Pale, 6);
@@ -313,7 +334,8 @@ void ViewerUI::Chrome(HDC dc) {
          control ? L"可操作" : L"仅查看", 12, control ? Amber : Brand, DT_CENTER, true);
   if (narrow) {
     p.Text({x, y, D(35), row}, name, 13, Ink, DT_LEFT, true);
-    p.Text({x + D(36), y, D(54), row}, elapsed, 11, Muted);
+    if (with_device) p.Text({x + D(36), y, D(72), row}, device, 12, Muted);
+    p.Text({badgeX - D(55), y, D(54), row}, elapsed, 11, Muted);
   } else {
     int w = badgeX - x - D(5);
     int nw = compact ? w : std::min(D(90), std::max(D(35), D(int(name.size()) * 14 + 5)));
@@ -328,8 +350,9 @@ void ViewerUI::Menu(HDC dc) {
   Painter p(*this, dc);
   auto origin = Bounds(anchor);
   int w = std::min(cw - D(12), D(menu == Scale || menu == More ? 228 : 318));
-  int height = D(menu == Scale     ? 273
-                 : menu == More    ? 273
+  int height = D(menu == Screens   ? 112 + 50 * int(source.info_.displays.size())
+                 : menu == Scale     ? 273
+                 : menu == More    ? (Multi() ? 308 : 273)
                  : menu == Picture ? 351
                  : menu == Stats   ? 333
                  : menu == Input   ? 295
@@ -391,7 +414,29 @@ void ViewerUI::Menu(HDC dc) {
     p.HitArea(b, enabled ? id : Disabled, enabled ? L"" : L"仅查看，不能发送键鼠操作");
   };
   auto latency = Decimal(stats.rtt, 0, L" ms");
-  if (menu == Scale) {
+  if (menu == Screens) {
+    p.Text(box(0, 11, 245, 33), L"已共享的显示器", 13, Ink, DT_LEFT, true);
+    Box close{x + inner - D(30), y + D(11), D(30), D(33)};
+    p.Icon(close, 0xe711, Muted, 13);
+    p.HitArea(close, CloseMenu, L"关闭");
+    int pos = 51;
+    for (size_t i = 0; i < source.info_.displays.size(); ++i) {
+      const auto& d = source.info_.displays[i];
+      int id = PickScreen + int(i);
+      auto cell = Box{x, y + D(pos), inner, D(50)};
+      bool on = i == index;
+      if (on || p.Hover(id)) p.Fill(cell, Pale, 7);
+      p.Icon(box(5, pos, 22, 50), 0xe7f4, on ? Brand : Muted);
+      auto label = L"屏幕 " + std::to_wstring(d.screen) + (d.primary ? L" · 主显示器" : L" · 扩展显示器");
+      p.Text(box(34, pos + 5, 212, 20), label, 13, on ? Brand : Ink, DT_LEFT, on);
+      p.Text(box(34, pos + 24, 212, 18), Dimensions(d.width, d.height), 12, Muted, DT_LEFT, on);
+      if (on) p.Icon(box(259, pos, 22, 50), 0xe73e, Brand, 13);
+      p.HitArea(cell, id);
+      pos += 50;
+    }
+    line(pos + 6);
+    row(pos + 13, SplitOpen() ? Merge : Split, 0xe89f, SplitOpen() ? L"合并" : L"分成两个窗口");
+  } else if (menu == Scale) {
     int pos = 7;
     for (int id = Fit; id <= Twice; ++id) {
       int percent = kRatios[id - Fit];
@@ -410,6 +455,10 @@ void ViewerUI::Menu(HDC dc) {
       }
     }
   } else if (menu == More) {
+    if (Multi()) {
+      row(7, Screens, 0xe7f4, L"切换显示器", L"", true);
+      y += D(35);
+    }
     row(7, Input, 0xe962, L"键盘和鼠标", L"", true);
     row(42, Keys, 0xe765, L"本机快捷键", L"", true);
     row(77, Disabled, 0xe767, L"声音和麦克风", L"未授权", false, false, false);
@@ -468,7 +517,7 @@ void ViewerUI::Menu(HDC dc) {
       p.Text({x, y + D(210), inner, D(25)}, notice.empty() ? L"编辑时按 Esc 取消。" : notice, 12,
              notice.empty() ? Muted : Red);
     } else if (menu == Combos) {
-      bool enabled = Control() && !pause;
+      bool enabled = Control() && !Paused();
       row(49, SendTab, 0xe80a, L"切换窗口", L"Alt + Tab", false, false, enabled);
       row(84, SendDesktop, 0xe80a, L"显示桌面", L"Win + D", false, false, enabled);
       row(119, SendStart, 0xe80a, L"开始菜单", L"Win", false, false, enabled);

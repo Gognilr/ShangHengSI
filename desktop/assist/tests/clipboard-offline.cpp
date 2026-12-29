@@ -59,6 +59,136 @@ std::string Read(const fs::path& path) {
 }
 
 struct PasteTest {
+  static int Multi(const fs::path& dir) {
+    const auto old = GetThreadDesktop(GetCurrentThreadId());
+    auto desk = CreateDesktopW((L"SI-Multi-" + std::to_wstring(GetCurrentProcessId())).c_str(),
+                               nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+    CHECK(desk && SetThreadDesktop(desk));
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    Wire wire;
+    ClipboardBridge admin("A", "control", {"clipboard"}, wire.Sender(false));
+    ClipboardBridge employee("A", "control", {"clipboard"}, wire.Sender(true));
+    ClipboardBridge view("B", "view_only", {"clipboard"}, wire.Sender(false));
+    ViewerWindow a, b;
+    a.info_ = {"林夏", "FIN-LAPTOP", 1, 1920, 1080};
+    a.info_.displays.push_back({2, 2560, 1440, false});
+    b.info_ = {"周宁", "CAD-02", 1, 1920, 1080};
+    a.running_ = b.running_ = true;
+    a.allow_control_ = true;
+    a.BindClipboard(admin);
+    std::vector<nlohmann::json> sent;
+    a.on_input_ = b.on_input_ = [&](const auto& e) { sent.push_back(e); };
+    int ended = 0;
+    a.on_close_ = [&] { ++ended; };
+    ViewerUI first(a), second(b);
+    CHECK(first.Open() && second.Open());
+    auto redraw = [](ViewerUI& ui) {
+      RedrawWindow(ui.hwnd, nullptr, nullptr, RDW_UPDATENOW | RDW_INVALIDATE);
+    };
+    auto size = [&](ViewerUI& ui, int w, int h) {
+      SetWindowPos(ui.hwnd, nullptr, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+      ui.dpi = 96;
+      redraw(ui);
+    };
+    auto click = [&](ViewerUI& ui, int id) {
+      redraw(ui);
+      auto box = ui.Bounds(id);
+      CHECK(box.w > 0);
+      auto point = MAKELPARAM(box.x + box.w / 2, box.y + box.h / 2);
+      SendMessageW(ui.hwnd, WM_LBUTTONDOWN, MK_LBUTTON, point);
+      SendMessageW(ui.hwnd, WM_LBUTTONUP, 0, point);
+    };
+    auto frame = [&](ViewerWindow& viewer, int screen, int tone) {
+      std::vector<uint8_t> pixels(960 * 540 * 3 / 2, 128);
+      for (int y = 0; y < 540; ++y)
+        for (int x = 0; x < 960; ++x) {
+          pixels[y * 960 + x] = 185 - y / 6 + 16 * ((x / 120 + y / 90) % 2);
+          pixels[960 * 540 + (y / 2) * 960 + (x & ~1)] = tone;
+          pixels[960 * 540 + (y / 2) * 960 + (x | 1)] = 100;
+        }
+      return viewer.PushScreenFrame(screen, pixels.data(), pixels.size(), 960, 540);
+    };
+    CHECK(frame(a, 1, 148) && frame(a, 2, 105) && frame(b, 1, 169));
+    CHECK(!frame(a, 3, 100) && !frame(b, 2, 100));
+    ShowWindow(first.hwnd, SW_SHOW);
+    ShowWindow(second.hwnd, SW_SHOWNOACTIVATE);
+    size(first, 908, 578);
+    size(second, 908, 578);
+    CHECK(!second.Bounds(Screens).w && !second.Control());
+    wchar_t one[100]{}, two[100]{};
+    GetWindowTextW(first.hwnd, one, 100);
+    GetWindowTextW(second.hwnd, two, 100);
+    CHECK(wcsstr(one,L"林夏") && wcsstr(two,L"周宁") && wcsstr(two,L"仅查看"));
+    CHECK((GetWindowLongW(first.hwnd, GWL_EXSTYLE) & WS_EX_APPWINDOW) &&
+          (GetWindowLongW(second.hwnd, GWL_EXSTYLE) & WS_EX_APPWINDOW));
+    ViewerTest::Capture(first.hwnd, dir / "24-multi.bmp");
+    ViewerTest::Capture(second.hwnd, dir / "24-view-only.bmp");
+    click(first, Screens);
+    ViewerTest::Capture(first.hwnd, dir / "22-screens.bmp");
+    click(first, PickScreen + 1);
+    CHECK(first.Display().screen == 2);
+    first.Key(VK_TAB, true, false, MOD_CONTROL | MOD_SHIFT);
+    CHECK(first.Display().screen == 1);
+    first.Key(VK_TAB, true, false, MOD_CONTROL);
+    CHECK(first.Display().screen == 2);
+    first.Key(VK_TAB, true, false, MOD_CONTROL);
+    CHECK(first.Display().screen == 1 && sent.empty());
+    click(first, More);
+    click(first, Screens);
+    click(first, Split);
+    CHECK(first.SplitOpen() && first.detached->Display().screen == 2);
+    auto& child = *first.detached;
+    size(first, 498, 363);
+    size(child, 496, 363);
+    SetActiveWindow(first.hwnd);
+    ViewerTest::Capture(first.hwnd, dir / "23-left.bmp");
+    ViewerTest::Capture(child.hwnd, dir / "23-right.bmp");
+    click(child, Fullscreen);
+    CHECK(child.full && !first.full);
+    child.Key(VK_ESCAPE, true, false, 0);
+    CHECK(!child.full);
+    child.dpi = 144;
+    redraw(child);
+    // 系统前台未授权，另以虚构前台向内存回调核对不同 DPI 下的屏号与映射。
+    auto mouse = [](ViewerUI& ui, bool focus) {
+      auto image = ui.view.image;
+      ui.Mouse(WM_MOUSEMOVE, 0, image.x + image.w / 2, image.y + image.h / 2, focus);
+    };
+    CHECK(!child.Focused());
+    mouse(child, child.Focused());
+    mouse(second, true);
+    CHECK(sent.empty());
+    mouse(child, true);
+    CHECK(sent.size() == 1 && sent.back()["screen_id"] == "Display1" &&
+          std::abs(sent.back()["nx"].get<double>() - .5) < .004);
+    click(child, SwitchHere);
+    CHECK(first.Display().screen == 2 && child.Display().screen == 1);
+    click(child, Merge);
+    CHECK(!first.SplitOpen() && a.running_ && !ended);
+    click(first, Screens);
+    click(first, Split);
+    SendMessageW(first.detached->hwnd, WM_CLOSE, 0, 0);
+    CHECK(!first.SplitOpen() && !ended && a.running_ && b.running_);
+    admin.Focus();
+    ClipboardItem item;
+    item.text = "虚构内容";
+    CHECK(employee.Copy(item));
+    for (int n = 0; n < 100 && !admin.Pending(); ++n) wire.Pump(admin, employee);
+    CHECK(admin.Pending());
+    SendMessageW(first.hwnd, WM_KILLFOCUS, (WPARAM)second.hwnd, 0);
+    CHECK(!admin.Pending() && !view.Pending() && !view.Copy(item));
+    click(first, End);
+    a.ClearAndClose();
+    CHECK(ended == 1 && a.streams_.empty() && b.FramePresented() && IsWindow(second.hwnd));
+    CHECK(frame(b, 1, 130));
+    DestroyWindow(second.hwnd);
+    b.ClearAndClose();
+    CHECK(SetThreadDesktop(old));
+    CloseDesktop(desk);
+    std::puts("two targets, authorized displays, split, fullscreen, merge, focus, paste and scoped end OK");
+    return 0;
+  }
+
   static int Run(const fs::path& dir) {
     const auto from = dir / "source";
     fs::create_directories(from / L"资料" / L"子目录");
@@ -286,6 +416,8 @@ struct PasteTest {
 }  // namespace shangheng::assist
 
 int wmain(int argc, wchar_t** argv) {
+  if (argc == 3 && std::wstring(argv[2]) == L"--multi")
+    return shangheng::assist::PasteTest::Multi(argv[1]);
   if (argc != 2) return 2;
   return shangheng::assist::PasteTest::Run(argv[1]);
 }

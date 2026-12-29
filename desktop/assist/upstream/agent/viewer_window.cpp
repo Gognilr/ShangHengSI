@@ -1,6 +1,9 @@
 #include "viewer_window.h"
 
 #include <windows.h>
+#include <shobjidl.h>
+#pragma comment(lib, "shell32.lib")
+#include <memory>
 
 #include <algorithm>
 #include <cstring>
@@ -109,7 +112,12 @@ enum Action {
   SendStart,
   SendEsc,
   CancelPaste,
-  Disabled
+  Screens,
+  Split,
+  Merge,
+  SwitchHere,
+  Disabled,
+  PickScreen
 };
 struct Hit {
   Box box;
@@ -165,7 +173,27 @@ Box Within(Box b, Box work) {
 // 只有这个对象直接接触窗口和交互状态。触发关闭时先丢弃未释放的输入。
 struct ViewerUI {
   ViewerWindow& source;
-  explicit ViewerUI(ViewerWindow& v) : source(v) {}
+  explicit ViewerUI(ViewerWindow& v, ViewerUI* owner = nullptr) : source(v), main(owner) {}
+  // 两个 HWND 同属本会话 UI 线程。分离屏没有结束会话或创建连接的路径。
+  ViewerUI* main;
+  std::unique_ptr<ViewerUI> detached;
+  size_t index = 0;
+  Box before_split;
+  bool split_max = false;
+  ViewerUI& Root() { return main ? *main : *this; }
+  bool SplitOpen() const { return detached && detached->hwnd; }
+  const ViewerDisplay& Display() const { return source.info_.displays.at(index); }
+  bool Multi() const { return source.info_.displays.size() > 1; }
+  void SelectScreen(size_t next);
+  void StepScreen(bool backwards);
+  void SplitWindow();
+  void MergeWindow();
+  void ResetMapping();
+  void ResetFrameCount();
+  void Emit(nlohmann::json event) {
+    if (Multi()) event["screen_id"] = "Display" + std::to_string(Display().screen - 1);
+    source.on_input_(event);
+  }
   HWND hwnd = nullptr;
   int dpi = 96, cw = 0, ch = 0;
   std::wstring name, device;
@@ -193,12 +221,13 @@ struct ViewerUI {
   int frame_w = 0, frame_h = 0;
 
   int D(int n) const { return MulDiv(n, dpi, 96); }
+  bool Paused() const { return main ? main->pause : pause; }
   bool Control() const { return source.allow_control_.load() && source.running_; }
   bool Focused() const {
     return GetFocus() == hwnd && GetForegroundWindow() == hwnd && !IsIconic(hwnd);
   }
   bool CanSend(bool focused) const {
-    return Control() && source.on_input_ && focused && mapped && !pause && !menu && !dragging &&
+    return Control() && source.on_input_ && focused && mapped && !Paused() && !menu && !dragging &&
            !pressed;
   }
   void Notice(std::wstring message) {
@@ -246,7 +275,8 @@ struct ViewerUI {
   }
   void ReleaseInputs();
   void UpdateTitle() {
-    auto title = name + L" · 远程协助" + (Control() && !pause ? L"（可操作）" : L"（仅查看）");
+    auto title = name + L" · 远程协助" + (Control() && !Paused() ? L"（可操作）" : L"（仅查看）");
+    if (main) title += L" · 屏幕 " + std::to_wstring(Display().screen);
     SetWindowTextW(hwnd, title.c_str());
   }
   LRESULT Handle(UINT msg, WPARAM wp, LPARAM lp);
@@ -262,9 +292,18 @@ struct ViewerUI {
 };
 
 #include "viewer_paint.inl"
+#include "viewer_screens.inl"
 #include "viewer_input.inl"
 
 bool ViewerUI::Open() {
+  const auto& displays = source.info_.displays;
+  if (displays.empty() || displays.size() > 32 || index >= displays.size()) return false;
+  for (const auto& d : displays) {
+    if (d.screen <= 0 || d.width <= 0 || d.height <= 0 ||
+        std::count_if(displays.begin(), displays.end(),
+                      [&](const auto& item) { return item.screen == d.screen; }) != 1)
+      return false;
+  }
   HINSTANCE instance = GetModuleHandleW(nullptr);
   WNDCLASSW wc{};
   wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
@@ -283,12 +322,12 @@ bool ViewerUI::Open() {
   auto b = Within({work.x + (work.w - D(908)) / 2, work.y + (work.h - D(578)) / 2, D(908), D(578)},
                   work);
   DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
-  if (!CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, L"", style, b.x, b.y, b.w, b.h, nullptr,
+  if (!CreateWindowExW(main ? WS_EX_TOOLWINDOW : WS_EX_APPWINDOW, wc.lpszClassName, L"", style, b.x, b.y, b.w, b.h, nullptr,
                        nullptr, instance, this))
     return false;
   dpi = GetDpiForWindow(hwnd);
   UpdateTitle();
-  source.hwnd_.store(hwnd);
+  if (!main) source.hwnd_.store(hwnd);
   SetTimer(hwnd, 1, 50, nullptr);
   return true;
 }
@@ -355,8 +394,9 @@ void ViewerUI::Tick(uint64_t now) {
   }
   if (start && now >= counter_at + 1000) {
     std::lock_guard<std::mutex> lock(source.frame_mutex_);
-    fps = (source.frames_ - previous_frames) * 1000. / (now - counter_at);
-    previous_frames = source.frames_;
+    auto count = source.streams_[Display().screen].count;
+    fps = (count - previous_frames) * 1000. / (now - counter_at);
+    previous_frames = count;
     counter_at = now;
     Refresh();
   }
@@ -447,11 +487,15 @@ LRESULT ViewerUI::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       DestroyWindow(hwnd);
       return 0;
     case kWmUpdateTitle:
+      if (SplitOpen()) SendMessageW(detached->hwnd, kWmUpdateTitle, 0, 0);
+      if (!Control() && source.invalidate_paste_) source.invalidate_paste_();
       ResetMenu();
       UpdateTitle();
       return 0;
     case kWmNewFrame:
-      if (!IsIconic(hwnd)) Refresh();
+      if (SplitOpen() && wp == detached->Display().screen && !IsIconic(detached->hwnd))
+        detached->Refresh();
+      if (wp == Display().screen && !IsIconic(hwnd)) Refresh();
       return 0;
     case WM_TIMER:
       Tick(GetTickCount64());
@@ -513,8 +557,11 @@ LRESULT ViewerUI::Handle(UINT msg, WPARAM wp, LPARAM lp) {
           lp & (1 << 30));
       return 0;
     }
+    case WM_ACTIVATE:
+      Refresh();
+      break;
     case WM_SETFOCUS:
-      if (Control() && !pause && Focused() && source.focus_paste_) source.focus_paste_();
+      if (Control() && !Paused() && Focused() && source.focus_paste_) source.focus_paste_();
       break;
     case WM_KILLFOCUS:
     case WM_CANCELMODE:
@@ -530,13 +577,27 @@ LRESULT ViewerUI::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       ReleaseInputs();
       return 0;
     case WM_CLOSE:
+      if (main) {
+        main->MergeWindow();
+        return 0;
+      }
       ReleaseInputs();
       if (source.on_close_) source.on_close_();
       DestroyWindow(hwnd);
       return 0;
+    case WM_NCDESTROY: {
+      auto win = hwnd;
+      SetWindowLongPtrW(win, GWLP_USERDATA, 0);
+      hwnd = nullptr;
+      return DefWindowProcW(win, msg, wp, lp);
+    }
     case WM_DESTROY:
       if (minimized_key) UnregisterHotKey(hwnd, 1);
       KillTimer(hwnd, 1);
+      ReleaseInputs();
+      if (main) return 0;
+      if (SplitOpen()) DestroyWindow(detached->hwnd);
+      if (source.invalidate_paste_) source.invalidate_paste_();
       source.hwnd_ = nullptr;
       source.running_ = false;
       PostQuitMessage(0);
@@ -559,6 +620,9 @@ void ViewerWindow::Start(ViewerInfo info, bool allow_control, InputCallback inpu
   running_ = true;
   ui_thread_ = std::thread([this]() {
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    // 受管进程一会话一进程，避免同一 EXE 的多个受助人合并为一个任务栏入口。
+    auto app_id = L"ShangHeng.Assist.Viewer." + std::to_wstring(GetCurrentProcessId());
+    SetCurrentProcessExplicitAppUserModelID(app_id.c_str());
     ViewerUI ui(*this);
     if (!ui.Open()) {
       running_ = false;
@@ -592,22 +656,32 @@ void ViewerWindow::UpdateNetwork(ViewerStats stats) {
 }
 
 void ViewerWindow::PushNv12Frame(const uint8_t* data, size_t size, uint32_t w, uint32_t h) {
+  // 只有单流入口才允许省略屏号，多流不能将来历不明的帧回退到首屏。
+  if (running_ && info_.displays.size() == 1)
+    PushScreenFrame(info_.displays.front().screen, data, size, w, h);
+}
+
+bool ViewerWindow::PushScreenFrame(int screen, const uint8_t* data, size_t size, uint32_t w, uint32_t h) {
   if (!running_ || !data || w < 2 || h < 2 || ((w | h) & 1) || w > 65535 || h > 65535 ||
-      size < size_t(w) * h * 3 / 2)
-    return;
+      size < size_t(w) * h * 3 / 2 ||
+      std::none_of(info_.displays.begin(), info_.displays.end(),
+                   [screen](const auto& d) { return d.screen == screen; }))
+    return false;
   {
     std::lock_guard<std::mutex> lock(frame_mutex_);
-    if (!running_) return;
-    if (frame_w_ != w || frame_h_ != h) {
-      if (!bgra_frame_.empty()) SecureZeroMemory(bgra_frame_.data(), bgra_frame_.size());
-      bgra_frame_.resize(size_t(w) * h * 4);
-      frame_w_ = w;
-      frame_h_ = h;
+    if (!running_) return false;
+    auto& frame = streams_[screen];
+    if (frame.width != w || frame.height != h) {
+      if (!frame.pixels.empty()) SecureZeroMemory(frame.pixels.data(), frame.pixels.size());
+      frame.pixels.resize(size_t(w) * h * 4);
+      frame.width = w;
+      frame.height = h;
     }
-    ConvertNv12ToBgra(data, w, h, bgra_frame_.data());
-    ++frames_;
+    ConvertNv12ToBgra(data, w, h, frame.pixels.data());
+    ++frame.count;
   }
-  if (auto win = static_cast<HWND>(hwnd_.load())) PostMessageW(win, kWmNewFrame, 0, 0);
+  if (auto win = static_cast<HWND>(hwnd_.load())) PostMessageW(win, kWmNewFrame, screen, 0);
+  return true;
 }
 
 void ViewerWindow::ClearAndClose() {
@@ -616,10 +690,9 @@ void ViewerWindow::ClearAndClose() {
   if (auto win = static_cast<HWND>(hwnd_.load())) PostMessageW(win, kWmCloseViewer, 0, 0);
   if (ui_thread_.joinable()) ui_thread_.join();
   std::lock_guard<std::mutex> lock(frame_mutex_);
-  if (!bgra_frame_.empty()) SecureZeroMemory(bgra_frame_.data(), bgra_frame_.size());
-  bgra_frame_.clear();
-  frame_w_ = frame_h_ = 0;
-  frames_ = 0;
+  for (auto& [_, stream] : streams_)
+    if (!stream.pixels.empty()) SecureZeroMemory(stream.pixels.data(), stream.pixels.size());
+  streams_.clear();
   stats_ = {};
   presented_ = false;
 }

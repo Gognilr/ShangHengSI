@@ -5,18 +5,28 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace shangheng::assist {
 
+struct ViewerDisplay {
+  int screen, width, height;
+  bool primary;
+};
+
 struct ViewerInfo {
   std::string name, device;
-  int screen = 1;
-  int width = 0, height = 0;
+  // 只放本次核准的屏幕，编号为 Display 后缀加一，不能按列表位置推断。
+  std::vector<ViewerDisplay> displays;
+  ViewerInfo() = default;
+  ViewerInfo(std::string who, std::string pc, int screen, int width, int height)
+      : name(std::move(who)), device(std::move(pc)), displays{{screen, width, height, true}} {}
 };
 
 struct ViewerStats {
@@ -45,6 +55,7 @@ class ViewerWindow {
   void SetControlAllowed(bool allowed);
   void UpdateNetwork(ViewerStats stats);
   void PushNv12Frame(const uint8_t* data, size_t size, uint32_t width, uint32_t height);
+  bool PushScreenFrame(int screen, const uint8_t* data, size_t size, uint32_t width, uint32_t height);
   void ClearAndClose();
   bool FramePresented() const { return presented_.load(); }
 
@@ -62,9 +73,12 @@ class ViewerWindow {
   InputCallback on_input_;
   CloseCallback on_close_;
   std::mutex frame_mutex_;
-  std::vector<uint8_t> bgra_frame_;
-  int frame_w_ = 0, frame_h_ = 0;
-  uint64_t frames_ = 0;
+  struct Stream {
+    std::vector<uint8_t> pixels;
+    int width = 0, height = 0;
+    uint64_t count = 0;
+  };
+  std::map<int, Stream> streams_;
   ViewerStats stats_;
 };
 

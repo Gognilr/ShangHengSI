@@ -1,6 +1,10 @@
 // 此文件由 viewer_window.cpp 引入。窗口行为不改变员工端的任何权限。
 void ViewerUI::Act(int id) {
   if (id == Disabled || id == Title || id == None) return;
+  if (id >= PickScreen) {
+    SelectScreen(id - PickScreen);
+    return;
+  }
   if (id >= Fit && id <= Twice) {
     zoom = kRatios[id - Fit];
     pan_x = pan_y = .5;
@@ -24,6 +28,20 @@ void ViewerUI::Act(int id) {
     return;
   }
   switch (id) {
+    case Split:
+      SplitWindow();
+      return;
+    case Merge:
+      Root().MergeWindow();
+      return;
+    case SwitchHere:
+      if (main) {
+        main->SelectScreen(index);
+        if (IsIconic(main->hwnd)) ShowWindow(main->hwnd, SW_RESTORE);
+        SetActiveWindow(main->hwnd);
+        SetFocus(main->hwnd);
+      }
+      return;
     case CancelPaste:
       if (source.cancel_paste_) source.cancel_paste_();
       Refresh();
@@ -48,6 +66,9 @@ void ViewerUI::Act(int id) {
       enter = leave = 0;
       ResetMenu();
       return;
+    case Screens:
+      if (!Multi()) return;
+      [[fallthrough]];
     case Scale:
     case Picture:
     case More:
@@ -74,6 +95,7 @@ void ViewerUI::Act(int id) {
         if (pause && source.invalidate_paste_) source.invalidate_paste_();
         if (!pause && Focused() && source.focus_paste_) source.focus_paste_();
         UpdateTitle();
+        if (SplitOpen()) SendMessageW(detached->hwnd, kWmUpdateTitle, 0, 0);
         ResetMenu();
       }
       return;
@@ -117,7 +139,7 @@ void ViewerUI::Act(int id) {
       UINT second = id == SendTab ? VK_TAB : id == SendDesktop ? 'D' : 0;
       // 明确选中的远端组合键不走本机快捷键（例如全屏时发送 Esc）。
       auto emit = [&](UINT key, bool down) {
-        source.on_input_(
+        Emit(
             {{"kind", down ? "key_down" : "key_up"}, {"vk", key}, {"extended", key == VK_LWIN}});
       };
       emit(first, true);
@@ -135,9 +157,9 @@ void ViewerUI::Act(int id) {
 void ViewerUI::ReleaseInputs() {
   if (source.on_input_) {
     for (auto [key, ext] : held)
-      source.on_input_({{"kind", "key_up"}, {"vk", key}, {"extended", ext}});
+      Emit({{"kind", "key_up"}, {"vk", key}, {"extended", ext}});
     for (auto& [button, pos] : buttons)
-      source.on_input_(
+      Emit(
           {{"kind", "mouse_up"}, {"button", button}, {"nx", pos.first}, {"ny", pos.second}});
   }
   held.clear();
@@ -150,9 +172,13 @@ void ViewerUI::Key(UINT key, bool down, bool extended, UINT mods, bool repeat) {
   if (!down) {
     auto it = held.find(key);
     if (it != held.end()) {
-      source.on_input_({{"kind", "key_up"}, {"vk", key}, {"extended", it->second}});
+      Emit({{"kind", "key_up"}, {"vk", key}, {"extended", it->second}});
       held.erase(it);
     }
+    return;
+  }
+  if (Multi() && key == VK_TAB && (mods == MOD_CONTROL || mods == (MOD_CONTROL | MOD_SHIFT))) {
+    if (!repeat) StepScreen((mods & MOD_SHIFT) != 0);
     return;
   }
   if (key == VK_ESCAPE && (edit >= 0 || menu || full)) {
@@ -208,7 +234,7 @@ void ViewerUI::Key(UINT key, bool down, bool extended, UINT mods, bool repeat) {
       (!system_keys && (key == VK_LWIN || key == VK_RWIN || key == VK_MENU)))
     return;
   held[key] = extended;
-  source.on_input_({{"kind", "key_down"}, {"vk", key}, {"extended", extended}});
+  Emit({{"kind", "key_down"}, {"vk", key}, {"extended", extended}});
 }
 
 void ViewerUI::Mouse(UINT msg, WPARAM w, int x, int y, bool focused) {
@@ -291,10 +317,10 @@ void ViewerUI::Mouse(UINT msg, WPARAM w, int x, int y, bool focused) {
   }
   if (msg == WM_MOUSEMOVE) {
     for (auto& entry : buttons) entry.second = {nx, ny};
-    source.on_input_({{"kind", "mouse_move"}, {"nx", nx}, {"ny", ny}});
+    Emit({{"kind", "mouse_move"}, {"nx", nx}, {"ny", ny}});
   } else if (msg == WM_MOUSEWHEEL) {
     int delta = GET_WHEEL_DELTA_WPARAM(w);
-    source.on_input_(
+    Emit(
         {{"kind", "mouse_wheel"}, {"nx", nx}, {"ny", ny}, {"delta", invert ? -delta : delta}});
   } else {
     bool down = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN ||
@@ -314,7 +340,7 @@ void ViewerUI::Mouse(UINT msg, WPARAM w, int x, int y, bool focused) {
       SetCapture(hwnd);
     } else if (!buttons.erase(button))
       return;
-    source.on_input_(
+    Emit(
         {{"kind", down ? "mouse_down" : "mouse_up"}, {"button", button}, {"nx", nx}, {"ny", ny}});
     if (buttons.empty() && GetCapture() == hwnd) ReleaseCapture();
   }

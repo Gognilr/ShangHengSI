@@ -24,10 +24,10 @@ struct ViewerTest {
     HWND win = ui.hwnd;
     ShowWindow(win, SW_SHOW);
     viewer.PushNv12Frame(decoded.data(), decoded.size() - 1, width, height);
-    assert(!viewer.FramePresented() && viewer.frames_ == 0);
+    assert(!viewer.FramePresented() && viewer.streams_[1].count == 0);
     viewer.PushNv12Frame(decoded.data(), decoded.size(), width, height);
     RedrawWindow(win, nullptr, nullptr, RDW_UPDATENOW | RDW_INVALIDATE);
-    assert(viewer.FramePresented() && viewer.frames_ == 1);
+    assert(viewer.FramePresented() && viewer.streams_[1].count == 1);
     std::puts("decoded=1 malformed=0 presented=1");
 
     for (int dpi : {96, 120, 144, 192}) {
@@ -113,7 +113,7 @@ struct ViewerTest {
     click(Expand);
     assert(!ui.folded);
     click(Minimize);
-    assert(IsIconic(win) && viewer.frames_ == 2);
+    assert(IsIconic(win) && viewer.streams_[1].count == 2);
     wchar_t title[128]{};
     GetWindowTextW(win, title, 128);
     assert(std::wstring(title).find(L"林夏") != std::wstring::npos && ui.minimized_key);
@@ -202,11 +202,11 @@ struct ViewerTest {
     assert(sent.size() == 2 && sent.back()["kind"] == "mouse_up");
     viewer.SetControlAllowed(false);
     mouse(WM_XBUTTONDOWN);
-    assert(sent.size() == 2 && viewer.frames_ == 2);
+    assert(sent.size() == 2 && viewer.streams_[1].count == 2);
     std::puts("redraw count unchanged, menu, focus, XBUTTON, minimize/restore, full screen OK");
     DestroyWindow(win);
     viewer.ClearAndClose();
-    assert(!viewer.FramePresented() && viewer.bgra_frame_.empty());
+    assert(!viewer.FramePresented() && viewer.streams_.empty());
     assert(SetThreadDesktop(original));
     CloseDesktop(isolated);
     return 0;

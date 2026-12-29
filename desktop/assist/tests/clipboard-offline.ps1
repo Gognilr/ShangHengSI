@@ -1,5 +1,5 @@
 #requires -Version 7.4
-param([Parameter(Mandatory)][string]$SourceRoot, [Parameter(Mandatory)][string]$Output,
+param([switch]$Multi, [Parameter(Mandatory)][string]$SourceRoot, [Parameter(Mandatory)][string]$Output,
     [string]$Packages = "$env:LOCALAPPDATA\.xmake\packages",
     [string]$VisualStudio = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\BuildTools")
 $ErrorActionPreference = 'Stop'
@@ -17,6 +17,10 @@ try {
     $env:TMP = $env:TEMP = $dir
     & "$assist\upstream\clipboard-build.ps1" -Desk $desk -Json $json
     cl.exe /nologo /MT /utf-8 /EHsc /O2 /std:c++17 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE "/I$json" "/I$desk\libs\wire\include" "$PSScriptRoot\clipboard-offline.cpp" /link file_transfer.obj clipboard_bridge.obj clipboard_file_transfer.obj clipboard_file_promise.obj user32.lib gdi32.lib shell32.lib
+    if ($Multi) {
+        & "$dir\clipboard-offline.exe" $dir --multi
+        return
+    }
     # 仅复制既有自建查看器的虚构色卡截图到本次隔离目录。
     Copy-Item -LiteralPath "$assist\..\..\docs\proposals\si-assist-v2\reports\RA2-06\08-view.png" -Destination "$dir\sample.png"
     & "$dir\clipboard-offline.exe" $dir
