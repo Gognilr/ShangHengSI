@@ -56,6 +56,8 @@ services:
     environment:
       TOOLBOX_SPOOL_DIR: /spool
       TOOLBOX_COOKIE_SECURE: ${TOOLBOX_COOKIE_SECURE:-1}
+      TOOLBOX_OFFICE_ENABLED: ${TOOLBOX_OFFICE_ENABLED:-0}
+      TOOLBOX_OCR_ENABLED: ${TOOLBOX_OCR_ENABLED:-0}
       TMPDIR: /spool/work
       TZ: Asia/Shanghai
     volumes:

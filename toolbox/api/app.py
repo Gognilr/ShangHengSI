@@ -16,24 +16,32 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from fastapi import FastAPI, File, Form, Header, Request, Response, UploadFile
+from fastapi import FastAPI, File, Form, Header, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .cleanup import CleanupManager
 from .jobs import JobManager, ToolboxError
-from .limits import OPERATIONS, ToolboxLimits
-from .spool_client import PdfExecutor, SecretBroker, SpoolPdfClient
+from .limits import ALL_OPERATIONS, ToolboxLimits
+from .spool_client import (
+    EngineExecutor,
+    PdfExecutor,
+    SecretBroker,
+    build_default_engine_clients,
+)
 
 API_PREFIX = "/api/toolbox/v1"
 SESSION_COOKIE_NAME = "si_tb_sid"
 JOB_TOKEN_HEADER = "X-Toolbox-Job-Token"
+CLIENT_VERSION_HEADER = "X-Toolbox-Client-Version"
 
 
 class CreateJobRequest(BaseModel):
     operation: str = Field(..., min_length=1, max_length=64)
     file_count: int = Field(..., ge=1, le=30)
     total_bytes_estimate: int = Field(..., ge=1)
+    # 混合合并可选传入有序输入类别（如 ["docx", "pdf", "jpg"]），仅用于收件前核对依赖，禁止携带文件名或正文
+    input_kinds: list[str] | None = Field(default=None, max_length=30)
 
 
 class AnonymousSessionSigner:
@@ -149,6 +157,7 @@ def create_app(
     spool_dir: Path | None = None,
     limits: ToolboxLimits | None = None,
     executor: PdfExecutor | None = None,
+    executors: dict[str, EngineExecutor] | None = None,
     mono_clock: Callable[[], float] = time.monotonic,
     wall_clock: Callable[[], float] = time.time,
     cookie_secure: bool | None = None,
@@ -172,15 +181,21 @@ def create_app(
         socket_path=cfg_spool / "ipc" / "secret.sock",
         clock=mono_clock,
     )
-    pdf_executor: PdfExecutor = executor or SpoolPdfClient(
+    engine_clients = build_default_engine_clients(
         spool_dir=cfg_spool,
         secret_broker=secret_broker,
+        pdf_executor=executor,
         clock=wall_clock,
     )
+    if executors:
+        engine_clients.update(executors)
+    pdf_executor = engine_clients["pdf"]
+
     job_mgr = JobManager(
         limits=cfg_limits,
         cleanup=cleanup_mgr,
         executor=pdf_executor,
+        executors=engine_clients,
         mono_clock=mono_clock,
         wall_clock=wall_clock,
     )
@@ -193,7 +208,7 @@ def create_app(
     async def lifespan(_app: FastAPI):
         # 启动时先清空无主残留，再启动口令通道与定时巡检
         cleanup_mgr.startup_purge()
-        if executor is None:
+        if executor is None and executors is None:
             secret_broker.start()
         stop_event = asyncio.Event()
         ticker_task: asyncio.Task[None] | None = None
@@ -249,23 +264,32 @@ def create_app(
 
     @app.exception_handler(ToolboxError)
     async def handle_toolbox_error(_request: Request, exc: ToolboxError):
-        return JSONResponse(
-            status_code=exc.status_code,
-            content={"error": {"code": exc.code, "message": exc.message}},
-        )
+        err_body: dict[str, Any] = {"code": exc.code, "message": exc.message}
+        if exc.file_index is not None:
+            err_body["file_index"] = exc.file_index
+        if exc.page_number is not None:
+            err_body["page_number"] = exc.page_number
+        return JSONResponse(status_code=exc.status_code, content={"error": err_body})
 
     @app.get(f"{API_PREFIX}/health")
     def health() -> dict[str, Any]:
         pdf_ok, reason = job_mgr.pdf_service_status()
+        engines = job_mgr.all_engine_statuses()
         return {
             "status": "ok" if not cleanup_mgr.degraded else "degraded",
             "pdf_available": pdf_ok,
             "cleanup_degraded": cleanup_mgr.degraded,
             "reason": reason,
+            "engines": engines,
         }
 
     @app.get(f"{API_PREFIX}/capabilities")
-    def capabilities(request: Request, response: Response) -> dict[str, Any]:
+    def capabilities(
+        request: Request,
+        response: Response,
+        api_version: int | None = Query(default=None, ge=1, le=2),
+        client_version: str | None = Header(default=None, alias=CLIENT_VERSION_HEADER),
+    ) -> dict[str, Any]:
         sid = signer.verify(request.cookies.get(SESSION_COOKIE_NAME))
         if sid is None:
             sid, signed = signer.issue()
@@ -273,31 +297,47 @@ def create_app(
             signed = signer.sign(sid)
         _set_session_cookie(response, signed, cfg_limits.session_ttl_seconds, cfg_secure)
 
+        # 旧前端不传版本参数时默认返回 api_version=1（仅原 12 项），避免旧界面渲染未适配的新操作；
+        # TB2-04 新静态包通过 ?api_version=2 或 X-Toolbox-Client-Version: 2 获取完整已安装能力表。
+        effective_version = 1
+        if api_version == 2 or (client_version and client_version.strip() == "2"):
+            effective_version = 2
+
         pdf_ok, reason = job_mgr.pdf_service_status()
+        engines = job_mgr.all_engine_statuses()
+
+        ops_payload: list[dict[str, Any]] = []
+        for spec in ALL_OPERATIONS.values():
+            if effective_version == 1:
+                if not spec.legacy_v1:
+                    continue
+            else:
+                if not spec.implemented:
+                    continue
+                # 未安装引擎的能力不在首页占位
+                if spec.engine != "mixed" and not engines.get(spec.engine, {}).get("installed", False):
+                    continue
+                if spec.engine == "mixed" and not engines.get("pdf", {}).get("installed", False):
+                    continue
+            op_avail, op_reason, _ = job_mgr.operation_availability(spec)
+            ops_payload.append(spec.to_capability_dict(available=op_avail, reason=op_reason))
+
         return {
+            "api_version": effective_version,
             "service": {
                 "pdf_available": pdf_ok,
                 "pdf_unavailable_reason": reason,
+                "office_available": bool(engines["office"]["available"]),
+                "ocr_available": bool(engines["ocr"]["available"]),
                 "cleanup_degraded": cleanup_mgr.degraded,
             },
+            "engines": engines,
             "session": {
                 "cookie_name": SESSION_COOKIE_NAME,
                 "job_token_header": JOB_TOKEN_HEADER,
                 "ttl_seconds": cfg_limits.session_ttl_seconds,
             },
-            "operations": [
-                {
-                    "code": spec.code,
-                    "label": spec.label,
-                    "input_kind": spec.input_kind,
-                    "min_files": spec.min_files,
-                    "max_files": spec.max_files,
-                    "modifies_pdf": spec.modifies_pdf,
-                    "uses_password": spec.uses_password,
-                    "output_kind": spec.output_kind,
-                }
-                for spec in OPERATIONS.values()
-            ],
+            "operations": ops_payload,
             "limits": cfg_limits.to_capabilities_dict(),
         }
 
@@ -321,6 +361,7 @@ def create_app(
             operation=payload.operation,
             file_count=payload.file_count,
             total_bytes_estimate=payload.total_bytes_estimate,
+            input_kinds=payload.input_kinds,
         )
         data = job_mgr.serialize_job(record)
         data["job_token"] = job_token
@@ -347,8 +388,8 @@ def create_app(
         except ValueError:
             raise ToolboxError(400, "invalid_params", "操作参数格式不正确。")
 
-        # 拒绝参数中携带任意 URL 或路径字段
-        for forbidden_key in ("url", "file_path", "path", "callback", "webhook"):
+        # 拒绝参数中携带任意 URL、路径、过滤器或脚本字段
+        for forbidden_key in ("url", "file_path", "path", "callback", "webhook", "engine", "filter", "script", "pipeline"):
             if forbidden_key in parsed_params:
                 raise ToolboxError(400, "invalid_params", "包含不允许的参数字段。")
 

@@ -2,7 +2,7 @@
 
 安全边界：
 1. 仅使用 Python 标准库，运行在 network_mode=none 容器内，只访问 127.0.0.1:8080。
-2. 仅允许 12 个白名单操作与白名单表单参数，拒绝任意路径、URL 或字段透传。
+2. 仅允许第一批 22 项白名单操作与白名单表单参数，拒绝任意路径、URL 或字段透传。
 3. 口令绝不从磁盘文件读取，仅在需要时通过 /spool/ipc/secret.sock 凭一次性 nonce
    在内存中取出，用完立即清除引用。
 4. 流式接收响应并实时核对 100 MiB 输出上限与取消标记，写完后原子交接至 ready/{job_id}/。
@@ -20,6 +20,7 @@ import stat
 import sys
 import time
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -31,12 +32,14 @@ ALIVE_FILENAME = "pdf-adapter.alive"
 ALIVE_MAX_AGE = 30.0
 MAX_OUTPUT_BYTES = int(os.environ.get("TB_MAX_OUTPUT_BYTES", str(100 * 1024 * 1024)))
 REQUEST_TIMEOUT_SECONDS = int(os.environ.get("TB_PROCESS_TIMEOUT_SECONDS", "180"))
+MANIFEST_SCHEMA_VERSION = 2
 
 JOB_ID_RE = re.compile(r"\A[0-9a-f]{32}\Z")
-PAGE_SPEC_RE = re.compile(r"\A[0-9,\-\s]{1,200}\Z")
+PAGE_SPEC_RE = re.compile(r"\A(?:all|[0-9,\-\s]{1,200})\Z", re.IGNORECASE)
 
-# 严格对应任务书核对的 Stirling-PDF v0.46.2 接口表（统一前缀 /api/v1/）
+# 严格对应任务书核对的 Stirling-PDF v0.46.2 接口表（统一前缀 /api/v1/，共 22 项第一批白名单）
 STIRLING_ENDPOINTS: dict[str, str] = {
+    # 原 12 项
     "merge": "/api/v1/general/merge-pdfs",
     "rearrange": "/api/v1/general/rearrange-pages",
     "remove_pages": "/api/v1/general/remove-pages",
@@ -49,6 +52,29 @@ STIRLING_ENDPOINTS: dict[str, str] = {
     "remove_password": "/api/v1/security/remove-password",
     "pdf_to_img": "/api/v1/convert/pdf/img",
     "img_to_pdf": "/api/v1/convert/img/pdf",
+    # 第一批新增 10 项
+    "page_numbers": "/api/v1/misc/add-page-numbers",
+    "n_up": "/api/v1/general/multi-page-layout",
+    "normalize_size": "/api/v1/general/scale-pages",
+    "crop": "/api/v1/general/crop",
+    "remove_blank": "/api/v1/general/remove-pages",
+    "extract_images": "/api/v1/misc/extract-images",
+    "overlay": "/api/v1/general/overlay-pdfs",
+    "metadata": "/api/v1/misc/update-metadata",
+    "flatten": "/api/v1/misc/flatten",
+    "pdf_text": "/api/v1/convert/pdf/text",
+}
+
+_POSITION_NAME_TO_CODE = {
+    "top_left": 1,
+    "top_center": 2,
+    "top_right": 3,
+    "middle_left": 4,
+    "middle_center": 5,
+    "middle_right": 6,
+    "bottom_left": 7,
+    "bottom_center": 8,
+    "bottom_right": 9,
 }
 
 _STOP = False
@@ -163,9 +189,9 @@ def build_stirling_request(
         fields.append(("customMode", "CUSTOM"))
         files_part.append(("fileInput", input_files[0].name, "application/pdf", input_files[0].read_bytes()))
 
-    elif operation == "remove_pages":
+    elif operation in ("remove_pages", "remove_blank"):
         page_numbers = str(params.get("page_numbers", "")).strip()
-        if not page_numbers or not PAGE_SPEC_RE.match(page_numbers):
+        if not page_numbers or page_numbers.lower() == "all" or not PAGE_SPEC_RE.match(page_numbers):
             raise ValueError("invalid_params")
         fields.append(("pageNumbers", page_numbers))
         files_part.append(("fileInput", input_files[0].name, "application/pdf", input_files[0].read_bytes()))
@@ -277,29 +303,157 @@ def build_stirling_request(
         files_part.append(("fileInput", input_files[0].name, "application/pdf", input_files[0].read_bytes()))
 
     elif operation == "img_to_pdf":
-        fit = str(params.get("fit_option", "fitDocumentToImage"))
+        fit = str(params.get("fit_option", "maintainAspectRatio"))
         if fit not in ("fitDocumentToImage", "fillPage", "maintainAspectRatio"):
-            fit = "fitDocumentToImage"
+            fit = "maintainAspectRatio"
         fields.append(("fitOption", fit))
         fields.append(("colorType", "color"))
         fields.append(("autoRotate", "false"))
         for p in input_files:
             files_part.append(("fileInput", p.name, _guess_mime(p.name), p.read_bytes()))
 
+    # --- 第一批新增 10 项 PDF 办公操作 ---
+    elif operation == "page_numbers":
+        pos_raw = params.get("position", "bottom_center")
+        if isinstance(pos_raw, str) and pos_raw.strip().lower() in _POSITION_NAME_TO_CODE:
+            pos_code = _POSITION_NAME_TO_CODE[pos_raw.strip().lower()]
+        else:
+            try:
+                pos_code = int(pos_raw)
+            except (TypeError, ValueError):
+                raise ValueError("invalid_params")
+        if pos_code not in range(1, 10):
+            raise ValueError("invalid_params")
+
+        try:
+            start_num = int(params.get("starting_number", 1))
+            font_size = float(params.get("font_size", 12))
+        except (TypeError, ValueError):
+            raise ValueError("invalid_params")
+        if start_num < 1 or start_num > 9999 or font_size < 6 or font_size > 48:
+            raise ValueError("invalid_params")
+
+        page_numbers = str(params.get("page_numbers", "all")).strip() or "all"
+        if not PAGE_SPEC_RE.match(page_numbers):
+            raise ValueError("invalid_params")
+        margin = str(params.get("margin", "medium")).strip().lower()
+        if margin not in ("small", "medium", "large", "x-large"):
+            margin = "medium"
+        custom_text = str(params.get("custom_text", "{n}")).strip() or "{n}"
+        if len(custom_text) > 40:
+            raise ValueError("invalid_params")
+
+        fields.append(("pageNumbers", page_numbers))
+        fields.append(("pagesToNumber", page_numbers))
+        fields.append(("customMargin", margin))
+        fields.append(("position", str(pos_code)))
+        fields.append(("startingNumber", str(start_num)))
+        fields.append(("fontSize", f"{font_size:g}"))
+        fields.append(("fontType", "helvetica"))
+        fields.append(("customText", custom_text))
+        files_part.append(("fileInput", input_files[0].name, "application/pdf", input_files[0].read_bytes()))
+
+    elif operation == "n_up":
+        try:
+            pps = int(params.get("pages_per_sheet", 2))
+        except (TypeError, ValueError):
+            raise ValueError("invalid_params")
+        if pps not in (2, 4):
+            raise ValueError("invalid_params")
+        fields.append(("pagesPerSheet", str(pps)))
+        fields.append(("addBorder", "true" if params.get("add_border", False) else "false"))
+        files_part.append(("fileInput", input_files[0].name, "application/pdf", input_files[0].read_bytes()))
+
+    elif operation == "normalize_size":
+        page_size = str(params.get("page_size", "A4")).strip().upper()
+        if page_size != "A4":
+            raise ValueError("invalid_params")
+        fields.append(("pageSize", page_size))
+        fields.append(("scaleFactor", "1.0"))
+        files_part.append(("fileInput", input_files[0].name, "application/pdf", input_files[0].read_bytes()))
+
+    elif operation == "crop":
+        try:
+            x = float(params["x"])
+            y = float(params["y"])
+            w = float(params["width"])
+            h = float(params["height"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("invalid_params")
+        if x < 0 or y < 0 or w < 10.0 or h < 10.0:
+            raise ValueError("invalid_params")
+        fields.append(("x", f"{x:.2f}"))
+        fields.append(("y", f"{y:.2f}"))
+        fields.append(("width", f"{w:.2f}"))
+        fields.append(("height", f"{h:.2f}"))
+        files_part.append(("fileInput", input_files[0].name, "application/pdf", input_files[0].read_bytes()))
+
+    elif operation == "extract_images":
+        img_fmt = str(params.get("image_format", "png")).strip().lower()
+        if img_fmt not in ("png", "jpg", "jpeg"):
+            raise ValueError("invalid_params")
+        if img_fmt == "jpg":
+            img_fmt = "jpeg"
+        fields.append(("format", img_fmt))
+        fields.append(("allowDuplicates", "true" if params.get("allow_duplicates", False) else "false"))
+        files_part.append(("fileInput", input_files[0].name, "application/pdf", input_files[0].read_bytes()))
+
+    elif operation == "overlay":
+        if len(input_files) != 2:
+            raise ValueError("invalid_params")
+        pos = str(params.get("position", "background")).strip().lower()
+        if pos not in ("background", "foreground"):
+            raise ValueError("invalid_params")
+        # Stirling-PDF v0.46.2 OverlayPdfsRequest: 0=Foreground(置于正文上方), 1=Background(置于正文下方)
+        fields.append(("overlayPosition", "1" if pos == "background" else "0"))
+        fields.append(("overlayMode", "SequentialOverlay"))
+        files_part.append(("fileInput", input_files[0].name, "application/pdf", input_files[0].read_bytes()))
+        files_part.append(("overlayFiles", input_files[1].name, "application/pdf", input_files[1].read_bytes()))
+
+    elif operation == "metadata":
+        mode = str(params.get("mode", "clear")).strip().lower()
+        if mode not in ("clear", "edit"):
+            raise ValueError("invalid_params")
+        if mode == "clear":
+            fields.append(("deleteAll", "true"))
+        else:
+            fields.append(("deleteAll", "false"))
+            for key in ("title", "author", "subject", "keywords", "creator"):
+                val = params.get(key)
+                if val is not None:
+                    fields.append((key, str(val)[:200]))
+        files_part.append(("fileInput", input_files[0].name, "application/pdf", input_files[0].read_bytes()))
+
+    elif operation == "flatten":
+        scope = str(params.get("scope", "forms")).strip().lower()
+        if scope not in ("forms", "all"):
+            raise ValueError("invalid_params")
+        fields.append(("flattenOnlyForms", "true" if scope == "forms" else "false"))
+        files_part.append(("fileInput", input_files[0].name, "application/pdf", input_files[0].read_bytes()))
+
+    elif operation == "pdf_text":
+        fields.append(("outputFormat", "txt"))
+        files_part.append(("fileInput", input_files[0].name, "application/pdf", input_files[0].read_bytes()))
+
     return endpoint, fields, files_part
 
 
 def _detect_output_type(content_type: str, operation: str, magic: bytes) -> tuple[str, str]:
     ct = (content_type or "").split(";")[0].strip().lower()
+    if operation == "pdf_text" or ct == "text/plain":
+        return "text/plain; charset=utf-8", ".txt"
     if magic.startswith(b"%PDF-") or ct == "application/pdf":
         return "application/pdf", ".pdf"
-    if magic.startswith(b"PK\x03\x04") or ct in ("application/zip", "application/x-zip-compressed"):
+    if magic.startswith((b"PK\x03\x04", b"PK\x05\x06")) or ct in (
+        "application/zip",
+        "application/x-zip-compressed",
+    ):
         return "application/zip", ".zip"
     if magic.startswith(b"\x89PNG\r\n\x1a\n") or ct == "image/png":
         return "image/png", ".png"
     if magic.startswith(b"\xff\xd8\xff") or ct in ("image/jpeg", "image/jpg"):
         return "image/jpeg", ".jpg"
-    if operation in ("split_pages", "split_by_count"):
+    if operation in ("split_pages", "split_by_count", "extract_images"):
         return "application/zip", ".zip"
     return "application/octet-stream", ".bin"
 
@@ -311,13 +465,14 @@ def _write_result_atomic(
     output_src: Path | None = None,
     output_filename: str | None = None,
 ) -> None:
+    payload = {"schema_version": MANIFEST_SCHEMA_VERSION, **meta}
     tmp_ready = spool_dir / "ready" / f"{job_id}.tmp"
     final_ready = spool_dir / "ready" / job_id
     _safe_remove(tmp_ready)
     tmp_ready.mkdir(parents=True, exist_ok=True)
     if output_src is not None and output_filename is not None:
         shutil.move(str(output_src), str(tmp_ready / output_filename))
-    (tmp_ready / "result.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    (tmp_ready / "result.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     _safe_remove(final_ready)
     tmp_ready.rename(final_ready)
 
@@ -338,6 +493,83 @@ def check_stirling_up(base_url: str = STIRLING_BASE_URL) -> bool:
         return False
     finally:
         conn.close()
+
+
+def _call_stirling_to_file(
+    *,
+    base_url: str,
+    endpoint: str,
+    fields: list[tuple[str, str]],
+    files_part: list[tuple[str, str, str, bytes]],
+    dest_path: Path,
+    cancel_marker: Path,
+    max_output_bytes: int,
+    timeout_seconds: int,
+) -> tuple[bool, int, str, bytes, str]:
+    """向本机回环 Stirling-PDF 发起单次 POST 并流式落盘到 dest_path。
+
+    返回: (ok, status_or_bytes, content_type_or_err_code, magic, err_body)
+    """
+    content_type, body = _encode_multipart(fields, files_part)
+    host, port = _assert_loopback(base_url)
+    conn = http.client.HTTPConnection(host, port, timeout=timeout_seconds)
+    try:
+        conn.request(
+            "POST",
+            endpoint,
+            body=body,
+            headers={"Content-Type": content_type, "Content-Length": str(len(body))},
+        )
+        resp = conn.getresponse()
+        if resp.status != 200:
+            err_body = resp.read(2048).decode("utf-8", errors="ignore").lower()
+            return False, resp.status, "http_error", b"", err_body
+
+        total_out = 0
+        magic = b""
+        with dest_path.open("wb") as fh:
+            while True:
+                if cancel_marker.exists():
+                    _safe_remove(dest_path)
+                    return False, 0, "cancelled", b"", ""
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                if not magic:
+                    magic = chunk[:16]
+                total_out += len(chunk)
+                if total_out > max_output_bytes:
+                    _safe_remove(dest_path)
+                    return False, total_out, "output_size_exceeded", b"", ""
+                fh.write(chunk)
+        return True, total_out, resp.getheader("Content-Type", ""), magic, ""
+    finally:
+        conn.close()
+
+
+def _validate_extracted_images_zip(zip_path: Path, max_uncompressed_bytes: int) -> tuple[bool, int, str, str]:
+    """校验提取图片 ZIP 非空且总解压字节不超限，防止空包或解压炸弹。"""
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            infos = [info for info in zf.infolist() if not info.is_dir()]
+            if not infos:
+                return (
+                    False,
+                    0,
+                    "no_images_found",
+                    "该 PDF 中未检测到内嵌图片；如需将整页转为图片，请使用“PDF 转图片”。",
+                )
+            total_uncompressed = sum(max(0, info.file_size) for info in infos)
+            if total_uncompressed > max_uncompressed_bytes:
+                return (
+                    False,
+                    len(infos),
+                    "output_size_exceeded",
+                    "提取出的图片总大小超过限制，已放弃并清理。",
+                )
+            return True, len(infos), "", ""
+    except zipfile.BadZipFile:
+        return False, 0, "processing_failed", "提取图片压缩包损坏，请重试。"
 
 
 def process_job_dir(
@@ -372,6 +604,10 @@ def process_job_dir(
         op = str(manifest.get("operation", ""))
         params = manifest.get("params") or {}
         files_meta = manifest.get("files") or []
+        budget = manifest.get("budget") or {}
+        eff_max_out = min(max_output_bytes, int(budget.get("max_output_bytes", max_output_bytes)))
+        eff_timeout = min(timeout_seconds, max(5, int(budget.get("remaining_seconds", timeout_seconds))))
+
         input_paths: list[Path] = []
         for item in files_meta:
             fname = str(item.get("filename", ""))
@@ -393,108 +629,193 @@ def process_job_dir(
                 )
                 return
 
-        endpoint, fields, files_part = build_stirling_request(op, params, input_paths, secrets_payload)
-        content_type, body = _encode_multipart(fields, files_part)
+        # 特殊预定义二步操作 1：pdf_text 指定非全页范围时，先通过 rearrange-pages 筛出目标页
+        active_inputs = input_paths
+        if op == "pdf_text":
+            page_spec = str(params.get("page_numbers", "all")).strip() or "all"
+            if page_spec.lower() != "all":
+                pre_ep, pre_fields, pre_files = build_stirling_request(
+                    "rearrange", {"page_numbers": page_spec}, input_paths
+                )
+                subset_path = work_dir / "subset.pdf"
+                ok_pre, _, pre_tag, _, _ = _call_stirling_to_file(
+                    base_url=base_url,
+                    endpoint=pre_ep,
+                    fields=pre_fields,
+                    files_part=pre_files,
+                    dest_path=subset_path,
+                    cancel_marker=cancel_marker,
+                    max_output_bytes=eff_max_out,
+                    timeout_seconds=eff_timeout,
+                )
+                if not ok_pre:
+                    if pre_tag == "cancelled":
+                        return
+                    code = "output_size_exceeded" if pre_tag == "output_size_exceeded" else "processing_failed"
+                    msg = (
+                        "输出结果超过 100 MiB 上限，已放弃并清理。"
+                        if code == "output_size_exceeded"
+                        else "按范围提取页面失败，请检查页码范围后重试。"
+                    )
+                    _write_result_atomic(spool_dir, job_id, {"ok": False, "error_code": code, "error_message": msg})
+                    return
+                active_inputs = [subset_path]
+
+        endpoint, fields, files_part = build_stirling_request(op, params, active_inputs, secrets_payload)
         # 立即释放内存中的口令引用
         secrets_payload = None
+
+        out_tmp = work_dir / "output.bin"
+        ok_main, size_or_status, resp_ct, magic, err_body = _call_stirling_to_file(
+            base_url=base_url,
+            endpoint=endpoint,
+            fields=fields,
+            files_part=files_part,
+            dest_path=out_tmp,
+            cancel_marker=cancel_marker,
+            max_output_bytes=eff_max_out,
+            timeout_seconds=eff_timeout,
+        )
         fields.clear()
 
-        host, port = _assert_loopback(base_url)
-        conn = http.client.HTTPConnection(host, port, timeout=timeout_seconds)
-        try:
-            conn.request(
-                "POST",
-                endpoint,
-                body=body,
-                headers={"Content-Type": content_type, "Content-Length": str(len(body))},
-            )
-            resp = conn.getresponse()
-
-            if resp.status != 200:
-                err_body = resp.read(2048).decode("utf-8", errors="ignore").lower()
-                if op == "remove_password" and (
-                    resp.status in (400, 401, 403, 422, 500)
-                    and any(k in err_body for k in ("password", "decrypt", "invalid", "incorrect"))
-                ):
-                    _write_result_atomic(
-                        spool_dir,
-                        job_id,
-                        {
-                            "ok": False,
-                            "error_code": "wrong_password",
-                            "error_message": "PDF 口令不正确，已停止解密，请核对后重试。",
-                        },
-                    )
-                else:
-                    _write_result_atomic(
-                        spool_dir,
-                        job_id,
-                        {
-                            "ok": False,
-                            "error_code": "processing_failed",
-                            "error_message": "PDF 处理失败，请检查文件是否损坏或受保护后重试。",
-                        },
-                    )
+        if not ok_main:
+            if resp_ct == "cancelled":
                 return
+            if resp_ct == "output_size_exceeded":
+                _write_result_atomic(
+                    spool_dir,
+                    job_id,
+                    {
+                        "ok": False,
+                        "error_code": "output_size_exceeded",
+                        "error_message": "输出结果超过 100 MiB 上限，已放弃并清理。",
+                    },
+                )
+                return
+            if op == "remove_password" and (
+                size_or_status in (400, 401, 403, 422, 500)
+                and any(k in err_body for k in ("password", "decrypt", "invalid", "incorrect"))
+            ):
+                _write_result_atomic(
+                    spool_dir,
+                    job_id,
+                    {
+                        "ok": False,
+                        "error_code": "wrong_password",
+                        "error_message": "PDF 口令不正确，已停止解密，请核对后重试。",
+                    },
+                )
+            else:
+                _write_result_atomic(
+                    spool_dir,
+                    job_id,
+                    {
+                        "ok": False,
+                        "error_code": "processing_failed",
+                        "error_message": "PDF 处理失败，请检查文件是否损坏或受保护后重试。",
+                    },
+                )
+            return
 
-            out_tmp = work_dir / "output.bin"
-            total_out = 0
-            magic = b""
-            with out_tmp.open("wb") as fh:
-                while True:
-                    if cancel_marker.exists():
-                        _safe_remove(out_tmp)
-                        return
-                    chunk = resp.read(256 * 1024)
-                    if not chunk:
-                        break
-                    if not magic:
-                        magic = chunk[:16]
-                    total_out += len(chunk)
-                    if total_out > max_output_bytes:
-                        _safe_remove(out_tmp)
-                        _write_result_atomic(
-                            spool_dir,
-                            job_id,
-                            {
-                                "ok": False,
-                                "error_code": "output_size_exceeded",
-                                "error_message": "输出结果超过 100 MiB 上限，已放弃并清理。",
-                            },
-                        )
-                        return
-                    fh.write(chunk)
+        total_out = size_or_status
 
-            if total_out == 0:
+        # 特殊预定义二步操作 2：merge 选择“统一 A4”时，接通同一 normalize_size 标准化步骤
+        if op == "merge" and str(params.get("page_size", "keep")).lower() == "a4":
+            merged_tmp = work_dir / "merged_step1.pdf"
+            out_tmp.rename(merged_tmp)
+            norm_ep, norm_fields, norm_files = build_stirling_request(
+                "normalize_size",
+                {"page_size": "A4", "orientation": params.get("orientation", "auto")},
+                [merged_tmp],
+            )
+            ok_norm, norm_size, norm_ct, norm_magic, _ = _call_stirling_to_file(
+                base_url=base_url,
+                endpoint=norm_ep,
+                fields=norm_fields,
+                files_part=norm_files,
+                dest_path=out_tmp,
+                cancel_marker=cancel_marker,
+                max_output_bytes=eff_max_out,
+                timeout_seconds=max(5, int(eff_timeout - (time.monotonic() - started))),
+            )
+            _safe_remove(merged_tmp)
+            if not ok_norm:
+                if norm_ct == "cancelled":
+                    return
+                code = "output_size_exceeded" if norm_ct == "output_size_exceeded" else "processing_failed"
+                msg = (
+                    "输出结果超过 100 MiB 上限，已放弃并清理。"
+                    if code == "output_size_exceeded"
+                    else "合并后统一 A4 尺寸失败，请重试。"
+                )
+                _write_result_atomic(spool_dir, job_id, {"ok": False, "error_code": code, "error_message": msg})
+                return
+            total_out, resp_ct, magic = norm_size, norm_ct, norm_magic
+
+        if total_out == 0:
+            if op == "pdf_text":
+                _write_result_atomic(
+                    spool_dir,
+                    job_id,
+                    {
+                        "ok": False,
+                        "error_code": "no_text_layer",
+                        "error_message": "所选页面未检测到可提取的文字层，扫描件请使用“扫描件转文字”。",
+                    },
+                )
+            else:
                 _write_result_atomic(
                     spool_dir,
                     job_id,
                     {"ok": False, "error_code": "processing_failed", "error_message": "处理未生成有效输出。"},
                 )
+            return
+
+        item_count: int | None = None
+        if op == "extract_images":
+            ok_zip, item_count, z_code, z_msg = _validate_extracted_images_zip(out_tmp, eff_max_out)
+            if not ok_zip:
+                _safe_remove(out_tmp)
+                _write_result_atomic(spool_dir, job_id, {"ok": False, "error_code": z_code, "error_message": z_msg})
                 return
 
-            out_mime, out_ext = _detect_output_type(resp.getheader("Content-Type", ""), op, magic)
-            out_filename = f"result{out_ext}"
-            _write_result_atomic(
-                spool_dir,
-                job_id,
-                {
-                    "ok": True,
-                    "output_filename": out_filename,
-                    "output_mime": out_mime,
-                    "output_extension": out_ext,
-                    "output_bytes": total_out,
-                    "page_count": None,
-                },
-                output_src=out_tmp,
-                output_filename=out_filename,
-            )
-            _log(
-                f"job_done job={job_id[:8]} op={op} ok=true out_bytes={total_out} "
-                f"duration_ms={int((time.monotonic() - started) * 1000)}"
-            )
-        finally:
-            conn.close()
+        if op == "pdf_text":
+            txt_content = out_tmp.read_text(encoding="utf-8", errors="replace").strip()
+            if not txt_content:
+                _safe_remove(out_tmp)
+                _write_result_atomic(
+                    spool_dir,
+                    job_id,
+                    {
+                        "ok": False,
+                        "error_code": "no_text_layer",
+                        "error_message": "所选页面未检测到可提取的文字层，扫描件请使用“扫描件转文字”。",
+                    },
+                )
+                return
+
+        out_mime, out_ext = _detect_output_type(resp_ct, op, magic)
+        out_filename = f"result{out_ext}"
+        _write_result_atomic(
+            spool_dir,
+            job_id,
+            {
+                "ok": True,
+                "output_filename": out_filename,
+                "output_mime": out_mime,
+                "output_extension": out_ext,
+                "output_bytes": total_out,
+                "page_count": None,
+                "item_count": item_count,
+                "warnings": [],
+            },
+            output_src=out_tmp,
+            output_filename=out_filename,
+        )
+        _log(
+            f"job_done job={job_id[:8]} op={op} ok=true out_bytes={total_out} "
+            f"duration_ms={int((time.monotonic() - started) * 1000)}"
+        )
     except ValueError as exc:
         code = str(exc)
         msg_map = {

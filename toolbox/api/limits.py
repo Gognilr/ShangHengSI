@@ -1,7 +1,8 @@
-"""匿名工具箱集中限额配置、滑动窗口限流与文件预检。
+"""匿名工具箱集中限额配置、统一操作表、滑动窗口限流与文件预检。
 
-所有默认上限严格对应开发任务书与详细设计，统一由此处读取并通过
-GET /api/toolbox/v1/capabilities 下发给前端，避免前后端维护两套配额。
+所有默认上限与操作契约统一由此处维护，并通过 GET /api/toolbox/v1/capabilities 下发给前端。
+TB2-01 保留原 12 项并完成第一批 10 项 PDF 办公操作，同时预留 Office（TB2-02）、
+OCR（TB2-03）与混合合并的统一契约；未安装引擎对应的操作不会宣告可用。
 """
 from __future__ import annotations
 
@@ -10,7 +11,7 @@ import os
 import re
 import time
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 try:
@@ -25,26 +26,71 @@ except ImportError:  # pragma: no cover
     UnidentifiedImageError = Exception
 
 
+PDF_EXTENSIONS = (".pdf",)
+IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png")
+PDF_OR_IMAGE_EXTENSIONS = (".pdf", ".jpg", ".jpeg", ".png")
+WORD_EXTENSIONS = (".doc", ".docx")
+EXCEL_EXTENSIONS = (".xls", ".xlsx")
+SLIDES_EXTENSIONS = (".ppt", ".pptx")
+OFFICE_EXTENSIONS = (".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx")
+MIXED_EXTENSIONS = (".pdf", ".jpg", ".jpeg", ".png", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx")
+
+OUTPUT_MIME_BY_KIND: dict[str, tuple[str, ...]] = {
+    "pdf": ("application/pdf",),
+    "zip": ("application/zip",),
+    "image_or_zip": ("image/png", "image/jpeg", "application/zip"),
+    "txt": ("text/plain", "text/plain; charset=utf-8"),
+    "docx": ("application/vnd.openxmlformats-officedocument.wordprocessingml.document",),
+    "xlsx": ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",),
+}
+
+
 @dataclass(frozen=True)
 class OperationSpec:
-    """白名单 PDF 操作定义。"""
+    """统一白名单操作定义（跨 PDF / Office / OCR / 混合合并引擎）。"""
 
     code: str
     label: str
-    stirling_path: str
-    input_kind: str  # "pdf" | "image" | "pdf_optional_image"
+    engine: str  # "pdf" | "office" | "ocr" | "mixed"
+    stirling_path: str | None
+    input_kind: str  # "pdf" | "image" | "pdf_optional_image" | "pdf_pair" | "office" | "pdf_or_image" | "mixed"
     min_files: int
     max_files: int
     modifies_pdf: bool
     uses_password: bool
-    output_kind: str  # "pdf" | "zip" | "image_or_zip"
+    output_kind: str  # "pdf" | "zip" | "image_or_zip" | "txt" | "docx" | "xlsx"
+    accepted_extensions: tuple[str, ...] = PDF_EXTENSIONS
+    legacy_v1: bool = False
+    implemented: bool = True
+    default_params: tuple[tuple[str, Any], ...] = ()
+    options: tuple[tuple[str, Any], ...] = ()
+
+    def to_capability_dict(self, *, available: bool, reason: str | None) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "label": self.label,
+            "engine": self.engine,
+            "available": available,
+            "reason": reason,
+            "input_kind": self.input_kind,
+            "accepted_extensions": list(self.accepted_extensions),
+            "min_files": self.min_files,
+            "max_files": self.max_files,
+            "modifies_pdf": self.modifies_pdf,
+            "uses_password": self.uses_password,
+            "output_kind": self.output_kind,
+            "default_params": dict(self.default_params),
+            "options": dict(self.options),
+        }
 
 
-# 12 个固定 Stirling-PDF v0.46.2 REST 白名单操作（统一前缀 /api/v1/）
+# 第一批全部 22 项 PDF 办公操作（原 12 项 + 新增 10 项），严格对应任务书第 3 节与定稿样稿
 OPERATIONS: dict[str, OperationSpec] = {
+    # --- 原 12 项（完全保留，legacy_v1=True） ---
     "merge": OperationSpec(
         code="merge",
         label="合并 PDF",
+        engine="pdf",
         stirling_path="/api/v1/general/merge-pdfs",
         input_kind="pdf",
         min_files=2,
@@ -52,10 +98,18 @@ OPERATIONS: dict[str, OperationSpec] = {
         modifies_pdf=True,
         uses_password=False,
         output_kind="pdf",
+        accepted_extensions=PDF_EXTENSIONS,
+        legacy_v1=True,
+        default_params=(("page_size", "keep"), ("orientation", "auto")),
+        options=(
+            ("page_size", ["keep", "a4"]),
+            ("orientation", ["auto", "portrait", "landscape"]),
+        ),
     ),
     "rearrange": OperationSpec(
         code="rearrange",
-        label="提取与重排页面",
+        label="提取与重排",
+        engine="pdf",
         stirling_path="/api/v1/general/rearrange-pages",
         input_kind="pdf",
         min_files=1,
@@ -63,10 +117,13 @@ OPERATIONS: dict[str, OperationSpec] = {
         modifies_pdf=True,
         uses_password=False,
         output_kind="pdf",
+        accepted_extensions=PDF_EXTENSIONS,
+        legacy_v1=True,
     ),
     "remove_pages": OperationSpec(
         code="remove_pages",
         label="删除页面",
+        engine="pdf",
         stirling_path="/api/v1/general/remove-pages",
         input_kind="pdf",
         min_files=1,
@@ -74,10 +131,13 @@ OPERATIONS: dict[str, OperationSpec] = {
         modifies_pdf=True,
         uses_password=False,
         output_kind="pdf",
+        accepted_extensions=PDF_EXTENSIONS,
+        legacy_v1=True,
     ),
     "rotate": OperationSpec(
         code="rotate",
-        label="整份旋转",
+        label="旋转 PDF",
+        engine="pdf",
         stirling_path="/api/v1/general/rotate-pdf",
         input_kind="pdf",
         min_files=1,
@@ -85,10 +145,15 @@ OPERATIONS: dict[str, OperationSpec] = {
         modifies_pdf=True,
         uses_password=False,
         output_kind="pdf",
+        accepted_extensions=PDF_EXTENSIONS,
+        legacy_v1=True,
+        default_params=(("angle", 90),),
+        options=(("angle", [90, -90, 180, 270, -180, -270]),),
     ),
     "split_pages": OperationSpec(
         code="split_pages",
         label="按分割点拆分",
+        engine="pdf",
         stirling_path="/api/v1/general/split-pages",
         input_kind="pdf",
         min_files=1,
@@ -96,10 +161,13 @@ OPERATIONS: dict[str, OperationSpec] = {
         modifies_pdf=True,
         uses_password=False,
         output_kind="zip",
+        accepted_extensions=PDF_EXTENSIONS,
+        legacy_v1=True,
     ),
     "split_by_count": OperationSpec(
         code="split_by_count",
         label="按每份页数拆分",
+        engine="pdf",
         stirling_path="/api/v1/general/split-by-size-or-count",
         input_kind="pdf",
         min_files=1,
@@ -107,10 +175,15 @@ OPERATIONS: dict[str, OperationSpec] = {
         modifies_pdf=True,
         uses_password=False,
         output_kind="zip",
+        accepted_extensions=PDF_EXTENSIONS,
+        legacy_v1=True,
+        default_params=(("pages_per_file", 1),),
+        options=(("pages_per_file", {"min": 1, "max": 200}),),
     ),
     "compress": OperationSpec(
         code="compress",
         label="压缩 PDF",
+        engine="pdf",
         stirling_path="/api/v1/misc/compress-pdf",
         input_kind="pdf",
         min_files=1,
@@ -118,10 +191,15 @@ OPERATIONS: dict[str, OperationSpec] = {
         modifies_pdf=True,
         uses_password=False,
         output_kind="pdf",
+        accepted_extensions=PDF_EXTENSIONS,
+        legacy_v1=True,
+        default_params=(("optimize_level", 2),),
+        options=(("optimize_level", {"min": 1, "max": 9}),),
     ),
     "watermark": OperationSpec(
         code="watermark",
         label="添加水印",
+        engine="pdf",
         stirling_path="/api/v1/security/add-watermark",
         input_kind="pdf_optional_image",
         min_files=1,
@@ -129,10 +207,21 @@ OPERATIONS: dict[str, OperationSpec] = {
         modifies_pdf=True,
         uses_password=False,
         output_kind="pdf",
+        accepted_extensions=PDF_OR_IMAGE_EXTENSIONS,
+        legacy_v1=True,
+        default_params=(
+            ("watermark_type", "text"),
+            ("font_size", 28),
+            ("rotation", 45),
+            ("opacity", 0.35),
+            ("color", "#666666"),
+        ),
+        options=(("watermark_type", ["text", "image"]),),
     ),
     "add_password": OperationSpec(
         code="add_password",
         label="PDF 加密",
+        engine="pdf",
         stirling_path="/api/v1/security/add-password",
         input_kind="pdf",
         min_files=1,
@@ -140,10 +229,14 @@ OPERATIONS: dict[str, OperationSpec] = {
         modifies_pdf=True,
         uses_password=True,
         output_kind="pdf",
+        accepted_extensions=PDF_EXTENSIONS,
+        legacy_v1=True,
+        default_params=(("can_print", True), ("can_copy", False), ("can_modify", False)),
     ),
     "remove_password": OperationSpec(
         code="remove_password",
         label="PDF 解密",
+        engine="pdf",
         stirling_path="/api/v1/security/remove-password",
         input_kind="pdf",
         min_files=1,
@@ -151,10 +244,13 @@ OPERATIONS: dict[str, OperationSpec] = {
         modifies_pdf=True,
         uses_password=True,
         output_kind="pdf",
+        accepted_extensions=PDF_EXTENSIONS,
+        legacy_v1=True,
     ),
     "pdf_to_img": OperationSpec(
         code="pdf_to_img",
         label="PDF 转图片",
+        engine="pdf",
         stirling_path="/api/v1/convert/pdf/img",
         input_kind="pdf",
         min_files=1,
@@ -162,10 +258,15 @@ OPERATIONS: dict[str, OperationSpec] = {
         modifies_pdf=False,  # 只读渲染，允许已签章 PDF
         uses_password=False,
         output_kind="image_or_zip",
+        accepted_extensions=PDF_EXTENSIONS,
+        legacy_v1=True,
+        default_params=(("image_format", "png"), ("dpi", 150)),
+        options=(("image_format", ["png", "jpeg"]), ("dpi", {"min": 72, "max": 300})),
     ),
     "img_to_pdf": OperationSpec(
         code="img_to_pdf",
         label="图片转 PDF",
+        engine="pdf",
         stirling_path="/api/v1/convert/img/pdf",
         input_kind="image",
         min_files=1,
@@ -173,8 +274,375 @@ OPERATIONS: dict[str, OperationSpec] = {
         modifies_pdf=False,
         uses_password=False,
         output_kind="pdf",
+        accepted_extensions=IMAGE_EXTENSIONS,
+        legacy_v1=True,
+        default_params=(("fit_option", "maintainAspectRatio"),),
+        options=(("fit_option", ["maintainAspectRatio", "fitDocumentToImage", "fillPage"]),),
+    ),
+    # --- 第一批新增 10 项 PDF 办公操作 ---
+    "page_numbers": OperationSpec(
+        code="page_numbers",
+        label="添加页码",
+        engine="pdf",
+        stirling_path="/api/v1/misc/add-page-numbers",
+        input_kind="pdf",
+        min_files=1,
+        max_files=1,
+        modifies_pdf=True,
+        uses_password=False,
+        output_kind="pdf",
+        accepted_extensions=PDF_EXTENSIONS,
+        default_params=(
+            ("position", "bottom_center"),
+            ("starting_number", 1),
+            ("page_numbers", "all"),
+            ("skip_first_page", False),
+            ("font_size", 12),
+            ("margin", "medium"),
+            ("custom_text", "{n}"),
+        ),
+        options=(
+            ("position", ["bottom_center", "bottom_right", "bottom_left"]),
+            ("starting_number", {"min": 1, "max": 9999}),
+            ("margin", ["small", "medium", "large"]),
+            ("font_size", {"min": 6, "max": 48}),
+        ),
+    ),
+    "n_up": OperationSpec(
+        code="n_up",
+        label="多页合一",
+        engine="pdf",
+        stirling_path="/api/v1/general/multi-page-layout",
+        input_kind="pdf",
+        min_files=1,
+        max_files=1,
+        modifies_pdf=True,
+        uses_password=False,
+        output_kind="pdf",
+        accepted_extensions=PDF_EXTENSIONS,
+        default_params=(("pages_per_sheet", 2), ("add_border", False)),
+        options=(("pages_per_sheet", [2, 4]),),
+    ),
+    "normalize_size": OperationSpec(
+        code="normalize_size",
+        label="统一纸张尺寸",
+        engine="pdf",
+        stirling_path="/api/v1/general/scale-pages",
+        input_kind="pdf",
+        min_files=1,
+        max_files=1,
+        modifies_pdf=True,
+        uses_password=False,
+        output_kind="pdf",
+        accepted_extensions=PDF_EXTENSIONS,
+        default_params=(("page_size", "A4"), ("orientation", "auto")),
+        options=(
+            ("page_size", ["A4"]),
+            ("orientation", ["auto", "portrait", "landscape"]),
+        ),
+    ),
+    "crop": OperationSpec(
+        code="crop",
+        label="裁剪页面",
+        engine="pdf",
+        stirling_path="/api/v1/general/crop",
+        input_kind="pdf",
+        min_files=1,
+        max_files=1,
+        modifies_pdf=True,
+        uses_password=False,
+        output_kind="pdf",
+        accepted_extensions=PDF_EXTENSIONS,
+        default_params=(("margin_mm", 10.0),),
+        options=(("margin_mm", {"min": 0.0, "max": 100.0, "presets": [5, 10, 15]}),),
+    ),
+    "remove_blank": OperationSpec(
+        code="remove_blank",
+        label="去空白页",
+        engine="pdf",
+        stirling_path="/api/v1/general/remove-pages",
+        input_kind="pdf",
+        min_files=1,
+        max_files=1,
+        modifies_pdf=True,
+        uses_password=False,
+        output_kind="pdf",
+        accepted_extensions=PDF_EXTENSIONS,
+        default_params=(),
+        options=(("requires_user_confirmed_pages", True),),
+    ),
+    "extract_images": OperationSpec(
+        code="extract_images",
+        label="提取图片",
+        engine="pdf",
+        stirling_path="/api/v1/misc/extract-images",
+        input_kind="pdf",
+        min_files=1,
+        max_files=1,
+        modifies_pdf=False,  # 只读提取内嵌图片，允许已签章 PDF
+        uses_password=False,
+        output_kind="zip",
+        accepted_extensions=PDF_EXTENSIONS,
+        default_params=(("image_format", "png"), ("allow_duplicates", False)),
+        options=(("image_format", ["png", "jpg"]),),
+    ),
+    "overlay": OperationSpec(
+        code="overlay",
+        label="套用底板",
+        engine="pdf",
+        stirling_path="/api/v1/general/overlay-pdfs",
+        input_kind="pdf_pair",
+        min_files=2,
+        max_files=2,
+        modifies_pdf=True,
+        uses_password=False,
+        output_kind="pdf",
+        accepted_extensions=PDF_EXTENSIONS,
+        default_params=(("position", "background"), ("repeat_mode", "repeat")),
+        options=(
+            ("position", ["background", "foreground"]),
+            ("repeat_mode", ["repeat", "match"]),
+        ),
+    ),
+    "metadata": OperationSpec(
+        code="metadata",
+        label="文档属性",
+        engine="pdf",
+        stirling_path="/api/v1/misc/update-metadata",
+        input_kind="pdf",
+        min_files=1,
+        max_files=1,
+        modifies_pdf=True,
+        uses_password=False,
+        output_kind="pdf",
+        accepted_extensions=PDF_EXTENSIONS,
+        default_params=(("mode", "clear"),),
+        options=(
+            ("mode", ["clear", "edit"]),
+            ("editable_fields", ["title", "author", "subject", "keywords", "creator"]),
+        ),
+    ),
+    "flatten": OperationSpec(
+        code="flatten",
+        label="PDF 扁平化",
+        engine="pdf",
+        stirling_path="/api/v1/misc/flatten",
+        input_kind="pdf",
+        min_files=1,
+        max_files=1,
+        modifies_pdf=True,
+        uses_password=False,
+        output_kind="pdf",
+        accepted_extensions=PDF_EXTENSIONS,
+        default_params=(("scope", "forms"),),
+        options=(("scope", ["forms", "all"]),),
+    ),
+    "pdf_text": OperationSpec(
+        code="pdf_text",
+        label="PDF 转文本",
+        engine="pdf",
+        stirling_path="/api/v1/convert/pdf/text",
+        input_kind="pdf",
+        min_files=1,
+        max_files=1,
+        modifies_pdf=False,  # 只读提取文字层，允许已签章 PDF
+        uses_password=False,
+        output_kind="txt",
+        accepted_extensions=PDF_EXTENSIONS,
+        default_params=(("page_numbers", "all"),),
     ),
 }
+
+
+# 预留的 TB2-02（Office 与混合合并）与 TB2-03（识别与文档输出）操作契约
+# 在对应引擎未安装或未实现时，不宣告可用，仅作为统一操作表与依赖校验的稳定锚点。
+RESERVED_OPERATIONS: dict[str, OperationSpec] = {
+    "word_pdf": OperationSpec(
+        code="word_pdf",
+        label="Word 转 PDF",
+        engine="office",
+        stirling_path=None,
+        input_kind="office",
+        min_files=1,
+        max_files=1,
+        modifies_pdf=False,
+        uses_password=False,
+        output_kind="pdf",
+        accepted_extensions=WORD_EXTENSIONS,
+        implemented=False,
+        default_params=(("page_numbers", "all"),),
+    ),
+    "excel_pdf": OperationSpec(
+        code="excel_pdf",
+        label="Excel 转 PDF",
+        engine="office",
+        stirling_path=None,
+        input_kind="office",
+        min_files=1,
+        max_files=1,
+        modifies_pdf=False,
+        uses_password=False,
+        output_kind="pdf",
+        accepted_extensions=EXCEL_EXTENSIONS,
+        implemented=False,
+        default_params=(("fit_to_page_width", False),),
+    ),
+    "slides_pdf": OperationSpec(
+        code="slides_pdf",
+        label="PPT 转 PDF",
+        engine="office",
+        stirling_path=None,
+        input_kind="office",
+        min_files=1,
+        max_files=1,
+        modifies_pdf=False,
+        uses_password=False,
+        output_kind="pdf",
+        accepted_extensions=SLIDES_EXTENSIONS,
+        implemented=False,
+        default_params=(("page_numbers", "all"),),
+    ),
+    "doc_docx": OperationSpec(
+        code="doc_docx",
+        label="DOC 转 DOCX",
+        engine="office",
+        stirling_path=None,
+        input_kind="office",
+        min_files=1,
+        max_files=1,
+        modifies_pdf=False,
+        uses_password=False,
+        output_kind="docx",
+        accepted_extensions=(".doc",),
+        implemented=False,
+    ),
+    "xls_xlsx": OperationSpec(
+        code="xls_xlsx",
+        label="XLS 转 XLSX",
+        engine="office",
+        stirling_path=None,
+        input_kind="office",
+        min_files=1,
+        max_files=1,
+        modifies_pdf=False,
+        uses_password=False,
+        output_kind="xlsx",
+        accepted_extensions=(".xls",),
+        implemented=False,
+    ),
+    "office_batch": OperationSpec(
+        code="office_batch",
+        label="批量转 PDF",
+        engine="office",
+        stirling_path=None,
+        input_kind="office",
+        min_files=2,
+        max_files=20,
+        modifies_pdf=False,
+        uses_password=False,
+        output_kind="zip",
+        accepted_extensions=OFFICE_EXTENSIONS,
+        implemented=False,
+    ),
+    "mixed_merge": OperationSpec(
+        code="mixed_merge",
+        label="混合文件合并",
+        engine="mixed",
+        stirling_path=None,
+        input_kind="mixed",
+        min_files=2,
+        max_files=30,
+        modifies_pdf=True,
+        uses_password=False,
+        output_kind="pdf",
+        accepted_extensions=MIXED_EXTENSIONS,
+        implemented=False,
+        default_params=(("page_size", "a4"), ("add_page_numbers", False)),
+        options=(
+            ("page_size", ["a4", "keep"]),
+            ("add_page_numbers", [False, True]),
+        ),
+    ),
+    "ocr_text": OperationSpec(
+        code="ocr_text",
+        label="扫描件转文字",
+        engine="ocr",
+        stirling_path=None,
+        input_kind="pdf_or_image",
+        min_files=1,
+        max_files=1,
+        modifies_pdf=False,
+        uses_password=False,
+        output_kind="txt",
+        accepted_extensions=PDF_OR_IMAGE_EXTENSIONS,
+        implemented=False,
+        default_params=(("layout_mode", "paragraph"),),
+        options=(("layout_mode", ["paragraph", "line"]),),
+    ),
+    "searchable_pdf": OperationSpec(
+        code="searchable_pdf",
+        label="可搜索 PDF",
+        engine="ocr",
+        stirling_path=None,
+        input_kind="pdf",
+        min_files=1,
+        max_files=1,
+        modifies_pdf=True,
+        uses_password=False,
+        output_kind="pdf",
+        accepted_extensions=PDF_EXTENSIONS,
+        implemented=False,
+    ),
+    "to_docx": OperationSpec(
+        code="to_docx",
+        label="PDF/图片转 Word",
+        engine="ocr",
+        stirling_path=None,
+        input_kind="pdf_or_image",
+        min_files=1,
+        max_files=1,
+        modifies_pdf=False,
+        uses_password=False,
+        output_kind="docx",
+        accepted_extensions=PDF_OR_IMAGE_EXTENSIONS,
+        implemented=False,
+        default_params=(("content_mode", "text_and_tables"),),
+        options=(("content_mode", ["text_and_tables", "text_only"]),),
+    ),
+    "to_xlsx": OperationSpec(
+        code="to_xlsx",
+        label="PDF/图片转 Excel",
+        engine="ocr",
+        stirling_path=None,
+        input_kind="pdf_or_image",
+        min_files=1,
+        max_files=1,
+        modifies_pdf=False,
+        uses_password=False,
+        output_kind="xlsx",
+        accepted_extensions=PDF_OR_IMAGE_EXTENSIONS,
+        implemented=False,
+        default_params=(("sheet_mode", "by_table"),),
+        options=(("sheet_mode", ["by_table", "by_page"]),),
+    ),
+    "text_batch": OperationSpec(
+        code="text_batch",
+        label="批量提取文字",
+        engine="ocr",
+        stirling_path=None,
+        input_kind="pdf",
+        min_files=2,
+        max_files=20,
+        modifies_pdf=False,
+        uses_password=False,
+        output_kind="zip",
+        accepted_extensions=PDF_EXTENSIONS,
+        implemented=False,
+        default_params=(("enable_ocr", True),),
+    ),
+}
+
+ALL_OPERATIONS: dict[str, OperationSpec] = {**OPERATIONS, **RESERVED_OPERATIONS}
 
 
 def _env_int(name: str, default: int) -> int:
@@ -186,9 +654,9 @@ def _env_int(name: str, default: int) -> int:
 
 @dataclass(frozen=True)
 class ToolboxLimits:
-    """首版默认上限，集中配置。"""
+    """集中上限配置（含跨引擎共享内存盘与分引擎预算起点）。"""
 
-    # PDF 调度
+    # 调度限额
     max_jobs_per_session: int = 1
     max_jobs_per_ip: int = 2
     ip_requests_per_minute: int = 6
@@ -198,7 +666,7 @@ class ToolboxLimits:
     max_wait_seconds: int = 90
     upload_window_seconds: int = 60
 
-    # PDF 文件
+    # 文件限额
     max_single_file_bytes: int = 30 * 1024 * 1024
     max_batch_files: int = 30
     max_batch_bytes: int = 100 * 1024 * 1024
@@ -207,7 +675,7 @@ class ToolboxLimits:
     max_single_image_pixels: int = 24_000_000
     max_total_image_pixels: int = 100_000_000
 
-    # PDF 时间与空间
+    # 时间与临时空间预算（合计 1 GiB，各引擎不得各自重复领取全额）
     process_timeout_seconds: int = 180
     result_ttl_seconds: int = 180
     max_job_lifetime_seconds: int = 900
@@ -344,10 +812,21 @@ class RateLimiter:
 
 
 @dataclass(frozen=True)
+class PdfPageMeta:
+    """单页物理尺寸（点）、旋转角度与是否存在文字层。"""
+
+    width_pt: float
+    height_pt: float
+    rotation: int
+    has_text: bool
+
+
+@dataclass(frozen=True)
 class PdfInspection:
     page_count: int
     is_encrypted: bool
     is_signed: bool
+    pages: tuple[PdfPageMeta, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)
@@ -365,12 +844,51 @@ _PDF_SIG_SUBFILTER_RE = re.compile(
 )
 _PDF_ENCRYPT_RE = re.compile(rb"/Encrypt\b")
 _PDF_PAGE_RE = re.compile(rb"/Type\s*/Page(?!s)\b")
+_PAGE_TOKEN_RE = re.compile(r"\A(\d+)(?:\s*-\s*(\d+))?\Z")
 
 
-def inspect_pdf_bytes(data: bytes) -> PdfInspection:
+def parse_page_numbers_spec(
+    spec: str,
+    total_pages: int,
+    *,
+    allow_all: bool = False,
+    allow_duplicates: bool = False,
+) -> list[int]:
+    """解析并校验页码范围字符串（如 '1,3,5-7' 或 'all'），返回 1-based 页号列表。"""
+    raw = (spec or "").strip()
+    if not raw:
+        raise ValueError("invalid_params")
+    if allow_all and raw.lower() == "all":
+        return list(range(1, total_pages + 1))
+
+    result: list[int] = []
+    seen: set[int] = set()
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            raise ValueError("invalid_params")
+        m = _PAGE_TOKEN_RE.match(token)
+        if not m:
+            raise ValueError("invalid_params")
+        start = int(m.group(1))
+        end = int(m.group(2)) if m.group(2) is not None else start
+        if start < 1 or end < 1 or start > total_pages or end > total_pages:
+            raise ValueError("page_out_of_range")
+        step = 1 if end >= start else -1
+        for p in range(start, end + step, step):
+            if not allow_duplicates and p in seen:
+                continue
+            seen.add(p)
+            result.append(p)
+    if not result:
+        raise ValueError("invalid_params")
+    return result
+
+
+def inspect_pdf_bytes(data: bytes, *, collect_page_meta: bool = False) -> PdfInspection:
     """校验 PDF 魔数、加密标记、电子签章与页数。
 
-    严格不依赖 PyMuPDF；优先用 pypdfium2 精确计页，加密或不可读时回退结构扫描。
+    严格不依赖 PyMuPDF；优先用 pypdfium2 精确计页，按需采集每页尺寸、旋转与文字层状态。
     """
     if len(data) < 8 or not data[:1024].lstrip().startswith(b"%PDF-"):
         raise ValueError("unsupported_file")
@@ -382,11 +900,33 @@ def inspect_pdf_bytes(data: bytes) -> PdfInspection:
     )
 
     page_count = 0
+    pages_meta: list[PdfPageMeta] = []
     if pdfium is not None and not is_encrypted:
         try:
             doc = pdfium.PdfDocument(data)
             try:
                 page_count = len(doc)
+                if collect_page_meta:
+                    for idx in range(page_count):
+                        page = doc[idx]
+                        try:
+                            w, h = page.get_size()
+                            rot = int(page.get_rotation())
+                            tp = page.get_textpage()
+                            try:
+                                has_text = bool(tp.get_text_bounded().strip())
+                            finally:
+                                tp.close()
+                            pages_meta.append(
+                                PdfPageMeta(
+                                    width_pt=float(w),
+                                    height_pt=float(h),
+                                    rotation=rot,
+                                    has_text=has_text,
+                                )
+                            )
+                        finally:
+                            page.close()
             finally:
                 doc.close()
         except Exception as exc:
@@ -408,6 +948,7 @@ def inspect_pdf_bytes(data: bytes) -> PdfInspection:
         page_count=page_count,
         is_encrypted=is_encrypted,
         is_signed=is_signed,
+        pages=tuple(pages_meta),
     )
 
 

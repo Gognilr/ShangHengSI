@@ -1,9 +1,11 @@
-"""与断网 PDF 容器交互的内存盘客户端与口令 Unix Socket 代理。
+"""与断网处理容器交互的内存盘客户端、多引擎注册表与口令 Unix Socket 代理。
 
 设计约束：
-- 非敏感文件与白名单参数经共享内存盘 /spool 交换，先写 .tmp 再原子改名。
+- 非敏感文件与白名单参数经共享内存盘 /spool（或各引擎独立子区 /spool/office、/spool/ocr）
+  按 manifest v2 交换，先写 .tmp 再原子改名。
 - 口令绝不写入任何文件或日志，仅保存在本进程内存，通过 /spool/ipc/secret.sock
   由断网 PDF 适配器凭一次性 nonce 取走即焚。
+- 预留 Office（TB2-02）与 OCR（TB2-03）引擎接入契约，未安装时明确回报 installed=False。
 """
 from __future__ import annotations
 
@@ -15,14 +17,17 @@ import shutil
 import socket
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
 
+MANIFEST_SCHEMA_VERSION = 2
+
+
 @dataclass(frozen=True)
 class ExecutionResult:
-    """PDF 适配器返回的标准执行结果。"""
+    """引擎适配器返回的标准执行结果（兼容 v1 与 v2 manifest）。"""
 
     ok: bool
     output_path: Path | None = None
@@ -30,12 +35,16 @@ class ExecutionResult:
     output_extension: str = ""
     output_bytes: int = 0
     page_count: int | None = None
+    item_count: int | None = None
+    warnings: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     error_code: str = ""
     error_message: str = ""
+    file_index: int | None = None
+    page_number: int | None = None
 
 
-class PdfExecutor(Protocol):
-    """PDF 执行器抽象，生产环境为 SpoolPdfClient，测试可注入替身。"""
+class EngineExecutor(Protocol):
+    """引擎执行器统一协议（PDF / Office / OCR 共用，测试可注入替身）。"""
 
     def is_healthy(self) -> bool: ...
 
@@ -51,6 +60,10 @@ class PdfExecutor(Protocol):
     def poll(self, job_id: str) -> ExecutionResult | None: ...
 
     def cancel(self, job_id: str) -> None: ...
+
+
+# 向后兼容旧类型名
+PdfExecutor = EngineExecutor
 
 
 class SecretBroker:
@@ -171,24 +184,40 @@ class SecretBroker:
                         pass
 
 
-class SpoolPdfClient:
-    """基于共享内存盘 /spool 与断网 PDF 容器异步交换任务。"""
+class SpoolEngineClient:
+    """基于共享内存盘与断网处理容器异步交换任务的通用客户端（Manifest v2）。"""
 
-    ALIVE_FILENAME = "pdf-adapter.alive"
+    ALIVE_FILENAME = "worker.alive"
     ALIVE_MAX_AGE = 30.0
+    ENGINE_NAME = "generic"
 
     def __init__(
         self,
         spool_dir: Path,
-        secret_broker: SecretBroker,
+        *,
+        engine_name: str | None = None,
+        subroot: str | None = None,
+        alive_filename: str | None = None,
+        secret_broker: SecretBroker | None = None,
         clock: Callable[[], float] = time.time,
+        installed: bool = True,
     ) -> None:
         self.spool_dir = Path(spool_dir)
+        self.engine_name = engine_name or self.ENGINE_NAME
+        self.subroot = subroot
+        self.zone_dir = self.spool_dir / subroot if subroot else self.spool_dir
+        self.alive_filename = alive_filename or self.ALIVE_FILENAME
         self.secret_broker = secret_broker
         self._clock = clock
+        self.installed = installed
+
+    def is_installed(self) -> bool:
+        return self.installed
 
     def is_healthy(self) -> bool:
-        alive = self.spool_dir / self.ALIVE_FILENAME
+        if not self.installed:
+            return False
+        alive = self.zone_dir / self.alive_filename
         try:
             age = self._clock() - alive.stat().st_mtime
         except OSError:
@@ -202,9 +231,13 @@ class SpoolPdfClient:
         params: dict[str, Any],
         files: list[tuple[str, bytes]],
         secrets_payload: dict[str, str] | None,
+        *,
+        step: int = 1,
+        remaining_seconds: int = 180,
+        max_output_bytes: int = 100 * 1024 * 1024,
     ) -> None:
-        tmp_dir = self.spool_dir / "in" / f"{job_id}.tmp"
-        final_dir = self.spool_dir / "in" / job_id
+        tmp_dir = self.zone_dir / "in" / f"{job_id}.tmp"
+        final_dir = self.zone_dir / "in" / job_id
         if tmp_dir.exists():
             shutil.rmtree(tmp_dir, ignore_errors=True)
         tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -217,32 +250,50 @@ class SpoolPdfClient:
             # 落入内存盘只使用序号文件名，绝不写入用户原始文件名
             stored_name = f"input_{idx:02d}{safe_ext}"
             (tmp_dir / stored_name).write_bytes(content)
-            manifest_files.append({"filename": stored_name, "bytes": len(content)})
+            manifest_files.append(
+                {
+                    "index": idx,
+                    "filename": stored_name,
+                    "bytes": len(content),
+                }
+            )
 
         secret_nonce: str | None = None
-        if secrets_payload:
+        if secrets_payload and self.secret_broker is not None:
             secret_nonce = self.secret_broker.put(job_id, secrets_payload)
 
         manifest = {
+            "schema_version": MANIFEST_SCHEMA_VERSION,
             "job_id": job_id,
+            "step": step,
+            "engine": self.engine_name,
             "operation": operation,
             "params": params,
             "files": manifest_files,
+            "budget": {
+                "remaining_seconds": remaining_seconds,
+                "max_output_bytes": max_output_bytes,
+            },
             "has_secret": bool(secret_nonce),
             "secret_nonce": secret_nonce,
         }
         (tmp_dir / "job.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
-        # 原子改名交接，适配器只消费不带 .tmp 后缀的目录
+        # 原子改名交接，处理容器只消费不带 .tmp 后缀的目录
         tmp_dir.rename(final_dir)
 
     def poll(self, job_id: str) -> ExecutionResult | None:
-        meta_path = self.spool_dir / "ready" / job_id / "result.json"
+        meta_path = self.zone_dir / "ready" / job_id / "result.json"
         if not meta_path.is_file():
             return None
         try:
             data = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
+
+        raw_warnings = data.get("warnings")
+        warnings: tuple[dict[str, Any], ...] = ()
+        if isinstance(raw_warnings, list):
+            warnings = tuple(w for w in raw_warnings if isinstance(w, dict))
 
         if data.get("ok"):
             out_name = str(data.get("output_filename", ""))
@@ -253,7 +304,7 @@ class SpoolPdfClient:
                     error_code="processing_failed",
                     error_message="处理结果异常，请重试。",
                 )
-            out_path = self.spool_dir / "ready" / job_id / out_name
+            out_path = self.zone_dir / "ready" / job_id / out_name
             if not out_path.is_file():
                 return ExecutionResult(
                     ok=False,
@@ -267,19 +318,79 @@ class SpoolPdfClient:
                 output_extension=str(data.get("output_extension", ".bin")),
                 output_bytes=int(data.get("output_bytes", out_path.stat().st_size)),
                 page_count=data.get("page_count"),
+                item_count=data.get("item_count"),
+                warnings=warnings,
             )
 
         return ExecutionResult(
             ok=False,
             error_code=str(data.get("error_code", "processing_failed")),
-            error_message=str(data.get("error_message", "PDF 处理失败，请检查文件后重试。")),
+            error_message=str(data.get("error_message", "文件处理失败，请检查文件后重试。")),
+            file_index=data.get("file_index"),
+            page_number=data.get("page_number"),
         )
 
     def cancel(self, job_id: str) -> None:
-        self.secret_broker.revoke(job_id)
-        cancel_marker = self.spool_dir / "in" / f"{job_id}.cancel"
+        if self.secret_broker is not None:
+            self.secret_broker.revoke(job_id)
+        cancel_marker = self.zone_dir / "in" / f"{job_id}.cancel"
         try:
             cancel_marker.parent.mkdir(parents=True, exist_ok=True)
             cancel_marker.write_text("cancel", encoding="utf-8")
         except OSError:
             pass
+
+
+class SpoolPdfClient(SpoolEngineClient):
+    """PDF 专用断网容器客户端（兼容 SI-01A 路径 /spool/{in,work,ready,ipc}）。"""
+
+    ALIVE_FILENAME = "pdf-adapter.alive"
+    ALIVE_MAX_AGE = 30.0
+    ENGINE_NAME = "pdf"
+
+    def __init__(
+        self,
+        spool_dir: Path,
+        secret_broker: SecretBroker,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        super().__init__(
+            spool_dir=spool_dir,
+            engine_name="pdf",
+            subroot=None,
+            alive_filename=self.ALIVE_FILENAME,
+            secret_broker=secret_broker,
+            clock=clock,
+            installed=True,
+        )
+
+
+def build_default_engine_clients(
+    spool_dir: Path,
+    secret_broker: SecretBroker,
+    *,
+    pdf_executor: EngineExecutor | None = None,
+    clock: Callable[[], float] = time.time,
+) -> dict[str, EngineExecutor]:
+    """构建三引擎客户端映射；Office 与 OCR 仅在对应环境变量显式启用时标记为已安装。"""
+    office_enabled = os.environ.get("TOOLBOX_OFFICE_ENABLED", "0") == "1"
+    ocr_enabled = os.environ.get("TOOLBOX_OCR_ENABLED", "0") == "1"
+    return {
+        "pdf": pdf_executor or SpoolPdfClient(spool_dir=spool_dir, secret_broker=secret_broker, clock=clock),
+        "office": SpoolEngineClient(
+            spool_dir=spool_dir,
+            engine_name="office",
+            subroot="office",
+            alive_filename="office-worker.alive",
+            clock=clock,
+            installed=office_enabled,
+        ),
+        "ocr": SpoolEngineClient(
+            spool_dir=spool_dir,
+            engine_name="ocr",
+            subroot="ocr",
+            alive_filename="ocr-worker.alive",
+            clock=clock,
+            installed=ocr_enabled,
+        ),
+    }

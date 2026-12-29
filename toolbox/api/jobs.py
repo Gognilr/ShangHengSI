@@ -1,4 +1,4 @@
-"""匿名工具箱 PDF 任务调度与状态机。
+"""匿名工具箱统一任务调度、多引擎依赖校验与状态机。
 
 状态流转：
   waiting -> upload_ready -> processing -> ready -> cleaned
@@ -11,39 +11,68 @@ import logging
 import secrets
 import threading
 import time
+import zipfile
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 from .cleanup import CleanupManager
 from .limits import (
+    ALL_OPERATIONS,
     OPERATIONS,
+    OUTPUT_MIME_BY_KIND,
     OperationSpec,
+    PdfInspection,
     RateLimiter,
     ToolboxLimits,
     inspect_image_bytes,
     inspect_pdf_bytes,
+    parse_page_numbers_spec,
     size_bucket,
 )
-from .spool_client import ExecutionResult, PdfExecutor
+from .spool_client import EngineExecutor, ExecutionResult, PdfExecutor
 
 logger = logging.getLogger("toolbox.jobs")
 
+MM_TO_PT = 72.0 / 25.4
+
 
 class ToolboxError(Exception):
-    """统一业务异常，携带 HTTP 状态码、机器可读错误分类与中文提示。"""
+    """统一业务异常，携带 HTTP 状态码、机器可读错误分类、中文提示与可选定位信息。"""
 
-    def __init__(self, status_code: int, code: str, message: str) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        *,
+        file_index: int | None = None,
+        page_number: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
+        self.file_index = file_index
+        self.page_number = page_number
 
 
 TERMINAL_STATUSES = frozenset({"failed", "cancelled", "expired", "cleaned"})
 ACTIVE_COUNT_STATUSES = frozenset({"waiting", "upload_ready", "processing", "ready"})
+
+_ENGINE_LABELS = {
+    "pdf": "PDF 内网处理",
+    "office": "Office 文档转换",
+    "ocr": "文字与表格识别",
+}
+_ENGINE_UNAVAILABLE_CODES = {
+    "pdf": "pdf_service_unavailable",
+    "office": "office_service_unavailable",
+    "ocr": "ocr_service_unavailable",
+}
+_OFFICE_INPUT_KINDS = frozenset({"doc", "docx", "xls", "xlsx", "ppt", "pptx", "office"})
 
 
 @dataclass
@@ -53,6 +82,7 @@ class JobRecord:
     session_id: str
     client_ip: str
     operation: str
+    engine: str
     status: str  # waiting | upload_ready | processing | ready | failed | cancelled | expired | cleaned
     file_count_estimate: int
     total_bytes_estimate: int
@@ -64,6 +94,7 @@ class JobRecord:
     process_started_mono: float | None = None
     result_expires_mono: float | None = None
 
+    stage: str = "waiting"
     input_bytes: int = 0
     input_pages: int = 0
     output_path: Path | None = None
@@ -71,8 +102,12 @@ class JobRecord:
     output_extension: str = ""
     output_bytes: int = 0
     output_pages: int | None = None
+    output_items: int | None = None
+    warnings: list[dict[str, Any]] = field(default_factory=list)
     error_code: str = ""
     error_message: str = ""
+    error_file_index: int | None = None
+    error_page_number: int | None = None
     downloading: bool = False
 
 
@@ -83,7 +118,7 @@ def _iso_from_wall(wall_ts: float | None) -> str | None:
 
 
 class JobManager:
-    """单进程内存调度器：严格控制并发、配额、归属隔离与确定性清理。"""
+    """单进程内存调度器：严格控制并发、配额、多引擎依赖、归属隔离与确定性清理。"""
 
     def __init__(
         self,
@@ -92,10 +127,13 @@ class JobManager:
         executor: PdfExecutor,
         mono_clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
+        executors: dict[str, EngineExecutor] | None = None,
     ) -> None:
         self.limits = limits
         self.cleanup = cleanup
         self.executor = executor
+        self._executors: dict[str, EngineExecutor] = dict(executors or {})
+        self._executors.setdefault("pdf", executor)
         self._mono = mono_clock
         self._wall = wall_clock
         self._rate = RateLimiter(limits, clock=mono_clock)
@@ -112,13 +150,84 @@ class JobManager:
             return None
         return self._wall() + (mono_ts - self._mono())
 
-    def pdf_service_status(self) -> tuple[bool, str | None]:
-        """返回 (是否可用, 暂停原因)。"""
+    def _is_engine_installed(self, engine_name: str) -> bool:
+        ex = self._executors.get(engine_name)
+        if ex is None:
+            return False
+        fn = getattr(ex, "is_installed", None)
+        return bool(fn()) if callable(fn) else True
+
+    def engine_status(self, engine_name: str) -> dict[str, Any]:
+        """查询单个引擎的安装与可用状态。"""
+        installed = self._is_engine_installed(engine_name)
+        label = _ENGINE_LABELS.get(engine_name, engine_name)
         if self.cleanup.degraded:
-            return False, "临时空间清理异常，PDF 内网处理已暂停接单，请稍后再试。"
-        if not self.executor.is_healthy():
-            return False, "PDF 内网处理服务暂不可用，CAD 看图与发票打印仍可在本机使用。"
-        return True, None
+            return {
+                "installed": installed,
+                "available": False,
+                "reason": "临时空间清理异常，内网处理已暂停接单，请稍后再试。",
+            }
+        if not installed:
+            return {
+                "installed": False,
+                "available": False,
+                "reason": f"{label}服务尚未安装或未启用。",
+            }
+        ex = self._executors[engine_name]
+        if not ex.is_healthy():
+            extra = "，CAD 看图与发票打印仍可在本机使用。" if engine_name == "pdf" else "，请稍后重试。"
+            return {
+                "installed": True,
+                "available": False,
+                "reason": f"{label}服务暂不可用{extra}",
+            }
+        return {"installed": True, "available": True, "reason": None}
+
+    def all_engine_statuses(self) -> dict[str, dict[str, Any]]:
+        return {name: self.engine_status(name) for name in ("pdf", "office", "ocr")}
+
+    def pdf_service_status(self) -> tuple[bool, str | None]:
+        """兼容 SI-01A 接口：返回 (PDF 服务是否可用, 暂停原因)。"""
+        st = self.engine_status("pdf")
+        return bool(st["available"]), st["reason"]
+
+    def operation_availability(
+        self,
+        spec: OperationSpec,
+        input_kinds: list[str] | None = None,
+    ) -> tuple[bool, str | None, str]:
+        """按操作实际依赖检查可用性，返回 (available, reason, error_code)。"""
+        if self.cleanup.degraded:
+            return False, "临时空间清理异常，内网处理已暂停接单，请稍后再试。", "pdf_service_unavailable"
+
+        required_engines = self._required_engines_for(spec, input_kinds)
+        for eng in required_engines:
+            st = self.engine_status(eng)
+            if not st["available"]:
+                return False, st["reason"], _ENGINE_UNAVAILABLE_CODES.get(eng, "service_unavailable")
+
+        if not spec.implemented:
+            eng = required_engines[0] if required_engines else spec.engine
+            return (
+                False,
+                f"{spec.label}能力尚未在当前版本启用。",
+                _ENGINE_UNAVAILABLE_CODES.get(eng, "service_unavailable"),
+            )
+        return True, None, ""
+
+    @staticmethod
+    def _required_engines_for(spec: OperationSpec, input_kinds: list[str] | None = None) -> tuple[str, ...]:
+        if spec.engine != "mixed":
+            return (spec.engine,)
+        if input_kinds:
+            normalized = {str(k).strip().lower().lstrip(".") for k in input_kinds if str(k).strip()}
+            if normalized & _OFFICE_INPUT_KINDS:
+                return ("office", "pdf")
+            return ("pdf",)
+        return ("pdf", "office")
+
+    def _executor_for(self, engine_name: str) -> EngineExecutor:
+        return self._executors.get(engine_name, self.executor)
 
     def _count_session_jobs(self, session_id: str) -> int:
         return sum(
@@ -149,6 +258,7 @@ class JobManager:
                 self._terminate_job(job, "expired", "wait_timeout", "排队等候超时，请重新提交。")
                 continue
             job.status = "upload_ready"
+            job.stage = "upload_ready"
             job.upload_deadline_mono = min(
                 now + self.limits.upload_window_seconds,
                 job.max_deadline_mono,
@@ -156,20 +266,33 @@ class JobManager:
             self._active_job_id = job.job_id
             break
 
+    def _cancel_all_engines(self, job_id: str) -> None:
+        for ex in self._executors.values():
+            try:
+                ex.cancel(job_id)
+            except Exception:
+                pass
+
     def _terminate_job(
         self,
         job: JobRecord,
         new_status: str,
         error_code: str = "",
         error_message: str = "",
+        *,
+        file_index: int | None = None,
+        page_number: int | None = None,
     ) -> None:
         """将任务转为终态并立即释放所有槽位与清理文件。"""
         if job.status in TERMINAL_STATUSES:
             return
         prev_status = job.status
         job.status = new_status
+        job.stage = new_status
         job.error_code = error_code
         job.error_message = error_message
+        job.error_file_index = file_index
+        job.error_page_number = page_number
         job.output_path = None
 
         if self._active_job_id == job.job_id:
@@ -182,7 +305,7 @@ class JobManager:
         if job.job_id in self._ready_job_ids:
             self._ready_job_ids.remove(job.job_id)
 
-        cleaned = self.cleanup.cleanup_job(job.job_id, cancel_callback=self.executor.cancel)
+        cleaned = self.cleanup.cleanup_job(job.job_id, cancel_callback=self._cancel_all_engines)
         duration_ms = int((self._mono() - job.created_mono) * 1000)
         logger.info(
             "job_terminated job=%s op=%s prev=%s status=%s size=%s duration_ms=%d cleanup_ok=%s",
@@ -203,24 +326,26 @@ class JobManager:
         operation: str,
         file_count: int,
         total_bytes_estimate: int,
+        input_kinds: list[str] | None = None,
     ) -> tuple[JobRecord, str]:
-        """预约处理槽位，此时不接收文件内容。"""
+        """预约处理槽位，按操作实际依赖检查引擎健康状态，此时不接收文件内容。"""
         with self._lock:
             self.tick()
 
-            available, reason = self.pdf_service_status()
-            if not available:
-                raise ToolboxError(503, "pdf_service_unavailable", reason or "PDF 服务暂不可用。")
-
-            spec = OPERATIONS.get(operation)
+            spec = ALL_OPERATIONS.get(operation)
             if spec is None:
-                raise ToolboxError(400, "unsupported_operation", "不支持的 PDF 操作类型。")
+                raise ToolboxError(400, "unsupported_operation", "不支持的操作类型。")
 
-            if file_count < spec.min_files or file_count > min(spec.max_files, self.limits.max_batch_files):
+            available, reason, err_code = self.operation_availability(spec, input_kinds=input_kinds)
+            if not available:
+                raise ToolboxError(503, err_code, reason or "所需处理服务暂不可用。")
+
+            max_allowed = min(spec.max_files, self.limits.max_batch_files)
+            if file_count < spec.min_files or file_count > max_allowed:
                 raise ToolboxError(
                     400,
                     "file_count_exceeded",
-                    f"该操作支持 {spec.min_files} 至 {min(spec.max_files, self.limits.max_batch_files)} 个文件。",
+                    f"该操作支持 {spec.min_files} 至 {max_allowed} 个文件。",
                 )
 
             if total_bytes_estimate <= 0 or total_bytes_estimate > self.limits.max_batch_bytes:
@@ -255,6 +380,7 @@ class JobManager:
             job_id = secrets.token_hex(16)
             job_token = secrets.token_urlsafe(32)
             max_deadline = now_mono + self.limits.max_job_lifetime_seconds
+            init_status = "upload_ready" if can_start_now else "waiting"
 
             record = JobRecord(
                 job_id=job_id,
@@ -262,7 +388,9 @@ class JobManager:
                 session_id=session_id,
                 client_ip=client_ip,
                 operation=operation,
-                status="upload_ready" if can_start_now else "waiting",
+                engine=spec.engine if spec.engine != "mixed" else "pdf",
+                status=init_status,
+                stage=init_status,
                 file_count_estimate=file_count,
                 total_bytes_estimate=total_bytes_estimate,
                 created_mono=now_mono,
@@ -303,87 +431,18 @@ class JobManager:
             raise ToolboxError(404, "job_not_found", "任务不存在或已过期。")
         return job
 
-    def _validate_and_inspect_files(
+    def _validate_and_normalize_params(
         self,
         spec: OperationSpec,
-        files: list[tuple[str, bytes]],
         params: dict[str, Any],
+        pdf_infos: list[PdfInspection],
         secrets_payload: dict[str, str] | None,
-    ) -> tuple[int, int]:
-        """按实收字节核限、检查文件格式、页数、像素及电子签章只读约束。"""
-        if len(files) < spec.min_files or len(files) > min(spec.max_files, self.limits.max_batch_files):
-            raise ToolboxError(400, "file_count_exceeded", "实际上传文件数量不在允许范围内。")
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """按操作白名单严格校验与规范化参数，并收集非阻塞预检警告。"""
+        out = dict(params)
+        warnings: list[dict[str, Any]] = []
+        first_pdf = pdf_infos[0] if pdf_infos else None
 
-        total_bytes = 0
-        total_pages = 0
-        total_pixels = 0
-
-        for idx, (ext, content) in enumerate(files):
-            size = len(content)
-            if size <= 0:
-                raise ToolboxError(400, "unsupported_file", "不允许上传空文件。")
-            if size > self.limits.max_single_file_bytes:
-                raise ToolboxError(
-                    413,
-                    "single_file_too_large",
-                    f"单个文件不能超过 {self.limits.max_single_file_bytes // (1024 * 1024)} MiB。",
-                )
-            total_bytes += size
-            if total_bytes > self.limits.max_batch_bytes:
-                raise ToolboxError(
-                    413,
-                    "batch_size_exceeded",
-                    f"单批实收文件总大小不能超过 {self.limits.max_batch_bytes // (1024 * 1024)} MiB。",
-                )
-
-            expect_pdf = spec.input_kind == "pdf" or (
-                spec.input_kind == "pdf_optional_image" and idx == 0
-            )
-            if expect_pdf:
-                try:
-                    info = inspect_pdf_bytes(content)
-                except ValueError:
-                    raise ToolboxError(400, "unsupported_file", "仅支持有效的 PDF 文件。")
-
-                if info.is_signed and spec.modifies_pdf:
-                    raise ToolboxError(
-                        422,
-                        "signed_pdf_readonly",
-                        "该 PDF 包含电子签章，为保护签章有效性仅支持只读操作，不支持改写。",
-                    )
-                if info.is_encrypted and spec.code != "remove_password":
-                    raise ToolboxError(
-                        422,
-                        "encrypted_pdf_requires_decrypt",
-                        "该 PDF 已加密保护，请先使用本人已知口令解密后再处理。",
-                    )
-                total_pages += info.page_count
-                if total_pages > self.limits.max_batch_pages:
-                    raise ToolboxError(
-                        413,
-                        "page_limit_exceeded",
-                        f"单批 PDF 总页数不能超过 {self.limits.max_batch_pages} 页。",
-                    )
-            else:
-                try:
-                    img_info = inspect_image_bytes(content, self.limits)
-                except ValueError as exc:
-                    if str(exc) == "image_pixels_exceeded":
-                        raise ToolboxError(
-                            413,
-                            "image_pixels_exceeded",
-                            "单张图片像素超过 2,400 万上限，请缩放后重试。",
-                        )
-                    raise ToolboxError(400, "unsupported_file", "仅支持有效的 JPEG 或 PNG 图片。")
-                total_pixels += img_info.pixels
-                if total_pixels > self.limits.max_total_image_pixels:
-                    raise ToolboxError(
-                        413,
-                        "image_total_pixels_exceeded",
-                        "本批图片总像素超过 1 亿上限，请减少图片数量或分辨率。",
-                    )
-
-        # 口令必填检查
         if spec.uses_password:
             pwd = (secrets_payload or {}).get("password", "")
             if not pwd:
@@ -391,13 +450,388 @@ class JobManager:
             if len(pwd) > 256:
                 raise ToolboxError(400, "invalid_params", "口令长度超出限制。")
 
-        # 旋转角度检查
         if spec.code == "rotate":
-            angle = params.get("angle")
+            angle = out.get("angle")
             if angle not in (90, 180, 270, -90, -180, -270):
                 raise ToolboxError(400, "invalid_params", "旋转角度必须为 90° 的倍数。")
 
-        return total_bytes, total_pages
+        elif spec.code == "merge":
+            page_size = str(out.get("page_size", "keep")).strip().lower()
+            if page_size not in ("keep", "a4"):
+                raise ToolboxError(400, "invalid_params", "合并纸张选项仅支持保留原尺寸（keep）或统一 A4（a4）。")
+            orientation = str(out.get("orientation", "auto")).strip().lower()
+            if orientation not in ("auto", "portrait", "landscape"):
+                raise ToolboxError(400, "invalid_params", "页面方向仅支持跟随原页、纵向或横向。")
+            out["page_size"] = page_size
+            out["orientation"] = orientation
+
+        elif spec.code in ("remove_pages", "remove_blank"):
+            raw_pages = out.get("page_numbers")
+            confirmed = out.get("confirmed_pages")
+            if raw_pages is None and isinstance(confirmed, list):
+                if not all(isinstance(p, int) and not isinstance(p, bool) for p in confirmed):
+                    raise ToolboxError(400, "invalid_params", "确认删除页码格式不正确。")
+                raw_pages = ",".join(str(p) for p in confirmed)
+            spec_str = str(raw_pages or "").strip()
+            if not spec_str:
+                raise ToolboxError(400, "no_pages_selected", "请先勾选至少 1 页再执行删除。")
+            if first_pdf is not None:
+                try:
+                    pages = parse_page_numbers_spec(spec_str, first_pdf.page_count)
+                except ValueError as exc:
+                    if str(exc) == "page_out_of_range":
+                        raise ToolboxError(
+                            400,
+                            "invalid_params",
+                            f"待删除页码超出文档范围（共 {first_pdf.page_count} 页）。",
+                        )
+                    raise ToolboxError(400, "invalid_params", "页码格式不正确，请使用如 2 或 2,5。")
+                if len(set(pages)) >= first_pdf.page_count:
+                    raise ToolboxError(
+                        400,
+                        "cannot_remove_all_pages",
+                        "不能删除整份 PDF 的全部页面，请至少保留 1 页。",
+                    )
+                out["page_numbers"] = ",".join(str(p) for p in sorted(set(pages)))
+
+        elif spec.code == "page_numbers":
+            pos_raw = out.get("position", "bottom_center")
+            pos_map = {"bottom_left": 7, "bottom_center": 8, "bottom_right": 9}
+            if isinstance(pos_raw, str) and pos_raw.strip().lower() in pos_map:
+                pos_val = pos_map[pos_raw.strip().lower()]
+            else:
+                try:
+                    pos_val = int(pos_raw)
+                except (TypeError, ValueError):
+                    raise ToolboxError(400, "invalid_params", "页码位置不受支持。")
+                if pos_val not in range(1, 10):
+                    raise ToolboxError(400, "invalid_params", "页码位置必须在 1 至 9 之间。")
+
+            try:
+                start_num = int(out.get("starting_number", 1))
+            except (TypeError, ValueError):
+                raise ToolboxError(400, "invalid_params", "起始页码必须为正整数。")
+            if start_num < 1 or start_num > 9999:
+                raise ToolboxError(400, "invalid_params", "起始页码必须在 1 至 9999 之间。")
+
+            skip_first = bool(out.get("skip_first_page", False))
+            page_spec = str(out.get("page_numbers", "all")).strip() or "all"
+            if first_pdf is not None:
+                if skip_first and page_spec.lower() == "all":
+                    if first_pdf.page_count < 2:
+                        raise ToolboxError(400, "invalid_params", "当前文档只有 1 页，无法跳过封面添加页码。")
+                    page_spec = f"2-{first_pdf.page_count}"
+                elif page_spec.lower() != "all":
+                    try:
+                        parse_page_numbers_spec(page_spec, first_pdf.page_count)
+                    except ValueError:
+                        raise ToolboxError(
+                            400,
+                            "invalid_params",
+                            f"页码应用范围无效或超出文档页数（共 {first_pdf.page_count} 页）。",
+                        )
+
+            margin = str(out.get("margin", "medium")).strip().lower()
+            if margin not in ("small", "medium", "large", "x-large"):
+                raise ToolboxError(400, "invalid_params", "页边距选项不受支持。")
+
+            try:
+                font_size = float(out.get("font_size", 12))
+            except (TypeError, ValueError):
+                raise ToolboxError(400, "invalid_params", "字号必须为有效数字。")
+            if font_size < 6 or font_size > 48:
+                raise ToolboxError(400, "invalid_params", "页码字号需在 6 至 48 之间。")
+
+            custom_text = str(out.get("custom_text", "{n}")).strip() or "{n}"
+            if len(custom_text) > 40:
+                raise ToolboxError(400, "invalid_params", "自定义页码模板长度不能超过 40 个字符。")
+
+            out["position"] = pos_val
+            out["starting_number"] = start_num
+            out["page_numbers"] = page_spec
+            out["skip_first_page"] = skip_first
+            out["margin"] = margin
+            out["font_size"] = font_size
+            out["custom_text"] = custom_text
+
+        elif spec.code == "n_up":
+            try:
+                pps = int(out.get("pages_per_sheet", 2))
+            except (TypeError, ValueError):
+                raise ToolboxError(400, "invalid_params", "每页合排张数仅支持 2 或 4。")
+            if pps not in (2, 4):
+                raise ToolboxError(400, "invalid_params", "每页合排张数仅支持 2 合 1 或 4 合 1。")
+            out["pages_per_sheet"] = pps
+            out["add_border"] = bool(out.get("add_border", False))
+
+        elif spec.code == "normalize_size":
+            page_size = str(out.get("page_size", "A4")).strip().upper()
+            if page_size != "A4":
+                raise ToolboxError(400, "invalid_params", "当前统一纸张尺寸仅支持 A4。")
+            orientation = str(out.get("orientation", "auto")).strip().lower()
+            if orientation not in ("auto", "portrait", "landscape"):
+                raise ToolboxError(400, "invalid_params", "页面方向仅支持跟随原页、纵向或横向。")
+            out["page_size"] = page_size
+            out["orientation"] = orientation
+
+        elif spec.code == "crop":
+            page_w, page_h = (595.28, 841.89)
+            if first_pdf is not None and first_pdf.pages:
+                page_w = first_pdf.pages[0].width_pt
+                page_h = first_pdf.pages[0].height_pt
+
+            box = out.get("box")
+            if isinstance(box, dict):
+                try:
+                    bx = float(box["x"])
+                    by = float(box["y"])
+                    bw = float(box["width"])
+                    bh = float(box["height"])
+                except (KeyError, TypeError, ValueError):
+                    raise ToolboxError(400, "invalid_params", "裁剪框参数不完整。")
+                if bx < 0 or by < 0 or bw <= 0 or bh <= 0 or bx + bw > 1.001 or by + bh > 1.001:
+                    raise ToolboxError(400, "invalid_crop_area", "裁剪框超出页面范围。")
+                pt_x = bx * page_w
+                pt_w = bw * page_w
+                pt_h = bh * page_h
+                pt_y = max(0.0, (1.0 - by - bh) * page_h)
+            else:
+                try:
+                    default_mm = float(out.get("margin_mm", 10.0))
+                    top_mm = float(out.get("top_mm", default_mm))
+                    right_mm = float(out.get("right_mm", default_mm))
+                    bottom_mm = float(out.get("bottom_mm", default_mm))
+                    left_mm = float(out.get("left_mm", default_mm))
+                except (TypeError, ValueError):
+                    raise ToolboxError(400, "invalid_params", "裁剪边距必须为有效数字。")
+                if any(v < 0 or v > 100 for v in (top_mm, right_mm, bottom_mm, left_mm)):
+                    raise ToolboxError(400, "invalid_params", "单边裁剪边距需在 0 至 100 毫米之间。")
+                pt_x = left_mm * MM_TO_PT
+                pt_y = bottom_mm * MM_TO_PT
+                pt_w = page_w - (left_mm + right_mm) * MM_TO_PT
+                pt_h = page_h - (top_mm + bottom_mm) * MM_TO_PT
+
+            if pt_w < 10.0 or pt_h < 10.0:
+                raise ToolboxError(400, "invalid_crop_area", "裁剪后剩余可视区域过小，请调小裁剪边距。")
+            out["x"] = round(pt_x, 2)
+            out["y"] = round(pt_y, 2)
+            out["width"] = round(pt_w, 2)
+            out["height"] = round(pt_h, 2)
+
+        elif spec.code == "extract_images":
+            fmt = str(out.get("image_format", "png")).strip().lower()
+            if fmt not in ("png", "jpg", "jpeg"):
+                raise ToolboxError(400, "invalid_params", "提取图片格式仅支持 PNG 或 JPG。")
+            out["image_format"] = "jpeg" if fmt == "jpg" else fmt
+            out["allow_duplicates"] = bool(out.get("allow_duplicates", False))
+
+        elif spec.code == "overlay":
+            pos = str(out.get("position", "background")).strip().lower()
+            if pos not in ("background", "foreground"):
+                raise ToolboxError(400, "invalid_params", "模板位置仅支持置于正文下方或置于正文上方。")
+            repeat_mode = str(out.get("repeat_mode", "repeat")).strip().lower()
+            if repeat_mode not in ("repeat", "match"):
+                raise ToolboxError(400, "invalid_params", "套用方式仅支持重复或等页对应。")
+            if len(pdf_infos) == 2:
+                body_info, tpl_info = pdf_infos[0], pdf_infos[1]
+                if repeat_mode == "match" and tpl_info.page_count != body_info.page_count:
+                    raise ToolboxError(
+                        422,
+                        "overlay_page_count_mismatch",
+                        f"等页对应模式下底板页数（{tpl_info.page_count} 页）须与正文页数（{body_info.page_count} 页）一致。",
+                        file_index=1,
+                    )
+                if repeat_mode == "repeat" and tpl_info.page_count not in (1, body_info.page_count):
+                    raise ToolboxError(
+                        422,
+                        "overlay_page_count_mismatch",
+                        f"底板 PDF 需为 1 页（重复套用）或与正文页数一致（正文 {body_info.page_count} 页，底板 {tpl_info.page_count} 页）。",
+                        file_index=1,
+                    )
+                if body_info.pages and tpl_info.pages:
+                    bw, bh = body_info.pages[0].width_pt, body_info.pages[0].height_pt
+                    tw, th = tpl_info.pages[0].width_pt, tpl_info.pages[0].height_pt
+                    if abs(bw - tw) > 5.0 or abs(bh - th) > 5.0:
+                        warnings.append(
+                            {
+                                "code": "overlay_size_mismatch",
+                                "pages": [],
+                                "message": "底板与正文纸张尺寸存在差异，请下载后核对套用位置。",
+                            }
+                        )
+            out["position"] = pos
+            out["repeat_mode"] = repeat_mode
+
+        elif spec.code == "metadata":
+            mode = str(out.get("mode", "clear")).strip().lower()
+            if mode not in ("clear", "edit"):
+                raise ToolboxError(400, "invalid_params", "文档属性操作仅支持清除（clear）或修改（edit）。")
+            clean_meta: dict[str, Any] = {"mode": mode}
+            if mode == "edit":
+                for k in ("title", "author", "subject", "keywords", "creator"):
+                    if k in out and out[k] is not None:
+                        val = str(out[k]).strip()
+                        if len(val) > 200:
+                            raise ToolboxError(400, "invalid_params", f"属性字段 {k} 长度不能超过 200 字符。")
+                        clean_meta[k] = val
+            out = clean_meta
+            warnings.append(
+                {
+                    "code": "metadata_scope_notice",
+                    "pages": [],
+                    "message": "仅处理标准文档属性（标题、作者、主题、关键词等），不会删除正文中的个人信息，也不保证覆盖 XMP 或内嵌附件元数据。",
+                }
+            )
+
+        elif spec.code == "flatten":
+            scope = str(out.get("scope", "forms")).strip().lower()
+            if scope not in ("forms", "all"):
+                raise ToolboxError(400, "invalid_params", "扁平化范围仅支持仅表单（forms）或整页（all）。")
+            out["scope"] = scope
+
+        elif spec.code == "pdf_text":
+            page_spec = str(out.get("page_numbers", "all")).strip() or "all"
+            if first_pdf is not None:
+                try:
+                    selected_pages = parse_page_numbers_spec(page_spec, first_pdf.page_count, allow_all=True)
+                except ValueError:
+                    raise ToolboxError(
+                        400,
+                        "invalid_params",
+                        f"导出页面范围无效或超出文档页数（共 {first_pdf.page_count} 页）。",
+                    )
+                if first_pdf.pages:
+                    skipped = [p for p in selected_pages if not first_pdf.pages[p - 1].has_text]
+                    if len(skipped) == len(selected_pages):
+                        raise ToolboxError(
+                            422,
+                            "no_text_layer",
+                            "所选页面未检测到可提取的文字层，扫描件请使用“扫描件转文字”。",
+                            file_index=0,
+                        )
+                    if skipped:
+                        warnings.append(
+                            {
+                                "code": "scanned_pages_skipped",
+                                "pages": skipped,
+                                "message": f"第 {', '.join(str(p) for p in skipped)} 页未检测到文字层已跳过，如需识别请使用“扫描件转文字”。",
+                            }
+                        )
+            out["page_numbers"] = page_spec
+
+        return out, warnings
+
+    def _validate_and_inspect_files(
+        self,
+        spec: OperationSpec,
+        files: list[tuple[str, bytes]],
+        params: dict[str, Any],
+        secrets_payload: dict[str, str] | None,
+    ) -> tuple[int, int, dict[str, Any], list[dict[str, Any]]]:
+        """按实收字节核限、检查文件格式、页数、像素、电子签章只读约束及参数白名单。"""
+        max_allowed = min(spec.max_files, self.limits.max_batch_files)
+        if len(files) < spec.min_files or len(files) > max_allowed:
+            raise ToolboxError(400, "file_count_exceeded", "实际上传文件数量不在允许范围内。")
+
+        total_bytes = 0
+        total_pages = 0
+        total_pixels = 0
+        pdf_infos: list[PdfInspection] = []
+        need_page_meta = spec.code in ("crop", "overlay", "pdf_text")
+
+        for idx, (_ext, content) in enumerate(files):
+            size = len(content)
+            if size <= 0:
+                raise ToolboxError(400, "unsupported_file", f"第 {idx + 1} 个文件为空，请重新选择。", file_index=idx)
+            if size > self.limits.max_single_file_bytes:
+                raise ToolboxError(
+                    413,
+                    "single_file_too_large",
+                    f"第 {idx + 1} 个文件超过 {self.limits.max_single_file_bytes // (1024 * 1024)} MiB 单件上限。",
+                    file_index=idx,
+                )
+            total_bytes += size
+            if total_bytes > self.limits.max_batch_bytes:
+                raise ToolboxError(
+                    413,
+                    "batch_size_exceeded",
+                    f"单批实收文件总大小不能超过 {self.limits.max_batch_bytes // (1024 * 1024)} MiB。",
+                    file_index=idx,
+                )
+
+            expect_pdf = spec.input_kind in ("pdf", "pdf_pair") or (
+                spec.input_kind == "pdf_optional_image" and idx == 0
+            )
+            expect_image = spec.input_kind == "image" or (
+                spec.input_kind == "pdf_optional_image" and idx > 0
+            )
+
+            if expect_pdf:
+                try:
+                    info = inspect_pdf_bytes(content, collect_page_meta=need_page_meta)
+                except ValueError:
+                    raise ToolboxError(400, "unsupported_file", f"第 {idx + 1} 个文件不是有效的 PDF。", file_index=idx)
+
+                if info.is_signed and spec.modifies_pdf:
+                    raise ToolboxError(
+                        422,
+                        "signed_pdf_readonly",
+                        f"第 {idx + 1} 个 PDF 包含电子签章，为保护签章有效性仅支持只读操作，不支持改写。",
+                        file_index=idx,
+                    )
+                if info.is_encrypted and spec.code != "remove_password":
+                    raise ToolboxError(
+                        422,
+                        "encrypted_pdf_requires_decrypt",
+                        f"第 {idx + 1} 个 PDF 已加密保护，请先使用本人已知口令解密后再处理。",
+                        file_index=idx,
+                    )
+                total_pages += info.page_count
+                if total_pages > self.limits.max_batch_pages:
+                    raise ToolboxError(
+                        413,
+                        "page_limit_exceeded",
+                        f"单批 PDF 总页数不能超过 {self.limits.max_batch_pages} 页。",
+                        file_index=idx,
+                    )
+                pdf_infos.append(info)
+            elif expect_image:
+                try:
+                    img_info = inspect_image_bytes(content, self.limits)
+                except ValueError as exc:
+                    if str(exc) == "image_pixels_exceeded":
+                        raise ToolboxError(
+                            413,
+                            "image_pixels_exceeded",
+                            f"第 {idx + 1} 张图片像素超过 2,400 万上限，请缩放后重试。",
+                            file_index=idx,
+                        )
+                    raise ToolboxError(
+                        400,
+                        "unsupported_file",
+                        f"第 {idx + 1} 个文件不是有效的 JPEG 或 PNG 图片。",
+                        file_index=idx,
+                    )
+                total_pixels += img_info.pixels
+                if total_pixels > self.limits.max_total_image_pixels:
+                    raise ToolboxError(
+                        413,
+                        "image_total_pixels_exceeded",
+                        "本批图片总像素超过 1 亿上限，请减少图片数量或分辨率。",
+                        file_index=idx,
+                    )
+            else:
+                raise ToolboxError(
+                    400,
+                    "unsupported_file",
+                    f"第 {idx + 1} 个文件类型当前暂不支持。",
+                    file_index=idx,
+                )
+
+        normalized_params, preflight_warnings = self._validate_and_normalize_params(
+            spec, params, pdf_infos, secrets_payload
+        )
+        return total_bytes, total_pages, normalized_params, preflight_warnings
 
     def upload_input(
         self,
@@ -408,7 +842,7 @@ class JobManager:
         params: dict[str, Any],
         secrets_payload: dict[str, str] | None = None,
     ) -> JobRecord:
-        """在获得 upload_ready 槽位后上传实际文件并派发到断网 PDF 适配器。"""
+        """在获得 upload_ready 槽位后上传实际文件并派发到对应断网引擎适配器。"""
         with self._lock:
             self.tick()
             job = self._require_owner(job_id, session_id, job_token)
@@ -420,9 +854,9 @@ class JobManager:
                     "当前任务未处于可上传状态，请先等待排队或重新发起。",
                 )
 
-            spec = OPERATIONS[job.operation]
+            spec = ALL_OPERATIONS[job.operation]
             try:
-                total_bytes, total_pages = self._validate_and_inspect_files(
+                total_bytes, total_pages, normalized_params, preflight_warnings = self._validate_and_inspect_files(
                     spec, files, params, secrets_payload
                 )
                 if not self._rate.check_and_record_bytes(job.client_ip, total_bytes):
@@ -432,25 +866,35 @@ class JobManager:
                         "当前网络 10 分钟内累计上传流量已达 300 MiB 上限，请稍后再试。",
                     )
             except ToolboxError as exc:
-                self._terminate_job(job, "failed", exc.code, exc.message)
+                self._terminate_job(
+                    job,
+                    "failed",
+                    exc.code,
+                    exc.message,
+                    file_index=exc.file_index,
+                    page_number=exc.page_number,
+                )
                 raise
 
             job.input_bytes = total_bytes
             job.input_pages = total_pages
+            job.warnings = list(preflight_warnings)
             job.status = "processing"
+            job.stage = "processing"
             job.process_started_mono = self._mono()
 
+            executor = self._executor_for(job.engine)
             try:
-                self.executor.submit(
+                executor.submit(
                     job_id=job.job_id,
                     operation=job.operation,
-                    params=params,
+                    params=normalized_params,
                     files=files,
                     secrets_payload=secrets_payload,
                 )
             except Exception:
-                self._terminate_job(job, "failed", "submit_failed", "派发 PDF 处理任务失败，请重试。")
-                raise ToolboxError(503, "submit_failed", "派发 PDF 处理任务失败，请重试。")
+                self._terminate_job(job, "failed", "submit_failed", "派发处理任务失败，请重试。")
+                raise ToolboxError(503, "submit_failed", "派发处理任务失败，请重试。")
 
             return job
 
@@ -483,6 +927,11 @@ class JobManager:
         elif job.status == "ready" and job.result_expires_mono is not None:
             remaining_seconds = max(0, int(job.result_expires_mono - now))
 
+        wait_dl = _iso_from_wall(self._to_wall(job.wait_deadline_mono)) if job.status == "waiting" else None
+        upload_dl = _iso_from_wall(self._to_wall(job.upload_deadline_mono)) if job.status == "upload_ready" else None
+        result_exp = _iso_from_wall(self._to_wall(job.result_expires_mono)) if job.status == "ready" else None
+        max_dl = _iso_from_wall(self._to_wall(job.max_deadline_mono))
+
         result_summary: dict[str, Any] | None = None
         if job.status == "ready":
             result_summary = {
@@ -491,31 +940,37 @@ class JobManager:
                 "output_bytes": job.output_bytes,
                 "input_bytes": job.input_bytes,
                 "page_count": job.output_pages,
+                "item_count": job.output_items,
+                "warnings": list(job.warnings),
             }
             if job.operation == "compress":
                 result_summary["compression_reduced"] = job.output_bytes < job.input_bytes
 
-        error_info: dict[str, str] | None = None
+        error_info: dict[str, Any] | None = None
         if job.error_code:
             error_info = {"code": job.error_code, "message": job.error_message}
+            if job.error_file_index is not None:
+                error_info["file_index"] = job.error_file_index
+            if job.error_page_number is not None:
+                error_info["page_number"] = job.error_page_number
 
         return {
             "job_id": job.job_id,
             "operation": job.operation,
+            "engine": job.engine,
             "status": job.status,
+            "stage": job.stage,
             "queue_position": queue_position,
             "remaining_seconds": remaining_seconds,
             "created_at": _iso_from_wall(job.created_wall),
-            "wait_deadline": _iso_from_wall(self._to_wall(job.wait_deadline_mono))
-            if job.status == "waiting"
-            else None,
-            "upload_deadline": _iso_from_wall(self._to_wall(job.upload_deadline_mono))
-            if job.status == "upload_ready"
-            else None,
-            "result_expires_at": _iso_from_wall(self._to_wall(job.result_expires_mono))
-            if job.status == "ready"
-            else None,
-            "max_deadline": _iso_from_wall(self._to_wall(job.max_deadline_mono)),
+            # 统一 *_at 命名，同时保留旧字段名确保旧前端无缝兼容
+            "wait_deadline": wait_dl,
+            "wait_deadline_at": wait_dl,
+            "upload_deadline": upload_dl,
+            "upload_deadline_at": upload_dl,
+            "result_expires_at": result_exp,
+            "max_deadline": max_dl,
+            "max_deadline_at": max_dl,
             "result": result_summary,
             "error": error_info,
         }
@@ -550,13 +1005,66 @@ class JobManager:
                 self._terminate_job(job, "cancelled", "cancelled_by_user", "任务已取消并清理。")
             return self.serialize_job(job)
 
+    def _inspect_result_metadata(
+        self,
+        res: ExecutionResult,
+        spec: OperationSpec,
+    ) -> tuple[int | None, int | None]:
+        """校核输出结构与 MIME 匹配关系，并补全真实页数或 ZIP 文件件数。"""
+        allowed_mimes = OUTPUT_MIME_BY_KIND.get(spec.output_kind, ())
+        base_mime = (res.output_mime or "").split(";")[0].strip().lower()
+        if allowed_mimes and res.output_mime not in allowed_mimes and base_mime not in allowed_mimes:
+            raise ToolboxError(500, "unexpected_output_type", "输出结果类型与操作预期不一致，已清理。")
+
+        page_count = res.page_count
+        item_count = res.item_count
+        if res.output_path is not None and res.output_path.is_file():
+            if base_mime == "application/pdf" and page_count is None:
+                try:
+                    info = inspect_pdf_bytes(res.output_path.read_bytes())
+                    page_count = info.page_count
+                except ValueError:
+                    raise ToolboxError(500, "corrupted_output", "生成的 PDF 结果校验失败，请重试。")
+            elif base_mime == "application/zip":
+                try:
+                    with zipfile.ZipFile(res.output_path, "r") as zf:
+                        names = [n for n in zf.namelist() if not n.endswith("/")]
+                        item_count = len(names)
+                        if spec.code == "extract_images" and item_count == 0:
+                            raise ToolboxError(
+                                422,
+                                "no_images_found",
+                                "该 PDF 中未检测到内嵌图片；如需将整页转为图片，请使用“PDF 转图片”。",
+                            )
+                except ToolboxError:
+                    raise
+                except zipfile.BadZipFile:
+                    raise ToolboxError(500, "corrupted_output", "生成的压缩包结果校验失败，请重试。")
+            elif base_mime == "text/plain" and spec.code == "pdf_text":
+                raw_text = res.output_path.read_text(encoding="utf-8", errors="replace").strip()
+                if not raw_text:
+                    raise ToolboxError(
+                        422,
+                        "no_text_layer",
+                        "所选页面未检测到可提取的文字层，扫描件请使用“扫描件转文字”。",
+                    )
+
+        return page_count, item_count
+
     def _apply_execution_result(self, job: JobRecord, res: ExecutionResult) -> None:
+        # 防复活：若任务在等待结果期间已被取消或过期，立即销毁晚到产物
+        if job.status in TERMINAL_STATUSES:
+            self.cleanup.cleanup_job(job.job_id)
+            return
+
         if not res.ok:
             self._terminate_job(
                 job,
                 "failed",
                 res.error_code or "processing_failed",
-                res.error_message or "PDF 处理失败。",
+                res.error_message or "文件处理失败。",
+                file_index=res.file_index,
+                page_number=res.page_number,
             )
             return
 
@@ -569,16 +1077,27 @@ class JobManager:
             )
             return
 
+        spec = ALL_OPERATIONS[job.operation]
+        try:
+            page_count, item_count = self._inspect_result_metadata(res, spec)
+        except ToolboxError as exc:
+            self._terminate_job(job, "failed", exc.code, exc.message)
+            return
+
         # 结果就绪后立即删除原件与中间工作目录，仅保留 ready/{job_id}
         self.cleanup.purge_job_inputs(job.job_id)
 
         now = self._mono()
         job.status = "ready"
+        job.stage = "ready"
         job.output_path = res.output_path
         job.output_mime = res.output_mime
         job.output_extension = res.output_extension
         job.output_bytes = res.output_bytes
-        job.output_pages = res.page_count
+        job.output_pages = page_count
+        job.output_items = item_count
+        if res.warnings:
+            job.warnings.extend(res.warnings)
         job.result_expires_mono = min(
             now + self.limits.result_ttl_seconds,
             job.max_deadline_mono,
@@ -615,14 +1134,15 @@ class JobManager:
                     ) or now >= active.max_deadline_mono:
                         self._terminate_job(active, "expired", "upload_timeout", "上传窗口已过期，请重新提交。")
                 elif active.status == "processing":
-                    res = self.executor.poll(active.job_id)
+                    executor = self._executor_for(active.engine)
+                    res = executor.poll(active.job_id)
                     if res is not None:
                         self._apply_execution_result(active, res)
                     elif (
                         active.process_started_mono is not None
                         and now - active.process_started_mono >= self.limits.process_timeout_seconds
                     ) or now >= active.max_deadline_mono:
-                        self._terminate_job(active, "expired", "process_timeout", "PDF 处理超时，已终止并清理。")
+                        self._terminate_job(active, "expired", "process_timeout", "处理超时，已终止并清理。")
 
             # 2. 检查等待队列超时
             for jid in list(self._waiting_queue):

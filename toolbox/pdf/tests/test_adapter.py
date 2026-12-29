@@ -129,3 +129,69 @@ def test_secret_broker_unix_socket_one_time_fetch(tmp_path: Path):
     finally:
         broker.stop()
 
+
+def test_batch1_new_operations_stirling_request_mapping(tmp_path: Path):
+    """TB2-01 测试先行：核对第一批新增 PDF 办公操作的白名单路径与 Stirling-PDF v0.46.2 表单映射。"""
+    sample = tmp_path / "input_00.pdf"
+    overlay_tpl = tmp_path / "input_01.pdf"
+    sample.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    overlay_tpl.write_bytes(b"%PDF-1.4\n%%EOF\n")
+
+    ep, fields, _ = adapter.build_stirling_request(
+        "page_numbers",
+        {"position": "bottom_right", "starting_number": 3, "page_numbers": "2-3", "margin": "medium"},
+        [sample],
+    )
+    fmap = dict(fields)
+    assert ep == "/api/v1/misc/add-page-numbers"
+    assert fmap["position"] == "9"
+    assert fmap["startingNumber"] == "3"
+    assert fmap["pageNumbers"] == "2-3"
+    assert fmap["pagesToNumber"] == "2-3"
+
+    ep, fields, _ = adapter.build_stirling_request("n_up", {"pages_per_sheet": 4, "add_border": True}, [sample])
+    assert ep == "/api/v1/general/multi-page-layout"
+    assert dict(fields)["pagesPerSheet"] == "4"
+    assert dict(fields)["addBorder"] == "true"
+
+    ep, fields, _ = adapter.build_stirling_request(
+        "normalize_size", {"page_size": "A4", "orientation": "auto"}, [sample]
+    )
+    assert ep == "/api/v1/general/scale-pages"
+    assert dict(fields)["pageSize"] == "A4"
+
+    ep, fields, _ = adapter.build_stirling_request(
+        "crop", {"x": 28.0, "y": 28.0, "width": 539.0, "height": 786.0}, [sample]
+    )
+    assert ep == "/api/v1/general/crop"
+    assert dict(fields)["width"] == "539.00"
+
+    ep, fields, _ = adapter.build_stirling_request("remove_blank", {"page_numbers": "2"}, [sample])
+    assert ep == "/api/v1/general/remove-pages"
+    assert dict(fields)["pageNumbers"] == "2"
+
+    ep, fields, _ = adapter.build_stirling_request("extract_images", {"image_format": "jpg"}, [sample])
+    assert ep == "/api/v1/misc/extract-images"
+    assert dict(fields)["format"] == "jpeg"
+
+    ep, fields, files_part = adapter.build_stirling_request(
+        "overlay", {"position": "background", "repeat_mode": "repeat"}, [sample, overlay_tpl]
+    )
+    assert ep == "/api/v1/general/overlay-pdfs"
+    assert dict(fields)["overlayPosition"] == "1"
+    assert dict(fields)["overlayMode"] == "SequentialOverlay"
+    assert [f[0] for f in files_part] == ["fileInput", "overlayFiles"]
+
+    ep, fields, _ = adapter.build_stirling_request("metadata", {"mode": "clear"}, [sample])
+    assert ep == "/api/v1/misc/update-metadata"
+    assert dict(fields)["deleteAll"] == "true"
+
+    ep, fields, _ = adapter.build_stirling_request("flatten", {"scope": "forms"}, [sample])
+    assert ep == "/api/v1/misc/flatten"
+    assert dict(fields)["flattenOnlyForms"] == "true"
+
+    ep, fields, _ = adapter.build_stirling_request("pdf_text", {"page_numbers": "all"}, [sample])
+    assert ep == "/api/v1/convert/pdf/text"
+    assert dict(fields)["outputFormat"] == "txt"
+
+
