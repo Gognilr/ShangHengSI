@@ -1,7 +1,7 @@
 /**
  * 选文件时的纯本机类型识别、适用工具匹配与冲突分组（绝不上传文件，不依据文件名猜测业务类型）。
  */
-import { getToolById } from '../data/toolCatalog'
+import { getToolById } from '../catalog/toolCatalog'
 
 export type FileCategory = 'pdf' | 'image' | 'word' | 'excel' | 'ppt' | 'cad' | 'invoice_only' | 'unsupported'
 

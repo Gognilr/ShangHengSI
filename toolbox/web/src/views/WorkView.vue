@@ -17,7 +17,7 @@ import {
   type ToolboxJob,
 } from '../api/toolbox'
 import { useToolboxState } from '../composables/useToolboxState'
-import { TOOL_CATALOG } from '../data/toolCatalog'
+import { TOOL_CATALOG } from '../catalog/toolCatalog'
 import { saveBlob } from '../shims/save'
 import { getCompatibleFilesForTool, getFileBadgeStyle, getFileExtension } from '../utils/fileRouting'
 

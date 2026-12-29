@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import ToolCard from '../components/ToolCard.vue'
 import ToolboxIcon from '../components/ToolboxIcon.vue'
-import { CATEGORY_TABS, TOOL_CATALOG } from '../data/toolCatalog'
+import { CATEGORY_TABS, TOOL_CATALOG } from '../catalog/toolCatalog'
 import { useToolboxState } from '../composables/useToolboxState'
 
 const {

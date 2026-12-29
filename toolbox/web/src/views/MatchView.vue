@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import ToolCard from '../components/ToolCard.vue'
 import ToolboxIcon from '../components/ToolboxIcon.vue'
 import { formatBytes } from '../api/toolbox'
-import { TOOL_CATALOG } from '../data/toolCatalog'
+import { TOOL_CATALOG } from '../catalog/toolCatalog'
 import { useToolboxState } from '../composables/useToolboxState'
 import { classifySelectedFiles, getFileBadgeStyle } from '../utils/fileRouting'
 

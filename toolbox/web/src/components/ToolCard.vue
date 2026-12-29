@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { ToolCatalogItem } from '../data/toolCatalog'
+import type { ToolCatalogItem } from '../catalog/toolCatalog'
 
 defineProps<{
   tool: ToolCatalogItem

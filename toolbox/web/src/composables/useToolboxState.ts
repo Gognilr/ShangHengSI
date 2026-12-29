@@ -7,7 +7,7 @@ import {
   type ToolboxCapabilities,
   type ToolboxOperationSpec,
 } from '../api/toolbox'
-import { getToolById } from '../data/toolCatalog'
+import { getToolById } from '../catalog/toolCatalog'
 import { classifySelectedFiles, getCompatibleFilesForTool } from '../utils/fileRouting'
 
 export type ActiveRoute = 'home' | 'match' | 'work' | 'cad' | 'invoice'
