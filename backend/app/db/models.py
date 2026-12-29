@@ -1637,6 +1637,7 @@ class AssistPresence(Base):
     instance_id: Mapped[str] = mapped_column(String(64), nullable=False)
     client_version: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
     component_version: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    capabilities: Mapped[Optional[dict]] = mapped_column(JSONB(none_as_null=True))
     component_ready: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
     ip: Mapped[Optional[str]] = mapped_column(INET, nullable=True)
     screen_locked: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
@@ -1695,6 +1696,10 @@ class AssistSession(Base):
     accepted_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ, nullable=True)
     connect_expires_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ, nullable=True)
     connected_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ, nullable=True)
+    requested_scope: Mapped[Optional[dict]] = mapped_column(JSONB(none_as_null=True))
+    granted_scope: Mapped[Optional[dict]] = mapped_column(JSONB(none_as_null=True))
+    last_activity_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ)
+    # 仅用于读取 0088 历史记录。新会话无固定结束时间。
     max_expires_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ, nullable=True)
     admin_heartbeat_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ, nullable=True)
     target_heartbeat_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMPTZ, nullable=True)
