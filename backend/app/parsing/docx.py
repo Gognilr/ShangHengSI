@@ -26,7 +26,14 @@ from io import BytesIO
 
 from lxml import etree
 
-from app.parsing.model import (
+from .clause_no import (
+    MAX_CLAUSE_LENGTH,
+    MULTILEVEL_NUMBER,
+    _MANUAL_CLAUSE,
+    _NUMERIC_UNIT,
+    manual_clause_no,
+)
+from .model import (
     DocxGrid, DocxGridCell, DocxGridRow, DocxGridTable, DocxImage, ParsedFile, ParsedNode, ParseError, strip_invisible,
 )
 
@@ -36,7 +43,6 @@ PARSER_VERSION = "docx-5"  # 正文表格逻辑网格
 MAX_ARCHIVE_BYTES = 200 * 1024 * 1024
 MAX_ARCHIVE_ENTRIES = 10000
 MAX_LOC_LENGTH = 64  # doc_nodes.loc varchar(64)
-MAX_CLAUSE_LENGTH = 32  # doc_nodes.clause_no varchar(32)
 # 嵌套表格加上“-R行-C列”后 loc 可能超长：为行号、列号预留的长度，超出时把更深的嵌套表格文字并入外层单元格
 _ROW_COL_RESERVE = 16
 
@@ -80,14 +86,6 @@ _CHECKBOX_SYMBOLS = {
     "wingdings": {0xA8: "□", 0xFD: "☒", 0xFE: "☑"},
     "wingdings 2": {0xA3: "□", 0x51: "☒", 0x52: "☑"},
 }
-_NUMERIC_UNIT = r'(?:万(?:元)?|亿(?:元)?|元|美元|欧元|人民币|[%％‰]|天|日|月|年|台|吨|千克|克|公斤|米|件|套|个|小时|秒)'
-MULTILEVEL_NUMBER = rf'\d{{1,3}}(?:[.．]\d{{1,3}})+[.．]?(?=\s)(?!\s+{_NUMERIC_UNIT}(?=$|[\s，,。.;；、]))'
-
-# 不带自动编号时从段首提取 clause_no：“第X条”或“X.Y”（可多级，每级 1–3 位数字）。
-# 多级编号后必须有空白，避免把金额、期限、比率当成条款号。
-_MANUAL_CLAUSE = re.compile(
-    rf"^\s*(?:(第[0-9０-９一二三四五六七八九十百千零〇两]+条)|({MULTILEVEL_NUMBER}))"
-)
 _LVL_PLACEHOLDER = re.compile(r"%([1-9])")
 
 
@@ -197,12 +195,7 @@ def format_number(fmt: str, n: int) -> str:
     return str(n)
 
 
-def manual_clause_no(text: str) -> str | None:
-    """不带自动编号的段落：从段首的“第X条”“X.Y”提取 clause_no。"""
-    m = _MANUAL_CLAUSE.match(text)
-    if not m:
-        return None
-    return (m.group(1) or m.group(2).rstrip(".．"))[:MAX_CLAUSE_LENGTH]
+# manual_clause_no 已抽取至 .clause_no 并在此 re-export，保持旧导入签名不变。
 
 
 # 仅允许纯结构性条款/多级编号直接落盘与拼回；夹带企业名、项目名等自由文字的自定义编号

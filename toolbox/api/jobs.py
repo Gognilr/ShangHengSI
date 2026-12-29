@@ -800,6 +800,30 @@ class JobManager:
                 "starting_number": start_num,
             }
 
+        elif spec.code == "ocr_text":
+            layout_mode = str(out.get("layout_mode", "paragraph")).strip().lower()
+            if layout_mode not in ("paragraph", "line"):
+                raise ToolboxError(400, "invalid_params", "排版模式仅支持按段落（paragraph）或按行（line）。")
+            out = {"layout_mode": layout_mode}
+
+        elif spec.code == "searchable_pdf":
+            out = {}
+
+        elif spec.code == "to_docx":
+            content_mode = str(out.get("content_mode", "text_and_tables")).strip().lower()
+            if content_mode not in ("text_and_tables", "text_only"):
+                raise ToolboxError(400, "invalid_params", "导出内容仅支持文字和表格（text_and_tables）或仅正文（text_only）。")
+            out = {"content_mode": content_mode}
+
+        elif spec.code == "to_xlsx":
+            sheet_mode = str(out.get("sheet_mode", "by_table")).strip().lower()
+            if sheet_mode not in ("by_table", "by_page"):
+                raise ToolboxError(400, "invalid_params", "分表方式仅支持按表分表（by_table）或按页分表（by_page）。")
+            out = {"sheet_mode": sheet_mode}
+
+        elif spec.code == "text_batch":
+            out = {"enable_ocr": bool(out.get("enable_ocr", True))}
+
         return out, warnings
 
     def _validate_and_inspect_files(
@@ -936,9 +960,13 @@ class JobManager:
 
             expect_pdf = spec.input_kind in ("pdf", "pdf_pair") or (
                 spec.input_kind == "pdf_optional_image" and idx == 0
+            ) or (
+                spec.input_kind == "pdf_or_image" and ext in PDF_EXTENSIONS
             )
             expect_image = spec.input_kind == "image" or (
                 spec.input_kind == "pdf_optional_image" and idx > 0
+            ) or (
+                spec.input_kind == "pdf_or_image" and ext in IMAGE_EXTENSIONS
             )
 
             if expect_pdf:
@@ -962,11 +990,17 @@ class JobManager:
                         file_index=idx,
                     )
                 total_pages += info.page_count
-                if total_pages > self.limits.max_batch_pages:
+                ocr_page_cap = (
+                    self.limits.ocr_max_pages
+                    if spec.engine == "ocr" and (spec.code != "text_batch" or bool(params.get("enable_ocr", True)))
+                    else self.limits.max_batch_pages
+                )
+                effective_page_limit = min(self.limits.max_batch_pages, ocr_page_cap)
+                if total_pages > effective_page_limit:
                     raise ToolboxError(
                         413,
                         "page_limit_exceeded",
-                        f"单批 PDF 总页数不能超过 {self.limits.max_batch_pages} 页。",
+                        f"单批 PDF 总页数不能超过 {effective_page_limit} 页。",
                         file_index=idx,
                     )
                 pdf_infos.append(info)
@@ -1461,17 +1495,29 @@ class JobManager:
                                 head = zf.read(member)[:1024].lstrip()
                                 if not head.startswith(b"%PDF-"):
                                     raise ToolboxError(500, "corrupted_output", "批量打包内包含无效 PDF，已放弃。")
+                        if spec.code == "text_batch":
+                            if item_count == 0:
+                                raise ToolboxError(500, "corrupted_output", "批量提取未生成有效文本文件。")
+                            for member in names:
+                                if not member.lower().endswith(".txt"):
+                                    raise ToolboxError(500, "corrupted_output", "批量提取结果包内包含非文本条目，已放弃。")
                 except ToolboxError:
                     raise
                 except zipfile.BadZipFile:
                     raise ToolboxError(500, "corrupted_output", "生成的压缩包结果校验失败，请重试。")
-            elif base_mime == "text/plain" and spec.code == "pdf_text":
+            elif base_mime == "text/plain" and spec.code in ("pdf_text", "ocr_text"):
                 raw_text = res.output_path.read_text(encoding="utf-8", errors="replace").strip()
                 if not raw_text:
+                    if spec.code == "pdf_text":
+                        raise ToolboxError(
+                            422,
+                            "no_text_layer",
+                            "所选页面未检测到可提取的文字层，扫描件请使用“扫描件转文字”。",
+                        )
                     raise ToolboxError(
                         422,
-                        "no_text_layer",
-                        "所选页面未检测到可提取的文字层，扫描件请使用“扫描件转文字”。",
+                        "no_text_recognized",
+                        "未能从文件中识别出有效文字，请检查文件清晰度。",
                     )
 
         return page_count, item_count

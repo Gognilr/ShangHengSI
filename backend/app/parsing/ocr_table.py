@@ -11,9 +11,9 @@ import logging
 import math
 from dataclasses import dataclass
 
-from app.parsing import ocr
-from app.parsing.model import DocxGridTable, build_grid_table
-from app.parsing.ocr import OcrLine
+from . import ocr
+from .model import DocxGridTable, build_grid_table
+from .ocr import OcrLine
 
 log = logging.getLogger(__name__)
 

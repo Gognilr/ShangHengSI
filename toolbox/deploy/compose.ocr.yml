@@ -1,0 +1,52 @@
+# 商衡 SI 匿名工具箱 · 识别与文档输出引擎叠加清单（TB2-03）
+# 用法：
+#   docker compose -f toolbox/deploy/compose.yml -f toolbox/deploy/compose.ocr.yml up -d
+#   或三引擎同时启用：
+#   docker compose -f toolbox/deploy/compose.yml -f toolbox/deploy/compose.office.yml -f toolbox/deploy/compose.ocr.yml up -d
+#
+# 隔离约束：
+# - 仅挂载匿名工具箱专用内存盘 toolbox_spool（消费 /spool/ocr 子区），绝不挂载主站源码或数据卷；
+# - network_mode: none、只读根、非 root（uid=10004, gid=10001）、cap_drop ALL；
+# - 限制 CPU 线程（OCR_THREADS=2）与内存上限，可独立停用或恢复，不影响 PDF/Office/本机工具。
+services:
+  api:
+    environment:
+      TOOLBOX_OCR_ENABLED: "1"
+
+  ocr:
+    image: shangheng-toolbox-recognition:${TOOLBOX_VERSION:-dev}
+    build:
+      context: ../..
+      dockerfile: toolbox/recognition/Dockerfile
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    user: "10004:10001"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      TOOLBOX_SPOOL_DIR: /spool
+      TOOLBOX_OCR_SPOOL_DIR: /spool/ocr
+      OCR_TUNING: "on"
+      OCR_THREADS: "${TOOLBOX_OCR_THREADS:-2}"
+      TB_OCR_MAX_PAGES: "${TB_OCR_MAX_PAGES:-30}"
+      TMPDIR: /tmp
+      TZ: Asia/Shanghai
+    volumes:
+      - toolbox_spool:/spool
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    mem_limit: 1536m
+    cpus: 2.0
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "python", "-m", "recognition.worker", "--check"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

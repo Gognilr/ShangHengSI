@@ -9,7 +9,7 @@ rapidocr 包进镜像；创建引擎时显式传入三个模型文件的路径�
 import re
 from dataclasses import dataclass
 
-from app.parsing.docx import manual_clause_no
+from .clause_no import manual_clause_no
 
 _CJK_END = re.compile(r"[一-鿿，。；：、？！（）“”‘’《》]")
 

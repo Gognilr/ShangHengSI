@@ -576,7 +576,7 @@ RESERVED_OPERATIONS: dict[str, OperationSpec] = {
         uses_password=False,
         output_kind="txt",
         accepted_extensions=PDF_OR_IMAGE_EXTENSIONS,
-        implemented=False,
+        implemented=True,
         default_params=(("layout_mode", "paragraph"),),
         options=(("layout_mode", ["paragraph", "line"]),),
     ),
@@ -592,7 +592,7 @@ RESERVED_OPERATIONS: dict[str, OperationSpec] = {
         uses_password=False,
         output_kind="pdf",
         accepted_extensions=PDF_EXTENSIONS,
-        implemented=False,
+        implemented=True,
     ),
     "to_docx": OperationSpec(
         code="to_docx",
@@ -606,7 +606,7 @@ RESERVED_OPERATIONS: dict[str, OperationSpec] = {
         uses_password=False,
         output_kind="docx",
         accepted_extensions=PDF_OR_IMAGE_EXTENSIONS,
-        implemented=False,
+        implemented=True,
         default_params=(("content_mode", "text_and_tables"),),
         options=(("content_mode", ["text_and_tables", "text_only"]),),
     ),
@@ -622,7 +622,7 @@ RESERVED_OPERATIONS: dict[str, OperationSpec] = {
         uses_password=False,
         output_kind="xlsx",
         accepted_extensions=PDF_OR_IMAGE_EXTENSIONS,
-        implemented=False,
+        implemented=True,
         default_params=(("sheet_mode", "by_table"),),
         options=(("sheet_mode", ["by_table", "by_page"]),),
     ),
@@ -638,8 +638,9 @@ RESERVED_OPERATIONS: dict[str, OperationSpec] = {
         uses_password=False,
         output_kind="zip",
         accepted_extensions=PDF_EXTENSIONS,
-        implemented=False,
+        implemented=True,
         default_params=(("enable_ocr", True),),
+        options=(("enable_ocr", [True, False]),),
     ),
 }
 
@@ -672,6 +673,8 @@ class ToolboxLimits:
     max_batch_files: int = 30
     max_batch_bytes: int = 100 * 1024 * 1024
     max_batch_pages: int = 200
+    ocr_max_pages: int = 30
+    ocr_batch_max_files: int = 20
     max_output_bytes: int = 100 * 1024 * 1024
     max_single_image_pixels: int = 24_000_000
     max_total_image_pixels: int = 100_000_000
@@ -715,6 +718,8 @@ class ToolboxLimits:
             max_batch_files=_env_int("TB_MAX_BATCH_FILES", 30),
             max_batch_bytes=_env_int("TB_MAX_BATCH_BYTES", 100 * 1024 * 1024),
             max_batch_pages=_env_int("TB_MAX_BATCH_PAGES", 200),
+            ocr_max_pages=_env_int("TB_OCR_MAX_PAGES", 30),
+            ocr_batch_max_files=_env_int("TB_OCR_BATCH_MAX_FILES", 20),
             max_output_bytes=_env_int("TB_MAX_OUTPUT_BYTES", 100 * 1024 * 1024),
             max_single_image_pixels=_env_int("TB_MAX_SINGLE_IMAGE_PIXELS", 24_000_000),
             max_total_image_pixels=_env_int("TB_MAX_TOTAL_IMAGE_PIXELS", 100_000_000),
@@ -745,6 +750,11 @@ class ToolboxLimits:
                 "process_timeout_seconds": self.process_timeout_seconds,
                 "result_ttl_seconds": self.result_ttl_seconds,
                 "max_job_lifetime_seconds": self.max_job_lifetime_seconds,
+            },
+            "ocr": {
+                "max_pages": self.ocr_max_pages,
+                "max_batch_files": self.ocr_batch_max_files,
+                "accepted_extensions": list(PDF_OR_IMAGE_EXTENSIONS),
             },
             "cad": {
                 "max_files": self.cad_max_files,
