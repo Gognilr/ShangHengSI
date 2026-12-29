@@ -17,8 +17,8 @@ use crate::assist::component::{
 };
 use crate::assist::native_ui::{
     is_screen_locked_or_secure_desktop, local_idle_seconds, show_employee_confirm_dialog,
-    show_idle_confirm_dialog, InvitePromptData, PromptDecision, StatusBarAction, StatusBarHandle,
-    StatusBarSnapshot,
+    show_feedback, show_idle_confirm_dialog, Feedback, InvitePromptData, PromptDecision,
+    StatusBarAction, StatusBarHandle, StatusBarSnapshot,
 };
 use crate::config::EffectiveConfig;
 use crate::cred;
@@ -113,7 +113,6 @@ struct ActiveSessionBriefIn {
 #[derive(Debug, Clone, Deserialize)]
 struct EndedEventIn {
     session_id: String,
-    #[allow(dead_code)]
     role: String,
     end_reason: Option<String>,
 }
@@ -170,16 +169,13 @@ pub struct AdminConfirmResult {
 
 struct RunningSession {
     session_id: String,
-    #[allow(dead_code)]
     role: String,
     granted_mode: String,
-    #[allow(dead_code)]
     screen_id: String,
     screen_label: String,
     peer_display_name: String,
     stop_flag: Arc<AtomicBool>,
-    #[allow(dead_code)]
-    downgrade_requested: Arc<AtomicBool>,
+    idle: IdleReminder,
     status_bar: Option<StatusBarHandle>,
     agent: Option<Arc<ManagedAgentProcess>>,
 }
@@ -189,11 +185,61 @@ struct Inner {
     availability: ComponentAvailability,
     consent: Option<(String, String, Scope)>,
     last_start: Option<String>,
+    employee: Option<(String, Feedback)>,
+    result_cancel: Arc<AtomicBool>,
+    last_prompt: Option<String>,
     prompt_session_id: Option<String>,
     prompt_cancel: Option<Arc<AtomicBool>>,
     active_summary: Option<ActiveSessionSummary>,
     last_ended_reason: Option<String>,
     running: Option<RunningSession>,
+}
+
+impl Inner {
+    fn withdraw(&mut self, id: &str) {
+        if self.prompt_session_id.as_deref() == Some(id) {
+            if let Some(stop) = self.prompt_cancel.take() {
+                stop.store(true, Ordering::Release);
+            }
+            self.prompt_session_id = None;
+        }
+        if self.consent.as_ref().is_some_and(|c| c.0 == id) {
+            self.consent = None;
+        }
+    }
+
+    // 决定、长轮询和续期可能同时带回终态。只让匹配本机邀请的一方取走一次。
+    fn finish_employee(&mut self, id: &str, reason: &str) {
+        if self.employee.as_ref().is_some_and(|e| e.0 == id) {
+            if let Some((_, mut data)) = self.employee.take() {
+                data.reason = reason.into();
+                self.last_ended_reason = Some(reason.into());
+                show_feedback(data, self.result_cancel.clone());
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct IdleReminder(Option<Arc<AtomicBool>>);
+impl IdleReminder {
+    fn sync(&mut self, remaining: Option<u32>) -> Option<Arc<AtomicBool>> {
+        if remaining.is_none() {
+            if let Some(flag) = self.0.take() {
+                flag.store(true, Ordering::Release);
+            }
+        } else if self.0.is_none() {
+            let flag = Arc::new(AtomicBool::new(false));
+            self.0 = Some(flag.clone());
+            return Some(flag);
+        }
+        None
+    }
+}
+impl Drop for IdleReminder {
+    fn drop(&mut self) {
+        self.sync(None);
+    }
 }
 
 /// 全局托管在 Tauri State 中的远程协助运行时。
@@ -210,6 +256,9 @@ impl Default for AssistRuntime {
                 availability: ComponentAvailability::unavailable(None, "正在检测协助组件状态"),
                 consent: None,
                 last_start: None,
+                employee: None,
+                result_cancel: Arc::new(AtomicBool::new(false)),
+                last_prompt: None,
                 prompt_session_id: None,
                 prompt_cancel: None,
                 active_summary: None,
@@ -264,17 +313,43 @@ impl AssistRuntime {
 
     /// 退出、注销、切换服务器或进程关闭时立即停止全部弹窗、状态条与受管子进程。
     pub fn stop_all(&self, cfg: Option<&EffectiveConfig>, reason: &str) {
-        let (session_to_end, agent, status_bar, instance_id) = {
+        self.stop_session(None, cfg, reason);
+    }
+
+    fn stop_session(&self, expected: Option<&str>, cfg: Option<&EffectiveConfig>, reason: &str) {
+        let (session_to_end, agent, status_bar, instance_id, feedback) = {
             let Ok(mut g) = self.inner.lock() else {
                 return;
             };
+            if expected.is_some_and(|id| {
+                !g.running.as_ref().is_some_and(|r| r.session_id == id)
+                    && !g
+                        .active_summary
+                        .as_ref()
+                        .is_some_and(|a| a.session_id == id)
+            }) {
+                return;
+            }
+            let mut feedback = g.employee.take().map(|(_, f)| (f, g.result_cancel.clone()));
+            if reason == "client_exit" || reason == "screen_locked" {
+                g.result_cancel.store(true, Ordering::Release);
+                feedback = None;
+            }
             if let Some(flag) = g.prompt_cancel.take() {
                 flag.store(true, Ordering::SeqCst);
             }
-            g.prompt_session_id = None;
+            let pending = g
+                .prompt_session_id
+                .take()
+                .or_else(|| g.consent.take().map(|c| c.0))
+                .or_else(|| g.active_summary.as_ref().map(|a| a.session_id.clone()));
             g.consent = None;
             g.active_summary = None;
             let iid = g.instance_id.clone();
+            if reason == "client_exit" {
+                // 旧服务、旧登录及退出前已在途的报到均不能重新弹窗或启动。
+                g.instance_id = generate_instance_id();
+            }
             if let Some(mut run) = g.running.take() {
                 run.stop_flag.store(true, Ordering::SeqCst);
                 (
@@ -282,20 +357,26 @@ impl AssistRuntime {
                     run.agent.take(),
                     run.status_bar.take(),
                     iid,
+                    feedback,
                 )
             } else {
-                (None, None, None, iid)
+                (pending, None, None, iid, feedback)
             }
         };
 
         if let Some(a) = agent {
-            a.stop(reason);
+            a.stop(map_agent_stop_reason(reason));
         }
         if let Some(bar) = status_bar {
             bar.close();
         }
+        if let Some((mut data, cancel)) = feedback {
+            data.reason = reason.into();
+            show_feedback(data, cancel);
+        }
         if let (Some(sid), Some(c)) = (session_to_end, cfg) {
-            let _ = send_end_with_device_token(c, &sid, reason, &instance_id);
+            let _ =
+                send_end_with_device_token(c, &sid, map_agent_stop_reason(reason), &instance_id);
         }
         self.wake.notify_all();
     }
@@ -406,12 +487,7 @@ fn presence_loop(app: AppHandle) {
 
         // 锁屏/UAC 安全桌面期间若有运行中会话，立即停机
         if locked {
-            let has_running = app
-                .state::<AssistRuntime>()
-                .inner
-                .lock()
-                .is_ok_and(|g| g.running.is_some());
-            if has_running {
+            if busy {
                 app.state::<AssistRuntime>()
                     .stop_all(Some(&cfg), "screen_locked");
                 emit_state_changed(&app);
@@ -438,13 +514,18 @@ fn presence_loop(app: AppHandle) {
         ) {
             Ok((200, bytes)) => {
                 if let Ok(resp) = serde_json::from_slice::<PresenceResp>(&bytes) {
-                    if current_cfg_and_token(&app)
-                        .is_some_and(|(c, t)| c.origin == cfg.origin && t == token)
+                    if !app
+                        .state::<AppState>()
+                        .explicit_quit
+                        .load(Ordering::Acquire)
+                        && app.state::<AssistRuntime>().instance_id() == instance_id
+                        && current_cfg_and_token(&app)
+                            .is_some_and(|(c, t)| c.origin == cfg.origin && t == token)
                     {
                         let immediate = resp.pending_invite.is_some()
                             || resp.active_session.is_some()
                             || !resp.recent_ended.is_empty();
-                        handle_presence_response(&app, &cfg, &token, resp);
+                        handle_presence_response(&app, &cfg, &token, &instance_id, resp);
                         if immediate {
                             std::thread::sleep(Duration::from_millis(850));
                         }
@@ -468,6 +549,7 @@ fn handle_presence_response(
     app: &AppHandle,
     cfg: &EffectiveConfig,
     token: &str,
+    instance_id: &str,
     resp: PresenceResp,
 ) {
     let rt = app.state::<AssistRuntime>();
@@ -476,14 +558,15 @@ fn handle_presence_response(
     // 1. 同步最近结束事件（取消仍在展示的弹窗）
     for ended in resp.recent_ended.iter().rev() {
         if let Ok(mut g) = rt.inner.lock() {
-            if g.prompt_session_id.as_deref() == Some(ended.session_id.as_str()) {
-                if let Some(flag) = g.prompt_cancel.take() {
-                    flag.store(true, Ordering::SeqCst);
-                }
-                g.prompt_session_id = None;
+            if g.instance_id != instance_id {
+                return;
             }
-            if g.consent.as_ref().is_some_and(|c| c.0 == ended.session_id) {
-                g.consent = None;
+            g.withdraw(&ended.session_id);
+            if ended.role == "target" && g.running.is_none() {
+                g.finish_employee(
+                    &ended.session_id,
+                    ended.end_reason.as_deref().unwrap_or("session_invalidated"),
+                );
             }
             if g.last_ended_reason != ended.end_reason {
                 g.last_ended_reason = ended.end_reason.clone();
@@ -492,6 +575,27 @@ fn handle_presence_response(
         }
     }
 
+    // 先停止旧会话和对应组件，避免旧状态条跟入下一次邀请。
+    let old = rt
+        .inner
+        .lock()
+        .ok()
+        .and_then(|g| g.running.as_ref().map(|r| r.session_id.clone()));
+    if let Some(id) = old.filter(|id| {
+        !resp
+            .active_session
+            .as_ref()
+            .is_some_and(|a| a.session_id == *id)
+    }) {
+        let reason = resp
+            .recent_ended
+            .iter()
+            .find(|e| e.session_id == id)
+            .and_then(|e| e.end_reason.as_deref())
+            .unwrap_or("session_invalidated");
+        rt.stop_session(Some(&id), None, reason);
+        changed = true;
+    }
     // 2. 同步活跃会话摘要
     let next_summary = resp.active_session.as_ref().map(|a| ActiveSessionSummary {
         session_id: a.session_id.clone(),
@@ -507,6 +611,9 @@ fn handle_presence_response(
         elapsed_seconds: None,
     });
     if let Ok(mut g) = rt.inner.lock() {
+        if g.instance_id != instance_id {
+            return;
+        }
         let prev_id = g
             .active_summary
             .as_ref()
@@ -520,18 +627,14 @@ fn handle_presence_response(
         }
     }
 
-    // 3. 若服务器不再有活跃会话，但本地仍有运行中的会话，立即停机
-    if resp.active_session.is_none() {
-        let has_running = rt.inner.lock().is_ok_and(|g| g.running.is_some());
-        if has_running {
-            rt.stop_all(None, "admin_ended");
-            changed = true;
-        }
-    } else if let Some(active) = resp.active_session.as_ref() {
+    if let Some(active) = resp.active_session.as_ref() {
         // 已同意或进行中且本地尚未启动会话控制器时启动
         if active.status == "accepted" {
             let need_start = rt.inner.lock().is_ok_and(|mut g| {
-                if g.running.is_some() || g.last_start.as_ref() == Some(&active.session_id) {
+                if g.instance_id != instance_id
+                    || g.running.is_some()
+                    || g.last_start.as_ref() == Some(&active.session_id)
+                {
                     return false;
                 }
                 if active.role != "admin" {
@@ -562,7 +665,26 @@ fn handle_presence_response(
             let Ok(mut g) = rt.inner.lock() else {
                 return;
             };
-            if g.prompt_session_id.is_none() && g.running.is_none() && g.availability.available {
+            if g.instance_id == instance_id
+                && g.prompt_session_id.is_none()
+                && g.running.is_none()
+                && g.availability.available
+                && g.last_prompt.as_ref() != Some(&invite.session_id)
+                && !is_screen_locked_or_secure_desktop()
+            {
+                g.last_prompt = Some(invite.session_id.clone());
+                g.result_cancel.store(true, Ordering::Release);
+                g.result_cancel = Arc::new(AtomicBool::new(false));
+                g.employee = Some((
+                    invite.session_id.clone(),
+                    Feedback {
+                        admin: invite.admin_display_name.clone(),
+                        device: session::local_device_name(),
+                        category: reason_category_label(&invite.reason_category).into(),
+                        elapsed: None,
+                        reason: String::new(),
+                    },
+                ));
                 let cancel = Arc::new(AtomicBool::new(false));
                 g.prompt_session_id = Some(invite.session_id.clone());
                 g.prompt_cancel = Some(cancel.clone());
@@ -575,9 +697,12 @@ fn handle_presence_response(
             let app_c = app.clone();
             let cfg_c = cfg.clone();
             let token_c = token.to_string();
-            let seconds_left = remaining(&resp.server_time, &invite.invite_expires_at, 60);
+            let deadline = Instant::now()
+                + Duration::from_secs(
+                    remaining(&resp.server_time, &invite.invite_expires_at, 60) as u64
+                );
             std::thread::spawn(move || {
-                run_invite_prompt_flow(app_c, cfg_c, token_c, invite, cancel_flag, seconds_left);
+                run_invite_prompt_flow(app_c, cfg_c, token_c, invite, cancel_flag, deadline);
             });
         }
     }
@@ -593,28 +718,30 @@ fn run_invite_prompt_flow(
     token: String,
     invite: PendingInviteIn,
     cancel_flag: Arc<AtomicBool>,
-    seconds_left: u32,
+    deadline: Instant,
 ) {
     let rt = app.state::<AssistRuntime>();
     let requested = &invite.requested_scope;
-    let Some(display) = requested.displays.first() else {
-        return;
-    };
+    let seconds_left = deadline
+        .saturating_duration_since(Instant::now())
+        .as_secs_f64()
+        .ceil() as u32;
+    let compatible = || invite.requested_mode == "view_only" && requested.matches_probe(&rt);
+    let compatible_at_open = compatible();
     let decision = if seconds_left > 0
-        && requested.matches_probe(&rt)
+        && compatible_at_open
+        && !cancel_flag.load(Ordering::Acquire)
         && !is_screen_locked_or_secure_desktop()
     {
         show_employee_confirm_dialog(
             InvitePromptData {
-                session_id: invite.session_id.clone(),
                 admin_display_name: invite.admin_display_name.clone(),
                 admin_device_name: invite.admin_device_name.clone(),
                 admin_ip: invite.admin_ip.clone(),
-                requested_mode: invite.requested_mode.clone(),
                 reason_label: reason_category_label(&invite.reason_category).to_string(),
                 reason_note: invite.reason_note.clone(),
-                remaining_seconds: seconds_left,
-                screen_label: display_label(display),
+                deadline,
+                screen_label: display_label(&requested.displays[0]),
             },
             cancel_flag.clone(),
         )
@@ -630,7 +757,8 @@ fn run_invite_prompt_flow(
             && rt
                 .refresh_availability(app.path().resource_dir().ok().as_deref())
                 .available
-            && requested.matches_probe(&rt)
+            && compatible()
+            && Instant::now() < deadline
             && !cancel_flag.load(Ordering::SeqCst)
             && !is_screen_locked_or_secure_desktop();
         let payload = serde_json::json!({
@@ -647,7 +775,7 @@ fn run_invite_prompt_flow(
         .filter(|(s, _)| *s == 200)
         .and_then(|(_, bytes)| serde_json::from_slice::<DecisionResp>(&bytes).ok());
         if accept
-            && confirmed.is_some_and(|d| {
+            && confirmed.as_ref().is_some_and(|d| {
                 d.id == invite.session_id
                     && d.status == "accepted"
                     && d.granted_mode.as_ref() == Some(&invite.requested_mode)
@@ -664,6 +792,22 @@ fn run_invite_prompt_flow(
                         invite.requested_scope,
                     ));
                 }
+            }
+        } else if let Ok(mut g) = rt.inner.lock() {
+            if !cancel_flag.load(Ordering::Acquire) {
+                let reason = if decision == PromptDecision::Timeout || seconds_left == 0 {
+                    "invite_expired"
+                } else if !compatible_at_open || (decision == PromptDecision::Accept && !accept) {
+                    "device_changed"
+                } else if let Some(d) = confirmed
+                    .as_ref()
+                    .filter(|d| d.id == invite.session_id && d.status == "ended")
+                {
+                    d.end_reason.as_deref().unwrap_or("session_invalidated")
+                } else {
+                    "session_invalidated"
+                };
+                g.finish_employee(&invite.session_id, reason);
             }
         }
     }
@@ -690,7 +834,12 @@ fn display_label(d: &component::DisplayInfo) -> String {
         .strip_prefix("Display")
         .and_then(|n| n.parse::<u32>().ok())
         .unwrap_or_default();
-    format!("显示器 {}（{}×{}）", number + 1, d.width, d.height)
+    let screen = if d.is_primary {
+        "主显示器".to_string()
+    } else {
+        format!("显示器 {}", number + 1)
+    };
+    format!("{screen}　{} × {}", d.width, d.height)
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -703,18 +852,21 @@ struct Scope {
 impl Scope {
     fn matches_probe(&self, rt: &AssistRuntime) -> bool {
         rt.inner.lock().is_ok_and(|g| {
-            g.availability.capabilities.as_ref().is_some_and(|caps| {
-                self.displays.len() == 1
-                    && self.extras.is_empty()
-                    && self.topology_version == caps.topology_version
-                    && caps.displays.contains(&self.displays[0])
-            })
+            g.availability.available
+                && g.availability.capabilities.as_ref().is_some_and(|caps| {
+                    caps.modes.iter().any(|m| m == "view_only")
+                        && self.displays.len() == 1
+                        && self.extras.is_empty()
+                        && self.topology_version == caps.topology_version
+                        && caps.displays.contains(&self.displays[0])
+                })
         })
     }
 }
 
 #[derive(Deserialize)]
 struct DecisionResp {
+    end_reason: Option<String>,
     id: String,
     status: String,
     granted_mode: Option<String>,
@@ -974,7 +1126,11 @@ impl SessionAgentTracker {
                 self.request_stop("connect_failed");
             }
             AgentEvent::Stopped { reason, .. } => {
-                self.request_stop(map_agent_stop_reason(&reason));
+                self.request_stop(if reason == "lease_expired" {
+                    "heartbeat_timeout"
+                } else {
+                    map_agent_stop_reason(&reason)
+                });
             }
             AgentEvent::Error { fatal: true, .. } => {
                 self.request_stop("connect_failed");
@@ -1008,12 +1164,7 @@ fn start_session_worker(
     let stop_flag = Arc::new(AtomicBool::new(false));
     let downgrade_requested = Arc::new(AtomicBool::new(false));
     let fail = || {
-        let _ = send_end_with_device_token(
-            &cfg,
-            &brief.session_id,
-            "connect_failed",
-            &rt.instance_id(),
-        );
+        rt.stop_session(Some(&brief.session_id), Some(&cfg), "connect_failed");
         emit_state_changed(&app);
     };
     let (Some(granted_mode), Some(screen_id), Some(scope), Some(local_ip), Some(peer_ip)) = (
@@ -1025,7 +1176,8 @@ fn start_session_worker(
     ) else {
         return fail();
     };
-    if scope.displays.len() != 1
+    if (brief.role == "target" && granted_mode != "view_only")
+        || scope.displays.len() != 1
         || scope.displays[0].screen_id != screen_id
         || !scope.extras.is_empty()
         || (brief.role == "target" && !scope.matches_probe(&rt))
@@ -1050,7 +1202,7 @@ fn start_session_worker(
 
     // 1. 员工端必须先展示顶置原生状态条，确认状态条已创建后再允许拉起受管组件与下发授权
     let status_bar = if brief.role == "target" {
-        let stop_cb = stop_flag.clone();
+        let stop_cb = tracker.clone();
         let down_cb = downgrade_requested.clone();
         let app_cb = app.clone();
         let expected_id = brief.session_id.clone();
@@ -1059,33 +1211,39 @@ fn start_session_worker(
                 admin_display_name: brief.peer_display_name.clone(),
                 granted_mode: granted_mode.clone(),
                 screen_label: screen_label.clone(),
-                elapsed_seconds: 0,
+                screen_id: screen_id.clone(),
+                elapsed_seconds: None,
             },
             move |action| match action {
                 StatusBarAction::DowngradeToViewOnly => {
                     down_cb.store(true, Ordering::SeqCst);
-                    // 本机立即截断键鼠控制（先于网络通知）
-                    if let Ok(g) = app_cb.state::<AssistRuntime>().inner.lock() {
-                        if let Some(run) =
-                            g.running.as_ref().filter(|r| r.session_id == expected_id)
-                        {
-                            if let Some(agent) = run.agent.as_ref() {
-                                if agent
-                                    .send(&AgentCommand::DowngradeMode {
-                                        session_id: run.session_id.clone(),
-                                        granted_mode: "view_only".into(),
-                                    })
-                                    .is_err()
-                                {
-                                    stop_cb.store(true, Ordering::SeqCst);
-                                }
-                            }
-                        }
+                    let agent = app_cb
+                        .state::<AssistRuntime>()
+                        .inner
+                        .lock()
+                        .ok()
+                        .and_then(|g| {
+                            g.running
+                                .as_ref()
+                                .filter(|r| {
+                                    r.session_id == expected_id
+                                        && r.role == "target"
+                                        && r.granted_mode == "control"
+                                })
+                                .and_then(|r| r.agent.clone())
+                        });
+                    // 先本机执行；组件缺失、写入失败或没有本机回执都停止，不等待网络。
+                    if !agent.is_some_and(|a| {
+                        a.send(&AgentCommand::DowngradeMode {
+                            session_id: expected_id.clone(),
+                            granted_mode: "view_only".into(),
+                        })
+                        .is_ok()
+                    }) {
+                        stop_cb.request_stop("connect_failed");
                     }
                 }
-                StatusBarAction::EndSession => {
-                    stop_cb.store(true, Ordering::SeqCst);
-                }
+                StatusBarAction::EndSession => stop_cb.request_stop("target_ended"),
             },
         ))
     } else {
@@ -1098,7 +1256,33 @@ fn start_session_worker(
     if (brief.role == "target" && !visible) || is_screen_locked_or_secure_desktop() {
         return fail();
     }
-    let instance_id = rt.instance_id();
+    // 把建连中的窗口也纳入退出、注销、切服和撤回。期间任何一次停止都作废此次启动。
+    let instance_id = {
+        let Ok(mut g) = rt.inner.lock() else {
+            return;
+        };
+        if !g
+            .active_summary
+            .as_ref()
+            .is_some_and(|s| s.session_id == brief.session_id && s.status == "accepted")
+            || g.running.is_some()
+        {
+            return;
+        }
+        g.running = Some(RunningSession {
+            session_id: brief.session_id.clone(),
+            role: brief.role.clone(),
+            granted_mode: granted_mode.clone(),
+            screen_id: screen_id.clone(),
+            screen_label: screen_label.clone(),
+            peer_display_name: brief.peer_display_name.clone(),
+            stop_flag: stop_flag.clone(),
+            idle: IdleReminder::default(),
+            status_bar,
+            agent: None,
+        });
+        g.instance_id.clone()
+    };
     // 启动前重新取得行锁内核准，禁止用迟到的 presence 或已撤回邀请启动。
     let request = serde_json::json!({"instance_id":instance_id,"status_bar_visible":visible});
     let start = Instant::now();
@@ -1113,6 +1297,15 @@ fn start_session_worker(
     .and_then(|(_, b)| serde_json::from_slice::<HeartbeatResp>(&b).ok()) else {
         return fail();
     };
+    if auth.should_stop && auth.session_id == brief.session_id {
+        rt.stop_session(
+            Some(&brief.session_id),
+            None,
+            auth.end_reason.as_deref().unwrap_or("connect_failed"),
+        );
+        emit_state_changed(&app);
+        return;
+    }
     if auth.should_stop
         || auth.session_id != brief.session_id
         || auth.status != "accepted"
@@ -1121,7 +1314,7 @@ fn start_session_worker(
         || auth.granted_scope.as_ref() != Some(&scope)
         || stop_flag.load(Ordering::SeqCst)
         || downgrade_requested.load(Ordering::SeqCst)
-        || status_bar.as_ref().is_some_and(|b| !b.visible())
+        || (brief.role == "target" && !bar_visible(&app, &brief.session_id))
         || !current_cfg_and_token(&app).is_some_and(|(c, t)| c.origin == cfg.origin && t == token)
     {
         return fail();
@@ -1163,11 +1356,31 @@ fn start_session_worker(
                         &runtime_cfg,
                         &cfg_path,
                     );
-                    if let Err(err) = proc.send(&start_cmd) {
-                        proc.stop("connect_failed");
-                        return Err(err);
+                    let proc = Arc::new(proc);
+                    {
+                        let mut g = rt.inner.lock().map_err(|_| "会话不可用")?;
+                        let run = g
+                            .running
+                            .as_mut()
+                            .filter(|r| r.session_id == brief.session_id)
+                            .ok_or("协助已取消")?;
+                        if stop_flag.load(Ordering::Acquire)
+                            || downgrade_requested.load(Ordering::Acquire)
+                            || is_screen_locked_or_secure_desktop()
+                            || now_unix_secs() >= deadline
+                            || (run.role == "target"
+                                && !run
+                                    .status_bar
+                                    .as_ref()
+                                    .is_some_and(StatusBarHandle::visible))
+                        {
+                            return Err("协助已停止".into());
+                        }
+                        // 子进程收到这条指令前不采集，最终核对和登记期间不能被退出流程越过。
+                        proc.send(&start_cmd)?;
+                        run.agent = Some(proc.clone());
                     }
-                    Ok(Arc::new(proc))
+                    Ok(proc)
                 })
             }
             _ => Err("远程协助组件入口或离线配置缺失".into()),
@@ -1175,48 +1388,9 @@ fn start_session_worker(
         _ => Err("远程协助受管组件尚未就绪".into()),
     };
 
-    let agent = match agent_result {
-        Ok(proc) => proc,
-        Err(_) => {
-            if let Some(bar) = status_bar {
-                bar.close();
-            }
-            let sid = brief.session_id.clone();
-            let cfg_c = cfg.clone();
-            let app_c = app.clone();
-            std::thread::spawn(move || {
-                let _ = send_end_with_device_token(&cfg_c, &sid, "connect_failed", &instance_id);
-                emit_state_changed(&app_c);
-            });
-            return;
-        }
+    let Ok(agent) = agent_result else {
+        return fail();
     };
-
-    let run = RunningSession {
-        session_id: brief.session_id.clone(),
-        role: brief.role.clone(),
-        granted_mode: granted_mode.clone(),
-        screen_id: screen_id.clone(),
-        screen_label: screen_label.clone(),
-        peer_display_name: brief.peer_display_name.clone(),
-        stop_flag: stop_flag.clone(),
-        downgrade_requested: downgrade_requested.clone(),
-        status_bar,
-        agent: Some(agent.clone()),
-    };
-
-    if let Ok(mut g) = rt.inner.lock() {
-        if !g
-            .active_summary
-            .as_ref()
-            .is_some_and(|s| s.session_id == brief.session_id)
-            || g.running.is_some()
-        {
-            agent.stop("client_exit");
-            return;
-        }
-        g.running = Some(run);
-    }
 
     // 5 秒续期 + 15 秒失联保护 + 5 分钟空闲提醒线程
     std::thread::spawn(move || {
@@ -1251,13 +1425,9 @@ fn session_heartbeat_loop(
     let target = role == "target";
     let mut last_ok = Instant::now();
     let mut last_mode = tracker.requested_mode.clone();
-    let mut idle: Option<Arc<AtomicBool>> = None;
     let keep = Arc::new(AtomicBool::new(false));
-    let mut stop_reason = if target {
-        "target_ended"
-    } else {
-        "admin_ended"
-    };
+    let mut stop_reason = String::from("connect_failed");
+    let mut server_ended = false;
     let mut connecting = true;
     // WinHTTP 请求在等待期间也必须响应员工操作、状态条消失和安全桌面。
     let watch_app = app.clone();
@@ -1267,11 +1437,14 @@ fn session_heartbeat_loop(
     std::thread::spawn(move || {
         let mut waiting_for_downgrade = None;
         while !watch.stop_flag.load(Ordering::SeqCst) {
-            if watch_agent.is_exited()
-                || watch_app
-                    .state::<AppState>()
-                    .explicit_quit
-                    .load(Ordering::Acquire)
+            if watch_agent.is_exited() {
+                watch.request_stop("connect_failed");
+                break;
+            }
+            if watch_app
+                .state::<AppState>()
+                .explicit_quit
+                .load(Ordering::Acquire)
             {
                 watch.request_stop("client_exit");
                 break;
@@ -1281,7 +1454,7 @@ fn session_heartbeat_loop(
                 break;
             }
             if target && !bar_visible(&watch_app, &watch_id) {
-                watch.request_stop("client_exit");
+                watch.request_stop("connect_failed");
                 break;
             }
             if watch.downgrade_requested.load(Ordering::SeqCst)
@@ -1305,7 +1478,7 @@ fn session_heartbeat_loop(
 
     while !stop_flag.load(Ordering::SeqCst) {
         if last_ok.elapsed() >= Duration::from_secs(HEARTBEAT_LOSS_TIMEOUT_SECS) {
-            stop_reason = "connect_failed";
+            stop_reason = "heartbeat_timeout".into();
             break;
         }
         let state = tracker.heartbeat_state();
@@ -1350,8 +1523,19 @@ fn session_heartbeat_loop(
                 };
                 if hb.should_stop && hb.session_id == session_id {
                     if let Ok(mut g) = app.state::<AssistRuntime>().inner.lock() {
-                        g.last_ended_reason = hb.end_reason;
+                        g.last_ended_reason = hb.end_reason.clone();
+                        if let Some((_, data)) =
+                            g.employee.as_mut().filter(|(sid, _)| sid == &session_id)
+                        {
+                            if data.elapsed.is_some() || hb.elapsed_seconds > 0 {
+                                data.elapsed = Some(hb.elapsed_seconds);
+                            }
+                        }
                     }
+                    stop_reason = hb
+                        .end_reason
+                        .unwrap_or_else(|| "session_invalidated".into());
+                    server_ended = true;
                     break;
                 }
                 if hb.session_id != session_id
@@ -1386,35 +1570,6 @@ fn session_heartbeat_loop(
                 {
                     break;
                 }
-                if target {
-                    match (hb.idle_remaining_seconds, idle.as_ref()) {
-                        (Some(seconds), None) => {
-                            let cancel = Arc::new(AtomicBool::new(false));
-                            idle = Some(cancel.clone());
-                            let keep = keep.clone();
-                            let watch = tracker.clone();
-                            std::thread::spawn(move || {
-                                let confirmed = show_idle_confirm_dialog(
-                                    cancel.clone(),
-                                    seconds.min(IDLE_CONFIRM_SECS),
-                                );
-                                if !cancel.load(Ordering::SeqCst) {
-                                    if confirmed {
-                                        keep.store(true, Ordering::SeqCst);
-                                    } else {
-                                        watch.request_stop("idle_timeout");
-                                    }
-                                }
-                            });
-                        }
-                        (None, Some(_)) => {
-                            if let Some(c) = idle.take() {
-                                c.store(true, Ordering::SeqCst);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
                 let rt = app.state::<AssistRuntime>();
                 if let Ok(mut g) = rt.inner.lock() {
                     if let Some(summary) = g
@@ -1426,26 +1581,69 @@ fn session_heartbeat_loop(
                         summary.granted_mode = Some(mode.clone());
                         summary.elapsed_seconds = Some(hb.elapsed_seconds);
                     }
+                    if let Some((_, data)) =
+                        g.employee.as_mut().filter(|(sid, _)| sid == &session_id)
+                    {
+                        if !connecting {
+                            data.elapsed = Some(hb.elapsed_seconds);
+                        }
+                    }
                     if let Some(run) = g.running.as_mut().filter(|r| r.session_id == session_id) {
                         run.granted_mode = mode.clone();
                         if let Some(bar) = run.status_bar.as_ref() {
-                            bar.update(StatusBarSnapshot {
+                            let snapshot = StatusBarSnapshot {
                                 admin_display_name: run.peer_display_name.clone(),
                                 granted_mode: mode,
+                                screen_id: run.screen_id.clone(),
                                 screen_label: run.screen_label.clone(),
-                                elapsed_seconds: hb.elapsed_seconds,
-                            });
+                                elapsed_seconds: (!connecting).then_some(hb.elapsed_seconds),
+                            };
+                            bar.update(snapshot.clone());
+                            if let Some(cancel) = run.idle.sync(hb.idle_remaining_seconds) {
+                                let deadline = sent
+                                    + Duration::from_secs(
+                                        hb.idle_remaining_seconds
+                                            .unwrap_or_default()
+                                            .min(IDLE_CONFIRM_SECS)
+                                            as u64,
+                                    );
+                                let keep = keep.clone();
+                                let watch = tracker.clone();
+                                std::thread::spawn(move || {
+                                    let result = show_idle_confirm_dialog(
+                                        snapshot,
+                                        cancel.clone(),
+                                        deadline,
+                                    );
+                                    if !cancel.load(Ordering::Acquire)
+                                        && !watch.stop_flag.load(Ordering::Acquire)
+                                    {
+                                        match result {
+                                            PromptDecision::Accept => {
+                                                keep.store(true, Ordering::Release)
+                                            }
+                                            PromptDecision::Timeout => {
+                                                watch.request_stop("idle_timeout")
+                                            }
+                                            PromptDecision::Reject => {
+                                                watch.request_stop("target_ended")
+                                            }
+                                            PromptDecision::CancelledExternally => {}
+                                        }
+                                    }
+                                });
+                            }
                         }
                     }
                 }
                 emit_state_changed(&app);
             }
             Ok((400..=499, _)) => {
-                stop_reason = "client_exit";
+                stop_reason = "session_invalidated".into();
                 break;
             }
             _ if connecting => {
-                stop_reason = "connect_failed";
+                stop_reason = "connect_failed".into();
                 break;
             } // 丢失单次交接不能重试
             _ => {}
@@ -1464,9 +1662,6 @@ fn session_heartbeat_loop(
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    if let Some(c) = idle {
-        c.store(true, Ordering::SeqCst);
-    }
     stop_flag.store(true, Ordering::SeqCst);
     let final_reason = tracker.stop_reason();
     let rt = app.state::<AssistRuntime>();
@@ -1475,7 +1670,11 @@ fn session_heartbeat_loop(
             .as_ref()
             .is_some_and(|s| s.session_id == session_id)
     }) {
-        rt.stop_all(Some(&cfg), final_reason.as_deref().unwrap_or(stop_reason));
+        rt.stop_session(
+            Some(&session_id),
+            (!server_ended).then_some(&cfg),
+            final_reason.as_deref().unwrap_or(&stop_reason),
+        );
         emit_state_changed(&app);
     }
 }
@@ -1593,6 +1792,50 @@ pub async fn desktop_assist_end_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn employee_withdrawal_and_repeated_idle() {
+        let mut state = AssistRuntime::default().inner.into_inner().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        state.prompt_session_id = Some("fictional".into());
+        state.prompt_cancel = Some(cancel.clone());
+        state.withdraw("fictional");
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(state.prompt_session_id.is_none());
+
+        let mut idle = IdleReminder::default();
+        let first = idle.sync(Some(30)).unwrap();
+        assert!(idle.sync(Some(25)).is_none());
+        assert!(idle.sync(None).is_none());
+        assert!(first.load(Ordering::Acquire));
+        let next = idle.sync(Some(30)).unwrap();
+        assert!(!next.load(Ordering::Acquire));
+        drop(idle);
+        assert!(next.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn employee_delayed_invitation_is_invalid_after_tray_exit() {
+        let rt = AssistRuntime::default();
+        let instance = rt.instance_id();
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert_eq!(
+            remaining("2026-12-29T08:00:17Z", "2026-12-29T08:01:00Z", 60),
+            43
+        );
+        {
+            let mut state = rt.inner.lock().unwrap();
+            state.prompt_session_id = Some("fictional".into());
+            state.prompt_cancel = Some(cancel.clone());
+        }
+        rt.stop_all(None, "client_exit");
+        assert!(cancel.load(Ordering::Acquire));
+        assert_ne!(
+            rt.instance_id(),
+            instance,
+            "退出前的迟到报到不能再次打开邀请"
+        );
+    }
 
     #[test]
     fn default_runtime_reports_supported_and_not_ready_before_probe() {
