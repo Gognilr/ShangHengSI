@@ -500,7 +500,7 @@ onBeforeUnmount(() => {
       />
 
       <el-table v-else :data="visible" v-loading="loading" stripe>
-        <el-table-column label="人员" min-width="150">
+        <el-table-column label="人员" min-width="130">
           <template #default="{ row }">
             <div class="person">
               <span class="name">{{ row.display_name }}</span>
@@ -508,12 +508,12 @@ onBeforeUnmount(() => {
             </div>
           </template>
         </el-table-column>
-        <el-table-column label="公司 / 部门" min-width="160">
+        <el-table-column label="公司 / 部门" min-width="140">
           <template #default="{ row }">
             <span class="muted">{{ orgLabel(row) }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="在线状态与终端" min-width="210">
+        <el-table-column label="在线状态与终端" min-width="180">
           <template #default="{ row }">
             <div class="presence-cell">
               <span class="dot" :class="row.is_online ? 'is-on' : 'is-off'" aria-hidden="true" />
@@ -528,17 +528,17 @@ onBeforeUnmount(() => {
             </div>
           </template>
         </el-table-column>
-        <el-table-column v-if="!assistListForbidden" label="桌面协助" width="130">
+        <el-table-column v-if="!assistListForbidden" label="桌面协助" width="112">
           <template #default="{ row }">
             <SiBadge :tone="userAssistSummary(row).tone">{{ userAssistSummary(row).label }}</SiBadge>
           </template>
         </el-table-column>
-        <el-table-column label="最近活跃" width="135">
+        <el-table-column label="最近活跃" width="110">
           <template #default="{ row }">
             <span class="muted num">{{ relativeActive(row.last_active_at) }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="165" align="right">
+        <el-table-column label="操作" width="145" align="right" fixed="right">
           <template #default="{ row }">
             <el-button
               v-if="!assistListForbidden && userHasAssistable(row.id) && isDesktopClient"

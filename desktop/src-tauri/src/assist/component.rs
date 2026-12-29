@@ -571,13 +571,62 @@ mod tests {
 
     #[test]
     fn pending_offline_build_manifest_reports_unavailable() {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("assist");
-        let avail = check_availability(Some(&manifest_dir));
+        let tmp = std::env::temp_dir().join(format!(
+            "si_pending_manifest_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let pending = serde_json::json!({
+            "schema_version": 1,
+            "component_id": "shangheng-assist-crossdesk",
+            "component_version": "0.1.0-si02b",
+            "build_status": "pending_offline_build",
+            "build_status_reason": "测试未构建状态",
+            "bundle_layout": {
+                "entrypoint_relative_path": "shangheng-assist-agent.exe",
+                "config_relative_path": "assist-runtime-config.json"
+            },
+            "artifacts": []
+        });
+        fs::write(tmp.join("manifest.json"), pending.to_string()).unwrap();
+
+        let avail = check_availability(Some(&tmp));
+        let _ = fs::remove_dir_all(&tmp);
         assert!(!avail.available);
         assert_eq!(avail.component_version.as_deref(), Some("0.1.0-si02b"));
         assert!(avail.reason.is_some());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn built_static_agent_passes_sha256_and_offline_probe() {
+        let assist_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("assist");
+        let agent_exe = assist_dir.join("runtime").join("shangheng-assist-agent.exe");
+        if !agent_exe.is_file() {
+            // 未携带已构建二进制的纯源码检出环境跳过实测探针
+            return;
+        }
+        let stage = std::env::temp_dir().join(format!(
+            "si_ready_manifest_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&stage);
+        fs::create_dir_all(&stage).unwrap();
+        fs::copy(assist_dir.join("manifest.json"), stage.join("manifest.json")).unwrap();
+        fs::copy(
+            assist_dir.join("config.template.json"),
+            stage.join("assist-runtime-config.json"),
+        )
+        .unwrap();
+        fs::copy(&agent_exe, stage.join("shangheng-assist-agent.exe")).unwrap();
+
+        let avail = check_availability(Some(&stage));
+        let _ = fs::remove_dir_all(&stage);
+        assert!(avail.available, "真实静态组件应通过校验与离线探针: {:?}", avail.reason);
+        assert_eq!(avail.component_version.as_deref(), Some("0.1.0-si02b"));
     }
 
     #[test]
