@@ -45,9 +45,15 @@ def _make_ooxml_bytes(kind: str, *, with_macro: bool = False) -> bytes:
             ct = '<Types ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"/>'
         zf.writestr("[Content_Types].xml", ct)
         if kind == "docx":
-            zf.writestr("word/document.xml", "<w:document/>")
+            zf.writestr(
+                "word/document.xml",
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>',
+            )
         elif kind == "xlsx":
-            zf.writestr("xl/workbook.xml", "<workbook/>")
+            zf.writestr(
+                "xl/workbook.xml",
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>',
+            )
             zf.writestr(
                 "xl/worksheets/sheet1.xml",
                 '<?xml version="1.0" encoding="UTF-8"?>'
@@ -55,7 +61,10 @@ def _make_ooxml_bytes(kind: str, *, with_macro: bool = False) -> bytes:
                 "<sheetData/></worksheet>",
             )
         elif kind == "pptx":
-            zf.writestr("ppt/presentation.xml", "<p:presentation/>")
+            zf.writestr(
+                "ppt/presentation.xml",
+                '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>',
+            )
     return buf.getvalue()
 
 
@@ -287,6 +296,72 @@ class OfficeWorkerTests(unittest.TestCase):
             self.assertIn("Link", xcu)
         finally:
             worker.DEFAULT_TIMEOUT_SECONDS = orig_min
+
+    def test_cancel_writes_cancelled_ack_without_result_json_and_kills_group(self) -> None:
+        """02-C：检测到 in/{job_id}.cancel 时立即终止进程组、清 work、原子写 ready/{job_id}.cancelled 且绝不写 result.json。"""
+        import threading
+
+        self.install_fake_soffice("hang")
+        j = self.submit_manifest("word_pdf", [(".docx", _make_ooxml_bytes("docx"))], remaining_seconds=30)
+
+        def _send_cancel() -> None:
+            time.sleep(0.4)
+            (self.zone / "in" / f"{j}.cancel").write_text("cancel", encoding="utf-8")
+
+        t = threading.Thread(target=_send_cancel)
+        t.start()
+        try:
+            st = worker.run_once(self.zone)
+        finally:
+            t.join(timeout=5)
+
+        self.assertEqual(st, "CANCELLED")
+        self.assertTrue((self.zone / "ready" / f"{j}.cancelled").is_file())
+        self.assertFalse((self.zone / "ready" / j / "result.json").exists())
+        self.assertFalse((self.zone / "work" / j).exists())
+        # .cancel 标记由 API 统一清理，worker 不得提前删除
+        self.assertTrue((self.zone / "in" / f"{j}.cancel").is_file())
+
+    def test_budget_remaining_seconds_not_reset_and_max_temp_bytes_enforced(self) -> None:
+        """02-C：不得将 remaining_seconds=2 重置为 5 秒；超过 max_temp_bytes 时立即中止并清理。"""
+        self.install_fake_soffice("hang")
+        j = self.submit_manifest("word_pdf", [(".docx", _make_ooxml_bytes("docx"))], remaining_seconds=2)
+        t0 = time.monotonic()
+        st = worker.run_once(self.zone)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(st, "FAILED")
+        self.assertLess(elapsed, 4.2, f"remaining_seconds=2 被重置或超期：elapsed={elapsed:.2f}s")
+
+        # max_temp_bytes 预算不足时中止并清理
+        self.install_fake_soffice("ok")
+        job_id = uuid.uuid4().hex
+        tmp_dir = self.zone / "in" / f"{job_id}.tmp"
+        tmp_dir.mkdir(parents=True)
+        docx_bytes = _make_ooxml_bytes("docx")
+        (tmp_dir / "input_00.docx").write_bytes(docx_bytes)
+        manifest = {
+            "schema_version": 2,
+            "job_id": job_id,
+            "step": 1,
+            "engine": "office",
+            "operation": "word_pdf",
+            "params": {},
+            "files": [{"index": 0, "filename": "input_00.docx", "bytes": len(docx_bytes)}],
+            "budget": {
+                "remaining_seconds": 30,
+                "max_output_bytes": 50 * 1024 * 1024,
+                "max_temp_bytes": 64,
+            },
+            "has_secret": False,
+            "secret_nonce": None,
+        }
+        (tmp_dir / "job.json").write_text(json.dumps(manifest), encoding="utf-8")
+        tmp_dir.rename(self.zone / "in" / job_id)
+        st2 = worker.run_once(self.zone)
+        self.assertEqual(st2, "SPOOL_FULL")
+        r2 = self.read_result(job_id)
+        self.assertFalse(r2["ok"])
+        self.assertEqual(r2["error_code"], "spool_full")
 
 
 if __name__ == "__main__":

@@ -137,6 +137,7 @@ class JobRecord:
     step_counter: int = 0
 
     stage: str = "waiting"
+    input_file_count: int = 0
     input_bytes: int = 0
     input_pages: int = 0
     output_path: Path | None = None
@@ -1435,6 +1436,7 @@ class JobManager:
                 )
                 raise
 
+            job.input_file_count = len(files)
             job.input_bytes = total_bytes
             job.input_pages = total_pages
             job.warnings = list(preflight_warnings)
@@ -1853,6 +1855,7 @@ class JobManager:
         self,
         res: ExecutionResult,
         spec: OperationSpec,
+        expected_item_count: int | None = None,
     ) -> tuple[int | None, int | None]:
         """校核输出结构与 MIME 匹配关系，并补全真实页数或 ZIP 文件件数。"""
         allowed_mimes = OUTPUT_MIME_BY_KIND.get(spec.output_kind, ())
@@ -1927,10 +1930,56 @@ class JobManager:
                         if spec.code == "office_batch":
                             if item_count == 0:
                                 raise ToolboxError(500, "corrupted_output", "批量转换未生成有效 PDF。")
-                            for member in names:
-                                head = zf.read(member)[:1024].lstrip()
-                                if not head.startswith(b"%PDF-"):
-                                    raise ToolboxError(500, "corrupted_output", "批量打包内包含无效 PDF，已放弃。")
+                            if expected_item_count is not None and item_count != expected_item_count:
+                                raise ToolboxError(
+                                    500,
+                                    "corrupted_output",
+                                    f"批量输出件数与输入不一致（预期 {expected_item_count} 件，实得 {item_count} 件），已放弃并清理。",
+                                )
+                            expected_names = [f"{i + 1:03d}.pdf" for i in range(item_count)]
+                            if names != expected_names:
+                                raise ToolboxError(
+                                    500,
+                                    "corrupted_output",
+                                    "批量输出编号或顺序与原输入不一致，已放弃并清理。",
+                                )
+                            total_uncompressed = 0
+                            total_pages = 0
+                            for idx, member in enumerate(names):
+                                member_bytes = zf.read(member)
+                                total_uncompressed += len(member_bytes)
+                                if total_uncompressed > self.limits.max_output_bytes:
+                                    raise ToolboxError(
+                                        413,
+                                        "output_size_exceeded",
+                                        f"批量输出 PDF 解压后总大小超过 {self.limits.max_output_bytes // (1024 * 1024)} MiB 上限，已放弃并清理。",
+                                        file_index=idx,
+                                    )
+                                try:
+                                    pdf_info = inspect_pdf_bytes(member_bytes)
+                                except ValueError:
+                                    raise ToolboxError(
+                                        500,
+                                        "corrupted_output",
+                                        f"批量打包内第 {idx + 1} 个 PDF 无法打开或已损坏，已放弃并清理。",
+                                        file_index=idx,
+                                    )
+                                if pdf_info.is_encrypted or pdf_info.page_count <= 0:
+                                    raise ToolboxError(
+                                        500,
+                                        "corrupted_output",
+                                        f"批量打包内第 {idx + 1} 个 PDF 页数异常或受加密保护，已放弃并清理。",
+                                        file_index=idx,
+                                    )
+                                total_pages += pdf_info.page_count
+                                if total_pages > self.limits.max_batch_pages:
+                                    raise ToolboxError(
+                                        413,
+                                        "page_limit_exceeded",
+                                        f"批量转换后总页数超过 {self.limits.max_batch_pages} 页上限，请分批处理。",
+                                        file_index=idx,
+                                    )
+                            page_count = total_pages
                         if spec.code == "text_batch":
                             if item_count == 0:
                                 raise ToolboxError(500, "corrupted_output", "批量提取未生成有效文本文件。")
@@ -2018,14 +2067,25 @@ class JobManager:
 
         spec = ALL_OPERATIONS[job.operation]
         try:
-            page_count, item_count = self._inspect_result_metadata(res, spec)
+            page_count, item_count = self._inspect_result_metadata(
+                res,
+                spec,
+                expected_item_count=(job.input_file_count if spec.code == "office_batch" and job.input_file_count > 0 else None),
+            )
             final_output_path = (
                 self._stage_result_to_api_ready(job, res.output_path)
                 if res.output_path is not None and res.output_path.is_file()
                 else res.output_path
             )
         except ToolboxError as exc:
-            self._terminate_job(job, "failed", exc.code, exc.message)
+            self._terminate_job(
+                job,
+                "failed",
+                exc.code,
+                exc.message,
+                file_index=exc.file_index,
+                page_number=exc.page_number,
+            )
             return
 
         # 结果就绪后立即删除各区原件与中间工作目录；若已迁入 API 私有待取区，一并清空引擎 ready

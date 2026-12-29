@@ -46,7 +46,8 @@ services:
   api:
     image: shangheng-toolbox-api:${TOOLBOX_VERSION:-dev}
     build:
-      context: ../api
+      context: ../..
+      dockerfile: toolbox/api/Dockerfile
       target: runtime
     logging: *logging
     restart: unless-stopped

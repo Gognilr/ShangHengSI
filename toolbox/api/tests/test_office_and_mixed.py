@@ -48,11 +48,20 @@ def _make_ooxml(kind: str, *, macro: bool = False, missing_main: bool = False) -
         zf.writestr("[Content_Types].xml", ct)
         if not missing_main:
             if kind == "docx":
-                zf.writestr("word/document.xml", "<w:document/>")
+                zf.writestr(
+                    "word/document.xml",
+                    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>',
+                )
             elif kind == "xlsx":
-                zf.writestr("xl/workbook.xml", "<workbook/>")
+                zf.writestr(
+                    "xl/workbook.xml",
+                    '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>',
+                )
             elif kind == "pptx":
-                zf.writestr("ppt/presentation.xml", "<p:presentation/>")
+                zf.writestr(
+                    "ppt/presentation.xml",
+                    '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>',
+                )
     return buf.getvalue()
 
 
@@ -69,12 +78,26 @@ class _RecordingEngineExecutor:
         self.results: dict[str, ExecutionResult] = {}
         self.fail_next_office_call_index: int | None = None
         self._office_call_counter = 0
+        self.custom_office_batch_zip: bytes | None = None
+        self.custom_doc_docx_bytes: bytes | None = None
+        self.hold_office_jobs: bool = False
+        self.cancelled_ids: list[str] = []
 
     def is_installed(self) -> bool:
         return self.installed
 
     def is_healthy(self) -> bool:
         return self.installed and self.healthy
+
+    def is_job_running(self, job_id: str) -> bool:
+        work_dir = self.zone_dir / "work" / job_id
+        if not work_dir.exists():
+            return False
+        if (self.zone_dir / "ready" / f"{job_id}.cancelled").is_file():
+            return False
+        if (self.zone_dir / "ready" / job_id / "result.json").is_file():
+            return False
+        return True
 
     def submit(
         self,
@@ -94,6 +117,10 @@ class _RecordingEngineExecutor:
                 "first_bytes": [b[:32] for _, b in files],
             }
         )
+        if self.engine_name == "office" and self.hold_office_jobs:
+            (self.zone_dir / "work" / job_id).mkdir(parents=True, exist_ok=True)
+            return
+
         ready_dir = self.zone_dir / "ready" / job_id
         ready_dir.mkdir(parents=True, exist_ok=True)
 
@@ -110,7 +137,7 @@ class _RecordingEngineExecutor:
                 return
 
             if operation == "doc_docx":
-                data = _make_ooxml("docx")
+                data = self.custom_doc_docx_bytes if self.custom_doc_docx_bytes is not None else _make_ooxml("docx")
                 out = ready_dir / "result.docx"
                 out.write_bytes(data)
                 self.results[job_id] = ExecutionResult(
@@ -136,11 +163,14 @@ class _RecordingEngineExecutor:
                 )
                 return
             if operation == "office_batch":
-                buf = io.BytesIO()
-                with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                    for i in range(len(files)):
-                        zf.writestr(f"{i + 1:03d}.pdf", _make_minimal_pdf(1, with_text=True))
-                data = buf.getvalue()
+                if self.custom_office_batch_zip is not None:
+                    data = self.custom_office_batch_zip
+                else:
+                    buf = io.BytesIO()
+                    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                        for i in range(len(files)):
+                            zf.writestr(f"{i + 1:03d}.pdf", _make_minimal_pdf(1, with_text=True))
+                    data = buf.getvalue()
                 out = ready_dir / "result.zip"
                 out.write_bytes(data)
                 self.results[job_id] = ExecutionResult(
@@ -225,6 +255,10 @@ class _RecordingEngineExecutor:
         return self.results.get(job_id)
 
     def cancel(self, job_id: str) -> None:
+        self.cancelled_ids.append(job_id)
+        cancel_marker = self.zone_dir / "in" / f"{job_id}.cancel"
+        cancel_marker.parent.mkdir(parents=True, exist_ok=True)
+        cancel_marker.write_text("cancel", encoding="utf-8")
         self.results.pop(job_id, None)
 
 
@@ -509,3 +543,227 @@ def test_mixed_merge_order_swap_a4_page_numbers_and_mid_failure_cleanup(office_e
     assert st2["error"]["file_index"] == 1
     assert list((spool_dir / "ready").iterdir()) == []
     assert list((spool_dir / "office" / "ready").iterdir()) == []
+
+
+def test_02a_shared_office_check_core_between_main_site_and_toolbox():
+    """02-A：主站 filecheck 与匿名工具箱 office_check 必须共享同一校验核心且保持各自边界。"""
+    import sys
+
+    backend_dir = str(Path(__file__).resolve().parents[3] / "backend")
+    if backend_dir not in sys.path:
+        sys.path.insert(0, backend_dir)
+
+    from app.tasks import filecheck as main_fc
+    from app.security.errors import AppError
+    from toolbox.api import office_check as tb_oc
+
+    assert hasattr(tb_oc, "check_ooxml_core")
+    assert hasattr(tb_oc, "check_ole_core")
+    assert tb_oc.check_ooxml_core.__code__.co_code == main_fc.check_ooxml_core.__code__.co_code
+    assert tb_oc.check_ole_core.__code__.co_code == main_fc.check_ole_core.__code__.co_code
+
+    good_docx = _make_ooxml("docx")
+    good_pptx = _make_ooxml("pptx")
+    macro_docx = _make_ooxml("docx", macro=True)
+
+    # 合法 DOCX：两边均放行
+    main_fc.check_ooxml(io.BytesIO(good_docx), "docx", "a.docx")
+    assert tb_oc.inspect_office_bytes(good_docx, ".docx").ext == "docx"
+
+    # 合法 PPTX：主站拒绝，匿名端放行
+    with pytest.raises(AppError) as main_err:
+        main_fc.check_ooxml(io.BytesIO(good_pptx), "pptx", "s.pptx")
+    assert main_err.value.code == "FILE_CONTENT_MISMATCH"
+    assert tb_oc.inspect_office_bytes(good_pptx, ".pptx").ext == "pptx"
+
+    # 含宏 DOCX：两边均拒绝
+    with pytest.raises(AppError) as main_macro:
+        main_fc.check_ooxml(io.BytesIO(macro_docx), "docx", "m.docx")
+    assert main_macro.value.code == "MACRO_NOT_ALLOWED"
+    with pytest.raises(tb_oc.OfficeCheckError) as tb_macro:
+        tb_oc.inspect_office_bytes(macro_docx, ".docx")
+    assert tb_macro.value.code == "macro_not_allowed"
+
+
+def test_02b_office_batch_reopens_every_pdf_checks_order_count_pages_and_cleans(tmp_path: Path):
+    """02-B：批量 PDF 输出必须逐件重开、核页数、核件数与 001..NNN 顺序，坏件报序号并清理后可重做。"""
+    spool_dir = tmp_path / "spool"
+    clock = _FakeClock()
+    pdf_ex = _RecordingEngineExecutor(spool_dir, "pdf", subroot=None)
+    office_ex = _RecordingEngineExecutor(spool_dir, "office", subroot="office")
+    ocr_ex = _RecordingEngineExecutor(spool_dir, "ocr", subroot="ocr")
+    ocr_ex.installed = False
+
+    app = create_app(
+        spool_dir=spool_dir,
+        limits=ToolboxLimits(max_batch_pages=3),
+        executors={"pdf": pdf_ex, "office": office_ex, "ocr": ocr_ex},
+        mono_clock=clock.mono,
+        wall_clock=clock.wall,
+        cookie_secure=False,
+        enable_background_ticker=False,
+    )
+    docx_bytes = _make_ooxml("docx")
+    xlsx_bytes = _make_ooxml("xlsx")
+
+    with TestClient(app) as client:
+        # 1. 第 2 件只有 %PDF- 头但内容损坏：不能仅查文件头就放行，必须报 corrupted_output + file_index=1 并清理
+        bad_zip_buf = io.BytesIO()
+        with zipfile.ZipFile(bad_zip_buf, "w") as zf:
+            zf.writestr("001.pdf", _make_minimal_pdf(1, with_text=True))
+            zf.writestr("002.pdf", b"%PDF-1.4\nCORRUPTED_NOT_A_VALID_PDF_BODY\n")
+        office_ex.custom_office_batch_zip = bad_zip_buf.getvalue()
+
+        r1 = client.post(
+            "/api/toolbox/v1/jobs",
+            json={"operation": "office_batch", "file_count": 2, "total_bytes_estimate": len(docx_bytes) + len(xlsx_bytes)},
+        )
+        assert r1.status_code == 201
+        j1, t1 = r1.json()["job_id"], r1.json()["job_token"]
+        up1 = client.post(
+            f"/api/toolbox/v1/jobs/{j1}/input",
+            headers={JOB_TOKEN_HEADER: t1},
+            files=[
+                ("files", ("a.docx", docx_bytes, "application/octet-stream")),
+                ("files", ("b.xlsx", xlsx_bytes, "application/octet-stream")),
+            ],
+        )
+        assert up1.status_code == 200
+        st1 = client.get(f"/api/toolbox/v1/jobs/{j1}", headers={JOB_TOKEN_HEADER: t1}).json()
+        assert st1["status"] == "failed", st1
+        assert st1["error"]["code"] == "corrupted_output"
+        assert st1["error"]["file_index"] == 1
+        assert list((spool_dir / "office" / "ready").iterdir()) == []
+
+        # 2. 编号乱序/缺件必须被拒
+        wrong_order_buf = io.BytesIO()
+        with zipfile.ZipFile(wrong_order_buf, "w") as zf:
+            zf.writestr("002.pdf", _make_minimal_pdf(1, with_text=True))
+            zf.writestr("001.pdf", _make_minimal_pdf(1, with_text=True))
+        office_ex.custom_office_batch_zip = wrong_order_buf.getvalue()
+
+        r2 = client.post(
+            "/api/toolbox/v1/jobs",
+            json={"operation": "office_batch", "file_count": 2, "total_bytes_estimate": len(docx_bytes) + len(xlsx_bytes)},
+        )
+        assert r2.status_code == 201
+        j2, t2 = r2.json()["job_id"], r2.json()["job_token"]
+        assert client.post(
+            f"/api/toolbox/v1/jobs/{j2}/input",
+            headers={JOB_TOKEN_HEADER: t2},
+            files=[
+                ("files", ("a.docx", docx_bytes, "application/octet-stream")),
+                ("files", ("b.xlsx", xlsx_bytes, "application/octet-stream")),
+            ],
+        ).status_code == 200
+        st2 = client.get(f"/api/toolbox/v1/jobs/{j2}", headers={JOB_TOKEN_HEADER: t2}).json()
+        assert st2["status"] == "failed", st2
+        assert st2["error"]["code"] == "corrupted_output"
+
+        # 3. 累计页数超限（max_batch_pages=3，2 件各 2 页合计 4 页）必须被拒并清理
+        too_many_pages_buf = io.BytesIO()
+        with zipfile.ZipFile(too_many_pages_buf, "w") as zf:
+            zf.writestr("001.pdf", _make_minimal_pdf(2, with_text=True))
+            zf.writestr("002.pdf", _make_minimal_pdf(2, with_text=True))
+        office_ex.custom_office_batch_zip = too_many_pages_buf.getvalue()
+
+        r3 = client.post(
+            "/api/toolbox/v1/jobs",
+            json={"operation": "office_batch", "file_count": 2, "total_bytes_estimate": len(docx_bytes) + len(xlsx_bytes)},
+        )
+        j3, t3 = r3.json()["job_id"], r3.json()["job_token"]
+        assert client.post(
+            f"/api/toolbox/v1/jobs/{j3}/input",
+            headers={JOB_TOKEN_HEADER: t3},
+            files=[
+                ("files", ("a.docx", docx_bytes, "application/octet-stream")),
+                ("files", ("b.xlsx", xlsx_bytes, "application/octet-stream")),
+            ],
+        ).status_code == 200
+        st3 = client.get(f"/api/toolbox/v1/jobs/{j3}", headers={JOB_TOKEN_HEADER: t3}).json()
+        assert st3["status"] == "failed", st3
+        assert st3["error"]["code"] == "page_limit_exceeded"
+        assert st3["error"]["file_index"] == 1
+
+        # 4. 清理后可立即重做并成功，且返回真实累计页数
+        good_zip_buf = io.BytesIO()
+        with zipfile.ZipFile(good_zip_buf, "w") as zf:
+            zf.writestr("001.pdf", _make_minimal_pdf(1, with_text=True))
+            zf.writestr("002.pdf", _make_minimal_pdf(2, with_text=True))
+        office_ex.custom_office_batch_zip = good_zip_buf.getvalue()
+
+        r4 = client.post(
+            "/api/toolbox/v1/jobs",
+            json={"operation": "office_batch", "file_count": 2, "total_bytes_estimate": len(docx_bytes) + len(xlsx_bytes)},
+        )
+        j4, t4 = r4.json()["job_id"], r4.json()["job_token"]
+        assert client.post(
+            f"/api/toolbox/v1/jobs/{j4}/input",
+            headers={JOB_TOKEN_HEADER: t4},
+            files=[
+                ("files", ("a.docx", docx_bytes, "application/octet-stream")),
+                ("files", ("b.xlsx", xlsx_bytes, "application/octet-stream")),
+            ],
+        ).status_code == 200
+        st4 = client.get(f"/api/toolbox/v1/jobs/{j4}", headers={JOB_TOKEN_HEADER: t4}).json()
+        assert st4["status"] == "ready", st4
+        assert st4["result"]["item_count"] == 2
+        assert st4["result"]["page_count"] == 3
+
+
+def test_02c_mixed_cancel_waits_for_office_ack_and_blocks_merge(office_env):
+    """02-C：混合合并在 Office 转换中取消，须返回 202 等待停止确认，绝不继续合并或编号。"""
+    client: TestClient = office_env["client"]
+    spool_dir: Path = office_env["spool_dir"]
+    pdf_ex: _RecordingEngineExecutor = office_env["pdf_ex"]
+    office_ex: _RecordingEngineExecutor = office_env["office_ex"]
+
+    office_ex.hold_office_jobs = True
+    docx_bytes = _make_ooxml("docx")
+    pdf_1p = _make_minimal_pdf(1, with_text=True)
+
+    r = client.post(
+        "/api/toolbox/v1/jobs",
+        json={
+            "operation": "mixed_merge",
+            "file_count": 2,
+            "total_bytes_estimate": len(docx_bytes) + len(pdf_1p),
+            "input_kinds": ["docx", "pdf"],
+        },
+    )
+    assert r.status_code == 201
+    jid, tok = r.json()["job_id"], r.json()["job_token"]
+    up = client.post(
+        f"/api/toolbox/v1/jobs/{jid}/input",
+        headers={JOB_TOKEN_HEADER: tok},
+        data={"params": json.dumps({"page_size": "a4", "add_page_numbers": True})},
+        files=[
+            ("files", ("a.docx", docx_bytes, "application/octet-stream")),
+            ("files", ("b.pdf", pdf_1p, "application/pdf")),
+        ],
+    )
+    assert up.status_code == 200
+    assert len(office_ex.calls) == 1
+    sub_id = office_ex.calls[0]["job_id"]
+
+    # 转换中发起取消：必须返回 202（cancelling）且保留 .cancel 标记
+    del_resp = client.delete(f"/api/toolbox/v1/jobs/{jid}", headers={JOB_TOKEN_HEADER: tok})
+    assert del_resp.status_code == 202
+    assert del_resp.json()["status"] == "cancelling"
+    assert del_resp.json()["cleanup_confirmed"] is False
+    assert (spool_dir / "office" / "in" / f"{sub_id}.cancel").is_file()
+
+    # 模拟 Office 执行端杀进程、清 work 并原子写 ready/{sub_id}.cancelled（不写 result.json）
+    import shutil
+
+    shutil.rmtree(spool_dir / "office" / "work" / sub_id, ignore_errors=True)
+    (spool_dir / "office" / "ready").mkdir(parents=True, exist_ok=True)
+    (spool_dir / "office" / "ready" / f"{sub_id}.cancelled").write_text("cancelled", encoding="utf-8")
+
+    # 轮询确认完成清理，且未触发任何 PDF merge 或 page_numbers 调用
+    st = client.get(f"/api/toolbox/v1/jobs/{jid}", headers={JOB_TOKEN_HEADER: tok}).json()
+    assert st["status"] == "cancelled"
+    assert st["cleanup_confirmed"] is True
+    assert pdf_ex.calls == []
+    assert not (spool_dir / "office" / "in" / f"{sub_id}.cancel").exists()
+    assert not (spool_dir / "office" / "ready" / f"{sub_id}.cancelled").exists()

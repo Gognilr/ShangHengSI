@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import os
@@ -27,6 +28,24 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+
+def _load_shared_core():
+    """加载与主站同源的纯标准库 office_check_core（优先同目录，测试回退仓库路径）。"""
+    local_core = Path(__file__).resolve().parent / "office_check_core.py"
+    repo_core = Path(__file__).resolve().parents[2] / "backend" / "app" / "tasks" / "office_check_core.py"
+    target = local_core if local_core.is_file() else repo_core
+    if not target.is_file():
+        raise RuntimeError("Missing shared office_check_core.py")
+    spec = importlib.util.spec_from_file_location("_office_worker_check_core", target)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Failed to load office_check_core.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_check_core = _load_shared_core()
+
 SPOOL_ROOT = Path(os.environ.get("TOOLBOX_SPOOL_DIR", "/spool"))
 OFFICE_ZONE = Path(os.environ.get("TOOLBOX_OFFICE_SPOOL_DIR", str(SPOOL_ROOT / "office")))
 TMP = Path(os.environ.get("TMPDIR", "/tmp"))
@@ -35,6 +54,7 @@ SOFFICE = ["soffice"]
 POLL_SECONDS = 0.25
 DEFAULT_TIMEOUT_SECONDS = 180
 DEFAULT_MAX_OUTPUT_BYTES = 100 * 1024 * 1024
+DEFAULT_MAX_BATCH_PAGES = 200
 ALIVE_FILENAME = "office-worker.alive"
 ALIVE_MAX_AGE = 30.0
 STALE_SECONDS = 300
@@ -310,7 +330,7 @@ def _verify_pdf_file(path: Path, max_bytes: int) -> tuple[bool, str, int]:
 
 
 def _verify_ooxml_file(path: Path, expected_ext: str, max_bytes: int) -> tuple[bool, str]:
-    """复检 DOCX/XLSX 输出：合法 ZIP、含必需主部件、无宏。"""
+    """复检 DOCX/XLSX 输出：直接复用同源 office_check_core，校验结构、主部件 XML 与无宏。"""
     try:
         st = path.lstat()
     except FileNotFoundError:
@@ -319,23 +339,47 @@ def _verify_ooxml_file(path: Path, expected_ext: str, max_bytes: int) -> tuple[b
         return False, "corrupted_output"
     if st.st_size > max_bytes:
         return False, "output_size_exceeded"
-    required = "word/document.xml" if expected_ext == "docx" else "xl/workbook.xml"
     try:
-        with zipfile.ZipFile(path, "r") as zf:
-            infos = zf.infolist()
-            if len(infos) > 10000 or sum(i.file_size for i in infos) > 200 * 1024 * 1024:
-                return False, "corrupted_output"
-            names = {i.filename for i in infos}
-            if "[Content_Types].xml" not in names or required not in names:
-                return False, "corrupted_output"
-            if any(n.lower().endswith("vbaproject.bin") for n in names):
-                return False, "macro_not_allowed"
-            ct = zf.read("[Content_Types].xml")
-            if b"macroenabled" in ct.lower():
-                return False, "macro_not_allowed"
+        with path.open("rb") as fh:
+            _check_core.check_ooxml_core(
+                fh,
+                expected_ext,
+                path.name,
+                allow_presentation=False,
+                verify_main_xml=True,
+            )
+    except _check_core.FileCheckError as exc:
+        if exc.code == "MACRO_NOT_ALLOWED":
+            return False, "macro_not_allowed"
+        return False, "corrupted_output"
     except Exception:
         return False, "corrupted_output"
     return True, ""
+
+
+def _dir_bytes(base: Path) -> int:
+    if not base.exists():
+        return 0
+    total = 0
+    for walk_root, _, files in os.walk(base):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(walk_root, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def _publish_cancelled(zone: Path, job_id: str) -> None:
+    """按 01-R1 取消确认契约：原子写出 ready/{job_id}.cancelled，绝不写入 result.json。"""
+    ready_dir = zone / "ready"
+    ready_dir.mkdir(parents=True, exist_ok=True)
+    _remove(ready_dir / f"{job_id}.tmp")
+    _remove(ready_dir / job_id)
+    tmp_ack = ready_dir / f"{job_id}.cancelled.tmp"
+    final_ack = ready_dir / f"{job_id}.cancelled"
+    tmp_ack.write_text("cancelled", encoding="utf-8")
+    os.replace(tmp_ack, final_ack)
 
 
 def _publish_result(zone: Path, job_id: str, payload: dict[str, Any], output_file: Path | None = None) -> None:
@@ -467,6 +511,7 @@ def process_job(zone: Path, job_dir: Path) -> str:
     _remove(profile_base)
     started = time.monotonic()
 
+    cancelled_ack = False
     try:
         work_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -475,7 +520,7 @@ def process_job(zone: Path, job_dir: Path) -> str:
             return "WITHDRAWN"
 
         if _is_cancelled(zone, job_id):
-            _publish_result(zone, job_id, _fail_payload("cancelled_by_user", "任务已取消。"))
+            cancelled_ack = True
             return "CANCELLED"
 
         manifest_path = input_dir / "job.json"
@@ -488,9 +533,16 @@ def process_job(zone: Path, job_dir: Path) -> str:
         params = manifest.get("params") or {}
         files_meta = manifest.get("files") or []
         budget = manifest.get("budget") or {}
-        timeout_sec = max(5, min(int(budget.get("remaining_seconds", DEFAULT_TIMEOUT_SECONDS)), DEFAULT_TIMEOUT_SECONDS))
+        timeout_sec = max(1, min(int(budget.get("remaining_seconds", DEFAULT_TIMEOUT_SECONDS)), DEFAULT_TIMEOUT_SECONDS))
         max_output_bytes = max(1024, min(int(budget.get("max_output_bytes", DEFAULT_MAX_OUTPUT_BYTES)), DEFAULT_MAX_OUTPUT_BYTES))
+        raw_max_temp = budget.get("max_temp_bytes")
+        max_temp_bytes = max(1, int(raw_max_temp)) if raw_max_temp is not None else None
+        max_pages = max(1, int(budget.get("max_pages", DEFAULT_MAX_BATCH_PAGES)))
         deadline_mono = started + timeout_sec
+
+        if max_temp_bytes is not None and _dir_bytes(work_dir) > max_temp_bytes:
+            _publish_result(zone, job_id, _fail_payload("spool_full", "临时处理空间预算不足，已停止并清理。"))
+            return "SPOOL_FULL"
 
         if operation not in ALLOWED_OPERATIONS:
             _publish_result(zone, job_id, _fail_payload("unsupported_operation", "不支持的 Office 转换操作。"))
@@ -507,12 +559,15 @@ def process_job(zone: Path, job_dir: Path) -> str:
             flt = build_convert_filter(src.suffix, target_ext, {})
             outdir = work_dir / "out"
             st, _ = run_soffice(src, outdir, flt, profile_base / "p0", deadline_mono, zone, job_id)
-            if st == "CANCELLED":
-                _publish_result(zone, job_id, _fail_payload("cancelled_by_user", "任务已取消。"))
+            if st == "CANCELLED" or _is_cancelled(zone, job_id):
+                cancelled_ack = True
                 return "CANCELLED"
             if st == "TIMEOUT":
                 _publish_result(zone, job_id, _fail_payload("process_timeout", "格式升级超时，请重试。", file_index=0))
                 return "TIMEOUT"
+            if max_temp_bytes is not None and _dir_bytes(work_dir) > max_temp_bytes:
+                _publish_result(zone, job_id, _fail_payload("spool_full", "临时处理空间预算不足，已停止并清理。", file_index=0))
+                return "SPOOL_FULL"
             out_file = outdir / f"{src.stem}.{target_ext}"
             ok_ox, err_code = _verify_ooxml_file(out_file, target_ext, max_output_bytes)
             if st != "OK" or not ok_ox:
@@ -561,9 +616,15 @@ def process_job(zone: Path, job_dir: Path) -> str:
                 job_id=job_id,
                 file_index=0,
             )
+            if (err is not None and err.get("error_code") == "cancelled_by_user") or _is_cancelled(zone, job_id):
+                cancelled_ack = True
+                return "CANCELLED"
             if err is not None or out_pdf is None:
                 _publish_result(zone, job_id, err or _fail_payload("office_convert_failed", "转换失败。", file_index=0))
                 return "FAILED"
+            if max_temp_bytes is not None and _dir_bytes(work_dir) > max_temp_bytes:
+                _publish_result(zone, job_id, _fail_payload("spool_full", "临时处理空间预算不足，已停止并清理。", file_index=0))
+                return "SPOOL_FULL"
 
             warnings = [
                 {
@@ -596,9 +657,13 @@ def process_job(zone: Path, job_dir: Path) -> str:
         if operation == "office_batch":
             converted_pdfs: list[tuple[str, Path]] = []
             running_bytes = 0
+            running_pages = 0
             for idx, meta in enumerate(files_meta):
+                if _is_cancelled(zone, job_id):
+                    cancelled_ack = True
+                    return "CANCELLED"
                 src = input_dir / str(meta["filename"])
-                out_pdf, _pages, err = _convert_single_to_pdf(
+                out_pdf, pages, err = _convert_single_to_pdf(
                     src=src,
                     ext=src.suffix,
                     params=params,
@@ -610,6 +675,9 @@ def process_job(zone: Path, job_dir: Path) -> str:
                     job_id=job_id,
                     file_index=idx,
                 )
+                if (err is not None and err.get("error_code") == "cancelled_by_user") or _is_cancelled(zone, job_id):
+                    cancelled_ack = True
+                    return "CANCELLED"
                 if err is not None or out_pdf is None:
                     _publish_result(
                         zone,
@@ -618,6 +686,7 @@ def process_job(zone: Path, job_dir: Path) -> str:
                     )
                     return "FAILED"
                 running_bytes += out_pdf.stat().st_size
+                running_pages += pages
                 if running_bytes > max_output_bytes:
                     _publish_result(
                         zone,
@@ -625,7 +694,25 @@ def process_job(zone: Path, job_dir: Path) -> str:
                         _fail_payload("output_size_exceeded", "批量输出总体积超出上限，请分批处理。", file_index=idx),
                     )
                     return "TOO_LARGE"
+                if running_pages > max_pages:
+                    _publish_result(
+                        zone,
+                        job_id,
+                        _fail_payload("page_limit_exceeded", f"批量转换累计页数超过 {max_pages} 页上限，请分批处理。", file_index=idx),
+                    )
+                    return "PAGE_LIMIT"
+                if max_temp_bytes is not None and _dir_bytes(work_dir) > max_temp_bytes:
+                    _publish_result(
+                        zone,
+                        job_id,
+                        _fail_payload("spool_full", "临时处理空间预算不足，已停止并清理。", file_index=idx),
+                    )
+                    return "SPOOL_FULL"
                 converted_pdfs.append((f"{idx + 1:03d}.pdf", out_pdf))
+
+            if _is_cancelled(zone, job_id):
+                cancelled_ack = True
+                return "CANCELLED"
 
             zip_path = work_dir / "batch.zip"
             with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -640,6 +727,13 @@ def process_job(zone: Path, job_dir: Path) -> str:
                     _fail_payload("output_size_exceeded", "打包后的 ZIP 超过体积上限，请分批处理。"),
                 )
                 return "TOO_LARGE"
+            if max_temp_bytes is not None and _dir_bytes(work_dir) > max_temp_bytes:
+                _publish_result(
+                    zone,
+                    job_id,
+                    _fail_payload("spool_full", "临时处理空间预算不足，已停止并清理。"),
+                )
+                return "SPOOL_FULL"
 
             _publish_result(
                 zone,
@@ -651,7 +745,7 @@ def process_job(zone: Path, job_dir: Path) -> str:
                     "output_mime": MIME_ZIP,
                     "output_extension": ".zip",
                     "output_bytes": zip_size,
-                    "page_count": None,
+                    "page_count": running_pages,
                     "item_count": len(converted_pdfs),
                     "warnings": [
                         {
@@ -663,19 +757,24 @@ def process_job(zone: Path, job_dir: Path) -> str:
                 },
                 output_file=zip_path,
             )
-            log(f"job={job_id[:8]} op={operation} count={len(converted_pdfs)} ms={int((time.monotonic() - started) * 1000)} status=OK")
+            log(f"job={job_id[:8]} op={operation} count={len(converted_pdfs)} pages={running_pages} ms={int((time.monotonic() - started) * 1000)} status=OK")
             return "OK"
 
         _publish_result(zone, job_id, _fail_payload("unsupported_operation", "不支持的操作。"))
         return "UNSUPPORTED"
     except Exception as exc:
         log(f"job={job_id[:8]} error={type(exc).__name__}")
+        if _is_cancelled(zone, job_id):
+            cancelled_ack = True
+            return "CANCELLED"
         _publish_result(zone, job_id, _fail_payload("office_convert_failed", "Office 转换过程中发生异常，请重试。"))
         return "ERROR"
     finally:
         _remove(work_dir)
         _remove(profile_base)
-        _remove(zone / "in" / f"{job_id}.cancel")
+        if cancelled_ack:
+            _publish_cancelled(zone, job_id)
+            log(f"job={job_id[:8]} status=CANCELLED")
 
 
 def pick_next_job(zone: Path) -> Path | None:
