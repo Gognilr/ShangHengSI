@@ -26,6 +26,7 @@ use crate::session::{self, AssistEndpoint, APP_VERSION};
 use crate::AppState;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -121,7 +122,7 @@ struct EndedEventIn {
 struct PresenceResp {
     server_time: String,
     pending_invite: Option<PendingInviteIn>,
-    active_session: Option<ActiveSessionBriefIn>,
+    active_sessions: Vec<ActiveSessionBriefIn>,
     #[serde(default)]
     recent_ended: Vec<EndedEventIn>,
 }
@@ -156,8 +157,7 @@ pub struct DesktopAssistStatus {
     pub component_ready: bool,
     pub component_version: Option<String>,
     pub unavailable_reason: Option<String>,
-    pub active_session: Option<ActiveSessionSummary>,
-    pub last_ended_reason: Option<String>,
+    pub active_sessions: Vec<ActiveSessionSummary>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -168,7 +168,6 @@ pub struct AdminConfirmResult {
 }
 
 struct RunningSession {
-    session_id: String,
     role: String,
     granted_mode: String,
     screen_id: String,
@@ -185,18 +184,75 @@ struct Inner {
     instance_id: String,
     availability: ComponentAvailability,
     consent: Option<(String, String, Scope)>,
-    last_start: Option<String>,
+    started: BTreeSet<String>,
+    stopped: BTreeSet<String>,
     employee: Option<(String, Feedback)>,
     result_cancel: Arc<AtomicBool>,
     last_prompt: Option<String>,
     prompt_session_id: Option<String>,
     prompt_cancel: Option<Arc<AtomicBool>>,
-    active_summary: Option<ActiveSessionSummary>,
-    last_ended_reason: Option<String>,
-    running: Option<RunningSession>,
+    summaries: BTreeMap<String, ActiveSessionSummary>,
+    running: BTreeMap<String, RunningSession>,
+}
+
+impl ActiveSessionBriefIn {
+    fn summary(&self) -> ActiveSessionSummary {
+        ActiveSessionSummary {
+            session_id: self.session_id.clone(),
+            role: self.role.clone(),
+            status: self.status.clone(),
+            peer_display_name: self.peer_display_name.clone(),
+            peer_device_name: self.peer_device_name.clone(),
+            peer_ip: self.peer_ip.clone(),
+            requested_mode: self.requested_mode.clone(),
+            granted_mode: self.granted_mode.clone(),
+            screen_id: self.screen_id.clone(),
+            screen_label: self.screen_label.clone(),
+            elapsed_seconds: None,
+        }
+    }
 }
 
 impl Inner {
+    fn receiving_help(&self) -> bool {
+        self.prompt_session_id.is_some()
+            || self.consent.is_some()
+            || self.summaries.values().any(|a| a.role == "target")
+            || self.running.values().any(|r| r.role == "target")
+    }
+
+    // 同一会话只启动一次。员工端仍独占，只能消费本机对完整范围的同意。
+    fn reserve_start(&mut self, active: &ActiveSessionBriefIn) -> bool {
+        let id = &active.session_id;
+        if active.status != "accepted"
+            || self.started.contains(id)
+            || self.stopped.contains(id)
+            || !self.summaries.contains_key(id)
+            || self.running.contains_key(id)
+        {
+            return false;
+        }
+        if active.role == "admin" {
+            if self.receiving_help() {
+                return false;
+            }
+        } else {
+            if active.role != "target"
+                || self.summaries.len() != 1
+                || !self.running.is_empty()
+                || !self.consent.as_ref().is_some_and(|(sid, mode, scope)| {
+                    sid == id
+                        && active.granted_mode.as_ref() == Some(mode)
+                        && active.granted_scope.as_ref() == Some(scope)
+                })
+            {
+                return false;
+            }
+            self.consent = None;
+        }
+        self.started.insert(id.clone())
+    }
+
     fn withdraw(&mut self, id: &str) {
         if self.prompt_session_id.as_deref() == Some(id) {
             if let Some(stop) = self.prompt_cancel.take() {
@@ -214,7 +270,6 @@ impl Inner {
         if self.employee.as_ref().is_some_and(|e| e.0 == id) {
             if let Some((_, mut data)) = self.employee.take() {
                 data.reason = reason.into();
-                self.last_ended_reason = Some(reason.into());
                 show_feedback(data, self.result_cancel.clone());
             }
         }
@@ -256,15 +311,15 @@ impl Default for AssistRuntime {
                 instance_id: generate_instance_id(),
                 availability: ComponentAvailability::unavailable(None, "正在检测协助组件状态"),
                 consent: None,
-                last_start: None,
+                started: BTreeSet::new(),
+                stopped: BTreeSet::new(),
                 employee: None,
                 result_cancel: Arc::new(AtomicBool::new(false)),
                 last_prompt: None,
                 prompt_session_id: None,
                 prompt_cancel: None,
-                active_summary: None,
-                last_ended_reason: None,
-                running: None,
+                summaries: BTreeMap::new(),
+                running: BTreeMap::new(),
             }),
             wake: Condvar::new(),
         }
@@ -298,8 +353,7 @@ impl AssistRuntime {
                 component_ready: false,
                 component_version: None,
                 unavailable_reason: Some("无法读取协助状态".into()),
-                active_session: None,
-                last_ended_reason: None,
+                active_sessions: Vec::new(),
             };
         };
         DesktopAssistStatus {
@@ -307,8 +361,7 @@ impl AssistRuntime {
             component_ready: g.availability.available,
             component_version: g.availability.component_version.clone(),
             unavailable_reason: g.availability.reason.clone(),
-            active_session: g.active_summary.clone(),
-            last_ended_reason: g.last_ended_reason.clone(),
+            active_sessions: g.summaries.values().cloned().collect(),
         }
     }
 
@@ -318,73 +371,76 @@ impl AssistRuntime {
     }
 
     fn stop_session(&self, expected: Option<&str>, cfg: Option<&EffectiveConfig>, reason: &str) {
-        let (session_to_end, agent, status_bar, instance_id, feedback) = {
+        let (ids, runs, instance_id, feedback) = {
             let Ok(mut g) = self.inner.lock() else {
                 return;
             };
-            if expected.is_some_and(|id| {
-                !g.running.as_ref().is_some_and(|r| r.session_id == id)
-                    && !g
-                        .active_summary
-                        .as_ref()
-                        .is_some_and(|a| a.session_id == id)
-            }) {
-                return;
+            let ids: BTreeSet<_> = g
+                .summaries
+                .keys()
+                .chain(g.running.keys())
+                .chain(g.prompt_session_id.iter())
+                .chain(g.consent.iter().map(|c| &c.0))
+                .filter(|id| expected.is_none_or(|sid| sid == id.as_str()))
+                .cloned()
+                .collect();
+            let exiting = expected.is_none() && reason == "client_exit";
+            let mut feedback = None;
+            if g.employee
+                .as_ref()
+                .is_some_and(|(sid, _)| expected.is_none_or(|id| sid == id))
+            {
+                feedback = g.employee.take().map(|(_, f)| (f, g.result_cancel.clone()));
             }
-            let mut feedback = g.employee.take().map(|(_, f)| (f, g.result_cancel.clone()));
-            let exiting = reason == "client_exit" && expected.is_none();
             if exiting || reason == "screen_locked" {
                 g.result_cancel.store(true, Ordering::Release);
                 feedback = None;
             }
-            if let Some(flag) = g.prompt_cancel.take() {
-                flag.store(true, Ordering::SeqCst);
-            }
-            let pending = g
-                .prompt_session_id
-                .take()
-                .or_else(|| g.consent.take().map(|c| c.0))
-                .or_else(|| g.active_summary.as_ref().map(|a| a.session_id.clone()));
-            g.consent = None;
-            g.active_summary = None;
             let iid = g.instance_id.clone();
             if exiting {
-                // 旧服务、旧登录及退出前已在途的报到均不能重新弹窗或启动。
                 g.instance_id = generate_instance_id();
             }
-            if let Some(mut run) = g.running.take() {
-                // 本机结束可能落在两次续期之间。延续状态条的单调计时，未接通则无时长。
-                if let (Some((data, _)), Some(at)) = (&mut feedback, run.elapsed_at) {
-                    if let Some(seconds) = &mut data.elapsed {
-                        *seconds += at.elapsed().as_secs() as i64;
+            // 一次取走所有待停资源，在任何网络调用之前使其失效。
+            let mut runs = Vec::new();
+            for id in &ids {
+                g.withdraw(id);
+                g.summaries.remove(id);
+                g.stopped.insert(id.clone());
+                if let Some(run) = g.running.remove(id) {
+                    run.stop_flag.store(true, Ordering::SeqCst);
+                    if run.role == "target" {
+                        if let (Some((data, _)), Some(at)) = (&mut feedback, run.elapsed_at) {
+                            if let Some(seconds) = &mut data.elapsed {
+                                *seconds += at.elapsed().as_secs() as i64;
+                            }
+                        }
                     }
+                    runs.push(run);
                 }
-                run.stop_flag.store(true, Ordering::SeqCst);
-                (
-                    Some(run.session_id),
-                    run.agent.take(),
-                    run.status_bar.take(),
-                    iid,
-                    feedback,
-                )
-            } else {
-                (pending, None, None, iid, feedback)
             }
+            (ids, runs, iid, feedback)
         };
-
-        if let Some(a) = agent {
-            a.stop(map_agent_stop_reason(reason));
-        }
-        if let Some(bar) = status_bar {
-            bar.close();
+        for run in runs {
+            if let Some(a) = run.agent {
+                a.stop(map_agent_stop_reason(reason));
+            }
+            if let Some(bar) = run.status_bar {
+                bar.close();
+            }
         }
         if let Some((mut data, cancel)) = feedback {
             data.reason = reason.into();
             show_feedback(data, cancel);
         }
-        if let (Some(sid), Some(c)) = (session_to_end, cfg) {
-            let _ =
-                send_end_with_device_token(c, &sid, map_agent_stop_reason(reason), &instance_id);
+        if let Some(c) = cfg {
+            for sid in ids {
+                let _ = send_end_with_device_token(
+                    c,
+                    &sid,
+                    map_agent_stop_reason(reason),
+                    &instance_id,
+                );
+            }
         }
         self.wake.notify_all();
     }
@@ -472,13 +528,13 @@ fn presence_loop(app: AppHandle) {
             if rt
                 .inner
                 .lock()
-                .is_ok_and(|g| g.running.is_none() && g.prompt_session_id.is_none())
+                .is_ok_and(|g| g.running.is_empty() && g.prompt_session_id.is_none())
             {
                 rt.refresh_availability(app.path().resource_dir().ok().as_deref());
                 last_probe = Instant::now();
             }
         }
-        let (instance_id, component_ready, component_version, busy, capabilities) = {
+        let (instance_id, component_ready, component_version, occupied, busy, capabilities) = {
             let rt = app.state::<AssistRuntime>();
             let Ok(g) = rt.inner.lock() else {
                 std::thread::sleep(Duration::from_secs(2));
@@ -488,21 +544,22 @@ fn presence_loop(app: AppHandle) {
                 g.instance_id.clone(),
                 g.availability.available,
                 g.availability.component_version.clone(),
-                g.running.is_some() || g.prompt_session_id.is_some(),
+                !g.summaries.is_empty() || !g.running.is_empty() || g.prompt_session_id.is_some(),
+                g.receiving_help(),
                 g.availability.capabilities.clone(),
             )
         };
 
         // 锁屏/UAC 安全桌面期间若有运行中会话，立即停机
         if locked {
-            if busy {
+            if occupied {
                 app.state::<AssistRuntime>()
                     .stop_all(Some(&cfg), "screen_locked");
                 emit_state_changed(&app);
             }
         }
 
-        let wait_seconds = if busy { 5 } else { PRESENCE_WAIT_SECS };
+        let wait_seconds = if occupied { 5 } else { PRESENCE_WAIT_SECS };
         let body = serde_json::json!({
             "instance_id": instance_id,
             "client_version": APP_VERSION,
@@ -531,7 +588,7 @@ fn presence_loop(app: AppHandle) {
                             .is_some_and(|(c, t)| c.origin == cfg.origin && t == token)
                     {
                         let immediate = resp.pending_invite.is_some()
-                            || resp.active_session.is_some()
+                            || !resp.active_sessions.is_empty()
                             || !resp.recent_ended.is_empty();
                         handle_presence_response(&app, &cfg, &token, &instance_id, resp);
                         if immediate {
@@ -566,38 +623,27 @@ fn handle_presence_response(
     let rt = app.state::<AssistRuntime>();
     let mut changed = false;
 
-    // 1. 同步最近结束事件（取消仍在展示的弹窗）
-    for ended in resp.recent_ended.iter().rev() {
-        if let Ok(mut g) = rt.inner.lock() {
-            if g.instance_id != instance_id {
-                return;
-            }
-            g.withdraw(&ended.session_id);
-            if ended.role == "target" && g.running.is_none() {
-                g.finish_employee(
-                    &ended.session_id,
-                    ended.end_reason.as_deref().unwrap_or("session_invalidated"),
-                );
-            }
-            if g.last_ended_reason != ended.end_reason {
-                g.last_ended_reason = ended.end_reason.clone();
-                changed = true;
-            }
+    // 每个终态只撤销对应的窗口。服务端快照缺失也不能保留正在运行的组件。
+    let current: BTreeSet<_> = resp
+        .active_sessions
+        .iter()
+        .map(|a| a.session_id.clone())
+        .collect();
+    let removed = {
+        let Ok(g) = rt.inner.lock() else {
+            return;
+        };
+        if g.instance_id != instance_id {
+            return;
         }
-    }
-
-    // 先停止旧会话和对应组件，避免旧状态条跟入下一次邀请。
-    let old = rt
-        .inner
-        .lock()
-        .ok()
-        .and_then(|g| g.running.as_ref().map(|r| r.session_id.clone()));
-    if let Some(id) = old.filter(|id| {
-        !resp
-            .active_session
-            .as_ref()
-            .is_some_and(|a| a.session_id == *id)
-    }) {
+        g.summaries
+            .keys()
+            .chain(g.running.keys())
+            .filter(|id| !current.contains(*id))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+    };
+    for id in removed {
         let reason = resp
             .recent_ended
             .iter()
@@ -607,67 +653,49 @@ fn handle_presence_response(
         rt.stop_session(Some(&id), None, reason);
         changed = true;
     }
-    // 2. 同步活跃会话摘要
-    let next_summary = resp.active_session.as_ref().map(|a| ActiveSessionSummary {
-        session_id: a.session_id.clone(),
-        role: a.role.clone(),
-        status: a.status.clone(),
-        peer_display_name: a.peer_display_name.clone(),
-        peer_device_name: a.peer_device_name.clone(),
-        peer_ip: a.peer_ip.clone(),
-        requested_mode: a.requested_mode.clone(),
-        granted_mode: a.granted_mode.clone(),
-        screen_id: a.screen_id.clone(),
-        screen_label: a.screen_label.clone(),
-        elapsed_seconds: None,
-    });
-    if let Ok(mut g) = rt.inner.lock() {
+    let mut starts = Vec::new();
+    {
+        let Ok(mut g) = rt.inner.lock() else {
+            return;
+        };
         if g.instance_id != instance_id {
             return;
         }
-        let prev_id = g
-            .active_summary
-            .as_ref()
-            .map(|s| (&s.session_id, &s.status, &s.granted_mode));
-        let next_id = next_summary
-            .as_ref()
-            .map(|s| (&s.session_id, &s.status, &s.granted_mode));
-        if prev_id != next_id {
-            g.active_summary = next_summary;
-            changed = true;
+        g.started.retain(|id| current.contains(id));
+        g.stopped.retain(|id| current.contains(id));
+        for ended in &resp.recent_ended {
+            g.withdraw(&ended.session_id);
+            if ended.role == "target" {
+                g.finish_employee(
+                    &ended.session_id,
+                    ended.end_reason.as_deref().unwrap_or("session_invalidated"),
+                );
+            }
         }
-    }
-
-    if let Some(active) = resp.active_session.as_ref() {
-        // 已同意或进行中且本地尚未启动会话控制器时启动
-        if active.status == "accepted" {
-            let need_start = rt.inner.lock().is_ok_and(|mut g| {
-                if g.instance_id != instance_id
-                    || g.running.is_some()
-                    || g.last_start.as_ref() == Some(&active.session_id)
-                {
-                    return false;
-                }
-                if active.role != "admin" {
-                    if active.role != "target"
-                        || !g.consent.as_ref().is_some_and(|(id, mode, scope)| {
-                            id == &active.session_id
-                                && active.granted_mode.as_ref() == Some(mode)
-                                && active.granted_scope.as_ref() == Some(scope)
-                        })
-                    {
-                        return false;
-                    }
-                    g.consent = None;
-                }
-                g.last_start = Some(active.session_id.clone());
-                true
-            });
-            if need_start {
-                start_session_worker(app.clone(), cfg.clone(), token.to_string(), active.clone());
+        for active in &resp.active_sessions {
+            let id = &active.session_id;
+            if g.stopped.contains(id) {
+                continue;
+            }
+            if !g
+                .summaries
+                .get(id)
+                .is_some_and(|s| s.status == active.status && s.granted_mode == active.granted_mode)
+            {
+                g.summaries.insert(id.clone(), active.summary());
                 changed = true;
             }
         }
+        for active in resp.active_sessions {
+            if g.reserve_start(&active) {
+                starts.push(active);
+            }
+        }
+    }
+    // 一个目标的建连或可见回执不能占住另一台的报到线程。
+    for active in starts {
+        let (app, cfg, token) = (app.clone(), cfg.clone(), token.to_string());
+        std::thread::spawn(move || start_session_worker(app, cfg, token, active));
     }
 
     // 4. 收到新的待决定邀请 -> 独立线程弹出 Windows 原生确认窗（绝不交给 WebView）
@@ -678,7 +706,11 @@ fn handle_presence_response(
             };
             if g.instance_id == instance_id
                 && g.prompt_session_id.is_none()
-                && g.running.is_none()
+                && g.running.is_empty()
+                && g.summaries.len() == 1
+                && g.summaries
+                    .get(&invite.session_id)
+                    .is_some_and(|s| s.role == "target" && s.status == "pending")
                 && g.availability.available
                 && g.last_prompt.as_ref() != Some(&invite.session_id)
                 && !is_screen_locked_or_secure_desktop()
@@ -1314,12 +1346,8 @@ fn start_session_worker(
                         .ok()
                         .and_then(|g| {
                             g.running
-                                .as_ref()
-                                .filter(|r| {
-                                    r.session_id == expected_id
-                                        && r.role == "target"
-                                        && r.granted_mode == "control"
-                                })
+                                .get(&expected_id)
+                                .filter(|r| r.role == "target" && r.granted_mode == "control")
                                 .and_then(|r| r.agent.clone())
                         });
                     // 先本机执行；组件缺失、写入失败或没有本机回执都停止，不等待网络。
@@ -1346,26 +1374,28 @@ fn start_session_worker(
             return;
         };
         if !g
-            .active_summary
-            .as_ref()
-            .is_some_and(|s| s.session_id == brief.session_id && s.status == "accepted")
-            || g.running.is_some()
+            .summaries
+            .get(&brief.session_id)
+            .is_some_and(|s| s.status == "accepted" && s.role == brief.role)
+            || g.running.contains_key(&brief.session_id)
         {
             return;
         }
-        g.running = Some(RunningSession {
-            session_id: brief.session_id.clone(),
-            role: brief.role.clone(),
-            granted_mode: granted_mode.clone(),
-            screen_id: screen_id.clone(),
-            screen_label: screen_label.clone(),
-            peer_display_name: brief.peer_display_name.clone(),
-            stop_flag: stop_flag.clone(),
-            idle: IdleReminder::default(),
-            elapsed_at: None,
-            status_bar,
-            agent: None,
-        });
+        g.running.insert(
+            brief.session_id.clone(),
+            RunningSession {
+                role: brief.role.clone(),
+                granted_mode: granted_mode.clone(),
+                screen_id: screen_id.clone(),
+                screen_label: screen_label.clone(),
+                peer_display_name: brief.peer_display_name.clone(),
+                stop_flag: stop_flag.clone(),
+                idle: IdleReminder::default(),
+                elapsed_at: None,
+                status_bar,
+                agent: None,
+            },
+        );
         g.instance_id.clone()
     };
     // 启动前重新取得行锁内核准，禁止用迟到的 presence 或已撤回邀请启动。
@@ -1450,11 +1480,7 @@ fn start_session_worker(
                     let proc = Arc::new(proc);
                     {
                         let mut g = rt.inner.lock().map_err(|_| "会话不可用")?;
-                        let run = g
-                            .running
-                            .as_mut()
-                            .filter(|r| r.session_id == brief.session_id)
-                            .ok_or("协助已取消")?;
+                        let run = g.running.get_mut(&brief.session_id).ok_or("协助已取消")?;
                         if stop_flag.load(Ordering::Acquire)
                             || downgrade_requested.load(Ordering::Acquire)
                             || is_screen_locked_or_secure_desktop()
@@ -1628,9 +1654,7 @@ fn session_heartbeat_loop(
                 };
                 if hb.should_stop && hb.session_id == session_id {
                     if let Ok(mut g) = app.state::<AssistRuntime>().inner.lock() {
-                        g.last_ended_reason = hb.end_reason.clone();
-                        if let Some(run) = g.running.as_mut().filter(|r| r.session_id == session_id)
-                        {
+                        if let Some(run) = g.running.get_mut(&session_id) {
                             run.elapsed_at = None;
                         }
                         if let Some((_, data)) =
@@ -1711,11 +1735,7 @@ fn session_heartbeat_loop(
                 }
                 let rt = app.state::<AssistRuntime>();
                 if let Ok(mut g) = rt.inner.lock() {
-                    if let Some(summary) = g
-                        .active_summary
-                        .as_mut()
-                        .filter(|s| s.session_id == session_id)
-                    {
+                    if let Some(summary) = g.summaries.get_mut(&session_id) {
                         summary.status = hb.status;
                         summary.granted_mode = Some(mode.clone());
                         summary.elapsed_seconds = Some(hb.elapsed_seconds);
@@ -1727,7 +1747,7 @@ fn session_heartbeat_loop(
                             data.elapsed = Some(hb.elapsed_seconds);
                         }
                     }
-                    if let Some(run) = g.running.as_mut().filter(|r| r.session_id == session_id) {
+                    if let Some(run) = g.running.get_mut(&session_id) {
                         run.granted_mode = mode.clone();
                         run.elapsed_at = (!connecting).then(Instant::now);
                         if let Some(bar) = run.status_bar.as_ref() {
@@ -1811,11 +1831,11 @@ fn session_heartbeat_loop(
     stop_flag.store(true, Ordering::SeqCst);
     let final_reason = tracker.stop_reason();
     let rt = app.state::<AssistRuntime>();
-    if rt.inner.lock().is_ok_and(|g| {
-        g.running
-            .as_ref()
-            .is_some_and(|s| s.session_id == session_id)
-    }) {
+    if rt
+        .inner
+        .lock()
+        .is_ok_and(|g| g.running.contains_key(&session_id))
+    {
         rt.stop_session(
             Some(&session_id),
             (!server_ended).then_some(&cfg),
@@ -1828,8 +1848,7 @@ fn session_heartbeat_loop(
 fn bar_visible(app: &AppHandle, id: &str) -> bool {
     app.state::<AssistRuntime>().inner.lock().is_ok_and(|g| {
         g.running
-            .as_ref()
-            .filter(|s| s.session_id == id)
+            .get(id)
             .and_then(|s| s.status_bar.as_ref())
             .is_some_and(StatusBarHandle::visible)
     })
@@ -1910,9 +1929,9 @@ pub async fn desktop_assist_end_session(
     let end_reason = reason.unwrap_or_else(|| "admin_ended".into());
     if !matches!(end_reason.as_str(), "admin_ended" | "admin_cancelled")
         || !app.state::<AssistRuntime>().inner.lock().is_ok_and(|g| {
-            g.active_summary
-                .as_ref()
-                .is_some_and(|s| s.session_id == session_id && s.role == "admin")
+            g.summaries
+                .get(&session_id)
+                .is_some_and(|s| s.role == "admin")
         })
     {
         return Err("当前没有匹配的管理员协助会话".into());
@@ -1924,7 +1943,8 @@ pub async fn desktop_assist_end_session(
         .ok()
         .and_then(|g| g.clone());
     let instance_id = app.state::<AssistRuntime>().instance_id();
-    app.state::<AssistRuntime>().stop_all(None, &end_reason);
+    app.state::<AssistRuntime>()
+        .stop_session(Some(&session_id), None, &end_reason);
     if let Some(c) = cfg {
         let _ = tauri::async_runtime::spawn_blocking(move || {
             send_end_with_device_token(&c, &session_id, &end_reason, &instance_id)
@@ -1968,6 +1988,54 @@ mod tests {
         assert!(tracker.stop_flag.load(Ordering::Acquire));
     }
     use super::*;
+
+    #[test]
+    fn multiple_targets_keep_separate_windows_and_stops() {
+        let rt = AssistRuntime::default();
+        let flags = [
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        ];
+        {
+            let mut g = rt.inner.lock().unwrap();
+            for (id, flag) in ["first", "second"].into_iter().zip(&flags) {
+                let brief: ActiveSessionBriefIn = serde_json::from_value(serde_json::json!({
+                    "session_id":id, "role":"admin", "status":"accepted", "peer_display_name":id,
+                    "peer_device_name":id, "requested_mode":"view_only", "granted_mode":"view_only"
+                }))
+                .unwrap();
+                g.summaries.insert(id.into(), brief.summary());
+                assert!(g.reserve_start(&brief));
+                assert!(!g.reserve_start(&brief));
+                g.running.insert(
+                    id.into(),
+                    RunningSession {
+                        role: "admin".into(),
+                        granted_mode: "view_only".into(),
+                        screen_id: "Display0".into(),
+                        screen_label: "屏幕 1".into(),
+                        peer_display_name: id.into(),
+                        stop_flag: flag.clone(),
+                        idle: IdleReminder::default(),
+                        elapsed_at: None,
+                        status_bar: None,
+                        agent: None,
+                    },
+                );
+            }
+            assert!(!g.receiving_help());
+        }
+        assert_eq!(rt.status_snapshot().active_sessions.len(), 2);
+        rt.stop_session(Some("first"), None, "admin_ended");
+        let snapshot = rt.status_snapshot();
+        assert_eq!(snapshot.active_sessions.len(), 1);
+        assert_eq!(snapshot.active_sessions[0].session_id, "second");
+        assert!(flags[0].load(Ordering::Acquire));
+        assert!(!flags[1].load(Ordering::Acquire));
+        rt.stop_all(None, "client_exit");
+        assert!(flags[1].load(Ordering::Acquire));
+        assert!(rt.status_snapshot().active_sessions.is_empty());
+    }
 
     #[test]
     fn employee_withdrawal_and_repeated_idle() {
@@ -2019,7 +2087,7 @@ mod tests {
         let snap = rt.status_snapshot();
         assert!(snap.supported);
         assert!(!snap.component_ready);
-        assert!(snap.active_session.is_none());
+        assert!(snap.active_sessions.is_empty());
         assert!(rt.instance_id().starts_with("si-win-"));
     }
 
