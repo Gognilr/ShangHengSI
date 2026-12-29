@@ -1,13 +1,29 @@
-# 匿名工具箱前端离线资源与打包清单（SI-01B）
+# 匿名工具箱二期离线运行与打包清单（TB2-04 汇总）
 
 - **静态产物目录**：`toolbox/web/dist/`（直接挂载至 `toolbox/deploy/compose.yml` 的 `/srv/toolbox-web:ro`）
-- **独立工程与锁文件**：`toolbox/web/package.json`、`toolbox/web/package-lock.json`、`toolbox/web/.npmrc`
+- **独立工程与锁文件**：`toolbox/web/package.json`、`toolbox/web/package-lock.json`、`toolbox/web/.npmrc`（本轮零新增 npm 依赖）
+- **候选前端构建核心摘要（`eafea05f`）**：
+  - `dist/index.html`：SHA-256 `3019c04c655a...`
+  - `dist/assets/index-C7Zjq3ZH.js`：SHA-256 `0d56fb3ae5ef...`
+  - `dist/assets/index-8IYcfk67.css`：SHA-256 `8f69e6328299...`
+- **三引擎离线运行镜像清单**：
+  - `caddy:2.11.7`（`685ae3d7c34d`，93.1 MB）：匿名站 HTTPS 443 入口与静态包托管
+  - `shangheng-toolbox-api:dev`（基于 `python:3.12.15-slim-trixie`，现存基线镜像 `b1361dcc25bb` 244 MB；**现场/TB2-Z 前须在联网构建机按最新 `toolbox/api/` 重建**）
+  - `shangheng-toolbox-pdf:0.46.2`（`eec8d1b94dd0`，820 MB；内置 Stirling-PDF JAR `8062b24ae248...`，**现场/TB2-Z 前按最新 `toolbox/pdf/` 重建**）
+  - `shangheng-toolbox-office:dev`（`6cc89e09d7d2`，1.0 GiB；LibreOffice `4:26.8.3.1-0+deb13u1` + Noto CJK / WQY / Liberation 字体）
+  - `shangheng-toolbox-recognition:dev`（`32fc7d6982a7`，810 MB；6 个同源纯解析模块 + 锁定 RapidOCR `3.10.0` + `pypdfium2==5.14.0`）
 - **MLightCAD 固定候选**：对应 `mlightcad/mlightcad@955e5bd40caabdf892d1f5b7998778778114841d`
   - `@mlightcad/cad-simple-viewer@1.9.0`
   - `@mlightcad/cad-pdf-plugin@1.9.0` / `@mlightcad/cad-pdf-core@1.9.0` / `@mlightcad/pdf-renderer@1.9.0`
   - `@mlightcad/libredwg-converter@3.17.9`（含 `libredwg-parser-worker.js` 与 `libredwg-web.wasm`）
   - `@mlightcad/data-model@1.17.7`、`@mlightcad/mtext-renderer@0.15.0`（含 `mtext-renderer-worker.js`）
 - **发票本机离线资源**：构建时由 `toolbox/web/scripts/sync-assets.mjs` 直接从 `frontend/public/invoice-print/` 同步至 `toolbox/web/public/invoice-print/` 并随 `dist/` 输出，不复制源码入库。
+
+## 独立启停与回退方式
+
+- **全量叠加启动（三引擎）**：`docker compose -f toolbox/deploy/compose.yml -f toolbox/deploy/compose.office.yml -f toolbox/deploy/compose.ocr.yml up -d`
+- **仅停用单个引擎**：`docker compose ... stop office` 或 `stop ocr`（未受影响引擎及本机 CAD/发票保持可用；API 自动在 `?api_version=2` 能力表中将受影响操作标为暂不可用）
+- **整套停用与回退**：先停新申请、待在途完成或经授权取消，执行 `docker compose ... down -v` 清空 `toolbox_spool` 内存盘，切回上一可用静态包与镜像摘要重新拉起；全程不触碰主站数据与服务。
 
 ## 离线构建复现步骤
 
