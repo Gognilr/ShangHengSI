@@ -30,10 +30,15 @@ https://{$ASSIST_SITE_ADDRESS:assist.internal.example} {
 		header X-ShangHeng-Assist-Client {$ASSIST_CLIENT_HEADER_VALUE:ShangHeng-Assist-Managed/0.1}
 	}
 	handle @managed_signal_ws {
-		reverse_proxy signaling:9090 {
+		# crossdesk-server@eb23af9d 强制启用内置 TLS（WSS），反代须走 https 并校验证书
+		reverse_proxy https://signaling:9090 {
 			flush_interval -1
 			header_up -Cookie
 			header_up -Authorization
+			transport http {
+				tls_trusted_ca_certs {$ASSIST_INTERNAL_CA_CERT:/etc/caddy/certs/internal-ca.crt}
+				tls_server_name {$ASSIST_SIGNALING_TLS_SERVER_NAME:api.crossdesk.cn}
+			}
 		}
 	}
 

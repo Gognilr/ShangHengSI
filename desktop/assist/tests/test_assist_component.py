@@ -19,16 +19,25 @@ def _load_json(name: str) -> dict:
     return json.loads((ASSIST_DIR / name).read_text(encoding="utf-8"))
 
 
-def test_manifest_pins_upstream_and_blocks_idle_activity():
+def test_manifest_pins_upstream_and_blocks_idle_activity(tmp_path: Path):
     manifest = _load_json("manifest.json")
     assert validator.validate_manifest(manifest) == []
-    assert manifest["build_status"] == "pending_offline_build"
+    assert manifest["build_status"] == "ready"
 
-    # 未构建时必须明确报 component_unavailable，不能伪造可用
+    # 当前真实已编译二进制须通过 SHA-256 校验并报告可用
     avail = validator.check_runtime_availability(manifest, ASSIST_DIR / "runtime")
-    assert avail["available"] is False
-    assert avail["code"] == "component_unavailable"
-    assert "shangheng-assist-agent.exe" in avail["pending_sha"]
+    assert avail["available"] is True
+    assert avail["code"] == "ok"
+
+    # 未构建清单必须明确报 component_unavailable，不能伪造可用
+    pending_manifest = copy.deepcopy(manifest)
+    pending_manifest["build_status"] = "pending_offline_build"
+    pending_manifest["artifacts"][0]["sha256"] = None
+    pending_manifest["artifacts"][0]["status"] = "pending_offline_build"
+    unavail = validator.check_runtime_availability(pending_manifest, tmp_path)
+    assert unavail["available"] is False
+    assert unavail["code"] == "component_unavailable"
+    assert "shangheng-assist-agent.exe" in unavail["pending_sha"]
 
 
 def test_runtime_config_template_and_fail_closed_checks():
@@ -73,10 +82,10 @@ def test_runtime_availability_sha256_integrity(tmp_path: Path):
     assert ok["available"] is True
 
     # 篡改任一文件字节后必须立即判定不可用
-    (tmp_path / "minirtc.dll").write_bytes(b"tampered")
+    (tmp_path / "shangheng-assist-agent.exe").write_bytes(b"tampered")
     bad = validator.check_runtime_availability(manifest, tmp_path)
     assert bad["available"] is False
-    assert "minirtc.dll" in bad["mismatched"]
+    assert "shangheng-assist-agent.exe" in bad["mismatched"]
 
 
 def test_protocol_secret_boundary_and_start_session_validation():

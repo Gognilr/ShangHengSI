@@ -60,21 +60,25 @@ services:
     environment:
       # 必须显式设为空数组 []；留空会恢复上游默认公网 STUN/TURN 列表（DEPLOYMENT.md#L85-L99）
       CROSSDESK_ICE_SERVERS: "[]"
-      # 关闭管理后台（NATIVE.md#L61-L70）、Web 远控、公开统计（DEPLOYMENT.md#L160-L172）与自动更新
+      # 以下环境变量保留作契约标记；crossdesk-server@eb23af9d 实际由：
+      # 1）不设 ADMIN_USERNAME/ADMIN_PASSWORD 硬关闭管理后台；
+      # 2）不部署 Coturn/Updater/Web 远控；
+      # 3）前置 Caddy 拦截 /admin、/web、/stats、/metrics、/update 联合生效。
       CROSSDESK_ADMIN_ENABLED: "false"
       CROSSDESK_WEB_CLIENT_ENABLED: "false"
       CROSSDESK_PUBLIC_STATS_ENABLED: "false"
       CROSSDESK_UPDATE_CHECK_ENABLED: "false"
       CROSSDESK_TELEMETRY_ENABLED: "false"
       CROSSDESK_COTURN_ENABLED: "false"
-      # 仅在内部网络监听明文 WS，由前置 Caddy 终结企业受信 TLS
-      CROSSDESK_LISTEN_ADDR: "0.0.0.0:9090"
-      CROSSDESK_DATA_DIR: "/var/lib/crossdesk-server"
       TZ: Asia/Shanghai
     volumes:
-      - assist_signaling_data:/var/lib/crossdesk-server
+      # 对齐 crossdesk-server@eb23af9d Linux 硬编码目录路径
+      # 内部服务证书文件名需为 api.crossdesk.cn_bundle.crt 与 api.crossdesk.cn.key
+      - ${ASSIST_SIGNALING_CERTS_DIR:-./certs/signaling}:/var/lib/crossdesk/certs:ro
+      - assist_signaling_data:/var/lib/crossdesk/db
     tmpfs:
       - /tmp:size=32m,mode=1777
+      - /var/log/crossdesk:size=32m,uid=10003,gid=10003,mode=0750
     mem_limit: 512m
     cpus: 1.0
     pids_limit: 256

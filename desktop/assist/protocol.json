@@ -23,7 +23,7 @@
         "exit_after_response": true
       },
       "session": {
-        "description": "受管协助会话进程（启动后等待 stdin 的 start_session 指令；收到合法授权前不连接 WSS、不采集画面）",
+        "description": "受管协助会话进程（启动后等待 stdin 的 start_session 指令；收到合法授权前不连接 WSS、不采集画面；role=admin 时由受管组件自绘独立原生 Windows 查看窗口，role=target 时采集选定单屏）",
         "stdin_eof_action": "immediate_stop_and_exit"
       }
     }

@@ -10,8 +10,8 @@ FROM alpine:latest
 
 RUN addgroup -g 10003 -S crossdesk \
     && adduser -u 10003 -S -G crossdesk -H crossdesk \
-    && mkdir -p /srv/crossdesk-server /var/lib/crossdesk-server \
-    && chown -R 10003:10003 /srv/crossdesk-server /var/lib/crossdesk-server
+    && mkdir -p /srv/crossdesk-server /var/lib/crossdesk/certs /var/lib/crossdesk/db /var/log/crossdesk \
+    && chown -R 10003:10003 /srv/crossdesk-server /var/lib/crossdesk /var/log/crossdesk
 
 COPY vendor/crossdesk-server-linux-amd64 /srv/crossdesk-server/crossdesk-server
 RUN chmod 0555 /srv/crossdesk-server/crossdesk-server

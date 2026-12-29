@@ -29,10 +29,7 @@ if (-not (Test-Path $ArtifactsDir)) {
 }
 
 $RequiredFiles = @(
-    "shangheng-assist-agent.exe",
-    "minirtc.dll",
-    "vcruntime140.dll",
-    "msvcp140.dll"
+    "shangheng-assist-agent.exe"
 )
 
 foreach ($file in $RequiredFiles) {

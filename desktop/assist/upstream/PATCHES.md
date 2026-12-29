@@ -17,8 +17,8 @@
    - 位置：`apps/desktop/src/config_center/config_center.h`（L294–L319）
    - 要求：清空所有公网默认信令/中继地址；禁止读取或保存手填服务器地址；只从企业包固化的 `assist-runtime-config.json` 与 `start_session` 载荷读取唯一内网 `wss://` 地址与受信企业 CA 路径；强制开启 TLS 证书校验。
 2. **彻底移除版本检查与外联探测**
-   - 位置：`apps/desktop/src/version_checker/version_checker.cpp`（L190–L213）
-   - 要求：编译期与运行期双禁用版本检查、自动更新、外部 NTP 校时、遥测、诊断与崩溃上报，确保进程生命周期内零公网 DNS/TCP/UDP 尝试。
+   - 位置：`apps/desktop/src/version_checker/version_checker.cpp`（L190–L233）、`apps/desktop/src/config_center/config_center.h`（L319 `roughtime_enabled_`）
+   - 要求：编译期与运行期双禁用版本检查、自动更新、外部 NTP/roughtime 校时、遥测、诊断与崩溃上报，确保进程生命周期内零公网 DNS/TCP/UDP 尝试。
 3. **无常驻 UI 与待机零行为**
    - 要求：以普通用户权限（`asInvoker`）独立子进程 `shangheng-assist-agent.exe` 启动，不安装 Windows 服务、不注册开机自启、不创建托盘图标或独立登录窗。
    - `--mode probe` 仅返回组件版本与本机显示器列表元数据（编号、分辨率、缩放比例、主屏标记），不联网、不截屏、不生成缩略图、不监听端口。
@@ -45,6 +45,10 @@
      - 严格过滤 `host` 候选地址：只允许属于 `allowed_cidrs` 且匹配商衡核准的 `local_expected_ip` / `peer_expected_ip` 的内网地址；
      - 彻底关闭 UPnP 端口映射、`srflx`/`prflx` 公网打洞、中继转发（TURN relay）与旧版协议降级；
      - 仅在获准两台内网电脑之间执行本地连通性检查与加密 UDP 直传；直连不通时直接失败退出（退出码 13），禁止回退中继或公网探测。
+
+2. **信令 WSS 自定义企业 CA 与受管握手头（`minirtc@6b7ea04c`）**
+   - 位置：`src/ws/ws_client.cpp`（L891–L995）
+   - 要求：支持从 `trusted_ca_pem_path` 加载独立企业 CA PEM 证书进行 TLS 校验，并在 WebSocket 握手请求中附加 `X-ShangHeng-Assist-Client` 受管标识头；静态库 + 静态 CRT（`MT`）链接进单二进制 `shangheng-assist-agent.exe`。
 
 ## 4. CrossDesk Server 内网部署配置点（`crossdesk-server@eb23af9d`）
 
