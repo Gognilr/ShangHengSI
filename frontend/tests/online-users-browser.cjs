@@ -31,6 +31,9 @@ async function setup(browser, desktop = true, dark = false) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' })
   const state = { page, devices, status: 200, posts: [], errors: [], directoryReads: 0 }
   page.setDefaultTimeout(5000)
+  page.on('console', msg => {
+    if (msg.type() === 'error' && !msg.text().startsWith('Failed to load resource:')) state.errors.push(msg.text())
+  })
   page.on('pageerror', e => state.errors.push(e.message))
   await page.addInitScript(({ desktop, dark }) => {
     localStorage.setItem('si.appearance', JSON.stringify({ shell: dark ? 'night' : 'light', fs: dark ? 'xl' : 'md', fx: dark ? 'off' : 'full' }))
@@ -60,6 +63,11 @@ async function setup(browser, desktop = true, dark = false) {
     if (p === '/auth/announcements/next') return route.fulfill({ body: 'null', contentType: 'application/json' })
     if (p === '/admin/users') { state.directoryReads++; json = { items: users } }
     if (p === '/assist/devices') {
+      if (state.hold) {
+        const hold = state.hold
+        state.hold = null
+        return hold(route)
+      }
       if (state.status !== 200) return route.fulfill({ status: state.status, json: { code: 'FIXTURE', message: '协助接口错误' } })
       const ip = url.searchParams.get('ip')
       json = { items: state.devices.filter(d => !ip || d.ip === ip) }
@@ -117,6 +125,18 @@ test('同名电脑换会话或锁屏，刷新后不改选、不发送', async ()
   try {
     const state = await setup(browser)
     const { page } = state
+    const panel = page.locator('.online-panel')
+    await button(panel, '离线 1').click()
+    await panel.getByText('陈远', { exact: true }).waitFor()
+    assert.equal(await button(panel, '发起协助').count(), 0)
+    await button(panel, '在线 6').click()
+    state.devices = devices.map(d => d.device_name === 'FIN-LAPTOP' ? { ...d, is_self_device: true } : d)
+    await button(panel, '刷新').click()
+    await panel.getByText('当前本机').waitFor()
+    for (const name of ['林夏', '杨知']) {
+      const row = panel.locator('.person-row').filter({ hasText: name })
+      assert.equal(await button(row, '查看详情').count(), 1)
+    }
     await button(page, '发起协助').click()
     const send = button(page, '发送邀请')
     await send.waitFor()
@@ -131,13 +151,22 @@ test('同名电脑换会话或锁屏，刷新后不改选、不发送', async ()
     await send.click()
     await page.getByRole('dialog').getByText(/终端已锁屏/).first().waitFor()
     assert.equal(await send.isDisabled(), true)
+    await button(page, '取消').click()
+    await page.getByRole('dialog').waitFor({ state: 'hidden' })
+    await panel.locator('.person-row').filter({ hasText: '周宁' }).getByRole('button', { name: '选择电脑' }).click()
+    await page.getByRole('radio', { name: /CAD-02/ }).check()
+    state.devices = state.devices.filter(d => d.device_name !== 'CAD-02')
+    await send.click()
+    await page.getByRole('dialog').getByText(/电脑已离线/).waitFor()
+    assert.equal(await send.isDisabled(), true)
+    assert.equal(await page.getByRole('radio', { name: /DESIGN-01/ }).isChecked(), false)
     assert.deepEqual(await page.evaluate(() => window.confirms), [])
     assert.deepEqual(state.posts, [])
     assert.deepEqual(state.errors, [])
   } finally { await browser.close() }
 })
 
-test('协助失败独立重试，403 与浏览器均只查目录或终端', async () => {
+test('协助失败独立重试，403 与浏览器均只查目录或终端', { timeout: 20000 }, async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN })
   try {
     const state = await setup(browser, false, true)
@@ -150,13 +179,76 @@ test('协助失败独立重试，403 与浏览器均只查目录或终端', asyn
     await retry.waitFor()
     await panel.getByText('FIN-LAPTOP', { exact: true }).waitFor()
     const reads = state.directoryReads
-    state.status = 403
+    // 局部重试慢于后发的整页刷新。旧的成功结果不得恢复 403 已隐藏的信息。
+    const held = Promise.withResolvers()
+    state.hold = route => held.resolve(route)
     await retry.click()
-    await retry.waitFor({ state: 'hidden' })
-    await panel.getByText('杨知', { exact: true }).waitFor()
+    const delayed = await held.promise
     assert.equal(state.directoryReads, reads)
+    state.status = 403
+    await button(panel, '刷新').click()
+    await retry.waitFor({ state: 'hidden' })
+    const received = page.waitForResponse(r => r.url().endsWith('/assist/devices') && r.status() === 200)
+    await delayed.fulfill({ json: { items: devices } })
+    await (await received).finished()
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    await panel.getByText('杨知', { exact: true }).waitFor()
     assert.equal(await panel.getByText(/可协助/).count(), 0)
     assert.deepEqual(state.posts, [])
     assert.deepEqual(state.errors, [])
+  } finally { await browser.close() }
+})
+
+async function screenshot(page, name, height) {
+  if (!process.env.RA2_SCREENSHOTS) return
+  const folder = process.env.RA2_SCREENSHOTS
+  fs.mkdirSync(folder, { recursive: true })
+  await page.evaluate(() => document.fonts.ready)
+  await page.waitForTimeout(550)
+  const clip = height ? { x: page.viewportSize().width - 1024, y: 0, width: 1024, height } : undefined
+  await page.screenshot({ path: path.join(folder, name + '.png'), clip })
+}
+
+test('原设置容器中的在线人员与选机抽屉', { skip: !process.env.RA2_SCREENSHOTS }, async () => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN })
+  try {
+    for (const dark of [false, true]) {
+      const state = await setup(browser, true, dark)
+      const { page } = state
+      const panel = page.locator('.online-panel')
+      const search = panel.locator('input').first()
+      for (const width of [1440, 1366, 1280]) {
+        await page.setViewportSize({ width, height: width === 1280 ? 720 : 834 })
+        await page.evaluate(() => document.fonts.ready)
+        const fits = await page.locator('.settings-content, .online-panel, .person-row, .terminal')
+          .evaluateAll(nodes => nodes.every(e => e.scrollWidth <= e.clientWidth + 1))
+        assert.ok(fits)
+        const columns = await page.locator('.terminal').evaluateAll(nodes =>
+          nodes.map(n => [...n.children].map(cell => Math.round(cell.getBoundingClientRect().x))))
+        assert.ok(columns.every(c => c.every((x, i) => x === columns[0][i])))
+        if (width === 1440 && !dark) await screenshot(page, '01-list', 747)
+        if (width === 1280 && dark) await screenshot(page, '01-compact')
+        if (width === 1366) continue
+        await search.focus()
+        await page.keyboard.press('Tab')
+        assert.ok(await panel.locator('button:focus-visible').count())
+        await panel.getByRole('button', { name: '选择电脑' }).first().click()
+        await page.locator('textarea').fill('一起检查打印设置，解决报销单右侧内容打印不全的问题。')
+        await page.locator('textarea').blur()
+        if (width === 1440 && !dark) await screenshot(page, '02-invite', 834)
+        if (width === 1280 && dark) await screenshot(page, '02-compact')
+        await button(page, '取消').click()
+        await page.getByRole('dialog').waitFor({ state: 'hidden' })
+      }
+      await search.fill('未匹配人员')
+      await panel.getByText('当前筛选下暂无人员').waitFor()
+      await search.fill('')
+      state.status = 503
+      await button(panel, '刷新').click()
+      await button(panel, '重试协助状态').waitFor()
+      if (dark) await screenshot(page, '01-retry')
+      assert.deepEqual(state.errors, [])
+      await page.close()
+    }
   } finally { await browser.close() }
 })

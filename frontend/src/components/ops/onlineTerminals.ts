@@ -16,6 +16,11 @@ export function canAssist(user: UserRow, device: AssistDevice): boolean {
     && !device.is_self_device && device.assist_status === 'available'
 }
 
+export function deviceState(user: UserRow, device?: AssistDevice) {
+  if (!device || !user.is_online || device.is_self_device) return
+  if (device.assist_status !== 'available' || device.can_assist) return device.assist_status
+}
+
 export function deviceLabel(user: UserRow, device: AssistDevice): string {
   if (!user.is_online) return '离线'
   if (device.is_self_device) return '当前本机'
@@ -50,7 +55,7 @@ export function matchingRows(rows: PersonRow[], filter: FilterKind, query: strin
   const matches = (s?: string | null) => s?.toLowerCase().includes(q)
   return rows.flatMap(row => {
     const { user } = row
-    if (filter === 'online' && !user.is_online || filter === 'offline' && user.is_online) return []
+    if ((filter === 'online' && !user.is_online) || (filter === 'offline' && user.is_online)) return []
     const personMatch = !q || [user.display_name, user.username, user.organization?.department_name].some(matches)
     const terminals = row.terminals.filter(t => personMatch || matches(t.name) || matches(t.ip))
     if (!personMatch && !terminals.length) return []

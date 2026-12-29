@@ -21,8 +21,7 @@ import SiNotice from '@/components/ui/SiNotice.vue'
 import { platform, type DesktopAssistStatus } from '@/platform'
 import { useAuthStore } from '@/stores/auth'
 import { formatDateTime } from '@/utils/time'
-
-import { canAssist, deviceLabel, matchingRows, personRow, type FilterKind } from './onlineTerminals'
+import { canAssist, deviceLabel, deviceState, matchingRows, personRow, type FilterKind } from './onlineTerminals'
 
 const auth = useAuthStore()
 const loading = ref(false)
@@ -46,7 +45,9 @@ const invalidReason = ref('')
 const assistError = ref('')
 const assistLoading = ref(false)
 const clientFilter = ref<'all' | ActiveClient['kind']>('all')
-const loginClients = computed(() => selected.value?.active_clients.filter(c => clientFilter.value === 'all' || c.kind === clientFilter.value) ?? [])
+const loginClients = computed(() => selected.value?.active_clients.filter(client =>
+  clientFilter.value === 'all' || client.kind === clientFilter.value,
+) ?? [])
 const inviteTarget = ref<AssistDevice | null>(null)
 const inviteSubmitting = ref(false)
 const endingSession = ref(false)
@@ -243,7 +244,12 @@ async function submitInvite() {
     void loadAssistDevices()
   } catch (e) {
     const msg = e instanceof ApiError ? e.message : (e instanceof Error ? e.message : '发起远程协助失败')
-    ElMessage.error(msg)
+    if (e instanceof ApiError && (e.status === 403 || e.status === 409)) {
+      invalidateTarget(msg)
+      void loadAssistDevices()
+    } else {
+      ElMessage.error(msg)
+    }
   } finally {
     inviteSubmitting.value = false
   }
@@ -418,7 +424,6 @@ onBeforeUnmount(() => {
         :title="lastEndedNotice"
         @close="lastEndedNotice = ''"
       />
-
     </div>
     <div v-if="loading && !items.length" class="si-wait" role="status">正在读取在线人员…</div>
     <EmptyState v-else-if="!error && !visible.length" title="当前筛选下暂无人员" description="可切换筛选条件或点击右上角刷新查看最新在线状态。" />
@@ -429,17 +434,17 @@ onBeforeUnmount(() => {
         <span>操作</span>
       </div>
       <div v-for="(row, index) of visible" :key="row.user.id" class="person-row">
-        <button class="person" :title="row.user.username + ' · ' + orgLabel(row.user)" @click="openSessions(row.user)">
-          <span class="avatar" :class="'color-' + index % 5" aria-hidden="true">{{ row.user.display_name.slice(0, 1) }}</span>
+        <button class="person" :aria-label="'查看 ' + row.user.display_name + ' 的登录终端'" :title="row.user.username + ' · ' + orgLabel(row.user)" @click="openSessions(row.user)">
+          <span class="avatar" :class="'color-' + index % 6" aria-hidden="true">{{ row.user.display_name.slice(0, 1) }}</span>
           <span><strong>{{ row.user.display_name }}</strong><small>{{ row.user.organization?.department_name || '待分配' }}</small></span>
         </button>
         <div class="terminals">
           <div v-for="t in row.terminals" :key="t.key" class="terminal">
             <span class="machine"><component :is="t.web ? Globe : Monitor" :size="14" />{{ t.name }}</span>
             <span class="ip">{{ t.ip || '—' }}</span>
-            <span v-if="!assistListForbidden" class="status" :data-state="t.device && canAssist(row.user, t.device) ? 'available' : t.device?.assist_status === 'available' ? '' : t.device?.assist_status"
+            <span v-if="!assistListForbidden" class="status" :data-state="deviceState(row.user, t.device)"
               :title="t.device?.unavailable_reason || t.label">
-              <LockKeyhole v-if="t.device?.assist_status === 'locked'" :size="11" />{{ t.label }}
+              <LockKeyhole v-if="deviceState(row.user, t.device) === 'locked'" :size="11" />{{ t.label }}
             </span>
           </div>
           <div v-if="!row.terminals.length" class="terminal">
@@ -475,8 +480,8 @@ onBeforeUnmount(() => {
               <span class="device"><strong>{{ d.device_name }}</strong><small>{{ d.ip || '未知 IP' }}</small></span>
               <input v-if="canAssist(selected, d)" name="target" type="radio" :checked="inviteTarget?.device_session_id === d.device_session_id"
                 :disabled="!canInvite || inviteSubmitting" @change="inviteTarget = d; invalidReason = ''" />
-              <span v-else class="status" :data-state="d.assist_status === 'available' ? '' : d.assist_status">
-                <LockKeyhole v-if="d.assist_status === 'locked'" :size="11" />{{ deviceLabel(selected, d) }}
+              <span v-else class="status" :data-state="deviceState(selected, d)">
+                <LockKeyhole v-if="deviceState(selected, d) === 'locked'" :size="11" />{{ deviceLabel(selected, d) }}
               </span>
             </label>
           </div>
@@ -596,26 +601,28 @@ onBeforeUnmount(() => {
 .action:disabled, .filters button:disabled { opacity: .55; cursor: default; }
 .toolbar { padding-block: 18px 16px; }
 .search-box { width: min(370px, 100%); flex: 1 1 260px; max-width: 370px; }
+.search-box :deep(input::placeholder) { color: var(--si-ink-3); }
 .search-box :deep(.el-input__wrapper) { min-height: 41px; box-sizing: border-box; }
-.filters { flex-wrap: wrap; padding: 3px; gap: 2px; background: var(--si-bg-canvas); border-radius: var(--si-radius-control); }
+.filters { margin: 0; flex-wrap: wrap; padding: 3px; gap: 2px; background: var(--si-bg-canvas); border-radius: var(--si-radius-control); }
 .filters button { padding: 6px 13px; border-radius: var(--si-radius-sm); color: var(--si-ink-3); font: var(--si-font-meta); }
 .filters button[aria-pressed="true"] { color: var(--si-blue-ink); background: var(--si-surface-1); box-shadow: var(--si-shadow-1); font-weight: 600; }
 .filters span { margin-left: 3px; }
 .notices > *, .si-wait { margin: 0 22px 12px; }
 .person-row {
   display: grid;
-  grid-template-columns: minmax(0, 22.7fr) minmax(0, 65fr) minmax(max-content, 12.3fr);
+  grid-template-columns: minmax(0, 22.7fr) minmax(0, 65fr) minmax(calc(88px * var(--si-fs)), 12.3fr);
   align-items: center;
   min-height: 66px;
-  padding: 12px 22px;
+  padding: 11px 22px;
   box-sizing: border-box;
   border-top: 1px solid var(--si-hair-faint);
   overflow-wrap: anywhere;
 }
+.person-row:has(.terminal + .terminal) { padding-block: 12px; }
 .person-row:not(.labels):hover { background: var(--si-hover-bg); }
 .labels { min-height: 41px; padding-block: 10px; background: var(--si-card-2); color: var(--si-ink-3); font: var(--si-font-meta); }
 .labels > :last-child { justify-self: end; }
-.person { gap: 9px; text-align: left; text-wrap: wrap; padding-right: 8px; }
+.person { gap: 9px; text-align: left; white-space: normal; padding-right: 8px; }
 .person:hover strong { text-decoration: underline; }
 .person strong, .identity strong { color: var(--si-ink-1); font: var(--si-font-h4); }
 small { display: block; }
@@ -629,7 +636,7 @@ small { display: block; }
   background: var(--si-blue-tint);
   font: var(--si-font-h4);
 }
-.color-1 { background: var(--si-k-org-bg); color: var(--si-k-org-ink); }
+.color-1, .color-5 { background: var(--si-k-org-bg); color: var(--si-k-org-ink); }
 .color-2 { background: var(--si-k-person-bg); color: var(--si-k-person-ink); }
 .color-3 { background: var(--si-warn-soft); color: var(--si-warn-ink); }
 .color-4 { background: var(--si-bg-canvas); color: var(--si-ink-2); }
@@ -641,6 +648,7 @@ small { display: block; }
 .machine svg { flex: none; color: var(--si-ink-3); }
 .ip { color: var(--si-ink-3); }
 .status {
+  overflow-wrap: anywhere;
   gap: 5px;
   padding: 5px 8px;
   font: var(--si-font-badge);
@@ -653,10 +661,10 @@ small { display: block; }
 .status[data-state="available"]::before { content: ''; width: 7px; height: 7px; background: currentColor; border-radius: 50%; }
 .status[data-state="locked"], .status[data-state="component_unavailable"] { color: var(--si-warn-ink); background: var(--si-warn-soft); }
 .status[data-state="busy"] { color: var(--si-k-org-ink); background: var(--si-k-org-bg); }
-footer { padding: 11px 22px; border-top: 1px solid var(--si-hair-faint); gap: 8px; }
+footer { padding: 10px 22px; border-top: 1px solid var(--si-hair-faint); gap: 8px; }
 @container (max-width: 740px) {
   .person-row, .heading, .toolbar, footer { padding-inline: 14px; }
-  .person-row { grid-template-columns: minmax(0, 1fr) minmax(0, 3.3fr) max-content; }
+  .person-row { grid-template-columns: minmax(0, 1fr) minmax(0, 3.3fr) calc(80px * var(--si-fs)); }
   .terminal { grid-template-columns: 39% 34% 27%; }
   .filters button { padding-inline: 9px; }
 }
@@ -673,11 +681,12 @@ footer { padding: 11px 22px; border-top: 1px solid var(--si-hair-faint); gap: 8p
 .identity { gap: 9px; margin-bottom: 16px; flex-wrap: wrap; }
 .choices, .invite-form { display: grid; gap: 8px; font: var(--si-font-body); color: var(--si-ink-1); }
 .choice {
+  box-sizing: border-box;
   position: relative;
   gap: 12px;
   border: 1px solid var(--si-hair);
   border-radius: var(--si-radius-control);
-  padding: 10px 13px;
+  padding: 9px 13px;
   cursor: pointer;
 }
 .choice:has(.status) { cursor: default; background: var(--si-card-2); border-color: var(--si-hair-faint); color: var(--si-ink-3); }
@@ -691,7 +700,8 @@ footer { padding: 11px 22px; border-top: 1px solid var(--si-hair-faint); gap: 8p
 .invite-form > label, .invite-form > strong { margin-top: 10px; display: flex; gap: 5px; font-weight: 600; }
 .invite-form > label span:last-child { margin-left: auto; }
 .invite-form select, .invite-form textarea {
-  padding: 8px 12px;
+  box-sizing: border-box;
+  padding: 7px 12px;
   border-radius: var(--si-radius-sm);
   border: 1px solid var(--si-hair);
   font: inherit;
@@ -725,10 +735,11 @@ footer { padding: 11px 22px; border-top: 1px solid var(--si-hair-faint); gap: 8p
 .assist-bar-main { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
 .assist-bar-text { font: var(--si-font-body); color: var(--si-ink-1); }
 .drawer-meta { margin: 0 0 6px; color: var(--si-ink-3); font: var(--si-font-meta); }
+.drawer-sub + .filters { margin-bottom: 10px; }
 .drawer-sub { margin: 16px 0 10px; color: var(--si-ink-1); font: var(--si-font-h3); }
 .client-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
 .client-item { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 12px; border: 1px solid var(--si-hair); border-radius: var(--si-radius-md); background: var(--si-card-2); }
-.client-info { display: grid; gap: 4px; min-width: 0; }
+.client-info { overflow-wrap: anywhere; display: grid; gap: 4px; min-width: 0; }
 .client-head { display: flex; align-items: center; gap: 8px; }
 .client-ver { color: var(--si-ink-3); font: var(--si-font-meta); }
 .client-line { margin: 0; color: var(--si-ink-2); font: var(--si-font-meta); overflow-wrap: anywhere; }
