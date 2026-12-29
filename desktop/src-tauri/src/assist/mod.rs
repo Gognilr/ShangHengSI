@@ -176,6 +176,7 @@ struct RunningSession {
     peer_display_name: String,
     stop_flag: Arc<AtomicBool>,
     idle: IdleReminder,
+    elapsed_at: Option<Instant>,
     status_bar: Option<StatusBarHandle>,
     agent: Option<Arc<ManagedAgentProcess>>,
 }
@@ -331,7 +332,8 @@ impl AssistRuntime {
                 return;
             }
             let mut feedback = g.employee.take().map(|(_, f)| (f, g.result_cancel.clone()));
-            if reason == "client_exit" || reason == "screen_locked" {
+            let exiting = reason == "client_exit" && expected.is_none();
+            if exiting || reason == "screen_locked" {
                 g.result_cancel.store(true, Ordering::Release);
                 feedback = None;
             }
@@ -346,11 +348,17 @@ impl AssistRuntime {
             g.consent = None;
             g.active_summary = None;
             let iid = g.instance_id.clone();
-            if reason == "client_exit" {
+            if exiting {
                 // 旧服务、旧登录及退出前已在途的报到均不能重新弹窗或启动。
                 g.instance_id = generate_instance_id();
             }
             if let Some(mut run) = g.running.take() {
+                // 本机结束可能落在两次续期之间。延续状态条的单调计时，未接通则无时长。
+                if let (Some((data, _)), Some(at)) = (&mut feedback, run.elapsed_at) {
+                    if let Some(seconds) = &mut data.elapsed {
+                        *seconds += at.elapsed().as_secs() as i64;
+                    }
+                }
                 run.stop_flag.store(true, Ordering::SeqCst);
                 (
                     Some(run.session_id),
@@ -534,6 +542,9 @@ fn presence_loop(app: AppHandle) {
             }
             Ok((401, _)) => {
                 // 设备令牌失效时停止当前会话并等待重新登录
+                if app.state::<AssistRuntime>().instance_id() != instance_id {
+                    continue;
+                }
                 app.state::<AssistRuntime>().stop_all(None, "client_exit");
                 emit_state_changed(&app);
                 std::thread::sleep(Duration::from_secs(5));
@@ -1278,6 +1289,7 @@ fn start_session_worker(
             peer_display_name: brief.peer_display_name.clone(),
             stop_flag: stop_flag.clone(),
             idle: IdleReminder::default(),
+            elapsed_at: None,
             status_bar,
             agent: None,
         });
@@ -1524,6 +1536,10 @@ fn session_heartbeat_loop(
                 if hb.should_stop && hb.session_id == session_id {
                     if let Ok(mut g) = app.state::<AssistRuntime>().inner.lock() {
                         g.last_ended_reason = hb.end_reason.clone();
+                        if let Some(run) = g.running.as_mut().filter(|r| r.session_id == session_id)
+                        {
+                            run.elapsed_at = None;
+                        }
                         if let Some((_, data)) =
                             g.employee.as_mut().filter(|(sid, _)| sid == &session_id)
                         {
@@ -1590,6 +1606,7 @@ fn session_heartbeat_loop(
                     }
                     if let Some(run) = g.running.as_mut().filter(|r| r.session_id == session_id) {
                         run.granted_mode = mode.clone();
+                        run.elapsed_at = (!connecting).then(Instant::now);
                         if let Some(bar) = run.status_bar.as_ref() {
                             let snapshot = StatusBarSnapshot {
                                 admin_display_name: run.peer_display_name.clone(),

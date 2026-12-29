@@ -442,8 +442,17 @@ impl Canvas {
             self.muted,
             DT_LEFT,
         );
-        self.rounded(w - 139, y - 7, 15, 15, 8, self.bg, self.accent);
-        self.path(w - 132, y, &[(0, -6), (0, 0), (4, 2)], self.accent, 2);
+        self.rounded(w - 140, y - 8, 17, 17, 9, self.bg, self.line);
+        let arc: Vec<_> = (0..=n.clamp(0, 60))
+            .map(|i| {
+                let angle = std::f64::consts::TAU * i as f64 / 60.0;
+                (
+                    (7.0 * angle.sin()).round() as i32,
+                    -(7.0 * angle.cos()).round() as i32,
+                )
+            })
+            .collect();
+        self.path(w - 132, y, &arc, self.accent, 2);
         self.text(
             w - 121,
             y,
@@ -472,7 +481,8 @@ impl Canvas {
         let control = s.granted_mode == "control";
         self.rounded(19, 25, 15, 15, 8, 0x1d5656, 0x1d5656);
         self.rounded(23, 29, 7, 7, 4, 0x66efbb, 0x66efbb);
-        let identity = if compact { w - 55 } else { 132 };
+        let extra = w - if control { 739 } else { 603 };
+        let identity = if compact { w - 55 } else { 132 + extra };
         let name = &s.admin_display_name;
         let active = s.elapsed_seconds.is_some();
         let line = if active {
@@ -480,22 +490,35 @@ impl Canvas {
         } else {
             format!("正在连接 · {name}")
         };
-        self.text(41, 22, identity, &line, 14, true, WHITE, DT_LEFT);
+        let title = self.wrap(&line, identity, 14, true);
+        for (i, part) in title.iter().enumerate() {
+            self.text(
+                41,
+                22 + 19 * i as i32,
+                identity,
+                part,
+                14,
+                true,
+                WHITE,
+                DT_LEFT,
+            );
+        }
+        let screen = s.screen_label.replace('　', " ").replace(" × ", "×");
         self.text(
             41,
-            43,
+            43 + 19 * (title.len() as i32 - 1),
             identity,
-            &s.screen_label,
+            &screen,
             12,
             false,
             0xdcebea,
             DT_LEFT,
         );
         let (x, y) = if compact {
-            ((w - 232) / 2, 69)
+            ((w - 232) / 2, h - 69)
         } else {
-            self.path(179, 20, &[(0, 0), (0, 24)], 0x486069, 1);
-            (198, 32)
+            self.path(179 + extra, 20, &[(0, 0), (0, 24)], 0x486069, 1);
+            (198 + extra, 32)
         };
         if control {
             self.path(
@@ -736,8 +759,41 @@ impl Canvas {
                     }
                     self.path(mid, 109, &[(0, 0), (0, 6), (5, 9)], self.orange, 2);
                     self.center(180, "还需要继续协助吗？", 21, true, self.ink);
-                    for (i, t) in lines.iter().enumerate() {
-                        self.center(211 + i as i32 * 21, t, 13, false, self.muted);
+                    if lines.len() == 1 {
+                        self.text(
+                            0,
+                            211,
+                            mid - 8,
+                            "双方已 5 分钟没有操作，",
+                            13,
+                            false,
+                            self.muted,
+                            DT_RIGHT,
+                        );
+                        self.text(
+                            mid - 9,
+                            211,
+                            18,
+                            &seconds.to_string(),
+                            13,
+                            true,
+                            self.orange,
+                            DT_CENTER,
+                        );
+                        self.text(
+                            mid + 11,
+                            211,
+                            mid - 11,
+                            "秒内未确认将自动结束。",
+                            13,
+                            false,
+                            self.muted,
+                            DT_LEFT,
+                        );
+                    } else {
+                        for (i, t) in lines.iter().enumerate() {
+                            self.center(211 + i as i32 * 21, t, 13, false, self.muted);
+                        }
                     }
                 }
                 self.rows(

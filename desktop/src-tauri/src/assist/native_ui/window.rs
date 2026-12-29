@@ -302,9 +302,28 @@ impl Window {
         let ah = (area.bottom - area.top) * 96 / dpi;
         let bar = matches!(self.view, View::Bar(..));
         let control = self.control();
+        let name_len = self
+            .snapshot
+            .borrow()
+            .as_ref()
+            .map_or(0, |s| s.admin_display_name.chars().count() as i32);
+        let bar_width = if control { 739 } else { 603 } + (name_len - 3).max(0) * 15;
+        let compact = aw < bar_width + 12;
+        let bar_height = if compact {
+            let per_line = ((aw - 70) / 15).max(1);
+            138 + (name_len + 5) / per_line * 19
+        } else {
+            64
+        };
+        // 权限与空闲窗口不能盖住置顶条，低分辨率时只滚动正文。
+        let reserved = if matches!(self.view, View::Permissions(_) | View::Idle(..)) {
+            bar_height + 19
+        } else {
+            0
+        };
         let (ideal, footer) = match &self.view {
             View::Invite(_) => (534, 127),
-            View::Bar(..) => (if control { 739 } else { 603 }, 0),
+            View::Bar(..) => (bar_width, 0),
             View::Result(_) => (456, 86),
             View::Permissions(_) => (420, 73),
             View::Idle(..) => (420, 86),
@@ -313,7 +332,7 @@ impl Window {
             width: ideal.min(aw - 12),
             dpi,
             footer,
-            compact: bar && aw < ideal + 12,
+            compact: bar && compact,
             ..Default::default()
         };
         if l.width < 300 {
@@ -321,13 +340,9 @@ impl Window {
         }
         l.body = paint::body_height(self, l);
         l.height = if bar {
-            if l.compact {
-                138
-            } else {
-                64
-            }
+            bar_height
         } else {
-            (60 + l.body + footer).min(ah - 8)
+            (60 + l.body + footer).min(ah - reserved - 8)
         };
         let margin = if bar { 15 } else { 0 };
         if l.height + margin > ah || (!bar && l.height < 60 + l.footer + 56) {
@@ -338,7 +353,7 @@ impl Window {
         let top = if bar {
             area.top + l.px(margin)
         } else {
-            area.top + (area.bottom - area.top - height) / 2
+            area.top + (area.bottom - area.top + l.px(reserved) - height) / 2
         };
         let left = area.left + (area.right - area.left - width) / 2;
         unsafe {

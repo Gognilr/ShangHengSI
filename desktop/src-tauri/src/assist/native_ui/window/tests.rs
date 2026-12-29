@@ -36,7 +36,20 @@ fn employee_windows() {
         .unwrap();
         assert!(!IsWindowVisible(main).as_bool());
         let cancel = Arc::new(AtomicBool::new(false));
-        let open = |view| Window::open(view, cancel.clone()).unwrap();
+        let open = |view| {
+            let win = Window::open(view, cancel.clone()).unwrap();
+            // 隔离桌面有自己的默认 DPI，对照截图统一使用原稿的 96 DPI。
+            assert!(win.layout(
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1024,
+                    bottom: 564
+                },
+                96
+            ));
+            win
+        };
         let mut prompt = InvitePromptData {
             admin_display_name: "王磊".into(),
             admin_device_name: "IT-HELP01".into(),
@@ -88,6 +101,7 @@ fn employee_windows() {
         assert!(Window::open(bar(absent), cancel.clone()).is_none());
         let strip = open(bar(snap.clone()));
         assert!(strip.controls_visible());
+        assert!(visible(strip.hwnd.0 as isize));
         capture(&strip, "27-share");
         let access = open(View::Permissions(snap.clone()));
         capture(&access, "28-access");
@@ -146,10 +160,15 @@ unsafe fn capture(win: &Window, file: &str) {
     info.bmiHeader.biBitCount = 32;
     let bmp = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut data, None, 0).unwrap();
     let old = SelectObject(dc, bmp.into());
+    assert!(PrintWindow(win.hwnd, dc, PW_CLIENTONLY).as_bool());
+    // PrintWindow 返回矩形，窗口裁剪区以外没有界面，沿用证据页底色。
+    let region = CreateRectRgn(0, 0, 0, 0);
+    GetWindowRgn(win.hwnd, region);
+    ExtSelectClipRgn(dc, Some(region), RGN_DIFF);
     let background = CreateSolidBrush(COLORREF(0xf2f0e8));
     FillRect(dc, &r, background);
     DeleteObject(background.into()).ok().unwrap();
-    assert!(PrintWindow(win.hwnd, dc, PW_CLIENTONLY).as_bool());
+    DeleteObject(region.into()).ok().unwrap();
     GdiFlush().ok().unwrap();
     let bytes = std::slice::from_raw_parts(data.cast::<u8>(), (width * height * 4) as usize);
     let path = std::path::PathBuf::from(dir).join(format!("{file}-{width}x{height}.bgra"));
