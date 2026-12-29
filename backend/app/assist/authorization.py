@@ -5,6 +5,7 @@ from app.security.errors import AppError
 from app.security.sessions import hash_token
 
 COMPONENT_VERSION = "0.2.0-ra2"
+ENABLED_MODES = frozenset({"view_only"})
 ENABLED_EXTRAS: frozenset[str] = frozenset()
 
 
@@ -18,7 +19,7 @@ def common(admin: AssistPresence, target: AssistPresence) -> dict:
     a, t = admin.capabilities, target.capabilities
     return {
         **t,
-        "modes": sorted(set(a["modes"]) & set(t["modes"])),
+        "modes": sorted(ENABLED_MODES.intersection(a["modes"], t["modes"])),
         "extras": sorted(ENABLED_EXTRAS.intersection(a["extras"], t["extras"])),
     }
 

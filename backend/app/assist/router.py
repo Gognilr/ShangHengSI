@@ -24,7 +24,7 @@ from app.assist.schemas import (
 )
 from app.db.session import get_db
 from app.security import permissions as P
-from app.security.sessions import AuthContext, client_ip, require_auth
+from app.security.sessions import AuthContext, client_ip, extract_bearer_token, require_auth
 
 router = APIRouter(prefix="/assist")
 _audit_perm = P.require("sys.audit")
@@ -172,6 +172,7 @@ def post_end(
         body,
         actor_user_id=actor_uid,
         device_session_id=dev_id,
+        native=extract_bearer_token(request) is not None,
         observed_ip=client_ip(request),
     )
     if notify_ids:

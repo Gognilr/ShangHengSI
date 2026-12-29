@@ -726,8 +726,6 @@ def create_assist_session(
         or admin_pres.confirm_expires_at is None
         or admin_pres.confirm_expires_at <= now
         or not secrets.compare_digest(admin_pres.confirm_token_hash, expected_hash)
-        or not target_pres or not authorization.compatible(target_pres)
-        or payload != authorization.snapshot(body, admin_pres, target_pres)
     ):
         raise AppError(403, "ASSIST_NATIVE_CONFIRM_REQUIRED", "缺少有效的桌面原生确认，禁止通过网页直接发起")
 
@@ -735,6 +733,12 @@ def create_assist_session(
     admin_pres.confirm_token_hash = None
     admin_pres.confirm_payload = None
     admin_pres.confirm_expires_at = None
+
+    if (not target_pres or not authorization.compatible(target_pres)
+            or payload != authorization.snapshot(body, admin_pres, target_pres)):
+        # 单次凭据在首次出示时即失效，改回旧参数也不能重试。
+        db.commit()
+        raise AppError(403, "ASSIST_NATIVE_CONFIRM_REQUIRED", "申请已变更，请重新确认")
 
     # 结算过期会话后再校验双方忙闲
     notify_ids = settle_open_sessions(db, now)
@@ -1027,18 +1031,20 @@ def end_assist_session(
     *,
     actor_user_id: uuid.UUID,
     device_session_id: Optional[uuid.UUID],
+    native: bool,
     observed_ip: Optional[str],
 ) -> tuple[AssistSessionOut, list[uuid.UUID]]:
     """双端结束协助或管理员撤回邀请（幂等：重复结束只写一次审计）。"""
     sess = _load_session_for_update(db, session_id)
-    is_admin = sess.admin_user_id == actor_user_id and (
-        device_session_id is None or sess.admin_device_session_id == device_session_id
-    )
-    is_target = sess.target_user_id == actor_user_id and (
-        device_session_id is None or sess.target_device_session_id == device_session_id
-    )
-    if not is_admin and not is_target:
+    is_admin = sess.admin_user_id == actor_user_id and sess.admin_device_session_id == device_session_id
+    is_target = sess.target_user_id == actor_user_id and sess.target_device_session_id == device_session_id
+    if device_session_id is None or not (is_admin or is_target):
         raise NotFoundError("ASSIST_SESSION_NOT_FOUND", "协助会话不存在")
+
+    if is_target and not native:
+        raise AppError(403, "ASSIST_DESKTOP_REQUIRED", "请在员工本机结束协助")
+    if native and body.instance_id != (sess.admin_instance_id if is_admin else sess.target_instance_id):
+        raise AppError(403, "ASSIST_DEVICE_CHANGED", "请使用本次协助的客户端")
 
     now = get_now()
     if sess.status == "ended":

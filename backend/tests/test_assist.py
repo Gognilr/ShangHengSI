@@ -288,7 +288,7 @@ def test_snapshot_cancel_and_topology(make_user, login, clock):
     device = next(x for x in a.get("/api/v1/assist/devices").json()["items"] if x["device_session_id"] == eid)
     assert not device["can_assist"] and "更新" in device["unavailable_reason"]
     assert report(CAPS).status_code == 200
-    snapshot = {**SCOPE, "target_device_session_id": eid, "requested_mode": "control",
+    snapshot = {**SCOPE, "target_device_session_id": eid, "requested_mode": "view_only",
                 "reason_category": "other", "reason_note": "虚构说明"}
     def confirm(**changes):
         return a.post("/api/v1/assist/device/confirm", json={"instance_id": "a", **snapshot, **changes},
@@ -298,9 +298,11 @@ def test_snapshot_cancel_and_topology(make_user, login, clock):
         return a.post("/api/v1/assist/sessions", json={**snapshot, "confirm_token": token, **changes},
                       headers={"X-CSRF-Token": csrf, "X-Forwarded-For": "10.0.0.1"})
 
+    assert confirm(requested_mode="control").status_code == 409
     assert confirm(extras=["files"]).status_code == 409  # 两端自报不能替代服务端准入
     token = confirm().json()["confirm_token"]
     assert create(token, reason_note="更改").status_code == 403
+    assert create(token).status_code == 403
     token = confirm().json()["confirm_token"]
     sid = create(token).json()["id"]
     assert create(token).status_code == 403
@@ -319,8 +321,25 @@ def test_snapshot_cancel_and_topology(make_user, login, clock):
     assert a.get(f"/api/v1/assist/sessions/{sid}").json()["end_reason"] == "device_changed"
 
 
-def test_full_lifecycle_downgrade_idempotent_end_and_audit(make_user, login, db_sessionmaker, clock):
+    assert report(CAPS).status_code == 200
+    for body, reason in [
+        ({"status_bar_visible": False}, "client_exit"),
+        ({"status_bar_visible": True, "consumed_id": "wrong-generation"}, "connect_failed"),
+    ]:
+        sid = create(confirm().json()["confirm_token"]).json()["id"]
+        assert accept().status_code == 200
+        assert e.post(f"/api/v1/assist/sessions/{sid}/end", json={},
+                      headers={"X-CSRF-Token": e_csrf}).status_code == 403
+        beat = e.post(f"/api/v1/assist/sessions/{sid}/heartbeat", json={"instance_id": "e", **body},
+                      headers={"Authorization": f"Bearer {et}", "X-Forwarded-For": "10.0.0.2"})
+        assert beat.json()["end_reason"] == reason
+        assert beat.json()["should_stop"] and beat.json()["handoff"] is None
+
+
+def test_full_lifecycle_downgrade_idempotent_end_and_audit(make_user, login, db_sessionmaker, clock, monkeypatch):
     """完整流转：邀请 -> 拒绝 -> 重发 -> 批准不越界 -> 接受 -> 建连 -> 员工降权 -> 幂等结束 -> 审计查询。"""
+    # 仅本用例模拟后续键鼠能力满足服务器准入，实际候选只开放查看。
+    monkeypatch.setattr(assist_svc.authorization, "ENABLED_MODES", frozenset({"view_only", "control"}))
     make_user("u_admin", role="sys_admin")
     make_user("u_emp", role="user")
     make_user("u_other", role="user")
@@ -433,7 +452,7 @@ def test_full_lifecycle_downgrade_idempotent_end_and_audit(make_user, login, db_
     # 员工结束并重复调用一次：第二次幂等，不重复写审计
     end1 = emp_c.post(
         f"/api/v1/assist/sessions/{sid2}/end",
-        json={},
+        json={"instance_id": "e-1"},
         headers={"Authorization": f"Bearer {emp_tok}", "X-Forwarded-For": "10.20.2.2"},
     )
     assert end1.status_code == 200
