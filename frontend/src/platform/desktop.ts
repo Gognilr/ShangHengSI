@@ -1,5 +1,4 @@
 import type {
-  AssistConfirmInviteParams,
   AssistConfirmInviteResult,
   BoundOriginal, StorageMode,
   BusyGuardKind,
@@ -157,12 +156,9 @@ export const desktopPlatform: PlatformAdapter = {
         }
       }
     },
-    async confirmInvite(params: AssistConfirmInviteParams): Promise<AssistConfirmInviteResult> {
-      return await invokeDesktop<AssistConfirmInviteResult>('desktop_assist_confirm_invite', {
-        targetDeviceSessionId: params.targetDeviceSessionId,
-        requestedMode: params.requestedMode,
-        reasonCategory: params.reasonCategory,
-      })
+    async confirmInvite(params): Promise<AssistConfirmInviteResult> {
+      if (!('screen_ids' in params)) throw new Error('请更新远程协助界面后重新申请')
+      return invokeDesktop<AssistConfirmInviteResult>('desktop_assist_confirm_invite', { invitation: params })
     },
     async endSession(sessionId: string, reason?: string): Promise<void> {
       await invokeDesktop<void>('desktop_assist_end_session', { sessionId, reason })

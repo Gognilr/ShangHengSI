@@ -188,7 +188,7 @@ export interface AssistActiveSessionSummary {
   grantedMode?: 'view_only' | 'control' | null
   screenId?: string | null
   screenLabel?: string | null
-  remainingSeconds?: number | null
+  elapsedSeconds?: number | null
 }
 
 export interface DesktopAssistStatus {
@@ -214,7 +214,7 @@ export interface AssistConfirmInviteResult {
 /** 管理员端远程协助最小平台契约（员工确认仅走 Windows 原生弹窗，不暴露给 WebView）。 */
 export interface PlatformAssist {
   getStatus(): Promise<DesktopAssistStatus>
-  confirmInvite(params: AssistConfirmInviteParams): Promise<AssistConfirmInviteResult>
+  confirmInvite(params: AssistConfirmInviteParams | import('../api/assist').AssistInvitation): Promise<AssistConfirmInviteResult>
   endSession(sessionId: string, reason?: string): Promise<void>
   onStateChanged(handler: (status: DesktopAssistStatus) => void): () => void
 }
