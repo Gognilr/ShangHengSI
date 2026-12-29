@@ -3,11 +3,10 @@
 //! 关键安全边界：
 //! - 员工确认弹窗与持续状态条全部采用 Windows 原生 Win32 窗口，不依赖 WebView2；
 //! - 主窗口隐藏或已二级销毁时仍能独立弹出确认与显示状态条；
-//! - 选屏仅展示编号与分辨率，绝不提前截取缩略图；
+//! - 屏幕只读，绝不提前截取缩略图；
 //! - 关窗、Esc 或 60 秒倒计时归零一律视为拒绝，不提供“记住同意”；
-//! - 仅申请查看时完全隐藏“允许查看和操作”按钮。
+//! - 只能接受或拒绝原申请。
 
-use crate::assist::component::DisplayInfo;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -22,19 +21,14 @@ pub struct InvitePromptData {
     pub reason_label: String,
     pub reason_note: Option<String>,
     pub remaining_seconds: u32,
-    pub max_minutes: u32,
-    pub displays: Vec<DisplayInfo>,
+    pub screen_label: String,
 }
 
 /// 员工原生确认决定结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptDecision {
     Reject,
-    Accept {
-        granted_mode: String, // "view_only" | "control"
-        screen_id: String,
-        screen_label: String,
-    },
+    Accept,
     Timeout,
     CancelledExternally,
 }
@@ -45,7 +39,7 @@ pub struct StatusBarSnapshot {
     pub admin_display_name: String,
     pub granted_mode: String, // "view_only" | "control"
     pub screen_label: String,
-    pub remaining_seconds: i64,
+    pub elapsed_seconds: i64,
 }
 
 /// 状态条用户操作回调动作。
@@ -53,72 +47,6 @@ pub struct StatusBarSnapshot {
 pub enum StatusBarAction {
     DowngradeToViewOnly,
     EndSession,
-}
-
-/// 枚举当前本机显示器（仅编号与分辨率，不截屏、不生成缩略图）。
-pub fn enumerate_displays() -> Vec<DisplayInfo> {
-    #[cfg(windows)]
-    {
-        use windows::core::BOOL;
-        use windows::Win32::Foundation::{LPARAM, RECT};
-        use windows::Win32::Graphics::Gdi::{
-            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
-        };
-
-        unsafe extern "system" fn callback(
-            hmon: HMONITOR,
-            _hdc: HDC,
-            _rect: *mut RECT,
-            data: LPARAM,
-        ) -> BOOL {
-            let list = &mut *(data.0 as *mut Vec<DisplayInfo>);
-            let mut info = MONITORINFOEXW::default();
-            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-            if GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _ as *mut _).as_bool() {
-                let r = info.monitorInfo.rcMonitor;
-                let width = (r.right - r.left).max(1) as u32;
-                let height = (r.bottom - r.top).max(1) as u32;
-                let is_primary = (info.monitorInfo.dwFlags & 1) != 0;
-                let idx = list.len() + 1;
-                let label = if is_primary {
-                    format!("显示器 {idx}（主屏 · {width}×{height}）")
-                } else {
-                    format!("显示器 {idx}（{width}×{height}）")
-                };
-                list.push(DisplayInfo {
-                    screen_id: format!("display-{idx}"),
-                    label,
-                    width,
-                    height,
-                    scale_percent: 100,
-                    is_primary,
-                });
-            }
-            BOOL(1)
-        }
-
-        let mut list: Vec<DisplayInfo> = Vec::new();
-        unsafe {
-            let _ = EnumDisplayMonitors(
-                None,
-                None,
-                Some(callback),
-                LPARAM(&mut list as *mut Vec<DisplayInfo> as isize),
-            );
-        }
-        if !list.is_empty() {
-            return list;
-        }
-    }
-
-    vec![DisplayInfo {
-        screen_id: "display-1".into(),
-        label: "显示器 1（主屏 · 1920×1080）".into(),
-        width: 1920,
-        height: 1080,
-        scale_percent: 100,
-        is_primary: true,
-    }]
 }
 
 /// 检测当前是否处于锁屏或 UAC 安全桌面（普通用户进程无法打开安全输入桌面）。
@@ -179,7 +107,7 @@ pub fn local_idle_seconds() -> u64 {
             }
         }
     }
-    0
+    u64::MAX
 }
 
 /// 阻塞展示 Windows 原生员工确认弹窗，返回员工选择或超时/外部撤回结果。
@@ -238,6 +166,34 @@ impl StatusBarHandle {
         }
     }
 
+    pub fn visible(&self) -> bool {
+        if self.stop_flag.load(Ordering::SeqCst) {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+            return self.hwnd_raw.lock().is_ok_and(|h| {
+                let hwnd = HWND(*h as *mut _);
+                *h != 0 && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+            });
+        }
+        #[cfg(not(windows))]
+        false
+    }
+
+    pub fn wait_visible(&self) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && !self.stop_flag.load(Ordering::SeqCst) {
+            if self.visible() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        false
+    }
+
     pub fn update(&self, snapshot: StatusBarSnapshot) {
         if let Ok(mut g) = self.state.lock() {
             *g = snapshot;
@@ -292,27 +248,24 @@ mod win32_ui {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        CreateFontW, CreateSolidBrush, DeleteObject, GetStockObject, FONT_CHARSET,
-        FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, HFONT, DEFAULT_GUI_FONT,
+        CreateFontW, CreateSolidBrush, DeleteObject, GetStockObject, DEFAULT_GUI_FONT,
+        FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, HFONT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW,
-        PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer,
-        SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, BM_CLICK, BS_DEFPUSHBUTTON,
-        BS_PUSHBUTTON, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
+        GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+        RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+        SetWindowTextW, ShowWindow, TranslateMessage, BM_CLICK, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
         CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
-        WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_SETFONT, WM_TIMER, WM_USER,
-        WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-        WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+        WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_SETFONT, WM_TIMER, WM_USER, WNDCLASSW,
+        WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
+        WS_TABSTOP, WS_VISIBLE,
     };
 
-    const ID_COMBO_SCREEN: usize = 1001;
     const ID_BTN_REJECT: usize = 1002;
     const ID_BTN_VIEW: usize = 1003;
-    const ID_BTN_CONTROL: usize = 1004;
     const ID_LABEL_COUNTDOWN: usize = 1005;
     const TIMER_COUNTDOWN: usize = 2001;
 
@@ -326,7 +279,10 @@ mod win32_ui {
     const ID_IDLE_TEXT: usize = 4003;
 
     fn to_wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     fn create_ui_font(height: i32, weight: i32) -> HFONT {
@@ -358,16 +314,19 @@ mod win32_ui {
 
     fn set_font(hwnd: HWND, font: HFONT) {
         unsafe {
-            let _ = SendMessageW(hwnd, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
         }
     }
 
     struct ConfirmCtx {
-        prompt: InvitePromptData,
+        deadline: std::time::Instant,
         cancel_flag: Arc<AtomicBool>,
-        remaining: u32,
         decision: PromptDecision,
-        combo_hwnd: HWND,
         countdown_hwnd: HWND,
     }
 
@@ -386,16 +345,17 @@ mod win32_ui {
                     let _ = DestroyWindow(hwnd);
                     return LRESULT(0);
                 }
-                if ctx.remaining <= 1 {
+                let remaining = ctx
+                    .deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_secs_f64()
+                    .ceil() as u32;
+                if remaining == 0 {
                     ctx.decision = PromptDecision::Timeout;
                     let _ = DestroyWindow(hwnd);
                     return LRESULT(0);
                 }
-                ctx.remaining -= 1;
-                let text = to_wide(&format!(
-                    "{} 秒未回应将自动拒绝。最长 {} 分钟，可随时结束。",
-                    ctx.remaining, ctx.prompt.max_minutes
-                ));
+                let text = to_wide(&format!("{} 秒未回应将自动拒绝。可随时结束。", remaining));
                 let _ = SetWindowTextW(ctx.countdown_hwnd, PCWSTR(text.as_ptr()));
                 LRESULT(0)
             }
@@ -414,24 +374,12 @@ mod win32_ui {
                         let _ = DestroyWindow(hwnd);
                         LRESULT(0)
                     }
-                    ID_BTN_VIEW | ID_BTN_CONTROL => {
-                        let sel = SendMessageW(ctx.combo_hwnd, CB_GETCURSEL, None, None).0;
-                        let idx = if sel >= 0 && (sel as usize) < ctx.prompt.displays.len() {
-                            sel as usize
-                        } else {
-                            0
-                        };
-                        let disp = &ctx.prompt.displays[idx];
-                        let mode = if id == ID_BTN_CONTROL && ctx.prompt.requested_mode == "control" {
-                            "control"
-                        } else {
-                            "view_only"
-                        };
-                        ctx.decision = PromptDecision::Accept {
-                            granted_mode: mode.into(),
-                            screen_id: disp.screen_id.clone(),
-                            screen_label: disp.label.clone(),
-                        };
+                    ID_BTN_VIEW => {
+                        if !ctx.cancel_flag.load(Ordering::SeqCst)
+                            && std::time::Instant::now() < ctx.deadline
+                        {
+                            ctx.decision = PromptDecision::Accept;
+                        }
                         let _ = DestroyWindow(hwnd);
                         LRESULT(0)
                     }
@@ -480,7 +428,7 @@ mod win32_ui {
             let _ = RegisterClassW(&wc);
 
             let width = 500;
-            let height = 310;
+            let height = 402;
             let sx = GetSystemMetrics(SM_CXSCREEN);
             let sy = GetSystemMetrics(SM_CYSCREEN);
             let x = (sx - width) / 2;
@@ -527,17 +475,15 @@ mod win32_ui {
                 .unwrap_or_default();
 
             let body_text = format!(
-                "系统管理员 {}（{}{}）希望协助处理「{}」{}，申请{}。\r\n请选择共享的显示器：",
+                "系统管理员 {}（{}{}）希望协助处理「{}」{}。",
                 prompt.admin_display_name,
                 prompt.admin_device_name,
                 ip_part,
                 prompt.reason_label,
                 note_part,
-                perm_text,
             );
 
             let static_cls = to_wide("STATIC");
-            let combo_cls = to_wide("COMBOBOX");
             let btn_cls = to_wide("BUTTON");
 
             let h_title = CreateWindowExW(
@@ -565,7 +511,7 @@ mod win32_ui {
                 22,
                 48,
                 446,
-                64,
+                156,
                 Some(hwnd),
                 None,
                 Some(hinst),
@@ -574,31 +520,25 @@ mod win32_ui {
             .unwrap_or_default();
             set_font(h_body, font_body);
 
-            let h_combo = CreateWindowExW(
+            let screen = CreateWindowExW(
                 Default::default(),
-                PCWSTR(combo_cls.as_ptr()),
-                PCWSTR::null(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(CBS_DROPDOWNLIST as u32 | CBS_HASSTRINGS as u32),
+                PCWSTR(static_cls.as_ptr()),
+                PCWSTR(to_wide(&format!("{} · {}", perm_text, prompt.screen_label)).as_ptr()),
+                WS_CHILD | WS_VISIBLE,
                 22,
-                118,
+                210,
                 446,
-                140,
+                28,
                 Some(hwnd),
-                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(ID_COMBO_SCREEN as *mut _)),
+                None,
                 Some(hinst),
                 None,
             )
             .unwrap_or_default();
-            set_font(h_combo, font_body);
-            for d in &prompt.displays {
-                let w = to_wide(&d.label);
-                let _ = SendMessageW(h_combo, CB_ADDSTRING, None, Some(LPARAM(w.as_ptr() as isize)));
-            }
-            let _ = SendMessageW(h_combo, CB_SETCURSEL, Some(WPARAM(0)), None);
-
+            set_font(screen, font_body);
             let countdown_text = format!(
-                "{} 秒未回应将自动拒绝。最长 {} 分钟，可随时结束。",
-                prompt.remaining_seconds, prompt.max_minutes
+                "{} 秒未回应将自动拒绝。可随时结束。",
+                prompt.remaining_seconds
             );
             let h_count = CreateWindowExW(
                 Default::default(),
@@ -606,11 +546,13 @@ mod win32_ui {
                 PCWSTR(to_wide(&countdown_text).as_ptr()),
                 WS_CHILD | WS_VISIBLE,
                 22,
-                158,
+                250,
                 446,
                 40,
                 Some(hwnd),
-                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(ID_LABEL_COUNTDOWN as *mut _)),
+                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                    ID_LABEL_COUNTDOWN as *mut _,
+                )),
                 Some(hinst),
                 None,
             )
@@ -618,68 +560,68 @@ mod win32_ui {
             set_font(h_count, font_body);
 
             // 按钮行：拒绝（默认焦点）、仅允许查看；仅当申请 control 时才渲染“允许查看和操作”
-            let allow_control = prompt.requested_mode == "control";
             let h_reject = CreateWindowExW(
                 Default::default(),
                 PCWSTR(btn_cls.as_ptr()),
                 PCWSTR(to_wide("拒绝").as_ptr()),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                        BS_DEFPUSHBUTTON as u32,
+                    ),
                 22,
-                214,
+                306,
                 104,
                 34,
                 Some(hwnd),
-                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(ID_BTN_REJECT as *mut _)),
+                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                    ID_BTN_REJECT as *mut _,
+                )),
                 Some(hinst),
                 None,
             )
             .unwrap_or_default();
             set_font(h_reject, font_body);
 
-            let view_x = if allow_control { 142 } else { 328 };
+            let view_x = 328;
             let h_view = CreateWindowExW(
                 Default::default(),
                 PCWSTR(btn_cls.as_ptr()),
-                PCWSTR(to_wide("仅允许查看").as_ptr()),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                PCWSTR(to_wide("接受").as_ptr()),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 view_x,
-                214,
+                306,
                 140,
                 34,
                 Some(hwnd),
-                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(ID_BTN_VIEW as *mut _)),
+                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                    ID_BTN_VIEW as *mut _,
+                )),
                 Some(hinst),
                 None,
             )
             .unwrap_or_default();
             set_font(h_view, font_body);
 
-            if allow_control {
-                let h_ctrl = CreateWindowExW(
-                    Default::default(),
-                    PCWSTR(btn_cls.as_ptr()),
-                    PCWSTR(to_wide("允许查看和操作").as_ptr()),
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                    298,
-                    214,
-                    170,
-                    34,
-                    Some(hwnd),
-                    Some(windows::Win32::UI::WindowsAndMessaging::HMENU(ID_BTN_CONTROL as *mut _)),
-                    Some(hinst),
-                    None,
-                )
-                .unwrap_or_default();
-                set_font(h_ctrl, font_body);
+            if [h_title, h_body, screen, h_count, h_reject, h_view]
+                .iter()
+                .any(|h| h.is_invalid())
+            {
+                let _ = DestroyWindow(hwnd);
+                let _ = DeleteObject(font_title.into());
+                let _ = DeleteObject(font_body.into());
+                let _ = DeleteObject(bg_brush.into());
+                return PromptDecision::Reject;
             }
-
-            let remaining = prompt.remaining_seconds.max(1);
             let mut ctx = Box::new(ConfirmCtx {
-                prompt,
+                deadline: std::time::Instant::now()
+                    + std::time::Duration::from_secs(prompt.remaining_seconds as u64),
                 cancel_flag,
-                remaining,
                 decision: PromptDecision::Reject,
-                combo_hwnd: h_combo,
                 countdown_hwnd: h_count,
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *ctx) as *mut ConfirmCtx as isize);
@@ -719,12 +661,15 @@ mod win32_ui {
         } else {
             "仅查看"
         };
-        let rem = s.remaining_seconds.max(0);
-        let mins = rem / 60;
-        let secs = rem % 60;
+        let sec = s.elapsed_seconds.max(0);
         format!(
-            "远程协助进行中 · {} · {} · {} · 剩余 {:02}:{:02}",
-            s.admin_display_name, mode_label, s.screen_label, mins, secs
+            "远程协助 · {} · {} · {} · {:02}:{:02}:{:02}",
+            s.admin_display_name,
+            mode_label,
+            s.screen_label,
+            sec / 3600,
+            (sec / 60) % 60,
+            sec % 60
         )
     }
 
@@ -836,20 +781,19 @@ mod win32_ui {
                 return;
             };
 
-            if let Ok(mut slot) = hwnd_slot.lock() {
-                *slot = hwnd.0 as isize;
-            }
-
             let font = create_ui_font(-14, 600);
             let static_cls = to_wide("STATIC");
             let btn_cls = to_wide("BUTTON");
 
-            let init_snap = state.lock().map(|g| g.clone()).unwrap_or(StatusBarSnapshot {
-                admin_display_name: "管理员".into(),
-                granted_mode: "view_only".into(),
-                screen_label: "显示器 1".into(),
-                remaining_seconds: 1800,
-            });
+            let init_snap = state
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or(StatusBarSnapshot {
+                    admin_display_name: "管理员".into(),
+                    granted_mode: "view_only".into(),
+                    screen_label: "显示器 1".into(),
+                    elapsed_seconds: 0,
+                });
 
             let h_text = CreateWindowExW(
                 Default::default(),
@@ -861,7 +805,9 @@ mod win32_ui {
                 530,
                 22,
                 Some(hwnd),
-                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(ID_BAR_TEXT as *mut _)),
+                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                    ID_BAR_TEXT as *mut _,
+                )),
                 Some(hinst),
                 None,
             )
@@ -872,13 +818,17 @@ mod win32_ui {
                 Default::default(),
                 PCWSTR(btn_cls.as_ptr()),
                 PCWSTR(to_wide("收回控制").as_ptr()),
-                WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 554,
                 7,
                 92,
                 28,
                 Some(hwnd),
-                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(ID_BAR_DOWNGRADE as *mut _)),
+                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                    ID_BAR_DOWNGRADE as *mut _,
+                )),
                 Some(hinst),
                 None,
             )
@@ -892,19 +842,31 @@ mod win32_ui {
                 Default::default(),
                 PCWSTR(btn_cls.as_ptr()),
                 PCWSTR(to_wide("结束协助").as_ptr()),
-                WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 654,
                 7,
                 92,
                 28,
                 Some(hwnd),
-                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(ID_BAR_END as *mut _)),
+                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                    ID_BAR_END as *mut _,
+                )),
                 Some(hinst),
                 None,
             )
             .unwrap_or_default();
             set_font(h_end, font);
 
+            if h_text.is_invalid()
+                || h_end.is_invalid()
+                || h_down.is_invalid()
+                || stop_flag.load(Ordering::SeqCst)
+            {
+                let _ = DestroyWindow(hwnd);
+                return;
+            }
             let mut ctx = Box::new(StatusBarCtx {
                 state,
                 stop_flag,
@@ -912,8 +874,29 @@ mod win32_ui {
                 text_hwnd: h_text,
                 downgrade_hwnd: h_down,
             });
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *ctx) as *mut StatusBarCtx as isize);
+            SetWindowLongPtrW(
+                hwnd,
+                GWLP_USERDATA,
+                (&mut *ctx) as *mut StatusBarCtx as isize,
+            );
             let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+            let visible = |control| {
+                windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(control).as_bool()
+            };
+            if !visible(h_text)
+                || !visible(h_end)
+                || (init_snap.granted_mode == "control" && !visible(h_down))
+            {
+                let _ = DestroyWindow(hwnd);
+                return;
+            }
+            if let Ok(mut slot) = hwnd_slot.lock() {
+                *slot = hwnd.0 as isize;
+            }
+            if ctx.stop_flag.load(Ordering::SeqCst) {
+                let _ = DestroyWindow(hwnd);
+            }
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -942,7 +925,12 @@ mod win32_ui {
 
     pub fn close_hwnd(hwnd_raw: isize) {
         unsafe {
-            let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(
+                Some(HWND(hwnd_raw as *mut _)),
+                WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
     }
 
@@ -1055,7 +1043,9 @@ mod win32_ui {
                 370,
                 46,
                 Some(hwnd),
-                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(ID_IDLE_TEXT as *mut _)),
+                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                    ID_IDLE_TEXT as *mut _,
+                )),
                 Some(hinst),
                 None,
             )
@@ -1066,13 +1056,17 @@ mod win32_ui {
                 Default::default(),
                 PCWSTR(btn_cls.as_ptr()),
                 PCWSTR(to_wide("立即结束").as_ptr()),
-                WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 172,
                 92,
                 100,
                 32,
                 Some(hwnd),
-                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(ID_IDLE_END as *mut _)),
+                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                    ID_IDLE_END as *mut _,
+                )),
                 Some(hinst),
                 None,
             )
@@ -1083,13 +1077,19 @@ mod win32_ui {
                 Default::default(),
                 PCWSTR(btn_cls.as_ptr()),
                 PCWSTR(to_wide("继续协助").as_ptr()),
-                WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                        BS_DEFPUSHBUTTON as u32,
+                    ),
                 286,
                 92,
                 104,
                 32,
                 Some(hwnd),
-                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(ID_IDLE_CONTINUE as *mut _)),
+                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                    ID_IDLE_CONTINUE as *mut _,
+                )),
                 Some(hinst),
                 None,
             )
