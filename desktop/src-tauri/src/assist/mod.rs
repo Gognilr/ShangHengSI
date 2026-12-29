@@ -1012,6 +1012,8 @@ struct PairUpdates {
 
 pub(crate) struct SessionAgentTracker {
     updates: Mutex<PairUpdates>,
+    // 每项只允许收回一次。收到本机执行回执后才把这一项送入员工心跳。
+    revocations: Mutex<Vec<(String, bool)>>,
     downgraded: AtomicBool,
     expected_screen: String,
     expected_ip: String,
@@ -1036,6 +1038,7 @@ impl SessionAgentTracker {
             session_id,
             connected: AtomicBool::new(false),
             updates: Mutex::default(),
+            revocations: Mutex::default(),
             downgraded: AtomicBool::new(false),
             expected_screen: screen.into(),
             expected_ip: ip.into(),
@@ -1064,6 +1067,45 @@ impl SessionAgentTracker {
         self.stop_flag.store(true, Ordering::SeqCst);
     }
 
+    fn revoke_extra(&self, extra: &str) -> Option<AgentCommand> {
+        if self.requested_mode != "control" || !matches!(extra, "clipboard" | "files") {
+            self.request_stop("connect_failed");
+            return None;
+        }
+        let Ok(mut items) = self.revocations.lock() else {
+            self.request_stop("connect_failed");
+            return None;
+        };
+        if items.iter().any(|(name, _)| name == extra) {
+            return None;
+        }
+        items.push((extra.into(), false));
+        Some(AgentCommand::RevokeExtra {
+            session_id: self.session_id.clone(),
+            extra: extra.into(),
+        })
+    }
+
+    fn waiting_for_extra(&self) -> bool {
+        !self
+            .revocations
+            .lock()
+            .is_ok_and(|items| items.iter().all(|(_, ack)| *ack))
+    }
+
+    fn revoked_extras(&self) -> Vec<String> {
+        self.revocations
+            .lock()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|(_, ack)| *ack)
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub(crate) fn handle_event(&self, ev: AgentEvent) {
         let ev_sid = match &ev {
             AgentEvent::ViewerReady { session_id, .. }
@@ -1071,6 +1113,7 @@ impl SessionAgentTracker {
             | AgentEvent::OnceConsumed { session_id, .. }
             | AgentEvent::Connecting { session_id, .. }
             | AgentEvent::Connected { session_id, .. }
+            | AgentEvent::ExtraRevoked { session_id, .. }
             | AgentEvent::ModeChanged { session_id, .. }
             | AgentEvent::CaptureDegraded { session_id, .. }
             | AgentEvent::UacOrLocked { session_id, .. }
@@ -1118,6 +1161,24 @@ impl SessionAgentTracker {
                 {
                     self.connected.store(true, Ordering::SeqCst);
                 } else {
+                    self.request_stop("connect_failed");
+                }
+            }
+            AgentEvent::ExtraRevoked {
+                extra,
+                enforced_locally,
+                ..
+            } => {
+                if !enforced_locally
+                    || !self.revocations.lock().is_ok_and(|mut entries| {
+                        if let Some((_, ack)) = entries.iter_mut().find(|(name, _)| *name == extra)
+                        {
+                            *ack = true;
+                            return true;
+                        }
+                        false
+                    })
+                {
                     self.request_stop("connect_failed");
                 }
             }
@@ -1219,8 +1280,10 @@ fn start_session_worker(
         let down_cb = downgrade_requested.clone();
         let app_cb = app.clone();
         let expected_id = brief.session_id.clone();
+        let accepted_extras = scope.extras.clone();
         Some(StatusBarHandle::show(
             StatusBarSnapshot {
+                extras: accepted_extras.clone(),
                 admin_display_name: brief.peer_display_name.clone(),
                 granted_mode: granted_mode.clone(),
                 screen_label: screen_label.clone(),
@@ -1228,8 +1291,22 @@ fn start_session_worker(
                 elapsed_seconds: None,
             },
             move |action| match action {
-                StatusBarAction::DowngradeToViewOnly => {
-                    down_cb.store(true, Ordering::SeqCst);
+                StatusBarAction::DowngradeToViewOnly | StatusBarAction::Revoke(_) => {
+                    let cmd = if let StatusBarAction::Revoke(extra) = action {
+                        if !accepted_extras.iter().any(|e| e == extra) {
+                            return;
+                        }
+                        let Some(cmd) = stop_cb.revoke_extra(extra) else {
+                            return;
+                        };
+                        cmd
+                    } else {
+                        down_cb.store(true, Ordering::SeqCst);
+                        AgentCommand::DowngradeMode {
+                            session_id: expected_id.clone(),
+                            granted_mode: "view_only".into(),
+                        }
+                    };
                     let agent = app_cb
                         .state::<AssistRuntime>()
                         .inner
@@ -1246,13 +1323,7 @@ fn start_session_worker(
                                 .and_then(|r| r.agent.clone())
                         });
                     // 先本机执行；组件缺失、写入失败或没有本机回执都停止，不等待网络。
-                    if !agent.is_some_and(|a| {
-                        a.send(&AgentCommand::DowngradeMode {
-                            session_id: expected_id.clone(),
-                            granted_mode: "view_only".into(),
-                        })
-                        .is_ok()
-                    }) {
+                    if !agent.is_some_and(|a| a.send(&cmd).is_ok()) {
                         stop_cb.request_stop("connect_failed");
                     }
                 }
@@ -1445,6 +1516,7 @@ fn session_heartbeat_loop(
     let target = role == "target";
     let mut last_ok = Instant::now();
     let mut last_mode = tracker.requested_mode.clone();
+    let mut scope = scope;
     let keep = Arc::new(AtomicBool::new(false));
     let mut stop_reason = String::from("connect_failed");
     let mut server_ended = false;
@@ -1456,6 +1528,7 @@ fn session_heartbeat_loop(
     let watch_agent = agent.clone();
     std::thread::spawn(move || {
         let mut waiting_for_downgrade = None;
+        let mut waiting_for_extra = None;
         while !watch.stop_flag.load(Ordering::SeqCst) {
             if watch_agent.is_exited() {
                 watch.request_stop("connect_failed");
@@ -1474,6 +1547,14 @@ fn session_heartbeat_loop(
                 break;
             }
             if target && !bar_visible(&watch_app, &watch_id) {
+                watch.request_stop("connect_failed");
+                break;
+            }
+            if !watch.waiting_for_extra() {
+                waiting_for_extra = None;
+            } else if waiting_for_extra.get_or_insert_with(Instant::now).elapsed()
+                >= Duration::from_millis(500)
+            {
                 watch.request_stop("connect_failed");
                 break;
             }
@@ -1516,6 +1597,10 @@ fn session_heartbeat_loop(
         payload["status_bar_visible"] = verified.into();
         payload["downgrade_to_view_only"] =
             (target && downgrade_requested.load(Ordering::SeqCst)).into();
+        let revoked = tracker.revoked_extras();
+        if target && !revoked.is_empty() {
+            payload["revoke_extras"] = serde_json::json!(revoked);
+        }
         if keep.swap(false, Ordering::SeqCst) {
             payload["activity_age_seconds"] = 0.into();
         } else if target || agent.viewer_foreground() {
@@ -1564,12 +1649,42 @@ fn session_heartbeat_loop(
                 }
                 if hb.session_id != session_id
                     || !matches!(hb.status.as_str(), "active" | "accepted")
-                    || hb.granted_scope.as_ref() != Some(&scope)
                     || last_ok.elapsed() >= Duration::from_secs(HEARTBEAT_LOSS_TIMEOUT_SECS)
                 {
                     break;
                 }
                 let Some(mode) = hb.granted_mode else { break };
+                let Some(next) = hb.granted_scope else {
+                    break;
+                };
+                // 仅接受同一拓扑、同一屏幕且只减不增的回执。逐项截断后才能刷新状态条。
+                if next.topology_version != scope.topology_version
+                    || next.displays != scope.displays
+                    || next
+                        .extras
+                        .iter()
+                        .any(|e| !scope.extras.contains(e) || (target && revoked.contains(e)))
+                    || (mode == "view_only"
+                        && next
+                            .extras
+                            .iter()
+                            .any(|e| matches!(e.as_str(), "clipboard" | "files")))
+                {
+                    break;
+                }
+                if mode == "control" {
+                    for extra in scope.extras.iter().filter(|e| !next.extras.contains(e)) {
+                        if let Some(cmd) = tracker.revoke_extra(extra) {
+                            if agent.send(&cmd).is_err() {
+                                tracker.request_stop("connect_failed");
+                            }
+                        }
+                    }
+                    if stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                }
+                scope = next;
                 if mode != "view_only" && mode != last_mode {
                     break;
                 }
@@ -1617,6 +1732,7 @@ fn session_heartbeat_loop(
                         run.elapsed_at = (!connecting).then(Instant::now);
                         if let Some(bar) = run.status_bar.as_ref() {
                             let snapshot = StatusBarSnapshot {
+                                extras: scope.extras.clone(),
                                 admin_display_name: run.peer_display_name.clone(),
                                 granted_mode: mode,
                                 screen_id: run.screen_id.clone(),
@@ -1680,6 +1796,11 @@ fn session_heartbeat_loop(
         });
         while sent.elapsed() < interval && !stop_flag.load(Ordering::SeqCst) {
             if keep.load(Ordering::SeqCst)
+                || (target
+                    && tracker
+                        .revoked_extras()
+                        .iter()
+                        .any(|e| scope.extras.contains(e)))
                 || (last_mode == "control" && downgrade_requested.load(Ordering::SeqCst))
             {
                 break;
@@ -1816,6 +1937,36 @@ pub async fn desktop_assist_end_session(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clipboard_revocation_receipt() {
+        let tracker = SessionAgentTracker::new(
+            "A".into(),
+            Arc::default(),
+            Arc::default(),
+            "Display0",
+            "192.0.2.5",
+            "control",
+        );
+        let cmd = tracker.revoke_extra("files").unwrap();
+        assert_eq!(
+            serde_json::to_value(cmd).unwrap(),
+            serde_json::json!({"type":"revoke_extra","session_id":"A","extra":"files"})
+        );
+        let ack = |sid: &str, ok: bool| {
+            serde_json::from_value(serde_json::json!({
+                "type":"extra_revoked","session_id":sid,"extra":"files","enforced_locally":ok
+            }))
+            .unwrap()
+        };
+        tracker.handle_event(ack("B", true));
+        assert!(tracker.waiting_for_extra());
+        tracker.handle_event(ack("A", true));
+        assert!(!tracker.waiting_for_extra());
+        assert_eq!(tracker.revoked_extras(), ["files"]);
+        assert!(tracker.revoke_extra("files").is_none());
+        tracker.handle_event(ack("A", false));
+        assert!(tracker.stop_flag.load(Ordering::Acquire));
+    }
     use super::*;
 
     #[test]

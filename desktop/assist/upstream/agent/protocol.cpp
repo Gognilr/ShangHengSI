@@ -472,6 +472,7 @@ bool ParseStartSession(const nlohmann::json& j, const std::string& config_path,
 
   out.session_id = Trim(j["session_id"].get<std::string>());
   out.role = Trim(j["role"].get<std::string>());
+  out.extras = j.at("extras").get<std::vector<std::string>>();
   out.granted_mode = Trim(j["granted_mode"].get<std::string>());
   out.screen_id = Trim(j["screen_id"].get<std::string>());
   out.signaling_wss_url = Trim(j["signaling_wss_url"].get<std::string>());

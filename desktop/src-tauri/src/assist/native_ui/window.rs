@@ -27,6 +27,12 @@ const CLOSE: i32 = 103;
 const ACCESS: i32 = 104;
 const REVOKE: i32 = 105;
 const END: i32 = 106;
+const STOP_TEXT: i32 = 107;
+const STOP_FILES: i32 = 108;
+const TRANSFERS: [(i32, &str, &str); 2] = [
+    (STOP_TEXT, "clipboard", "双向复制文字和图片"),
+    (STOP_FILES, "files", "双向传输文件和文件夹"),
+];
 const UPDATE: u32 = WM_APP + 35;
 const CLASS: PCWSTR = w!("ShangHengEmployeeAssistV2");
 
@@ -36,9 +42,20 @@ pub(super) enum View {
         Arc<Mutex<StatusBarSnapshot>>,
         Arc<dyn Fn(StatusBarAction) + Send + Sync>,
     ),
-    Permissions(StatusBarSnapshot),
+    Permissions(
+        StatusBarSnapshot,
+        Arc<dyn Fn(StatusBarAction) + Send + Sync>,
+    ),
     Idle(StatusBarSnapshot, Instant),
     Result(Feedback),
+}
+
+fn transfers(
+    s: &StatusBarSnapshot,
+) -> impl Iterator<Item = (i32, &'static str, &'static str)> + '_ {
+    TRANSFERS
+        .into_iter()
+        .filter(|(_, key, _)| s.granted_mode == "control" && s.extras.iter().any(|e| e == key))
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -178,7 +195,7 @@ impl Window {
         }
         let snapshot = match &view {
             View::Bar(s, _) => Some(s.lock().ok()?.clone()),
-            View::Idle(s, _) | View::Permissions(s) => Some(s.clone()),
+            View::Idle(s, _) | View::Permissions(s, _) => Some(s.clone()),
             _ => None,
         };
         let area = work_area(snapshot.as_ref().map(|s| s.screen_id.as_str()))?;
@@ -284,7 +301,15 @@ impl Window {
                 (SECONDARY, "结束协助", w / 2 - 95, h - 66, 90, 40),
                 (PRIMARY, "继续协助", w / 2 + 5, h - 66, 90, 40),
             ]),
-            View::Permissions(_) => list.push((PRIMARY, "返回桌面", w - 117, h - 59, 90, 39)),
+            View::Permissions(s, _) => {
+                for (row, (id, _, _)) in transfers(s).enumerate() {
+                    let y = 160 + row as i32 * 85 - self.layout.get().scroll;
+                    if y >= 60 && y + 34 <= h - 73 {
+                        list.push((id, "停止共享", w - 105, y, 78, 34));
+                    }
+                }
+                list.push((PRIMARY, "返回桌面", w - 117, h - 59, 90, 39));
+            }
             View::Result(_) => list.push((PRIMARY, "知道了", w / 2 - 38, h - 66, 76, 40)),
         }
         list
@@ -316,7 +341,7 @@ impl Window {
             64
         };
         // 权限与空闲窗口不能盖住置顶条，低分辨率时只滚动正文。
-        let reserved = if matches!(self.view, View::Permissions(_) | View::Idle(..)) {
+        let reserved = if matches!(self.view, View::Permissions(..) | View::Idle(..)) {
             bar_height + 19
         } else {
             0
@@ -325,7 +350,7 @@ impl Window {
             View::Invite(_) => (534, 127),
             View::Bar(..) => (bar_width, 0),
             View::Result(_) => (456, 86),
-            View::Permissions(_) => (420, 73),
+            View::Permissions(..) => (420, 73),
             View::Idle(..) => (420, 86),
         };
         let mut l = Layout {
@@ -380,7 +405,26 @@ impl Window {
                     let _ = DestroyWindow(h);
                 }
             }
-            for (id, name, x, y, w, h) in self.buttons() {
+            if !self.place_buttons() {
+                return false;
+            }
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+        true
+    }
+
+    fn place_buttons(&self) -> bool {
+        let l = self.layout.get();
+        let buttons = self.buttons();
+        unsafe {
+            for id in [STOP_TEXT, STOP_FILES] {
+                if !buttons.iter().any(|b| b.0 == id) {
+                    if let Some(button) = self.button(id) {
+                        let _ = DestroyWindow(button);
+                    }
+                }
+            }
+            for (id, name, x, y, w, h) in buttons {
                 let btn = match self.button(id) {
                     Some(btn) => btn,
                     None => {
@@ -417,7 +461,6 @@ impl Window {
                     return false;
                 }
             }
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
         true
     }
@@ -446,7 +489,12 @@ impl Window {
     }
 
     fn refresh(&self, snap: &StatusBarSnapshot) {
-        let change = self.control() != (snap.granted_mode == "control");
+        let change = self.control() != (snap.granted_mode == "control")
+            || self
+                .snapshot
+                .borrow()
+                .as_ref()
+                .is_some_and(|old| old.extras != snap.extras);
         self.snapshot.replace(Some(snap.clone()));
         self.tick.set(Instant::now());
         if change {
@@ -504,6 +552,9 @@ impl Window {
         let mut layout = self.layout.get();
         layout.scroll = (layout.scroll + step).clamp(0, layout.overflow());
         self.layout.set(layout);
+        if matches!(self.view, View::Permissions(..)) && !self.place_buttons() {
+            self.outcome.set(Some(PromptDecision::CancelledExternally));
+        }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -515,7 +566,12 @@ impl Window {
             self.outcome.set(Some(done));
             return;
         }
-        if let View::Bar(_, notify) = &self.view {
+        if let View::Permissions(s, notify) = &self.view {
+            if let Some((_, extra, _)) = transfers(s).find(|(button, _, _)| *button == id) {
+                notify(StatusBarAction::Revoke(extra));
+            }
+            self.outcome.set(Some(PromptDecision::Reject));
+        } else if let View::Bar(_, notify) = &self.view {
             match id {
                 ACCESS => {
                     if self
@@ -529,8 +585,9 @@ impl Window {
                     let stop = Arc::new(AtomicBool::new(false));
                     self.panel.replace(Some(stop.clone()));
                     if let Some(s) = self.snapshot.borrow().clone() {
+                        let notify = notify.clone();
                         std::thread::spawn(move || {
-                            dialog(View::Permissions(s), stop.clone());
+                            dialog(View::Permissions(s, notify), stop.clone());
                             stop.store(true, Ordering::Release);
                         });
                     }

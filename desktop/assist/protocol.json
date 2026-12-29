@@ -65,6 +65,11 @@
         "peer_identity_and_encryption_verified"
       ]
     },
+    "revoke_extra": {
+      "description": "仅收回本次已获准的一项。员工端先执行本机撤销，收到同会话同项目的肯定回执后再同步心跳。不能用此命令授予权限。",
+      "required_fields": ["type", "session_id", "extra"],
+      "allowed_extras": ["clipboard", "files"]
+    },
     "downgrade_mode": {
       "description": "员工端点击收回控制或后端续期返回降权时，立即在本机截断键鼠输入",
       "required_fields": ["type", "session_id", "granted_mode"],
@@ -136,6 +141,10 @@
         "capture_height",
         "timestamp_unix"
       ]
+    },
+    "extra_revoked": {
+      "required_fields": ["type", "session_id", "extra", "enforced_locally"],
+      "description": "只回报本机截断的项目，不含内容及文件信息。执行失败或 500 毫秒未能确认则停止会话。"
     },
     "mode_changed": {
       "required_fields": ["type", "session_id", "granted_mode", "enforced_locally", "timestamp_unix"]

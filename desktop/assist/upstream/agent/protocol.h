@@ -47,6 +47,7 @@ struct RuntimeConfig {
 };
 
 struct StartSessionCmd {
+  std::vector<std::string> extras;  // 仅来自启动校验，当前版本必须为空。
   std::string viewer_name, viewer_device;
   uint32_t display_width = 0, display_height = 0;
   std::string session_id;

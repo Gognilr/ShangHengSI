@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -18,6 +19,7 @@
 #include "pairing.h"
 #include "screen_capture.h"
 #include "viewer_window.h"
+#include <stream_names.h>
 
 namespace shangheng::assist {
 namespace {
@@ -119,6 +121,7 @@ class SessionController {
   void RequestStop(const std::string& reason, int exit_code) {
     bool expected = false;
     if (stop_requested_.compare_exchange_strong(expected, true)) {
+      if (started_ && clipboard_) clipboard_->LoseFocus();
       {
         std::lock_guard<std::mutex> lock(state_mutex_);
         stop_reason_ = reason;
@@ -192,6 +195,22 @@ class SessionController {
       return;
     }
 
+    if (type == "revoke_extra") {
+      const auto extra = j.value("extra", "");
+      if (j.value("session_id", "") != session_id_ ||
+          (extra != "clipboard" && extra != "files")) {
+        RequestStop("connect_failed", kExitUnauthorizedOrExpired);
+        return;
+      }
+      const bool granted = clipboard_ &&
+          std::find(extras_.begin(), extras_.end(), extra) != extras_.end();
+      if (granted) clipboard_->Revoke(extra);
+      EmitJsonLine({{"type", "extra_revoked"}, {"session_id", session_id_},
+                    {"extra", extra}, {"enforced_locally", granted}});
+      if (!granted) RequestStop("connect_failed", kExitUnauthorizedOrExpired);
+      return;
+    }
+
     if (type == "downgrade_mode") {
       DowngradeModeCmd cmd;
       std::string err;
@@ -201,6 +220,7 @@ class SessionController {
       }
       // 先在本地原子截断键鼠控制，再向桌面壳回报 mode_changed
       input_.DowngradeToViewOnly();
+      if (clipboard_) clipboard_->Stop();
       viewer_.SetControlAllowed(false);
       {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -234,6 +254,7 @@ class SessionController {
         }
         if (current_mode != "view_only") {
           input_.DowngradeToViewOnly();
+          if (clipboard_) clipboard_->Stop();
           viewer_.SetControlAllowed(false);
           {
             std::lock_guard<std::mutex> lock(state_mutex_);
@@ -268,6 +289,26 @@ class SessionController {
       local_expected_ip_ = cmd.local_expected_ip;
       connect_deadline_unix_ = cmd.connect_deadline_unix;
       connect_until_ = Tick() + (connect_deadline_unix_ - UnixNowSeconds()) * 1000;
+    }
+    // 只取已核准启动快照。当前协议拒绝 control 和附加项，查看时不创建对象或注册流。
+    extras_ = cmd.extras;
+    auto has = [&](const char* item) {
+      return std::find(extras_.begin(), extras_.end(), item) != extras_.end();
+    };
+    if (cmd.granted_mode == "control" && (has("clipboard") || has("files"))) {
+      clipboard_ = std::make_unique<ClipboardBridge>(session_id_, cmd.granted_mode, extras_,
+          [this](const char* stream, const std::string& packet) {
+            if (stop_requested_ || !connected_ || Tick() - last_lease_ms_ >= kLeaseTimeoutSeconds * 1000)
+              return -1;
+            std::lock_guard<std::mutex> lock(peer_mutex_);
+            if (!peer_) return -1;
+            const int result = MiniRtcSendReliableDataFrame(peer_, packet.data(), packet.size(), stream);
+            return result == MiniRtcSendWouldBlock ? 1 : result;
+          });
+      if (role_ == "admin") {
+        clipboard_->LoseFocus();
+        viewer_.BindClipboard(*clipboard_);
+      }
     }
     last_lease_ms_.store(Tick());
     started_.store(true);
@@ -391,6 +432,14 @@ class SessionController {
       MiniRtcAddVideoStream(peer, screen_id_.c_str());
     }
     MiniRtcAddDataStream(peer, kControlStreamId, true);
+    if (clipboard_) {
+      // PNG 与文件共用原版按需传输流，收到清单时按实际类型再次授权。
+      if ((has("clipboard") && MiniRtcAddDataStream(peer, crossdesk::kClipboardStream, true)) ||
+          MiniRtcAddDataStream(peer, crossdesk::kClipboardFilesStream, true)) {
+        RequestStop("connect_failed", kExitDirectConnectFailed);
+        return;
+      }
+    }
 
     if (MiniRtcInit(peer) != 0) {
       if (!stop_requested_.load()) {
@@ -612,6 +661,7 @@ class SessionController {
 
   bool ShutdownResources() {
     if (resources_cleaned_.exchange(true)) return invite_revoked_.load();
+    if (clipboard_) clipboard_->Stop();
     capture_.StopAndClear();
     input_.StopAll();
     viewer_.ClearAndClose();
@@ -716,15 +766,23 @@ class SessionController {
                                         size_t len, void* user_data) {
     auto* self = static_cast<SessionController*>(user_data);
     if (!self || !data || size == 0 || self->stop_requested_.load() ||
-        self->role_ != "target" || !self->connected_ || !self->MatchesPeer(remote,n) ||
-        !stream || std::string(stream,len) != kControlStreamId) {
+        !self->connected_ || !self->MatchesPeer(remote,n) || !stream) {
       return;
     }
+    const std::string channel(stream, len);
+    if (self->clipboard_ &&
+        (channel == crossdesk::kClipboardStream || channel == crossdesk::kClipboardFilesStream)) {
+      if (Tick() - self->last_lease_ms_ < kLeaseTimeoutSeconds * 1000)
+        self->clipboard_->Receive(channel, data, size);
+      return;
+    }
+    if (self->role_ != "target" || channel != kControlStreamId) return;
     const auto j = nlohmann::json::parse(data, data + size, nullptr, false);
     if (j.is_discarded() || !j.is_object()) return;
     bool coord_mismatch = false;
     self->input_.HandleRemoteInputJson(j, coord_mismatch);
     if (coord_mismatch) {
+      if (self->clipboard_) self->clipboard_->Stop();
       {
         std::lock_guard<std::mutex> lock(self->state_mutex_);
         self->granted_mode_ = "view_only";
@@ -779,6 +837,8 @@ class SessionController {
 
   ScreenCapture capture_;
   InputInjector input_;
+  std::vector<std::string> extras_;
+  std::unique_ptr<ClipboardBridge> clipboard_;
   ViewerWindow viewer_;
 };
 

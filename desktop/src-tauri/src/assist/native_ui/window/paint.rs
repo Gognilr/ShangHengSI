@@ -689,7 +689,8 @@ impl Canvas {
         match &win.view {
             View::Invite(p) => self.invite(p, draw),
             View::Bar(..) => 0,
-            View::Permissions(s) => {
+            View::Permissions(s, _) => {
+                let count = transfers(s).count() as i32;
                 if draw {
                     self.text(
                         27,
@@ -711,29 +712,47 @@ impl Canvas {
                         self.muted,
                         DT_LEFT,
                     );
-                    self.text(
-                        27,
-                        168,
-                        self.l.width - 54,
-                        "本次协助未开启附加权限",
-                        14,
-                        true,
-                        self.ink,
-                        DT_LEFT,
-                    );
-                    self.text(
-                        27,
-                        191,
-                        self.l.width - 54,
-                        &s.screen_label,
-                        12,
-                        false,
-                        self.muted,
-                        DT_LEFT,
-                    );
-                    self.path(27, 214, &[(0, 0), (self.l.width - 54, 0)], self.line, 1);
+                    if count > 0 {
+                        for (row, (_, _, name)) in transfers(s).enumerate() {
+                            let y = 167 + 85 * row as i32;
+                            self.text(27, y, self.l.width - 137, name, 14, true, self.ink, DT_LEFT);
+                            self.text(
+                                27,
+                                y + 20,
+                                self.l.width - 137,
+                                "本次协助已开启",
+                                12,
+                                false,
+                                self.muted,
+                                DT_LEFT,
+                            );
+                            self.path(27, y + 45, &[(0, 0), (self.l.width - 54, 0)], self.line, 1);
+                        }
+                    } else {
+                        self.text(
+                            27,
+                            168,
+                            self.l.width - 54,
+                            "本次协助未开启附加权限",
+                            14,
+                            true,
+                            self.ink,
+                            DT_LEFT,
+                        );
+                        self.text(
+                            27,
+                            191,
+                            self.l.width - 54,
+                            &s.screen_label,
+                            12,
+                            false,
+                            self.muted,
+                            DT_LEFT,
+                        );
+                        self.path(27, 214, &[(0, 0), (self.l.width - 54, 0)], self.line, 1);
+                    }
                 }
-                155
+                155 + 85 * (count - 1).max(0)
             }
             View::Idle(s, _) => {
                 let mid = self.l.width / 2;

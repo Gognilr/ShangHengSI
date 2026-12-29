@@ -331,6 +331,10 @@ pub enum AgentCommand {
         authorization_verified: bool,
         extras: Vec<String>,
     },
+    RevokeExtra {
+        session_id: String,
+        extra: String,
+    },
     DowngradeMode {
         session_id: String,
         granted_mode: String,
@@ -386,6 +390,11 @@ pub enum AgentEvent {
         capture_width: u32,
         #[serde(default)]
         capture_height: u32,
+    },
+    ExtraRevoked {
+        session_id: String,
+        extra: String,
+        enforced_locally: bool,
     },
     ModeChanged {
         session_id: String,

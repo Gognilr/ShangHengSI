@@ -4,6 +4,71 @@ use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
 #[test]
+#[ignore = "仅隔离桌面，虚构两项授权与员工操作"]
+fn clipboard_permissions() {
+    unsafe {
+        let original = GetThreadDesktop(GetCurrentThreadId()).unwrap();
+        let name = wide(&format!("SI-Paste-{}", std::process::id()));
+        let isolated = CreateDesktopW(
+            PCWSTR(name.as_ptr()),
+            None,
+            None,
+            Default::default(),
+            0x01ff,
+            None,
+        )
+        .unwrap();
+        SetThreadDesktop(isolated).unwrap();
+        let mut s = StatusBarSnapshot {
+            admin_display_name: "王磊".into(),
+            granted_mode: "control".into(),
+            screen_id: "Display0".into(),
+            screen_label: "主显示器　1920 × 1080".into(),
+            elapsed_seconds: Some(4106),
+            extras: vec!["clipboard".into(), "files".into()],
+        };
+        let open = |view| {
+            let win = Window::open(view, Arc::new(AtomicBool::new(false))).unwrap();
+            assert!(win.layout(
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1024,
+                    bottom: 600
+                },
+                96
+            ));
+            win
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let notify: Arc<dyn Fn(StatusBarAction) + Send + Sync> =
+            Arc::new(move |action| tx.send(action).unwrap());
+        let bar = open(View::Bar(Arc::new(Mutex::new(s.clone())), notify.clone()));
+        capture(&bar, "28-bar");
+        for (id, item) in [(STOP_TEXT, "clipboard"), (STOP_FILES, "files")] {
+            let access = open(View::Permissions(s.clone(), notify.clone()));
+            if id == STOP_TEXT {
+                capture(&access, "28-access");
+            } else {
+                assert!(access.button(STOP_TEXT).is_none());
+            }
+            SendMessageW(access.button(id).unwrap(), BM_CLICK, None, None);
+            assert_eq!(rx.try_recv(), Ok(StatusBarAction::Revoke(item)));
+            s.extras.retain(|extra| extra != item);
+            bar.refresh(&s);
+        }
+        s.granted_mode = "view_only".into();
+        s.elapsed_seconds = Some(4107);
+        bar.refresh(&s);
+        assert!(bar.button(REVOKE).is_none());
+        capture(&bar, "29-read");
+        drop(bar);
+        SetThreadDesktop(original).unwrap();
+        CloseDesktop(isolated).unwrap();
+    }
+}
+
+#[test]
 #[ignore = "仅在交互式 Windows 上显式运行员工原生窗口"]
 fn employee_windows() {
     unsafe {
@@ -89,6 +154,7 @@ fn employee_windows() {
             assert_eq!(win.run(), PromptDecision::Reject);
         }
         let mut snap = StatusBarSnapshot {
+            extras: vec![],
             admin_display_name: "王磊".into(),
             granted_mode: "view_only".into(),
             screen_id: "Display0".into(),
@@ -103,7 +169,7 @@ fn employee_windows() {
         assert!(strip.controls_visible());
         assert!(visible(strip.hwnd.0 as isize));
         capture(&strip, "27-share");
-        let access = open(View::Permissions(snap.clone()));
+        let access = open(View::Permissions(snap.clone(), Arc::new(|_| {})));
         capture(&access, "28-access");
         drop(access);
         snap.elapsed_seconds = Some(4107);

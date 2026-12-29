@@ -37,6 +37,7 @@ pub enum PromptDecision {
 /// 员工持续状态条显示数据。
 #[derive(Debug, Clone)]
 pub struct StatusBarSnapshot {
+    pub extras: Vec<String>,
     pub admin_display_name: String,
     pub granted_mode: String, // "view_only" | "control"
     pub screen_label: String,
@@ -47,6 +48,7 @@ pub struct StatusBarSnapshot {
 /// 状态条用户操作回调动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusBarAction {
+    Revoke(&'static str),
     DowngradeToViewOnly,
     EndSession,
 }
