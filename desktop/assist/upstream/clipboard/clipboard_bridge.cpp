@@ -13,6 +13,7 @@ namespace text = crossdesk::web_clipboard;
 namespace ft = crossdesk::file_transfer;
 using Transfer = crossdesk::ClipboardFileTransfer;
 using Promise = crossdesk::ClipboardFilePromise;
+using Receipt = crossdesk::ClipboardWriteReceipt;
 using Guard = std::lock_guard<std::mutex>;
 enum class Kind { None, Text, Picture, Files };
 
@@ -89,6 +90,7 @@ struct ClipboardBridge::State {
   std::string words;
   text::Assembler assembler;
   std::shared_ptr<Promise> offer;
+  std::shared_ptr<Receipt> request;
   uint32_t token = 0;
   bool consuming = false;
   PasteProgress progress;
@@ -165,9 +167,9 @@ struct ClipboardBridge::State {
   bool Allowed(Kind k) const {
     return !stopped && focused && (k == Kind::Files ? files : k != Kind::None && clipboard);
   }
-  void ClearIncoming() {
+  void ClearIncoming(bool discard = true) {
     ++revision;
-    if (offer) {
+    if (offer && discard) {
       offer->Cancel();
       transfer->CancelReceive(token);
     }
@@ -181,6 +183,7 @@ struct ClipboardBridge::State {
   }
   void ClearOutgoing() {
     if (outgoing != Kind::None) transfer->Copy({});
+    request.reset();
     outgoing = Kind::None;
     sending.clear();
     if (!consuming) progress = {};
@@ -241,7 +244,7 @@ bool ClipboardBridge::Copy(const ClipboardItem& item) {
     paths.push_back(crossdesk::PathToUtf8(path));
   }
   s.outgoing = Kind::Files;
-  s.transfer->Copy(std::move(paths));
+  s.transfer->Copy(std::move(paths), {}, s.revision);
   return true;
 }
 
@@ -268,6 +271,25 @@ bool ClipboardBridge::Pending() const {
   return !s.consuming && s.Allowed(s.kind) && (!s.offer || s.offer->valid());
 }
 
+bool ClipboardBridge::RequestFilePaste() {
+  auto& s = *state_;
+  Guard guard(s.lock);
+  if (s.outgoing != Kind::Files || !s.Allowed(s.outgoing)) return false;
+  if (!s.request || s.request->state != Receipt::State::Pending)
+    s.request = s.transfer->PrepareFilePaste(s.revision);
+  // 已选择本会话的文件，即使请求失败，也不能回退成粘贴目标电脑的其他内容。
+  return true;
+}
+
+bool ClipboardBridge::FilePasteRequested() const {
+  auto& s = *state_;
+  Guard guard(s.lock);
+  if (s.consuming || s.kind != Kind::Files || !s.Allowed(s.kind) ||
+      !s.transfer->Current(s.token)) return false;
+  auto request = s.transfer->IncomingFilePaste(s.token);
+  return request && request->state == Receipt::State::Pending;
+}
+
 bool ClipboardBridge::Drop(const PasteTarget& target) { return Consume(target, true); }
 
 bool ClipboardBridge::Paste(const PasteTarget& target) { return Consume(target, false); }
@@ -282,6 +304,7 @@ bool ClipboardBridge::Consume(const PasteTarget& target, bool files_only) {
   auto rev = s.revision;
   auto offer = s.offer;
   auto type = s.kind;
+  auto request = type == Kind::Files ? s.transfer->IncomingFilePaste(s.token) : nullptr;
   s.consuming = true;
   auto valid = [&] {
     return s.revision == rev && s.Allowed(type) && target.current() &&
@@ -292,7 +315,9 @@ bool ClipboardBridge::Consume(const PasteTarget& target, bool files_only) {
     return valid();
   };
   auto finish = [&](bool result) {
-    if (s.revision == rev) s.ClearIncoming();
+    if (request) request->state = result ? Receipt::State::Applied : Receipt::State::Rejected;
+    // 成功回执由原版工作线程带批次号发回。此时先撤下本地入口，不能抢发取消包。
+    if (s.revision == rev) s.ClearIncoming(!request || !result);
     return result;
   };
   if (type == Kind::Text) return finish(target.write && target.write({s.words, {}, {}}));

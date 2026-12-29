@@ -37,6 +37,7 @@ class ViewerWindow {
     cancel_paste_ = [&clipboard] { clipboard.Cancel(); };
     invalidate_paste_ = [&clipboard] { clipboard.LoseFocus(); };
     focus_paste_ = [&clipboard] { clipboard.Focus(); };
+    request_paste_ = [&clipboard] { return clipboard.RequestFilePaste(); };
   }
 
   ~ViewerWindow();
@@ -52,6 +53,7 @@ class ViewerWindow {
   friend struct ViewerTest;
   friend struct PasteTest;
   std::function<PasteProgress()> paste_progress_;
+  std::function<bool()> request_paste_;
   CloseCallback cancel_paste_, invalidate_paste_, focus_paste_;
   std::atomic<bool> presented_{false}, running_{false}, allow_control_{false};
   std::atomic<void*> hwnd_{nullptr};

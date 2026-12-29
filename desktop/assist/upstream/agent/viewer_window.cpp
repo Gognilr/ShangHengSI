@@ -240,6 +240,10 @@ struct ViewerUI {
   void Act(int id);
   void Mouse(UINT msg, WPARAM w, int x, int y, bool focused);
   void Key(UINT key, bool down, bool extended, UINT mods, bool repeat = false);
+  bool PasteKey(UINT key, UINT mods, bool repeat, bool focused) const {
+    return key == 'V' && mods == MOD_CONTROL && CanSend(focused) && source.request_paste_ &&
+           (repeat || source.request_paste_());
+  }
   void ReleaseInputs();
   void UpdateTitle() {
     auto title = name + L" · 远程协助" + (Control() && !pause ? L"（可操作）" : L"（仅查看）");

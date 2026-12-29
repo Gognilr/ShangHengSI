@@ -201,6 +201,8 @@ void ViewerUI::Key(UINT key, bool down, bool extended, UINT mods, bool repeat) {
       return;
     }
   }
+  // 文件请求由原版流按清单代次排队。同一次按键不再额外转发 V。
+  if (PasteKey(key, mods, repeat, Focused())) return;
   if (!CanSend(Focused()) || (mods & MOD_ALT && (key == VK_F4 || key == VK_TAB)) ||
       (key == VK_DELETE && (mods & MOD_CONTROL) && (mods & MOD_ALT)) ||
       (!system_keys && (key == VK_LWIN || key == VK_RWIN || key == VK_MENU)))

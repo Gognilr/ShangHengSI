@@ -41,6 +41,8 @@ class ClipboardBridge {
   bool CopyDrop(void* drop);
   void Receive(const std::string& stream, const char* data, size_t size);
   bool Pending() const;
+  bool RequestFilePaste();
+  bool FilePasteRequested() const;
   // 仅在目标发出一次明确动作后由消费线程调用。不能在窗口或 RTC 回调线程等待文件。
   bool Paste(const PasteTarget& target);
   bool Drop(const PasteTarget& target);

@@ -132,6 +132,11 @@ struct PasteTest {
         target.directory = dir / std::to_string(++id);
         CHECK(fs::create_directory(target.directory));
       };
+      // 虚构应用拒绝写入，不能回报成功或保留过期待粘贴对象。
+      offer(words);
+      auto denied = target;
+      denied.write = [](const auto&) { return false; };
+      CHECK(!dst.Paste(denied) && !dst.Pending());
       offer(words);
       CHECK(finish(begin()) && applied.text == words.text);
       offer(shot);
@@ -139,6 +144,18 @@ struct PasteTest {
       for (auto* item : {&single, &batch, &folder}) {
         fresh();
         offer(*item);
+        if (item != &folder) {
+          // 只有一次 Ctrl+V。原版请求通过管理视图送达后，目标应用交付本次焦点。
+          ViewerWindow source;
+          source.allow_control_ = source.running_ = true;
+          source.on_input_ = [](auto&) { CHECK(false); };
+          source.BindClipboard(src);
+          ViewerUI view(source);
+          view.mapped = true;
+          CHECK(!view.PasteKey('V', MOD_CONTROL, false, false));
+          CHECK(view.PasteKey('V', MOD_CONTROL, false, true));
+          until([&] { return dst.FilePasteRequested(); });
+        }
         CHECK(finish(begin(item == &folder)));
         if (item == &folder) {
           CHECK(Read(target.directory / L"资料/子目录/b.txt") == "nested");
