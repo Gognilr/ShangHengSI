@@ -24,5 +24,8 @@ export NODE_EXTRA_CA_CERTS=/var/lib/crossdesk/certs/api.crossdesk.cn_bundle.crt
 export CROSSDESK_ICE_SERVERS='[]'
 exec node /test/once-loopback.mjs
 '@
+# Windows 检出会把 ps1 换行改为 CRLF，传给两个 Linux shell 的命令都按 LF 发送。
+$cert = $cert.ReplaceLineEndings("`n")
+$test = $test.ReplaceLineEndings("`n")
 docker @isolated $builder sh -c $cert |
     docker @isolated -i --tmpfs /var/lib/crossdesk:uid=10003,gid=10003,mode=0700 --tmpfs /var/log/crossdesk:uid=10003,gid=10003,mode=0700 -v "${binary}:/test/server:ro" -v "$PSScriptRoot/once-loopback.mjs:/test/once-loopback.mjs:ro" node:24.14.1-slim sh -c $test
