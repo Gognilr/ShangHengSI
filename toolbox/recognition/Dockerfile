@@ -30,7 +30,7 @@ RUN apt-get update \
 WORKDIR /srv/toolbox-recognition
 
 COPY toolbox/recognition/requirements.txt ./requirements.txt
-RUN pip install --no-deps -r requirements.txt || pip install -r requirements.txt \
+RUN pip install --no-deps -r requirements.txt \
     && pip check
 
 # 仅拷贝 6 个无主站业务依赖的同源纯解析模块至 parsing_core/（不拷贝 backend 整树）
