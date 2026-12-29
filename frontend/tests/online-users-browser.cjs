@@ -347,7 +347,7 @@ test('管理员处理冲突、过期与活动计时，重开页面不结束，�
     await button(page, '重新邀请').click()
     await send.click()
     await button(page, '撤回邀请').waitFor()
-    Object.assign(state.session, { status: 'active', granted_mode: 'view_only', granted_scope: state.session.requested_scope,
+    Object.assign(state.session, { status: 'active', accepted_at: at(22), granted_mode: 'view_only', granted_scope: state.session.requested_scope,
       connected_at: at(30), server_time: at(4137) })
     const clock = page.getByText(/已协助 01:08:2/)
     await clock.waitFor()

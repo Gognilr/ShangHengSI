@@ -5,11 +5,11 @@ import { Check, Eye, Globe, LockKeyhole, Monitor, MousePointer2, RefreshCw, Sear
 import { adminUsersApi, type ActiveClient, type UserRow } from '@/api/admin'
 import {
   ASSIST_REASON_OPTIONS,
+  assistApi,
+  assistDisplayLabel,
   assistInvitation,
   sendAssistInvitation,
-  assistApi,
   type AssistDevice,
-  type AssistDisplay,
   type AssistExtra,
   type AssistMode,
   type AssistReasonCategory,
@@ -70,11 +70,6 @@ const displays = computed(() => capabilities.value?.displays ?? [])
 const hasScope = computed(() => capabilities.value?.protocol === 2
   && capabilities.value.modes.includes(inviteForm.requested_mode)
   && displays.value.some(d => d.screen_id === inviteForm.screen))
-
-function displayLabel(d: AssistDisplay) {
-  const name = d.is_primary ? '主显示器' : '扩展显示器'
-  return `${name} ${Number(d.screen_id.slice(7)) + 1}（${d.width}×${d.height}）`
-}
 
 function chooseTarget(device: AssistDevice) {
   inviteTarget.value = device
@@ -376,7 +371,8 @@ onBeforeUnmount(() => {
     </div>
     <footer v-if="!assistListForbidden && isDesktopClient"><ShieldCheck :size="15" />发起邀请后，需要对方在电脑上确认。</footer>
 
-    <el-drawer v-model="drawerOpen" :title="choosing ? '发起远程协助' : '在线终端'"
+    <el-drawer v-if="!session || !choosing" v-model="drawerOpen" :title="choosing ? '发起远程协助' : '在线终端'"
+      :modal-class="choosing ? 'assist-shade' : ''"
       class="online-drawer" size="min(450px, 96vw)" append-to-body
       :close-on-click-modal="!inviteSubmitting" :close-on-press-escape="!inviteSubmitting" :show-close="!inviteSubmitting">
       <SiNotice v-if="!selected" type="warning" :title="error || '人员已离线或账号已停用，请关闭后刷新。'" />
@@ -426,10 +422,10 @@ onBeforeUnmount(() => {
             </div>
             <div class="scope-row">
               <strong>申请共享屏幕</strong>
-              <span v-if="displays.length === 1">{{ displayLabel(displays[0]) }}</span>
+              <span v-if="displays.length === 1">{{ assistDisplayLabel(displays[0]) }}</span>
               <select v-else v-model="inviteForm.screen" aria-label="申请共享屏幕" :disabled="!displays.length">
                 <option v-if="!displays.length" value="">{{ inviteTarget ? '暂无可用屏幕' : '主显示器' }}</option>
-                <option v-for="d in displays" :key="d.screen_id" :value="d.screen_id">{{ displayLabel(d) }}</option>
+                <option v-for="d in displays" :key="d.screen_id" :value="d.screen_id">{{ assistDisplayLabel(d) }}</option>
               </select>
             </div>
             <SiNotice v-if="inviteTarget && !hasScope" type="warning" title="无法确认共享范围，请刷新或更新双方协助组件。" />
@@ -615,6 +611,7 @@ footer { padding: 10px 22px; border-top: 1px solid var(--si-hair-faint); gap: 8p
   .terminals { grid-area: 2 / 1 / auto / -1; }
   .search-box { max-width: none; }
 }
+:global(.el-overlay.assist-shade) { background-color: color-mix(in srgb, var(--si-mask) 72%, transparent); }
 :global(.online-drawer.el-drawer.rtl) { border-radius: 0; --el-drawer-padding-primary: 24px; }
 :global(.online-drawer .el-drawer__header) { padding: 19px 24px; border-bottom: 1px solid var(--si-hair-faint); margin: 0; }
 :global(.online-drawer .el-drawer__body) { padding: 18px 24px; overflow-wrap: anywhere; }
@@ -659,7 +656,7 @@ footer { padding: 10px 22px; border-top: 1px solid var(--si-hair-faint); gap: 8p
 .scope-row, .extras { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
 .scope-row { margin-top: 8px; min-height: 24px; }
 .scope-row strong { margin-right: auto; }
-.scope-row select { max-width: 100%; }
+.scope-row select { width: auto; min-width: 124px; max-width: 100%; }
 .scope-row label, .extras label { display: flex; align-items: center; gap: 6px; font: var(--si-font-meta); }
 .scope-row input, .extras input { margin: 0; width: 16px; height: 16px; accent-color: var(--si-brand); }
 .invite-form label:has(input:disabled) { color: var(--si-ink-3); cursor: default; }

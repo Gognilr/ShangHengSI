@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Ban, Clock, Monitor, ShieldCheck, X } from '@lucide/vue'
-import { ASSIST_MODE_LABELS, ASSIST_REASON_LABELS, ASSIST_SESSION_STATUS_LABELS, assistEndReasonLabel, type AssistSession } from '@/api/assist'
+import { ASSIST_MODE_LABELS, ASSIST_REASON_LABELS, ASSIST_SESSION_STATUS_LABELS, assistDisplayLabel, assistEndReasonLabel, type AssistSession } from '@/api/assist'
 import SiLogo from '@/components/brand/SiLogo.vue'
 import SiNotice from '@/components/ui/SiNotice.vue'
 
@@ -14,9 +14,7 @@ const ended = computed(() => props.session.status === 'ended')
 const completed = computed(() => ended.value && Boolean(props.session.connected_at))
 const mode = computed(() => waiting.value ? props.session.requested_mode : props.session.granted_mode)
 const scope = computed(() => waiting.value ? props.session.requested_scope : props.session.granted_scope)
-const screens = computed(() => scope.value?.displays.map(d =>
-  `${d.is_primary ? '主显示器' : '扩展显示器'} ${Number(d.screen_id.slice(7)) + 1}（${d.width}×${d.height}）`,
-).join('、') || props.session.screen_label)
+const screens = computed(() => scope.value?.displays.map(assistDisplayLabel).join('、') || props.session.screen_label)
 const copy = computed(() => [
   scope.value?.extras.includes('clipboard') && '文字和图片',
   scope.value?.extras.includes('files') && '文件和文件夹',
@@ -31,7 +29,7 @@ const extra = computed(() => [
 const now = ref(0)
 let tick: ReturnType<typeof setInterval> | undefined
 watch(() => props.session, (s, previous) => {
-  const server = Date.parse(s.server_time)
+  const server = Math.max(Date.parse(s.server_time), s.status === previous?.status ? now.value : 0)
   const origin = performance.now()
   const update = () => { now.value = server + (performance.now() - origin) }
   clearInterval(tick)
@@ -90,12 +88,12 @@ function close() {
     <button v-else @click="open = true">查看进度</button>
     <SiNotice v-if="error" type="warning" :title="error" />
   </div>
-  <el-dialog :model-value="open" class="assist-session" append-to-body align-center width="min(456px, 96vw)"
+  <el-dialog :model-value="open" class="assist-session" modal-class="assist-shade" append-to-body align-center width="min(456px, 96vw)"
     :show-close="false" :close-on-click-modal="false" @update:model-value="close">
     <template #header="{ titleId }">
       <div class="brand">
         <SiLogo :px="24" />
-        <span :id="titleId">远程协助</span>
+        <span :id="titleId" class="brand-title">远程协助</span>
         <button aria-label="关闭" @click="close"><X :size="17" /></button>
       </div>
     </template>
@@ -154,7 +152,7 @@ function close() {
 :global(.assist-session .el-dialog__body) { overflow: auto; }
 .brand, .actions, .assist-bar { display: flex; align-items: center; gap: 12px; }
 .brand { padding: 0 17px 0 22px; min-height: 58px; border-bottom: 1px solid var(--si-hair-faint); }
-.brand span { padding-left: 12px; font: var(--si-font-meta); color: var(--si-ink-3); border-left: 1px solid var(--si-hair); }
+.brand-title { padding-left: 12px; font: var(--si-font-meta); color: var(--si-ink-3); border-left: 1px solid var(--si-hair); }
 button {
   border-radius: var(--si-radius-sm);
   border: 1px solid var(--si-hair);
@@ -199,7 +197,7 @@ dd { margin: 0; padding: 8px 0 7px; text-align: right; font: var(--si-font-h4); 
 .track { background: var(--si-bg-canvas); height: 4px; margin: 20px 0 10px; border-radius: 4px; overflow: hidden; }
 .track div { height: 100%; background: var(--si-brand); transform-origin: left; }
 strong { color: var(--si-blue-ink); font: var(--si-font-h4); }
-.actions { justify-content: center; gap: 9px; padding: 20px 0 25px; }
+.actions { justify-content: center; gap: 9px; margin: 0; padding: 20px 0 25px; }
 .actions .primary { background: var(--si-brand); color: var(--si-white); border-color: var(--si-brand); }
 .actions .primary:hover { background: var(--si-blue-press); color: var(--si-white); }
 .assist-bar { padding: 12px; background: var(--si-blue-tint); border-radius: var(--si-radius-md); flex-wrap: wrap; overflow-wrap: anywhere; }

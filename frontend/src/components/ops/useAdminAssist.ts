@@ -25,11 +25,33 @@ export function useAdminAssist(refreshDevices: () => Promise<void>) {
     timer = setTimeout(() => poll(id), 2000)
   }
 
+  async function stopLocal(id: string, reason: string) {
+    try {
+      await platform.assist.endSession(id, reason)
+      return true
+    } catch {
+      // 托盘可能已先收到终止事件。只以本机回执确认原窗口不再运行。
+      const status = await platform.assist.getStatus()
+      return status.supported && status.activeSession?.sessionId !== id
+    }
+  }
+
+  function waitForStop(id: string) {
+    sessionError.value = '服务端已结束协助，正在确认本机窗口已关闭。'
+    schedule(id)
+  }
+
   async function poll(id: string) {
     const request = generation
     try {
       const latest = await assistApi.getSession(id)
       if (request !== generation) return
+      if (latest.status === 'ended' && latest.accepted_at) {
+        // 员工结束或失联时，网页可能比原生端先收到终态。
+        const stopped = await stopLocal(id, 'admin_ended')
+        if (request !== generation) return
+        if (!stopped) return waitForStop(id)
+      }
       showSession(latest)
     } catch (e) {
       if (request !== generation) return
@@ -86,9 +108,9 @@ export function useAdminAssist(refreshDevices: () => Promise<void>) {
     const reason = current.status === 'pending' ? 'admin_cancelled' : 'admin_ended'
     try {
       // 本机立即停止。Cookie 请求带 CSRF，幂等返回先落库的终态，包括撤回与员工决定的竞态。
-      const stop = platform.assist.endSession(current.id, reason).catch(() => {})
-      const result = await assistApi.endSession(current.id, reason)
-      await stop
+      const [stopped, result] = await Promise.all([stopLocal(current.id, reason), assistApi.endSession(current.id, reason)])
+      if (disposed) return
+      if (!stopped && result.accepted_at) return waitForStop(current.id)
       showSession(result)
     } catch (e) {
       if (disposed) return

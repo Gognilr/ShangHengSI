@@ -158,6 +158,12 @@ export function assistEndReasonLabel(code: string | null | undefined): string {
   return ASSIST_END_REASON_LABELS[code] ?? code
 }
 
+export function assistDisplayLabel(display: AssistDisplay) {
+  const name = display.is_primary ? '主显示器' : '扩展显示器'
+  const number = Number(display.screen_id.replace(/^Display/, '')) + 1
+  return `${name} ${number}（${display.width}×${display.height}）`
+}
+
 /** 从最后一次刷新核实的设备生成快照，确认期间设备、表单变化均不得改变此请求。 */
 export function assistInvitation(
   target: AssistDevice,
