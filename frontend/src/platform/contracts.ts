@@ -200,12 +200,6 @@ export interface DesktopAssistStatus {
   lastEndedReason?: string | null
 }
 
-export interface AssistConfirmInviteParams {
-  targetDeviceSessionId: string
-  requestedMode: 'view_only' | 'control'
-  reasonCategory: string
-}
-
 export interface AssistConfirmInviteResult {
   confirmToken: string
   expiresAt: string
@@ -214,7 +208,7 @@ export interface AssistConfirmInviteResult {
 /** 管理员端远程协助最小平台契约（员工确认仅走 Windows 原生弹窗，不暴露给 WebView）。 */
 export interface PlatformAssist {
   getStatus(): Promise<DesktopAssistStatus>
-  confirmInvite(params: AssistConfirmInviteParams | import('../api/assist').AssistInvitation): Promise<AssistConfirmInviteResult>
+  confirmInvite(invitation: import('../api/assist').AssistInvitation): Promise<AssistConfirmInviteResult>
   endSession(sessionId: string, reason?: string): Promise<void>
   onStateChanged(handler: (status: DesktopAssistStatus) => void): () => void
 }

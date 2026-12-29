@@ -4,7 +4,6 @@ import { webPlatform } from './web'
 
 export type {
   AssistActiveSessionSummary,
-  AssistConfirmInviteParams,
   AssistConfirmInviteResult,
   DesktopAppInfo,
   DesktopAssistStatus,

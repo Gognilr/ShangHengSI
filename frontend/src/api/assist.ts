@@ -89,8 +89,6 @@ export interface AssistSession {
   requested_scope: AssistScope | null
   granted_scope: AssistScope | null
   historical_deadline: string | null
-  /** 旧面板只会读到 undefined，二期接口不下发此值。 */
-  max_expires_at?: never
   ended_at: string | null
   already_ended: boolean
 }
@@ -198,14 +196,6 @@ export async function sendAssistInvitation(
 export const assistApi = {
   listDevices: (params?: { username?: string; ip?: string }) =>
     http.get<{ items: AssistDevice[] }>('/assist/devices', params),
-
-  createSession: (payload: {
-    target_device_session_id: string
-    requested_mode: AssistMode
-    reason_category: AssistReasonCategory
-    reason_note?: string | null
-    confirm_token: string
-  }) => http.post<AssistSession>('/assist/sessions', payload),
 
   getSession: (sessionId: string) => http.get<AssistSession>(`/assist/sessions/${sessionId}`),
 
