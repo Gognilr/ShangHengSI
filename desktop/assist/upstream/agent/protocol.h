@@ -47,6 +47,8 @@ struct RuntimeConfig {
 };
 
 struct StartSessionCmd {
+  std::string viewer_name, viewer_device;
+  uint32_t display_width = 0, display_height = 0;
   std::string session_id;
   std::string role;          // "admin" | "target"
   std::string granted_mode;  // "view_only" | "control"

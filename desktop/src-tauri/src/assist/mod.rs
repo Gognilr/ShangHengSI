@@ -966,8 +966,10 @@ pub(crate) fn build_start_session_command(
     status_bar_visible_confirmed: bool,
     runtime_cfg: &AgentRuntimeConfig,
     config_path: &Path,
+    viewer: Option<component::ViewerInfo>,
 ) -> AgentCommand {
     AgentCommand::StartSession {
+        viewer: viewer.filter(|_| role == "admin"),
         session_id: session_id.to_string(),
         role: role.to_string(),
         granted_mode: granted_mode.to_string(),
@@ -1367,6 +1369,12 @@ fn start_session_worker(
                         visible,
                         &runtime_cfg,
                         &cfg_path,
+                        (brief.role == "admin").then(|| component::ViewerInfo {
+                            name: brief.peer_display_name.clone(),
+                            device: brief.peer_device_name.clone(),
+                            width: scope.displays[0].width,
+                            height: scope.displays[0].height,
+                        }),
                     );
                     let proc = Arc::new(proc);
                     {
@@ -1919,6 +1927,7 @@ mod tests {
             true,
             &runtime_cfg,
             &cfg_path,
+            None,
         );
 
         let serialized = serde_json::to_value(&cmd).expect("序列化 start_session 失败");
@@ -1945,6 +1954,32 @@ mod tests {
         assert_eq!(serialized["status_bar_visible_confirmed"], true);
         assert_eq!(serialized["authorization_verified"], true);
         assert_eq!(serialized["topology_version"], "b".repeat(64));
+        assert!(serialized.get("viewer").is_none());
+        let admin = build_start_session_command(
+            "00000000-0000-0000-0000-000000000010",
+            "admin",
+            "view_only",
+            "Display0",
+            &"b".repeat(64),
+            "10.0.0.8".into(),
+            "10.0.0.12".into(),
+            1_798_531_220,
+            false,
+            &runtime_cfg,
+            &cfg_path,
+            Some(component::ViewerInfo {
+                name: "林夏".into(),
+                device: "FIN-LAPTOP".into(),
+                width: 1920,
+                height: 1080,
+            }),
+        );
+        let admin = serde_json::to_value(admin).unwrap();
+        assert_eq!(admin["viewer"]["name"], "林夏");
+        assert_eq!(admin["viewer"]["device"], "FIN-LAPTOP");
+        assert_eq!(admin["viewer"]["width"], 1920);
+        assert_eq!(admin["viewer"]["height"], 1080);
+        assert_eq!(admin["granted_mode"], "view_only");
         assert_eq!(
             remaining("2026-12-29T08:00:17Z", "2026-12-29T08:01:00Z", 60),
             43
@@ -2044,6 +2079,7 @@ exit 0
             true,
             &runtime_cfg,
             &cfg_path,
+            None,
         );
         proc.send(&start_cmd).expect("发送 start_session 失败");
 
@@ -2140,6 +2176,7 @@ exit 13
             true,
             &runtime_cfg,
             &cfg_path,
+            None,
         );
         proc.send(&start_cmd).expect("发送 start_session 失败");
 

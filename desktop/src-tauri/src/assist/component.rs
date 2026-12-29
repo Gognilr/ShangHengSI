@@ -302,9 +302,19 @@ pub struct OnceOffer {
 
 /// 桌面壳经 `stdin` 发往受管组件的控制指令（严格对齐 `desktop/assist/protocol.json`）。
 #[derive(Serialize)]
+pub struct ViewerInfo {
+    pub name: String,
+    pub device: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentCommand {
     StartSession {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        viewer: Option<ViewerInfo>,
         session_id: String,
         role: String,
         granted_mode: String,

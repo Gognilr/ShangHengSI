@@ -50,7 +50,9 @@
         "protocol", "topology_version", "extras",
         "authorization_verified", "status_bar_visible_confirmed"
       ],
+      "optional_fields": ["viewer"],
       "field_constraints": {
+        "viewer": "仅管理员内部窗口展示，来自已核准的对端姓名、设备及屏幕物理尺寸（name、device、width、height）。不参与授权，不记录日志",
         "role": ["admin", "target"],
         "granted_mode": ["view_only"],
         "protocol": 2,

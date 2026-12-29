@@ -498,6 +498,19 @@ bool ParseStartSession(const nlohmann::json& j, const std::string& config_path,
     err = "当前版本仅开放查看";
     return false;
   }
+  if (out.role == "admin" && j.contains("viewer")) {
+    const auto& v = j["viewer"];
+    if (!v.is_object() || !v.contains("name") || !v.at("name").is_string() ||
+        !v.contains("device") || !v.at("device").is_string() ||
+        !v.contains("width") || !v.at("width").is_number_unsigned() ||
+        !v.contains("height") || !v.at("height").is_number_unsigned() ||
+        v.at("width") < 2 || v.at("width") > 65535 ||
+        v.at("height") < 2 || v.at("height") > 65535) return false;
+    out.viewer_name = v.at("name").get<std::string>();
+    out.viewer_device = v.at("device").get<std::string>();
+    out.display_width = v.at("width").get<uint32_t>();
+    out.display_height = v.at("height").get<uint32_t>();
+  }
   out.allowed_cidrs.clear();
   for (const auto& item : j["allowed_cidrs"]) {
     if (!item.is_string()) {
