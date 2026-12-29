@@ -1,5 +1,7 @@
 #pragma once
 
+#include "clipboard_bridge.h"
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -30,6 +32,12 @@ class ViewerWindow {
  public:
   using InputCallback = std::function<void(const nlohmann::json&)>;
   using CloseCallback = std::function<void()>;
+  void BindClipboard(ClipboardBridge& clipboard) {
+    paste_progress_ = [&clipboard] { return clipboard.Progress(); };
+    cancel_paste_ = [&clipboard] { clipboard.Cancel(); };
+    invalidate_paste_ = [&clipboard] { clipboard.LoseFocus(); };
+    focus_paste_ = [&clipboard] { clipboard.Focus(); };
+  }
 
   ~ViewerWindow();
   void Start(ViewerInfo info, bool allow_control, InputCallback input, CloseCallback close);
@@ -42,6 +50,9 @@ class ViewerWindow {
  private:
   friend struct ViewerUI;
   friend struct ViewerTest;
+  friend struct PasteTest;
+  std::function<PasteProgress()> paste_progress_;
+  CloseCallback cancel_paste_, invalidate_paste_, focus_paste_;
   std::atomic<bool> presented_{false}, running_{false}, allow_control_{false};
   std::atomic<void*> hwnd_{nullptr};
   std::thread ui_thread_;

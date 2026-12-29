@@ -24,6 +24,10 @@ void ViewerUI::Act(int id) {
     return;
   }
   switch (id) {
+    case CancelPaste:
+      if (source.cancel_paste_) source.cancel_paste_();
+      Refresh();
+      return;
     case Fullscreen:
       ToggleFullscreen();
       return;
@@ -67,6 +71,8 @@ void ViewerUI::Act(int id) {
     case Pause:
       if (Control()) {
         pause = !pause;
+        if (pause && source.invalidate_paste_) source.invalidate_paste_();
+        if (!pause && Focused() && source.focus_paste_) source.focus_paste_();
         UpdateTitle();
         ResetMenu();
       }

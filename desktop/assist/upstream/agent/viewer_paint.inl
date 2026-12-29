@@ -146,6 +146,27 @@ void ViewerUI::Paint(HDC target, bool screen) {
     p.Icon({fit.x + D(49), fit.y, D(22), fit.h}, 0xe9a6, White, 12);
     p.HitArea(fit, Fit, L"自适应窗口");
   }
+  if (Control() && !pause && source.paste_progress_) {
+    auto transfer = source.paste_progress_();
+    if (transfer.active) {
+      const int w = std::min(D(305), cw - D(36));
+      Box card{cw - w - D(18), ch - D(view.Overflow() ? 186 : 78), w, D(64)};
+      p.Fill(card, White, 11, Line);
+      p.HitArea(card, Disabled);
+      p.Text({card.x + D(14), card.y + D(10), w - D(74), D(29)},
+             L"正在粘贴　" + Utf8ToWide(transfer.label), 12);
+      Box cancel{card.right() - D(54), card.y + D(8), D(46), D(33)};
+      if (p.Hover(CancelPaste)) p.Fill(cancel, Pale, 6);
+      p.Text(cancel, L"取消", 13, Brand, DT_CENTER, true);
+      p.HitArea(cancel, CancelPaste);
+      Box track{card.x + D(14), card.y + D(46), w - D(28), D(4)};
+      p.Fill(track, Line, 2);
+      if (transfer.total) {
+        track.w = int(track.w * std::min(1., double(transfer.done) / transfer.total));
+        p.Fill(track, Brand, 2);
+      }
+    }
+  }
   Chrome(dc);
   if (menu) Menu(dc);
   if (!full && !IsZoomed(hwnd)) {

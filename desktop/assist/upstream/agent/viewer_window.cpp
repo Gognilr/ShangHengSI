@@ -108,6 +108,7 @@ enum Action {
   SendDesktop,
   SendStart,
   SendEsc,
+  CancelPaste,
   Disabled
 };
 struct Hit {
@@ -171,6 +172,7 @@ struct ViewerUI {
   bool full = false, was_max = false, was_folded = false, folded = false, peek = false;
   bool pause = false, show_stats = false, invert = false, side_keys = true, system_keys = true;
   bool dragging = false, minimized_key = false;
+  bool pasting = false;
   Box normal, bar, float_bar, panel, nav;
   double pan_x = .5, pan_y = .5, grip_position = .5;
   Viewport view;
@@ -324,6 +326,11 @@ void ViewerUI::ToggleFullscreen() {
 
 void ViewerUI::Tick(uint64_t now) {
   if (IsIconic(hwnd)) return;
+  if (source.paste_progress_ && Control()) {
+    bool active = source.paste_progress_().active;
+    if (active || pasting) Refresh();
+    pasting = active;
+  }
   if (enter && now >= enter + 360 && folded && !peek) {
     peek = true;
     enter = 0;
@@ -407,6 +414,7 @@ LRESULT ViewerUI::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       ReleaseInputs();
       mapped = false;
       if (wp == SIZE_MINIMIZED) {
+        if (source.invalidate_paste_) source.invalidate_paste_();
         ResetMenu();
         peek = false;
         auto c = bindings[1];
@@ -501,8 +509,12 @@ LRESULT ViewerUI::Handle(UINT msg, WPARAM wp, LPARAM lp) {
           lp & (1 << 30));
       return 0;
     }
+    case WM_SETFOCUS:
+      if (Control() && !pause && Focused() && source.focus_paste_) source.focus_paste_();
+      break;
     case WM_KILLFOCUS:
     case WM_CANCELMODE:
+      if (source.invalidate_paste_) source.invalidate_paste_();
       ResetMenu();
       peek = false;
       enter = leave = 0;

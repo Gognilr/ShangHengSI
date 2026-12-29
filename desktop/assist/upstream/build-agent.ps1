@@ -71,7 +71,9 @@ try {
     Set-Location -LiteralPath $build
     $sources = Get-ChildItem -LiteralPath "$PSScriptRoot\agent" -Filter '*.cpp' -File | Sort-Object Name
     $objects = foreach ($source in $sources) { Join-Path $build "$($source.BaseName).obj" }
-    cl.exe /nologo /c /std:c++17 /O2 /MT /EHsc /utf-8 /W3 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DASIO_STANDALONE "/I$tree\src\api" "/I$json" "/I$openssl" $sources.FullName
+    & "$PSScriptRoot\clipboard-build.ps1" -Desk $desk -Json $json
+    $objects += 'file_transfer.obj','clipboard_bridge.obj','clipboard_file_transfer.obj','clipboard_file_promise.obj'
+    cl.exe /nologo /c /std:c++17 /O2 /MT /EHsc /utf-8 /W3 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DASIO_STANDALONE "/I$tree\src\api" "/I$json" "/I$openssl" "/I$desk\libs\wire\include" $sources.FullName
     $system = 'kernel32 user32 gdi32 ws2_32 mswsock iphlpapi crypt32 advapi32 shell32 shlwapi dnsapi secur32 bcrypt ole32 oleaut32 uuid winmm d3d11 dxgi dxguid cfgmgr32 mfplat mf mfuuid wmcodecdspuuid strmiids version winhttp ntdll netapi32 userenv psapi'
     $systemLibs = $system.Split(' ') | ForEach-Object { "$_.lib" }
     $exe = Join-Path $build 'shangheng-assist-agent.exe'
