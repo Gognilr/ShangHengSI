@@ -8,6 +8,7 @@ import shutil
 from fastapi.testclient import TestClient
 
 from toolbox.api.app import API_PREFIX, JOB_TOKEN_HEADER
+from toolbox.api.limits import ToolboxLimits
 from toolbox.api.tests.test_tb2_01_r1 import _build_multi_zone_env
 from toolbox.api.tests.test_toolbox_api import _make_minimal_pdf, _make_png
 
@@ -85,6 +86,21 @@ def test_lost_receipt_requires_worker_to_confirm_idle(tmp_path):
         assert client.get(path, headers=headers).json()["cleanup_confirmed"]
         assert not app.state.cleanup_manager.has_any_job_artifacts(jid)
         assert not app.state.cleanup_manager.has_any_job_artifacts(probe)
+
+
+def test_temp_budget_includes_manifest_and_can_reapply(tmp_path):
+    pdf = _make_minimal_pdf(2)
+    limits = ToolboxLimits(spool_run_bytes=len(pdf) + 10)
+    _, _, _, _, _, app = _build_multi_zone_env(tmp_path, limits=limits)
+    with TestClient(app) as client:
+        spec = dict(operation="compress", file_count=1, total_bytes_estimate=len(pdf))
+        job = client.post(f"{API_PREFIX}/jobs", json=spec).json()
+        jid = job["job_id"]
+        r = client.post(f"{API_PREFIX}/jobs/{jid}/input", headers={JOB_TOKEN_HEADER: job["job_token"]},
+                        files=[("files", ("01.pdf", pdf, "application/pdf"))])
+        assert r.status_code == 503 and r.json()["error"]["code"] == "spool_full"
+        assert not app.state.cleanup_manager.has_any_job_artifacts(jid)
+        assert client.post(f"{API_PREFIX}/jobs", json=spec).json()["status"] == "upload_ready"
 
 
 def test_stream_send_error_closes_before_cleanup_and_retries(tmp_path, monkeypatch):

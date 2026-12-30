@@ -136,6 +136,7 @@ class JobRecord:
     step_counter: int = 0
     # 固定流水线串行。前一步已核实完成才清除此引用并派发下一步。
     dispatch: tuple[EngineExecutor, str, int] | None = None
+    step_max_output: int = 0
     stop_probe: str | None = None
 
     stage: str = "waiting"
@@ -416,6 +417,17 @@ class JobManager:
                   else executor.poll(jid))
         if result is not None:
             job.dispatch = None
+            if self._remaining_process_seconds(job) <= 0:
+                self._terminate_job(job, "expired", "process_timeout", "处理超时，已停止。")
+                return None
+            if result.ok:
+                if result.output_path is None or not result.output_path.is_file():
+                    return ExecutionResult(ok=False, error_code="corrupted_output", error_message="处理结果缺失。")
+                size = result.output_path.stat().st_size
+                if size != result.output_bytes or size > job.step_max_output:
+                    return ExecutionResult(ok=False, error_code="output_size_exceeded", error_message="结果大小异常或超限。")
+                if size > self._remaining_run_bytes(job):
+                    return ExecutionResult(ok=False, error_code="spool_full", error_message="结果校验临时空间不足，请分批重试。")
         return result
 
     def _stop_step(self, job: JobRecord) -> bool:
@@ -570,16 +582,20 @@ class JobManager:
             job.cleanup_confirmed = False
         return self._try_complete_cancelling(job)
 
-    def _remaining_process_seconds(self, job: JobRecord) -> int:
+    def _remaining_process_seconds(self, job: JobRecord) -> float:
         deadline = job.process_deadline_mono or job.max_deadline_mono
-        return max(0, int(deadline - self._mono()))
+        return max(0.0, deadline - self._mono())
 
-    def _remaining_run_bytes(self) -> int:
+    def _remaining_run_bytes(self, job: JobRecord | None = None) -> int:
         total_used, _ready_used, run_used = self.cleanup.disk_usage_breakdown(self._ready_job_ids)
         max_usable_total = max(0, self.limits.spool_total_bytes - self.limits.spool_cleanup_reserve_bytes)
         rem_run = self.limits.spool_run_bytes - run_used
         rem_total = max_usable_total - total_used
-        return max(0, min(rem_run, rem_total))
+        # 混排在 API 内存里保留的原件、已转 PDF 也属于在途材料。落入引擎区的是另一份。
+        held = 0
+        if job and job.pipeline:
+            held = sum(len(item.raw_bytes or b"") + len(item.pdf_bytes or b"") for item in job.pipeline.items)
+        return max(0, min(rem_run, rem_total) - held)
 
     def _submit_to_executor(
         self,
@@ -597,11 +613,14 @@ class JobManager:
             raise ToolboxError(408, "process_timeout", "任务累计处理时间已耗尽，已终止并清理。")
 
         step_in_bytes = sum(len(b) for _, b in files)
-        rem_run_bytes = self._remaining_run_bytes()
-        if step_in_bytes > rem_run_bytes:
+        rem_run_bytes = self._remaining_run_bytes(job)
+        if isinstance(executor, SpoolEngineClient):
+            # 实际挂载区可能远小于全局余量，给取消信号和回执留出空间。
+            rem_run_bytes = min(rem_run_bytes, shutil.disk_usage(executor.zone_dir).free - 64 * 1024)
+        step_max_out = min(self.limits.max_output_bytes, rem_run_bytes - step_in_bytes)
+        if step_max_out <= 0:
             raise ToolboxError(503, "spool_full", "临时处理空间预算不足，已停止当前步骤并清理。")
 
-        step_max_out = min(self.limits.max_output_bytes, max(1, rem_run_bytes - step_in_bytes))
         job.step_counter += 1
 
         sig = inspect.signature(executor.submit)
@@ -609,21 +628,31 @@ class JobManager:
         if "step" in sig.parameters:
             kwargs["step"] = job.step_counter
         if "remaining_seconds" in sig.parameters:
-            kwargs["remaining_seconds"] = rem_sec
+            kwargs["remaining_seconds"] = self._remaining_process_seconds(job)
+        if "deadline_monotonic" in sig.parameters:
+            kwargs["deadline_monotonic"] = job.process_deadline_mono
         if "max_output_bytes" in sig.parameters:
             kwargs["max_output_bytes"] = step_max_out
         if "max_temp_bytes" in sig.parameters:
             kwargs["max_temp_bytes"] = rem_run_bytes
 
-        executor.submit(
-            job_id=dispatch_job_id,
-            operation=operation,
-            params=params,
-            files=files,
-            secrets_payload=secrets_payload,
-            **kwargs,
-        )
+        try:
+            executor.submit(
+                job_id=dispatch_job_id,
+                operation=operation,
+                params=params,
+                files=files,
+                secrets_payload=secrets_payload,
+                **kwargs,
+            )
+        except TimeoutError:
+            raise ToolboxError(408, "process_timeout", "任务处理时间已耗尽，请分批重试。")
+        except BufferError:
+            raise ToolboxError(503, "spool_full", "临时处理空间预算不足，请分批重试。")
+        except OSError:
+            raise ToolboxError(503, "submit_failed", "派发处理任务失败，请重试。")
         job.dispatch = (executor, dispatch_job_id, job.step_counter)
+        job.step_max_output = step_max_out
 
     def create_job(
         self,
@@ -1820,6 +1849,7 @@ class JobManager:
         res: ExecutionResult,
         spec: OperationSpec,
         expected_item_count: int | None = None,
+        job: JobRecord | None = None,
     ) -> tuple[int | None, int | None]:
         """校核输出结构与 MIME 匹配关系，并补全真实页数或 ZIP 文件件数。"""
         allowed_mimes = OUTPUT_MIME_BY_KIND.get(spec.output_kind, ())
@@ -1850,6 +1880,13 @@ class JobManager:
             elif base_mime == "application/zip":
                 try:
                     with zipfile.ZipFile(res.output_path, "r") as zf:
+                        if job is not None and spec.code == "extract_images":
+                            # 逐件重开，先核总展开量，禁止先解包再判剩余额度。
+                            expanded = sum(info.file_size for info in zf.infolist())
+                            if expanded > job.step_max_output:
+                                raise ToolboxError(413, "output_size_exceeded", "提取图片总大小超过限制。")
+                            if expanded > self._remaining_run_bytes(job):
+                                raise ToolboxError(503, "spool_full", "提取图片校验空间不足。")
                         names = [n for n in zf.namelist() if not n.endswith("/")]
                         item_count = len(names)
                         if spec.code == "extract_images":
@@ -1862,6 +1899,8 @@ class JobManager:
                             total_uncompressed = 0
                             total_pixels = 0
                             for member in names:
+                                if job is not None and self._remaining_process_seconds(job) <= 0:
+                                    raise ToolboxError(408, "process_timeout", "处理超时，已停止。")
                                 member_bytes = zf.read(member)
                                 total_uncompressed += len(member_bytes)
                                 if total_uncompressed > self.limits.max_output_bytes:
@@ -1985,6 +2024,9 @@ class JobManager:
             pass
 
         size = src_path.stat().st_size
+        # 待取副本占独立槽，源件在回收前仍计在运行区内。
+        if not self._has_ready_slot() or size > shutil.disk_usage(api_root).free:
+            raise ToolboxError(503, "spool_full", "待取区剩余空间不足，请稍后重试。")
         if size > self.limits.spool_ready_slot_bytes:
             raise ToolboxError(
                 413,
@@ -1996,7 +2038,13 @@ class JobManager:
         self.cleanup._safe_remove(tmp_dir)
         tmp_dir.mkdir(parents=True, exist_ok=True)
         dest_file = tmp_dir / src_path.name
-        shutil.copy2(src_path, dest_file)
+        with src_path.open("rb") as src, dest_file.open("xb") as dest:
+            while chunk := src.read(256 * 1024):
+                if self._remaining_process_seconds(job) <= 0:
+                    raise ToolboxError(408, "process_timeout", "结果交接超时，请重试。")
+                dest.write(chunk)
+        if self._remaining_process_seconds(job) <= 0:
+            raise ToolboxError(408, "process_timeout", "结果交接超时，请重试。")
         self.cleanup._safe_remove(final_dir)
         tmp_dir.rename(final_dir)
         return final_dir / src_path.name
@@ -2030,6 +2078,7 @@ class JobManager:
             page_count, item_count = self._inspect_result_metadata(
                 res,
                 spec,
+                job=job,
                 expected_item_count=(job.input_file_count if spec.code == "office_batch" and job.input_file_count > 0 else None),
             )
             final_output_path = (
@@ -2037,10 +2086,13 @@ class JobManager:
                 if res.output_path is not None and res.output_path.is_file()
                 else res.output_path
             )
+        except OSError:
+            self._terminate_job(job, "failed", "spool_full", "待取区写入失败，请稍后重试。")
+            return
         except ToolboxError as exc:
             self._terminate_job(
                 job,
-                "failed",
+                "expired" if exc.code == "process_timeout" else "failed",
                 exc.code,
                 exc.message,
                 file_index=exc.file_index,
@@ -2056,6 +2108,9 @@ class JobManager:
                 return
 
         now = self._mono()
+        if job.process_deadline_mono is not None and now >= job.process_deadline_mono:
+            self._terminate_job(job, "expired", "process_timeout", "处理超时，请分批重试。")
+            return
         job.status = "ready"
         job.stage = "ready"
         job.output_path = final_output_path

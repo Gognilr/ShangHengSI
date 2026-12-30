@@ -237,10 +237,18 @@ class SpoolEngineClient:
         secrets_payload: dict[str, str] | None,
         *,
         step: int = 1,
-        remaining_seconds: int = 180,
+        remaining_seconds: float = 180,
+        deadline_monotonic: float | None = None,
         max_output_bytes: int = 100 * 1024 * 1024,
         max_temp_bytes: int | None = None,
     ) -> None:
+        started = time.monotonic()
+        deadline = min(started + remaining_seconds, deadline_monotonic or started + remaining_seconds)
+        if deadline <= started:
+            raise TimeoutError
+        file_bytes = sum(len(b) for _, b in files)
+        if max_output_bytes <= 0 or (max_temp_bytes is not None and file_bytes >= max_temp_bytes):
+            raise BufferError
         tmp_dir = self.zone_dir / "in" / f"{job_id}.tmp"
         final_dir = self.zone_dir / "in" / job_id
         if tmp_dir.exists():
@@ -253,6 +261,8 @@ class SpoolEngineClient:
 
         manifest_files: list[dict[str, Any]] = []
         for idx, (ext, content) in enumerate(files):
+            if time.monotonic() >= deadline:
+                raise TimeoutError
             safe_ext = "".join(ch for ch in ext.lower() if ch.isalnum() or ch == ".")
             if not safe_ext.startswith("."):
                 safe_ext = f".{safe_ext}" if safe_ext else ".bin"
@@ -267,16 +277,17 @@ class SpoolEngineClient:
                 }
             )
 
+        budget_obj: dict[str, Any] = {
+            "remaining_seconds": deadline - time.monotonic(),
+            "deadline_monotonic": deadline,
+            "max_output_bytes": max_output_bytes,
+        }
+        if max_temp_bytes is not None:
+            budget_obj["max_temp_bytes"] = max_temp_bytes
+
         secret_nonce: str | None = None
         if secrets_payload and self.secret_broker is not None:
             secret_nonce = self.secret_broker.put(job_id, secrets_payload)
-
-        budget_obj: dict[str, Any] = {
-            "remaining_seconds": max(1, int(remaining_seconds)),
-            "max_output_bytes": max(1, int(max_output_bytes)),
-        }
-        if max_temp_bytes is not None:
-            budget_obj["max_temp_bytes"] = max(1, int(max_temp_bytes))
 
         manifest = {
             "schema_version": MANIFEST_SCHEMA_VERSION,
@@ -290,9 +301,24 @@ class SpoolEngineClient:
             "has_secret": bool(secret_nonce),
             "secret_nonce": secret_nonce,
         }
-        (tmp_dir / "job.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
-        # 原子改名交接，处理容器只消费不带 .tmp 后缀的目录
-        tmp_dir.rename(final_dir)
+        try:
+            payload = json.dumps(manifest, ensure_ascii=False).encode()
+            if max_temp_bytes is not None:
+                remaining = max_temp_bytes - file_bytes - len(payload)
+                if remaining <= 0:
+                    raise BufferError
+                if remaining < max_output_bytes:
+                    budget_obj["max_output_bytes"] = remaining
+                    payload = json.dumps(manifest, ensure_ascii=False).encode()
+            (tmp_dir / "job.json").write_bytes(payload)
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            # 原子改名交接，处理容器只消费不带 .tmp 后缀的目录
+            tmp_dir.rename(final_dir)
+        except Exception:
+            if secret_nonce and self.secret_broker is not None:
+                self.secret_broker.revoke(job_id)
+            raise
 
     def _receipt(self, job_id: str, step: int) -> dict[str, Any] | None:
         # v2 的旧 Office/OCR 不回写 step。每步独立随机 ID，必须从本次派发区和
