@@ -2542,10 +2542,11 @@ class OutboundBuild:
     line_sources: dict[str, tuple[outbound.SourceSpan, ...]] | None = None
 
 
-def _outbound_parties(db: Session, task: Task, *, body: str | None = None,
+def _outbound_parties(db: Session, task: Task, body_rows: Sequence[DocNode] | None, *,
                       stance: str | None = None) -> list[outbound.PartyInfo]:
+    # 普通审核从预览到送审都按所选正文筛选主体，补充说明独有的代号不进主体说明。
+    body = "\n".join(r.redacted_text or "" for r in body_rows) if body_rows is not None else None
     parties = db.scalars(select(Party).where(Party.task_id == task.id))
-    # 仅选定部分文件时，不披露只出现在其他材料中的主体。
     return [outbound.PartyInfo(p.code, p.role_label, p.country, p.org_type, p.is_our_party, stance=stance or task.stance)
             for p in parties if body is None or (p.code and p.code in body)]
 
@@ -2554,7 +2555,7 @@ def party_spot_source(db: Session, task: Task) -> str:
     """确认页生成的主体说明没有正文节点。只接受可完整对齐的单行，日期说明不在授权内。"""
     if task.kind != "review":
         return ""
-    line = outbound.party_description(_outbound_parties(db, task))
+    line = outbound.party_description(_outbound_parties(db, task, _body_rows(db, task.id)))
     return line if "\n" not in line and "\r" not in line else ""
 
 
@@ -2581,7 +2582,7 @@ def build_outbound(db: Session, task: Task, mode: str | None = None, *, file_ids
     texts = _node_texts(rows)
     nodes = [NodeIn(r.loc, texts[r.loc], r.clause_no) for r in rows]
     redacted = {r.loc: r.redacted_text or "" for r in rows}
-    body = "\n".join(redacted.values()) if file_ids is not None else None
+    party_rows = rows if task.kind == "review" or file_ids is not None else None
     docx = tables.docx_contexts(nodes, _docx_grids(db, task))
     quote_tables = quotes.find_quote_tables(nodes, redacted, docx=docx)
     seqs = None if file_ids is None else {f.seq for f in db.scalars(select(TaskFile).where(
@@ -2589,7 +2590,7 @@ def build_outbound(db: Session, task: Task, mode: str | None = None, *, file_ids
     check_nodes, check_files = load_inputs(db, task.id, file_ids=None if file_ids is None else chosen)
     line_sources = {}
     text = outbound.build(
-        _outbound_parties(db, task, body=body, stance=stance),
+        _outbound_parties(db, task, party_rows, stance=stance),
         [(n.loc, n.clause_no, redacted.get(n.loc, "")) for n in nodes],
         quote_tables,
         table_notes=table_notes(check_nodes, check_files),
