@@ -14,17 +14,21 @@ import http.client
 import json
 import os
 import re
+import resource
+import select
 import shutil
 import signal
 import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from urllib.parse import urlparse
 
 MM_TO_PT = 72.0 / 25.4
@@ -133,7 +137,7 @@ def fetch_job_secrets(socket_path: Path, job_id: str, nonce: str) -> dict[str, s
 def _encode_multipart(
     fields: list[tuple[str, str]],
     files: list[tuple[str, str, str, bytes]],
-) -> tuple[str, bytes]:
+) -> tuple[str, list[bytes]]:
     """构造标准 multipart/form-data 请求体（仅用标准库）。"""
     boundary = f"----ToolboxBoundary{uuid.uuid4().hex}"
     chunks: list[bytes] = []
@@ -151,7 +155,8 @@ def _encode_multipart(
         chunks.append(data)
         chunks.append(b"\r\n")
     chunks.append(f"--{boundary}--\r\n".encode("ascii"))
-    return f"multipart/form-data; boundary={boundary}", b"".join(chunks)
+    # HTTPConnection 接受可迭代的字节块，不再额外拼出一份完整上传副本。
+    return f"multipart/form-data; boundary={boundary}", chunks
 
 
 def _guess_mime(filename: str) -> str:
@@ -270,6 +275,8 @@ def build_stirling_request(
                 raise ValueError("invalid_params")
             img_path = input_files[1]
             files_part.append(("watermarkImage", img_path.name, _guess_mime(img_path.name), img_path.read_bytes()))
+            # 0.46.2 的 addImageWatermark 也用 fontSize 作图高（点），按源图比例计算宽度。
+            fields.append(("fontSize", str(max(8, min(120, int(params.get("font_size", 28)))))))
             fields.append(("convertPDFToImage", "false"))
 
     elif operation == "add_password":
@@ -470,15 +477,21 @@ def _write_result_atomic(
     meta: dict[str, Any],
     output_src: Path | None = None,
     output_filename: str | None = None,
+    usage: _Budget | None = None,
 ) -> None:
-    payload = {"schema_version": MANIFEST_SCHEMA_VERSION, **meta}
+    payload = {"schema_version": MANIFEST_SCHEMA_VERSION, "job_id": job_id, **meta}
+    encoded = json.dumps(payload, ensure_ascii=False).encode()
+    if usage is not None:
+        usage.space(len(encoded))
     tmp_ready = spool_dir / "ready" / f"{job_id}.tmp"
     final_ready = spool_dir / "ready" / job_id
     _safe_remove(tmp_ready)
     tmp_ready.mkdir(parents=True, exist_ok=True)
     if output_src is not None and output_filename is not None:
-        shutil.move(str(output_src), str(tmp_ready / output_filename))
-    (tmp_ready / "result.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        output_src.rename(tmp_ready / output_filename)
+    (tmp_ready / "result.json").write_bytes(encoded)
+    if usage is not None:
+        usage.remaining()
     _safe_remove(final_ready)
     tmp_ready.rename(final_ready)
 
@@ -499,6 +512,105 @@ def _write_cancel_ack(spool_dir: Path, job_id: str) -> None:
 
 def _qpdf_available() -> bool:
     return shutil.which("qpdf") is not None
+
+
+class _Budget:
+    """同机各容器共用单调时钟。临时额度包含本步输入，已删除的副本才可复用。"""
+
+    def __init__(self, work: Path, deadline: float, max_temp: int, max_output: int) -> None:
+        self.work = work
+        self.deadline = deadline
+        self.max_temp = max_temp
+        self.max_output = max_output
+        self.cancel = work.parent.parent / "in" / f"{work.name}.cancel"
+        self.peak = 0
+        self.render = 0
+        self.jvm = os.environ.get("TOOLBOX_JVM_TMP")
+
+    def remaining(self) -> float:
+        if self.cancel.is_file():
+            raise InterruptedError
+        seconds = self.deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError
+        return seconds
+
+    def space(self, extra: int = 0) -> int:
+        self.remaining()
+        used = extra + self.render
+        for base in (self.work, self.jvm):
+            if not base:
+                continue
+            for root, _, files in os.walk(base):
+                for name in files:
+                    try:
+                        used += os.lstat(os.path.join(root, name)).st_size
+                    except FileNotFoundError:
+                        continue  # JVM 已回收的临时文件
+        if used > self.max_temp:
+            raise BufferError("spool_full")
+        self.peak = max(self.peak, used)
+        return self.max_temp - used
+
+    @contextmanager
+    def watch(self) -> Iterator[None]:
+        """阻塞的回环读写和 qpdf 也不能因多次短读而延长截止点。"""
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+
+        def check(_sig: int, _frame: Any) -> None:
+            try:
+                self.space()
+            except (TimeoutError, InterruptedError, BufferError):
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                raise
+
+        previous = signal.signal(signal.SIGALRM, check)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, min(0.1, self.remaining()), 0.1)
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
+    def qpdf(self, args: list[str], target: Path, *, output: bool = False, probe: bool = False) -> None:
+        free = self.space()
+        limit = min(free, self.max_output) if output else free
+        if limit <= 0:
+            raise BufferError("spool_full")
+
+        def limit_file() -> None:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+        # qpdf 直接写目标文件，JSON 探查也走受限文件，不能先收无限 stdout。
+        with self.watch(), (target if probe else Path(os.devnull)).open("wb") as stdout:
+            result = subprocess.run(
+                ["qpdf", *args], stdout=stdout, stderr=subprocess.DEVNULL, timeout=self.remaining(),
+                preexec_fn=limit_file, check=False,
+            )
+        self.space()
+        if result.returncode not in (0, 3) or not target.is_file():
+            if result.returncode == -signal.SIGXFSZ or (target.exists() and target.stat().st_size >= limit):
+                raise BufferError("output_size_exceeded" if limit < free else "spool_full")
+            raise RuntimeError("qpdf_failed")
+
+    def inspect(self, src: Path, unpacked: Path) -> dict[str, Any]:
+        self.qpdf(["--object-streams=disable", str(src), str(unpacked)], unpacked)
+        probe = unpacked.with_suffix(".json")
+        try:
+            self.qpdf(["--json=2", str(unpacked)], probe, probe=True)
+            self.space(probe.stat().st_size)
+            return json.loads(probe.read_bytes())
+        finally:
+            _safe_remove(probe)
+
+    def update(self, unpacked: Path, patch: Path, output: Path, updates: dict[str, Any]) -> None:
+        content = json.dumps({"qpdf": [{"jsonversion": 2}, updates]}).encode()
+        self.space(len(content))
+        patch.write_bytes(content)
+        del content
+        self.qpdf([str(unpacked), f"--update-from-json={patch}", str(output)], output, output=True)
 
 
 def _resolve_qpdf_ref(objs: dict[str, Any], ref: str) -> dict[str, Any]:
@@ -536,7 +648,7 @@ def normalize_pdf_a4_qpdf(
     input_pdf: Path,
     output_pdf: Path,
     orientation: str = "auto",
-    timeout_seconds: int = 60,
+    *, budget: _Budget,
 ) -> None:
     """用 qpdf --json=2 + --update-from-json 逐页无损统一 A4 尺寸（支持 auto/portrait/landscape 及旋转页）。"""
     orient = (orientation or "auto").strip().lower()
@@ -547,24 +659,7 @@ def normalize_pdf_a4_qpdf(
     unpacked_pdf = output_pdf.with_suffix(".qpdf-unpacked.pdf")
     update_json_path = output_pdf.with_suffix(".qpdf-update.json")
     try:
-        prep = subprocess.run(
-            ["qpdf", "--object-streams=disable", str(input_pdf), str(unpacked_pdf)],
-            capture_output=True,
-            timeout=max(5, timeout_seconds),
-            check=False,
-        )
-        if prep.returncode not in (0, 3) or not unpacked_pdf.is_file():
-            raise RuntimeError(f"qpdf_unpack_failed rc={prep.returncode}")
-
-        probe = subprocess.run(
-            ["qpdf", "--json=2", str(unpacked_pdf)],
-            capture_output=True,
-            timeout=max(5, timeout_seconds),
-            check=False,
-        )
-        if probe.returncode not in (0, 3):
-            raise RuntimeError(f"qpdf_inspect_failed rc={probe.returncode}")
-        doc = json.loads(probe.stdout.decode("utf-8"))
+        doc = budget.inspect(input_pdf, unpacked_pdf)
         pages = doc.get("pages") or []
         qpdf_arr = doc.get("qpdf") or []
         if not pages or len(qpdf_arr) < 2 or not isinstance(qpdf_arr[1], dict):
@@ -576,6 +671,7 @@ def normalize_pdf_a4_qpdf(
         next_obj_id = int(qpdf_header.get("maxobjectid") or len(objs))
 
         for page_meta in pages:
+            budget.remaining()
             page_ref = str(page_meta.get("object", ""))
             page_dict = dict(_resolve_qpdf_ref(objs, page_ref))
             if not page_dict:
@@ -656,16 +752,7 @@ def normalize_pdf_a4_qpdf(
             page_dict["/Contents"] = new_contents
             updates[f"obj:{page_ref}"] = {"value": page_dict}
 
-        update_payload = {"qpdf": [{"jsonversion": 2}, updates]}
-        update_json_path.write_text(json.dumps(update_payload), encoding="utf-8")
-        res = subprocess.run(
-            ["qpdf", str(unpacked_pdf), f"--update-from-json={update_json_path}", str(output_pdf)],
-            capture_output=True,
-            timeout=max(5, timeout_seconds),
-            check=False,
-        )
-        if res.returncode not in (0, 3) or not output_pdf.is_file():
-            raise RuntimeError(f"qpdf_update_failed rc={res.returncode}")
+        budget.update(unpacked_pdf, update_json_path, output_pdf, updates)
     finally:
         _safe_remove(update_json_path)
         _safe_remove(unpacked_pdf)
@@ -675,30 +762,13 @@ def crop_pdf_qpdf(
     input_pdf: Path,
     output_pdf: Path,
     params: dict[str, Any],
-    timeout_seconds: int = 60,
+    *, budget: _Budget,
 ) -> None:
     """用 qpdf --json=2 + --update-from-json 按可见四边毫米或归一化框逐页裁剪（支持横竖混排与旋转页）。"""
     unpacked_pdf = output_pdf.with_suffix(".qpdf-unpacked.pdf")
     update_json_path = output_pdf.with_suffix(".qpdf-crop.json")
     try:
-        prep = subprocess.run(
-            ["qpdf", "--object-streams=disable", str(input_pdf), str(unpacked_pdf)],
-            capture_output=True,
-            timeout=max(5, timeout_seconds),
-            check=False,
-        )
-        if prep.returncode not in (0, 3) or not unpacked_pdf.is_file():
-            raise RuntimeError(f"qpdf_unpack_failed rc={prep.returncode}")
-
-        probe = subprocess.run(
-            ["qpdf", "--json=2", str(unpacked_pdf)],
-            capture_output=True,
-            timeout=max(5, timeout_seconds),
-            check=False,
-        )
-        if probe.returncode not in (0, 3):
-            raise RuntimeError(f"qpdf_inspect_failed rc={probe.returncode}")
-        doc = json.loads(probe.stdout.decode("utf-8"))
+        doc = budget.inspect(input_pdf, unpacked_pdf)
         pages = doc.get("pages") or []
         qpdf_arr = doc.get("qpdf") or []
         if not pages or len(qpdf_arr) < 2 or not isinstance(qpdf_arr[1], dict):
@@ -712,6 +782,7 @@ def crop_pdf_qpdf(
 
         updates: dict[str, Any] = {}
         for page_meta in pages:
+            budget.remaining()
             page_ref = str(page_meta.get("object", ""))
             page_dict = dict(_resolve_qpdf_ref(objs, page_ref))
             if not page_dict:
@@ -760,16 +831,7 @@ def crop_pdf_qpdf(
             page_dict["/CropBox"] = [round(nx0, 2), round(ny0, 2), round(nx1, 2), round(ny1, 2)]
             updates[f"obj:{page_ref}"] = {"value": page_dict}
 
-        update_payload = {"qpdf": [{"jsonversion": 2}, updates]}
-        update_json_path.write_text(json.dumps(update_payload), encoding="utf-8")
-        res = subprocess.run(
-            ["qpdf", str(unpacked_pdf), f"--update-from-json={update_json_path}", str(output_pdf)],
-            capture_output=True,
-            timeout=max(5, timeout_seconds),
-            check=False,
-        )
-        if res.returncode not in (0, 3) or not output_pdf.is_file():
-            raise RuntimeError(f"qpdf_crop_failed rc={res.returncode}")
+        budget.update(unpacked_pdf, update_json_path, output_pdf, updates)
     finally:
         _safe_remove(update_json_path)
         _safe_remove(unpacked_pdf)
@@ -793,6 +855,29 @@ def check_stirling_up(base_url: str = STIRLING_BASE_URL) -> bool:
         conn.close()
 
 
+def _stop_pending_stirling(budget: _Budget) -> None:
+    """未收到响应时仅关闭回环连接不能证明 Java 已停止处理。
+
+    与入口脚本协作，只终止本容器的专属 JVM，等进程退出才允许适配器回执。
+    入口脚本随即退出，由原有容器策略重启这对进程。
+    """
+    pid = os.environ.get("TOOLBOX_JVM_PID")
+    if not pid:
+        return
+    _safe_remove(budget.work.parent.parent / ALIVE_FILENAME)
+    try:
+        fd = os.pidfd_open(int(pid))
+    except ProcessLookupError:
+        return
+    try:
+        signal.pidfd_send_signal(fd, signal.SIGKILL)
+        select.select([fd], [], [])
+    finally:
+        os.close(fd)
+    if budget.jvm:
+        _safe_remove(Path(budget.jvm))
+
+
 def _call_stirling_to_file(
     *,
     base_url: str,
@@ -802,7 +887,8 @@ def _call_stirling_to_file(
     dest_path: Path,
     cancel_marker: Path,
     max_output_bytes: int,
-    timeout_seconds: int,
+    timeout_seconds: float,
+    budget: _Budget,
 ) -> tuple[bool, int, str, bytes, str]:
     """向本机回环 Stirling-PDF 发起单次 POST 并流式落盘到 dest_path。
 
@@ -810,27 +896,37 @@ def _call_stirling_to_file(
     """
     content_type, body = _encode_multipart(fields, files_part)
     host, port = _assert_loopback(base_url)
-    conn = http.client.HTTPConnection(host, port, timeout=timeout_seconds)
+    body_size = sum(map(len, body))
+    # 原件、Python 文件块以及接收端的 multipart 副本同时存在。
+    budget.space(body_size + sum(len(data) for _, _, _, data in files_part))
+    conn = http.client.HTTPConnection(host, port, timeout=min(timeout_seconds, budget.remaining()))
+    response_started = False
     try:
         conn.request(
             "POST",
             endpoint,
             body=body,
-            headers={"Content-Type": content_type, "Content-Length": str(len(body))},
+            headers={"Content-Type": content_type, "Content-Length": str(body_size)},
         )
+        body.clear()
+        files_part.clear()
+        if conn.sock is not None:
+            conn.sock.settimeout(budget.remaining())
         resp = conn.getresponse()
+        response_started = True
         if resp.status != 200:
             err_body = resp.read(2048).decode("utf-8", errors="ignore").lower()
             return False, resp.status, "http_error", b"", err_body
 
         total_out = 0
         magic = b""
-        with dest_path.open("wb") as fh:
+        with dest_path.open("wb", buffering=0) as fh:
             while True:
                 if cancel_marker.exists():
                     _safe_remove(dest_path)
                     return False, 0, "cancelled", b"", ""
-                chunk = resp.read(256 * 1024)
+                budget.remaining()
+                chunk = resp.read1(256 * 1024)
                 if not chunk:
                     break
                 if not magic:
@@ -839,8 +935,14 @@ def _call_stirling_to_file(
                 if total_out > max_output_bytes:
                     _safe_remove(dest_path)
                     return False, total_out, "output_size_exceeded", b"", ""
+                budget.space(len(chunk))
                 fh.write(chunk)
+        budget.space()
         return True, total_out, resp.getheader("Content-Type", ""), magic, ""
+    except (TimeoutError, InterruptedError, BufferError):
+        if not response_started:
+            _stop_pending_stirling(budget)
+        raise
     finally:
         conn.close()
 
@@ -893,6 +995,7 @@ def process_job_dir(
 
     secrets_payload: dict[str, str] | None = None
     op = "unknown"
+    usage: _Budget | None = None
     try:
         # 必须先原子领取，避免与 API 的原子撤回交错写出迟到回执。
         if cancel_marker.exists():
@@ -904,7 +1007,29 @@ def process_job_dir(
         files_meta = manifest.get("files") or []
         budget = manifest.get("budget") or {}
         eff_max_out = min(max_output_bytes, int(budget.get("max_output_bytes", max_output_bytes)))
-        eff_timeout = min(timeout_seconds, max(5, int(budget.get("remaining_seconds", timeout_seconds))))
+        deadline = started + min(timeout_seconds, float(budget.get("remaining_seconds", timeout_seconds)))
+        usage = _Budget(
+            work_dir, min(deadline, float(budget.get("deadline_monotonic", deadline))),
+            int(budget.get("max_temp_bytes", 352 * 1024 * 1024)), eff_max_out,
+        )
+        usage.space()
+        if eff_max_out <= 0:
+            raise BufferError("output_size_exceeded")
+
+        def request(operation: str, options: dict[str, Any], paths: list[Path],
+                    passwords: dict[str, str] | None = None):
+            usage.space(sum(p.stat().st_size for p in paths))
+            return build_stirling_request(operation, options, paths, passwords)
+
+        def post(**kwargs: Any):
+            usage.render = int(params.get("_render_bytes", 0))
+            try:
+                with usage.watch():
+                    return _call_stirling_to_file(
+                        **kwargs, timeout_seconds=usage.remaining(), budget=usage,
+                    )
+            finally:
+                usage.render = 0
 
         input_paths: list[Path] = []
         for item in files_meta:
@@ -918,7 +1043,9 @@ def process_job_dir(
 
         if manifest.get("has_secret"):
             nonce = str(manifest.get("secret_nonce") or "")
-            secrets_payload = secret_fetcher(spool_dir / "ipc" / "secret.sock", job_id, nonce)
+            with usage.watch():
+                secrets_payload = secret_fetcher(spool_dir / "ipc" / "secret.sock", job_id, nonce)
+            usage.remaining()
             if not secrets_payload:
                 _write_result_atomic(
                     spool_dir,
@@ -932,11 +1059,11 @@ def process_job_dir(
         if op == "pdf_text":
             page_spec = str(params.get("page_numbers", "all")).strip() or "all"
             if page_spec.lower() != "all":
-                pre_ep, pre_fields, pre_files = build_stirling_request(
+                pre_ep, pre_fields, pre_files = request(
                     "rearrange", {"page_numbers": page_spec}, input_paths
                 )
                 subset_path = work_dir / "subset.pdf"
-                ok_pre, _, pre_tag, _, _ = _call_stirling_to_file(
+                ok_pre, _, pre_tag, _, _ = post(
                     base_url=base_url,
                     endpoint=pre_ep,
                     fields=pre_fields,
@@ -944,7 +1071,6 @@ def process_job_dir(
                     dest_path=subset_path,
                     cancel_marker=cancel_marker,
                     max_output_bytes=eff_max_out,
-                    timeout_seconds=eff_timeout,
                 )
                 if not ok_pre:
                     if pre_tag == "cancelled":
@@ -958,6 +1084,7 @@ def process_job_dir(
                     )
                     _write_result_atomic(spool_dir, job_id, {"ok": False, "error_code": code, "error_message": msg})
                     return
+                _safe_remove(input_paths[0])
                 active_inputs = [subset_path]
 
         out_tmp = work_dir / "output.bin"
@@ -972,7 +1099,7 @@ def process_job_dir(
                 input_paths[0],
                 out_tmp,
                 orientation=str(params.get("orientation", "auto")),
-                timeout_seconds=eff_timeout,
+                budget=usage,
             )
             if cancel_marker.exists():
                 _safe_remove(out_tmp)
@@ -992,7 +1119,8 @@ def process_job_dir(
                 )
                 return
             resp_ct = "application/pdf"
-            magic = out_tmp.read_bytes()[:16]
+            with out_tmp.open("rb") as out:
+                magic = out.read(16)
             used_local_qpdf = True
 
         elif op == "crop" and _qpdf_available() and (
@@ -1008,7 +1136,7 @@ def process_job_dir(
                 input_paths[0],
                 out_tmp,
                 params,
-                timeout_seconds=eff_timeout,
+                budget=usage,
             )
             if cancel_marker.exists():
                 _safe_remove(out_tmp)
@@ -1028,15 +1156,16 @@ def process_job_dir(
                 )
                 return
             resp_ct = "application/pdf"
-            magic = out_tmp.read_bytes()[:16]
+            with out_tmp.open("rb") as out:
+                magic = out.read(16)
             used_local_qpdf = True
 
         if not used_local_qpdf:
-            endpoint, fields, files_part = build_stirling_request(op, params, active_inputs, secrets_payload)
+            endpoint, fields, files_part = request(op, params, active_inputs, secrets_payload)
             # 立即释放内存中的口令引用
             secrets_payload = None
 
-            ok_main, size_or_status, resp_ct, magic, err_body = _call_stirling_to_file(
+            ok_main, size_or_status, resp_ct, magic, err_body = post(
                 base_url=base_url,
                 endpoint=endpoint,
                 fields=fields,
@@ -1044,9 +1173,9 @@ def process_job_dir(
                 dest_path=out_tmp,
                 cancel_marker=cancel_marker,
                 max_output_bytes=eff_max_out,
-                timeout_seconds=max(5, int(eff_timeout - (time.monotonic() - started))),
             )
             fields.clear()
+            files_part.clear()
 
             if not ok_main:
                 if resp_ct == "cancelled":
@@ -1089,6 +1218,8 @@ def process_job_dir(
                 return
 
             total_out = size_or_status
+            for source in active_inputs:
+                _safe_remove(source)
 
         # 特殊预定义二步操作 2：merge 选择“统一 A4”时，接通同一 normalize_size 标准化步骤
         if op == "merge" and str(params.get("page_size", "keep")).lower() == "a4":
@@ -1098,13 +1229,13 @@ def process_job_dir(
                 return
             merged_tmp = work_dir / "merged_step1.pdf"
             out_tmp.rename(merged_tmp)
-            rem_sec = max(5, int(eff_timeout - (time.monotonic() - started)))
+            usage.remaining()
             if _qpdf_available():
                 normalize_pdf_a4_qpdf(
                     merged_tmp,
                     out_tmp,
                     orientation=str(params.get("orientation", "auto")),
-                    timeout_seconds=rem_sec,
+                    budget=usage,
                 )
                 _safe_remove(merged_tmp)
                 if cancel_marker.exists():
@@ -1125,14 +1256,15 @@ def process_job_dir(
                     )
                     return
                 resp_ct = "application/pdf"
-                magic = out_tmp.read_bytes()[:16]
+                with out_tmp.open("rb") as out:
+                    magic = out.read(16)
             else:
-                norm_ep, norm_fields, norm_files = build_stirling_request(
+                norm_ep, norm_fields, norm_files = request(
                     "normalize_size",
                     {"page_size": "A4", "orientation": params.get("orientation", "auto")},
                     [merged_tmp],
                 )
-                ok_norm, norm_size, norm_ct, norm_magic, _ = _call_stirling_to_file(
+                ok_norm, norm_size, norm_ct, norm_magic, _ = post(
                     base_url=base_url,
                     endpoint=norm_ep,
                     fields=norm_fields,
@@ -1140,7 +1272,6 @@ def process_job_dir(
                     dest_path=out_tmp,
                     cancel_marker=cancel_marker,
                     max_output_bytes=eff_max_out,
-                    timeout_seconds=rem_sec,
                 )
                 _safe_remove(merged_tmp)
                 if not ok_norm:
@@ -1157,6 +1288,7 @@ def process_job_dir(
                     return
                 total_out, resp_ct, magic = norm_size, norm_ct, norm_magic
 
+        usage.space()
         if total_out == 0:
             if op == "pdf_text":
                 _write_result_atomic(
@@ -1185,6 +1317,7 @@ def process_job_dir(
                 return
 
         if op == "pdf_text":
+            usage.space(total_out)
             txt_content = out_tmp.read_text(encoding="utf-8", errors="replace").strip()
             if not txt_content:
                 _safe_remove(out_tmp)
@@ -1204,6 +1337,7 @@ def process_job_dir(
             _write_cancel_ack(spool_dir, job_id)
             return
 
+        usage.remaining()
         out_mime, out_ext = _detect_output_type(resp_ct, op, magic)
         out_filename = f"result{out_ext}"
         _write_result_atomic(
@@ -1219,6 +1353,7 @@ def process_job_dir(
                 "item_count": item_count,
                 "warnings": [],
             },
+            usage=usage,
             output_src=out_tmp,
             output_filename=out_filename,
         )
@@ -1226,6 +1361,20 @@ def process_job_dir(
             f"job_done job={job_id[:8]} op={op} ok=true out_bytes={total_out} "
             f"duration_ms={int((time.monotonic() - started) * 1000)}"
         )
+    except InterruptedError:
+        _write_cancel_ack(spool_dir, job_id)
+    except (TimeoutError, subprocess.TimeoutExpired, BufferError) as exc:
+        if cancel_marker.exists():
+            _write_cancel_ack(spool_dir, job_id)
+            return
+        code = str(exc) if isinstance(exc, BufferError) else "process_timeout"
+        msg = {
+            "spool_full": "临时处理空间不足，请减少文件或页数后重试。",
+            "output_size_exceeded": "输出大小超过限制，请分批处理。",
+            "process_timeout": "处理时间已耗尽，请分批重试。",
+        }
+        _safe_remove(work_dir)
+        _write_result_atomic(spool_dir, job_id, {"ok": False, "error_code": code, "error_message": msg[code]})
     except ValueError as exc:
         code = str(exc)
         msg_map = {
@@ -1248,6 +1397,8 @@ def process_job_dir(
         )
     finally:
         secrets_payload = None
+        if usage is not None:
+            _log(f"budget temp_bytes={usage.max_temp} peak_bytes={usage.peak} remaining_ms={max(0, int((usage.deadline - time.monotonic()) * 1000))}")
         # 无论成功还是失败，立即删除工作目录与输入残留
         _safe_remove(work_dir)
         _safe_remove(in_dir)

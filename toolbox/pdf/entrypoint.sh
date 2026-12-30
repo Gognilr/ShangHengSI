@@ -5,7 +5,9 @@ set -eu
 umask 0007
 
 SPOOL_DIR="${TOOLBOX_SPOOL_DIR:-/spool}"
-JVM_TMP="/tmp/jvm-tmp"
+# multipart、渲染和转换缓存必须留在 PDF 专区，不能借用额外的 /tmp。
+JVM_TMP="${SPOOL_DIR}/jvm"
+export TOOLBOX_JVM_TMP="${JVM_TMP}"
 STIRLING_RUN_DIR="/tmp/stirling-run"
 
 mkdir -p "${SPOOL_DIR}/in" "${SPOOL_DIR}/work" "${SPOOL_DIR}/ready" "${SPOOL_DIR}/ipc" \
@@ -34,6 +36,7 @@ cp /opt/stirling/configs/settings.yml "${STIRLING_RUN_DIR}/configs/settings.yml"
     --spring.config.additional-location=file:"${STIRLING_RUN_DIR}/configs/settings.yml"
 ) &
 JAVA_PID=$!
+export TOOLBOX_JVM_PID="${JAVA_PID}"
 
 python3 /srv/toolbox-pdf/adapter.py &
 ADAPTER_PID=$!

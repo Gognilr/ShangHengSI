@@ -6,10 +6,63 @@ import json
 import socketserver
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from toolbox.pdf import adapter
+
+
+def test_image_watermark_has_positive_height_and_keeps_source(tmp_path: Path):
+    pdf, mark = tmp_path / "input.pdf", tmp_path / "mark.png"
+    pdf.write_bytes(b"%PDF")
+    mark.write_bytes(b"image")
+    _, fields, files = adapter.build_stirling_request(
+        "watermark", {"watermark_type": "image", "opacity": 0.35, "rotation": 45}, [pdf, mark])
+    form = dict(fields)
+    assert float(form["fontSize"]) > 0  # 0.46.2 的图高与文字字号共用此字段
+    assert (form["opacity"], form["rotation"], form["convertPDFToImage"]) == ("0.35", "45", "false")
+    assert files[1][0] == "watermarkImage" and files[1][-1] == mark.read_bytes()
+
+
+def test_one_deadline_for_handoff_stirling_and_qpdf(tmp_path: Path, monkeypatch):
+    """仅余 4 秒，交接耗 1 秒，Stirling 耗 2 秒，qpdf 剩 1 秒，不能再启动下一次。"""
+    now = [101.0]
+    times = []
+
+    def stirling(**kwargs):
+        times.append(kwargs["timeout_seconds"])
+        now[0] += 2
+        kwargs["dest_path"].write_bytes(b"%PDF")
+        return True, 4, "application/pdf", b"%PDF", ""
+
+    def qpdf(args, **kwargs):
+        times.append(kwargs["timeout"])
+        now[0] += 1
+        Path(args[-1]).write_bytes(b"%PDF")
+        return SimpleNamespace(returncode=0, stdout=b"{}")
+
+    monkeypatch.setattr(adapter, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(adapter, "_log", lambda _: None)
+    monkeypatch.setattr(adapter, "_qpdf_available", lambda: True)
+    monkeypatch.setattr(adapter, "_call_stirling_to_file", stirling)
+    monkeypatch.setattr(adapter.subprocess, "run", qpdf)
+    jid = "c" * 32
+    for sub in ("in", "work", "ready"):
+        (tmp_path / sub).mkdir()
+    inbox = tmp_path / "in" / jid
+    inbox.mkdir()
+    (inbox / "input.pdf").write_bytes(b"%PDF")
+    (inbox / "job.json").write_text(json.dumps({
+        "job_id": jid, "operation": "merge", "params": {"page_size": "a4"},
+        "files": [{"filename": "input.pdf"}],
+        "budget": {"deadline_monotonic": 104.0, "remaining_seconds": 4, "max_temp_bytes": 4096},
+    }))
+    adapter.process_job_dir(tmp_path, jid)
+    assert times == [3.0, 1.0]
+    result = json.loads((tmp_path / "ready" / jid / "result.json").read_bytes())
+    assert not result["ok"] and result["error_code"] == "process_timeout"
+    assert not (tmp_path / "work" / jid).exists()
 
 
 def test_loopback_and_whitelist_guards(tmp_path: Path):
@@ -97,6 +150,21 @@ def test_output_limit_and_cancel_marker(tmp_path: Path):
         assert res["ok"] is False
         assert res["error_code"] == "output_size_exceeded"
         assert not (spool / "work" / jid).exists()
+
+        # 输入可落盘，响应写到一半即超过临时额度，不得发布残件。
+        limited = "d" * 32
+        small = spool / "in" / limited
+        small.mkdir()
+        (small / "input.pdf").write_bytes(b"%PDF")
+        (small / "job.json").write_text(json.dumps({
+            "job_id": limited, "operation": "compress", "files": [{"filename": "input.pdf"}],
+            "budget": {"max_temp_bytes": 2048, "max_output_bytes": 8192},
+        }))
+        adapter.process_job_dir(spool, limited, base_url=f"http://127.0.0.1:{port}")
+        ready = spool / "ready" / limited
+        assert json.loads((ready / "result.json").read_bytes())["error_code"] == "spool_full"
+        assert [p.name for p in ready.iterdir()] == ["result.json"]
+        assert not (spool / "work" / limited).exists()
 
         # 2. 存在取消标记时不处理且不写入 ready
         jid2 = "b" * 32

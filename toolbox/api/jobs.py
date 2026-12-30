@@ -9,6 +9,7 @@ from __future__ import annotations
 import hmac
 import inspect
 import logging
+import math
 import re
 import secrets
 import shutil
@@ -93,6 +94,7 @@ class MixedItem:
     ext: str
     raw_bytes: bytes | None = None
     pdf_bytes: bytes | None = None
+    render_bytes: int = 0
 
 
 @dataclass
@@ -1193,7 +1195,9 @@ class JobManager:
         total_pixels = 0
         pdf_infos: list[PdfInspection] = []
         mixed_items: list[MixedItem] | None = [] if spec.input_kind == "mixed" else None
-        need_page_meta = spec.code in ("crop", "overlay", "pdf_text")
+        need_page_meta = spec.code in ("crop", "overlay", "pdf_text", "pdf_to_img") or (
+            spec.code == "flatten" and str(params.get("scope", "forms")).lower().strip() == "all"
+        )
         has_office_in_mixed = False
 
         for idx, (raw_ext, content) in enumerate(files):
@@ -1290,7 +1294,8 @@ class JobManager:
                             "本批图片总像素超过 1 亿上限，请减少图片数量或分辨率。",
                             file_index=idx,
                         )
-                    mixed_items.append(MixedItem(index=idx, kind="image", ext=ext, raw_bytes=content))
+                    mixed_items.append(MixedItem(index=idx, kind="image", ext=ext, raw_bytes=content,
+                                                 render_bytes=img_info.pixels * 4))
                 elif ext in OFFICE_EXTENSIONS:
                     has_office_in_mixed = True
                     try:
@@ -1399,6 +1404,19 @@ class JobManager:
         normalized_params, preflight_warnings = self._validate_and_normalize_params(
             spec, params, pdf_infos, secrets_payload
         )
+        # 只用服务端核过的页框及像素预留渲染工作面。引擎区原件、转换、归档另按实际量计。
+        normalized_params.pop("_render_bytes", None)
+        if spec.code == "pdf_to_img" or (spec.code == "flatten" and normalized_params.get("scope") == "all"):
+            try:
+                dpi = max(72, min(300, int(normalized_params.get("dpi", 150)))) if spec.code == "pdf_to_img" else 300
+            except (TypeError, ValueError, OverflowError):
+                raise ToolboxError(400, "invalid_params", "图片分辨率无效。")
+            normalized_params["_render_bytes"] = max((
+                4 * math.ceil(p.width_pt * dpi / 72) * math.ceil(p.height_pt * dpi / 72)
+                for info in pdf_infos for p in info.pages
+            ), default=0)
+        elif spec.code in ("img_to_pdf", "watermark") and total_pixels:
+            normalized_params["_render_bytes"] = total_pixels * 4
         return total_bytes, total_pages, normalized_params, preflight_warnings, mixed_items
 
     def upload_input(
@@ -1562,7 +1580,7 @@ class JobManager:
                         job,
                         sub_id,
                         "img_to_pdf",
-                        {"fit_option": "maintainAspectRatio"},
+                        {"fit_option": "maintainAspectRatio", "_render_bytes": item.render_bytes},
                         [(item.ext, item.raw_bytes)],
                         None,
                     )
