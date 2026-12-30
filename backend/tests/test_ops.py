@@ -263,6 +263,55 @@ def test_executor_preview_busy_lost_ack_and_read_only_recovery(
         assert rows                         # 验证有受控审计记录，而非仅浏览器内存的“已提交”。
         _safe_text([a.detail for a in rows],execute["preview_token"])
 
+
+def test_executor_reuses_receipt_with_and_without_result_code(
+        ops_user, db_sessionmaker, monkeypatch, env):
+    from app.ops import agent_client
+    from app.security.errors import AppError
+
+    args = {"action": "restart", "target_id": "web"}
+    mutations = []
+    offline = True
+
+    def agent(action, *, target_id=None, job_id=None):
+        if action == "status":
+            return {"services": [{"id": "web", "state": "running", "health": "healthy", "actions": ["restart"]}]}
+        if action == "job":
+            if offline:
+                raise AppError(503, "OPS_AGENT_UNAVAILABLE", "模拟断线")
+            return {**args, "job_id": job_id, "state": "failed", "code": "BUSY"}
+        assert action == "restart"
+        mutations.append(job_id)
+        return {**args, "job_id": job_id, "state": "queued", "code": "QUEUED"}
+
+    monkeypatch.setattr(agent_client, "call", agent)
+    client, csrf = ops_user
+    headers = {"X-CSRF-Token": csrf}
+    preview = _items(client.post(A+"/services/preview", json=args, headers=headers))
+    jid = preview["job_id"]
+    body = {**args, "confirm": True, "preview_token": preview["preview_token"]}
+
+    def confirm():
+        return _items(client.post(A+"/services/execute", json=body, headers=headers))
+
+    assert confirm()["state"] == "queued"
+    with db_sessionmaker.begin() as db:
+        result = db.scalars(select(AuditLog).where(
+            AuditLog.action == "ops_service_result", AuditLog.target_id == jid)).one()
+        assert result.detail == {"state": "queued", "result_code": "QUEUED"}
+        result.detail = {"state": "queued"}  # 旧审计过滤了通用 code，只留下状态。
+
+    legacy = {**args, "job_id": jid, "state": "queued", "code": None}
+    assert confirm() == legacy
+    assert _items(client.get(A+"/jobs/"+jid)) == legacy
+    assert _items(client.get(A+"/jobs"))["items"] == [legacy]
+    offline = False
+    failed = {**args, "job_id": jid, "state": "failed", "code": "BUSY"}
+    assert _items(client.get(A+"/jobs/"+jid)) == failed
+    assert confirm() == failed
+    assert mutations == [jid]
+
+
 def test_log_transport_drops_nonaggregate_data_and_missing_socket_fails_closed(tmp_path, monkeypatch):
     from app.ops import agent_client
     from app.security.errors import AppError

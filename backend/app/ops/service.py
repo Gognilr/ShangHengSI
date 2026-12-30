@@ -266,7 +266,12 @@ def _last(db, row):
     last = db.scalar(select(AuditLog).where(AuditLog.action == _UPDATE, AuditLog.target_type == "ops_job",
                                             AuditLog.target_id == row.target_id).order_by(AuditLog.id.desc()).limit(1))
     if last:
-        base.update(state=last.detail["state"], code=last.detail["code"])
+        # 通用 code 会被审计过滤。旧记录只沿用与状态匹配的业务码，缺失时不推断。
+        state = last.detail.get("state")
+        if isinstance(state, str) and state in agent_client._CODES:
+            code = last.detail.get("result_code", last.detail.get("code"))
+            valid = isinstance(code, str) and code in agent_client._CODES[state]
+            base.update(state=state, code=code if valid else None)
     return base
 
 
@@ -274,15 +279,18 @@ def _observe(db, row, reply):
     expected = _job(row)
     if any(reply[k] != expected[k] for k in ("job_id","target_id","action")):
         raise AppError(503, "OPS_AGENT_UNAVAILABLE", "宿主返回的任务与确认操作不一致")
+    state, code = reply["state"], reply["code"]
+    if not isinstance(state, str) or not isinstance(code, str) or code not in agent_client._CODES.get(state, ()):
+        raise AppError(503, "OPS_AGENT_UNAVAILABLE", "宿主返回的任务状态或结果码无效")
     # 多个窗口可以同时回读，既不重复写审计，也不让滞后到达的状态覆盖终态。
     db.execute(text("SELECT pg_advisory_xact_lock(1936289910, hashtext(:jid))"), {"jid":row.target_id})
     last = _last(db,row)
-    if last["state"] in _TERMINAL or (last["state"] == "running" and reply["state"] == "queued"):
+    if last["state"] in _TERMINAL or (last["state"] == "running" and state == "queued"):
         db.commit()
         return last
-    if (last["state"], last["code"]) != (reply["state"], reply["code"]):
+    if (last["state"], last["code"]) != (state, code):
         audit.record(db,_UPDATE,user_id=row.user_id,target_type="ops_job",target_id=row.target_id,
-                     detail={"state":reply["state"],"code":reply["code"]})
+                     detail={"state":state,"result_code":code})
     db.commit()
     return reply
 
@@ -328,7 +336,7 @@ def job_status(db,jid):
     except AppError as exc:
         if exc.code not in ("OPS_JOB_NOT_FOUND","OPS_AGENT_UNAVAILABLE"):
             raise
-        return _job(row)
+        return last  # 暂时查不到新回执时，仍保留最近一次已知状态。
     return _observe(db,row,reply)
 
 
