@@ -884,11 +884,6 @@ def process_job_dir(
     cancel_marker = spool_dir / "in" / f"{job_id}.cancel"
     started = time.monotonic()
 
-    if cancel_marker.exists():
-        _safe_remove(in_dir)
-        _write_cancel_ack(spool_dir, job_id)
-        return
-
     _safe_remove(work_dir)
     try:
         in_dir.rename(work_dir)
@@ -899,6 +894,10 @@ def process_job_dir(
     secrets_payload: dict[str, str] | None = None
     op = "unknown"
     try:
+        # 必须先原子领取，避免与 API 的原子撤回交错写出迟到回执。
+        if cancel_marker.exists():
+            _write_cancel_ack(spool_dir, job_id)
+            return
         manifest = json.loads((work_dir / "job.json").read_text(encoding="utf-8"))
         op = str(manifest.get("operation", ""))
         params = manifest.get("params") or {}
@@ -949,6 +948,7 @@ def process_job_dir(
                 )
                 if not ok_pre:
                     if pre_tag == "cancelled":
+                        _write_cancel_ack(spool_dir, job_id)
                         return
                     code = "output_size_exceeded" if pre_tag == "output_size_exceeded" else "processing_failed"
                     msg = (

@@ -14,11 +14,13 @@ import secrets
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, AsyncIterator, Callable
 
 from fastapi import FastAPI, File, Form, Header, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .cleanup import CleanupManager
 from .jobs import JobManager, ToolboxError
@@ -136,21 +138,45 @@ async def _read_upload_bounded(upload: UploadFile, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
-def _stream_file_then_cleanup(
-    file_path: Path,
-    on_finish: Callable[[], None],
-    chunk_size: int = 256 * 1024,
-) -> Iterator[bytes]:
-    """流式输出下载文件；无论正常完成还是客户端中途断流，均立即执行清理。"""
-    try:
-        with file_path.open("rb") as fh:
-            while True:
-                data = fh.read(chunk_size)
-                if not data:
-                    break
+class _ResponseHeaders:
+    """直接修饰响应头，不经额外响应流中转，保留断流信号。"""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+                headers["Pragma"] = "no-cache"
+                headers["X-Content-Type-Options"] = "nosniff"
+            await send(message)
+
+        await self.app(scope, receive, with_headers)
+
+
+class _DownloadResponse(StreamingResponse):
+    """领取后由整个 ASGI 响应持有文件，首块发送前失败也必须回收。"""
+
+    def __init__(self, path: Path, on_finish: Callable[[], None], **kwargs: Any) -> None:
+        self.path = path
+        self.on_finish = on_finish
+        super().__init__(self._chunks(), **kwargs)
+
+    async def _chunks(self) -> AsyncIterator[bytes]:
+        with self.path.open("rb") as fh:
+            while data := fh.read(256 * 1024):
                 yield data
-    finally:
-        on_finish()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                await self.body_iterator.aclose()
+            finally:
+                self.on_finish()
 
 
 def create_app(
@@ -260,13 +286,7 @@ def create_app(
     app.state.secret_broker = secret_broker
     app.state.limits = cfg_limits
 
-    @app.middleware("http")
-    async def no_cache_and_security_headers(request: Request, call_next):
-        response = await call_next(request)
-        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
-        response.headers["Pragma"] = "no-cache"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        return response
+    app.add_middleware(_ResponseHeaders)
 
     @app.exception_handler(ToolboxError)
     async def handle_toolbox_error(_request: Request, exc: ToolboxError):
@@ -452,7 +472,7 @@ def create_app(
         return job_mgr.get_job(job_id=job_id, session_id=sid, job_token=job_token)
 
     @app.get(f"{API_PREFIX}/jobs/{{job_id}}/result")
-    def download_result(
+    async def download_result(
         job_id: str,
         request: Request,
         job_token: str | None = Header(default=None, alias=JOB_TOKEN_HEADER),
@@ -472,8 +492,8 @@ def create_app(
             "Content-Disposition": f'attachment; filename="{download_name}"',
             "Cache-Control": "no-store, no-cache, must-revalidate",
         }
-        return StreamingResponse(
-            _stream_file_then_cleanup(out_path, lambda: job_mgr.finish_download(job_id)),
+        return _DownloadResponse(
+            out_path, lambda: job_mgr.finish_download(job_id),
             media_type=out_mime,
             headers=headers,
         )

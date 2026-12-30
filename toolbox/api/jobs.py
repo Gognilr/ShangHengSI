@@ -2,7 +2,7 @@
 
 状态流转：
   waiting -> upload_ready -> processing -> ready -> cleaned
-  任意阶段发生超限、失败、取消、过期均立即释放槽位、销毁文件与口令，转入终态且不得复活。
+  取消后先确认执行端已停，清理完成才释放槽位，终态不得复活。
 """
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ from .limits import (
     size_bucket,
 )
 from .office_check import OfficeCheckError, inspect_office_bytes, verify_ooxml_output_bytes
-from .spool_client import EngineExecutor, ExecutionResult, PdfExecutor
+from .spool_client import EngineExecutor, ExecutionResult, PdfExecutor, SpoolEngineClient
 
 logger = logging.getLogger("toolbox.jobs")
 
@@ -71,7 +71,6 @@ class ToolboxError(Exception):
 
 TERMINAL_STATUSES = frozenset({"failed", "cancelled", "expired", "cleaned"})
 ACTIVE_COUNT_STATUSES = frozenset({"waiting", "upload_ready", "processing", "cancelling", "cleanup_failed", "ready"})
-CANCEL_GRACE_SECONDS = 15.0
 
 _ENGINE_LABELS = {
     "pdf": "PDF 内网处理",
@@ -135,6 +134,9 @@ class JobRecord:
     cancel_target_status: str = "cancelled"
     cleanup_confirmed: bool = False
     step_counter: int = 0
+    # 固定流水线串行。前一步已核实完成才清除此引用并派发下一步。
+    dispatch: tuple[EngineExecutor, str, int] | None = None
+    stop_probe: str | None = None
 
     stage: str = "waiting"
     input_file_count: int = 0
@@ -387,7 +389,7 @@ class JobManager:
     def _promote_waiting(self) -> None:
         """若执行位与待取位均空闲，则将队首等待任务推进至 upload_ready。"""
         now = self._mono()
-        while self._active_job_id is None and self._has_ready_slot() and self._waiting_queue:
+        while not self.cleanup.degraded and self._active_job_id is None and self._has_ready_slot() and self._waiting_queue:
             next_id = self._waiting_queue.popleft()
             job = self._jobs.get(next_id)
             if job is None or job.status != "waiting":
@@ -404,27 +406,43 @@ class JobManager:
             self._active_job_id = job.job_id
             break
 
-    def _cancel_all_engines(self, job_id: str) -> None:
-        for ex in self._executors.values():
-            try:
-                ex.cancel(job_id)
-            except Exception:
-                pass
+    def _poll_step(self, job: JobRecord, step_id: str) -> ExecutionResult | None:
+        if job.dispatch is None:
+            return None
+        executor, jid, step = job.dispatch
+        if jid != step_id or step != job.step_counter:
+            return None
+        result = (executor.poll(jid, step=step) if isinstance(executor, SpoolEngineClient)
+                  else executor.poll(jid))
+        if result is not None:
+            job.dispatch = None
+        return result
 
-    def _is_job_running_on_any_engine(self, job: JobRecord) -> bool:
-        ids = [job.job_id, *job.sub_job_ids]
-        for jid in ids:
-            for ex in self._executors.values():
-                fn = getattr(ex, "is_job_running", None)
-                if callable(fn):
-                    try:
-                        if fn(jid):
-                            return True
-                    except Exception:
-                        pass
-            if self.cleanup.has_active_work(jid) and not self.cleanup.has_cancel_ack(jid):
-                return True
-        return False
+    def _stop_step(self, job: JobRecord) -> bool:
+        if job.dispatch is None:
+            return True
+        executor, jid, step = job.dispatch
+        if isinstance(executor, SpoolEngineClient):
+            if job.stop_probe:
+                if not executor.probe_acknowledged(job.stop_probe):
+                    return False
+            elif not executor.stop_confirmed(jid, step):
+                # 若进程在回执前崩溃，恢复后的同一串行执行器需显式确认它已
+                # 回到收件循环。健康、超时本身绝不释放槽位。
+                if (job.cancel_requested_mono is not None
+                        and self._mono() - job.cancel_requested_mono > executor.ALIVE_MAX_AGE
+                        and executor.is_healthy()):
+                    probe = secrets.token_hex(16)
+                    job.sub_job_ids.append(probe)
+                    executor.request_stop_probe(probe)
+                    job.stop_probe = probe
+                return False
+        else:
+            executor.cancel(jid)
+            if getattr(executor, "is_job_running", lambda _: False)(jid):
+                return False
+        job.dispatch = None
+        return True
 
     def _has_cleanup_failed_jobs(self) -> bool:
         return any(j.status == "cleanup_failed" for j in self._jobs.values())
@@ -438,30 +456,18 @@ class JobManager:
         *,
         file_index: int | None = None,
         page_number: int | None = None,
-        send_cancel_first: bool = True,
     ) -> bool:
         """在确认执行端已停止或无需等待执行端后，执行全区销毁并仅在确认清空后释放槽位。"""
         prev_status = job.status
-        cancel_cb = self._cancel_all_engines if send_cancel_first else None
-        cleaned = self.cleanup.cleanup_job(
-            job.job_id,
-            cancel_callback=cancel_cb,
-            remove_cancel_marker=True,
-        )
-        for sub_id in list(job.sub_job_ids):
-            if not self.cleanup.cleanup_job(
-                sub_id,
-                cancel_callback=cancel_cb,
-                remove_cancel_marker=True,
-            ):
-                cleaned = False
-        if cleaned and self.cleanup.has_any_job_artifacts(job.job_id):
-            cleaned = False
-        for sub_id in list(job.sub_job_ids):
-            if cleaned and self.cleanup.has_any_job_artifacts(sub_id):
+        if job.dispatch is not None or job.downloading:
+            return False
+        cleaned = True
+        for jid in (job.job_id, *job.sub_job_ids):
+            if not self.cleanup.cleanup_job(jid) or self.cleanup.has_any_job_artifacts(jid):
                 cleaned = False
 
         if not cleaned:
+            self.cleanup.mark_failed()
             job.status = "cleanup_failed"
             job.stage = "cleanup_failed"
             job.cancel_target_status = target_status
@@ -517,27 +523,26 @@ class JobManager:
         return True
 
     def _try_complete_cancelling(self, job: JobRecord) -> bool:
-        """检查取消中的任务是否已停止运行；若已停（或超过取消宽限期/执行端失联）则执行最终清理。"""
-        if job.status != "cancelling":
-            return job.cleanup_confirmed
-        now = self._mono()
-        still_running = self._is_job_running_on_any_engine(job)
-        if still_running:
-            grace_exceeded = (
-                job.cancel_requested_mono is not None
-                and now - job.cancel_requested_mono >= CANCEL_GRACE_SECONDS
-            )
-            engine_unhealthy = not self._executor_for(job.engine).is_healthy()
-            if not (grace_exceeded or engine_unhealthy or now >= job.max_deadline_mono):
+        """只认本次交接的停止依据。失联、超时、目录消失均不代表执行端退出。"""
+        if job.downloading:
+            return False
+        try:
+            if not self._stop_step(job):
+                job.status = job.stage = "cancelling"
                 return False
+        except OSError:
+            self.cleanup.mark_failed()
+            job.status = job.stage = "cleanup_failed"
+            job.error_code = "cleanup_failed"
+            job.error_message = "停止请求未确认，请重试清理。"
+            return False
         return self._finalize_cleanup(
             job,
             job.cancel_target_status,
-            job.error_code,
-            job.error_message,
+            job.error_code if job.error_code != "cleanup_failed" else "",
+            job.error_message if job.error_code != "cleanup_failed" else "",
             file_index=job.error_file_index,
             page_number=job.error_page_number,
-            send_cancel_first=False,
         )
 
     def _terminate_job(
@@ -550,47 +555,20 @@ class JobManager:
         file_index: int | None = None,
         page_number: int | None = None,
     ) -> bool:
-        """终止任务：处理中若执行端仍在运行则先发取消标记并保持占位，确认停止后再清理释放。"""
         if job.status in TERMINAL_STATUSES and job.cleanup_confirmed:
             return True
-
-        prev_status = job.status
-        if prev_status == "processing":
-            # 1. 先向所有涉及引擎发送取消信号并撤销口令（绝不立即删除 .cancel 标记）
-            self._cancel_all_engines(job.job_id)
-            for sub_id in list(job.sub_job_ids):
-                self._cancel_all_engines(sub_id)
-            # 2. 立即阻断后续混合步骤
-            job.pipeline = None
-            job.cancel_requested_mono = self._mono()
+        if job.status not in ("cancelling", "cleanup_failed"):
+            if job.status == "processing" or new_status == "cancelled":
+                job.cancel_requested_mono = self._mono()
             job.cancel_target_status = new_status
             job.error_code = error_code
             job.error_message = error_message
             job.error_file_index = file_index
             job.error_page_number = page_number
-            job.output_path = None
-            # 3. 若执行端仍在运行，转入 cancelling 保持槽位不释放，等待执行端停止
-            if self._is_job_running_on_any_engine(job):
-                job.status = "cancelling"
-                job.stage = "cancelling"
-                job.cleanup_confirmed = False
-                logger.info(
-                    "job_cancel_pending job=%s op=%s target=%s",
-                    job.job_id[:8],
-                    job.operation,
-                    new_status,
-                )
-                return False
-
-        return self._finalize_cleanup(
-            job,
-            new_status,
-            error_code,
-            error_message,
-            file_index=file_index,
-            page_number=page_number,
-            send_cancel_first=(prev_status != "processing"),
-        )
+            job.status = job.stage = "cancelling"
+            job.pipeline = None
+            job.cleanup_confirmed = False
+        return self._try_complete_cancelling(job)
 
     def _remaining_process_seconds(self, job: JobRecord) -> int:
         deadline = job.process_deadline_mono or job.max_deadline_mono
@@ -645,6 +623,7 @@ class JobManager:
             secrets_payload=secrets_payload,
             **kwargs,
         )
+        job.dispatch = (executor, dispatch_job_id, job.step_counter)
 
     def create_job(
         self,
@@ -1590,8 +1569,7 @@ class JobManager:
         if pipe is None or not pipe.current_sub_job_id or not pipe.current_sub_engine:
             return
         sub_id = pipe.current_sub_job_id
-        ex = self._executor_for(pipe.current_sub_engine)
-        res = ex.poll(sub_id)
+        res = self._poll_step(job, sub_id)
         if res is None:
             return
 
@@ -1633,7 +1611,9 @@ class JobManager:
                 return
             pdf_bytes = res.output_path.read_bytes()
             # 立即释放该步内存盘中间件与原始字节
-            self.cleanup.cleanup_job(sub_id)
+            if not self.cleanup.cleanup_job(sub_id) or self.cleanup.has_any_job_artifacts(sub_id):
+                self._terminate_job(job, "failed", "cleanup_failed", "中间文件清理失败，已停止后续处理。")
+                return
             if sub_id in job.sub_job_ids:
                 job.sub_job_ids.remove(sub_id)
             item.raw_bytes = None
@@ -1687,7 +1667,9 @@ class JobManager:
                 self._terminate_job(job, "failed", "corrupted_output", "合并结果缺失，请重试。")
                 return
             merged_bytes = res.output_path.read_bytes()
-            self.cleanup.cleanup_job(sub_id)
+            if not self.cleanup.cleanup_job(sub_id) or self.cleanup.has_any_job_artifacts(sub_id):
+                self._terminate_job(job, "failed", "cleanup_failed", "中间文件清理失败，已停止后续处理。")
+                return
             if sub_id in job.sub_job_ids:
                 job.sub_job_ids.remove(sub_id)
 
@@ -1819,36 +1801,18 @@ class JobManager:
             job = self._jobs.get(job_id)
             if job is None:
                 return
+            if not job.downloading:
+                return
             job.downloading = False
             self._terminate_job(job, "cleaned")
 
     def cancel_job(self, job_id: str, session_id: str, job_token: str) -> dict[str, Any]:
-        """主动取消或删除结果：等待执行端停止并确认清理完成后才返回已清理。"""
+        """DELETE 进锁后先核归属、阻断后续派发，不轮询推进此任务。"""
         with self._lock:
-            self.tick()
             job = self._require_owner(job_id, session_id, job_token)
-            if job.status in TERMINAL_STATUSES and job.cleanup_confirmed:
-                return self.serialize_job(job)
-            if job.status == "cancelling":
-                self._try_complete_cancelling(job)
-                if job.status == "cleanup_failed":
-                    raise ToolboxError(503, "cleanup_failed", job.error_message or "临时文件清理失败，请重试。")
-                return self.serialize_job(job)
+            self._terminate_job(job, "cancelled", "cancelled_by_user", "任务已取消。")
             if job.status == "cleanup_failed":
-                ok = self._finalize_cleanup(
-                    job,
-                    job.cancel_target_status or "cancelled",
-                    "cancelled_by_user",
-                    "任务已取消并清理。",
-                    send_cancel_first=False,
-                )
-                if not ok:
-                    raise ToolboxError(503, "cleanup_failed", job.error_message or "临时文件清理失败，请重试。")
-                return self.serialize_job(job)
-
-            self._terminate_job(job, "cancelled", "cancelled_by_user", "任务已取消并清理。")
-            if job.status == "cleanup_failed":
-                raise ToolboxError(503, "cleanup_failed", job.error_message or "临时文件清理失败，请重试。")
+                raise ToolboxError(503, "cleanup_failed", job.error_message)
             return self.serialize_job(job)
 
     def _inspect_result_metadata(
@@ -2038,11 +2002,7 @@ class JobManager:
         return final_dir / src_path.name
 
     def _apply_execution_result(self, job: JobRecord, res: ExecutionResult) -> None:
-        # 防复活：若任务在等待结果期间已被取消、处于取消中、清理失败或过期，立即丢弃晚到产物
-        if job.status in TERMINAL_STATUSES or job.status in ("cancelling", "cleanup_failed"):
-            self.cleanup.cleanup_job(job.job_id, remove_cancel_marker=(job.status in TERMINAL_STATUSES))
-            for sub_id in list(job.sub_job_ids):
-                self.cleanup.cleanup_job(sub_id, remove_cancel_marker=(job.status in TERMINAL_STATUSES))
+        if job.status != "processing" or job.dispatch is not None:
             return
 
         if not res.ok:
@@ -2090,9 +2050,10 @@ class JobManager:
 
         # 结果就绪后立即删除各区原件与中间工作目录；若已迁入 API 私有待取区，一并清空引擎 ready
         staged_to_api = self.cleanup._explicit_zones.get("api") is not None
-        self.cleanup.purge_job_inputs(job.job_id, include_engine_ready=staged_to_api)
-        for sub_id in job.sub_job_ids:
-            self.cleanup.purge_job_inputs(sub_id, include_engine_ready=staged_to_api)
+        for jid in (job.job_id, *job.sub_job_ids):
+            if not self.cleanup.purge_job_inputs(jid, include_engine_ready=staged_to_api):
+                self._terminate_job(job, "failed", "cleanup_failed", "原件清理失败，已停止发布结果。")
+                return
 
         now = self._mono()
         job.status = "ready"
@@ -2129,21 +2090,16 @@ class JobManager:
         with self._lock:
             now = self._mono()
 
+            # 包括已消费的下载和等待任务。失败后即使浏览器离开也能重试。
+            for job in list(self._jobs.values()):
+                if job.status in ("cancelling", "cleanup_failed"):
+                    self._try_complete_cancelling(job)
+
             # 1. 轮询当前正在执行的任务结果与超时
             if self._active_job_id is not None:
                 active = self._jobs.get(self._active_job_id)
                 if active is None or (active.status in TERMINAL_STATUSES and active.cleanup_confirmed):
                     self._active_job_id = None
-                elif active.status == "cancelling":
-                    self._try_complete_cancelling(active)
-                elif active.status == "cleanup_failed":
-                    self._finalize_cleanup(
-                        active,
-                        active.cancel_target_status or "cancelled",
-                        active.error_code,
-                        active.error_message,
-                        send_cancel_first=False,
-                    )
                 elif active.status == "upload_ready":
                     if (
                         active.upload_deadline_mono is not None
@@ -2151,21 +2107,14 @@ class JobManager:
                     ) or now >= active.max_deadline_mono:
                         self._terminate_job(active, "expired", "upload_timeout", "上传窗口已过期，请重新提交。")
                 elif active.status == "processing":
-                    if active.pipeline is not None:
+                    if active.process_deadline_mono is not None and now >= active.process_deadline_mono:
+                        self._terminate_job(active, "expired", "process_timeout", "处理超时，已请求停止。")
+                    elif active.pipeline is not None:
                         self._poll_mixed_pipeline(active)
                     else:
-                        executor = self._executor_for(active.engine)
-                        res = executor.poll(active.job_id)
+                        res = self._poll_step(active, active.job_id)
                         if res is not None:
                             self._apply_execution_result(active, res)
-                    if active.status == "processing" and (
-                        (
-                            active.process_started_mono is not None
-                            and now - active.process_started_mono >= self.limits.process_timeout_seconds
-                        )
-                        or now >= active.max_deadline_mono
-                    ):
-                        self._terminate_job(active, "expired", "process_timeout", "处理超时，已终止并清理。")
 
             # 2. 检查等待队列超时
             for jid in list(self._waiting_queue):
@@ -2201,6 +2150,8 @@ class JobManager:
                         active_ids.append(jid)
                         active_ids.extend(j.sub_job_ids)
                 self.cleanup.sweep_orphans(active_ids)
+                if self._has_cleanup_failed_jobs():
+                    self.cleanup.mark_failed()
 
             # 6. 淘汰过久的终态内存记录（保留 30 分钟便于前端查到已清理/过期状态）
             stale_records = [

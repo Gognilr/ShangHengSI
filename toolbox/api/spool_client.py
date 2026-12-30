@@ -294,13 +294,25 @@ class SpoolEngineClient:
         # 原子改名交接，处理容器只消费不带 .tmp 后缀的目录
         tmp_dir.rename(final_dir)
 
-    def poll(self, job_id: str) -> ExecutionResult | None:
+    def _receipt(self, job_id: str, step: int) -> dict[str, Any] | None:
+        # v2 的旧 Office/OCR 不回写 step。每步独立随机 ID，必须从本次派发区和
+        # 对应 ID 读取，显式带回的任务、引擎和步骤也必须全部相符。
         meta_path = self.zone_dir / "ready" / job_id / "result.json"
         if not meta_path.is_file():
             return None
         try:
             data = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            return None
+        if (not isinstance(data, dict) or type(data.get("ok")) is not bool
+                or data.get("job_id", job_id) != job_id or data.get("step", step) != step
+                or data.get("engine", self.engine_name) != self.engine_name):
+            return None
+        return data
+
+    def poll(self, job_id: str, *, step: int = 1) -> ExecutionResult | None:
+        data = self._receipt(job_id, step)
+        if data is None or (self.zone_dir / "work" / job_id).exists():
             return None
 
         raw_warnings = data.get("warnings")
@@ -343,26 +355,41 @@ class SpoolEngineClient:
             page_number=data.get("page_number"),
         )
 
-    def is_job_running(self, job_id: str) -> bool:
-        """检查该任务是否正在执行端运行（work/{job_id} 存在且未产出停止或完成回执）。"""
-        work_dir = self.zone_dir / "work" / job_id
-        if not work_dir.exists():
+    def stop_confirmed(self, job_id: str, step: int) -> bool:
+        """未领取时原子撤回。已领取后等本步骤的停机确认或已完成回执。"""
+        if self.secret_broker is not None:
+            self.secret_broker.revoke(job_id)
+        inbox = self.zone_dir / "in"
+        try:
+            (inbox / job_id).rename(inbox / f"{job_id}.tmp")
+            return True
+        except FileNotFoundError:
+            pass  # 执行器的 rename 先成功，不能再推断为未领取。
+        self.cancel(job_id)
+        if (self.zone_dir / "work" / job_id).exists():
             return False
-        if (self.zone_dir / "ready" / f"{job_id}.cancelled").is_file():
-            return False
-        if (self.zone_dir / "ready" / job_id / "result.json").is_file():
-            return False
-        return True
+        ack = self.zone_dir / "ready" / f"{job_id}.cancelled"
+        return ack.is_file() or self._receipt(job_id, step) is not None
 
     def cancel(self, job_id: str) -> None:
         if self.secret_broker is not None:
             self.secret_broker.revoke(job_id)
         cancel_marker = self.zone_dir / "in" / f"{job_id}.cancel"
-        try:
-            cancel_marker.parent.mkdir(parents=True, exist_ok=True)
+        if not cancel_marker.is_file():
             cancel_marker.write_text("cancel", encoding="utf-8")
-        except OSError:
-            pass
+
+    def request_stop_probe(self, probe: str) -> None:
+        """仅供丢失回执的串行引擎恢复：先放取消信号，再放无文件、无操作的空目录。
+
+        三引擎均在读取清单前应答取消。只有退出上一步、回到收件循环的同一
+        引擎才能应答该随机编号，不要求执行端新增接口或重新处理原件。
+        """
+        self.cancel(probe)
+        (self.zone_dir / "in" / probe).mkdir()
+
+    def probe_acknowledged(self, probe: str) -> bool:
+        return ((self.zone_dir / "ready" / f"{probe}.cancelled").is_file()
+                and not (self.zone_dir / "work" / probe).exists())
 
 
 class SpoolPdfClient(SpoolEngineClient):

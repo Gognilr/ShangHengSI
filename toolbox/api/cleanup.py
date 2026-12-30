@@ -54,6 +54,10 @@ class CleanupManager:
     def last_error(self) -> str | None:
         return self._last_error
 
+    def mark_failed(self) -> None:
+        self._degraded = True
+        self._last_error = self._last_error or "cleanup_failed"
+
     def api_ready_root(self) -> Path:
         """返回 API 私有待取区根目录（配置独立 api 分区时使用之，否则回退主 spool_dir）。"""
         if "api" in self._explicit_zones:
@@ -168,20 +172,6 @@ class CleanupManager:
             self._last_error = None
         return all_ok
 
-    def has_active_work(self, job_id: str) -> bool:
-        """检查任一引擎区是否仍有正在运行的 work/{job_id} 目录。"""
-        for root in self.engine_zone_roots():
-            if (root / "work" / job_id).exists():
-                return True
-        return False
-
-    def has_cancel_ack(self, job_id: str) -> bool:
-        """检查执行端是否已写出取消停止确认标记 ready/{job_id}.cancelled。"""
-        for root in self.engine_zone_roots():
-            if (root / "ready" / f"{job_id}.cancelled").is_file():
-                return True
-        return False
-
     def has_any_job_artifacts(self, job_id: str) -> bool:
         """检查所有区域内是否仍存在与该任务相关的任何文件或目录。"""
         for root in self._zone_roots():
@@ -193,6 +183,7 @@ class CleanupManager:
                 root / "ready" / job_id,
                 root / "ready" / f"{job_id}.tmp",
                 root / "ready" / f"{job_id}.cancelled",
+                root / "ready" / f"{job_id}.cancelled.tmp",
             ):
                 if target.exists() or target.is_symlink():
                     return True
@@ -248,6 +239,7 @@ class CleanupManager:
                 root / "ready" / job_id,
                 root / "ready" / f"{job_id}.tmp",
                 root / "ready" / f"{job_id}.cancelled",
+                root / "ready" / f"{job_id}.cancelled.tmp",
             ]
             if remove_cancel_marker:
                 targets.append(root / "in" / f"{job_id}.cancel")
