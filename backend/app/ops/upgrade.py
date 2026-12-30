@@ -144,11 +144,30 @@ def _must(db,jid,owner):
     return row
 
 
-def _last(db,row):
-    meta={key:row.detail[key] for key in _FIELDS}
+def _valid_result(state,code):
+    return (isinstance(state,str) and isinstance(code,str)
+            and code in agent_client._UP_CODES.get(state,()))
+
+
+def _last_detail(db,row):
     last=db.scalar(_rows(db,_RESULT,row.target_id).order_by(AuditLog.id.desc()).limit(1))
-    return {**meta,"state":last.detail["state"] if last else "unconfirmed",
-            "code":last.detail["code"] if last else "PENDING_CONFIRMATION"}
+    return last.detail if last and isinstance(last.detail,dict) else {}
+
+
+def _receipt(row,detail):
+    meta={key:row.detail[key] for key in _FIELDS}
+    state=detail.get("state")
+    code=detail.get("result_code",detail.get("code"))
+    # 旧审计过滤了 code。暂停状态本身就表示须人工核对，不能凭缺码推断成功。
+    if state=="manual_caddy" and code is None:
+        code="MANUAL_CADDY"
+    if _valid_result(state,code):
+        return {**meta,"state":state,"code":code}
+    return {**meta,"state":"unconfirmed","code":"PENDING_CONFIRMATION"}
+
+
+def _last(db,row):
+    return _receipt(row,_last_detail(db,row))
 
 
 def _lock(db,jid):
@@ -157,13 +176,20 @@ def _lock(db,jid):
 
 def _accept(db,row,reply):
     # 调用者在查宿主状态前加同任务锁；即使多窗口轮询也不会把终态覆写为早期回执。
-    prev=_last(db,row)
+    detail=_last_detail(db,row)
+    prev=_receipt(row,detail)
     if any(prev[k]!=reply[k] for k in _FIELDS):
         raise AppError(503,"OPS_AGENT_UNAVAILABLE","宿主回执与本次确认的升级包不符")
+    state,code=reply["state"],reply["code"]
+    if not _valid_result(state,code):
+        raise AppError(503,"OPS_AGENT_UNAVAILABLE","宿主返回的升级状态或结果码无效")
     if prev["state"] in _TERMINAL: return prev
-    if (prev["state"],prev["code"]) != (reply["state"],reply["code"]):
+    # 旧终态缺码时只接受宿主补证同一终态。
+    prior=detail.get("state")
+    if isinstance(prior,str) and prior in _TERMINAL and prior!=state: return prev
+    if (prev["state"],prev["code"]) != (state,code):
         audit.record(db,_RESULT,user_id=row.user_id,target_type=_TARGET,target_id=row.target_id,
-                     detail={"state":reply["state"],"code":reply["code"]})
+                     detail={"state":state,"result_code":code})
     db.commit()
     return reply
 

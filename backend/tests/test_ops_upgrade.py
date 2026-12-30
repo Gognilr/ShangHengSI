@@ -201,3 +201,35 @@ def test_actor_binding_and_unconfirmed_job_block_another_submit(
     assert second[0].get(UP+"/jobs/"+a["job_id"]).status_code==404
     assert body(second[0].get(UP+"/jobs"))["items"]==[]
     assert release["commands"]==["upgrade_submit"]
+
+
+def test_upgrade_legacy_receipt_requires_matching_host_evidence(ops_user,release,db_sessionmaker):
+    verified_backup(db_sessionmaker)
+    release["ctx"]["pending_caddy"]=True
+    path=URL+"/"+release["pid"]
+    preview=body(post(ops_user,path+"/prepare",ATTEST))
+    jid=preview["job_id"]; job=UP+"/jobs/"+jid
+    paused=body(post(ops_user,path+"/execute",confirm(preview)),202)
+    assert (paused["state"],paused["code"])==("manual_caddy","MANUAL_CADDY")
+    with db_sessionmaker.begin() as db:
+        result=db.scalars(select(AuditLog).where(
+            AuditLog.action=="ops_upgrade_result",AuditLog.target_id==jid)).one()
+        assert result.detail=={"state":"manual_caddy","result_code":"MANUAL_CADDY"}
+        result.detail={"state":"manual_caddy"}  # 旧审计只保留了暂停状态。
+        rid=result.id
+    assert body(post(ops_user,path+"/execute",confirm(preview)),202)==paused
+    assert body(ops_user[0].get(UP+"/jobs"))["items"]==[paused]
+    host=release["jobs"].pop(jid)
+    release["ctx"]["pending_caddy"]=False
+    assert post(ops_user,job+"/resume/prepare",{**ATTEST,"caddy_reviewed":True}).status_code==404
+
+    # 缺码的终态不能自行补成成功，也不能因滞后的宿主回执重新开放恢复。
+    with db_sessionmaker.begin() as db:
+        db.get(AuditLog,rid).detail={"state":"succeeded"}
+    pending={**paused,"state":"unconfirmed","code":"PENDING_CONFIRMATION"}
+    assert body(post(ops_user,path+"/execute",confirm(preview)),202)==pending
+    release["jobs"][jid]=host
+    assert body(ops_user[0].get(job))==pending
+    release["jobs"][jid].update(state="succeeded",code="OK")
+    assert body(ops_user[0].get(job))["code"]=="OK"
+    assert release["commands"]==["upgrade_submit"]
