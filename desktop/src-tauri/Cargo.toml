@@ -12,6 +12,11 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [features]
 enterprise-install = []
 
+[[test]]
+name = "assist_bundle"
+path = "../assist/tests/enterprise_bundle.rs"
+required-features = ["enterprise-install"]
+
 [build-dependencies]
 cc = "1"
 url = "2.5.8"
