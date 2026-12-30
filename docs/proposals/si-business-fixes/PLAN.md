@@ -6,7 +6,7 @@
 |---|---|---|
 | BIZ-01 | 运维重复确认读取回执 | 已完成（2026-12-30，Codex，[reports/BIZ-01.md](reports/BIZ-01.md)） |
 | BIZ-02 | 升级暂停后重复确认与单独恢复 | 已完成（2026-12-30，Codex，[reports/BIZ-02.md](reports/BIZ-02.md)） |
-| BIZ-03 | 主体说明单点保留与出口复检 | 待开发 |
+| BIZ-03 | 主体说明单点保留与出口复检 | 已完成（2026-12-30，Codex，[reports/BIZ-03.md](reports/BIZ-03.md)） |
 | BIZ-04 | 补充说明在分组审核后的还原 | 待开发 |
 | BIZ-R | 四项独立专项复核 | 等待四项修复 |
 
