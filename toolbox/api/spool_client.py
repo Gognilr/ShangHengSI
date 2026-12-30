@@ -381,16 +381,21 @@ class SpoolEngineClient:
             page_number=data.get("page_number"),
         )
 
-    def stop_confirmed(self, job_id: str, step: int) -> bool:
-        """未领取时原子撤回。已领取后等本步骤的停机确认或已完成回执。"""
-        if self.secret_broker is not None:
-            self.secret_broker.revoke(job_id)
+    def withdraw_unclaimed(self, job_id: str) -> bool:
+        """与执行器领取互斥。只有改名成功才算撤回。"""
         inbox = self.zone_dir / "in"
         try:
             (inbox / job_id).rename(inbox / f"{job_id}.tmp")
             return True
         except FileNotFoundError:
-            pass  # 执行器的 rename 先成功，不能再推断为未领取。
+            return False
+
+    def stop_confirmed(self, job_id: str, step: int) -> bool:
+        """未领取时原子撤回。已领取后等本步骤的停机确认或已完成回执。"""
+        if self.secret_broker is not None:
+            self.secret_broker.revoke(job_id)
+        if self.withdraw_unclaimed(job_id):
+            return True
         self.cancel(job_id)
         if (self.zone_dir / "work" / job_id).exists():
             return False
@@ -413,8 +418,12 @@ class SpoolEngineClient:
         self.cancel(probe)
         (self.zone_dir / "in" / probe).mkdir()
 
+    def probe_queued(self, probe: str) -> bool:
+        return (self.zone_dir / "in" / probe).exists()
+
     def probe_acknowledged(self, probe: str) -> bool:
         return ((self.zone_dir / "ready" / f"{probe}.cancelled").is_file()
+                and not self.probe_queued(probe)
                 and not (self.zone_dir / "work" / probe).exists())
 
 

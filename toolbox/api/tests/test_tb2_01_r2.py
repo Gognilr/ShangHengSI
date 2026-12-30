@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import shutil
+from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from toolbox.api.app import API_PREFIX, JOB_TOKEN_HEADER
@@ -86,6 +89,175 @@ def test_lost_receipt_requires_worker_to_confirm_idle(tmp_path):
         assert client.get(path, headers=headers).json()["cleanup_confirmed"]
         assert not app.state.cleanup_manager.has_any_job_artifacts(jid)
         assert not app.state.cleanup_manager.has_any_job_artifacts(probe)
+
+
+def test_stop_retries_lost_acks_without_releasing_or_accumulating(tmp_path, monkeypatch):
+    from toolbox.pdf.adapter import _pick_next_job, process_job_dir
+
+    clock, zones, pdf, _, _, app = _build_multi_zone_env(tmp_path)
+    zone = zones["pdf"]
+    manager, cleanup = app.state.job_manager, app.state.cleanup_manager
+    with TestClient(app) as a, TestClient(app) as b:
+        jid, path, headers = _submit(a)
+        job = manager._jobs[jid]
+        real_rename, real_write = Path.rename, Path.write_text
+        faults = 0
+
+        def cancel_on_claim(self, dst):
+            result = real_rename(self, dst)
+            if self == zone / "in" / jid and dst == zone / "work" / jid:
+                assert a.delete(path, headers=headers).status_code == 202
+            return result
+
+        def lose_ack(self, *args, **kwargs):
+            nonlocal faults
+            result = real_write(self, *args, **kwargs)
+            if self.parent == zone / "ready" and self.name.endswith(".cancelled.tmp"):
+                faults += 1
+                raise OSError(errno.EIO, "保留未发布的临时回执")
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "rename", cancel_on_claim)
+            patch.setattr(Path, "write_text", lose_ack)
+            process_job_dir(zone, jid)
+            assert faults == 1 and not (zone / "work" / jid).exists()
+            pdf.healthy = False
+            clock.advance(901)
+            manager.tick()
+            assert _pick_next_job(zone) is None and manager._active_job_id == jid
+            pdf.healthy = True
+            waiting = b.post(f"{API_PREFIX}/jobs", json=dict(
+                operation="compress", file_count=1, total_bytes_estimate=4096)).json()
+            assert waiting["status"] == "waiting"
+            other = manager._jobs[waiting["job_id"]]
+            manager.tick()
+            for count in range(1, 7):
+                probe = _pick_next_job(zone)
+                assert probe and probe != jid and not list((zone / "in" / probe).iterdir())
+                assert (zone / "in" / f"{probe}.cancel").is_file()
+                process_job_dir(zone, probe)
+                assert faults == count + 1
+                # 高频轮询不触发重发，临时回执、健康和空工作区均不放槽。
+                for _ in range(3):
+                    manager.tick()
+                assert _pick_next_job(zone) is None
+                assert manager._active_job_id == jid and not job.cleanup_confirmed
+                assert other.status == "waiting" and not other.input_bytes
+                assert (zone / "in" / f"{jid}.cancel").is_file()
+                assert len(job.sub_job_ids) <= 2
+                assert len(list((zone / "in").glob("*.cancel"))) <= 3
+                assert len(list((zone / "ready").iterdir())) <= 3
+                clock.advance(5)
+                assert a.delete(path, headers=headers).status_code == 202
+
+        probe = _pick_next_job(zone)
+        assert probe
+        process_job_dir(zone, probe)
+        ack = zone / "ready" / f"{probe}.cancelled"
+        assert ack.is_file()
+        with monkeypatch.context() as patch:
+            remove = cleanup._safe_remove
+            patch.setattr(cleanup, "_safe_remove", lambda p: False if p == ack else remove(p))
+            assert a.delete(path, headers=headers).status_code == 503
+            assert cleanup.degraded and ack.exists() and not job.cleanup_confirmed
+            assert manager._active_job_id == jid and other.status == "waiting"
+        state = a.get(path, headers=headers).json()
+        assert state["status"] == "cancelled" and state["cleanup_confirmed"]
+        assert not cleanup.degraded and not job.sub_job_ids
+        assert manager._active_job_id == other.job_id and other.status == "upload_ready"
+        assert not any(p for root in zones.values() for name in ("in", "work", "ready")
+                       for p in (root / name).iterdir())
+        assert b.delete(f"{API_PREFIX}/jobs/{other.job_id}", headers={
+            JOB_TOKEN_HEADER: waiting["job_token"]}).json()["cleanup_confirmed"]
+
+
+def test_stop_probe_request_write_failure_is_bounded_and_recoverable(tmp_path, monkeypatch):
+    from toolbox.pdf.adapter import _pick_next_job, process_job_dir
+
+    clock, zones, pdf, _, _, app = _build_multi_zone_env(tmp_path)
+    zone = zones["pdf"]
+    manager = app.state.job_manager
+    pdf.auto_claim_to_work = True
+    with TestClient(app) as client:
+        jid, path, headers = _submit(client)
+        assert client.delete(path, headers=headers).status_code == 202
+        attempts = 0
+        mkdir = Path.mkdir
+
+        def fail_after_marker(self, *args, **kwargs):
+            nonlocal attempts
+            if self.parent == zone / "in":
+                attempts += 1
+                raise OSError(errno.EIO, "探针目录暂不可写")
+            return mkdir(self, *args, **kwargs)
+
+        clock.advance(31)
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "mkdir", fail_after_marker)
+            for count in range(1, 5):
+                assert client.delete(path, headers=headers).status_code == 503
+                for _ in range(3):
+                    manager.tick()
+                assert attempts == count and app.state.cleanup_manager.degraded
+                assert len(manager._jobs[jid].sub_job_ids) == 1
+                assert len(list((zone / "in").glob("*.cancel"))) == 2
+                assert manager._active_job_id == jid and not manager._jobs[jid].cleanup_confirmed
+                clock.advance(5)
+        manager.tick()
+        probe = _pick_next_job(zone)
+        assert probe
+        process_job_dir(zone, probe)
+        assert client.get(path, headers=headers).json()["cleanup_confirmed"]
+        assert not app.state.cleanup_manager.degraded and manager._active_job_id is None
+        assert not list((zone / "in").iterdir())
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+def test_late_stop_ack_must_not_race_replacement_claim(tmp_path, monkeypatch, claimed):
+    from toolbox.pdf.adapter import _pick_next_job
+
+    clock, zones, pdf, _, _, app = _build_multi_zone_env(tmp_path)
+    pdf.auto_claim_to_work = True
+    manager, zone = app.state.job_manager, zones["pdf"]
+    with TestClient(app) as client:
+        jid, path, headers = _submit(client)
+        assert client.delete(path, headers=headers).status_code == 202
+        clock.advance(31)
+        manager.tick()
+        first = _pick_next_job(zone)
+        assert first
+        # 模拟先清 work、再发应答的执行器，暂停在两步之间。
+        (zone / "in" / first).rename(zone / "work" / first)
+        (zone / "work" / first).rmdir()
+        clock.advance(5)
+        manager.tick()
+        retry = _pick_next_job(zone)
+        assert retry and retry != first
+        clock.advance(901)
+        manager.tick()
+        assert len([p for p in (zone / "in").iterdir() if p.is_dir()]) == 1
+        assert manager._active_job_id == jid
+        (zone / "ready" / f"{first}.cancelled").touch()
+        if claimed:
+            # 在 API 尝试撤回重试探针的一瞬让执行器先领取。
+            rename = Path.rename
+            work = zone / "work" / retry
+
+            def claim_first(self, dst):
+                if self == zone / "in" / retry:
+                    rename(self, work)
+                return rename(self, dst)
+
+            monkeypatch.setattr(Path, "rename", claim_first)
+            assert client.delete(path, headers=headers).status_code == 202
+            assert work.is_dir() and manager._active_job_id == jid
+            (zone / "ready" / f"{retry}.cancelled").touch()
+            assert client.delete(path, headers=headers).status_code == 202
+            work.rmdir()
+        assert client.delete(path, headers=headers).json()["cleanup_confirmed"]
+        assert manager._active_job_id is None
+        assert not any(app.state.cleanup_manager.has_any_job_artifacts(p) for p in (jid, first, retry))
 
 
 def test_temp_budget_includes_manifest_and_can_reapply(tmp_path):

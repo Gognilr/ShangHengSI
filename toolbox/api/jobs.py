@@ -72,6 +72,7 @@ class ToolboxError(Exception):
 
 TERMINAL_STATUSES = frozenset({"failed", "cancelled", "expired", "cleaned"})
 ACTIVE_COUNT_STATUSES = frozenset({"waiting", "upload_ready", "processing", "cancelling", "cleanup_failed", "ready"})
+STOP_PROBE_RETRY_SECONDS = 5.0
 
 _ENGINE_LABELS = {
     "pdf": "PDF 内网处理",
@@ -140,6 +141,8 @@ class JobRecord:
     dispatch: tuple[EngineExecutor, str, int] | None = None
     step_max_output: int = 0
     stop_probe: str | None = None
+    stop_probe_spare: str | None = None
+    stop_probe_retry_mono: float = 0.0
 
     stage: str = "waiting"
     input_file_count: int = 0
@@ -432,24 +435,48 @@ class JobManager:
                     return ExecutionResult(ok=False, error_code="spool_full", error_message="结果校验临时空间不足，请分批重试。")
         return result
 
+    def _spool_stopped(self, job: JobRecord, executor: SpoolEngineClient, jid: str, step: int) -> bool:
+        """同一串行执行器最多保留两代空探针，任何时刻最多一件待领。"""
+        current, spare = job.stop_probe, job.stop_probe_spare
+        if current is None:
+            if executor.stop_confirmed(jid, step):
+                return True
+        elif executor.probe_acknowledged(current):
+            return True
+        elif executor.probe_queued(current):
+            # 原步骤或上一探针可能在重发后才应答。只有抢在领取前撤回
+            # 新探针才可采信旧回执，否则继续等新探针，避免清理后又写回。
+            previous_ack = (executor.probe_acknowledged(spare) if spare
+                            else executor.stop_confirmed(jid, step))
+            return previous_ack and executor.withdraw_unclaimed(current)
+
+        now = self._mono()
+        if (job.cancel_requested_mono is None
+                or now - job.cancel_requested_mono <= executor.ALIVE_MAX_AGE
+                or now < job.stop_probe_retry_mono or not executor.is_healthy()):
+            return False
+
+        # 限频只控制发信。即使目录空、心跳恢复，也要等明确回执才能放槽。
+        job.stop_probe_retry_mono = now + STOP_PROBE_RETRY_SECONDS
+        if spare is None:
+            spare = secrets.token_hex(16)
+            # 先登记再写，创建目录失败也能回收已落盘的取消标记。
+            job.stop_probe_spare = spare
+            job.sub_job_ids.append(spare)
+        # 串行执行器结束上一轮后才能领取当前探针。轮换前清除上一轮的
+        # 回执及临时件，也覆盖创建请求中途失败时留下的标记。
+        elif not self.cleanup.cleanup_job(spare) or self.cleanup.has_any_job_artifacts(spare):
+            raise OSError("停止探针清理失败")
+        executor.request_stop_probe(spare)
+        job.stop_probe, job.stop_probe_spare = spare, current
+        return False
+
     def _stop_step(self, job: JobRecord) -> bool:
         if job.dispatch is None:
             return True
         executor, jid, step = job.dispatch
         if isinstance(executor, SpoolEngineClient):
-            if job.stop_probe:
-                if not executor.probe_acknowledged(job.stop_probe):
-                    return False
-            elif not executor.stop_confirmed(jid, step):
-                # 若进程在回执前崩溃，恢复后的同一串行执行器需显式确认它已
-                # 回到收件循环。健康、超时本身绝不释放槽位。
-                if (job.cancel_requested_mono is not None
-                        and self._mono() - job.cancel_requested_mono > executor.ALIVE_MAX_AGE
-                        and executor.is_healthy()):
-                    probe = secrets.token_hex(16)
-                    job.sub_job_ids.append(probe)
-                    executor.request_stop_probe(probe)
-                    job.stop_probe = probe
+            if not self._spool_stopped(job, executor, jid, step):
                 return False
         else:
             executor.cancel(jid)
@@ -508,6 +535,7 @@ class JobManager:
         job.error_page_number = page_number
         job.output_path = None
         job.sub_job_ids.clear()
+        job.stop_probe = job.stop_probe_spare = None
         job.pipeline = None
 
         if self._active_job_id == job.job_id:
@@ -540,6 +568,8 @@ class JobManager:
         """只认本次交接的停止依据。失联、超时、目录消失均不代表执行端退出。"""
         if job.downloading:
             return False
+        if job.dispatch and job.status == "cleanup_failed" and self._mono() < job.stop_probe_retry_mono:
+            return False  # 探针写入失败，限频期间维持降级和 503。
         try:
             if not self._stop_step(job):
                 job.status = job.stage = "cancelling"
