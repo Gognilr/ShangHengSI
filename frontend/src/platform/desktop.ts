@@ -1,5 +1,4 @@
 import type {
-  AssistConfirmInviteParams,
   AssistConfirmInviteResult,
   BoundOriginal, StorageMode,
   BusyGuardKind,
@@ -157,12 +156,8 @@ export const desktopPlatform: PlatformAdapter = {
         }
       }
     },
-    async confirmInvite(params: AssistConfirmInviteParams): Promise<AssistConfirmInviteResult> {
-      return await invokeDesktop<AssistConfirmInviteResult>('desktop_assist_confirm_invite', {
-        targetDeviceSessionId: params.targetDeviceSessionId,
-        requestedMode: params.requestedMode,
-        reasonCategory: params.reasonCategory,
-      })
+    async confirmInvite(invitation): Promise<AssistConfirmInviteResult> {
+      return invokeDesktop<AssistConfirmInviteResult>('desktop_assist_confirm_invite', { invitation })
     },
     async endSession(sessionId: string, reason?: string): Promise<void> {
       await invokeDesktop<void>('desktop_assist_end_session', { sessionId, reason })

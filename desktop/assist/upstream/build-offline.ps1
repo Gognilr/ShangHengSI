@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     商衡 SI 远程协助受管 CrossDesk 原生组件离线装配校验脚本（SI-02B）。
 .DESCRIPTION
@@ -38,6 +38,9 @@ foreach ($file in $RequiredFiles) {
         throw "缺少必需的离线编译产物：$src（请先按 desktop/assist/upstream/PATCHES.md 在隔离构建机完成编译）"
     }
 }
+
+# 先验证真实产物。旧程序即使同名也不能覆盖运行目录或写入二期清单。
+& "$AssistRoot\tests\agent-offline.ps1" -Agent (Join-Path $ArtifactsDir 'shangheng-assist-agent.exe')
 
 New-Item -ItemType Directory -Force -Path $RuntimeDir | Out-Null
 

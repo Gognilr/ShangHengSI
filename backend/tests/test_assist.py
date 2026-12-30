@@ -51,6 +51,17 @@ def _bind_desktop(client, csrf: str, *, device_name: str, ip: str) -> tuple[str,
     return data["device_token"], data["device_session_id"]
 
 
+CAPS = {
+    "protocol": 2, "modes": ["view_only", "control"], "extras": ["files"],
+    "topology_version": "topology-1",
+    "displays": [{"screen_id": "Display0", "width": 1920, "height": 1080,
+                  "scale_percent": 100, "is_primary": True}],
+}
+SCOPE = {"screen_ids": ["Display0"], "topology_version": "topology-1", "extras": []}
+OFFER = {"viewer_id": "C-123456789", "host_id": "234567891",
+         "invite_id": "a" * 32, "code": "ABCDEFGH"}
+
+
 def _report_presence(
     client,
     device_token: str,
@@ -60,13 +71,15 @@ def _report_presence(
     screen_locked: bool = False,
     busy: bool = False,
     component_ready: bool = True,
+    capabilities=CAPS,
 ):
     return client.post(
         "/api/v1/assist/presence",
         json={
             "instance_id": instance_id,
             "client_version": "3.2612.14",
-            "component_version": "1.0.0",
+            "component_version": "0.2.1-ra2",
+            "capabilities": capabilities,
             "component_ready": component_ready,
             "screen_locked": screen_locked,
             "busy": busy,
@@ -88,10 +101,12 @@ def _invite_with_native_confirm(
     reason_category: str = "print_issue",
     reason_note: str | None = "排查打印边距",
 ):
+    # 发起与创建必须严格同一份快照
     r_conf = admin_client.post(
         "/api/v1/assist/device/confirm",
         json={
             "instance_id": admin_instance_id,
+            **SCOPE, "reason_note": reason_note,
             "target_device_session_id": target_device_id,
             "requested_mode": requested_mode,
             "reason_category": reason_category,
@@ -108,7 +123,7 @@ def _invite_with_native_confirm(
             "requested_mode": requested_mode,
             "reason_category": reason_category,
             "reason_note": reason_note,
-            "confirm_token": confirm_token,
+            **SCOPE, "confirm_token": confirm_token,
         },
         headers={"X-CSRF-Token": admin_csrf, "X-Forwarded-For": admin_ip},
     )
@@ -235,6 +250,154 @@ def test_presence_does_not_extend_login_and_device_filtering(make_user, login, d
     assert r_self.json()["code"] == "ASSIST_SELF_TARGET"
 
 
+def _pair(adm, adm_tok, emp, emp_tok, sid, subnet, *, suffix_target=".2", offer=OFFER):
+    def beat(admin, **kwargs):
+        client, token, inst, suffix = (adm, adm_tok, "a-1", ".1") if admin else (emp, emp_tok, "e-1", suffix_target)
+        r = client.post(
+            f"/api/v1/assist/sessions/{sid}/heartbeat",
+            json={"instance_id": inst, "status_bar_visible": not admin, **kwargs},
+            headers={"Authorization": f"Bearer {token}", "X-Forwarded-For": subnet + suffix},
+        )
+        assert r.status_code == 200
+        return r.json()
+
+    assert beat(True, viewer_id=offer["viewer_id"])["status"] == "accepted"
+    assert beat(False)["viewer_id"] == offer["viewer_id"]
+    assert beat(False, handoff=offer)["handoff"] is None
+    assert offer["code"] not in adm.get(f"/api/v1/assist/sessions/{sid}").text
+    assert beat(True)["handoff"] == offer
+    assert beat(True)["handoff"] is None
+    assert beat(False, consumed_id=offer["invite_id"], state="connected")["status"] == "accepted"
+    assert beat(True, state="connected")["status"] == "active"
+    return beat
+
+
+def test_multiple_targets_independent_leases(make_user, login, clock):
+    """同一管理端两台目标，第一台有双屏，实际入口只授权其主屏。"""
+    subnet = "10.20.3"
+    make_user("helper", role="sys_admin")
+    admin, csrf = login("helper")
+    token, _ = _bind_desktop(admin, csrf, device_name="管理机", ip=subnet + ".1")
+
+    def presence():
+        return _report_presence(admin, token, instance_id="a-1", ip=subnet + ".1").json()
+
+    presence()
+    dual = {**CAPS, "displays": [*CAPS["displays"], {
+        "screen_id": "Display1", "width": 2560, "height": 1440,
+        "scale_percent": 150, "is_primary": False,
+    }]}
+
+    def invite(device):
+        return _invite_with_native_confirm(admin, csrf, token, admin_instance_id="a-1",
+                                           admin_ip=subnet + ".1", target_device_id=device)
+
+    sessions = []
+    for name, suffix, caps in [("alpha", ".2", dual), ("beta", ".3", CAPS)]:
+        make_user(name, role="user")
+        employee, xsrf = login(name)
+        ip = subnet + suffix
+        auth, device = _bind_desktop(employee, xsrf, device_name=name, ip=ip)
+        assert _report_presence(employee, auth, instance_id="e-1", ip=ip, capabilities=caps).status_code == 200
+        created = invite(device)
+        assert created.status_code == 201, created.text
+        sid = created.json()["id"]
+        decision = employee.post(
+            f"/api/v1/assist/sessions/{sid}/decision",
+            json={"decision": "accept", "instance_id": "e-1"},
+            headers={"Authorization": f"Bearer {auth}", "X-Forwarded-For": ip},
+        )
+        assert decision.json()["granted_scope"]["displays"] == CAPS["displays"]
+        offer = OFFER if not sessions else dict(OFFER, viewer_id="C-345678912", host_id="456789123", invite_id="b" * 32)
+        beat = _pair(admin, token, employee, auth, sid, subnet, suffix_target=suffix, offer=offer)
+        sessions.append((sid, device, beat))
+    (first, device, _), (second, _, renew) = sessions
+    assert invite(device).json()["code"] == "ASSIST_TARGET_BUSY"
+    assert {s["session_id"] for s in presence()["active_sessions"]} == {first, second}
+    for _ in range(3):
+        clock.advance(seconds=5)
+        for side in (True, False):
+            assert renew(side, state="connected")["status"] == "active"
+    state = presence()
+    assert [s["session_id"] for s in state["active_sessions"]] == [second]
+    assert [(s["session_id"], s["end_reason"]) for s in state["recent_ended"]] == [(first, "heartbeat_timeout")]
+    assert renew(True, state="connected")["granted_mode"] == "view_only"
+
+
+def test_snapshot_cancel_and_topology(make_user, login, clock):
+    make_user("a", role="sys_admin")
+    make_user("e", role="user")
+    a, csrf = login("a")
+    e, e_csrf = login("e")
+    at, _ = _bind_desktop(a, csrf, device_name="管理机", ip="10.0.0.1")
+    et, eid = _bind_desktop(e, e_csrf, device_name="目标", ip="10.0.0.2")
+    assert _report_presence(a, at, instance_id="a", ip="10.0.0.1").status_code == 200
+
+    def report(caps):
+        return _report_presence(e, et, instance_id="e", ip="10.0.0.2", capabilities=caps)
+
+    assert report(None).status_code == 200
+    device = next(x for x in a.get("/api/v1/assist/devices").json()["items"] if x["device_session_id"] == eid)
+    assert not device["can_assist"] and "更新" in device["unavailable_reason"]
+    assert report(CAPS).status_code == 200
+    snapshot = {**SCOPE, "target_device_session_id": eid, "requested_mode": "view_only",
+                "reason_category": "other", "reason_note": "虚构说明"}
+    def confirm(**changes):
+        return a.post("/api/v1/assist/device/confirm", json={"instance_id": "a", **snapshot, **changes},
+                      headers={"Authorization": f"Bearer {at}", "X-Forwarded-For": "10.0.0.1"})
+
+    def create(token, **changes):
+        return a.post("/api/v1/assist/sessions", json={**snapshot, "confirm_token": token, **changes},
+                      headers={"X-CSRF-Token": csrf, "X-Forwarded-For": "10.0.0.1"})
+
+    assert report({**CAPS, "modes": ["view_only"]}).status_code == 200
+    assert confirm(requested_mode="control").status_code == 409
+    extra_screen = {**CAPS["displays"][0], "screen_id": "Display1", "is_primary": False}
+    assert report({**CAPS, "displays": [*CAPS["displays"], extra_screen]}).status_code == 200
+    both = dict(requested_mode="control", extras=["files"], screen_ids=["Display0", "Display1"])
+    granted = confirm(**both)
+    assert granted.status_code == 200
+    assert create(granted.json()["confirm_token"], **{**both, "screen_ids": ["Display1"]}).status_code == 403
+    assert confirm(**{**both, "screen_ids": ["Display1", "Display1"]}).status_code == 409
+    assert confirm(**{**both, "extras": ["microphone"]}).status_code == 409
+    assert report(CAPS).status_code == 200
+    assert confirm(extras=["files"]).status_code == 409  # 两端自报不能替代服务端准入
+    token = confirm().json()["confirm_token"]
+    assert create(token, reason_note="更改").status_code == 403
+    assert create(token).status_code == 403
+    token = confirm().json()["confirm_token"]
+    sid = create(token).json()["id"]
+    assert create(token).status_code == 403
+    assert a.post(f"/api/v1/assist/sessions/{sid}/end", json={}, headers={"X-CSRF-Token": csrf}).status_code == 200
+    def accept():
+        return e.post(f"/api/v1/assist/sessions/{sid}/decision", json={"instance_id": "e", "decision": "accept"},
+                      headers={"Authorization": f"Bearer {et}", "X-Forwarded-For": "10.0.0.2"})
+    assert accept().status_code == 409
+    sid = create(confirm().json()["confirm_token"]).json()["id"]
+    clock.advance(seconds=17)
+    p = report(CAPS).json()
+    assert (datetime.fromisoformat(p["pending_invite"]["invite_expires_at"]) -
+            datetime.fromisoformat(p["server_time"])).total_seconds() == 43
+    assert report({**CAPS, "topology_version": "changed"}).status_code == 200
+    assert accept().status_code == 409
+    assert a.get(f"/api/v1/assist/sessions/{sid}").json()["end_reason"] == "device_changed"
+
+
+    assert report(CAPS).status_code == 200
+    for body, reason in [
+        ({"status_bar_visible": False}, "client_exit"),
+        ({"status_bar_visible": True, "consumed_id": "wrong-generation"}, "connect_failed"),
+    ]:
+        sid = create(confirm().json()["confirm_token"]).json()["id"]
+        assert accept().status_code == 200
+        assert e.post(f"/api/v1/assist/sessions/{sid}/end", json={},
+                      headers={"X-CSRF-Token": e_csrf}).status_code == 403
+        beat = e.post(f"/api/v1/assist/sessions/{sid}/heartbeat", json={"instance_id": "e", **body},
+                      headers={"Authorization": f"Bearer {et}", "X-Forwarded-For": "10.0.0.2"})
+        assert beat.json()["end_reason"] == reason
+        assert beat.json()["should_stop"] and beat.json()["handoff"] is None
+
+
 def test_full_lifecycle_downgrade_idempotent_end_and_audit(make_user, login, db_sessionmaker, clock):
     """完整流转：邀请 -> 拒绝 -> 重发 -> 批准不越界 -> 接受 -> 建连 -> 员工降权 -> 幂等结束 -> 审计查询。"""
     make_user("u_admin", role="sys_admin")
@@ -265,7 +428,11 @@ def test_full_lifecycle_downgrade_idempotent_end_and_audit(make_user, login, db_
         headers={"Authorization": f"Bearer {emp_tok}", "X-Forwarded-For": "10.20.2.2"},
     )
     assert r_exceed.status_code == 422
-    assert r_exceed.json()["code"] == "ASSIST_MODE_EXCEEDS_REQUEST"
+    assert emp_c.post(
+        f"/api/v1/assist/sessions/{sid1}/decision",
+        json={"decision": "accept", "instance_id": "e-1", "screen_id": "Display1"},
+        headers={"Authorization": f"Bearer {emp_tok}", "X-Forwarded-For": "10.20.2.2"},
+    ).status_code == 422
 
     r_rej = emp_c.post(
         f"/api/v1/assist/sessions/{sid1}/decision",
@@ -298,16 +465,18 @@ def test_full_lifecycle_downgrade_idempotent_end_and_audit(make_user, login, db_
         headers={"X-CSRF-Token": other_csrf},
     ).status_code == 404
 
-    # 员工接受并选屏
+    # 员工仅接受原申请
     r_acc = emp_c.post(
         f"/api/v1/assist/sessions/{sid2}/decision",
-        json={"decision": "control", "instance_id": "e-1", "screen_id": "display-2", "screen_label": "显示器 2 (1920x1080)"},
+        json={"decision": "accept", "instance_id": "e-1"},
         headers={"Authorization": f"Bearer {emp_tok}", "X-Forwarded-For": "10.20.2.2"},
     )
     assert r_acc.status_code == 200, r_acc.text
     assert r_acc.json()["status"] == "accepted"
     assert r_acc.json()["granted_mode"] == "control"
-    assert r_acc.json()["screen_id"] == "display-2"
+    assert r_acc.json()["screen_id"] == "Display0"
+    assert r_acc.json()["granted_scope"] == r2.json()["requested_scope"]
+    _pair(adm_c, adm_tok, emp_c, emp_tok, sid2, "10.20.2")
 
     # 5 秒后双端上报建连成功
     clock.advance(seconds=5)
@@ -325,7 +494,7 @@ def test_full_lifecycle_downgrade_idempotent_end_and_audit(make_user, login, db_
     clock.advance(seconds=5)
     hb_e = emp_c.post(
         f"/api/v1/assist/sessions/{sid2}/heartbeat",
-        json={"instance_id": "e-1", "state": "connected", "downgrade_to_view_only": True},
+        json={"instance_id": "e-1", "state": "connected", "status_bar_visible": True, "downgrade_to_view_only": True},
         headers={"Authorization": f"Bearer {emp_tok}", "X-Forwarded-For": "10.20.2.2"},
     )
     assert hb_e.status_code == 200
@@ -343,7 +512,7 @@ def test_full_lifecycle_downgrade_idempotent_end_and_audit(make_user, login, db_
     # 员工结束并重复调用一次：第二次幂等，不重复写审计
     end1 = emp_c.post(
         f"/api/v1/assist/sessions/{sid2}/end",
-        json={},
+        json={"instance_id": "e-1"},
         headers={"Authorization": f"Bearer {emp_tok}", "X-Forwarded-For": "10.20.2.2"},
     )
     assert end1.status_code == 200
@@ -376,13 +545,63 @@ def test_full_lifecycle_downgrade_idempotent_end_and_audit(make_user, login, db_
     r_audit = adm_c.get("/api/v1/assist/audit")
     assert r_audit.status_code == 200
     assert r_audit.json()["total"] == 2
+    assert "排查打印边距" not in r_audit.text and OFFER["code"] not in r_audit.text
     r_sys_audit = adm_c.get("/api/v1/admin/audit-logs", params={"action": "assist_downgrade"})
     assert r_sys_audit.status_code == 200
     assert r_sys_audit.json()["total"] == 1
 
 
+@pytest.mark.parametrize("first,seconds", [("end", 15), ("heartbeat", 15), ("end", 14)])
+def test_active_lease_end_order(make_user, login, db_sessionmaker, clock, first, seconds):
+    """员工最后一次续期后，结束请求和管理员心跳先后到达。未到期的真实连接失败保持原义。"""
+    make_user("a", role="sys_admin")
+    make_user("e", role="user")
+    adm, csrf = login("a")
+    emp, emp_csrf = login("e")
+    at, _ = _bind_desktop(adm, csrf, device_name="管理机", ip="10.20.3.1")
+    et, eid = _bind_desktop(emp, emp_csrf, device_name="员工机", ip="10.20.3.2")
+    assert _report_presence(adm, at, instance_id="a-1", ip="10.20.3.1").status_code == 200
+    assert _report_presence(emp, et, instance_id="e-1", ip="10.20.3.2").status_code == 200
+    sid = _invite_with_native_confirm(
+        adm, csrf, at, admin_instance_id="a-1", admin_ip="10.20.3.1", target_device_id=eid,
+    ).json()["id"]
+    path = f"/api/v1/assist/sessions/{sid}"
+    headers = {"Authorization": f"Bearer {et}", "X-Forwarded-For": "10.20.3.2"}
+    assert emp.post(f"{path}/decision", headers=headers,
+                    json={"instance_id": "e-1", "decision": "accept"}).status_code == 200
+    beat = _pair(adm, at, emp, et, sid, "10.20.3")
+    clock.advance(seconds=10)
+    assert beat(True, state="connected")["status"] == "active"
+
+    def end(reason):
+        return emp.post(f"{path}/end", headers=headers, json={"instance_id": "e-1", "reason": reason})
+
+    # 仍不允许客户端指定超时。原版宿主将本机租约失效上报为 connect_failed。
+    assert end("heartbeat_timeout").status_code == 422
+    clock.advance(seconds=seconds - 10)
+    if first == "end":
+        ended = end("connect_failed").json()
+    hb = beat(True, state="connected")
+    if first == "heartbeat":
+        ended = end("connect_failed").json()
+
+    expected = "heartbeat_timeout" if seconds == 15 else "connect_failed"
+    assert ended["end_reason"] == expected
+    assert ended["already_ended"] is (first == "heartbeat")
+    assert (ended["ended_by"] is None) is (seconds == 15)
+    assert hb["should_stop"] and hb["end_reason"] == expected
+    assert adm.get(path).json()["end_reason"] == expected
+    assert beat(False, state="connected")["end_reason"] == expected
+    with db_sessionmaker() as db:
+        details = db.scalars(select(AuditLog.detail).where(
+            AuditLog.target_type == "assist_session", AuditLog.target_id == sid,
+            AuditLog.action == "assist_end",
+        ))
+        assert [d["end_reason"] for d in details] == [expected]
+
+
 def test_controlled_clock_timeouts_and_invalidation(make_user, login, db_sessionmaker, clock):
-    """可控时钟覆盖：邀请 60s 过期、建连 20s 超时、续期失联 15s、总时长 30m、IP 变更与权限撤销。"""
+    """可控时钟覆盖：邀请 60s 过期、建连 20s 超时、续期失联 15s、持续活动超过 30 分钟及空闲、IP 变更与权限撤销。"""
     u_adm = make_user("u_admin", role="sys_admin")
     make_user("u_emp", role="user")
 
@@ -406,7 +625,7 @@ def test_controlled_clock_timeouts_and_invalidation(make_user, login, db_session
     clock.advance(seconds=61)
     r_late = emp_c.post(
         f"/api/v1/assist/sessions/{sid_exp}/decision",
-        json={"decision": "view_only", "instance_id": "e-1", "screen_id": "display-1"},
+        json={"decision": "accept", "instance_id": "e-1"},
         headers={"Authorization": f"Bearer {emp_tok}", "X-Forwarded-For": "10.20.3.2"},
     )
     assert r_late.status_code == 409
@@ -426,7 +645,7 @@ def test_controlled_clock_timeouts_and_invalidation(make_user, login, db_session
     sid_conn = r_inv2.json()["id"]
     assert emp_c.post(
         f"/api/v1/assist/sessions/{sid_conn}/decision",
-        json={"decision": "view_only", "instance_id": "e-1", "screen_id": "display-1"},
+        json={"decision": "accept", "instance_id": "e-1"},
         headers={"Authorization": f"Bearer {emp_tok}", "X-Forwarded-For": "10.20.3.2"},
     ).status_code == 200
 
@@ -440,57 +659,47 @@ def test_controlled_clock_timeouts_and_invalidation(make_user, login, db_session
     assert hb_timeout.json()["should_stop"] is True
     assert hb_timeout.json()["end_reason"] == "connect_timeout"
 
-    # 3. 活跃期满 30 分钟 -> max_duration_reached
-    assert _report_presence(adm_c, adm_tok, instance_id="a-1", ip="10.20.3.1").status_code == 200
-    assert _report_presence(emp_c, emp_tok, instance_id="e-1", ip="10.20.3.2").status_code == 200
-    r_inv3 = _invite_with_native_confirm(
-        adm_c, adm_csrf, adm_tok,
-        admin_instance_id="a-1", admin_ip="10.20.3.1",
-        target_device_id=emp_dev,
-    )
-    sid_max = r_inv3.json()["id"]
-    assert emp_c.post(
-        f"/api/v1/assist/sessions/{sid_max}/decision",
-        json={"decision": "view_only", "instance_id": "e-1", "screen_id": "display-1"},
-        headers={"Authorization": f"Bearer {emp_tok}", "X-Forwarded-For": "10.20.3.2"},
-    ).status_code == 200
-    assert adm_c.post(
-        f"/api/v1/assist/sessions/{sid_max}/heartbeat",
-        json={"instance_id": "a-1", "state": "connected"},
-        headers={"Authorization": f"Bearer {adm_tok}", "X-Forwarded-For": "10.20.3.1"},
-    ).status_code == 200
+    # 3. 只推进活动起点，不省略真实的双端续期、活动及失联检查
+    def new_pair():
+        for c, token, inst, ip in ((adm_c, adm_tok, "a-1", "10.20.3.1"), (emp_c, emp_tok, "e-1", "10.20.3.2")):
+            assert _report_presence(c, token, instance_id=inst, ip=ip).status_code == 200
+        sid = _invite_with_native_confirm(
+            adm_c, adm_csrf, adm_tok, admin_instance_id="a-1", admin_ip="10.20.3.1",
+            target_device_id=emp_dev,
+        ).json()["id"]
+        assert emp_c.post(
+            f"/api/v1/assist/sessions/{sid}/decision",
+            json={"decision": "accept", "instance_id": "e-1"},
+            headers={"Authorization": f"Bearer {emp_tok}", "X-Forwarded-For": "10.20.3.2"},
+        ).status_code == 200
+        return sid, _pair(adm_c, adm_tok, emp_c, emp_tok, sid, "10.20.3")
 
-    clock.advance(minutes=30, seconds=1)
-    hb_max = emp_c.post(
-        f"/api/v1/assist/sessions/{sid_max}/heartbeat",
-        json={"instance_id": "e-1", "state": "connected"},
-        headers={"Authorization": f"Bearer {emp_tok}", "X-Forwarded-For": "10.20.3.2"},
-    )
-    assert hb_max.status_code == 200
-    assert hb_max.json()["should_stop"] is True
-    assert hb_max.json()["end_reason"] == "max_duration_reached"
+    sid, beat = new_pair()
+    for seconds in range(5, 1811, 5):
+        clock.advance(seconds=5)
+        assert beat(True, state="connected", activity_age_seconds=1)["status"] == "active"
+        assert not beat(False, state="connected")["should_stop"]
+    assert "max_expires_at" not in adm_c.get(f"/api/v1/assist/sessions/{sid}").json()
+    for reminder in range(2):
+        for _ in range(30):
+            clock.advance(seconds=10)
+            beat(True, state="connected")
+            hb = beat(False, state="connected")
+        assert hb["idle_remaining_seconds"] in (29, 30)
+        if reminder == 0:
+            assert beat(False, state="connected", activity_age_seconds=0)["idle_remaining_seconds"] is None
+    for _ in range(2):
+        clock.advance(seconds=10)
+        beat(True, state="connected")
+        beat(False, state="connected")
+    clock.advance(seconds=10)
+    assert beat(False, state="connected")["end_reason"] == "idle_timeout"
 
-    # 4. 活跃期 15 秒失联 -> heartbeat_timeout
-    assert _report_presence(adm_c, adm_tok, instance_id="a-1", ip="10.20.3.1").status_code == 200
-    assert _report_presence(emp_c, emp_tok, instance_id="e-1", ip="10.20.3.2").status_code == 200
-    r_inv4 = _invite_with_native_confirm(
-        adm_c, adm_csrf, adm_tok,
-        admin_instance_id="a-1", admin_ip="10.20.3.1",
-        target_device_id=emp_dev,
-    )
-    sid_hb = r_inv4.json()["id"]
-    assert emp_c.post(
-        f"/api/v1/assist/sessions/{sid_hb}/decision",
-        json={"decision": "view_only", "instance_id": "e-1", "screen_id": "display-1"},
-        headers={"Authorization": f"Bearer {emp_tok}", "X-Forwarded-For": "10.20.3.2"},
-    ).status_code == 200
-    assert adm_c.post(
-        f"/api/v1/assist/sessions/{sid_hb}/heartbeat",
-        json={"instance_id": "a-1", "state": "connected"},
-        headers={"Authorization": f"Bearer {adm_tok}", "X-Forwarded-For": "10.20.3.1"},
-    ).status_code == 200
-
-    clock.advance(seconds=16)
+    # 4. 活跃期任何一端失联恰好 15 秒即停止
+    sid_hb, beat = new_pair()
+    clock.advance(seconds=10)
+    assert beat(True, state="connected")["status"] == "active"
+    clock.advance(seconds=5)
     hb_lost = adm_c.post(
         f"/api/v1/assist/sessions/{sid_hb}/heartbeat",
         json={"instance_id": "a-1", "state": "connected"},

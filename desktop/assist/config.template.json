@@ -1,8 +1,8 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "signaling": {
     "wss_url": "wss://assist.internal.example/ws/signal",
-    "trusted_ca_pem_path": "certs/enterprise-root-ca.pem",
+    "trusted_ca_pem_path": "enterprise-ca.crt",
     "verify_tls_cert": true,
     "client_agent_header": "ShangHeng-Assist-Managed/0.1",
     "connect_window_seconds": 20,
@@ -25,7 +25,8 @@
     "fail_closed_on_direct_error": true
   },
   "capture_and_input": {
-    "single_screen_only": true,
+    "single_screen_only": false,
+    "require_employee_grant": true,
     "max_stream_height": 1080,
     "fallback_stream_height": 720,
     "preserve_host_resolution": true,

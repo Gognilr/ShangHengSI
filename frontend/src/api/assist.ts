@@ -12,7 +12,35 @@ export type AssistReasonCategory =
 export type AssistSessionStatus = 'pending' | 'accepted' | 'active' | 'ended'
 export type AssistDeviceStatus = 'available' | 'busy' | 'locked' | 'component_unavailable' | 'offline'
 
+export type AssistExtra = 'clipboard' | 'files' | 'system_audio' | 'microphone' | 'display_settings'
+export interface AssistDisplay {
+  screen_id: string
+  is_primary: boolean
+  width: number
+  height: number
+  scale_percent: number
+}
+export interface AssistScope {
+  topology_version: string
+  displays: AssistDisplay[]
+  extras: AssistExtra[]
+}
+export interface AssistCapabilities extends AssistScope {
+  protocol: number
+  modes: AssistMode[]
+}
+export interface AssistInvitation {
+  readonly target_device_session_id: string
+  readonly reason_category: AssistReasonCategory
+  readonly reason_note: string | null
+  readonly requested_mode: AssistMode
+  readonly topology_version: string
+  readonly screen_ids: readonly string[]
+  readonly extras: readonly AssistExtra[]
+}
+
 export interface AssistDevice {
+  capabilities: AssistCapabilities | null
   device_session_id: string
   user_id: string
   username: string
@@ -57,7 +85,10 @@ export interface AssistSession {
   accepted_at: string | null
   connect_expires_at: string | null
   connected_at: string | null
-  max_expires_at: string | null
+  server_time: string
+  requested_scope: AssistScope | null
+  granted_scope: AssistScope | null
+  historical_deadline: string | null
   ended_at: string | null
   already_ended: boolean
 }
@@ -112,7 +143,7 @@ export const ASSIST_END_REASON_LABELS: Record<string, string> = {
   target_ended: '员工已结束',
   idle_timeout: '空闲超时自动结束',
   heartbeat_timeout: '心跳失联已断开',
-  max_duration_reached: '已达 30 分钟时长上限',
+  max_duration_reached: '旧版协助已达时限',
   screen_locked: '锁屏或安全桌面触发结束',
   connect_failed: '局域网直连失败',
   client_exit: '客户端退出或注销',
@@ -127,17 +158,51 @@ export function assistEndReasonLabel(code: string | null | undefined): string {
   return ASSIST_END_REASON_LABELS[code] ?? code
 }
 
+export function assistDisplayLabel(display: AssistDisplay) {
+  const name = display.is_primary ? '主显示器' : '扩展显示器'
+  const number = Number(display.screen_id.replace(/^Display/, '')) + 1
+  return `${name} ${number}（${display.width}×${display.height}）`
+}
+
+/** 从最后一次刷新核实的设备生成快照，确认期间设备、表单变化均不得改变此请求。 */
+export function assistInvitation(
+  target: AssistDevice,
+  request: Pick<AssistInvitation, 'reason_category'> & Partial<Omit<AssistInvitation,
+    'target_device_session_id' | 'topology_version' | 'reason_category'>>,
+): AssistInvitation {
+  const caps = target.capabilities
+  const mode = request.requested_mode ?? 'view_only'
+  if (!target.can_assist || target.is_self_device || !caps || caps.protocol !== 2 || !caps.modes.includes(mode))
+    throw new Error('电脑或权限不可用，请刷新后重新申请')
+  const primary = caps.displays.find(d => d.is_primary)
+  const ids = request.screen_ids ? [...request.screen_ids] : primary ? [primary.screen_id] : []
+  const extras = [...new Set(request.extras)]
+  if (!ids.length || new Set(ids).size !== ids.length
+      || ids.some(id => !caps.displays.some(d => d.screen_id === id))
+      || extras.some(e => !caps.extras.includes(e) || (mode === 'view_only' && e !== 'system_audio')))
+    throw new Error('屏幕或权限不可用，请刷新后重新申请')
+  const note = request.reason_note?.trim() || null
+  if (note && Array.from(note).length > 120) throw new Error('补充说明最多 120 字')
+  return Object.freeze({
+    target_device_session_id: target.device_session_id, requested_mode: mode,
+    reason_category: request.reason_category, reason_note: note,
+    screen_ids: Object.freeze(ids), topology_version: caps.topology_version, extras: Object.freeze(extras),
+  })
+}
+
+export async function sendAssistInvitation(
+  snapshot: AssistInvitation,
+  confirm: (request: AssistInvitation) => Promise<{ confirmToken: string }>,
+  stillCurrent: () => boolean,
+): Promise<AssistSession> {
+  const { confirmToken } = await confirm(snapshot)
+  if (!stillCurrent()) throw new Error('电脑状态已改变，请重新申请')
+  return http.post<AssistSession>('/assist/sessions', { ...snapshot, confirm_token: confirmToken })
+}
+
 export const assistApi = {
   listDevices: (params?: { username?: string; ip?: string }) =>
     http.get<{ items: AssistDevice[] }>('/assist/devices', params),
-
-  createSession: (payload: {
-    target_device_session_id: string
-    requested_mode: AssistMode
-    reason_category: AssistReasonCategory
-    reason_note?: string | null
-    confirm_token: string
-  }) => http.post<AssistSession>('/assist/sessions', payload),
 
   getSession: (sessionId: string) => http.get<AssistSession>(`/assist/sessions/${sessionId}`),
 

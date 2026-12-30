@@ -1118,6 +1118,22 @@ pub fn run() {
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("启动商衡SI桌面客户端失败");
+        .build(tauri::generate_context!())
+        .expect("启动商衡SI桌面客户端失败")
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested { code: None, api, .. } => {
+                // 二级释放最后一个 WebView 后，托盘收件和原生员工窗仍须工作。
+                let state = app.state::<AppState>();
+                if state.lifecycle.phase() == LifecyclePhase::Destroyed
+                    && !state.explicit_quit.load(Ordering::Acquire)
+                {
+                    api.prevent_exit();
+                }
+            }
+            tauri::RunEvent::Exit => {
+                app.state::<AppState>().explicit_quit.store(true, Ordering::Release);
+                app.state::<assist::AssistRuntime>().stop_all(None, "client_exit");
+            }
+            _ => {}
+        });
 }

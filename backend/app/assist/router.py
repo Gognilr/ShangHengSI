@@ -3,7 +3,7 @@ import uuid
 from contextlib import contextmanager
 from typing import Iterator, Optional
 
-from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 from sqlalchemy.orm import Session as DbSession
 
 from app.assist import service as svc
@@ -24,7 +24,7 @@ from app.assist.schemas import (
 )
 from app.db.session import get_db
 from app.security import permissions as P
-from app.security.sessions import AuthContext, client_ip, require_auth
+from app.security.sessions import AuthContext, client_ip, extract_bearer_token, require_auth
 
 router = APIRouter(prefix="/assist")
 _audit_perm = P.require("sys.audit")
@@ -61,7 +61,7 @@ def post_presence(body: PresenceIn, request: Request) -> PresenceOut:
     # 已有待决定邀请、活跃会话或刚结束事件时直接返回；否则若请求长轮询则释放 DB 后等待
     has_immediate_event = (
         out.pending_invite is not None
-        or out.active_session is not None
+        or bool(out.active_sessions)
         or bool(out.recent_ended)
     )
     if body.wait_seconds > 0 and not has_immediate_event:
@@ -132,7 +132,7 @@ def post_decision(
     request: Request,
     db: DbSession = Depends(get_db),
 ) -> AssistSessionOut:
-    """员工原生端对协助邀请作出决定（拒绝 / 仅看 / 允许控制）。"""
+    """员工原生端对协助邀请作出决定（拒绝或接受完整申请）。"""
     dctx = svc.resolve_assist_device_auth(request, db)
     out, notify_ids = svc.decide_assist_session(db, dctx, session_id, body, client_ip(request))
     if notify_ids:
@@ -145,10 +145,12 @@ def post_heartbeat(
     session_id: str,
     body: SessionHeartbeatIn,
     request: Request,
+    response: Response,
     db: DbSession = Depends(get_db),
 ) -> SessionHeartbeatOut:
     """双端原生端续期、上报建连状态与员工收回控制权。"""
     dctx = svc.resolve_assist_device_auth(request, db)
+    response.headers["Cache-Control"] = "no-store"
     out, notify_ids = svc.heartbeat_assist_session(db, dctx, session_id, body, client_ip(request))
     if notify_ids:
         notifier.notify(*notify_ids)
@@ -170,6 +172,7 @@ def post_end(
         body,
         actor_user_id=actor_uid,
         device_session_id=dev_id,
+        native=extract_bearer_token(request) is not None,
         observed_ip=client_ip(request),
     )
     if notify_ids:

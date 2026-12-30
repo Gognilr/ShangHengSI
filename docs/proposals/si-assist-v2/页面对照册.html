@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>商衡 SI · 远程协助界面对照册</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#14263a;background:#f4f7f9;font:14px/1.6 "Microsoft YaHei UI",system-ui,sans-serif}header{background:white;border-bottom:1px solid #dce4eb;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:18px 26px}h1,h2,p{margin:0}h1{font-size:19px;letter-spacing:.02em}h2{font-size:21px}header span,p{color:#50637a}header strong{color:#007d6c;margin-right:20px}main{display:grid;grid-template-columns:248px minmax(0,1fr);max-width:1540px;margin:auto}nav{padding:16px;background:white;border-right:1px solid #dce4eb;position:sticky;top:0;max-height:100vh;overflow:auto}nav p{margin:15px 10px 6px;font-size:12px;color:#607388;font-weight:600}nav p:first-of-type{margin-top:0}a,button{font:inherit;text-decoration:none;color:inherit;cursor:pointer}nav a{display:flex;gap:11px;padding:7px 10px;font-size:13px;align-items:baseline;border-radius:7px}nav a span{font-size:12px;font-variant-numeric:tabular-nums;color:#607388}nav a:hover,button:hover{background:#f1f6f7}nav a[aria-current=true]{color:#006a5a;background:#e7f7f2;font-weight:600}article{padding:26px 32px;min-width:0}.row,.actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.row{justify-content:space-between;margin-bottom:7px}.actions button,.actions a,select{border-radius:8px;padding:6px 12px;font-size:13px;background:white;border:1px solid #dce4eb}button:disabled{color:#8499ac;cursor:default}.image{padding:24px 0 14px;overflow:auto}img{display:block;max-width:100%;height:auto;margin:auto;box-shadow:0 6px 22px #172e4910}img.actual{max-width:none}footer{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;color:#607388;font-size:12px}select{display:none}a:focus-visible,button:focus-visible{outline:2px solid #007d6c}
+@media(max-width:840px){main{display:block}nav{display:none}select{display:block;max-width:100%;margin-bottom:10px}header,article{padding:14px}header span{display:none}h1,h2{font-size:17px}}
+</style>
+</head>
+<body>
+<header><h1><strong>商衡 SI</strong>远程协助界面对照册</h1><span>已确认样稿　·　2026-12-29　·　9 个页面，38 个状态</span></header>
+<main>
+<nav aria-label="界面状态"><p>发起与确认</p><a href="#01-list"><span>01</span>在线人员</a><a href="#02-invite"><span>02</span>发起邀请 · 默认</a><a href="#03-scope"><span>03</span>发起邀请 · 扩展权限</a><a href="#04-wait"><span>04</span>等待回应</a><a href="#05-request"><span>05</span>员工确认 · 双屏</a><a href="#06-request-all"><span>06</span>员工确认 · 完整权限</a><a href="#07-link"><span>07</span>连接中</a><p>窗口与缩放</p><a href="#08-view"><span>08</span>普通窗口</a><a href="#09-fold"><span>09</span>工具栏收起</a><a href="#10-mini"><span>10</span>最小化</a><a href="#11-max"><span>11</span>最大化</a><a href="#12-full"><span>12</span>全屏</a><a href="#13-fullbar"><span>13</span>全屏 · 悬停工具栏</a><a href="#14-fit"><span>14</span>窄窗自适应</a><a href="#15-pixel"><span>15</span>原始大小</a><a href="#16-scale"><span>16</span>缩放菜单</a><p>设置与输入</p><a href="#17-picture"><span>17</span>画面设置</a><a href="#18-more"><span>18</span>更多</a><a href="#19-input"><span>19</span>键盘和鼠标</a><a href="#20-keys"><span>20</span>本机快捷键</a><a href="#21-stats"><span>21</span>连接信息</a><p>多屏与传输</p><a href="#22-screens"><span>22</span>已共享的显示器</a><a href="#23-dual"><span>23</span>双屏并排</a><a href="#24-multi"><span>24</span>多机切换</a><a href="#25-paste"><span>25</span>文件粘贴中</a><a href="#26-received"><span>26</span>粘贴完成</a><p>员工端与结果</p><a href="#27-share"><span>27</span>员工桌面</a><a href="#28-access"><span>28</span>本次共享权限</a><a href="#29-read"><span>29</span>收回控制后</a><a href="#30-idle"><span>30</span>空闲提醒</a><a href="#31-end"><span>31</span>员工端 · 已结束</a><a href="#32-end-admin"><span>32</span>管理员端 · 已结束</a><a href="#33-refused"><span>33</span>员工拒绝</a><p>其他状态</p><a href="#34-audio"><span>34</span>声音和麦克风</a><a href="#35-remote"><span>35</span>远端显示</a><a href="#36-compact"><span>36</span>窄窗口工具栏</a><a href="#37-send"><span>37</span>发送组合键</a><a href="#38-fail"><span>38</span>连接失败</a></nav>
+<article>
+<select aria-label="选择状态"><option value="01-list">01　在线人员</option><option value="02-invite">02　发起邀请 · 默认</option><option value="03-scope">03　发起邀请 · 扩展权限</option><option value="04-wait">04　等待回应</option><option value="05-request">05　员工确认 · 双屏</option><option value="06-request-all">06　员工确认 · 完整权限</option><option value="07-link">07　连接中</option><option value="08-view">08　普通窗口</option><option value="09-fold">09　工具栏收起</option><option value="10-mini">10　最小化</option><option value="11-max">11　最大化</option><option value="12-full">12　全屏</option><option value="13-fullbar">13　全屏 · 悬停工具栏</option><option value="14-fit">14　窄窗自适应</option><option value="15-pixel">15　原始大小</option><option value="16-scale">16　缩放菜单</option><option value="17-picture">17　画面设置</option><option value="18-more">18　更多</option><option value="19-input">19　键盘和鼠标</option><option value="20-keys">20　本机快捷键</option><option value="21-stats">21　连接信息</option><option value="22-screens">22　已共享的显示器</option><option value="23-dual">23　双屏并排</option><option value="24-multi">24　多机切换</option><option value="25-paste">25　文件粘贴中</option><option value="26-received">26　粘贴完成</option><option value="27-share">27　员工桌面</option><option value="28-access">28　本次共享权限</option><option value="29-read">29　收回控制后</option><option value="30-idle">30　空闲提醒</option><option value="31-end">31　员工端 · 已结束</option><option value="32-end-admin">32　管理员端 · 已结束</option><option value="33-refused">33　员工拒绝</option><option value="34-audio">34　声音和麦克风</option><option value="35-remote">35　远端显示</option><option value="36-compact">36　窄窗口工具栏</option><option value="37-send">37　发送组合键</option><option value="38-fail">38　连接失败</option></select>
+<div class="row"><h2></h2><div class="actions"><button id="prev">上一张</button><button id="next">下一张</button><button id="zoom">原始尺寸</button><a id="link" target="_blank" rel="noopener">打开原图</a></div></div>
+<p id="note"></p>
+<div class="image"><img alt="界面样稿"></div>
+<footer><span>设计参考图 · 虚构数据 · 业务界面不含本册导航</span><span id="dimensions"></span></footer>
+</article>
+</main>
+<script>
+const refs=[["01-list","在线人员","保留设置入口。人员去重，设备、IP 和状态逐行对齐。"],["02-invite","发起邀请 · 默认","单个抽屉。多机须明确选中，最初仅查看。"],["03-scope","发起邀请 · 扩展权限","申请人决定本次完整范围。附加项按需勾选。"],["04-wait","等待回应","核对本次申请，可撤回。"],["05-request","员工确认 · 双屏","只有拒绝和接受，范围只读。"],["06-request-all","员工确认 · 完整权限","长说明换行显示。申请系统声音、麦克风与显示调整需分别明示。"],["07-link","连接中","接受后等待连接，可取消。"],["08-view","普通窗口","标题栏整合身份、权限、计时和工具。蓝色背景为管理员本机。"],["09-fold","工具栏收起","顶端保留可拖动的展开入口。"],["10-mini","最小化","本机任务栏保留带姓名的协助入口。"],["11-max","最大化","保留管理员本机任务栏。"],["12-full","全屏","覆盖本机任务栏，保留退出浮条。"],["13-fullbar","全屏 · 悬停工具栏","临时展开，不挤压远端画面。"],["14-fit","窄窗自适应","等比居中，留边不裁切。"],["15-pixel","原始大小","按原始像素查看，右下角导航和一键自适应。"],["16-scale","缩放菜单","本机缩放与远端显示设置分开。"],["17-picture","画面设置","显示双方支持的画质、帧率及优先选项。"],["18-more","更多","键鼠、声音、快捷键、连接信息等低频操作。"],["19-input","键盘和鼠标","获准操作时启用输入设置。"],["20-keys","本机快捷键","本机处理并检测冲突。"],["21-stats","连接信息","使用当前会话真实遥测。"],["22-screens","已共享的显示器","只列本次获准范围。"],["23-dual","双屏并排","一条连接，两个窗口，可切主屏、合并或全屏。"],["24-multi","多机切换","任务栏分设备显示，每台电脑独立接受。"],["25-paste","文件粘贴中","按粘贴后才传输，右下角可取消，不打开独立文件窗口。"],["26-received","粘贴完成","示例目标为员工桌面，正式版使用实际粘贴目标。"],["27-share","员工桌面","本机状态条持续可见，收回控制和结束直接可用。"],["28-access","本次共享权限","仅可收回已获准的权限。"],["29-read","收回控制后","退为仅看，不允许管理员自行恢复控制。"],["30-idle","空闲提醒","双方确实空闲才提醒，持续续期。"],["31-end","员工端 · 已结束","结束原因、时长及返回。"],["32-end-admin","管理员端 · 已结束","回到人员列表或重新邀请。"],["33-refused","员工拒绝","未建立共享，不误报为连接错误。"],["34-audio","声音和麦克风","需要明确申请，获准后手动开关。"],["35-remote","远端显示","单独授权、双方支持时可用。"],["36-compact","窄窗口工具栏","紧凑时保留常用操作和结束入口。"],["37-send","发送组合键","只允许已授权的常规按键。样稿内演示提示不进入成品。"],["38-fail","连接失败","明确未连接，可返回或重新邀请。"]]
+const find=s=>document.querySelector(s)
+let cur=0
+const picture=find('img')
+function go(i){if(i>=0&&i<refs.length)location.hash=refs[i][0]}
+function update(){
+ const index=refs.findIndex(s=>s[0]===location.hash.slice(1))
+ cur=index<0?7:index
+ const [id,t,n]=refs[cur]
+ document.querySelectorAll('nav a').forEach((a,i)=>a.setAttribute('aria-current',String(i===cur)))
+ const a=find('nav [aria-current=true]'),nav=find('nav')
+ if(a.offsetTop>nav.scrollTop+nav.clientHeight-44||a.offsetTop<nav.scrollTop)nav.scrollTop=Math.max(0,a.offsetTop-nav.clientHeight/2)
+ find('select').value=id
+ find('h2').textContent=id.slice(0,2)+'　'+t
+ find('#note').textContent=n
+ find('#prev').disabled=cur===0
+ find('#next').disabled=cur===refs.length-1
+ picture.alt=t
+ picture.src='screens/'+id+'.png'
+ find('#link').href=picture.src
+ find('.image').scrollLeft=0
+}
+picture.onload=()=>find('#dimensions').textContent=picture.naturalWidth+' × '+picture.naturalHeight+' px'
+find('#prev').onclick=()=>go(cur-1)
+find('#next').onclick=()=>go(cur+1)
+find('select').onchange=e=>location.hash=e.target.value
+find('#zoom').onclick=e=>{e.target.textContent=picture.classList.toggle('actual')?'适应宽度':'原始尺寸'}
+addEventListener('hashchange',update)
+addEventListener('keydown',e=>{if(e.target.tagName==='SELECT')return;if(e.key==='ArrowLeft')go(cur-1);if(e.key==='ArrowRight')go(cur+1)})
+update()
+</script>
+</body></html>

@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "transport": "stdio_ndjson",
   "encoding": "utf-8",
   "secret_handling": {
@@ -8,7 +8,11 @@
     "allow_secrets_in_files": false,
     "allow_secrets_in_logs": false,
     "allow_secrets_in_webview": false,
-    "invite_secret_channel": "stdin_json_only"
+    "invite_secret_channel": "private_stdio_and_device_heartbeat"
+  },
+  "pairing": {
+    "handoff": ["viewer_id", "host_id", "invite_id", "code"],
+    "description": "双方用一次临时设备身份登录官方信令。管理员原生端上报查看器标识，员工端按该标识签发一次邀请。仅经私有管道及已绑定设备的心跳在内存交接。撤销须匹配代次、请求及后续查空。管理员收到首个已绘制帧才报 connected。"
   },
   "cli_invocation": {
     "allowed_flags": [
@@ -23,7 +27,7 @@
         "exit_after_response": true
       },
       "session": {
-        "description": "受管协助会话进程（启动后等待 stdin 的 start_session 指令；收到合法授权前不连接 WSS、不采集画面；role=admin 时由受管组件自绘独立原生 Windows 查看窗口，role=target 时采集选定单屏）",
+        "description": "受管协助会话进程（启动后等待 stdin 的 start_session 指令；收到合法授权前不连接 WSS、不采集画面；role=admin 时由受管组件自绘独立原生 Windows 查看窗口，role=target 时只采集本次确认的屏幕）",
         "stdin_eof_action": "immediate_stop_and_exit"
       }
     }
@@ -43,19 +47,29 @@
         "local_expected_ip",
         "peer_expected_ip",
         "connect_deadline_unix",
-        "max_deadline_unix",
-        "once_invite_context"
+        "protocol", "topology_version", "extras", "displays",
+        "authorization_verified", "status_bar_visible_confirmed"
       ],
+      "optional_fields": ["viewer"],
       "field_constraints": {
+        "viewer": "仅管理员内部窗口展示，来自已核准的对端姓名、设备及屏幕物理尺寸（name、device、width、height）。不参与授权，不记录日志",
         "role": ["admin", "target"],
         "granted_mode": ["view_only", "control"],
-        "once_invite_context": "对象内含官方单次邀请所需临时凭据，仅驻留进程内存，用后即焚，超时或取消立即向官方信令撤销"
+        "protocol": 2,
+        "extras": ["clipboard", "files", "system_audio", "microphone", "display_settings"],
+        "displays": "双方核准的显示器快照，首项与 screen_id 相同，不重复，不允许空列表。仅查看只能追加经确认的系统声音。",
+        "topology_version": "受管探针的显示器拓扑摘要，员工端启动前重验"
       },
       "target_preconditions": [
         "status_bar_visible_confirmed",
         "authorization_verified",
         "peer_identity_and_encryption_verified"
       ]
+    },
+    "revoke_extra": {
+      "description": "仅收回本次已获准的一项。员工端先执行本机撤销，收到同会话同项目的肯定回执后再同步心跳。不能用此命令授予权限。",
+      "required_fields": ["type", "session_id", "extra"],
+      "allowed_extras": ["clipboard", "files", "system_audio", "microphone", "display_settings"]
     },
     "downgrade_mode": {
       "description": "员工端点击收回控制或后端续期返回降权时，立即在本机截断键鼠输入",
@@ -68,10 +82,10 @@
         "type",
         "session_id",
         "granted_mode",
-        "remaining_seconds",
+        "status_bar_visible_confirmed",
         "should_stop"
       ],
-      "optional_fields": ["end_reason"]
+      "optional_fields": ["end_reason", "viewer_id", "handoff"]
     },
     "stop_session": {
       "description": "立即停止采集与输入、清空最后一帧、撤销未用官方邀请并释放网络与句柄",
@@ -93,11 +107,14 @@
     }
   },
   "agent_to_shell_events": {
+    "viewer_ready": {"required_fields": ["type", "session_id", "viewer_id"]},
+    "once_issued": {"required_fields": ["type", "session_id", "handoff"]},
+    "once_consumed": {"required_fields": ["type", "session_id", "consumed_id"]},
     "probe_result": {
       "required_fields": [
         "type",
         "available",
-        "component_version",
+        "component_version", "protocol", "topology_version", "modes", "extras",
         "reason",
         "displays"
       ],
@@ -125,6 +142,14 @@
         "capture_height",
         "timestamp_unix"
       ]
+    },
+    "media_state": {
+      "required_fields": ["type", "session_id", "extra", "active"],
+      "description": "仅受助端组件报告本会话已授权的 system_audio、microphone 或 display_settings 实际启停，不含音频内容，不授予权限。"
+    },
+    "extra_revoked": {
+      "required_fields": ["type", "session_id", "extra", "enforced_locally"],
+      "description": "只回报本机截断的项目，不含内容及文件信息。执行失败或 500 毫秒未能确认则停止会话。"
     },
     "mode_changed": {
       "required_fields": ["type", "session_id", "granted_mode", "enforced_locally", "timestamp_unix"]

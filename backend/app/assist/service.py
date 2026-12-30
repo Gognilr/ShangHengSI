@@ -28,6 +28,7 @@ from app.security.sessions import (
     load_device_session,
     resolve_auth,
 )
+from app.assist import authorization, handoff
 from app.assist.notify import notifier
 from app.assist.schemas import (
     ActiveSessionBriefOut,
@@ -57,7 +58,7 @@ HEARTBEAT_INTERVAL_SECONDS = 5
 HEARTBEAT_GRACE = timedelta(seconds=15)
 IDLE_REMIND_SECONDS = 300
 IDLE_CONFIRM_SECONDS = 30
-SESSION_MAX_DURATION = timedelta(minutes=30)
+IDLE_LIMIT = timedelta(seconds=IDLE_REMIND_SECONDS + IDLE_CONFIRM_SECONDS)
 CONFIRM_TOKEN_TTL = timedelta(seconds=30)
 RECENT_ENDED_WINDOW = timedelta(seconds=60)
 
@@ -122,6 +123,7 @@ def _audit_detail(sess: AssistSession, extra: Optional[dict] = None) -> dict:
         "granted_mode": sess.granted_mode,
         "reason_category": sess.reason_category,
         "screen_id": sess.screen_id,
+        "extras": (sess.granted_scope or {}).get("extras", []),
         "status": sess.status,
         "end_reason": sess.end_reason,
     }
@@ -143,6 +145,7 @@ def _finalize_session(
     """幂等结束会话并写一条审计；若已结束则不做任何写入并返回 False。"""
     if sess.status == "ended":
         return False
+    handoff.discard(sess.id)
     sess.status = "ended"
     sess.end_reason = reason
     sess.ended_by = actor_user_id
@@ -180,16 +183,14 @@ def _check_and_settle_session(db: DbSession, sess: AssistSession, now: datetime)
     if sess.status == "accepted":
         if sess.connect_expires_at is not None and now >= sess.connect_expires_at:
             return _end("connect_timeout")
-        if sess.max_expires_at is not None and now >= sess.max_expires_at:
-            return _end("max_duration_reached")
     if sess.status == "active":
-        if sess.max_expires_at is not None and now >= sess.max_expires_at:
-            return _end("max_duration_reached")
+        if sess.last_activity_at and now - sess.last_activity_at >= IDLE_LIMIT:
+            return _end("idle_timeout")
         # 任一端超过 15 秒未续期即视为失联断开
         admin_hb = sess.admin_heartbeat_at or sess.connected_at
         target_hb = sess.target_heartbeat_at or sess.connected_at
-        if (admin_hb is not None and now - admin_hb > HEARTBEAT_GRACE) or (
-            target_hb is not None and now - target_hb > HEARTBEAT_GRACE
+        if (admin_hb is not None and now - admin_hb >= HEARTBEAT_GRACE) or (
+            target_hb is not None and now - target_hb >= HEARTBEAT_GRACE
         ):
             return _end("heartbeat_timeout")
 
@@ -221,13 +222,22 @@ def _check_and_settle_session(db: DbSession, sess: AssistSession, now: datetime)
     # 5. 双方在线登记的实例与锁屏复核
     admin_pres = db.get(AssistPresence, sess.admin_device_session_id)
     target_pres = db.get(AssistPresence, sess.target_device_session_id)
-    if admin_pres is not None and admin_pres.instance_id != sess.admin_instance_id:
+    if not sess.requested_scope:
+        return _end("session_invalidated")
+    for pres, instance in ((admin_pres, sess.admin_instance_id), (target_pres, sess.target_instance_id)):
+        if not pres or pres.instance_id != instance or not authorization.compatible(pres):
+            return _end("device_changed")
+        if pres.screen_locked:
+            return _end("screen_locked")
+        if sess.status == "pending" and pres.expires_at <= now:
+            return _end("session_invalidated")
+    allowed = authorization.common(admin_pres, target_pres)
+    scope = sess.granted_scope or sess.requested_scope
+    if ((sess.granted_mode or sess.requested_mode) not in allowed["modes"]
+            or scope["topology_version"] != allowed["topology_version"]
+            or not set(scope["extras"]) <= set(allowed["extras"])
+            or any(d not in allowed["displays"] for d in scope["displays"])):
         return _end("device_changed")
-    if target_pres is not None and target_pres.instance_id != sess.target_instance_id:
-        return _end("device_changed")
-    if target_pres is not None and target_pres.screen_locked:
-        return _end("screen_locked")
-
     return []
 
 
@@ -247,7 +257,7 @@ def settle_open_sessions(
             )
         )
     notify_ids: list[uuid.UUID] = []
-    for sess in db.scalars(stmt).all():
+    for sess in db.scalars(stmt.order_by(AssistSession.id).with_for_update()).all():
         notify_ids.extend(_check_and_settle_session(db, sess, now))
     return notify_ids
 
@@ -279,6 +289,7 @@ def _session_to_out(
     *,
     users_map: Optional[dict[uuid.UUID, User]] = None,
     already_ended: bool = False,
+    audit_only: bool = False,
 ) -> AssistSessionOut:
     if users_map is None:
         ids = {sess.admin_user_id, sess.target_user_id}
@@ -287,6 +298,9 @@ def _session_to_out(
     target_u = users_map.get(sess.target_user_id)
     return AssistSessionOut(
         id=sess.id,
+        server_time=get_now(),
+        requested_scope=sess.requested_scope,
+        granted_scope=sess.granted_scope,
         admin_user_id=sess.admin_user_id,
         admin_username=admin_u.username if admin_u else None,
         admin_display_name=admin_u.display_name if admin_u else None,
@@ -302,7 +316,7 @@ def _session_to_out(
         requested_mode=sess.requested_mode,  # type: ignore[arg-type]
         granted_mode=sess.granted_mode,  # type: ignore[arg-type]
         reason_category=sess.reason_category,  # type: ignore[arg-type]
-        reason_note=sess.reason_note,
+        reason_note=sess.reason_note if not audit_only else None,
         screen_id=sess.screen_id,
         screen_label=sess.screen_label,
         status=sess.status,  # type: ignore[arg-type]
@@ -313,7 +327,7 @@ def _session_to_out(
         accepted_at=sess.accepted_at,
         connect_expires_at=sess.connect_expires_at,
         connected_at=sess.connected_at,
-        max_expires_at=sess.max_expires_at,
+        historical_deadline=sess.max_expires_at,
         ended_at=sess.ended_at,
         already_ended=already_ended,
     )
@@ -350,11 +364,11 @@ def _build_presence_payload(
             reason_note=pending.reason_note,
             created_at=pending.created_at,
             invite_expires_at=pending.invite_expires_at,
-            max_duration_seconds=int(SESSION_MAX_DURATION.total_seconds()),
+            requested_scope=pending.requested_scope,
         )
 
     # 2. 当前未结束会话（双方任意角色）
-    active = db.scalar(
+    active_rows = db.scalars(
         select(AssistSession)
         .where(
             AssistSession.status.in_(OPEN_STATUSES),
@@ -363,15 +377,14 @@ def _build_presence_payload(
                 AssistSession.target_device_session_id == device_session_id,
             ),
         )
-        .order_by(AssistSession.created_at.desc())
-        .limit(1)
+        .order_by(AssistSession.created_at, AssistSession.id)
     )
-    active_out: Optional[ActiveSessionBriefOut] = None
-    if active is not None:
+    active_out = []
+    for active in active_rows:
         is_admin = active.admin_device_session_id == device_session_id
         peer_uid = active.target_user_id if is_admin else active.admin_user_id
         peer_u = db.get(User, peer_uid)
-        active_out = ActiveSessionBriefOut(
+        active_out.append(ActiveSessionBriefOut(
             session_id=active.id,
             role="admin" if is_admin else "target",
             status=active.status,  # type: ignore[arg-type]
@@ -385,8 +398,9 @@ def _build_presence_payload(
             screen_label=active.screen_label,
             invite_expires_at=active.invite_expires_at,
             connect_expires_at=active.connect_expires_at,
-            max_expires_at=active.max_expires_at,
-        )
+            granted_scope=active.granted_scope,
+            local_ip=_ip_str(active.admin_ip if is_admin else active.target_ip),
+        ))
 
     # 3. 最近结束的会话事件（便于原生端立刻关闭邀请窗或清理状态）
     recent_cutoff = now - RECENT_ENDED_WINDOW
@@ -402,7 +416,6 @@ def _build_presence_payload(
             ),
         )
         .order_by(AssistSession.ended_at.desc())
-        .limit(5)
     ).all()
     recent_ended = [
         EndedEventOut(
@@ -419,7 +432,7 @@ def _build_presence_payload(
         presence_expires_at=presence_expires_at,
         next_poll_seconds=PRESENCE_POLL_INTERVAL_SECONDS,
         pending_invite=pending_out,
-        active_session=active_out,
+        active_sessions=active_out,
         recent_ended=recent_ended,
     )
 
@@ -435,7 +448,8 @@ def report_presence(
     dsid = ctx.device_session.id
     notify_ids: list[uuid.UUID] = []
 
-    pres = db.get(AssistPresence, dsid)
+    pres = db.get(AssistPresence, dsid, with_for_update=True)
+    capabilities = body.capabilities.model_dump() if body.capabilities else None
     invalidation_reason: Optional[str] = None
     if pres is not None:
         if pres.instance_id != body.instance_id:
@@ -444,6 +458,10 @@ def report_presence(
             invalidation_reason = "ip_changed"
         elif body.screen_locked:
             invalidation_reason = "screen_locked"
+
+        elif (not body.component_ready or pres.component_version != body.component_version
+              or pres.capabilities != capabilities):
+            invalidation_reason = "device_changed"
 
         if invalidation_reason is not None:
             # 实例变化、IP 变化或锁屏时，清除旧确认令牌并终止本设备所有未结束会话
@@ -458,7 +476,7 @@ def report_presence(
                         AssistSession.target_device_session_id == dsid,
                     ),
                 )
-            ).all():
+            .order_by(AssistSession.id).with_for_update()).all():
                 if _finalize_session(
                     db,
                     sess,
@@ -475,6 +493,7 @@ def report_presence(
         pres.user_id = ctx.user.id
         pres.instance_id = body.instance_id
         pres.client_version = body.client_version
+        pres.capabilities = capabilities
         pres.component_version = body.component_version
         pres.component_ready = body.component_ready
         pres.ip = observed_ip
@@ -488,6 +507,7 @@ def report_presence(
             user_id=ctx.user.id,
             instance_id=body.instance_id,
             client_version=body.client_version,
+            capabilities=capabilities,
             component_version=body.component_version,
             component_ready=body.component_ready,
             ip=observed_ip,
@@ -528,7 +548,7 @@ def issue_native_confirm(
     """管理员原生桌面端对本次发起操作的短期一次性确认（令牌明文仅本次返回，库中只存 SHA-256）。"""
     ensure_assist_admin(db, ctx.user)
     now = get_now()
-    pres = db.get(AssistPresence, ctx.device_session.id)
+    pres = db.get(AssistPresence, ctx.device_session.id, with_for_update=True)
     if pres is None or pres.expires_at <= now:
         raise AppError(409, "ASSIST_ADMIN_OFFLINE", "管理员桌面协助服务未就绪，请稍后重试")
     if pres.instance_id != body.instance_id:
@@ -537,18 +557,18 @@ def issue_native_confirm(
         raise AppError(409, "ASSIST_IP_CHANGED", "当前网络地址已变更，请刷新后重试")
     if pres.screen_locked:
         raise AppError(409, "ASSIST_ADMIN_LOCKED", "当前屏幕已锁定，无法发起协助")
-    if not pres.component_ready:
-        raise AppError(409, "ASSIST_COMPONENT_UNAVAILABLE", "本机远程协助组件不可用")
+    if not authorization.compatible(pres):
+        raise AppError(409, "ASSIST_COMPONENT_UNAVAILABLE", "请更新本机远程协助组件")
+    target = db.get(AssistPresence, body.target_device_session_id)
+    if not target or target.expires_at <= now or not authorization.compatible(target):
+        raise AppError(409, "ASSIST_TARGET_UNAVAILABLE", "目标离线或需要更新协助组件")
+    payload = authorization.snapshot(body, pres, target)
+    authorization.scope_of(payload)
 
     raw_token = secrets.token_urlsafe(32)
     expires_at = now + CONFIRM_TOKEN_TTL
     pres.confirm_token_hash = hash_token(raw_token)
-    pres.confirm_payload = {
-        "target_device_session_id": str(body.target_device_session_id),
-        "requested_mode": body.requested_mode,
-        "reason_category": body.reason_category,
-        "admin_instance_id": body.instance_id,
-    }
+    pres.confirm_payload = payload
     pres.confirm_expires_at = expires_at
     db.commit()
     return DeviceConfirmOut(confirm_token=raw_token, expires_at=expires_at)
@@ -606,6 +626,7 @@ def list_assist_devices(
         q = f"%{username.strip()}%"
         stmt = stmt.where(or_(User.username.ilike(q), User.display_name.ilike(q)))
 
+    admin = db.get(AssistPresence, ctx.session.device_session_id) if ctx.session.device_session_id else None
     items: list[AssistDeviceOut] = []
     for dev, user, pres in db.execute(stmt).all():
         effective_ip = _ip_str(pres.ip) if (pres is not None and pres.ip is not None) else _ip_str(dev.ip)
@@ -619,7 +640,10 @@ def list_assist_devices(
         if not pres_active:
             status_val = "offline"
             reason = "桌面端未报到或已离线"
-        elif not pres.component_ready:
+        elif not authorization.compatible(pres):
+            status_val = "component_unavailable"
+            reason = "请更新协助组件" if pres.component_version != authorization.COMPONENT_VERSION or not pres.capabilities else "协助组件不可用"
+        elif user.must_change_password:
             status_val = "component_unavailable"
             reason = "协助组件不可用"
         elif pres.screen_locked:
@@ -648,6 +672,9 @@ def list_assist_devices(
                 assist_status=status_val,  # type: ignore[arg-type]
                 unavailable_reason=reason,
                 can_assist=can_assist,
+                capabilities=(authorization.common(admin, pres)
+                              if pres_active and authorization.compatible(pres)
+                              and admin and admin.expires_at > now and authorization.compatible(admin) else None),
                 is_self_device=is_self_device,
             )
         )
@@ -671,17 +698,23 @@ def create_assist_session(
     if admin_dev is None or admin_dev.user_id != ctx.user.id or admin_dev.expires_at <= now:
         raise AppError(403, "ASSIST_DESKTOP_REQUIRED", "当前桌面设备会话无效，请重新登录桌面端")
 
-    # 锁定管理员在线登记行并原子消费 30 秒一次性原生确认令牌
-    admin_pres = db.scalar(
+    # 固定顺序锁定双方登记，串行处理同一设备的创建和实例变更。
+    devices = {p.device_session_id: p for p in db.scalars(
         select(AssistPresence)
-        .where(AssistPresence.device_session_id == admin_dev.id)
-        .with_for_update()
-    )
+        .where(AssistPresence.device_session_id.in_([admin_dev.id, body.target_device_session_id]))
+        .order_by(AssistPresence.device_session_id).with_for_update()
+    )}
+    admin_pres = devices.get(admin_dev.id)
+    target_pres = devices.get(body.target_device_session_id)
     if admin_pres is None or admin_pres.expires_at <= now:
         raise AppError(409, "ASSIST_ADMIN_OFFLINE", "管理员桌面协助服务未在线，请稍后重试")
     if admin_pres.screen_locked:
         raise AppError(409, "ASSIST_ADMIN_LOCKED", "管理员终端已锁屏，无法发起协助")
-    if not admin_pres.component_ready:
+    if admin_pres.busy:
+        raise AppError(409, "ASSIST_ADMIN_BUSY", "当前桌面正在协助")
+    if observed_ip != _ip_str(admin_pres.ip):
+        raise AppError(409, "ASSIST_IP_CHANGED", "当前网络地址已变更，请重新申请")
+    if not authorization.compatible(admin_pres):
         raise AppError(409, "ASSIST_COMPONENT_UNAVAILABLE", "本机远程协助组件不可用")
 
     expected_hash = hash_token(body.confirm_token)
@@ -691,10 +724,6 @@ def create_assist_session(
         or admin_pres.confirm_expires_at is None
         or admin_pres.confirm_expires_at <= now
         or not secrets.compare_digest(admin_pres.confirm_token_hash, expected_hash)
-        or payload.get("target_device_session_id") != str(body.target_device_session_id)
-        or payload.get("requested_mode") != body.requested_mode
-        or payload.get("reason_category") != body.reason_category
-        or payload.get("admin_instance_id") != admin_pres.instance_id
     ):
         raise AppError(403, "ASSIST_NATIVE_CONFIRM_REQUIRED", "缺少有效的桌面原生确认，禁止通过网页直接发起")
 
@@ -703,12 +732,20 @@ def create_assist_session(
     admin_pres.confirm_payload = None
     admin_pres.confirm_expires_at = None
 
-    # 结算过期会话后再校验双方忙闲
-    notify_ids = settle_open_sessions(db, now)
-
-    if _open_sessions_for_user_or_device(db, user_id=ctx.user.id, device_session_id=admin_dev.id):
+    if (not target_pres or not authorization.compatible(target_pres)
+            or payload != authorization.snapshot(body, admin_pres, target_pres)):
+        # 单次凭据在首次出示时即失效，改回旧参数也不能重试。
         db.commit()
-        raise AppError(409, "ASSIST_ADMIN_BUSY", "当前已有未结束的远程协助会话")
+        raise AppError(403, "ASSIST_NATIVE_CONFIRM_REQUIRED", "申请已变更，请重新确认")
+
+    # 同一员工从不同设备报到也要互斥。按固定顺序锁定账号，再结算和判定双方角色。
+    db.scalars(select(User.id).where(User.id.in_([ctx.user.id, target_pres.user_id]))
+               .order_by(User.id).with_for_update()).all()
+    notify_ids = settle_open_sessions(db, now)
+    existing = _open_sessions_for_user_or_device(db, user_id=ctx.user.id, device_session_id=admin_dev.id)
+    if any(s.target_user_id == ctx.user.id or s.target_device_session_id == admin_dev.id for s in existing):
+        db.commit()
+        raise AppError(409, "ASSIST_ADMIN_BUSY", "当前正在接受远程协助")
 
     target_dev = db.get(DeviceSession, body.target_device_session_id)
     if target_dev is None or target_dev.expires_at <= now:
@@ -722,7 +759,6 @@ def create_assist_session(
         db.commit()
         raise AppError(409, "ASSIST_SELF_TARGET", "不能对自己发起远程协助")
 
-    target_pres = db.get(AssistPresence, target_dev.id)
     if target_pres is None or target_pres.expires_at <= now:
         db.commit()
         raise AppError(409, "ASSIST_TARGET_OFFLINE", "目标桌面端未在线，请刷新列表后重试")
@@ -753,6 +789,7 @@ def create_assist_session(
         target_instance_id=target_pres.instance_id,
         target_ip=target_ip,
         requested_mode=body.requested_mode,
+        requested_scope=authorization.scope_of(payload),
         granted_mode=None,
         reason_category=body.reason_category,
         reason_note=(body.reason_note.strip() if body.reason_note else None) or None,
@@ -818,7 +855,7 @@ def decide_assist_session(
     body: SessionDecisionIn,
     observed_ip: Optional[str],
 ) -> tuple[AssistSessionOut, list[uuid.UUID]]:
-    """员工原生端对协助邀请作出决定（拒绝 / 仅查看 / 允许查看和操作）。"""
+    """员工原生端对协助邀请作出决定（拒绝或接受完整快照）。"""
     sess = _load_session_for_update(db, session_id)
     if sess.target_user_id != ctx.user.id or sess.target_device_session_id != ctx.device_session.id:
         raise NotFoundError("ASSIST_SESSION_NOT_FOUND", "协助会话不存在")
@@ -857,28 +894,17 @@ def decide_assist_session(
         notify_ids.append(ctx.device_session.id)
         return _session_to_out(db, sess), notify_ids
 
-    # 批准权限不得超出管理员申请范围
-    if sess.requested_mode == "view_only" and body.decision == "control":
-        raise AppError(422, "ASSIST_MODE_EXCEEDS_REQUEST", "批准权限不能超出管理员申请范围")
-
-    screen_id = (body.screen_id or "").strip()
-    if not screen_id:
-        raise AppError(422, "ASSIST_SCREEN_REQUIRED", "接受协助前须选择要共享的显示器")
-
-    # 再次复核管理员在线登记有效
-    admin_pres = db.get(AssistPresence, sess.admin_device_session_id) if sess.admin_device_session_id else None
-    if admin_pres is None or admin_pres.expires_at <= now or admin_pres.instance_id != sess.admin_instance_id:
-        _finalize_session(db, sess, reason="device_changed", now=now, actor_user_id=ctx.user.id, ip=observed_ip)
-        db.commit()
-        raise AppError(409, "ASSIST_ADMIN_OFFLINE", "发起端已离线或变更，邀请已失效")
-
+    # 接受只确认原申请，员工不能替换屏幕或权限。两端能力已在行锁内重新校验。
+    display = sess.requested_scope["displays"][0]
     sess.status = "accepted"
-    sess.granted_mode = body.decision
-    sess.screen_id = screen_id
-    sess.screen_label = (body.screen_label.strip() if body.screen_label else None) or None
+    sess.granted_mode = sess.requested_mode
+    sess.granted_scope = sess.requested_scope
+    sess.screen_id = display["screen_id"]
+    number = int(sess.screen_id.removeprefix("Display")) + 1
+    sess.screen_label = f"显示器 {number}（{display['width']}×{display['height']}）"
     sess.accepted_at = now
     sess.connect_expires_at = now + CONNECT_TTL
-    sess.max_expires_at = now + SESSION_MAX_DURATION
+    handoff.begin(sess.id, CONNECT_TTL.total_seconds())
     sess.target_heartbeat_at = now
     sess.admin_heartbeat_at = now
 
@@ -915,92 +941,86 @@ def heartbeat_assist_session(
     now = get_now()
     notify_ids = _check_and_settle_session(db, sess, now)
 
-    if sess.status != "ended":
-        expected_instance = sess.admin_instance_id if is_admin else sess.target_instance_id
-        expected_ip = _ip_str(sess.admin_ip if is_admin else sess.target_ip)
-        if body.instance_id != expected_instance:
-            if _finalize_session(db, sess, reason="device_changed", now=now, actor_user_id=ctx.user.id, ip=observed_ip):
-                notify_ids.extend(
-                    d for d in (sess.admin_device_session_id, sess.target_device_session_id) if d is not None
-                )
-        elif expected_ip is not None and observed_ip is not None and expected_ip != observed_ip:
-            if _finalize_session(db, sess, reason="ip_changed", now=now, actor_user_id=ctx.user.id, ip=observed_ip):
-                notify_ids.extend(
-                    d for d in (sess.admin_device_session_id, sess.target_device_session_id) if d is not None
-                )
+    participants = [i for i in (sess.admin_device_session_id, sess.target_device_session_id) if i]
+    offer = viewer_id = None
+    if sess.status in ("accepted", "active"):
+        reason = None
+        if body.instance_id != (sess.admin_instance_id if is_admin else sess.target_instance_id):
+            reason = "device_changed"
+        elif observed_ip != _ip_str(sess.admin_ip if is_admin else sess.target_ip):
+            reason = "ip_changed"
         elif body.screen_locked:
-            if _finalize_session(db, sess, reason="screen_locked", now=now, actor_user_id=ctx.user.id, ip=observed_ip):
-                notify_ids.extend(
-                    d for d in (sess.admin_device_session_id, sess.target_device_session_id) if d is not None
-                )
-        elif sess.status == "pending":
-            # 尚未被员工同意前不可进入建连/活跃
-            pass
+            reason = "screen_locked"
+        elif is_target and not body.status_bar_visible:
+            reason = "client_exit"
+        elif is_admin and (body.downgrade_to_view_only or body.revoke_extras):
+            raise AppError(403, "ASSIST_TARGET_REQUIRED", "只能由员工本人收回授权")
+        elif sess.status == "accepted":
+            pair = handoff.current(sess.id)
+            if not pair:
+                reason = "connect_failed"
+            else:
+                try:
+                    offer = pair.exchange(is_admin, body)
+                except ValueError:
+                    reason = "connect_failed"
+                else:
+                    if is_target and not pair.generation:
+                        viewer_id = pair.viewer_id
+                    if pair.target_connected and pair.viewer_connected and pair.consumed:
+                        handoff.discard(sess.id)
+                        sess.status = "active"
+                        sess.connected_at = sess.last_activity_at = now
+                        audit.record(db, "assist_connect", user_id=ctx.user.id,
+                                     target_type="assist_session", target_id=str(sess.id),
+                                     detail=_audit_detail(sess), ip=observed_ip)
+                        notify_ids.extend(participants)
+        elif body.handoff or body.viewer_id or body.consumed_id or body.state != "connected":
+            reason = "connect_failed"
+
+        if reason:
+            _finalize_session(db, sess, reason=reason, now=now, actor_user_id=ctx.user.id, ip=observed_ip)
+            notify_ids.extend(participants)
         else:
-            # 1. 建连成功：accepted -> active
-            if sess.status == "accepted" and body.state == "connected":
-                sess.status = "active"
-                sess.connected_at = now
-                sess.admin_heartbeat_at = now
-                sess.target_heartbeat_at = now
-                audit.record(
-                    db,
-                    "assist_connect",
-                    user_id=ctx.user.id,
-                    target_type="assist_session",
-                    target_id=str(sess.id),
-                    detail=_audit_detail(sess),
-                    ip=observed_ip,
-                )
-                notify_ids.extend(
-                    d for d in (sess.admin_device_session_id, sess.target_device_session_id) if d is not None
-                )
-
-            # 2. 员工随时收回控制权（降级为仅查看，管理员不可升权）
-            if is_target and body.downgrade_to_view_only and sess.granted_mode == "control":
-                sess.granted_mode = "view_only"
-                audit.record(
-                    db,
-                    "assist_downgrade",
-                    user_id=ctx.user.id,
-                    target_type="assist_session",
-                    target_id=str(sess.id),
-                    detail=_audit_detail(sess, {"previous_mode": "control"}),
-                    ip=observed_ip,
-                )
-                if sess.admin_device_session_id:
-                    notify_ids.append(sess.admin_device_session_id)
-
-            # 3. 刷新本端续期时间（不顺延 DeviceSession）
+            if is_target and (body.downgrade_to_view_only or body.revoke_extras):
+                previous = sess.granted_mode
+                extras = sess.granted_scope["extras"]
+                kept = [e for e in extras if e not in body.revoke_extras]
+                if body.downgrade_to_view_only:
+                    sess.granted_mode = "view_only"
+                    kept = [e for e in kept if e == "system_audio"]
+                if previous != sess.granted_mode or kept != extras:
+                    sess.granted_scope = {**sess.granted_scope, "extras": kept}
+                    audit.record(db, "assist_downgrade", user_id=ctx.user.id,
+                                 target_type="assist_session", target_id=str(sess.id),
+                                 detail=_audit_detail(sess, {"previous_mode": previous}), ip=observed_ip)
+                    notify_ids.extend(participants)
             if is_admin:
                 sess.admin_heartbeat_at = now
             else:
                 sess.target_heartbeat_at = now
+            if (sess.status == "active" and body.activity_age_seconds is not None
+                    and body.activity_age_seconds < IDLE_REMIND_SECONDS):
+                activity = now - timedelta(seconds=body.activity_age_seconds)
+                sess.last_activity_at = max(sess.last_activity_at, activity)
 
-    db.commit()
-
-    remaining = 0
-    if sess.status != "ended":
-        deadline = sess.max_expires_at or sess.invite_expires_at
-        if deadline is not None:
-            remaining = max(0, int((deadline - now).total_seconds()))
-
+    idle_remaining = None
+    if sess.status == "active":
+        idle = int((now - sess.last_activity_at).total_seconds())
+        if idle >= IDLE_REMIND_SECONDS:
+            idle_remaining = IDLE_REMIND_SECONDS + IDLE_CONFIRM_SECONDS - idle
     out = SessionHeartbeatOut(
-        session_id=sess.id,
-        status=sess.status,  # type: ignore[arg-type]
-        requested_mode=sess.requested_mode,  # type: ignore[arg-type]
-        granted_mode=sess.granted_mode,  # type: ignore[arg-type]
-        screen_id=sess.screen_id,
-        screen_label=sess.screen_label,
-        connect_expires_at=sess.connect_expires_at,
-        max_expires_at=sess.max_expires_at,
-        remaining_seconds=remaining,
-        should_stop=(sess.status == "ended"),
-        end_reason=sess.end_reason,
+        session_id=sess.id, status=sess.status, server_time=now,
+        requested_mode=sess.requested_mode, granted_mode=sess.granted_mode,
+        screen_id=sess.screen_id, screen_label=sess.screen_label,
+        granted_scope=sess.granted_scope, connect_expires_at=sess.connect_expires_at,
+        elapsed_seconds=int((now - sess.connected_at).total_seconds()) if sess.connected_at else 0,
+        idle_remaining_seconds=idle_remaining, viewer_id=viewer_id, handoff=offer,
+        should_stop=sess.status not in ("accepted", "active"), end_reason=sess.end_reason,
         heartbeat_interval_seconds=HEARTBEAT_INTERVAL_SECONDS,
-        idle_remind_seconds=IDLE_REMIND_SECONDS,
-        idle_confirm_seconds=IDLE_CONFIRM_SECONDS,
+        idle_remind_seconds=IDLE_REMIND_SECONDS, idle_confirm_seconds=IDLE_CONFIRM_SECONDS,
     )
+    db.commit()
     return out, notify_ids
 
 
@@ -1011,22 +1031,36 @@ def end_assist_session(
     *,
     actor_user_id: uuid.UUID,
     device_session_id: Optional[uuid.UUID],
+    native: bool,
     observed_ip: Optional[str],
 ) -> tuple[AssistSessionOut, list[uuid.UUID]]:
     """双端结束协助或管理员撤回邀请（幂等：重复结束只写一次审计）。"""
     sess = _load_session_for_update(db, session_id)
-    is_admin = sess.admin_user_id == actor_user_id and (
-        device_session_id is None or sess.admin_device_session_id == device_session_id
-    )
-    is_target = sess.target_user_id == actor_user_id and (
-        device_session_id is None or sess.target_device_session_id == device_session_id
-    )
-    if not is_admin and not is_target:
+    is_admin = sess.admin_user_id == actor_user_id and sess.admin_device_session_id == device_session_id
+    is_target = sess.target_user_id == actor_user_id and sess.target_device_session_id == device_session_id
+    if device_session_id is None or not (is_admin or is_target):
         raise NotFoundError("ASSIST_SESSION_NOT_FOUND", "协助会话不存在")
+
+    if is_target and not native:
+        raise AppError(403, "ASSIST_DESKTOP_REQUIRED", "请在员工本机结束协助")
+    if native and body.instance_id != (sess.admin_instance_id if is_admin else sess.target_instance_id):
+        raise AppError(403, "ASSIST_DEVICE_CHANGED", "请使用本次协助的客户端")
 
     now = get_now()
     if sess.status == "ended":
         return _session_to_out(db, sess, already_ended=True), []
+
+    if (is_admin and body.reason in ("target_rejected", "target_ended")
+            or is_target and body.reason in ("admin_cancelled", "admin_ended")):
+        raise AppError(422, "ASSIST_END_REASON", "结束原因与当前身份不符")
+
+    # 已接通时，结束请求与续期在同一行锁内按相同的服务端事实结算。
+    # 即使旧宿主把失联报成连接失败，也不能覆盖已到期的租约。
+    if sess.status == "active":
+        notify_ids = _check_and_settle_session(db, sess, now)
+        if sess.status == "ended":
+            db.commit()
+            return _session_to_out(db, sess), notify_ids
 
     if body.reason is not None:
         reason = body.reason
@@ -1078,7 +1112,7 @@ def list_assist_audit(
     uids = {u for r in rows for u in (r.admin_user_id, r.target_user_id)}
     users_map = {u.id: u for u in db.scalars(select(User).where(User.id.in_(uids))).all()} if uids else {}
     return AssistAuditPageOut(
-        items=[_session_to_out(db, r, users_map=users_map) for r in rows],
+        items=[_session_to_out(db, r, users_map=users_map, audit_only=True) for r in rows],
         total=int(total),
         page=page,
         page_size=page_size,
@@ -1093,4 +1127,6 @@ def resolve_session_actor(request: Request, db: DbSession) -> tuple[uuid.UUID, O
     actx = resolve_auth(request, db)
     if actx.user.must_change_password:
         raise AppError(403, "PASSWORD_CHANGE_REQUIRED", "请先修改密码")
-    return actx.user.id, None
+    if actx.session.device_session_id is None:
+        raise NotFoundError("ASSIST_SESSION_NOT_FOUND", "协助会话不存在")
+    return actx.user.id, actx.session.device_session_id

@@ -25,7 +25,8 @@ https://{$ASSIST_SITE_ADDRESS:assist.internal.example} {
 	# 2. 仅允许携带受管组件标识且为 WebSocket 升级的信令连接
 	@managed_signal_ws {
 		path /ws/signal /ws/signal/*
-		header Connection *Upgrade*
+		# HTTP Connection 按逗号分词且不区分大小写。只接受完整的 upgrade 令牌。
+		header_regexp Connection "(?i)(^|,)[[:space:]]*upgrade[[:space:]]*(,|$)"
 		header Upgrade websocket
 		header X-ShangHeng-Assist-Client {$ASSIST_CLIENT_HEADER_VALUE:ShangHeng-Assist-Managed/0.1}
 	}

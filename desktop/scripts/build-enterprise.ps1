@@ -1,4 +1,4 @@
-﻿# Enterprise manual installer only. The receipt and staging directory stay private.
+# Enterprise manual installer only. The receipt and staging directory stay private.
 [CmdletBinding()]
 param(
   [Parameter(Mandatory)][string]$ServerUrl,
@@ -11,6 +11,9 @@ param(
   [string]$AssistRuntimeDir,
   [string]$WebView2InstallerPath,
   [switch]$RequireAssistBuilt,
+  [switch]$IsolatedAssistTest,
+  [string]$AssistSourceRoot,
+  [string]$AssistServerPath,
   [string]$SevenZip = "$env:ProgramFiles\7-Zip\7z.exe"
 )
 $ErrorActionPreference = 'Stop'
@@ -30,12 +33,22 @@ foreach ($pem in @($key, $ca)) {
   if ($pem -and (Select-String -LiteralPath $pem -Pattern 'PRIVATE KEY' -Quiet)) { throw 'Public material only' }
 }
 $out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
-if ((Test-Path -LiteralPath $out) -or $out.StartsWith($repo + '\', [StringComparison]::OrdinalIgnoreCase)) {
+$isolatedRoot = Join-Path $desktop 'assist\runtime\.ra2-02\ra2-10'
+if ($IsolatedAssistTest) {
+  if ($PSVersionTable.PSVersion -lt [version]'7.4' -or !$RequireAssistBuilt -or !$AssistRuntimeDir -or
+      !$AssistServerPath -or !$AssistSourceRoot -or !$ca -or $WebView2InstallerPath -or
+      $origin -cne 'https://127.0.0.1:8444' -or (Split-Path $out) -ne $isolatedRoot) {
+    throw 'RA2-10 仅使用独立测试目录、回环地址、测试公开根、锁定实物和预装 WebView2'
+  }
+  $AssistSignalingUrl = 'wss://127.0.0.1:8445/ws/signal'
+  $AssistAllowedCidrs = @('127.0.0.0/8')
+} elseif ($out.StartsWith($repo + '\', [StringComparison]::OrdinalIgnoreCase)) {
   throw 'Choose a fresh private staging directory outside the repository'
 }
+if (Test-Path -LiteralPath $out) { throw 'Choose a fresh staging directory' }
 $commit = git -C $repo rev-parse HEAD
 if ($LASTEXITCODE -ne 0) { throw 'Missing source commit' }
-$dirty = git -C $repo status --porcelain '--' desktop
+$dirty = git -C $repo status --porcelain '--' desktop deploy/assist backend/app/assist
 if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'Desktop source must match HEAD' }
 $version = (Get-Content -Raw -Encoding UTF8 -LiteralPath "$desktop\src-tauri\tauri.conf.json" | ConvertFrom-Json).version
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a three-part release version' }
@@ -66,18 +79,21 @@ function Probe([string]$file, [string]$expected, [int]$code) {
   try {
     if (!$child.WaitForExit(30000)) { $child.Kill(); throw 'Self-test timed out' }
     if ($child.ExitCode -ne $code) { throw 'Packaged application did not prove its default and override precedence' }
+    Write-Host "check-enterprise-default exit=$($child.ExitCode)"
   } finally { $child.Dispose() }
 }
 
 $null = New-Item -ItemType Directory -Path $out
 
-# 装配并校验 SI-02B 远程协助离线组件与运行时配置（在仓库外私有暂存目录生成，不污染工作区）
+# 装配目录独立于源码清单。只有显式指定的隔离候选可使用测试实物。
 $assistDir = Join-Path $desktop 'assist'
 $assistManifestPath = Join-Path $assistDir 'manifest.json'
 $assistManifest = Get-Content -Raw -Encoding UTF8 -LiteralPath $assistManifestPath | ConvertFrom-Json
 $assistStage = Join-Path $out 'assist-stage'
 $null = New-Item -ItemType Directory -Path $assistStage
-Copy-Item -LiteralPath $assistManifestPath -Destination (Join-Path $assistStage 'manifest.json')
+if ($IsolatedAssistTest) {
+  & "$assistDir\upstream\stage-isolated.ps1" -Manifest $assistManifest -SourceRoot $AssistSourceRoot -Server $AssistServerPath -Stage $assistStage
+}
 
 $assistConfigPath = Join-Path $assistStage 'assist-runtime-config.json'
 $assistTpl = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $assistDir 'config.template.json') | ConvertFrom-Json
@@ -91,7 +107,7 @@ $assistTpl.network.allowed_cidrs = @($AssistAllowedCidrs)
 $assistTpl.network.ice_servers = @()
 if ($ca) {
   Copy-Item -LiteralPath $ca -Destination (Join-Path $assistStage 'enterprise-ca.crt')
-  $assistTpl.signaling.trusted_ca_pem_path = 'resources/assist/enterprise-ca.crt'
+  $assistTpl.signaling.trusted_ca_pem_path = 'enterprise-ca.crt'
 }
 $assistTpl | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 -LiteralPath $assistConfigPath
 
@@ -99,6 +115,7 @@ $assistStatus = [string]$assistManifest.build_status
 $assistArtifacts = @{}
 $runtimeSource = if ($AssistRuntimeDir) { (Get-Item -LiteralPath $AssistRuntimeDir -ErrorAction Stop).FullName } else { Join-Path $assistDir 'runtime' }
 if ($assistStatus -eq 'ready') {
+  if (!$ca -or !$AssistSignalingUrl) { throw '启用协助必须提供信令地址和公开根证书' }
   foreach ($art in $assistManifest.artifacts) {
     $srcFile = Join-Path $runtimeSource $art.path
     if (!(Test-Path -LiteralPath $srcFile)) {
@@ -111,27 +128,44 @@ if ($assistStatus -eq 'ready') {
     Copy-Item -LiteralPath $srcFile -Destination (Join-Path $assistStage $art.path)
     $assistArtifacts[$art.path] = $actualSha
   }
+  foreach ($rel in 'assist-runtime-config.json','enterprise-ca.crt') {
+    $sha = Digest (Join-Path $assistStage $rel)
+    $assistManifest.artifacts += [pscustomobject]@{path=$rel; required=$true; status='ready'; sha256=$sha}
+    $assistArtifacts[$rel] = $sha
+  }
 } elseif ($RequireAssistBuilt) {
   throw "Assist component is not built (build_status=$assistStatus). Complete offline build first or omit -RequireAssistBuilt."
+}
+$stagedManifest = Join-Path $assistStage 'manifest.json'
+$assistManifest | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 -LiteralPath $stagedManifest
+if ($assistStatus -eq 'ready') {
+  $protocol = Get-Content -Raw -Encoding UTF8 -LiteralPath "$assistDir\protocol.json" | ConvertFrom-Json
+  $scope = $protocol.shell_to_agent_commands.start_session.field_constraints
+  if ($protocol.schema_version -ne $assistManifest.schema_version -or $scope.protocol -ne 2 -or
+      ($scope.granted_mode -join ',') -cne 'view_only,control' -or
+      ($scope.extras -join ',') -cne 'clipboard,files,system_audio,microphone,display_settings' -or
+      !$scope.displays -or !$assistManifest.enforced_capabilities.require_employee_grant -or
+      $assistManifest.enforced_capabilities.default_mode -cne 'view_only' -or
+      $assistManifest.enforced_capabilities.default_extras.Count -ne 0) {
+    throw '受管协议版本或授权范围不匹配'
+  }
+  & python -B "$assistDir\validator.py" --manifest $stagedManifest --config $assistConfigPath --runtime-dir $assistStage --require-built
+  if ($LASTEXITCODE) { throw '协助装配校验失败' }
 }
 
 $extraTauriConfig = Join-Path $out 'tauri-assist-override.json'
 $bundleResources = [ordered]@{
-  'tools/pdfium.dll' = 'tools/pdfium.dll'
-  'tools/PDFium-LICENSE.txt' = 'tools/PDFium-LICENSE.txt'
-  'tools/PDFium-VERSION.txt' = 'tools/PDFium-VERSION.txt'
-  (Join-Path $assistStage 'manifest.json') = 'resources/assist/manifest.json'
-  $assistConfigPath = 'resources/assist/assist-runtime-config.json'
+  # Tauri 合并覆盖配置时删除默认占位清单，保留 tools/ 原有映射。
+  '../assist/manifest.json' = $null
 }
-if ($ca) {
-  $bundleResources[(Join-Path $assistStage 'enterprise-ca.crt')] = 'resources/assist/enterprise-ca.crt'
-}
-foreach ($rel in $assistArtifacts.Keys) {
-  $bundleResources[(Join-Path $assistStage $rel)] = "resources/assist/$rel"
+foreach ($file in Get-ChildItem -LiteralPath $assistStage -File) {
+  $bundleResources[$file.FullName] = "resources/assist/$($file.Name)"
 }
 $webview2Sha = $null
 $windowsBundleOverride = [ordered]@{}
-if ($WebView2InstallerPath) {
+if ($IsolatedAssistTest) {
+  $windowsBundleOverride['webviewInstallMode'] = @{type='skip'}
+} elseif ($WebView2InstallerPath) {
   $wv2 = (Get-Item -LiteralPath $WebView2InstallerPath -ErrorAction Stop).FullName
   $webview2Sha = Digest $wv2
   $windowsBundleOverride['webviewInstallMode'] = [ordered]@{
@@ -147,10 +181,14 @@ $overrideObj = [ordered]@{
 if ($windowsBundleOverride.Count -gt 0) {
   $overrideObj.bundle['windows'] = $windowsBundleOverride
 }
+if ($IsolatedAssistTest) {
+  $overrideObj['identifier'] = 'com.shangheng.si.ra2test'
+  $overrideObj['productName'] = '商衡SI-RA2-10-隔离测试'
+}
 $overrideObj | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 -LiteralPath $extraTauriConfig
 
 $old = @{}
-foreach ($name in 'CARGO_TARGET_DIR','SHANGHENG_DEFAULT_SERVER_URL','SHANGHENG_SITE_CA_PATH','SHANGHENG_UPDATER_PUBKEY_PATH','SHANGHENG_VERIFY_ORIGIN') {
+foreach ($name in 'CARGO_TARGET_DIR','CARGO_NET_OFFLINE','SHANGHENG_DEFAULT_SERVER_URL','SHANGHENG_SITE_CA_PATH','SHANGHENG_UPDATER_PUBKEY_PATH','SHANGHENG_VERIFY_ORIGIN','RA2_PACKAGE_ROOT','RA2_WINDOW_DIR') {
   $old[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 Push-Location $desktop
@@ -160,12 +198,25 @@ try {
   $env:SHANGHENG_SITE_CA_PATH = $ca
   $env:SHANGHENG_UPDATER_PUBKEY_PATH = $key
   $target = 'x86_64-pc-windows-msvc'
-  & cargo test --locked --manifest-path src-tauri/Cargo.toml --features enterprise-install --target $target --lib
-  if ($LASTEXITCODE -ne 0) { throw 'Desktop unit tests failed' }
+  if ($IsolatedAssistTest) {
+    $env:CARGO_NET_OFFLINE = 'true'
+    $env:CARGO_TARGET_DIR = Join-Path $isolatedRoot 'target'
+    $nsis = Join-Path $env:LOCALAPPDATA 'tauri\NSIS'
+    $plugin = Join-Path $nsis 'Plugins\x86-unicode\additional\nsis_tauri_utils.dll'
+    if ((& $cli --version) -ne 'tauri-cli 2.11.4' -or !(Test-Path -LiteralPath "$nsis\makensis.exe") -or
+        (Get-FileHash -LiteralPath $plugin -Algorithm SHA1).Hash -ne '75197FEE3C6A814FE035788D1C34EAD39349B860') {
+      throw '缺少对应版本的离线 Tauri 和 NSIS 工具'
+    }
+  } else {
+    & cargo test --locked --manifest-path src-tauri/Cargo.toml --features enterprise-install --target $target --lib
+    if ($LASTEXITCODE -ne 0) { throw 'Desktop unit tests failed' }
+  }
+  $buildStarted = [DateTime]::UtcNow
   & $cli build --ci --bundles nsis --features enterprise-install --target $target --config $extraTauriConfig '--' '--locked'
   if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed' }
   $release = "$env:CARGO_TARGET_DIR\$target\release"
-  $setup = @(Get-ChildItem -LiteralPath "$release\bundle\nsis" -Filter '*setup.exe' -File)
+  $setup = @(Get-ChildItem -LiteralPath "$release\bundle\nsis" -Filter '*setup.exe' -File |
+    Where-Object { $_.LastWriteTimeUtc -ge $buildStarted })
   if ($setup.Count -ne 1) { throw 'Expected one fresh NSIS installer' }
   $digest = Digest $setup[0].FullName
   $releaseExe = "$release\shangheng-si-desktop.exe"
@@ -173,14 +224,38 @@ try {
   $patchedDigest = NsisPatchedDigest $releaseExe
   if ($patchedDigest) { $expectedDigests += $patchedDigest }
   $extract = Join-Path $out 'verify'
-  & $zip x $setup[0].FullName '-r' '*.exe' "-o$extract" '-y' | Out-Null
+  & $zip x $setup[0].FullName "-o$extract" '-y' | Out-Null
   if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect NSIS payload' }
   $found = @(Get-ChildItem -Recurse -LiteralPath $extract -Filter '*.exe' -File | Where-Object { $expectedDigests -contains (Digest $_.FullName) })
   if ($found.Count -ne 1) { throw 'NSIS executable does not match the release build' }
   $payload = Digest $found[0].FullName
+  $root = $found[0].DirectoryName
+  $resourceHashes = [ordered]@{}
+  foreach ($file in Get-ChildItem -LiteralPath $assistStage -File) {
+    $rel = "resources/assist/$($file.Name)"
+    $resourceHashes[$rel] = Digest (Join-Path $root $rel)
+    if ($resourceHashes[$rel] -ne (Digest $file.FullName)) { throw "协助资源与实包不符 $rel" }
+  }
+  foreach ($rel in 'tools/pdfium.dll','tools/PDFium-LICENSE.txt','tools/PDFium-VERSION.txt') {
+    $resourceHashes[$rel] = Digest (Join-Path $root $rel)
+    if ($resourceHashes[$rel] -ne (Digest "$desktop\src-tauri\$rel")) { throw "桌面资源与实包不符 $rel" }
+  }
   Probe $found[0].FullName 'http://invalid.invalid' 42
   Probe $found[0].FullName $origin 0
   $name = "ShanghengSI-$version-x64-setup.exe"
+  $channel = 'manual'
+  if ($IsolatedAssistTest) {
+    $channel = 'isolated-test-only'
+    $name = "ShanghengSI-$version-RA2-10-UNSIGNED-TEST-x64-setup.exe"
+    $env:RA2_PACKAGE_ROOT = $root
+    $env:RA2_WINDOW_DIR = (New-Item -ItemType Directory -Path "$out\windows").FullName
+    # 同一企业特性，限本卡装配、更新停用及隐藏主窗的原生收件。
+    & cargo test --offline --locked --release --manifest-path src-tauri/Cargo.toml --features enterprise-install --target $target --lib --test assist_bundle '--' isolated_enterprise_payload enterprise_feature_disables_app_updates_flag employee_windows --include-ignored --test-threads=1
+    if ($LASTEXITCODE -ne 0) { throw '隔离实包或原生窗口验证失败' }
+    $missingShell = Join-Path $out "missing\$($found[0].Name)"
+    Copy-Item -LiteralPath $found[0].FullName -Destination $missingShell
+    Probe $missingShell $origin 0
+  }
   $result = Join-Path $out $name
   Copy-Item -LiteralPath $setup[0].FullName -Destination $result
   if ((Digest $result) -ne $digest) { throw 'Installer changed during verification' }
@@ -189,10 +264,15 @@ try {
     installer_sha256=$digest; application_sha256=$payload; updater_public_key_sha256=(Digest $key)
     updates_disabled=$true
     assist_component_status=$assistStatus
-    assist_manifest_sha256=(Digest $assistManifestPath)
+    assist_manifest_sha256=(Digest $stagedManifest)
+    assist_protocol_sha256=(Digest "$assistDir\protocol.json")
+    assist_component_version=$assistManifest.component_version
+    assist_schema=$assistManifest.schema_version
+    assist_signaling_sha256=$(if ($IsolatedAssistTest) { $assistManifest.signaling_sha256 })
+    resources_sha256=$resourceHashes
     assist_artifacts=$assistArtifacts
     webview2_offline_sha256=$webview2Sha
-    blank_profile_and_override='passed'; native_first_login='pending'; channel='manual'
+    blank_profile_and_override='passed'; native_first_login='pending'; channel=$channel
   } | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 -LiteralPath "$out\private-receipt.json"
   Write-Host "Packaged EXE probe passed (assist_component_status=$assistStatus, updates_disabled=true). Native clean-account launch is still required."
 } finally {

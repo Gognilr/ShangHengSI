@@ -51,16 +51,28 @@ pub struct ComponentManifest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DisplayInfo {
     pub screen_id: String,
-    pub label: String,
+
     pub width: u32,
     pub height: u32,
     pub scale_percent: u32,
     pub is_primary: bool,
 }
 
+pub const VERSION: &str = "0.2.1-ra2";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Capability {
+    pub protocol: u32,
+    pub topology_version: String,
+    pub displays: Vec<DisplayInfo>,
+    pub modes: Vec<String>,
+    pub extras: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComponentAvailability {
     pub available: bool,
+    pub capabilities: Option<Capability>,
     pub component_version: Option<String>,
     pub reason: Option<String>,
     pub entrypoint: Option<PathBuf>,
@@ -71,6 +83,7 @@ impl ComponentAvailability {
     pub fn unavailable(version: Option<String>, reason: impl Into<String>) -> Self {
         Self {
             available: false,
+            capabilities: None,
             component_version: version,
             reason: Some(reason.into()),
             entrypoint: None,
@@ -92,7 +105,9 @@ pub fn resolve_assist_resource_dir(resource_dir: Option<&Path>) -> Option<PathBu
             candidates.push(parent.join("assist"));
         }
     }
-    candidates.into_iter().find(|p| p.join("manifest.json").is_file())
+    candidates
+        .into_iter()
+        .find(|p| p.join("manifest.json").is_file())
 }
 
 fn sha256_file_hex(path: &Path) -> Result<String, String> {
@@ -115,6 +130,9 @@ pub fn check_availability(assist_dir: Option<&Path>) -> ComponentAvailability {
         Err(_) => return ComponentAvailability::unavailable(None, "远程协助组件清单格式无效"),
     };
     let version = Some(manifest.component_version.clone());
+    if manifest.schema_version != 2 || manifest.component_version != VERSION {
+        return ComponentAvailability::unavailable(version, "请更新远程协助组件");
+    }
     if manifest.build_status != "ready" {
         let reason = manifest
             .build_status_reason
@@ -127,6 +145,13 @@ pub fn check_availability(assist_dir: Option<&Path>) -> ComponentAvailability {
         return ComponentAvailability::unavailable(version, "缺少远程协助离线运行时配置");
     }
 
+    if !manifest.artifacts.iter().any(|a| {
+        a.required
+            && a.status.as_deref() == Some("ready")
+            && a.path == manifest.bundle_layout.entrypoint_relative_path
+    }) {
+        return ComponentAvailability::unavailable(version, "未登记受管组件摘要");
+    }
     for art in &manifest.artifacts {
         if !art.required {
             continue;
@@ -138,7 +163,12 @@ pub fn check_availability(assist_dir: Option<&Path>) -> ComponentAvailability {
                 format!("缺少必需协助组件文件: {}", art.path),
             );
         }
-        let Some(expected) = art.sha256.as_deref().map(str::trim).filter(|s| s.len() == 64) else {
+        let Some(expected) = art
+            .sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.len() == 64)
+        else {
             return ComponentAvailability::unavailable(
                 version,
                 format!("组件清单缺少有效摘要: {}", art.path),
@@ -161,12 +191,14 @@ pub fn check_availability(assist_dir: Option<&Path>) -> ComponentAvailability {
     }
 
     // 进一步执行离线 `--mode probe`（超时 5 秒，无联网无采集）
-    if let Err(reason) = run_offline_probe(&entrypoint, &config_path) {
-        return ComponentAvailability::unavailable(version, reason);
-    }
+    let capabilities = match run_offline_probe(&entrypoint, &config_path) {
+        Ok(caps) => caps,
+        Err(reason) => return ComponentAvailability::unavailable(version, reason),
+    };
 
     ComponentAvailability {
         available: true,
+        capabilities: Some(capabilities),
         component_version: version,
         reason: None,
         entrypoint: Some(entrypoint),
@@ -178,12 +210,18 @@ pub fn check_availability(assist_dir: Option<&Path>) -> ComponentAvailability {
 struct ProbeResultEvent {
     #[serde(rename = "type")]
     event_type: String,
+    component_version: String,
+    protocol: u32,
+    topology_version: String,
+    displays: Vec<DisplayInfo>,
+    modes: Vec<String>,
+    extras: Vec<String>,
     available: bool,
     #[serde(default)]
     reason: Option<String>,
 }
 
-fn run_offline_probe(entrypoint: &Path, config_path: &Path) -> Result<(), String> {
+pub fn run_offline_probe(entrypoint: &Path, config_path: &Path) -> Result<Capability, String> {
     let mut cmd = Command::new(entrypoint);
     cmd.arg("--mode")
         .arg("probe")
@@ -195,7 +233,9 @@ fn run_offline_probe(entrypoint: &Path, config_path: &Path) -> Result<(), String
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let mut child = cmd.spawn().map_err(|e| format!("启动协助组件探针失败: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动协助组件探针失败: {e}"))?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Ok(Some(status)) = child.try_wait() {
@@ -228,26 +268,86 @@ fn run_offline_probe(entrypoint: &Path, config_path: &Path) -> Result<(), String
             .reason
             .unwrap_or_else(|| "协助组件报告当前不可用".into()));
     }
-    Ok(())
+    if parsed.protocol != 2
+        || parsed.component_version != VERSION
+        || parsed.topology_version.len() != 64
+        || !parsed
+            .topology_version
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        || parsed.modes != ["view_only", "control"]
+        || parsed.extras
+            != [
+                "clipboard",
+                "files",
+                "system_audio",
+                "microphone",
+                "display_settings",
+            ]
+        || parsed.displays.len() > 32
+        || parsed
+            .displays
+            .iter()
+            .enumerate()
+            .any(|(i, d)| d.screen_id != format!("Display{i}") || d.width < 2 || d.height < 2)
+        || parsed.displays.iter().filter(|d| d.is_primary).count() != 1
+    {
+        return Err("请更新远程协助组件或检查屏幕配置".into());
+    }
+    Ok(Capability {
+        protocol: 2,
+        topology_version: parsed.topology_version,
+        displays: parsed.displays,
+        // 查看器输入保护和焦点处理须在 RA2-06 验收，当前不声明可操作。
+        modes: parsed.modes,
+        extras: parsed.extras,
+    })
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnceOffer {
+    viewer_id: String,
+    host_id: String,
+    invite_id: String,
+    code: String,
 }
 
 /// 桌面壳经 `stdin` 发往受管组件的控制指令（严格对齐 `desktop/assist/protocol.json`）。
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
+pub struct ViewerInfo {
+    pub name: String,
+    pub device: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentCommand {
     StartSession {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        viewer: Option<ViewerInfo>,
         session_id: String,
         role: String,
         granted_mode: String,
         screen_id: String,
+        displays: Vec<DisplayInfo>,
         signaling_wss_url: String,
         trusted_ca_pem_path: String,
         allowed_cidrs: Vec<String>,
         local_expected_ip: String,
         peer_expected_ip: String,
         connect_deadline_unix: i64,
-        max_deadline_unix: i64,
-        once_invite_context: serde_json::Value,
+        protocol: u32,
+        topology_version: String,
+        status_bar_visible_confirmed: bool,
+        authorization_verified: bool,
+        extras: Vec<String>,
+    },
+    RevokeExtra {
+        session_id: String,
+        extra: String,
     },
     DowngradeMode {
         session_id: String,
@@ -256,7 +356,11 @@ pub enum AgentCommand {
     SyncLease {
         session_id: String,
         granted_mode: String,
-        remaining_seconds: i64,
+        status_bar_visible_confirmed: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        viewer_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        handoff: Option<OnceOffer>,
         should_stop: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         end_reason: Option<String>,
@@ -268,9 +372,21 @@ pub enum AgentCommand {
 }
 
 /// 受管组件经 `stdout` 上报给桌面壳的 NDJSON 事件。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
+    ViewerReady {
+        session_id: String,
+        viewer_id: String,
+    },
+    OnceIssued {
+        session_id: String,
+        handoff: OnceOffer,
+    },
+    OnceConsumed {
+        session_id: String,
+        consumed_id: String,
+    },
     Connecting {
         session_id: String,
         #[serde(default)]
@@ -288,6 +404,16 @@ pub enum AgentEvent {
         capture_width: u32,
         #[serde(default)]
         capture_height: u32,
+    },
+    MediaState {
+        session_id: String,
+        extra: String,
+        active: bool,
+    },
+    ExtraRevoked {
+        session_id: String,
+        extra: String,
+        enforced_locally: bool,
     },
     ModeChanged {
         session_id: String,
@@ -355,6 +481,7 @@ pub struct AgentNetworkConfig {
 /// 离线运行时配置（对齐 `desktop/assist/config.template.json`）。
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgentRuntimeConfig {
+    pub schema_version: u32,
     pub signaling: AgentSignalingConfig,
     pub network: AgentNetworkConfig,
 }
@@ -364,8 +491,11 @@ impl AgentRuntimeConfig {
     pub fn load(config_path: &Path) -> Result<Self, String> {
         let raw = fs::read_to_string(config_path)
             .map_err(|e| format!("读取远程协助离线配置失败: {e}"))?;
-        let cfg: Self = serde_json::from_str(&raw)
-            .map_err(|e| format!("解析远程协助离线配置失败: {e}"))?;
+        let cfg: Self =
+            serde_json::from_str(&raw).map_err(|e| format!("解析远程协助离线配置失败: {e}"))?;
+        if cfg.schema_version != 2 || cfg.signaling.connect_window_seconds != 20 {
+            return Err("请更新协助配置".into());
+        }
         let wss = cfg.signaling.wss_url.trim();
         if !wss.starts_with("wss://") {
             return Err("远程协助信令地址必须使用 wss://".into());
@@ -517,9 +647,33 @@ impl ManagedAgentProcess {
         false
     }
 
+    pub fn viewer_foreground(&self) -> bool {
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+            };
+            unsafe {
+                let hwnd = GetForegroundWindow();
+                let mut pid = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                return !IsIconic(hwnd).as_bool()
+                    && self
+                        .child
+                        .lock()
+                        .is_ok_and(|g| g.as_ref().is_some_and(|c| c.id() == pid));
+            }
+        }
+        #[cfg(not(windows))]
+        false
+    }
+
     pub fn send(&self, cmd: &AgentCommand) -> Result<(), String> {
         let line = serde_json::to_string(cmd).map_err(|e| format!("序列化协助指令失败: {e}"))?;
-        let mut guard = self.stdin.lock().map_err(|_| "协助子进程通道不可用".to_string())?;
+        let mut guard = self
+            .stdin
+            .lock()
+            .map_err(|_| "协助子进程通道不可用".to_string())?;
         let Some(stdin) = guard.as_mut() else {
             return Err("协助子进程输入通道已关闭".into());
         };
@@ -542,7 +696,7 @@ impl ManagedAgentProcess {
         }
         if let Ok(mut guard) = self.child.lock() {
             if let Some(mut child) = guard.take() {
-                let deadline = Instant::now() + Duration::from_secs(2);
+                let deadline = Instant::now() + Duration::from_secs(4);
                 while Instant::now() < deadline {
                     if matches!(child.try_wait(), Ok(Some(_))) {
                         self.exited.store(true, Ordering::SeqCst);
@@ -571,10 +725,7 @@ mod tests {
 
     #[test]
     fn pending_offline_build_manifest_reports_unavailable() {
-        let tmp = std::env::temp_dir().join(format!(
-            "si_pending_manifest_{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("si_pending_manifest_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let pending = serde_json::json!({
@@ -604,18 +755,21 @@ mod tests {
         let assist_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("assist");
-        let agent_exe = assist_dir.join("runtime").join("shangheng-assist-agent.exe");
-        if !agent_exe.is_file() {
-            // 未携带已构建二进制的纯源码检出环境跳过实测探针
+        let Some(exe) = std::env::var_os("RA2_TEST_AGENT") else {
             return;
-        }
-        let stage = std::env::temp_dir().join(format!(
-            "si_ready_manifest_{}",
-            std::process::id()
-        ));
+        };
+        let agent_exe = PathBuf::from(exe);
+        assert!(agent_exe.is_file());
+        let stage = std::env::temp_dir().join(format!("si_ready_manifest_{}", std::process::id()));
         let _ = fs::remove_dir_all(&stage);
         fs::create_dir_all(&stage).unwrap();
-        fs::copy(assist_dir.join("manifest.json"), stage.join("manifest.json")).unwrap();
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(assist_dir.join("manifest.json")).unwrap())
+                .unwrap();
+        manifest["build_status"] = "ready".into();
+        manifest["artifacts"][0]["status"] = "ready".into();
+        manifest["artifacts"][0]["sha256"] = sha256_file_hex(&agent_exe).unwrap().into();
+        fs::write(stage.join("manifest.json"), manifest.to_string()).unwrap();
         fs::copy(
             assist_dir.join("config.template.json"),
             stage.join("assist-runtime-config.json"),
@@ -625,8 +779,13 @@ mod tests {
 
         let avail = check_availability(Some(&stage));
         let _ = fs::remove_dir_all(&stage);
-        assert!(avail.available, "真实静态组件应通过校验与离线探针: {:?}", avail.reason);
-        assert_eq!(avail.component_version.as_deref(), Some("0.1.0-si02b"));
+        assert!(
+            avail.available,
+            "真实静态组件应通过校验与离线探针: {:?}",
+            avail.reason
+        );
+        assert_eq!(avail.component_version.as_deref(), Some(VERSION));
+        assert_eq!(avail.capabilities.unwrap().extras.len(), 5);
     }
 
     #[test]
@@ -634,7 +793,9 @@ mod tests {
         let cmd = AgentCommand::SyncLease {
             session_id: "00000000-0000-0000-0000-000000000001".into(),
             granted_mode: "view_only".into(),
-            remaining_seconds: 1200,
+            status_bar_visible_confirmed: true,
+            viewer_id: None,
+            handoff: None,
             should_stop: false,
             end_reason: None,
         };

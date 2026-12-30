@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import ipaddress
 import json
 import sys
@@ -35,10 +36,10 @@ REQUIRED_DISABLED_FEATURES = {
     "external_ntp",
     "telemetry",
     "crash_report",
-    "file_transfer",
-    "clipboard_sync",
+    "unapproved_file_transfer",
+    "unapproved_clipboard_sync",
     "remote_shell_or_command",
-    "audio_capture_or_playback",
+    "unapproved_audio_capture_or_playback",
     "screen_recording",
     "upnp",
     "stun",
@@ -115,8 +116,20 @@ def is_private_or_intranet_cidr(cidr_str: str) -> bool:
 def validate_manifest(manifest: dict[str, Any]) -> list[str]:
     errors: list[str] = []
 
-    if manifest.get("schema_version") != 1:
-        errors.append("manifest.schema_version 必须为 1")
+    if manifest.get("schema_version") != 2 or manifest.get("component_version") != "0.2.1-ra2":
+        errors.append("请更新远程协助组件和协议")
+    caps = manifest.get("enforced_capabilities")
+    if (not isinstance(caps, dict) or caps.get("view_only_supported") is not True
+            or caps.get("single_screen_only") is not False or caps.get("control_supported") is not True
+            or caps.get("require_employee_grant") is not True or caps.get("default_mode") != "view_only"
+            or caps.get("default_extras") != []):
+        errors.append("必须默认仅查看、无附加权限，操作或扩展范围需员工同意")
+    if manifest.get("timing") != {
+        "invite_ttl_seconds": 60, "connect_window_seconds": 20,
+        "heartbeat_interval_seconds": 5, "heartbeat_loss_timeout_seconds": 15,
+        "idle_remind_seconds": 300, "idle_confirm_seconds": 30,
+    }:
+        errors.append("协助时限与二期契约不一致")
 
     if manifest.get("architecture") != "scheme_c_official_intranet_signaling":
         errors.append("manifest.architecture 必须固定为方案 C（scheme_c_official_intranet_signaling）")
@@ -156,14 +169,17 @@ def validate_manifest(manifest: dict[str, Any]) -> list[str]:
 def validate_runtime_config(config: dict[str, Any]) -> list[str]:
     errors: list[str] = []
 
+    if config.get("schema_version") != 2:
+        errors.append("请更新协助配置")
     signaling = config.get("signaling")
     if not isinstance(signaling, dict):
         errors.append("缺少 signaling 配置段")
     else:
         wss_url = str(signaling.get("wss_url") or "").strip()
         parsed = urlparse(wss_url)
-        if parsed.scheme != "wss" or not parsed.hostname:
-            errors.append("signaling.wss_url 必须是合法的 wss:// 地址")
+        if (parsed.scheme != "wss" or not parsed.hostname or parsed.username is not None
+                or parsed.path != "/ws/signal" or parsed.params or parsed.query or parsed.fragment):
+            errors.append("signaling.wss_url 必须使用受管 wss:// 网关的 /ws/signal 路径")
         else:
             host_lower = parsed.hostname.lower()
             if any(k in host_lower for k in FORBIDDEN_PUBLIC_HOST_KEYWORDS):
@@ -177,14 +193,16 @@ def validate_runtime_config(config: dict[str, Any]) -> list[str]:
 
         if signaling.get("verify_tls_cert") is not True:
             errors.append("signaling.verify_tls_cert 必须为 true，禁止关闭证书校验")
-        if not str(signaling.get("trusted_ca_pem_path") or "").strip():
-            errors.append("signaling.trusted_ca_pem_path 不能为空")
+        if signaling.get("trusted_ca_pem_path") != "enterprise-ca.crt":
+            errors.append("signaling.trusted_ca_pem_path 必须是配置同目录的 enterprise-ca.crt")
+        if signaling.get("client_agent_header") != "ShangHeng-Assist-Managed/0.1":
+            errors.append("signaling.client_agent_header 与内网网关不匹配")
         if signaling.get("allow_manual_server_override") is not False:
             errors.append("signaling.allow_manual_server_override 必须为 false")
 
         connect_window = signaling.get("connect_window_seconds")
-        if not isinstance(connect_window, int) or not (1 <= connect_window <= 20):
-            errors.append("signaling.connect_window_seconds 必须在 1..20 秒内")
+        if connect_window != 20:
+            errors.append("signaling.connect_window_seconds 必须为 20 秒")
 
     network = config.get("network")
     if not isinstance(network, dict):
@@ -214,7 +232,7 @@ def validate_runtime_config(config: dict[str, Any]) -> list[str]:
         errors.append("缺少 capture_and_input 配置段")
     else:
         for flag in (
-            "single_screen_only",
+            "require_employee_grant",
             "preserve_host_resolution",
             "downgrade_to_view_only_on_coord_mismatch",
             "stop_on_uac_secure_desktop",
@@ -226,6 +244,8 @@ def validate_runtime_config(config: dict[str, Any]) -> list[str]:
         ):
             if capture.get(flag) is not True:
                 errors.append(f"capture_and_input.{flag} 必须为 true")
+        if capture.get("single_screen_only") is not False:
+            errors.append("二期按授权屏清单采集")
         if capture.get("max_stream_height") not in (720, 1080):
             errors.append("capture_and_input.max_stream_height 必须为 1080 或 720")
 
@@ -252,9 +272,22 @@ def check_runtime_availability(manifest: dict[str, Any], runtime_dir: Path) -> d
     mismatched: list[str] = []
     pending_sha: list[str] = []
 
+    entry = "shangheng-assist-agent.exe"
+    paths = {item.get("path") for item in artifacts}
+    # 构建目录只含静态 EXE。随包清单还应覆盖实际配置和信令根证书。
+    packaged = {entry, "assist-runtime-config.json", "enterprise-ca.crt"}
+    layout = manifest.get("bundle_layout") or {}
+    if (layout.get("entrypoint_relative_path") != entry
+            or layout.get("config_relative_path") != "assist-runtime-config.json"
+            or layout.get("tauri_resource_dir") != "resources/assist"
+            or paths not in ({entry}, packaged) or len(paths) != len(artifacts)
+            or any(item.get("required") is not True for item in artifacts)
+            or (build_status == "ready" and any(item.get("status") != "ready" for item in artifacts))):
+        return {"available": False, "code": "component_unavailable",
+                "reason": "随包路径或受管程序登记不完整", "pending_sha": [],
+                "missing": [entry], "mismatched": []}
+
     for item in artifacts:
-        if not item.get("required", True):
-            continue
         rel_path = item["path"]
         target = runtime_dir / rel_path
         expected_sha = item.get("sha256")
@@ -315,8 +348,7 @@ def validate_start_session_command(cmd: dict[str, Any], allowed_cidrs: list[str]
         "local_expected_ip",
         "peer_expected_ip",
         "connect_deadline_unix",
-        "max_deadline_unix",
-        "once_invite_context",
+        "protocol", "topology_version", "status_bar_visible_confirmed", "authorization_verified", "extras", "displays",
     )
     for field in required_fields:
         if field not in cmd or cmd[field] in (None, ""):
@@ -324,8 +356,22 @@ def validate_start_session_command(cmd: dict[str, Any], allowed_cidrs: list[str]
 
     if cmd.get("role") not in ("admin", "target"):
         errors.append("role 只能为 admin 或 target")
-    if cmd.get("granted_mode") not in ("view_only", "control"):
-        errors.append("granted_mode 只能为 view_only 或 control")
+    mode, extras = cmd.get("granted_mode"), cmd.get("extras")
+    allowed = ["clipboard", "files", "system_audio", "microphone", "display_settings"]
+    if (mode not in ("view_only", "control") or not isinstance(extras, list)
+            or any(e not in allowed or (mode == "view_only" and e != "system_audio") for e in extras)
+            or len(extras) != len(set(extras))):
+        errors.append("协助模式或附加授权不匹配")
+    screens = cmd.get("displays")
+    if (not isinstance(screens, list) or not 1 <= len(screens) <= 32
+            or any(not isinstance(d, dict) or not isinstance(d.get("screen_id"), str)
+                   or not re.fullmatch(r"Display(?:[0-9]|[12][0-9]|3[01])", d["screen_id"])
+                   or type(d.get("is_primary")) is not bool
+                   or any(type(d.get(k)) is not int or not 2 <= d[k] <= 65535
+                          for k in ("width", "height", "scale_percent")) for d in screens)
+            or screens[0]["screen_id"] != cmd.get("screen_id")
+            or len(screens) != len({d["screen_id"] for d in screens})):
+        errors.append("必须使用获准且无重复的屏幕快照")
 
     # 校验对端与本端预期 IP 必须落在已批准内网网段内
     networks = []
@@ -348,10 +394,12 @@ def validate_start_session_command(cmd: dict[str, Any], allowed_cidrs: list[str]
     if cmd.get("role") == "target" and cmd.get("status_bar_visible_confirmed") is not True:
         errors.append("员工端启动采集前必须先确认状态条已显示（status_bar_visible_confirmed=true）")
 
-    invite_ctx = cmd.get("once_invite_context")
-    if not isinstance(invite_ctx, dict) or not invite_ctx.get("invite_id"):
-        errors.append("once_invite_context 必须包含单次邀请标识 invite_id")
-
+    if cmd.get("protocol") != 2 or cmd.get("authorization_verified") is not True:
+        errors.append("协助协议或授权不匹配")
+    if not re.fullmatch(r"Display[0-9]{1,3}", str(cmd.get("screen_id"))):
+        errors.append("必须使用探针的显示器标识")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(cmd.get("topology_version"))):
+        errors.append("缺少有效拓扑版本")
     return errors
 
 

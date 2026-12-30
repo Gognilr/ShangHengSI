@@ -1,0 +1,799 @@
+diff --git a/src/api/minirtc.h b/src/api/minirtc.h
+index 3ec88f1..edcdd2f 100644
+--- a/src/api/minirtc.h
++++ b/src/api/minirtc.h
+@@ -511,6 +511,17 @@ MINIRTC_API int MiniRtcUpdateConnectionSettings(MiniRtcPeerPtr* peer,
+ MINIRTC_API int MiniRtcUpdateConnectionSettingsWithCodec(MiniRtcPeerPtr* peer,
+     bool hardware_acceleration, MiniRtcVideoCodec video_codec, MiniRtcTurnMode turn_mode);
+
++// -----------------------------------------------------------------------------
++// Managed LAN & Enterprise TLS overrides (ShangHeng SI-02B)
++// -----------------------------------------------------------------------------
++
++MINIRTC_API int MiniRtcSetTrustedCaPemPath(const char* pem_path);
++MINIRTC_API int MiniRtcSetSignalingHeader(const char* name, const char* value);
++MINIRTC_API int MiniRtcSetManagedLanPolicy(const char* allowed_cidrs_csv,
++                                           const char* local_expected_ip,
++                                           const char* peer_expected_ip,
++                                           bool enabled);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/ice/ice_agent.cpp b/src/ice/ice_agent.cpp
+index 9f94fe2..f5fadc1 100644
+--- a/src/ice/ice_agent.cpp
++++ b/src/ice/ice_agent.cpp
+@@ -392,11 +392,18 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
+       LOG_WARN("libnice has no relay upgrade extension; rebuild dependencies");
+     }
+
++    const auto managed_policy = GetManagedLanPolicy();
++    const bool disallow_external =
++        direct_policy_.enabled() || managed_policy.enabled ||
++        managed_policy.force_disable_stun_turn;
++
+     std::vector<StunEndpoint> stun_endpoints;
+-    for (const auto& server : ice_config_.servers) {
+-      if (!server.turn) stun_endpoints.push_back({server.host, server.port});
++    if (!disallow_external) {
++      for (const auto& server : ice_config_.servers) {
++        if (!server.turn) stun_endpoints.push_back({server.host, server.port});
++      }
+     }
+-    if (!direct_policy_.enabled() && !stun_endpoints.empty() &&
++    if (!disallow_external && !stun_endpoints.empty() &&
+         !MiniRtcIsRelayOnly(turn_mode_)) {
+       if (g_object_class_find_property(G_OBJECT_GET_CLASS(agent),
+                                        "stun-servers")) {
+@@ -420,26 +427,16 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
+       }
+     }
+     g_object_set(agent, "controlling-mode", controlling_, nullptr);
+-#if defined(MINIRTC_IOS) || defined(__ANDROID__)
+-    // Mobile libnice builds omit UPnP; keep runtime settings and logs aligned.
++    // 商衡 SI 受控策略：强制禁用 UPnP 端口映射（无论平台或配置）。
+     g_object_set(agent, "upnp", FALSE, nullptr);
+-    LOG_DEBUG("ICE UPnP mapping disabled in mobile builds");
+-#else
+-    // Enable port mapping unless the caller explicitly requires relay-only ICE.
+-    const bool enable_upnp =
+-        !direct_policy_.enabled() && !MiniRtcIsRelayOnly(turn_mode_);
+-    g_object_set(agent, "upnp", enable_upnp,
+-                 "upnp-timeout", 3000u, nullptr);
+-    LOG_DEBUG("ICE UPnP mapping [{}], discovery timeout 3000 ms",
+-             enable_upnp);
+-#endif
++    LOG_DEBUG("ICE UPnP mapping forcefully disabled by managed policy");
+
+     g_signal_connect(agent, "candidate-gathering-done",
+                      G_CALLBACK(on_gathering_done_), user_ptr_);
+     g_signal_connect(agent, "new-selected-pair",
+                      G_CALLBACK(OnNiceSelectedPairStatic), this);
+-    g_signal_connect(agent, "new-candidate-full", G_CALLBACK(on_new_candidate_),
+-                     user_ptr_);
++    g_signal_connect(agent, "new-candidate-full",
++                     G_CALLBACK(OnNewCandidateStatic), this);
+     if (g_signal_lookup("component-state-detailed", G_OBJECT_TYPE(agent))) {
+       g_signal_connect(agent, "component-state-detailed",
+                        G_CALLBACK(&IceAgent::OnNiceStateDetailed), this);
+@@ -491,10 +488,10 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
+                    "proxy-username", proxy->username.empty() ? nullptr : proxy->username.c_str(),
+                    "proxy-password", proxy->password.empty() ? nullptr : proxy->password.c_str(), nullptr);
+     }
+-    const bool rank_paths = network_epoch_ && !peers_.scope.empty() &&
++    const bool rank_paths = !disallow_external && network_epoch_ && !peers_.scope.empty() &&
+                             EnabledByDefault("MINIRTC_ICE_PATH_HISTORY") &&
+                             EnabledByDefault("MINIRTC_ICE_HISTORY_RANK");
+-    if (turn_mode_ != MiniRtcTurnDisabled) {
++    if (!disallow_external && turn_mode_ != MiniRtcTurnDisabled) {
+       bool udp_v4 = false, udp_v6 = false;
+       guint bit = 1;
+       for (const auto& server :
+@@ -540,7 +537,7 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
+         path_history_.ObserveRoute(endpoint.host, endpoint.port);
+     }
+
+-    if (MiniRtcIsRelayOnly(turn_mode_)) {
++    if (!disallow_external && MiniRtcIsRelayOnly(turn_mode_)) {
+       g_object_set(agent, "force-relay", true, NULL);
+     }
+
+@@ -765,7 +762,7 @@ std::string IceAgent::GenerateLocalSdp() {
+   }
+
+   gchar* video_sdp_gstr = nice_agent_generate_local_sdp(agent_);
+-  video_stream_sdp_ = video_sdp_gstr;
++  video_stream_sdp_ = FilterManagedSdpCandidates(video_sdp_gstr, true, false);
+   g_free(video_sdp_gstr);
+
+   audio_stream_sdp_ = video_stream_sdp_;
+@@ -821,7 +818,11 @@ std::string IceAgent::GenerateLocalSdp() {
+ }
+
+ bool IceAgent::CanAdvertiseUdpPunch() const {
+-  if (direct_policy_.enabled()) return false;
++  const auto managed_policy = GetManagedLanPolicy();
++  if (direct_policy_.enabled() || managed_policy.enabled ||
++      managed_policy.force_disable_stun_turn) {
++    return false;
++  }
+   auto* agent = agent_.load();
+   return agent && !destroyed_ &&
+          PunchEligible(punch_config_, PunchPlatformSupported(),
+@@ -855,7 +856,7 @@ std::string IceAgent::GetLocalStreamSdp(uint32_t stream_id) {
+     LOG_ERROR("Failed to generate local stream sdp");
+     return "";
+   }
+-  local_sdp_ = stream_sdp;
++  local_sdp_ = FilterManagedSdpCandidates(stream_sdp, true, false);
+   g_free(stream_sdp);
+   return local_sdp_;
+ }
+@@ -949,7 +950,14 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
+       use_reliable_ice_, local_punch, peer_punch,
+       punch_remote_supported_.load(), punch_retry_supported_.load(),
+       punch_stable_pair_supported_.load(), late_check_supported_.load());
+-  int ret = nice_agent_parse_remote_sdp(agent_, fingerprints->sdp.c_str());
++  bool remote_sdp_rejected = false;
++  std::string filtered_remote_sdp =
++      FilterManagedSdpCandidates(fingerprints->sdp, false, true, &remote_sdp_rejected);
++  if (remote_sdp_rejected) {
++    LOG_ERROR("Rejected remote SDP containing disallowed non-LAN or non-host ICE candidate");
++    return -1;
++  }
++  int ret = nice_agent_parse_remote_sdp(agent_, filtered_remote_sdp.c_str());
+   if (ret >= 0) {
+     if (punch_remote_ufrag_.empty()) punch_remote_ufrag_ = remote_ufrag;
+     if (punch_remote_supported_) punch_negotiated_once_ = true;
+@@ -985,6 +993,22 @@ int IceAgent::AddRemoteCandidate(const std::string& candidate_sdp) {
+     return -1;
+   }
+
++  const auto managed_policy = GetManagedLanPolicy();
++  if (managed_policy.enabled) {
++    char candidate_ip[NICE_ADDRESS_STRING_LEN] = {};
++    nice_address_to_string(&candidate->addr, candidate_ip);
++    if (candidate->type != NICE_CANDIDATE_TYPE_HOST ||
++        candidate->transport != NICE_CANDIDATE_TRANSPORT_UDP ||
++        !IsManagedHostCandidateAllowed(candidate_ip, false)) {
++      LOG_WARN("Rejected disallowed remote ICE candidate type={} transport={} ip={}",
++               nice_candidate_type_to_string(candidate->type),
++               nice_candidate_transport_to_string(candidate->transport),
++               candidate_ip);
++      nice_candidate_free(candidate);
++      return -1;
++    }
++  }
++
+   GSList* candidates = nullptr;
+   candidates = g_slist_append(candidates, candidate);
+   const int added = nice_agent_set_remote_candidates(
+@@ -1082,6 +1106,8 @@ void IceAgent::OnStunMappingStatic(NiceAgent*, NiceCandidate* sample,
+ }
+
+ void IceAgent::ProbePredictedRemoteCandidates() {
++  const auto managed_policy = GetManagedLanPolicy();
++  if (managed_policy.enabled || managed_policy.force_disable_stun_turn) return;
+   NiceAgent* agent = agent_.load();
+   if (!agent || destroyed_ || !p2p_enhancement_enabled_) return;
+   NiceCandidate *selected_local = nullptr, *selected_remote = nullptr;
+@@ -1808,6 +1834,29 @@ bool IceAgent::ShouldUseDtls() const {
+          (enable_srtp_ || punch_remote_supported_);
+ }
+
++void IceAgent::OnNewCandidateStatic(NiceAgent* agent, NiceCandidate* candidate,
++                                    gpointer data) {
++  auto* self = static_cast<IceAgent*>(data);
++  if (!self || self->destroyed_ || !candidate || !self->on_new_candidate_) {
++    return;
++  }
++  const auto managed_policy = GetManagedLanPolicy();
++  if (managed_policy.enabled) {
++    char candidate_ip[NICE_ADDRESS_STRING_LEN] = {};
++    nice_address_to_string(&candidate->addr, candidate_ip);
++    if (candidate->type != NICE_CANDIDATE_TYPE_HOST ||
++        candidate->transport != NICE_CANDIDATE_TRANSPORT_UDP ||
++        !IsManagedHostCandidateAllowed(candidate_ip, true)) {
++      LOG_DEBUG("Filtered local ICE candidate type={} transport={} ip={}",
++                nice_candidate_type_to_string(candidate->type),
++                nice_candidate_transport_to_string(candidate->transport),
++                candidate_ip);
++      return;
++    }
++  }
++  self->on_new_candidate_(agent, candidate, self->user_ptr_);
++}
++
+ void IceAgent::OnNiceRecvStatic(NiceAgent* agent, guint stream_id,
+                                 guint component_id, guint size, gchar* buffer,
+                                 gpointer data) {
+diff --git a/src/ice/ice_agent.h b/src/ice/ice_agent.h
+index 9504ce2..00c4d7c 100644
+--- a/src/ice/ice_agent.h
++++ b/src/ice/ice_agent.h
+@@ -28,6 +28,7 @@
+ #include "glib.h"
+ #include "ice_path_cache.h"
+ #include "ice_server_config.h"
++#include "managed_lan_policy.h"
+ #include "minirtc_types.h"
+ #include "nat_traversal.h"
+ #include "nice/agent.h"
+@@ -272,6 +273,8 @@ class IceAgent {
+   static void OnPunchPacketStatic(NiceAgent*, guint, guint, guint64, guint64,
+                                   NiceCandidate*, GBytes*, gpointer);
+
++  static void OnNewCandidateStatic(NiceAgent* agent, NiceCandidate* candidate,
++                                   gpointer data);
+   static void OnNiceRecvStatic(NiceAgent* agent, guint stream_id,
+                                guint component_id, guint size, gchar* buffer,
+                                gpointer data);
+diff --git a/src/rtc/minirtc_inner.cpp b/src/rtc/minirtc_inner.cpp
+index 21b0383..4c7006e 100644
+--- a/src/rtc/minirtc_inner.cpp
++++ b/src/rtc/minirtc_inner.cpp
+@@ -13,6 +13,7 @@
+
+ #include "ice_agent.h"
+ #include "log.h"
++#include "managed_lan_policy.h"
+ #include "minirtc.h"
+ #include "native_video_frame.h"
+ #include "network_proxy.h"
+@@ -623,3 +624,50 @@ int MiniRtcReconnectSignal(MiniRtcPeerPtr* peer_ptr) {
+   }
+   return peer_ptr->peer_connection->ForceSignalReconnect();
+ }
++
++int MiniRtcSetTrustedCaPemPath(const char* pem_path) {
++  if (!pem_path) return -1;
++  minirtc::WsClient::SetTrustedCaPemPath(pem_path);
++  return 0;
++}
++
++int MiniRtcSetSignalingHeader(const char* name, const char* value) {
++  if (!name || !value) return -1;
++  minirtc::WsClient::SetCustomHandshakeHeader(name, value);
++  return 0;
++}
++
++int MiniRtcSetManagedLanPolicy(const char* allowed_cidrs_csv,
++                               const char* local_expected_ip,
++                               const char* peer_expected_ip,
++                               bool enabled) {
++  minirtc::ManagedLanPolicy policy;
++  policy.enabled = enabled;
++  policy.force_disable_upnp = true;
++  policy.force_disable_stun_turn = true;
++  if (allowed_cidrs_csv && *allowed_cidrs_csv) {
++    std::string csv(allowed_cidrs_csv);
++    size_t start = 0;
++    while (start < csv.size()) {
++      const size_t comma = csv.find(',', start);
++      const size_t len =
++          comma == std::string::npos ? csv.size() - start : comma - start;
++      const auto item =
++          minirtc::managed_lan_detail::Trim(std::string_view(csv.data() + start, len));
++      if (!item.empty()) policy.allowed_cidrs.push_back(item);
++      if (comma == std::string::npos) break;
++      start = comma + 1;
++    }
++  }
++  if (local_expected_ip && *local_expected_ip) {
++    policy.local_expected_ip = minirtc::managed_lan_detail::Trim(local_expected_ip);
++  }
++  if (peer_expected_ip && *peer_expected_ip) {
++    policy.peer_expected_ip = minirtc::managed_lan_detail::Trim(peer_expected_ip);
++  }
++  if (enabled && policy.allowed_cidrs.empty()) {
++    return -1;
++  }
++  minirtc::SetManagedLanPolicy(policy);
++  return 0;
++}
+diff --git a/src/ws/ws_client.cpp b/src/ws/ws_client.cpp
+index 250ff52..2b8efd8 100644
+--- a/src/ws/ws_client.cpp
++++ b/src/ws/ws_client.cpp
+@@ -608,6 +608,10 @@ int WsClient::Connect(const std::string& uri) {
+   diagnostics->Event("connect_dispatched");
+ #endif
+   SetStatus(WsConnecting);
++  const auto custom_header = GetCustomHandshakeHeader();
++  if (!custom_header.first.empty() && !custom_header.second.empty()) {
++    con->append_header(custom_header.first, custom_header.second);
++  }
+   m_endpoint_->connect(con);
+   return 0;
+ }
+@@ -944,7 +948,16 @@ ssl_context_ptr WsClient::OnTlsInit(websocketpp::connection_hdl) {
+       LOG_ERROR("Failed to configure signaling TLS server identity");
+       return {};
+     }
+-    LoadTlsSystemRootCertificates(ctx->native_handle());
++    const std::string custom_ca = GetTrustedCaPemPath();
++    if (!custom_ca.empty()) {
++      if (!LoadTlsCustomCaCertificates(ctx->native_handle(), custom_ca)) {
++        LOG_ERROR("Pinned enterprise CA loading failed; refusing WSS connection");
++        SetStatus(WsTlsCertError);
++        return {};
++      }
++    } else {
++      LoadTlsSystemRootCertificates(ctx->native_handle());
++    }
+
+     const auto clock = proxy_uri_.empty() ? verification_clock.load() : nullptr;
+     VerificationTime time;
+@@ -976,7 +989,7 @@ ssl_context_ptr WsClient::OnTlsInit(websocketpp::connection_hdl) {
+ bool WsClient::OnTlsVerify(bool preverified,
+                            websocketpp::lib::asio::ssl::verify_context& ctx,
+                            bool network_time) {
+-  if (!network_time && !preverified &&
++  if (!network_time && !preverified && GetTrustedCaPemPath().empty() &&
+       VerifyTlsWithSystemTrust(ctx.native_handle(), uri_)) {
+     tls_failure_count_ = 0;
+     return true;
+diff --git a/src/ws/ws_client.h b/src/ws/ws_client.h
+index 05a9f02..01e3c39 100644
+--- a/src/ws/ws_client.h
++++ b/src/ws/ws_client.h
+@@ -19,6 +19,7 @@
+ #include <optional>
+ #include <string>
+ #include <thread>
++#include <utility>
+ #include <vector>
+
+ #include "websocketpp/client.hpp"
+@@ -115,7 +116,17 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
+   void OnMessage(websocketpp::connection_hdl hdl, client::message_ptr msg);
+
+   static void* CreateTurnTlsContext();
++
++  // 受管企业 CA PEM 固定与 WebSocket 握手自定义头（SI-02B）。
++  static void SetTrustedCaPemPath(const std::string& pem_path);
++  static std::string GetTrustedCaPemPath();
++  static void SetCustomHandshakeHeader(const std::string& name,
++                                       const std::string& value);
++  static std::pair<std::string, std::string> GetCustomHandshakeHeader();
++  static void ClearManagedOverrides();
+  private:
++  static bool LoadTlsCustomCaCertificates(SSL_CTX* ssl_ctx,
++                                          const std::string& pem_path);
+   static void LoadTlsSystemRootCertificates(SSL_CTX* ssl_ctx);
+
+   static bool VerifyTlsWithSystemTrust(X509_STORE_CTX* store_ctx,
+diff --git a/src/ws/ws_client_tls.cpp b/src/ws/ws_client_tls.cpp
+index 1ffbd8e..1ee759f 100644
+--- a/src/ws/ws_client_tls.cpp
++++ b/src/ws/ws_client_tls.cpp
+@@ -2,7 +2,9 @@
+
+ // Platform-specific TLS certificate support for WsClient.
+
++#include <openssl/bio.h>
+ #include <openssl/err.h>
++#include <openssl/pem.h>
+ #include <openssl/x509.h>
+ #include <openssl/x509v3.h>
+
+@@ -17,6 +19,8 @@
+ #include <TargetConditionals.h>
+ #endif
+
++#include <cstdio>
++#include <mutex>
+ #include <vector>
+ #if defined(__ANDROID__)
+ #include <cstdlib>
+@@ -28,6 +32,72 @@
+ namespace minirtc {
+ namespace {
+
++struct ManagedWsOverrides {
++  std::mutex mutex;
++  std::string trusted_ca_pem_path;
++  std::string custom_header_name;
++  std::string custom_header_value;
++};
++
++ManagedWsOverrides& GetManagedWsOverrides() {
++  static ManagedWsOverrides overrides;
++  return overrides;
++}
++
++bool ReadFileBytesUtf8(const std::string& path, std::string& out) {
++  out.clear();
++  if (path.empty()) return false;
++  constexpr size_t kMaxPemBytes = 4 * 1024 * 1024;
++#ifdef _WIN32
++  const int wide_len =
++      MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(),
++                          static_cast<int>(path.size()), nullptr, 0);
++  if (wide_len <= 0) return false;
++  std::wstring wpath(static_cast<size_t>(wide_len), L'\0');
++  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(),
++                          static_cast<int>(path.size()), wpath.data(),
++                          wide_len) <= 0) {
++    return false;
++  }
++  HANDLE file = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ,
++                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
++                            nullptr);
++  if (file == INVALID_HANDLE_VALUE) return false;
++  char buf[4096];
++  DWORD read_bytes = 0;
++  bool ok = true;
++  while (ReadFile(file, buf, sizeof(buf), &read_bytes, nullptr)) {
++    if (read_bytes == 0) break;
++    if (out.size() + read_bytes > kMaxPemBytes) {
++      ok = false;
++      break;
++    }
++    out.append(buf, read_bytes);
++  }
++  if (GetLastError() != ERROR_SUCCESS && read_bytes != 0) ok = false;
++  CloseHandle(file);
++  if (!ok) out.clear();
++  return ok && !out.empty();
++#else
++  FILE* fp = std::fopen(path.c_str(), "rb");
++  if (!fp) return false;
++  char buf[4096];
++  size_t n = 0;
++  while ((n = std::fread(buf, 1, sizeof(buf), fp)) > 0) {
++    if (out.size() + n > kMaxPemBytes) {
++      std::fclose(fp);
++      out.clear();
++      return false;
++    }
++    out.append(buf, n);
++  }
++  const bool ok = std::ferror(fp) == 0;
++  std::fclose(fp);
++  if (!ok) out.clear();
++  return ok && !out.empty();
++#endif
++}
++
+ #ifdef _WIN32
+ struct WindowsRootStoreLocation {
+   DWORD flag;
+@@ -429,10 +499,96 @@ bool IsTrustError(int error) {
+
+ }  // namespace
+
++void WsClient::SetTrustedCaPemPath(const std::string& pem_path) {
++  auto& overrides = GetManagedWsOverrides();
++  std::lock_guard<std::mutex> lock(overrides.mutex);
++  overrides.trusted_ca_pem_path = pem_path;
++}
++
++std::string WsClient::GetTrustedCaPemPath() {
++  auto& overrides = GetManagedWsOverrides();
++  std::lock_guard<std::mutex> lock(overrides.mutex);
++  return overrides.trusted_ca_pem_path;
++}
++
++void WsClient::SetCustomHandshakeHeader(const std::string& name,
++                                        const std::string& value) {
++  auto& overrides = GetManagedWsOverrides();
++  std::lock_guard<std::mutex> lock(overrides.mutex);
++  overrides.custom_header_name = name;
++  overrides.custom_header_value = value;
++}
++
++std::pair<std::string, std::string> WsClient::GetCustomHandshakeHeader() {
++  auto& overrides = GetManagedWsOverrides();
++  std::lock_guard<std::mutex> lock(overrides.mutex);
++  return {overrides.custom_header_name, overrides.custom_header_value};
++}
++
++void WsClient::ClearManagedOverrides() {
++  auto& overrides = GetManagedWsOverrides();
++  std::lock_guard<std::mutex> lock(overrides.mutex);
++  overrides.trusted_ca_pem_path.clear();
++  overrides.custom_header_name.clear();
++  overrides.custom_header_value.clear();
++}
++
++bool WsClient::LoadTlsCustomCaCertificates(SSL_CTX* ssl_ctx,
++                                           const std::string& pem_path) {
++  if (!ssl_ctx || pem_path.empty()) {
++    LOG_ERROR("Custom CA PEM path is empty or SSL context is null");
++    return false;
++  }
++  std::string pem_bytes;
++  if (!ReadFileBytesUtf8(pem_path, pem_bytes)) {
++    LOG_ERROR("Failed to read trusted CA PEM file");
++    return false;
++  }
++  X509_STORE* store = X509_STORE_new();
++  if (!store) {
++    LOG_ERROR("Failed to allocate OpenSSL X509_STORE for custom CA");
++    return false;
++  }
++  BIO* bio = BIO_new_mem_buf(pem_bytes.data(), static_cast<int>(pem_bytes.size()));
++  if (!bio) {
++    X509_STORE_free(store);
++    LOG_ERROR("Failed to create memory BIO for custom CA PEM");
++    return false;
++  }
++  int loaded = 0;
++  while (X509* cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr)) {
++    if (X509_STORE_add_cert(store, cert) == 1) {
++      ++loaded;
++    } else {
++      ERR_clear_error();
++    }
++    X509_free(cert);
++  }
++  ERR_clear_error();
++  BIO_free(bio);
++  if (loaded <= 0) {
++    X509_STORE_free(store);
++    LOG_ERROR("No valid X.509 CA certificates found in custom CA PEM");
++    return false;
++  }
++  // 完全替换 SSL_CTX 证书存储，确保只信任企业指定 CA，不混入系统根存储。
++  SSL_CTX_set_cert_store(ssl_ctx, store);
++  LOG_INFO("Loaded {} pinned enterprise CA certificate(s)", loaded);
++  return true;
++}
++
+ void* WsClient::CreateTurnTlsContext() {
+   auto ctx = SSL_CTX_new(TLS_client_method());
+   if (!ctx) return nullptr;
+   try {
++    const std::string custom_ca = GetTrustedCaPemPath();
++    if (!custom_ca.empty()) {
++      if (!LoadTlsCustomCaCertificates(ctx, custom_ca)) {
++        SSL_CTX_free(ctx);
++        return nullptr;
++      }
++      return ctx;
++    }
+     LoadTlsSystemRootCertificates(ctx);
+ #if defined(__APPLE__) && TARGET_OS_IPHONE
+     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, [](int verified, X509_STORE_CTX* store) -> int {
+diff --git a/thirdparty/libdatachannel/xmake.lua b/thirdparty/libdatachannel/xmake.lua
+index db7b0e4..5252547 100644
+--- a/thirdparty/libdatachannel/xmake.lua
++++ b/thirdparty/libdatachannel/xmake.lua
+@@ -108,8 +108,7 @@ package("libdatachannel")
+     for (auto &server : servers) {
+         if (multiStun) break;]], {plain = true})
+             io.replace("src/impl/icetransport.cpp", '"upnp", FALSE, nullptr',
+-                [["force-relay", config.iceTransportPolicy == TransportPolicy::Relay ? TRUE : FALSE,
+-                 "upnp", config.iceTransportPolicy == TransportPolicy::Relay ? FALSE : TRUE, nullptr]],
++                [["force-relay", FALSE, "upnp", FALSE, nullptr]],
+                 {plain = true})
+             io.replace("src/impl/icetransport.cpp", '"upnp-timeout", 200, nullptr',
+                 '"upnp-timeout", 3000u, nullptr', {plain = true})
+diff --git a/src/ice/managed_lan_policy.h b/src/ice/managed_lan_policy.h
+new file mode 100644
+index 0000000..cb9c238
+--- /dev/null
++++ b/src/ice/managed_lan_policy.h
+@@ -0,0 +1,220 @@
++#ifndef _MINIRTC_MANAGED_LAN_POLICY_H_
++#define _MINIRTC_MANAGED_LAN_POLICY_H_
++
++#include <algorithm>
++#include <asio/ip/address.hpp>
++#include <cctype>
++#include <charconv>
++#include <cstdint>
++#include <mutex>
++#include <optional>
++#include <sstream>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace minirtc {
++
++// 受管局域网 ICE 白名单策略（SI-02B）：
++// 启用后仅允许 UDP host 候选，并要求地址落在 allowed_cidrs 内且匹配预期 IP；
++// 强制禁用 UPnP、STUN、TURN、relay 与公网打洞。
++struct ManagedLanPolicy {
++  bool enabled = false;
++  bool force_disable_upnp = true;
++  bool force_disable_stun_turn = true;
++  std::vector<std::string> allowed_cidrs;
++  std::string local_expected_ip;
++  std::string peer_expected_ip;
++};
++
++namespace managed_lan_detail {
++
++inline std::mutex& PolicyMutex() {
++  static std::mutex mutex;
++  return mutex;
++}
++
++inline ManagedLanPolicy& PolicyStorage() {
++  static ManagedLanPolicy policy;
++  return policy;
++}
++
++inline std::string Trim(std::string_view input) {
++  while (!input.empty() &&
++         std::isspace(static_cast<unsigned char>(input.front()))) {
++    input.remove_prefix(1);
++  }
++  while (!input.empty() &&
++         std::isspace(static_cast<unsigned char>(input.back()))) {
++    input.remove_suffix(1);
++  }
++  return std::string(input);
++}
++
++inline std::optional<asio::ip::address> ParseIpNoZone(std::string_view text) {
++  std::string clean = Trim(text);
++  if (clean.empty()) return std::nullopt;
++  if (clean.size() >= 2 && clean.front() == '[' && clean.back() == ']') {
++    clean = clean.substr(1, clean.size() - 2);
++  }
++  const auto percent = clean.find('%');
++  if (percent != std::string::npos) {
++    clean.resize(percent);
++  }
++  asio::error_code ec;
++  auto addr = asio::ip::make_address(clean, ec);
++  if (ec) return std::nullopt;
++  return addr;
++}
++
++template <typename ByteArray>
++inline bool MatchPrefix(const ByteArray& ip, const ByteArray& net,
++                        int prefix_len) {
++  const int full_bytes = prefix_len / 8;
++  const int rem_bits = prefix_len % 8;
++  for (int i = 0; i < full_bytes; ++i) {
++    if (ip[static_cast<size_t>(i)] != net[static_cast<size_t>(i)]) return false;
++  }
++  if (rem_bits > 0) {
++    const uint8_t mask = static_cast<uint8_t>(0xFFu << (8 - rem_bits));
++    if ((ip[static_cast<size_t>(full_bytes)] & mask) !=
++        (net[static_cast<size_t>(full_bytes)] & mask)) {
++      return false;
++    }
++  }
++  return true;
++}
++
++inline bool SameIp(const asio::ip::address& a, const asio::ip::address& b) {
++  if (a.is_v4() != b.is_v4()) return false;
++  if (a.is_v4()) return a.to_v4().to_bytes() == b.to_v4().to_bytes();
++  return a.to_v6().to_bytes() == b.to_v6().to_bytes();
++}
++
++}  // namespace managed_lan_detail
++
++inline void SetManagedLanPolicy(const ManagedLanPolicy& policy) {
++  std::lock_guard<std::mutex> lock(managed_lan_detail::PolicyMutex());
++  managed_lan_detail::PolicyStorage() = policy;
++}
++
++inline ManagedLanPolicy GetManagedLanPolicy() {
++  std::lock_guard<std::mutex> lock(managed_lan_detail::PolicyMutex());
++  return managed_lan_detail::PolicyStorage();
++}
++
++inline bool IsIpInAllowedCidrs(const std::string& ip_str,
++                               const std::vector<std::string>& cidrs) {
++  if (cidrs.empty()) return false;
++  const auto ip = managed_lan_detail::ParseIpNoZone(ip_str);
++  if (!ip) return false;
++  for (const auto& raw_cidr : cidrs) {
++    const std::string cidr = managed_lan_detail::Trim(raw_cidr);
++    const auto slash = cidr.find('/');
++    if (slash == std::string::npos) continue;
++    const auto net = managed_lan_detail::ParseIpNoZone(cidr.substr(0, slash));
++    if (!net || net->is_v4() != ip->is_v4()) continue;
++    const std::string prefix_str = cidr.substr(slash + 1);
++    if (prefix_str.empty() ||
++        prefix_str.find_first_not_of("0123456789") != std::string::npos) {
++      continue;
++    }
++    int prefix_len = -1;
++    const auto parsed = std::from_chars(
++        prefix_str.data(), prefix_str.data() + prefix_str.size(), prefix_len);
++    const int max_bits = ip->is_v4() ? 32 : 128;
++    if (parsed.ec != std::errc{} ||
++        parsed.ptr != prefix_str.data() + prefix_str.size() ||
++        prefix_len < 0 || prefix_len > max_bits) {
++      continue;
++    }
++    if (ip->is_v4()) {
++      if (managed_lan_detail::MatchPrefix(ip->to_v4().to_bytes(),
++                                          net->to_v4().to_bytes(),
++                                          prefix_len)) {
++        return true;
++      }
++    } else {
++      if (managed_lan_detail::MatchPrefix(ip->to_v6().to_bytes(),
++                                          net->to_v6().to_bytes(),
++                                          prefix_len)) {
++        return true;
++      }
++    }
++  }
++  return false;
++}
++
++inline bool IsManagedHostCandidateAllowed(const std::string& ip_str,
++                                          bool is_local) {
++  const auto policy = GetManagedLanPolicy();
++  if (!policy.enabled) return true;
++  const auto ip = managed_lan_detail::ParseIpNoZone(ip_str);
++  if (!ip) return false;
++  if (!IsIpInAllowedCidrs(ip_str, policy.allowed_cidrs)) return false;
++  const std::string& expected =
++      is_local ? policy.local_expected_ip : policy.peer_expected_ip;
++  if (!expected.empty()) {
++    const auto expected_ip = managed_lan_detail::ParseIpNoZone(expected);
++    if (!expected_ip || !managed_lan_detail::SameIp(*ip, *expected_ip)) {
++      return false;
++    }
++  }
++  return true;
++}
++
++inline bool IsManagedCandidateSdpLineAllowed(const std::string& sdp_line,
++                                             bool is_local) {
++  const auto policy = GetManagedLanPolicy();
++  if (!policy.enabled) return true;
++  std::string line = managed_lan_detail::Trim(sdp_line);
++  if (line.rfind("a=", 0) == 0) line.erase(0, 2);
++  if (line.rfind("candidate:", 0) != 0) return false;
++  std::istringstream iss(line);
++  std::string foundation, transport, ip, typ_kw, kind;
++  uint64_t component = 0, priority = 0, port = 0;
++  if (!(iss >> foundation >> component >> transport >> priority >> ip >> port >>
++        typ_kw >> kind)) {
++    return false;
++  }
++  if (component != 1) return false;
++  if (transport != "UDP" && transport != "udp") return false;
++  if (port == 0 || port > 65535) return false;
++  if (typ_kw != "typ" || kind != "host") return false;
++  return IsManagedHostCandidateAllowed(ip, is_local);
++}
++
++inline std::string FilterManagedSdpCandidates(const std::string& sdp,
++                                              bool is_local,
++                                              bool reject_disallowed,
++                                              bool* rejected = nullptr) {
++  if (rejected) *rejected = false;
++  const auto policy = GetManagedLanPolicy();
++  if (!policy.enabled) return sdp;
++
++  std::istringstream input(sdp);
++  std::string line;
++  std::string out;
++  out.reserve(sdp.size());
++  while (std::getline(input, line)) {
++    const bool has_cr = !line.empty() && line.back() == '\r';
++    if (has_cr) line.pop_back();
++    if (line.rfind("a=candidate:", 0) == 0) {
++      if (!IsManagedCandidateSdpLineAllowed(line, is_local)) {
++        if (reject_disallowed) {
++          if (rejected) *rejected = true;
++          return {};
++        }
++        continue;
++      }
++    }
++    out += line;
++    if (has_cr) out += '\r';
++    if (!input.eof()) out += '\n';
++  }
++  return out;
++}
++
++}  // namespace minirtc
++
++#endif
