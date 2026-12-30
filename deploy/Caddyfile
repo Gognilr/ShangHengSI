@@ -105,6 +105,13 @@ http://{$SITE_ADDRESS:localhost} {
 			file_server
 		}
 	}
+	handle /api/v1/auth/me {
+		# 一次性远程清空历史 WebView2/浏览器落盘的旧版 HTML 缓存（只清 HTTP cache，不动登录态与本地存储）
+		@need_cache_clear not header Cookie *si_cache_v=3261216*
+		header @need_cache_clear Clear-Site-Data "\"cache\""
+		header @need_cache_clear +Set-Cookie "si_cache_v=3261216; Path=/; Max-Age=31536000; SameSite=Lax; Secure"
+		reverse_proxy app:8000
+	}
 	handle /api/* {
 		request_body {
 			max_size 320MB
