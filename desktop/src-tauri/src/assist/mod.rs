@@ -390,7 +390,10 @@ impl AssistRuntime {
                 .as_ref()
                 .is_some_and(|(sid, _)| expected.is_none_or(|id| sid == id))
             {
-                feedback = g.employee.take().map(|(_, f)| (f, g.result_cancel.clone()));
+                feedback = g
+                    .employee
+                    .take()
+                    .map(|(id, f)| (id, f, g.result_cancel.clone()));
             }
             if exiting || reason == "screen_locked" {
                 g.result_cancel.store(true, Ordering::Release);
@@ -409,7 +412,7 @@ impl AssistRuntime {
                 if let Some(run) = g.running.remove(id) {
                     run.stop_flag.store(true, Ordering::SeqCst);
                     if run.role == "target" {
-                        if let (Some((data, _)), Some(at)) = (&mut feedback, run.elapsed_at) {
+                        if let (Some((_, data, _)), Some(at)) = (&mut feedback, run.elapsed_at) {
                             if let Some(seconds) = &mut data.elapsed {
                                 *seconds += at.elapsed().as_secs() as i64;
                             }
@@ -428,19 +431,19 @@ impl AssistRuntime {
                 bar.close();
             }
         }
-        if let Some((mut data, cancel)) = feedback {
-            data.reason = reason.into();
-            show_feedback(data, cancel);
-        }
+        // 本机已停机清帧。若结束与续期交错，员工只采用同一会话的服务端终态。
+        let mut confirmed_reason = None;
         if let Some(c) = cfg {
             for sid in ids {
-                let _ = send_end_with_device_token(
-                    c,
-                    &sid,
-                    map_agent_stop_reason(reason),
-                    &instance_id,
-                );
+                let result = send_end_with_device_token(c, &sid, reason, &instance_id);
+                if feedback.as_ref().is_some_and(|(id, _, _)| id == &sid) {
+                    confirmed_reason = result.ok().flatten();
+                }
             }
+        }
+        if let Some((_, mut data, cancel)) = feedback {
+            data.reason = confirmed_reason.unwrap_or_else(|| reason.into());
+            show_feedback(data, cancel);
         }
         self.wake.notify_all();
     }
@@ -480,21 +483,31 @@ fn send_end_with_device_token(
     session_id: &str,
     reason: &str,
     instance_id: &str,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let Some(token) = cred::load_device_token(&cfg.origin)? else {
-        return Ok(());
+        return Ok(None);
     };
     let payload = serde_json::json!({
-        "reason": reason,
+        "reason": end_request_reason(reason),
         "instance_id": instance_id,
     });
-    let _ = session::assist_request(
+    let (status, bytes) = session::assist_request(
         cfg,
         &token,
         AssistEndpoint::End(session_id),
         Some(payload.to_string().as_bytes()),
     )?;
-    Ok(())
+    Ok(confirmed_end_reason(session_id, status, &bytes))
+}
+
+fn confirmed_end_reason(session_id: &str, status: u16, bytes: &[u8]) -> Option<String> {
+    if status != 200 {
+        return None;
+    }
+    serde_json::from_slice::<SessionResp>(bytes)
+        .ok()
+        .filter(|s| s.id == session_id && s.status == "ended")
+        .and_then(|s| s.end_reason)
 }
 
 fn presence_loop(app: AppHandle) {
@@ -819,7 +832,7 @@ fn run_invite_prompt_flow(
         )
         .ok()
         .filter(|(s, _)| *s == 200)
-        .and_then(|(_, bytes)| serde_json::from_slice::<DecisionResp>(&bytes).ok());
+        .and_then(|(_, bytes)| serde_json::from_slice::<SessionResp>(&bytes).ok());
         if accept
             && confirmed.as_ref().is_some_and(|d| {
                 d.id == invite.session_id
@@ -918,7 +931,7 @@ impl Scope {
 }
 
 #[derive(Deserialize)]
-struct DecisionResp {
+struct SessionResp {
     end_reason: Option<String>,
     id: String,
     status: String,
@@ -1030,9 +1043,18 @@ pub(crate) fn build_start_session_command(
     }
 }
 
-/// 将受管组件上报的结束原因映射为 SI-02A `/end` 允许的枚举值。
+/// 受管组件的 stop_session 使用协议内的 lease_expired。
 fn map_agent_stop_reason(reason: &str) -> &'static str {
     match reason {
+        "heartbeat_timeout" => "lease_expired",
+        _ => end_request_reason(reason),
+    }
+}
+
+fn end_request_reason(reason: &str) -> &'static str {
+    match reason {
+        // 看不到续期回执时只报告本端组件已退出，失联必须由服务端按记录判定。
+        "heartbeat_timeout" => "client_exit",
         "screen_locked" | "uac_secure_desktop" => "screen_locked",
         "admin_cancelled" => "admin_cancelled",
         "target_rejected" => "target_rejected",
@@ -1274,7 +1296,7 @@ impl SessionAgentTracker {
                 self.request_stop(if reason == "lease_expired" {
                     "heartbeat_timeout"
                 } else {
-                    map_agent_stop_reason(&reason)
+                    end_request_reason(&reason)
                 });
             }
             AgentEvent::Error { fatal: true, .. } => {
@@ -1643,11 +1665,14 @@ fn session_heartbeat_loop(
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        watch_agent.stop(watch.stop_reason().as_deref().unwrap_or(if target {
-            "target_ended"
-        } else {
-            "admin_ended"
-        }));
+        let reason = watch.stop_reason();
+        watch_agent.stop(map_agent_stop_reason(reason.as_deref().unwrap_or(
+            if target {
+                "target_ended"
+            } else {
+                "admin_ended"
+            },
+        )));
     });
 
     while !stop_flag.load(Ordering::SeqCst) {
@@ -1720,8 +1745,11 @@ fn session_heartbeat_loop(
                 }
                 if hb.session_id != session_id
                     || !matches!(hb.status.as_str(), "active" | "accepted")
-                    || last_ok.elapsed() >= Duration::from_secs(HEARTBEAT_LOSS_TIMEOUT_SECS)
                 {
+                    break;
+                }
+                if last_ok.elapsed() >= Duration::from_secs(HEARTBEAT_LOSS_TIMEOUT_SECS) {
+                    stop_reason = "heartbeat_timeout".into();
                     break;
                 }
                 let Some(mode) = hb.granted_mode else { break };
@@ -1873,8 +1901,11 @@ fn session_heartbeat_loop(
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    stop_flag.store(true, Ordering::SeqCst);
-    let final_reason = tracker.stop_reason();
+    // 先记原因再唤醒停机线程，避免迟到的组件退出事件覆盖服务端结论。
+    tracker.request_stop(&stop_reason);
+    if !server_ended {
+        stop_reason = tracker.stop_reason().unwrap_or(stop_reason);
+    }
     let rt = app.state::<AssistRuntime>();
     if rt
         .inner
@@ -1884,7 +1915,7 @@ fn session_heartbeat_loop(
         rt.stop_session(
             Some(&session_id),
             (!server_ended).then_some(&cfg),
-            final_reason.as_deref().unwrap_or(&stop_reason),
+            &stop_reason,
         );
         emit_state_changed(&app);
     }
@@ -2080,6 +2111,35 @@ mod tests {
         rt.stop_all(None, "client_exit");
         assert!(flags[1].load(Ordering::Acquire));
         assert!(rt.status_snapshot().active_sessions.is_empty());
+    }
+
+    #[test]
+    fn employee_results_lease_expiry() {
+        let tracker = SessionAgentTracker::new(
+            "A".into(),
+            Arc::default(),
+            Arc::default(),
+            "Display0",
+            "192.0.2.5",
+            "view_only",
+        );
+        tracker.handle_event(
+            serde_json::from_value(serde_json::json!({
+                "type": "stopped", "session_id": "A", "reason": "lease_expired"
+            }))
+            .unwrap(),
+        );
+        assert!(tracker.stop_flag.load(Ordering::Acquire));
+        assert_eq!(tracker.stop_reason().as_deref(), Some("heartbeat_timeout"));
+        assert_eq!(map_agent_stop_reason("heartbeat_timeout"), "lease_expired");
+        assert_eq!(end_request_reason("heartbeat_timeout"), "client_exit");
+        assert_eq!(end_request_reason("connect_failed"), "connect_failed");
+        let reply = br#"{"id":"A","status":"ended","end_reason":"heartbeat_timeout"}"#;
+        assert_eq!(
+            confirmed_end_reason("A", 200, reply).as_deref(),
+            Some("heartbeat_timeout")
+        );
+        assert_eq!(confirmed_end_reason("B", 200, reply), None);
     }
 
     #[test]

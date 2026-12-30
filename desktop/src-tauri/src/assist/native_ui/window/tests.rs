@@ -357,6 +357,9 @@ fn employee_results() {
     employee_desktop(|_, _, open| unsafe {
         for (reason, accepted, elapsed, file) in [
             ("target_ended", true, Some(4107), "31-end"),
+            ("heartbeat_timeout", true, Some(15), "31-lost"),
+            // 已同意，接通后的计时回执未到，本机或服务端已判定失联。
+            ("heartbeat_timeout", true, None, "38-lost"),
             ("target_rejected", false, None, "33-refused"),
             // 员工已同意，虚构首帧绘出后中断，没有收到接通回执。
             ("connect_failed", true, None, "38-interrupted"),

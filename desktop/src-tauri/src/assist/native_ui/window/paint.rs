@@ -691,7 +691,7 @@ impl Canvas {
             "invite_expired" => ("邀请已超时", "邀请已超时"),
             "connect_timeout" => ("连接超时", "连接超时"),
             "connect_failed" => ("远程协助连接失败", "连接中断"),
-            "heartbeat_timeout" => ("远程协助连接失败", "失联已断开"),
+            "heartbeat_timeout" => ("心跳失联已断开", "心跳失联已断开"),
             "admin_ended" => ("管理员已结束协助", "管理员已结束协助"),
             "target_ended" => ("已取消连接", "员工已结束协助"),
             "idle_timeout" => ("远程协助已结束", "空闲超时"),
