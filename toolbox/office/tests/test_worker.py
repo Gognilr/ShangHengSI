@@ -86,6 +86,9 @@ mode = MODE
 if mode == "busy_profile":
     from urllib.parse import unquote, urlparse
     profile = unquote(urlparse(args[0].split("=", 1)[1]).path)
+    work = os.path.dirname(profile)
+    link = os.path.join(os.path.dirname(os.path.dirname(work)), ".lo-tmp")
+    assert os.path.samefile(link, work) and os.environ["TMPDIR"] == os.environ["HOME"] == profile
     open(os.path.join(profile, "cache"), "wb").write(b"a" * 1800)
     time.sleep(1)
     open(PIDFILE, "w").write("continued")
@@ -185,6 +188,7 @@ class OfficeWorkerTests(unittest.TestCase):
         self.assertEqual((result["error_code"], result["file_index"]), (code, index))
         self.assertEqual([p.name for p in (self.zone / "ready" / job_id).iterdir()], ["result.json"])
         self.assertFalse(any((self.zone / "work").iterdir()))
+        self.assertFalse((self.zone / ".lo-tmp").is_symlink())
         self.assertFalse(any(self.lo_tmp.iterdir()))
 
     def test_profile_growth_stops_running_conversion_and_allows_retry(self) -> None:
@@ -201,6 +205,7 @@ class OfficeWorkerTests(unittest.TestCase):
         retry = self.submit_manifest("word_pdf", docs, max_temp_bytes=4096, max_output_bytes=len(MINIMAL_PDF))
         self.assertEqual(worker.run_once(self.zone), "OK")
         self.assertEqual(self.read_result(retry)["output_bytes"], len(MINIMAL_PDF))
+        self.assertFalse((self.zone / ".lo-tmp").is_symlink())
 
     def test_no_start_on_exhaustion_and_no_output_floor(self) -> None:
         docs = [(".docx", _make_ooxml_bytes("docx"))]
@@ -375,6 +380,7 @@ class OfficeWorkerTests(unittest.TestCase):
         self.assertTrue((self.zone / "ready" / f"{j}.cancelled").is_file())
         self.assertFalse((self.zone / "ready" / j / "result.json").exists())
         self.assertFalse((self.zone / "work" / j).exists())
+        self.assertFalse((self.zone / ".lo-tmp").is_symlink())
         # .cancel 标记由 API 统一清理，worker 不得提前删除
         self.assertTrue((self.zone / "in" / f"{j}.cancel").is_file())
 

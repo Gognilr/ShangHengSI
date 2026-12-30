@@ -41,7 +41,9 @@ RUN groupadd --system --gid 10003 toolbox-office \
 WORKDIR /srv/toolbox-office
 COPY backend/app/tasks/office_check_core.py ./office_check_core.py
 COPY toolbox/office/worker.py ./worker.py
-RUN chown -R 10003:10003 /srv/toolbox-office
+# LibreOffice 管道要求可写 /tmp。串行 worker 仅在领取任务后建立目标链接。
+RUN chown -R 10003:10003 /srv/toolbox-office \
+    && rmdir /tmp && ln -s /spool/office/.lo-tmp /tmp
 USER 10003:10003
 CMD ["python", "/srv/toolbox-office/worker.py"]
 
@@ -54,6 +56,7 @@ RUN (getent group 10003 >/dev/null || groupadd --system --gid 10003 toolbox-offi
     && rm -f /srv/toolbox-office/worker.py /srv/toolbox-office/office_check_core.py
 COPY backend/app/tasks/office_check_core.py ./office_check_core.py
 COPY toolbox/office/worker.py ./worker.py
-RUN chown -R 10003:10003 /srv/toolbox-office
+RUN chown -R 10003:10003 /srv/toolbox-office \
+    && rmdir /tmp && ln -s /spool/office/.lo-tmp /tmp
 USER 10003:10003
 CMD ["python", "/srv/toolbox-office/worker.py"]

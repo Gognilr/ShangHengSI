@@ -58,6 +58,7 @@ OFFICE_ZONE_BYTES = 256 * 1024 * 1024
 CONTROL_RESERVE = 64 * 1024  # 同 API，保留取消信号和清理回执的空间
 DEFAULT_MAX_BATCH_PAGES = 200
 ALIVE_FILENAME = "office-worker.alive"
+PIPE_LINK = ".lo-tmp"
 ALIVE_MAX_AGE = 30.0
 STALE_SECONDS = 300
 
@@ -663,6 +664,10 @@ def process_job(zone: Path, job_dir: Path) -> str:
             _publish_result(zone, job_id, _fail_payload("unsupported_file", "未提供待转换文件。"))
             return "NO_FILES"
 
+        # LibreOffice 固定在 /tmp 建进程通信管道。镜像将其指向此链接，
+        # 仅串行持有任务期间可写，所有实际文件仍在本作业目录内。
+        (zone / PIPE_LINK).symlink_to(work_dir.relative_to(zone), target_is_directory=True)
+
         # 单件升级：doc_docx / xls_xlsx
         if operation in ("doc_docx", "xls_xlsx"):
             target_ext = "docx" if operation == "doc_docx" else "xlsx"
@@ -872,6 +877,7 @@ def process_job(zone: Path, job_dir: Path) -> str:
         ))
         return "ERROR"
     finally:
+        (zone / PIPE_LINK).unlink(missing_ok=True)
         _remove(work_dir)
         if cancelled_ack:
             _publish_cancelled(zone, job_id)
@@ -903,6 +909,7 @@ def pick_next_job(zone: Path) -> Path | None:
 
 def recover(zone: Path) -> None:
     """启动时清理上次异常中断残留的 work 目录与临时 LibreOffice profile。"""
+    (zone / PIPE_LINK).unlink(missing_ok=True)
     work_dir = zone / "work"
     if work_dir.is_dir():
         for entry in os.scandir(work_dir):
