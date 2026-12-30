@@ -34,7 +34,7 @@ from app.review.chunking import BodyLimitError, Chunk, effective_limit, outbound
 from app.review.coverage import build_coverage, gap_count, request_part
 from app.review.prompt import ReviewContext, build_messages, split_outbound
 from app.review.requirements import Requirement, group_requirements
-from app.review.service import build_context, review_input_options, rules_proof
+from app.review.service import NOTE_MAP_KEY, build_context, has_grouped_note, review_input_options, rules_proof
 from app.review.validate import (
     ChunkOutcome,
     DocNodeView,
@@ -156,6 +156,15 @@ def _save(db: Session, run_id: uuid.UUID, ctx: ReviewContext, review: ValidatedR
         values = [json.loads(crypto.decrypt_text(c.restore_enc)) if c.restore_enc else {} for c in calls]
         if len(calls) == len(set(review.llm_call_ids)) and values:
             common = {k: v for k, v in values[0].items() if all(other.get(k) == v for other in values)}
+            if run.map_enc and has_grouped_note(run, request_parts or []):
+                # NOTE 只发给商务组。按确认时的输入保留说明所需的代号，不并入各组共用的还原范围。
+                from app.redaction.engine import _date_pairs, _restorable
+                confirmed = json.loads(crypto.decrypt_text(run.map_enc))
+                dates = _date_pairs(confirmed)
+                common[NOTE_MAP_KEY] = {
+                    "codes": {k: v for k, v in _restorable(confirmed).items() if k in run.user_note},
+                    "dates": {k: v for k, v in dates.items() if k in run.user_note} if dates is not None else None,
+                }
             run.map_enc = crypto.encrypt_text(json.dumps(common, ensure_ascii=False))
     if ctx.delta is not None:
         _save_delta(db, run, task, ctx, review, chunk_count, failed)

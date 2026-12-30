@@ -271,3 +271,47 @@ def test_r4_note_amount_is_not_contract_total():
     with_note = engine.compute([*body, engine.NodeIn("NOTE", "合同总价：人民币100,000元")], "sales", main_prefix="F1-")
     assert with_note.redacted["F1-P2"] == plain.redacted["F1-P2"] == "首期付款人民币[金额_1]元。"
     assert "合同总价的" not in with_note.redacted["NOTE"]
+
+
+def test_grouped_note_stays_local_to_its_input(db_sessionmaker, alice, ready_task, llm):
+    """其他组猜中说明代号也不能还原，清理调用后仅保留本轮说明正文的依据。"""
+    user, c, h = alice
+    task = ready_task(user, user_note=NOTE)
+    rid, requests = complete(db_sessionmaker, c, h, task, llm)
+    assert len(requests) > 1
+    assert sum("[NOTE]" in json.loads(r.content)["messages"][1]["content"] for r in requests) == 1
+    with db_sessionmaker() as db:
+        run = db.get(ReviewRun, rid)
+        sources = run.receipt["result_sources_v1"]
+        [note_id] = sources["requirements"]["NOTE"]
+        [summary_id] = sources["summary"]
+        assert note_id != summary_id
+        mapping = engine._load_full_map(db, task.id)
+        code = next(k for k, v in mapping.items() if v == SECRETS[0] and k in run.user_note)
+        assert code not in engine.run_redaction_map(db, run)
+        # 模拟其他组猜中代号、商务组在备注中引用同一代号，随后任务映射发生变化。
+        run.doc_summary = code
+        row = db.scalar(select(RequirementResult).where(RequirementResult.run_id == rid, RequirementResult.req_id == "NOTE"))
+        assert row.req_text == run.user_note
+        row.note = code
+        engine.write_full_map(db, task.id, {**mapping, code: "后续虚构公司"})
+        db.commit()
+
+    for cleared in (False, True):
+        if cleared:
+            with db_sessionmaker() as db:
+                assert retention.clear_task_outbound_bodies(db, task.id, utcnow()) == len(requests)
+                db.commit()
+                assert db.get(LlmCall, note_id).restore_enc is None
+        detail = c.get(f"{API_PREFIX}/runs/{rid}").json()
+        result = next(r for r in detail["requirement_results"] if r["req_id"] == "NOTE")
+        assert detail["user_note"] == result["req_text"] == NOTE
+        assert detail["doc_summary"] == code
+        assert result["note"] == (code if cleared else SECRETS[0])
+
+        # 旧轮缺少说明快照时，只能用尚未清理的 NOTE 调用，绝不借后续映射。
+        with db_sessionmaker() as db:
+            run = db.get(ReviewRun, rid)
+            run.map_enc = None
+            old = service.run_detail(db, run)
+            assert old.user_note == (run.user_note if cleared else NOTE)

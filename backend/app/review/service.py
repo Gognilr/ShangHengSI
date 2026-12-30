@@ -51,12 +51,13 @@ from app.review.clauses import is_first_level
 from app.review.chunking import effective_limit
 from app.review.coverage import describe
 from app.review.validate import normalize_unable_reason
-from app.review.prompt import ReviewContext, build_messages, note_requirement
+from app.review.prompt import NOTE_REQ_ID, ReviewContext, build_messages, note_requirement
 from app.review.requirements import Requirement, builtin_version, load_system_template, select_builtin
 from app.security import crypto
 from app.security.errors import AppError
 from app.tasks.schemas import UtcDatetime
 
+NOTE_MAP_KEY = "@review_note_v1"
 _SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 _LOC_FILE_SEQ = re.compile(r"^F(\d+)-")
 
@@ -684,6 +685,13 @@ def list_runs(db: DbSession, task: Task) -> RunList:
                                       scope=r.scope, base_run_no=meta[r.id][0], draft_no=meta[r.id][1]) for r in rows])
 
 
+def has_grouped_note(run: ReviewRun, parts: list[dict]) -> bool:
+    # 增量轮的要求可能沿用基准轮，不能用本轮说明解释。
+    return bool(run.user_note and run.scope == "full" and run.base_run_id is None and any(
+        part.get("kind") == "group" and NOTE_REQ_ID in part.get("states", {}) for part in parts
+    ))
+
+
 class _View:
     """一个任务共用的代号、日期还原与文件位置上下文。"""
 
@@ -718,11 +726,12 @@ class _View:
     def text(self, value: str | None) -> str | None:
         return self.checked(value).text if value else value
 
-    def checked(self, value: str | None, *, clause=False, loc=None):
+    def checked(self, value: str | None, *, clause=False, loc=None, evidence=None):
         locs = {m.group().strip('[]') for m in _LOCATION.finditer(value or '')}
         if self.use_live_locals and loc and loc not in self.locals:
             self.locals[loc] = load_local_values(self.db, self.task_id, loc)
-        result = check(value, self.mapping, clause=clause, locations=self.readable(locs), dates=self.dates,
+        mapping, dates = evidence if evidence is not None else (self.mapping, self.dates)
+        result = check(value, mapping, clause=clause, locations=self.readable(locs), dates=dates,
                        local=self.locals.get(loc))
         self.restore_stats['restored'] += result.restored
         self.restore_stats['marked'] += len(result.marks)
@@ -993,6 +1002,27 @@ def run_detail(db: DbSession, run: ReviewRun, *, include_pages=False) -> RunDeta
     note_sources = (sources or {}).get("requirement_notes", req_sources)
     from app.review.coverage import gap_notes
     parts = (run.coverage or {}).get("request_parts", [])
+
+    # 只有这两处是用户确认的说明正文。模型的备注、摘要和问题仍各按自己的调用还原。
+    note_evidence = None
+    is_grouped_note = has_grouped_note(run, parts)
+    if is_grouped_note and run.map_enc:
+        saved = json.loads(crypto.decrypt_text(run.map_enc)).get(NOTE_MAP_KEY)
+        if saved is not None:
+            note_evidence = (saved["codes"], saved["dates"])
+
+    def note_text(value):
+        if note_evidence is not None:
+            return view.checked(value, evidence=note_evidence).text
+        # 旧分组轮仍可用 NOTE 自己的调用，缺失时不查任务当前对照表。
+        return resolved(value, req_sources.get(NOTE_REQ_ID, []) if is_grouped_note and sources is not None else None)
+
+    def requirement_text(row):
+        if (is_grouped_note and row.req_id == NOTE_REQ_ID and row.req_source == "note"
+                and row.req_text == run.user_note.strip()):
+            return note_text(row.req_text)
+        return resolved(row.req_text, req_sources.get(row.req_id, []) if sources is not None else None)
+
     receipt = ({k: v for k, v in run.receipt.items()
                 if k not in {"rules_proof_v1", "local_proof_v1", "result_sources_v1"}} if run.receipt else None)
     if receipt is not None and "request_parts" in (run.coverage or {}):
@@ -1005,7 +1035,7 @@ def run_detail(db: DbSession, run: ReviewRun, *, include_pages=False) -> RunDeta
         receipt=receipt,
         template=snapshot(db,run),
         id=run.id, task_id=run.task_id, run_no=run.run_no, status=run.status, error_message=run.error_message,
-        stance=run.stance, source=run.source, user_note=view.text(run.user_note), main_doc_type=run.main_doc_type,
+        stance=run.stance, source=run.source, user_note=note_text(run.user_note), main_doc_type=run.main_doc_type,
         model_name=run.model_name, model_id=run.model_id, model_label=run.model_label, prompt_version=run.prompt_version, builtin_req_version=run.builtin_req_version,
         company_req_version=run.company_req_version, queued_at=run.queued_at, started_at=run.started_at,
         finished_at=run.finished_at, queue_position=queue_position,
@@ -1014,7 +1044,7 @@ def run_detail(db: DbSession, run: ReviewRun, *, include_pages=False) -> RunDeta
         sanctions=Sanctions(level=run.sanctions_level,
                             reasons=[resolved(str(r), reasons[i] if i < len(reasons) else [] if sources is not None else None) or ""
                                      for i, r in enumerate(run.sanctions_reasons or [])]),
-        requirement_results=[RequirementResultOut(coverage_notes=list(gap_notes(parts, r.req_id)), req_id=r.req_id, req_source=r.req_source, req_text=resolved(r.req_text, req_sources.get(r.req_id, []) if sources is not None else None) or "",
+        requirement_results=[RequirementResultOut(coverage_notes=list(gap_notes(parts, r.req_id)), req_id=r.req_id, req_source=r.req_source, req_text=requirement_text(r) or "",
                                                   dimension=r.dimension, verdict=r.verdict, note=resolved(r.note, note_sources.get(r.req_id, []) if sources is not None else None),
                                                   unable_reason=normalize_unable_reason(r.verdict, r.unable_reason))
                              for r in results],
