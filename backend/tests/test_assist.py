@@ -78,7 +78,7 @@ def _report_presence(
         json={
             "instance_id": instance_id,
             "client_version": "3.2612.14",
-            "component_version": "0.2.0-ra2",
+            "component_version": "0.2.1-ra2",
             "capabilities": capabilities,
             "component_ready": component_ready,
             "screen_locked": screen_locked,
@@ -350,7 +350,17 @@ def test_snapshot_cancel_and_topology(make_user, login, clock):
         return a.post("/api/v1/assist/sessions", json={**snapshot, "confirm_token": token, **changes},
                       headers={"X-CSRF-Token": csrf, "X-Forwarded-For": "10.0.0.1"})
 
+    assert report({**CAPS, "modes": ["view_only"]}).status_code == 200
     assert confirm(requested_mode="control").status_code == 409
+    extra_screen = {**CAPS["displays"][0], "screen_id": "Display1", "is_primary": False}
+    assert report({**CAPS, "displays": [*CAPS["displays"], extra_screen]}).status_code == 200
+    both = dict(requested_mode="control", extras=["files"], screen_ids=["Display0", "Display1"])
+    granted = confirm(**both)
+    assert granted.status_code == 200
+    assert create(granted.json()["confirm_token"], **{**both, "screen_ids": ["Display1"]}).status_code == 403
+    assert confirm(**{**both, "screen_ids": ["Display1", "Display1"]}).status_code == 409
+    assert confirm(**{**both, "extras": ["microphone"]}).status_code == 409
+    assert report(CAPS).status_code == 200
     assert confirm(extras=["files"]).status_code == 409  # 两端自报不能替代服务端准入
     token = confirm().json()["confirm_token"]
     assert create(token, reason_note="更改").status_code == 403
@@ -388,10 +398,8 @@ def test_snapshot_cancel_and_topology(make_user, login, clock):
         assert beat.json()["should_stop"] and beat.json()["handoff"] is None
 
 
-def test_full_lifecycle_downgrade_idempotent_end_and_audit(make_user, login, db_sessionmaker, clock, monkeypatch):
+def test_full_lifecycle_downgrade_idempotent_end_and_audit(make_user, login, db_sessionmaker, clock):
     """完整流转：邀请 -> 拒绝 -> 重发 -> 批准不越界 -> 接受 -> 建连 -> 员工降权 -> 幂等结束 -> 审计查询。"""
-    # 仅本用例模拟后续键鼠能力满足服务器准入，实际候选只开放查看。
-    monkeypatch.setattr(assist_svc.authorization, "ENABLED_MODES", frozenset({"view_only", "control"}))
     make_user("u_admin", role="sys_admin")
     make_user("u_emp", role="user")
     make_user("u_other", role="user")

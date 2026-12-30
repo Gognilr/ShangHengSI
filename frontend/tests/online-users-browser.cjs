@@ -33,9 +33,9 @@ const devices = [
 })
 users[5].active_clients.push({ session_id: 'login-web', kind: 'web', ip: '192.0.2.28', last_heartbeat_at: now })
 
-async function setup(browser, desktop = true, dark = false) {
+async function setup(browser, desktop = true, dark = false, available = devices) {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' })
-  const state = { sessions: new Map(), page, devices, status: 200, posts: [], ends: [], errors: [], directoryReads: 0 }
+  const state = { sessions: new Map(), page, devices: available, status: 200, posts: [], ends: [], errors: [], directoryReads: 0 }
   page.setDefaultTimeout(5000)
   page.on('console', msg => {
     if (msg.type() === 'error' && !msg.text().startsWith('Failed to load resource:')) state.errors.push(msg.text())
@@ -294,6 +294,31 @@ test('管理员同时协助两个目标，重开后只结束指定窗口', async
     assert.equal(await bars.count(), 1)
     assert.equal(state.sessions.get('invitation-2').status, 'active')
     assert.deepEqual(await page.evaluate(() => window.stops), [{ sessionId: 'invitation-1', reason: 'admin_ended' }])
+    assert.deepEqual(state.errors, [])
+  } finally { await browser.close() }
+})
+
+test('管理员按双方支持范围申请双屏操作，确认与邀请逐项一致', async () => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN })
+  try {
+    const available = devices.map(d => d.device_session_id === 'device-22'
+      ? { ...d, capabilities: { ...d.capabilities, modes: ['view_only', 'control'], extras: ['files'] } } : d)
+    const state = await setup(browser, true, false, available)
+    const { page } = state
+    await button(page, '选择电脑').first().click()
+    await page.getByRole('radio', { name: /FIN-LAPTOP/ }).check()
+    assert.ok(await page.getByRole('radio', { name: '仅查看屏幕' }).isChecked())
+    await page.getByRole('radio', { name: '查看和操作' }).check()
+    await page.getByRole('combobox', { name: '申请共享屏幕' }).selectOption('all')
+    assert.ok(await page.getByRole('checkbox', { name: /文字和图片/ }).isDisabled())
+    await page.getByRole('checkbox', { name: /文件和文件夹/ }).check()
+    await button(page, '发送邀请').click()
+    await page.getByText('等待林夏确认').first().waitFor()
+    const [{ invitation }] = await page.evaluate(() => window.confirms)
+    assert.deepEqual(invitation.screen_ids, ['Display0', 'Display1'])
+    assert.deepEqual(invitation.extras, ['files'])
+    assert.equal(invitation.requested_mode, 'control')
+    assert.deepEqual(state.posts, [{ ...invitation, confirm_token: 'fixture' }])
     assert.deepEqual(state.errors, [])
   } finally { await browser.close() }
 })

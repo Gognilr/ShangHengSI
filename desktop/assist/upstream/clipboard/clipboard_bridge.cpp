@@ -216,6 +216,27 @@ bool ClipboardBridge::CopyDrop(void* handle) {
   return Copy(selection);
 }
 
+bool ClipboardBridge::Allows(bool files) const {
+  Guard guard(state_->lock);
+  return state_->Allowed(files ? Kind::Files : Kind::Text);
+}
+
+std::shared_ptr<crossdesk::ClipboardFilePromise> ClipboardBridge::Offer() const {
+  Guard guard(state_->lock);
+  return state_->Allowed(state_->kind) ? state_->offer : nullptr;
+}
+
+bool ClipboardBridge::CopyImage(crossdesk::ClipboardImage image) {
+  auto& s = *state_;
+  Guard guard(s.lock);
+  if (!s.Allowed(Kind::Picture) || !image) return false;
+  s.ClearIncoming();
+  s.ClearOutgoing();
+  s.outgoing = Kind::Picture;
+  s.transfer->Copy({}, std::move(image));
+  return true;
+}
+
 bool ClipboardBridge::Copy(const ClipboardItem& item) {
   auto& s = *state_;
   Guard guard(s.lock);

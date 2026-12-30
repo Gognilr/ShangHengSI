@@ -9,7 +9,7 @@
 
 namespace shangheng::assist {
 
-constexpr const char* kComponentVersion = "0.2.0-ra2";
+constexpr const char* kComponentVersion = "0.2.1-ra2";
 
 // 协议退出码（严格对齐 desktop/assist/protocol.json）
 enum ExitCode : int {
@@ -34,6 +34,7 @@ struct DisplayMeta {
   int top = 0;
   int right = 0;
   int bottom = 0;
+  std::wstring device;
 };
 
 struct RuntimeConfig {
@@ -47,7 +48,8 @@ struct RuntimeConfig {
 };
 
 struct StartSessionCmd {
-  std::vector<std::string> extras;  // 仅来自启动校验，当前版本必须为空。
+  std::vector<std::string> extras;
+  std::vector<DisplayMeta> displays;
   std::string viewer_name, viewer_device;
   uint32_t display_width = 0, display_height = 0;
   std::string session_id;

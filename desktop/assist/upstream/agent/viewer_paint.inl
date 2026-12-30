@@ -424,8 +424,8 @@ void ViewerUI::Menu(HDC dc) {
       Box cell{b.x + (i * inner) / n + D(2), b.y + D(3), inner / n - D(4), D(30)};
       bool on = id == selected;
       if (on || p.Hover(id)) p.Fill(cell, on ? White : Pale, 7, on ? Line : Pale);
-      p.Text(cell, item, 12, on ? Brand : id == Remote ? Dim : Muted, DT_CENTER, on);
-      p.HitArea(cell, id == Remote ? Disabled : id, id == Remote ? L"当前组件不提供远端光标" : L"");
+      p.Text(cell, item, 12, on ? Brand : Muted, DT_CENTER, on);
+      p.HitArea(cell, id);
       ++i;
     }
   };
@@ -515,7 +515,7 @@ void ViewerUI::Menu(HDC dc) {
            14, Ink, DT_LEFT, true);
     if (menu == Picture) {
       group(51, L"画质", Low, quality, {L"流畅", L"均衡", L"高清"});
-      group(122, L"目标帧率", Disabled, Disabled, {L"30 帧"});
+      group(122, L"目标帧率", Rate15, rate, {L"15 帧", L"24 帧", L"30 帧"});
       group(192, L"画面偏好", Speed, preference, {L"帧率优先", L"平衡", L"画质优先"});
       line(260);
       row(267, DisplayMenu, 0xe7f4, L"远端显示", media.display_reason,

@@ -177,7 +177,8 @@ export function assistInvitation(
   const primary = caps.displays.find(d => d.is_primary)
   const ids = request.screen_ids ? [...request.screen_ids] : primary ? [primary.screen_id] : []
   const extras = [...new Set(request.extras)]
-  if (ids.length !== 1 || !caps.displays.some(d => d.screen_id === ids[0])
+  if (!ids.length || new Set(ids).size !== ids.length
+      || ids.some(id => !caps.displays.some(d => d.screen_id === id))
       || extras.some(e => !caps.extras.includes(e) || (mode === 'view_only' && e !== 'system_audio')))
     throw new Error('屏幕或权限不可用，请刷新后重新申请')
   const note = request.reason_note?.trim() || null

@@ -27,7 +27,7 @@
         "exit_after_response": true
       },
       "session": {
-        "description": "受管协助会话进程（启动后等待 stdin 的 start_session 指令；收到合法授权前不连接 WSS、不采集画面；role=admin 时由受管组件自绘独立原生 Windows 查看窗口，role=target 时采集选定单屏）",
+        "description": "受管协助会话进程（启动后等待 stdin 的 start_session 指令；收到合法授权前不连接 WSS、不采集画面；role=admin 时由受管组件自绘独立原生 Windows 查看窗口，role=target 时只采集本次确认的屏幕）",
         "stdin_eof_action": "immediate_stop_and_exit"
       }
     }
@@ -47,16 +47,17 @@
         "local_expected_ip",
         "peer_expected_ip",
         "connect_deadline_unix",
-        "protocol", "topology_version", "extras",
+        "protocol", "topology_version", "extras", "displays",
         "authorization_verified", "status_bar_visible_confirmed"
       ],
       "optional_fields": ["viewer"],
       "field_constraints": {
         "viewer": "仅管理员内部窗口展示，来自已核准的对端姓名、设备及屏幕物理尺寸（name、device、width、height）。不参与授权，不记录日志",
         "role": ["admin", "target"],
-        "granted_mode": ["view_only"],
+        "granted_mode": ["view_only", "control"],
         "protocol": 2,
-        "extras": [],
+        "extras": ["clipboard", "files", "system_audio", "microphone", "display_settings"],
+        "displays": "双方核准的显示器快照，首项与 screen_id 相同，不重复，不允许空列表。仅查看只能追加经确认的系统声音。",
         "topology_version": "受管探针的显示器拓扑摘要，员工端启动前重验"
       },
       "target_preconditions": [

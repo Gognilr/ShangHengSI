@@ -1,7 +1,9 @@
 #include "viewer_window.h"
+#include <libyuv.h>
 
 #include <windows.h>
 #include <shobjidl.h>
+#include <shellapi.h>
 #pragma comment(lib, "shell32.lib")
 #include <memory>
 
@@ -33,35 +35,10 @@ std::wstring Utf8ToWide(const std::string& s) {
   return out;
 }
 
-inline uint8_t ClampByte(int v) {
-  if (v < 0) return 0;
-  if (v > 255) return 255;
-  return static_cast<uint8_t>(v);
+bool ConvertNv12ToBgra(const uint8_t* nv12, uint32_t width, uint32_t height, uint8_t* bgra_out) {
+  return libyuv::NV12ToARGB(nv12, width, nv12 + size_t(width) * height, width,
+                            bgra_out, width * 4, width, height) == 0;
 }
-
-void ConvertNv12ToBgra(const uint8_t* nv12, uint32_t width, uint32_t height, uint8_t* bgra_out) {
-  const uint8_t* y_plane = nv12;
-  const uint8_t* uv_plane = nv12 + static_cast<size_t>(width) * height;
-  for (uint32_t y = 0; y < height; ++y) {
-    const uint8_t* y_row = y_plane + static_cast<size_t>(y) * width;
-    const uint8_t* uv_row = uv_plane + static_cast<size_t>(y / 2) * width;
-    uint8_t* out_row = bgra_out + static_cast<size_t>(y) * width * 4;
-    for (uint32_t x = 0; x < width; ++x) {
-      const int c = static_cast<int>(y_row[x]) - 16;
-      const uint32_t uv_idx = x & ~1u;
-      const int d = static_cast<int>(uv_row[uv_idx + 0]) - 128;
-      const int e = static_cast<int>(uv_row[uv_idx + 1]) - 128;
-      const int r = (298 * c + 409 * e + 128) >> 8;
-      const int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
-      const int b = (298 * c + 516 * d + 128) >> 8;
-      out_row[x * 4 + 0] = ClampByte(b);
-      out_row[x * 4 + 1] = ClampByte(g);
-      out_row[x * 4 + 2] = ClampByte(r);
-      out_row[x * 4 + 3] = 255;
-    }
-  }
-}
-
 }  // namespace
 
 namespace {
@@ -93,6 +70,7 @@ enum Action {
   OneHalf,
   Twice,
   Navigator,
+  Rate15, Rate24, Rate30,
   Low,
   Medium,
   High,
@@ -230,7 +208,7 @@ struct ViewerUI {
   int choices = None;
   int menu = None, parent = None, anchor = 0, scroll = 0, max_scroll = 0;
   int hover = None, pressed = None, grab = 0, zoom = 0, quality = High, preference = Balance;
-  int cursor = Local, edit = -1;
+  int cursor = Local, edit = -1, rate = Rate30;
   int mouse_x = -1, mouse_y = -1;
   std::vector<Hit> hits;
   std::map<UINT, bool> held;
@@ -353,6 +331,7 @@ bool ViewerUI::Open() {
     return false;
   dpi = GetDpiForWindow(hwnd);
   UpdateTitle();
+  if (source.drop_) DragAcceptFiles(hwnd, TRUE);
   if (!main) source.hwnd_.store(hwnd);
   SetTimer(hwnd, 1, 50, nullptr);
   return true;
@@ -602,7 +581,7 @@ LRESULT ViewerUI::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       auto pointer = hit == Grip || hit == Navigator          ? IDC_SIZEALL
                      : hit && hit != Title && hit != Disabled ? IDC_HAND
                                                               : IDC_ARROW;
-      SetCursor(cursor == Hidden && !hit && !menu && view.image.Has(p.x, p.y) && Focused()
+      SetCursor(cursor != Local && !hit && !menu && view.image.Has(p.x, p.y) && Focused()
                     ? nullptr
                     : LoadCursorW(nullptr, pointer));
       return TRUE;
@@ -638,6 +617,21 @@ LRESULT ViewerUI::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       RefreshRestoreKey(msg);
       Refresh();
       break;
+    case WM_DROPFILES: {
+      auto drop = reinterpret_cast<HDROP>(wp);
+      POINT pt{};
+      double nx = 0, ny = 0;
+      if (source.drop_ && Control() && !Paused() && DragQueryPoint(drop, &pt) &&
+          !HitTest(pt.x, pt.y) && view.Map(pt.x, pt.y, nx, ny)) {
+        // 拖入时焦点原在资源管理器。只响应明确落到本窗口画面内的拖放。
+        if (!Focused() && SetForegroundWindow(hwnd)) SetFocus(hwnd);
+        if (!CanSend(Focused())) { DragFinish(drop); return 0; }
+        Emit({{"kind", "mouse_move"}, {"nx", nx}, {"ny", ny}});
+        if (!source.drop_(drop)) Notice(L"无法传输所选内容");
+      }
+      DragFinish(drop);
+      return 0;
+    }
     case WM_SETFOCUS:
       if (Control() && !Paused() && Focused() && source.focus_paste_) source.focus_paste_();
       break;
@@ -758,7 +752,7 @@ bool ViewerWindow::PushScreenFrame(int screen, const uint8_t* data, size_t size,
       frame.width = w;
       frame.height = h;
     }
-    ConvertNv12ToBgra(data, w, h, frame.pixels.data());
+    if (!ConvertNv12ToBgra(data, w, h, frame.pixels.data())) return false;
     ++frame.count;
   }
   if (auto win = static_cast<HWND>(hwnd_.load())) PostMessageW(win, kWmNewFrame, screen, 0);

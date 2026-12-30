@@ -9,7 +9,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-$agentSha = '2c018da8ac2f5f44942db87b357772d1cdadf9a921a7656796fe20300d812e6f'
+$agentSha = 'c3e3eb5d01c25e214ed9ff0a4900132b10ae887d42cfd41c3cc3b2967fba5d18'
 $serverSha = '9823fcafb9d446ed6c6c0e381a0d94b97edbf6cb4c0b41bc43c34ba669175b3b'
 if ((Get-FileHash -LiteralPath $Server).Hash -ne $serverSha) { throw '信令与 RA2-02 重建件不符' }
 if ($Manifest.artifacts.Count -ne 1 -or $Manifest.artifacts[0].path -cne 'shangheng-assist-agent.exe') {
@@ -36,7 +36,7 @@ Copy-Item -LiteralPath "$rtc\thirdparty\webrtc\PATENTS" -Destination "$Stage\web
 Copy-Item -LiteralPath "$rtc\src\inih\LICENSE" -Destination "$Stage\inih-LICENSE.txt"
 Copy-Item -LiteralPath "$PSScriptRoot\windows-sources.csv","$PSScriptRoot\windows-libs.lock","$PSScriptRoot\..\README.md" -Destination $Stage
 $Manifest.build_status = 'ready'
-$Manifest.build_status_reason = 'RA2-10 仅供本机隔离测试，未签发。每台仅允许单屏查看。'
+$Manifest.build_status_reason = 'RA2-E 仅供本机隔离测试，未签发。默认仅查看，按本次员工确认开放操作和附加项。'
 $Manifest.artifacts[0].status = 'ready'
 $Manifest.artifacts[0].sha256 = $agentSha
 $Manifest | Add-Member -NotePropertyName isolated_test_only -NotePropertyValue $true

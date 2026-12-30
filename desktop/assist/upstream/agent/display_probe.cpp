@@ -53,6 +53,7 @@ BOOL CALLBACK MonitorEnumProc(HMONITOR hmon, HDC, LPRECT, LPARAM lparam) {
   if (!GetMonitorInfoW(hmon, &info)) return TRUE;
 
   DisplayMeta meta;
+  meta.device = info.szDevice;
   meta.left = info.rcMonitor.left;
   meta.top = info.rcMonitor.top;
   meta.right = info.rcMonitor.right;

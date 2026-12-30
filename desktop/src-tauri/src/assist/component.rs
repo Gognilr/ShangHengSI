@@ -58,7 +58,7 @@ pub struct DisplayInfo {
     pub is_primary: bool,
 }
 
-pub const VERSION: &str = "0.2.0-ra2";
+pub const VERSION: &str = "0.2.1-ra2";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Capability {
@@ -275,8 +275,21 @@ pub fn run_offline_probe(entrypoint: &Path, config_path: &Path) -> Result<Capabi
             .topology_version
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        || parsed.modes != ["view_only"]
-        || !parsed.extras.is_empty()
+        || parsed.modes != ["view_only", "control"]
+        || parsed.extras
+            != [
+                "clipboard",
+                "files",
+                "system_audio",
+                "microphone",
+                "display_settings",
+            ]
+        || parsed.displays.len() > 32
+        || parsed
+            .displays
+            .iter()
+            .enumerate()
+            .any(|(i, d)| d.screen_id != format!("Display{i}") || d.width < 2 || d.height < 2)
         || parsed.displays.iter().filter(|d| d.is_primary).count() != 1
     {
         return Err("请更新远程协助组件或检查屏幕配置".into());
@@ -319,6 +332,7 @@ pub enum AgentCommand {
         role: String,
         granted_mode: String,
         screen_id: String,
+        displays: Vec<DisplayInfo>,
         signaling_wss_url: String,
         trusted_ca_pem_path: String,
         allowed_cidrs: Vec<String>,
@@ -771,7 +785,7 @@ mod tests {
             avail.reason
         );
         assert_eq!(avail.component_version.as_deref(), Some(VERSION));
-        assert!(avail.capabilities.unwrap().extras.is_empty());
+        assert_eq!(avail.capabilities.unwrap().extras.len(), 5);
     }
 
     #[test]

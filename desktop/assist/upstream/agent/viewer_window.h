@@ -43,14 +43,19 @@ class ViewerWindow {
  public:
   using InputCallback = std::function<void(const nlohmann::json&)>;
   using CloseCallback = std::function<void()>;
-  void BindClipboard(ClipboardBridge& clipboard) {
+  void BindClipboard(ClipboardBridge& clipboard, std::function<bool()> paste = {},
+                     std::function<bool(void*)> drop = {}, CloseCallback blur = {}) {
+    drop_ = std::move(drop);
     paste_progress_ = [&clipboard] { return clipboard.Progress(); };
     cancel_paste_ = [&clipboard] { clipboard.Cancel(); };
     invalidate_paste_ = [&clipboard] { clipboard.LoseFocus(); };
     focus_paste_ = [&clipboard] { clipboard.Focus(); };
     request_paste_ = [&clipboard] { return clipboard.RequestFilePaste(); };
+    if (paste) request_paste_ = std::move(paste);
+    if (blur) invalidate_paste_ = std::move(blur);
   }
 
+  void BindDropOut(std::function<void(int, int)> out) { drop_out_ = std::move(out); }
   ~ViewerWindow();
   void Start(ViewerInfo info, bool allow_control, InputCallback input, CloseCallback close,
              MediaControls* media = nullptr);
@@ -68,6 +73,8 @@ class ViewerWindow {
   MediaControls* media_ = nullptr;  // 由本会话拥有，先退出窗口线程再释放。
   std::function<PasteProgress()> paste_progress_;
   std::function<bool()> request_paste_;
+  std::function<bool(void*)> drop_;
+  std::function<void(int, int)> drop_out_;
   CloseCallback cancel_paste_, invalidate_paste_, focus_paste_;
   std::atomic<bool> presented_{false}, running_{false}, allow_control_{false};
   std::atomic<void*> hwnd_{nullptr};

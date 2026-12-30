@@ -1,4 +1,4 @@
-﻿# Enterprise manual installer only. The receipt and staging directory stay private.
+# Enterprise manual installer only. The receipt and staging directory stay private.
 [CmdletBinding()]
 param(
   [Parameter(Mandatory)][string]$ServerUrl,
@@ -142,7 +142,11 @@ if ($assistStatus -eq 'ready') {
   $protocol = Get-Content -Raw -Encoding UTF8 -LiteralPath "$assistDir\protocol.json" | ConvertFrom-Json
   $scope = $protocol.shell_to_agent_commands.start_session.field_constraints
   if ($protocol.schema_version -ne $assistManifest.schema_version -or $scope.protocol -ne 2 -or
-      $scope.granted_mode.Count -ne 1 -or $scope.granted_mode[0] -cne 'view_only' -or $scope.extras.Count -ne 0) {
+      ($scope.granted_mode -join ',') -cne 'view_only,control' -or
+      ($scope.extras -join ',') -cne 'clipboard,files,system_audio,microphone,display_settings' -or
+      !$scope.displays -or !$assistManifest.enforced_capabilities.require_employee_grant -or
+      $assistManifest.enforced_capabilities.default_mode -cne 'view_only' -or
+      $assistManifest.enforced_capabilities.default_extras.Count -ne 0) {
     throw '受管协议版本或授权范围不匹配'
   }
   & python -B "$assistDir\validator.py" --manifest $stagedManifest --config $assistConfigPath --runtime-dir $assistStage --require-built

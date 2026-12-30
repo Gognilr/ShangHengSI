@@ -73,8 +73,28 @@ try {
     $objects = foreach ($source in $sources) { Join-Path $build "$($source.BaseName).obj" }
     & "$PSScriptRoot\clipboard-build.ps1" -Desk $desk -Json $json
     $objects += 'file_transfer.obj','clipboard_bridge.obj','clipboard_file_transfer.obj','clipboard_file_promise.obj'
-    cl.exe /nologo /c /std:c++17 /O2 /MT /EHsc /utf-8 /W3 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DASIO_STANDALONE "/I$tree\src\api" "/I$json" "/I$openssl" "/I$desk\libs\wire\include" $sources.FullName
-    $system = 'kernel32 user32 gdi32 ws2_32 mswsock iphlpapi crypt32 advapi32 shell32 shlwapi dnsapi secur32 bcrypt ole32 oleaut32 uuid winmm d3d11 dxgi dxguid cfgmgr32 mfplat mf mfuuid wmcodecdspuuid strmiids version winhttp ntdll netapi32 userenv psapi'
+    $platform = "$desk\apps\desktop\src\platform"
+    $native = @("/I$platform\windows\screen_capturer", "/I$platform\windows\input", "/I$platform\common\input",
+                "/I$platform\windows", "/I$platform\windows\virtual_display", "/I$platform\common", "/I$platform\..\common",
+                "/I$platform\..\tools", "/I$desk\libs\controller\include", "/I$($includes | Where-Object { $_ -like '*/libyuv/*' })")
+    $native += "/I$PSScriptRoot\agent", "/I$platform\..", "/I$platform\..\speaker_capturer", "/I$platform\windows\speaker_capturer"
+    $native += "/I$platform\..\gui"
+    $modules = 'clipboard_image','clipboard_file_offer','drop_directory','speaker_capturer\process_audio_loopback'
+    $files = $modules | ForEach-Object { "$platform\windows\$_.cpp" }
+    $objects += $modules | ForEach-Object { (Split-Path $_ -Leaf) + '.obj' }
+    # 545db6a8 将剪贴板操作与监听、DPI 与驱动安装写在同一翻译单元。只取原版所需函数，不链接监听或驱动安装。
+    $clip = Get-Content -LiteralPath "$platform\windows\clipboard.cpp"
+    $dpi = Get-Content -LiteralPath "$platform\windows\virtual_display\vdd_display.cpp"
+    if ($clip[189] -ne 'namespace platform {' -or $dpi[728] -notlike 'std::string ManagedVddKey*' -or
+        (git -C $desk status --porcelain -- apps/desktop/src/platform/windows)) { throw '原版 Windows 源码不符' }
+    $clip[0..34]+$clip[45..188]+'}' | Set-Content -LiteralPath "$build\clipboard_scope.cpp" -Encoding utf8
+    $dpi[0..230]+$dpi[290..298]+'}'+$dpi[514..569]+$dpi[589..602]+$dpi[647..657]+$dpi[663..696]+$dpi[726..738]+'}' |
+        Set-Content -LiteralPath "$build\display_scope.cpp" -Encoding utf8
+    $files += "$build\clipboard_scope.cpp","$build\display_scope.cpp","$platform\..\common\private_file.cpp","$platform\..\gui\runtime\display_resolution_restoration.cpp"
+    $objects += 'clipboard_scope.obj','display_scope.obj','private_file.obj','display_resolution_restoration.obj'
+    cl.exe /nologo /c /std:c++20 /Zc:char8_t- /Gy $native /O2 /MT /EHsc /utf-8 /W3 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DASIO_STANDALONE "/I$tree\src\api" "/I$json" "/I$openssl" "/I$desk\libs\wire\include" $files $sources.FullName
+    if ($LASTEXITCODE) { throw '受管组件编译失败' }
+    $system = 'windowscodecs mmdevapi runtimeobject shcore propsys uiautomationcore kernel32 user32 gdi32 ws2_32 mswsock iphlpapi crypt32 advapi32 shell32 shlwapi dnsapi secur32 bcrypt ole32 oleaut32 uuid winmm d3d11 dxgi dxguid cfgmgr32 mfplat mf mfuuid wmcodecdspuuid strmiids version winhttp ntdll netapi32 userenv psapi'
     $systemLibs = $system.Split(' ') | ForEach-Object { "$_.lib" }
     $exe = Join-Path $build 'shangheng-assist-agent.exe'
     link.exe /nologo "/OUT:$exe" /SUBSYSTEM:CONSOLE /MANIFEST:EMBED "/MANIFESTUAC:level='asInvoker' uiAccess='false'" /OPT:REF /OPT:ICF $objects "$tree\build\windows\x64\release\minirtc.lib" $libraries $systemLibs

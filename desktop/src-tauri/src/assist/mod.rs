@@ -783,7 +783,7 @@ fn run_invite_prompt_flow(
         .saturating_duration_since(Instant::now())
         .as_secs_f64()
         .ceil() as u32;
-    let compatible = || invite.requested_mode == "view_only" && requested.matches_probe(&rt);
+    let compatible = || requested.matches_probe(&rt, &invite.requested_mode);
     let compatible_at_open = compatible();
     let decision = if seconds_left > 0
         && compatible_at_open
@@ -800,7 +800,7 @@ fn run_invite_prompt_flow(
                 reason_label: reason_category_label(&invite.reason_category).to_string(),
                 reason_note: invite.reason_note.clone(),
                 deadline,
-                screen_label: display_label(&requested.displays[0]),
+                screen_label: requested.label(),
             },
             cancel_flag.clone(),
         )
@@ -915,16 +915,34 @@ struct Scope {
     extras: Vec<String>,
 }
 
+fn permitted(caps: &component::Capability, mode: &str, extras: &[String]) -> bool {
+    caps.modes.iter().any(|m| m == mode)
+        && extras.iter().enumerate().all(|(i, e)| {
+            caps.extras.contains(e)
+                && !extras[..i].contains(e)
+                && (mode == "control" || e == "system_audio")
+        })
+}
+
 impl Scope {
-    fn matches_probe(&self, rt: &AssistRuntime) -> bool {
+    fn label(&self) -> String {
+        self.displays
+            .iter()
+            .map(display_label)
+            .collect::<Vec<_>>()
+            .join("、")
+    }
+
+    fn matches_probe(&self, rt: &AssistRuntime, mode: &str) -> bool {
         rt.inner.lock().is_ok_and(|g| {
             g.availability.available
                 && g.availability.capabilities.as_ref().is_some_and(|caps| {
-                    caps.modes.iter().any(|m| m == "view_only")
-                        && self.displays.len() == 1
-                        && self.extras.is_empty()
+                    permitted(caps, mode, &self.extras)
                         && self.topology_version == caps.topology_version
-                        && caps.displays.contains(&self.displays[0])
+                        && !self.displays.is_empty()
+                        && self.displays.iter().enumerate().all(|(i, d)| {
+                            caps.displays.contains(d) && !self.displays[..i].contains(d)
+                        })
                 })
         })
     }
@@ -1009,12 +1027,12 @@ pub(crate) fn parse_rfc3339_unix(input: &str) -> Option<i64> {
 
 /// 按 `desktop/assist/protocol.json` 构造完整的 `start_session` 指令。
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_start_session_command(
+fn build_start_session_command(
     session_id: &str,
     role: &str,
     granted_mode: &str,
     screen_id: &str,
-    topology_version: &str,
+    scope: &Scope,
     local_expected_ip: String,
     peer_expected_ip: String,
     connect_deadline_unix: i64,
@@ -1038,8 +1056,9 @@ pub(crate) fn build_start_session_command(
         status_bar_visible_confirmed,
         authorization_verified: true,
         protocol: 2,
-        topology_version: topology_version.into(),
-        extras: vec![],
+        topology_version: scope.topology_version.clone(),
+        displays: scope.displays.clone(),
+        extras: scope.extras.clone(),
     }
 }
 
@@ -1343,21 +1362,19 @@ fn start_session_worker(
     ) else {
         return fail();
     };
-    if (brief.role == "target" && granted_mode != "view_only")
-        || scope.displays.len() != 1
+    if scope.displays.is_empty()
         || scope.displays[0].screen_id != screen_id
-        || !scope.extras.is_empty()
-        || (brief.role == "target" && !scope.matches_probe(&rt))
+        || (brief.role == "target" && !scope.matches_probe(&rt, &granted_mode))
         || !rt.inner.lock().is_ok_and(|g| {
             g.availability
                 .capabilities
                 .as_ref()
-                .is_some_and(|c| c.modes.contains(&granted_mode))
+                .is_some_and(|c| permitted(c, &granted_mode, &scope.extras))
         })
     {
         return fail();
     }
-    let screen_label = display_label(&scope.displays[0]);
+    let screen_label = scope.label();
     let tracker = Arc::new(SessionAgentTracker::new(
         brief.session_id.clone(),
         stop_flag.clone(),
@@ -1532,7 +1549,7 @@ fn start_session_worker(
                         &brief.role,
                         &granted_mode,
                         &screen_id,
-                        &scope.topology_version,
+                        &scope,
                         local_ip,
                         peer_ip,
                         deadline,
@@ -1958,9 +1975,14 @@ pub async fn desktop_assist_confirm_invite(
         g.availability
             .capabilities
             .as_ref()
-            .is_some_and(|c| c.modes.contains(&invitation.requested_mode))
-    }) || !invitation.extras.is_empty()
-        || invitation.screen_ids.len() != 1
+            .is_some_and(|c| permitted(c, &invitation.requested_mode, &invitation.extras))
+    }) || invitation.screen_ids.is_empty()
+        || invitation.screen_ids.len() > 32
+        || invitation
+            .screen_ids
+            .iter()
+            .enumerate()
+            .any(|(i, id)| invitation.screen_ids[..i].contains(id))
         || is_screen_locked_or_secure_desktop()
     {
         return Err("本机不能申请此协助范围，请检查设备和组件版本".into());
@@ -2033,6 +2055,20 @@ pub async fn desktop_assist_end_session(
 
 #[cfg(test)]
 mod tests {
+    fn sample_scope() -> Scope {
+        Scope {
+            topology_version: "b".repeat(64),
+            displays: vec![component::DisplayInfo {
+                screen_id: "Display0".into(),
+                width: 1920,
+                height: 1080,
+                scale_percent: 100,
+                is_primary: true,
+            }],
+            extras: Vec::new(),
+        }
+    }
+
     #[test]
     fn clipboard_revocation_receipt() {
         let tracker = SessionAgentTracker::new(
@@ -2244,7 +2280,7 @@ mod tests {
             "target",
             "control",
             "Display0",
-            &"b".repeat(64),
+            &sample_scope(),
             "10.0.0.12".into(),
             "10.0.0.8".into(),
             1_798_531_220,
@@ -2278,13 +2314,14 @@ mod tests {
         assert_eq!(serialized["status_bar_visible_confirmed"], true);
         assert_eq!(serialized["authorization_verified"], true);
         assert_eq!(serialized["topology_version"], "b".repeat(64));
+        assert_eq!(serialized["displays"][0]["screen_id"], "Display0");
         assert!(serialized.get("viewer").is_none());
         let admin = build_start_session_command(
             "00000000-0000-0000-0000-000000000010",
             "admin",
             "view_only",
             "Display0",
-            &"b".repeat(64),
+            &sample_scope(),
             "10.0.0.8".into(),
             "10.0.0.12".into(),
             1_798_531_220,
@@ -2396,7 +2433,7 @@ exit 0
             "target",
             "control",
             "Display0",
-            &"b".repeat(64),
+            &sample_scope(),
             "10.0.0.12".into(),
             "10.0.0.8".into(),
             now_unix_secs() + 20,
@@ -2493,7 +2530,7 @@ exit 13
             "target",
             "view_only",
             "Display0",
-            &"b".repeat(64),
+            &sample_scope(),
             "10.0.0.12".into(),
             "10.0.0.8".into(),
             now_unix_secs() + 20,

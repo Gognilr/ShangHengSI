@@ -34,8 +34,18 @@ fn isolated_enterprise_payload() {
     assert_eq!(actual.component_version.as_deref(), Some(VERSION));
     let caps = actual.capabilities.unwrap();
     assert_eq!(caps.protocol, 2);
-    assert_eq!(caps.modes, ["view_only"]);
-    assert!(caps.extras.is_empty() && !caps.displays.is_empty());
+    assert_eq!(caps.modes, ["view_only", "control"]);
+    assert_eq!(
+        caps.extras,
+        [
+            "clipboard",
+            "files",
+            "system_audio",
+            "microphone",
+            "display_settings"
+        ]
+    );
+    assert!(!caps.displays.is_empty());
     let path = actual.config_path.unwrap();
     let cfg = AgentRuntimeConfig::load(&path).unwrap();
     let ca = cfg.resolve_trusted_ca_pem_path(&path);
@@ -47,8 +57,12 @@ fn isolated_enterprise_payload() {
     assert_eq!(cfg.network.allowed_cidrs, ["127.0.0.0/8"]);
 
     // 时间固定在过去。C++ 先检查协议、范围、CA 可读性和网段，再拒绝过期请求。
-    // 两次分别开新进程，绝不发送可进入信令或采集的有效启动指令。
-    for (mode, expected) in [("control", 10), ("view_only", 13)] {
+    // 分别开新进程，绝不发送可进入信令或采集的有效启动指令。
+    for (mode, extras, expected) in [
+        ("view_only", vec!["files".into()], 10),
+        ("control", vec!["files".into()], 13),
+        ("view_only", vec![], 13),
+    ] {
         let id = format!("00000000-0000-4000-8000-0000000000{expected}");
         let (events, rx) = mpsc::channel();
         let (exit, closed) = mpsc::channel();
@@ -67,6 +81,7 @@ fn isolated_enterprise_payload() {
                 role: "admin".into(),
                 granted_mode: mode.into(),
                 screen_id: "Display0".into(),
+                displays: caps.displays.clone(),
                 signaling_wss_url: cfg.signaling.wss_url.clone(),
                 trusted_ca_pem_path: ca.clone(),
                 allowed_cidrs: cfg.network.allowed_cidrs.clone(),
@@ -77,7 +92,7 @@ fn isolated_enterprise_payload() {
                 topology_version: caps.topology_version.clone(),
                 status_bar_visible_confirmed: false,
                 authorization_verified: true,
-                extras: vec![],
+                extras,
             })
             .unwrap();
         assert_eq!(

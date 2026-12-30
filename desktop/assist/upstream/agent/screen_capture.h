@@ -31,6 +31,7 @@ class ScreenCapture {
              uint32_t fallback_height, uint32_t fps, FrameCallback on_frame,
              InterruptCallback on_interrupt);
   void StopAndClear();
+  void SetVideo(uint32_t fps, bool cursor) { fps_ = fps; cursor_ = cursor; }
 
   uint32_t output_width() const { return out_width_.load(); }
   uint32_t output_height() const { return out_height_.load(); }
@@ -53,7 +54,8 @@ class ScreenCapture {
   InterruptCallback on_interrupt_;
 
   std::mutex buf_mutex_;
-  std::vector<uint8_t> bgra_buf_;
+  std::atomic<uint32_t> fps_{30};
+  std::atomic<bool> cursor_{false};
   std::vector<uint8_t> nv12_buf_;
 };
 
@@ -62,7 +64,7 @@ void ComputeScaledEvenSize(uint32_t src_w, uint32_t src_h, uint32_t max_h,
                            uint32_t& dst_w, uint32_t& dst_h);
 
 // BGRA32 (top-down) 转 packed NV12 (BT.601 limited range)
-void ConvertBgraToNv12(const uint8_t* bgra, uint32_t width, uint32_t height,
+bool ConvertBgraToNv12(const uint8_t* bgra, uint32_t width, uint32_t height,
                        uint8_t* nv12_out);
 
 }  // namespace shangheng::assist

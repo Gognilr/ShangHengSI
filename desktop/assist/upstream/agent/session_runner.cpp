@@ -16,6 +16,11 @@
 #include "display_probe.h"
 #include "input_injector.h"
 #include "media_session.h"
+#include "session_audio.h"
+#include "session_clipboard.h"
+#include "session_display.h"
+#include "viewer_media.h"
+#include <deque>
 #include "minirtc.h"
 #include "pairing.h"
 #include "screen_capture.h"
@@ -70,13 +75,20 @@ class SessionController {
           RequestStop("connect_failed", kExitDirectConnectFailed);
           break;
         }
-        if (connected_ && capture_pending_.exchange(false)) BeginCapture();
+        if (connected_ && capture_pending_.exchange(false)) {
+          BeginCapture();
+          refresh_ = true;
+        }
+        if (Live()) {
+          if (clips_) clips_->Pulse();
+          PumpMedia();
+        }
         if (stop_requested_.load()) break;
-        if (connected_ && !reported_ && (role_ == "target" ? !capture_.is_stopped() : viewer_.FramePresented())) {
+        if (connected_ && !reported_ && (role_ == "target" ? !captures_.empty() && !captures_.front()->is_stopped() : viewer_.FramePresented())) {
           std::lock_guard<std::mutex> state(state_mutex_);
           EmitConnected(session_id_, granted_mode_, screen_id_, peer_expected_ip_, true,
-                        role_ == "target" ? capture_.output_width() : frame_width_.load(),
-                        role_ == "target" ? capture_.output_height() : frame_height_.load());
+                        role_ == "target" ? captures_.front()->output_width() : frame_width_.load(),
+                        role_ == "target" ? captures_.front()->output_height() : frame_height_.load());
           reported_ = true;
         }
         if (Tick() - last_lease_ms_.load() >= kLeaseTimeoutSeconds * 1000) {
@@ -122,9 +134,9 @@ class SessionController {
   void RequestStop(const std::string& reason, int exit_code) {
     bool expected = false;
     if (stop_requested_.compare_exchange_strong(expected, true)) {
+      input_.StopAll();
       if (started_ && clipboard_) clipboard_->LoseFocus();
-      if (started_ && media_ && !media_->Stop())
-        EmitError(session_id_, "MEDIA_STOP_FAILED", "无法确认音频停止或显示恢复，已结束协助", true);
+
       {
         std::lock_guard<std::mutex> lock(state_mutex_);
         stop_reason_ = reason;
@@ -212,6 +224,9 @@ class SessionController {
           enforced = true;
         } else if (media_ && IsMediaExtra(extra)) {
           enforced = media_->Revoke(extra);
+          refresh_ = true;
+        } else if (panel_ && IsMediaExtra(extra)) {
+          enforced = panel_->Revoke(extra);
         }
       }
       EmitJsonLine({{"type", "extra_revoked"}, {"session_id", session_id_},
@@ -293,6 +308,8 @@ class SessionController {
   }
 
   bool RevokeControlledMedia() {
+    viewer_control_ = false;
+    refresh_ = true;
     if (!media_ || media_->Downgrade()) return true;
     RequestStop("connect_failed", kExitUnauthorizedOrExpired);
     return false;
@@ -311,24 +328,7 @@ class SessionController {
       connect_deadline_unix_ = cmd.connect_deadline_unix;
       connect_until_ = Tick() + (connect_deadline_unix_ - UnixNowSeconds()) * 1000;
     }
-    // 只取已核准启动快照。当前协议拒绝 control 和附加项，查看时不创建对象或注册流。
     extras_ = cmd.extras;
-    if (std::any_of(extras_.begin(), extras_.end(), IsMediaExtra)) {
-      MediaPorts ports;
-      ports.authorized = [this] {
-        return connected_ && !stop_requested_ &&
-               Tick() - last_lease_ms_ < kLeaseTimeoutSeconds * 1000;
-      };
-      if (role_ == "target") {
-        ports.status = [this](const std::string& item, bool active) {
-          EmitJsonLine({{"type", "media_state"}, {"session_id", session_id_},
-                        {"extra", item}, {"active", active}});
-        };
-      }
-      // 实际入口不提供媒体设备、模式表或已协商能力。不能从申请或菜单推断双方支持。
-      media_ = std::make_unique<MediaSession>(session_id_, cmd.granted_mode == "control", extras_,
-          std::vector<MediaScreen>{}, MediaCapabilities{}, MediaCapabilities{}, std::move(ports));
-    }
     auto has = [&](const char* item) {
       return std::find(extras_.begin(), extras_.end(), item) != extras_.end();
     };
@@ -342,16 +342,22 @@ class SessionController {
             const int result = MiniRtcSendReliableDataFrame(peer_, packet.data(), packet.size(), stream);
             return result == MiniRtcSendWouldBlock ? 1 : result;
           });
+      clips_ = std::make_unique<SessionClipboard>(*clipboard_, input_, session_id_, role_ == "admin",
+          [this] { return Live() && (role_ == "admin" ? viewer_control_.load() : input_.IsControlAllowed()); });
       if (role_ == "admin") {
+        viewer_control_ = true;
         clipboard_->LoseFocus();
-        viewer_.BindClipboard(*clipboard_);
+        viewer_.BindClipboard(*clipboard_, [this] { return clips_->PasteFromViewer(nullptr); },
+            has("files") ? std::function<bool(void*)>([this](void* h) { return clips_->PasteFromViewer(h); }) : nullptr,
+            [this] { clips_->Blur(); });
+        if (has("files")) viewer_.BindDropOut([this](int x, int y) { clips_->DropHere(x, y); });
       }
     }
     last_lease_ms_.store(Tick());
     started_.store(true);
 
-    // Target 端：先确认获准单屏存在且不在安全桌面/锁屏
-    DisplayMeta target_display{};
+    // 仅在核对全部授权屏与当前本机拓扑后建立采集器。
+    approved_ = cmd.displays;
     if (role_ == "target") {
       std::string desk_reason;
       if (IsSecureDesktopOrLocked(desk_reason)) {
@@ -360,15 +366,15 @@ class SessionController {
         return;
       }
       const auto displays = EnumerateDisplaysOffline();
-      if (TopologyVersion(displays) != cmd.topology_version ||
-          !FindDisplayById(displays, screen_id_, target_display)) {
+      if (!BindDisplays(displays, cmd.topology_version)) {
         EmitScreenChanged(session_id_, "display_changed");
         RequestStop("display_changed", kExitDesktopOrDisplayStop);
         return;
       }
-      input_.Configure(target_display, granted_mode_ == "control");
+      input_.Configure(targets_, granted_mode_ == "control");
     }
 
+    if (std::any_of(extras_.begin(), extras_.end(), IsMediaExtra)) BindMedia();
     EmitConnecting(session_id_);
 
     // 应用 MiniRTC 企业 TLS 固定 CA、受管握手头与局域网 ICE 白名单补丁
@@ -414,7 +420,7 @@ class SessionController {
     params.enable_srtp = true;
     params.video_content_type = MiniRtcVideoContentTypeScreenContent;
     params.video_quality = MiniRtcVideoQualityHigh;
-    // 当前单屏 GDI 路径最高支持 30 帧，实际接收帧率由查看器独立统计。
+    // 首帧后使用 MiniRTC 动态调整编码，实收帧率由查看器独立统计。
     params.video_frame_rate = 30;
     params.video_degradation_preference =
         MiniRtcVideoDegradationPreferenceBalanced;
@@ -448,6 +454,7 @@ class SessionController {
     }
     params.on_connection_status = &SessionController::OnConnectionStatusStatic;
     if (role_ == "admin") params.on_net_status_report = &SessionController::OnNetwork;
+    params.on_receive_audio_buffer = &SessionController::OnAudio;
     params.on_receive_video_frame =
         &SessionController::OnReceiveVideoFrameStatic;
     params.on_receive_data_buffer =
@@ -466,7 +473,12 @@ class SessionController {
     }
 
     if (role_ == "target") {
-      MiniRtcAddVideoStream(peer, screen_id_.c_str());
+      for (const auto& d : approved_) {
+        if (MiniRtcAddVideoStream(peer, d.screen_id.c_str()) != 0) {
+          RequestStop("connect_failed", kExitDirectConnectFailed);
+          return;
+        }
+      }
     }
     MiniRtcAddDataStream(peer, kControlStreamId, true);
     if (clipboard_) {
@@ -476,6 +488,16 @@ class SessionController {
         RequestStop("connect_failed", kExitDirectConnectFailed);
         return;
       }
+    }
+
+    for (bool mic : {false, true}) {
+      if (!has(mic ? "microphone" : "system_audio")) continue;
+      const char* stream = mic ? crossdesk::kMicrophoneStream : crossdesk::kHostAudioStream;
+      int rc = (mic == (role_ == "admin"))
+        ? MiniRtcAddAudioStreamWithContentType(peer, stream, mic ? MiniRtcAudioContentTypeSpeech :
+              MiniRtcAudioContentTypeStereoSystemAudio)
+        : MiniRtcSetAudioReceiveChannels(peer, stream, mic ? 1 : 2);
+      if (rc) { RequestStop("connect_failed", kExitDirectConnectFailed); return; }
     }
 
     if (MiniRtcInit(peer) != 0) {
@@ -488,26 +510,43 @@ class SessionController {
     }
 
     if (role_ == "target") {
-      target_display_ = target_display;
       // 待官方消费和对端身份均已核对后，由监控线程开启获准屏。
       capture_pending_.store(true);
     } else {
-      ViewerInfo info{cmd.viewer_name, cmd.viewer_device,
-                      1 + std::stoi(screen_id_.substr(7)),
-                      int(cmd.display_width), int(cmd.display_height)};
+      ViewerInfo info;
+      info.name = cmd.viewer_name;
+      info.device = cmd.viewer_device;
+      for (const auto& d : approved_)
+        info.displays.push_back({1 + std::stoi(d.screen_id.substr(7)), int(d.width),
+                                 int(d.height), d.is_primary});
       viewer_.Start(std::move(info), granted_mode_ == "control",
           [this](const nlohmann::json& evt) { SendControlEvent(evt); },
-          [this]() { RequestStop("admin_ended", kExitOk); }, media_.get());
+          [this]() { RequestStop("admin_ended", kExitOk); }, panel_.get());
     }
   }
 
+  bool BindDisplays(const std::vector<DisplayMeta>& all, const std::string& version) {
+    if (approved_.empty() || TopologyVersion(all) != version) return false;
+    targets_.clear();
+    for (const auto& d : approved_) {
+      DisplayMeta current;
+      if (!FindDisplayById(all, d.screen_id, current) || d.width != current.width ||
+          d.height != current.height || d.scale_percent != current.scale_percent ||
+          d.is_primary != current.is_primary) return false;
+      targets_.push_back(current);
+      captures_.push_back(std::make_unique<ScreenCapture>());
+    }
+    return true;
+  }
+
   void BeginCapture() {
+    for (size_t i = 0; i < targets_.size(); ++i) {
       if (stop_requested_.load()) return;
-      const bool cap_ok = capture_.Start(
-          target_display_, topology_version_, config_.max_stream_height,
-          config_.fallback_stream_height, 30,
-          [this](const uint8_t* nv12, size_t size, uint32_t w, uint32_t h) {
-            OnCapturedFrame(nv12, size, w, h);
+      const bool cap_ok = captures_[i]->Start(
+          targets_[i], topology_version_, config_.max_stream_height,
+          config_.fallback_stream_height, fps_.load(),
+          [this, id = targets_[i].screen_id](const uint8_t* nv12, size_t size, uint32_t w, uint32_t h) {
+            OnCapturedFrame(id, nv12, size, w, h);
           },
           [this](const std::string& kind, const std::string& reason) {
             if (kind == "uac_or_locked") {
@@ -518,15 +557,16 @@ class SessionController {
             RequestStop(reason, kExitDesktopOrDisplayStop);
           });
       if (!cap_ok) {
-        EmitError(session_id_, "CAPTURE_INIT_FAILED", "启动单屏采集失败", true);
+        EmitError(session_id_, "CAPTURE_INIT_FAILED", "启动获准屏采集失败", true);
         RequestStop("display_changed", kExitDesktopOrDisplayStop);
         return;
       }
+    }
   }
 
-  void OnCapturedFrame(const uint8_t* nv12, size_t size, uint32_t w,
+  void OnCapturedFrame(const std::string& id, const uint8_t* nv12, size_t size, uint32_t w,
                        uint32_t h) {
-    if (!connected_.load() || stop_requested_.load()) return;
+    if (!Live()) return;
     MiniRtcPeerPtr* peer = nullptr;
     {
       std::lock_guard<std::mutex> lock(peer_mutex_);
@@ -540,25 +580,27 @@ class SessionController {
     frame.height = h;
     const int64_t ts = MiniRtcGetSystemTimeMicros(peer);
     frame.captured_timestamp = ts > 0 ? static_cast<uint64_t>(ts) : 0;
-    MiniRtcSendVideoFrame(peer, &frame, screen_id_.c_str());
+    MiniRtcSendVideoFrame(peer, &frame, id.c_str());
   }
 
-  void SendControlEvent(const nlohmann::json& evt) {
-    if (!connected_.load() || stop_requested_.load()) return;
-    {
-      std::lock_guard<std::mutex> lock(state_mutex_);
-      if (granted_mode_ != "control") return;
-    }
-    MiniRtcPeerPtr* peer = nullptr;
-    {
-      std::lock_guard<std::mutex> lock(peer_mutex_);
-      peer = peer_;
-    }
-    if (!peer) return;
-    const std::string payload = evt.dump();
-    MiniRtcSendReliableDataFrame(peer, payload.data(), payload.size(),
-                                 kControlStreamId);
+  bool Live() const {
+    return connected_ && !stop_requested_ && Tick() - last_lease_ms_ < kLeaseTimeoutSeconds * 1000;
   }
+
+  bool SendControlEvent(const nlohmann::json& evt) {
+    if (!Live()) return false;
+    auto kind = evt.value("kind", "");
+    if (kind != "video" && kind != "media" && kind != "audio") {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      if (granted_mode_ != "control") return false;
+    }
+    if (clips_ && evt.value("copy", false)) clips_->Expect(GetForegroundWindow(), GetClipboardSequenceNumber());
+    const std::string payload = evt.dump();
+    std::lock_guard lock(peer_mutex_);
+    return peer_ && MiniRtcSendReliableDataFrame(peer_, payload.data(), payload.size(), kControlStreamId) == 0;
+  }
+
+#include "session_media.inl"
 
   bool SendSignal(const nlohmann::json& request) {
     auto wire = request.dump();
@@ -698,9 +740,12 @@ class SessionController {
 
   bool ShutdownResources() {
     if (resources_cleaned_.exchange(true)) return invite_revoked_.load();
-    if (media_) media_->Stop();
+    if (media_ && !media_->Stop())
+      EmitError(session_id_, "MEDIA_STOP_FAILED", "无法确认音频停止或显示恢复，已结束协助", true);
+    if (!display_.Recover())
+      EmitError(session_id_, "DISPLAY_RESTORE_FAILED", "显示器已变化，未覆盖本机设置", true);
     if (clipboard_) clipboard_->Stop();
-    capture_.StopAndClear();
+    for (auto& capture : captures_) capture->StopAndClear();
     input_.StopAll();
     viewer_.ClearAndClose();
     const bool revoked = TryRevokeUnusedInvite();
@@ -771,13 +816,17 @@ class SessionController {
     auto* self = static_cast<SessionController*>(user_data);
     if (!self || !video_frame || self->stop_requested_.load() ||
         self->role_ != "admin" || !self->connected_ || !self->MatchesPeer(remote,n) ||
-        !stream || std::string(stream,len) != self->screen_id_) return;
+        !stream || len > 10) return;
+    const auto it = std::find_if(self->approved_.begin(), self->approved_.end(),
+        [&](const auto& d) { return d.screen_id == std::string_view(stream, len); });
+    if (it == self->approved_.end()) return;
+    const int screen = 1 + std::stoi(it->screen_id.substr(7));
     const auto w = video_frame->width, h = video_frame->height;
     if (w < 2 || h < 2 || (w | h) & 1 || w > 65535 || h > 65535) return;
     if (video_frame->data && video_frame->size >= static_cast<size_t>(w) * h * 3 / 2) {
       self->frame_width_ = w;
       self->frame_height_ = h;
-      self->viewer_.PushNv12Frame(
+      self->viewer_.PushScreenFrame(screen,
           reinterpret_cast<const uint8_t*>(video_frame->data),
           video_frame->size, video_frame->width, video_frame->height);
       return;
@@ -792,7 +841,7 @@ class SessionController {
               video_frame->native_frame->owner, tmp.data(), tmp.size()) == 0) {
         self->frame_width_ = w;
         self->frame_height_ = h;
-        self->viewer_.PushNv12Frame(tmp.data(), tmp.size(), video_frame->width,
+        self->viewer_.PushScreenFrame(screen, tmp.data(), tmp.size(), video_frame->width,
                                     video_frame->height);
       }
       SecureZeroMemory(tmp.data(), tmp.size());
@@ -814,12 +863,56 @@ class SessionController {
         self->clipboard_->Receive(channel, data, size);
       return;
     }
-    if (self->role_ != "target" || channel != kControlStreamId) return;
+    if (channel != kControlStreamId || size > 65536) return;
     const auto j = nlohmann::json::parse(data, data + size, nullptr, false);
-    if (j.is_discarded() || !j.is_object()) return;
+    if (j.is_discarded() || !j.is_object() || Tick() - self->last_lease_ms_ >= kLeaseTimeoutSeconds * 1000)
+      return;
+    if (!j.contains("kind") || !j.at("kind").is_string()) return;
+    if ((self->panel_ && j.at("kind") == "media") ||
+        (self->media_ && (j.at("kind") == "audio" || j.at("kind") == "display"))) {
+      std::lock_guard lock(self->inbox_mutex_);
+      if (self->messages_.size() < 64) self->messages_.push_back(j);
+      return;
+    }
+    if (self->role_ != "target") return;
+    if (j.at("kind") == "video") {
+      if (!j.contains("fps") || !j.at("fps").is_number_unsigned() ||
+          !j.contains("quality") || !j.at("quality").is_number_unsigned() ||
+          !j.contains("preference") || !j.at("preference").is_number_unsigned() ||
+          !j.contains("cursor") || !j.at("cursor").is_boolean() ||
+          j.at("quality") > 2 || j.at("preference") > 2 ||
+          (j.at("fps") != 15 && j.at("fps") != 24 && j.at("fps") != 30)) return;
+      const auto fps = j.at("fps").get<int>();
+      std::lock_guard lock(self->peer_mutex_);
+      if (!self->peer_ || MiniRtcUpdateVideoSettings(self->peer_, remote, n,
+              static_cast<MiniRtcVideoQuality>(j.at("quality").get<int>()), fps,
+              j.at("preference").get<uint8_t>()) != 0) return;
+      self->fps_ = fps;
+      for (auto& capture : self->captures_) capture->SetVideo(fps, j.at("cursor").get<bool>());
+      return;
+    }
     bool coord_mismatch = false;
-    self->input_.HandleRemoteInputJson(j, coord_mismatch);
+    if (j.at("kind") == "drag_out" && self->clips_) {
+      if (self->clips_->DragOut()) {
+        // 取消员工端尚未结束的本机拖动。跨机只发原版复制清单。
+        bool ignored = false;
+        auto cancel = j;
+        cancel["vk"] = int(VK_ESCAPE);
+        cancel["kind"] = "key_down";
+        self->input_.HandleRemoteInputJson(cancel, ignored);
+        cancel["kind"] = "key_up";
+        self->input_.HandleRemoteInputJson(cancel, ignored);
+      }
+      return;
+    }
+    const bool copy = self->clips_ && j.at("kind") == "key_down" &&
+        j.contains("vk") && j.at("vk") == int('C') && self->input_.ControlKeyDown();
+    const auto before = copy ? GetClipboardSequenceNumber() : 0;
+    HWND origin = copy ? GetForegroundWindow() : nullptr;
+    if (self->input_.HandleRemoteInputJson(j, coord_mismatch) && copy)
+      self->clips_->Expect(origin, before);
     if (coord_mismatch) {
+      self->input_.DowngradeToViewOnly();
       if (self->clipboard_) self->clipboard_->Stop();
       if (!self->RevokeControlledMedia()) return;
       {
@@ -869,16 +962,24 @@ class SessionController {
   int64_t connect_until_ = 0;
   std::string stop_reason_;
   int exit_code_ = kExitOk;
-  DisplayMeta target_display_{};
+  std::vector<DisplayMeta> approved_, targets_;
+  std::atomic<uint32_t> fps_{30};
 
   std::mutex peer_mutex_;
   MiniRtcPeerPtr* peer_ = nullptr;
 
-  ScreenCapture capture_;
+  std::vector<std::unique_ptr<ScreenCapture>> captures_;
   InputInjector input_;
   std::vector<std::string> extras_;
   std::unique_ptr<ClipboardBridge> clipboard_;
+  std::unique_ptr<SessionClipboard> clips_;
+  SessionAudio audio_;
+  SessionDisplay display_;
+  std::mutex inbox_mutex_;
+  std::deque<nlohmann::json> messages_;
+  std::atomic<bool> refresh_{false}, viewer_control_{false};
   std::unique_ptr<MediaSession> media_;
+  std::unique_ptr<ViewerMedia> panel_;
   ViewerWindow viewer_;
 };
 

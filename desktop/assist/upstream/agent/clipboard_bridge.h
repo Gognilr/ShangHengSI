@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+namespace crossdesk { struct ClipboardImage; class ClipboardFilePromise; }
+
 namespace shangheng::assist {
 
 // 仅接受本次复制事件提供的一种格式。不监听系统剪贴板，也不接收远端绝对路径。
@@ -37,6 +39,9 @@ class ClipboardBridge {
                   const std::vector<std::string>& extras, Send send);
   ~ClipboardBridge();
   bool Copy(const ClipboardItem& item);
+  bool Allows(bool files) const;
+  bool CopyImage(crossdesk::ClipboardImage image);
+  std::shared_ptr<crossdesk::ClipboardFilePromise> Offer() const;
   // Windows 提供的 CF_HDROP。借用句柄，绝不通知来源执行移动。
   bool CopyDrop(void* drop);
   void Receive(const std::string& stream, const char* data, size_t size);

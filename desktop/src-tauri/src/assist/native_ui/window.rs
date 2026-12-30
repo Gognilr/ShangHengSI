@@ -633,6 +633,10 @@ impl Window {
                 if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
                     return PromptDecision::CancelledExternally;
                 }
+                // CrossDesk 的键鼠标记。即使焦点在投递途中变化，远程事件也不能操作员工授权或状态栏。
+                if matches!(GetMessageExtraInfo().0, 0x4353444B | 0x4353444D) {
+                    continue;
+                }
                 if msg.message == WM_KEYDOWN {
                     match VIRTUAL_KEY(msg.wParam.0 as u16) {
                         VK_ESCAPE => {

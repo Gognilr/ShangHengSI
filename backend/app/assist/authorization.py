@@ -4,9 +4,9 @@ from app.db.models import AssistPresence
 from app.security.errors import AppError
 from app.security.sessions import hash_token
 
-COMPONENT_VERSION = "0.2.0-ra2"
-ENABLED_MODES = frozenset({"view_only"})
-ENABLED_EXTRAS: frozenset[str] = frozenset()
+COMPONENT_VERSION = "0.2.1-ra2"
+ENABLED_MODES = frozenset({"view_only", "control"})
+ENABLED_EXTRAS: frozenset[str] = frozenset({"clipboard", "files", "system_audio", "microphone", "display_settings"})
 
 
 def compatible(device: AssistPresence) -> bool:
@@ -16,6 +16,8 @@ def compatible(device: AssistPresence) -> bool:
 
 
 def common(admin: AssistPresence, target: AssistPresence) -> dict:
+    if not compatible(admin) or not compatible(target):
+        raise AppError(409, "ASSIST_SCOPE_CHANGED", "请更新双方远程协助组件")
     a, t = admin.capabilities, target.capabilities
     return {
         **t,
@@ -41,7 +43,8 @@ def scope_of(payload: dict) -> dict:
     ids, mode, extras = payload["screen_ids"], payload["requested_mode"], payload["extras"]
     displays = [d for d in caps["displays"] if d["screen_id"] in ids]
     if (payload["topology_version"] != caps["topology_version"]
-            or len(ids) != 1 or len(displays) != 1 or mode not in caps["modes"]
+            or not ids or len(ids) != len(displays) or len(set(ids)) != len(ids)
+            or mode not in caps["modes"]
             or len(set(extras)) != len(extras) or not set(extras) <= set(caps["extras"])
             or (mode == "view_only" and set(extras) - {"system_audio"})):
         raise AppError(409, "ASSIST_SCOPE_CHANGED", "屏幕或权限不可用，请刷新后重新申请")

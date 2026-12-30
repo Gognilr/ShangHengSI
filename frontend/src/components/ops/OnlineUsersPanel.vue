@@ -67,12 +67,16 @@ const inviteForm = reactive<{
 })
 const capabilities = computed(() => inviteTarget.value?.capabilities)
 const displays = computed(() => capabilities.value?.displays ?? [])
+const chosenScreens = ref<string[]>([])
 const hasScope = computed(() => capabilities.value?.protocol === 2
   && capabilities.value.modes.includes(inviteForm.requested_mode)
-  && displays.value.some(d => d.screen_id === inviteForm.screen))
+  && (inviteForm.screen === 'all' ? displays.value.length > 1
+    : inviteForm.screen === 'custom' ? chosenScreens.value.length > 0
+      : displays.value.some(d => d.screen_id === inviteForm.screen)))
 
 function chooseTarget(device: AssistDevice) {
   inviteTarget.value = device
+  chosenScreens.value = []
   invalidReason.value = ''
   inviteForm.screen = device.capabilities?.displays.find(d => d.is_primary)?.screen_id ?? ''
   inviteForm.requested_mode = 'view_only'
@@ -239,7 +243,9 @@ async function submitInvite() {
     const refreshed = targets.value.find(d => d.device_session_id === target.device_session_id)
     if (!refreshed) return
     const { requested_mode, reason_category, reason_note, screen, extras } = inviteForm
-    const snapshot = assistInvitation(refreshed, { requested_mode, reason_category, reason_note, screen_ids: [screen], extras })
+    const screen_ids = screen === 'all' ? displays.value.map(d => d.screen_id)
+      : screen === 'custom' ? chosenScreens.value : [screen]
+    const snapshot = assistInvitation(refreshed, { requested_mode, reason_category, reason_note, screen_ids, extras })
     const created = await sendAssistInvitation(snapshot, platform.assist.confirmInvite, stillCurrent)
     drawerOpen.value = false
     showSession(created)
@@ -427,8 +433,16 @@ onBeforeUnmount(() => {
               <span v-if="displays.length === 1">{{ assistDisplayLabel(displays[0]) }}</span>
               <select v-else v-model="inviteForm.screen" aria-label="申请共享屏幕" :disabled="!displays.length">
                 <option v-if="!displays.length" value="">{{ inviteTarget ? '暂无可用屏幕' : '主显示器' }}</option>
+                <option v-if="displays.length > 1" value="all">全部显示器（{{ displays.length }} 台）</option>
+                <option v-if="displays.length > 2" value="custom">选择多个显示器</option>
                 <option v-for="d in displays" :key="d.screen_id" :value="d.screen_id">{{ assistDisplayLabel(d) }}</option>
               </select>
+              <template v-if="inviteForm.screen === 'custom'">
+                <label v-for="d in displays" :key="d.screen_id">
+                  <input v-model="chosenScreens" type="checkbox" :value="d.screen_id" />{{ assistDisplayLabel(d) }}
+                </label>
+              </template>
+              <span v-else-if="inviteForm.screen === 'all'">{{ displays.map(assistDisplayLabel).join('、') }}</span>
             </div>
             <SiNotice v-if="inviteTarget && !hasScope" type="warning" title="无法确认共享范围，请刷新或更新双方协助组件。" />
             <strong>其他权限 <span>按需申请</span></strong>

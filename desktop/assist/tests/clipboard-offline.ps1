@@ -16,7 +16,8 @@ $oldTmp,$oldTemp = $env:TMP,$env:TEMP
 try {
     $env:TMP = $env:TEMP = $dir
     & "$assist\upstream\clipboard-build.ps1" -Desk $desk -Json $json
-    cl.exe /nologo /MT /utf-8 /EHsc /O2 /std:c++17 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE "/I$json" "/I$desk\libs\wire\include" "$PSScriptRoot\clipboard-offline.cpp" /link file_transfer.obj clipboard_bridge.obj clipboard_file_transfer.obj clipboard_file_promise.obj user32.lib gdi32.lib shell32.lib
+    $yuv = Join-Path $Packages (Get-Content "$assist\upstream\windows-includes.txt" | Where-Object { $_ -like '*/libyuv/*' })
+    cl.exe /nologo /MT "/I$yuv" /utf-8 /EHsc /O2 /std:c++17 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE "/I$json" "/I$desk\libs\wire\include" "$PSScriptRoot\clipboard-offline.cpp" /link file_transfer.obj clipboard_bridge.obj clipboard_file_transfer.obj clipboard_file_promise.obj user32.lib gdi32.lib shell32.lib "$yuv\..\lib\yuv.lib"
     if ($Media) {
         & "$dir\clipboard-offline.exe" $dir --media
         return

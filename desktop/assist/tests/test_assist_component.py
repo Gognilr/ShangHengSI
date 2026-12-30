@@ -23,9 +23,10 @@ def test_manifest_pins_upstream_and_blocks_idle_activity(tmp_path: Path):
     manifest = _load_json("manifest.json")
     assert validator.validate_manifest(manifest) == []
     assert manifest["schema_version"] == 2
-    assert not manifest["enforced_capabilities"]["control_supported"]
+    assert manifest["enforced_capabilities"]["control_supported"]
+    assert manifest["enforced_capabilities"]["default_mode"] == "view_only"
     raised = copy.deepcopy(manifest)
-    raised["enforced_capabilities"]["control_supported"] = True
+    raised["enforced_capabilities"]["default_mode"] = "control"
     assert validator.validate_manifest(raised)
     assert "max_session_seconds" not in manifest["timing"]
     legacy = {**manifest, "component_version": "0.1.0-si02b"}
@@ -139,6 +140,8 @@ def test_protocol_secret_boundary_and_start_session_validation():
         "role": "target",
         "granted_mode": "view_only",
         "screen_id": "Display0",
+        "displays": [{"screen_id": "Display0", "width": 1920, "height": 1080,
+                      "scale_percent": 100, "is_primary": True}],
         "protocol": 2,
         "topology_version": "b" * 64,
         "signaling_wss_url": "wss://assist.internal.example/ws/signal",
@@ -153,7 +156,10 @@ def test_protocol_secret_boundary_and_start_session_validation():
     }
     assert validator.validate_start_session_command(valid_cmd, allowed_cidrs) == []
 
-    assert validator.validate_start_session_command({**valid_cmd, "granted_mode": "control"}, allowed_cidrs)
+    control = {**valid_cmd, "granted_mode": "control", "extras": ["files", "clipboard"]}
+    assert validator.validate_start_session_command(control, allowed_cidrs) == []
+    assert validator.validate_start_session_command({**control, "authorization_verified": False}, allowed_cidrs)
+    assert validator.validate_start_session_command({**control, "displays": control["displays"] * 2}, allowed_cidrs)
     assert validator.validate_start_session_command({**valid_cmd, "protocol": 1}, allowed_cidrs)
     assert validator.validate_start_session_command({**valid_cmd, "extras": ["files"]}, allowed_cidrs)
 

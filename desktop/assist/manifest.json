@@ -1,15 +1,15 @@
 {
   "schema_version": 2,
   "component_id": "shangheng-assist-crossdesk",
-  "component_version": "0.2.0-ra2",
+  "component_version": "0.2.1-ra2",
   "architecture": "scheme_c_official_intranet_signaling",
   "build_status": "pending_offline_build",
-  "build_status_reason": "协助组件二期待完成原生界面和双机验证，请更新企业客户端。",
+  "build_status_reason": "协助组件待企业装配和现场验收，请更新企业客户端。",
   "upstream": {
     "crossdesk": {
       "repo": "https://github.com/kunkundi/crossdesk",
       "commit": "545db6a8cc44bacee61cafe74e55b479e78885a1",
-      "role": "受管 Windows 原生远程协助客户端（本版本仅允许单屏查看）"
+      "role": "受管 Windows 原生远程协助客户端（默认仅查看，依照员工确认的屏幕和权限启用）"
     },
     "minirtc": {
       "repo": "https://github.com/kunkundi/minirtc",
@@ -52,8 +52,11 @@
   ],
   "enforced_capabilities": {
     "view_only_supported": true,
-    "control_supported": false,
-    "single_screen_only": true,
+    "control_supported": true,
+    "single_screen_only": false,
+    "require_employee_grant": true,
+    "default_mode": "view_only",
+    "default_extras": [],
     "high_dpi_scale_targets": [1080, 720],
     "preserve_host_resolution": true,
     "downgrade_on_coordinate_mismatch": true,
@@ -70,10 +73,10 @@
     "external_ntp",
     "telemetry",
     "crash_report",
-    "file_transfer",
-    "clipboard_sync",
+    "unapproved_file_transfer",
+    "unapproved_clipboard_sync",
     "remote_shell_or_command",
-    "audio_capture_or_playback",
+    "unapproved_audio_capture_or_playback",
     "screen_recording",
     "upnp",
     "stun",

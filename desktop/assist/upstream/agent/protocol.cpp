@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <set>
 #include <array>
 #include <cctype>
 #include <charconv>
@@ -448,7 +449,7 @@ bool ParseStartSession(const nlohmann::json& j, const std::string& config_path,
       "local_expected_ip",
       "peer_expected_ip",
       "connect_deadline_unix",
-      "protocol", "topology_version", "authorization_verified", "extras",
+      "protocol", "topology_version", "authorization_verified", "extras", "displays",
       "status_bar_visible_confirmed"};
   for (const char* f : kRequired) {
     if (!j.contains(f)) {
@@ -464,7 +465,8 @@ bool ParseStartSession(const nlohmann::json& j, const std::string& config_path,
       !j["peer_expected_ip"].is_string() ||
       !j["connect_deadline_unix"].is_number_integer() ||
       !j["topology_version"].is_string() || j["protocol"] != 2 ||
-      j["authorization_verified"] != true || j["extras"] != nlohmann::json::array() ||
+      j["authorization_verified"] != true || !j["extras"].is_array() || j["extras"].size() > 5 ||
+      !j["displays"].is_array() || j["displays"].empty() || j["displays"].size() > 32 ||
       (j["role"] == "target" && j["status_bar_visible_confirmed"] != true)) {
     err = "start_session has invalid field types";
     return false;
@@ -472,7 +474,6 @@ bool ParseStartSession(const nlohmann::json& j, const std::string& config_path,
 
   out.session_id = Trim(j["session_id"].get<std::string>());
   out.role = Trim(j["role"].get<std::string>());
-  out.extras = j.at("extras").get<std::vector<std::string>>();
   out.granted_mode = Trim(j["granted_mode"].get<std::string>());
   out.screen_id = Trim(j["screen_id"].get<std::string>());
   out.signaling_wss_url = Trim(j["signaling_wss_url"].get<std::string>());
@@ -495,10 +496,35 @@ bool ParseStartSession(const nlohmann::json& j, const std::string& config_path,
     err = "role must be admin or target";
     return false;
   }
-  if (out.granted_mode != "view_only") {
-    err = "当前版本仅开放查看";
-    return false;
+  if (out.granted_mode != "view_only" && out.granted_mode != "control") return false;
+  std::set<std::string> unique;
+  for (const auto& value : j.at("extras")) {
+    if (!value.is_string() || (value != "clipboard" && value != "files" &&
+        value != "system_audio" && value != "microphone" && value != "display_settings") ||
+        (out.granted_mode == "view_only" && value != "system_audio") ||
+        !unique.insert(value.get<std::string>()).second) return false;
+    out.extras.push_back(value.get<std::string>());
   }
+  unique.clear();
+  for (const auto& value : j.at("displays")) {
+    if (!value.is_object() || !value.contains("screen_id") || !value.at("screen_id").is_string() ||
+        !value.contains("is_primary") || !value.at("is_primary").is_boolean()) return false;
+    for (auto field : {"width", "height", "scale_percent"})
+      if (!value.contains(field) || !value.at(field).is_number_unsigned() ||
+          value.at(field) < 2 || value.at(field) > 65535) return false;
+    DisplayMeta d;
+    d.screen_id = value.at("screen_id").get<std::string>();
+    if (d.screen_id.size() < 8 || d.screen_id.size() > 9 || d.screen_id.rfind("Display", 0) != 0 ||
+        d.screen_id.find_first_not_of("0123456789", 7) != std::string::npos ||
+        (d.screen_id.size() == 9 && d.screen_id[7] == '0') || std::stoi(d.screen_id.substr(7)) >= 32 ||
+        !unique.insert(d.screen_id).second) return false;
+    d.width = value.at("width");
+    d.height = value.at("height");
+    d.scale_percent = value.at("scale_percent");
+    d.is_primary = value.at("is_primary");
+    out.displays.push_back(d);
+  }
+  if (out.displays.front().screen_id != out.screen_id) return false;
   if (out.role == "admin" && j.contains("viewer")) {
     const auto& v = j["viewer"];
     if (!v.is_object() || !v.contains("name") || !v.at("name").is_string() ||
@@ -607,7 +633,7 @@ bool ParseSyncLease(const nlohmann::json& j, SyncLeaseCmd& out,
   }
   out.session_id = j["session_id"].get<std::string>();
   out.granted_mode = j["granted_mode"].get<std::string>();
-  if (out.granted_mode != "view_only") return false;
+  if (out.granted_mode != "view_only" && out.granted_mode != "control") return false;
   out.status_bar_visible = j["status_bar_visible_confirmed"].get<bool>();
   if (j.contains("viewer_id") && j["viewer_id"].is_string())
     out.viewer_id = j["viewer_id"].get<std::string>();
@@ -670,7 +696,8 @@ void EmitProbeResult(bool available, const std::string& reason,
                         {"available", available},
                         {"component_version", kComponentVersion},
                         {"protocol", 2}, {"topology_version", TopologyVersion(displays)},
-                        {"modes", {"view_only"}}, {"extras", nlohmann::json::array()},
+                        {"modes", {"view_only", "control"}},
+                        {"extras", {"clipboard", "files", "system_audio", "microphone", "display_settings"}},
                         {"reason", reason.empty() ? nlohmann::json(nullptr)
                                                   : nlohmann::json(reason)},
                         {"displays", arr}};

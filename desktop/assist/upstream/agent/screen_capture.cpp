@@ -7,6 +7,9 @@
 #include <cstring>
 
 #include "display_probe.h"
+#include "capture_dib.h"
+#include "cursor_draw.h"
+#include <libyuv.h>
 
 namespace shangheng::assist {
 namespace {
@@ -26,11 +29,6 @@ LRESULT CALLBACK DisplayMsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-inline uint8_t ClampByte(int v) {
-  if (v < 0) return 0;
-  if (v > 255) return 255;
-  return static_cast<uint8_t>(v);
-}
 
 bool SameGeometry(const DisplayMeta& a, const DisplayMeta& b) {
   return a.left == b.left && a.top == b.top && a.right == b.right &&
@@ -58,43 +56,10 @@ void ComputeScaledEvenSize(uint32_t src_w, uint32_t src_h, uint32_t max_h,
   dst_h = std::max(2u, h);
 }
 
-void ConvertBgraToNv12(const uint8_t* bgra, uint32_t width, uint32_t height,
+bool ConvertBgraToNv12(const uint8_t* bgra, uint32_t width, uint32_t height,
                        uint8_t* nv12_out) {
-  const size_t y_size = static_cast<size_t>(width) * height;
-  uint8_t* y_plane = nv12_out;
-  uint8_t* uv_plane = nv12_out + y_size;
-
-  for (uint32_t y = 0; y < height; ++y) {
-    const uint8_t* row = bgra + static_cast<size_t>(y) * width * 4;
-    uint8_t* y_row = y_plane + static_cast<size_t>(y) * width;
-    for (uint32_t x = 0; x < width; ++x) {
-      const int b = row[x * 4 + 0];
-      const int g = row[x * 4 + 1];
-      const int r = row[x * 4 + 2];
-      y_row[x] = ClampByte(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
-    }
-  }
-
-  for (uint32_t y = 0; y < height; y += 2) {
-    const uint8_t* r0 = bgra + static_cast<size_t>(y) * width * 4;
-    const uint8_t* r1 = bgra + static_cast<size_t>(y + 1) * width * 4;
-    uint8_t* uv_row = uv_plane + static_cast<size_t>(y / 2) * width;
-    for (uint32_t x = 0; x < width; x += 2) {
-      const int b = (r0[x * 4 + 0] + r0[(x + 1) * 4 + 0] + r1[x * 4 + 0] +
-                     r1[(x + 1) * 4 + 0]) >>
-                    2;
-      const int g = (r0[x * 4 + 1] + r0[(x + 1) * 4 + 1] + r1[x * 4 + 1] +
-                     r1[(x + 1) * 4 + 1]) >>
-                    2;
-      const int r = (r0[x * 4 + 2] + r0[(x + 1) * 4 + 2] + r1[x * 4 + 2] +
-                     r1[(x + 1) * 4 + 2]) >>
-                    2;
-      uv_row[x + 0] =
-          ClampByte(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
-      uv_row[x + 1] =
-          ClampByte(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
-    }
-  }
+  return libyuv::ARGBToNV12(bgra, width * 4, nv12_out, width,
+      nv12_out + size_t(width) * height, width, width, height) == 0;
 }
 
 ScreenCapture::~ScreenCapture() { StopAndClear(); }
@@ -129,10 +94,7 @@ bool ScreenCapture::Start(const DisplayMeta& display, const std::string& topolog
 
 void ScreenCapture::ClearBuffers() {
   std::lock_guard<std::mutex> lock(buf_mutex_);
-  if (!bgra_buf_.empty()) {
-    SecureZeroMemory(bgra_buf_.data(), bgra_buf_.size());
-    bgra_buf_.clear();
-  }
+
   if (!nv12_buf_.empty()) {
     SecureZeroMemory(nv12_buf_.data(), nv12_buf_.size());
     nv12_buf_.clear();
@@ -178,41 +140,16 @@ void ScreenCapture::CaptureLoop(DisplayMeta initial_display,
   out_width_.store(dst_w);
   out_height_.store(dst_h);
 
-  const auto interval = std::chrono::milliseconds(1000 / std::max(1u, fps));
+  fps_ = fps;
   auto last_topology_check = std::chrono::steady_clock::now() - std::chrono::milliseconds(300);
   int slow_frames = 0;
 
   HDC screen_dc = GetDC(nullptr);
-  HDC mem_dc = screen_dc ? CreateCompatibleDC(screen_dc) : nullptr;
-  HBITMAP dib = nullptr;
-  void* dib_bits = nullptr;
+  crossdesk::CaptureDib dib;
 
-  auto recreate_dib = [&](uint32_t w, uint32_t h) {
-    if (dib) {
-      DeleteObject(dib);
-      dib = nullptr;
-      dib_bits = nullptr;
-    }
-    if (!mem_dc) return false;
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = static_cast<LONG>(w);
-    bmi.bmiHeader.biHeight = -static_cast<LONG>(h);  // top-down
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-    dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &dib_bits, nullptr, 0);
-    if (!dib || !dib_bits) return false;
-    SelectObject(mem_dc, dib);
-    SetStretchBltMode(mem_dc, HALFTONE);
-    return true;
-  };
-
-  if (screen_dc && mem_dc) {
-    recreate_dib(dst_w, dst_h);
-  }
 
   while (running_.load()) {
+    const auto interval = std::chrono::milliseconds(1000 / std::max(1u, fps_.load()));
     const auto frame_start = std::chrono::steady_clock::now();
 
     // 泵取 WM_DISPLAYCHANGE
@@ -255,7 +192,13 @@ void ScreenCapture::CaptureLoop(DisplayMeta initial_display,
     }
 
     // 3. 单屏 GDI 采集与等比缩放 -> NV12
-    if (screen_dc && mem_dc && dib && dib_bits) {
+    if (!screen_dc || !dib.EnsureSize(dst_w, dst_h, screen_dc)) {
+      if (on_interrupt_) on_interrupt_("screen_changed", "display_changed");
+      break;
+    }
+    {
+      HDC mem_dc = dib.dc();
+      SetStretchBltMode(mem_dc, HALFTONE);
       const BOOL ok = StretchBlt(
           mem_dc, 0, 0, static_cast<int>(dst_w), static_cast<int>(dst_h),
           screen_dc, initial_display.left, initial_display.top, src_w, src_h,
@@ -270,16 +213,23 @@ void ScreenCapture::CaptureLoop(DisplayMeta initial_display,
           break;
         }
       } else {
-        const size_t bgra_size = static_cast<size_t>(dst_w) * dst_h * 4;
-        const size_t nv12_size = static_cast<size_t>(dst_w) * dst_h * 3 / 2;
-        std::lock_guard<std::mutex> lock(buf_mutex_);
-        if (bgra_buf_.size() != bgra_size) bgra_buf_.resize(bgra_size);
-        if (nv12_buf_.size() != nv12_size) nv12_buf_.resize(nv12_size);
-        std::memcpy(bgra_buf_.data(), dib_bits, bgra_size);
-        ConvertBgraToNv12(bgra_buf_.data(), dst_w, dst_h, nv12_buf_.data());
-        if (on_frame_) {
-          on_frame_(nv12_buf_.data(), nv12_size, dst_w, dst_h);
+        if (cursor_) {
+          CURSORINFO cursor{sizeof(CURSORINFO)};
+          POINT origin{};
+          SIZE extent{};
+          if (GetCursorInfo(&cursor) && crossdesk::CursorIntersectsCapture(
+                  cursor, initial_display.left, initial_display.top, src_w, src_h, &origin, &extent))
+            DrawIconEx(mem_dc, MulDiv(origin.x, dst_w, src_w), MulDiv(origin.y, dst_h, src_h),
+                       cursor.hCursor, MulDiv(extent.cx, dst_w, src_w), MulDiv(extent.cy, dst_h, src_h),
+                       0, nullptr, DI_NORMAL);
         }
+        GdiFlush();
+        std::lock_guard<std::mutex> lock(buf_mutex_);
+        nv12_buf_.resize(size_t(dst_w) * dst_h * 3 / 2);
+        const bool ready = ConvertBgraToNv12(dib.bits(), dst_w, dst_h, nv12_buf_.data());
+        SecureZeroMemory(dib.bits(), size_t(dst_w) * dst_h * 4);
+        if (ready && on_frame_ && running_)
+          on_frame_(nv12_buf_.data(), nv12_buf_.size(), dst_w, dst_h);
       }
     }
 
@@ -294,7 +244,6 @@ void ScreenCapture::CaptureLoop(DisplayMeta initial_display,
                               dst_h);
         out_width_.store(dst_w);
         out_height_.store(dst_h);
-        recreate_dib(dst_w, dst_h);
         slow_frames = 0;
       }
     } else {
@@ -306,8 +255,7 @@ void ScreenCapture::CaptureLoop(DisplayMeta initial_display,
     }
   }
 
-  if (dib) DeleteObject(dib);
-  if (mem_dc) DeleteDC(mem_dc);
+  dib.Reset();
   if (screen_dc) ReleaseDC(nullptr, screen_dc);
   if (msg_wnd) DestroyWindow(msg_wnd);
   ClearBuffers();

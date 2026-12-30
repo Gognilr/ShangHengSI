@@ -45,13 +45,18 @@ void ViewerUI::Act(int id, bool focused) {
     ResetMenu();
     return;
   }
-  if (id >= Low && id <= High) {
-    quality = id;
-    Refresh();
-    return;
-  }
-  if (id >= Speed && id <= Detail) {
-    preference = id;
+  if (id >= Rate15 && id <= Hidden) {
+    if (id <= Rate30) rate = id;
+    else if (id <= High) quality = id;
+    else if (id <= Detail) preference = id;
+    else {
+      cursor = id;
+      SendMessageW(hwnd, WM_SETCURSOR, (WPARAM)hwnd, HTCLIENT);
+    }
+    if (focused && source.on_input_ && start)
+      Emit({{"kind", "video"}, {"quality", quality - Low}, {"cursor", cursor == Remote},
+            {"fps", rate == Rate15 ? 15 : rate == Rate24 ? 24 : 30},
+            {"preference", preference == Speed ? 0 : preference == Detail ? 1 : 2}});
     Refresh();
     return;
   }
@@ -143,11 +148,6 @@ void ViewerUI::Act(int id, bool focused) {
         ResetMenu();
       }
       return;
-    case Local:
-    case Hidden:
-      cursor = id;
-      SendMessageW(hwnd, WM_SETCURSOR, (WPARAM)hwnd, HTCLIENT);
-      break;
     case InvertWheel:
       if (Control()) invert = !invert;
       break;
@@ -266,19 +266,24 @@ void ViewerUI::Key(UINT key, bool down, bool extended, UINT mods, bool repeat) {
     if (bindings[i] == Chord{key, mods}) {
       if (!repeat) {
         ReleaseInputs();
-        Act(i == 0 ? Fullscreen : i == 1 ? Minimize : cursor == Local ? Hidden : Local);
+        Act(i == 0 ? Fullscreen : i == 1 ? Minimize : cursor == Local ? Remote : cursor == Remote ? Hidden : Local);
       }
       return;
     }
   }
   // 文件请求由原版流按清单代次排队。同一次按键不再额外转发 V。
   if (PasteKey(key, mods, repeat, Focused())) return;
+  if (key == 'V' && mods == MOD_CONTROL && source.request_paste_ && CanSend(Focused())) {
+    Notice(L"未获准粘贴该内容或剪贴板已变化");
+    return;
+  }
   if (!CanSend(Focused()) || (mods & MOD_ALT && (key == VK_F4 || key == VK_TAB)) ||
       (key == VK_DELETE && (mods & MOD_CONTROL) && (mods & MOD_ALT)) ||
       (!system_keys && (key == VK_LWIN || key == VK_RWIN || key == VK_MENU)))
     return;
   held[key] = extended;
-  Emit({{"kind", "key_down"}, {"vk", key}, {"extended", extended}});
+  Emit({{"kind", "key_down"}, {"vk", key}, {"extended", extended},
+        {"copy", key == 'C' && mods == MOD_CONTROL && !repeat}});
 }
 
 void ViewerUI::Mouse(UINT msg, WPARAM w, int x, int y, bool focused) {
@@ -356,6 +361,16 @@ void ViewerUI::Mouse(UINT msg, WPARAM w, int x, int y, bool focused) {
   }
   double nx = 0, ny = 0;
   if (!view.Map(x, y, nx, ny)) {
+    if (source.drop_out_ && buttons.count("left") && GetCapture() == hwnd) {
+      if (msg == WM_MOUSEMOVE) return;
+      if (msg == WM_LBUTTONUP && (x < 0 || x >= cw || y < 0 || y >= ch)) {
+        POINT drop{x, y};
+        if (ClientToScreen(hwnd, &drop)) {
+          source.drop_out_(drop.x, drop.y);
+          Emit({{"kind", "drag_out"}});
+        }
+      }
+    }
     if (!buttons.empty()) ReleaseInputs();
     return;
   }

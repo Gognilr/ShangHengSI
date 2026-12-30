@@ -36,10 +36,10 @@ REQUIRED_DISABLED_FEATURES = {
     "external_ntp",
     "telemetry",
     "crash_report",
-    "file_transfer",
-    "clipboard_sync",
+    "unapproved_file_transfer",
+    "unapproved_clipboard_sync",
     "remote_shell_or_command",
-    "audio_capture_or_playback",
+    "unapproved_audio_capture_or_playback",
     "screen_recording",
     "upnp",
     "stun",
@@ -116,12 +116,14 @@ def is_private_or_intranet_cidr(cidr_str: str) -> bool:
 def validate_manifest(manifest: dict[str, Any]) -> list[str]:
     errors: list[str] = []
 
-    if manifest.get("schema_version") != 2 or manifest.get("component_version") != "0.2.0-ra2":
+    if manifest.get("schema_version") != 2 or manifest.get("component_version") != "0.2.1-ra2":
         errors.append("请更新远程协助组件和协议")
     caps = manifest.get("enforced_capabilities")
     if (not isinstance(caps, dict) or caps.get("view_only_supported") is not True
-            or caps.get("single_screen_only") is not True or caps.get("control_supported") is not False):
-        errors.append("当前版本仅支持获准的单屏查看")
+            or caps.get("single_screen_only") is not False or caps.get("control_supported") is not True
+            or caps.get("require_employee_grant") is not True or caps.get("default_mode") != "view_only"
+            or caps.get("default_extras") != []):
+        errors.append("必须默认仅查看、无附加权限，操作或扩展范围需员工同意")
     if manifest.get("timing") != {
         "invite_ttl_seconds": 60, "connect_window_seconds": 20,
         "heartbeat_interval_seconds": 5, "heartbeat_loss_timeout_seconds": 15,
@@ -230,7 +232,7 @@ def validate_runtime_config(config: dict[str, Any]) -> list[str]:
         errors.append("缺少 capture_and_input 配置段")
     else:
         for flag in (
-            "single_screen_only",
+            "require_employee_grant",
             "preserve_host_resolution",
             "downgrade_to_view_only_on_coord_mismatch",
             "stop_on_uac_secure_desktop",
@@ -242,6 +244,8 @@ def validate_runtime_config(config: dict[str, Any]) -> list[str]:
         ):
             if capture.get(flag) is not True:
                 errors.append(f"capture_and_input.{flag} 必须为 true")
+        if capture.get("single_screen_only") is not False:
+            errors.append("二期按授权屏清单采集")
         if capture.get("max_stream_height") not in (720, 1080):
             errors.append("capture_and_input.max_stream_height 必须为 1080 或 720")
 
@@ -344,7 +348,7 @@ def validate_start_session_command(cmd: dict[str, Any], allowed_cidrs: list[str]
         "local_expected_ip",
         "peer_expected_ip",
         "connect_deadline_unix",
-        "protocol", "topology_version", "status_bar_visible_confirmed", "authorization_verified", "extras",
+        "protocol", "topology_version", "status_bar_visible_confirmed", "authorization_verified", "extras", "displays",
     )
     for field in required_fields:
         if field not in cmd or cmd[field] in (None, ""):
@@ -352,8 +356,22 @@ def validate_start_session_command(cmd: dict[str, Any], allowed_cidrs: list[str]
 
     if cmd.get("role") not in ("admin", "target"):
         errors.append("role 只能为 admin 或 target")
-    if cmd.get("granted_mode") != "view_only":
-        errors.append("当前版本仅开放 view_only")
+    mode, extras = cmd.get("granted_mode"), cmd.get("extras")
+    allowed = ["clipboard", "files", "system_audio", "microphone", "display_settings"]
+    if (mode not in ("view_only", "control") or not isinstance(extras, list)
+            or any(e not in allowed or (mode == "view_only" and e != "system_audio") for e in extras)
+            or len(extras) != len(set(extras))):
+        errors.append("协助模式或附加授权不匹配")
+    screens = cmd.get("displays")
+    if (not isinstance(screens, list) or not 1 <= len(screens) <= 32
+            or any(not isinstance(d, dict) or not isinstance(d.get("screen_id"), str)
+                   or not re.fullmatch(r"Display(?:[0-9]|[12][0-9]|3[01])", d["screen_id"])
+                   or type(d.get("is_primary")) is not bool
+                   or any(type(d.get(k)) is not int or not 2 <= d[k] <= 65535
+                          for k in ("width", "height", "scale_percent")) for d in screens)
+            or screens[0]["screen_id"] != cmd.get("screen_id")
+            or len(screens) != len({d["screen_id"] for d in screens})):
+        errors.append("必须使用获准且无重复的屏幕快照")
 
     # 校验对端与本端预期 IP 必须落在已批准内网网段内
     networks = []
@@ -376,7 +394,7 @@ def validate_start_session_command(cmd: dict[str, Any], allowed_cidrs: list[str]
     if cmd.get("role") == "target" and cmd.get("status_bar_visible_confirmed") is not True:
         errors.append("员工端启动采集前必须先确认状态条已显示（status_bar_visible_confirmed=true）")
 
-    if cmd.get("protocol") != 2 or cmd.get("authorization_verified") is not True or cmd.get("extras") != []:
+    if cmd.get("protocol") != 2 or cmd.get("authorization_verified") is not True:
         errors.append("协助协议或授权不匹配")
     if not re.fullmatch(r"Display[0-9]{1,3}", str(cmd.get("screen_id"))):
         errors.append("必须使用探针的显示器标识")
