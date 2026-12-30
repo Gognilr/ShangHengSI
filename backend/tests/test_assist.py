@@ -543,6 +543,55 @@ def test_full_lifecycle_downgrade_idempotent_end_and_audit(make_user, login, db_
     assert r_sys_audit.json()["total"] == 1
 
 
+@pytest.mark.parametrize("first,seconds", [("end", 15), ("heartbeat", 15), ("end", 14)])
+def test_active_lease_end_order(make_user, login, db_sessionmaker, clock, first, seconds):
+    """员工最后一次续期后，结束请求和管理员心跳先后到达。未到期的真实连接失败保持原义。"""
+    make_user("a", role="sys_admin")
+    make_user("e", role="user")
+    adm, csrf = login("a")
+    emp, emp_csrf = login("e")
+    at, _ = _bind_desktop(adm, csrf, device_name="管理机", ip="10.20.3.1")
+    et, eid = _bind_desktop(emp, emp_csrf, device_name="员工机", ip="10.20.3.2")
+    assert _report_presence(adm, at, instance_id="a-1", ip="10.20.3.1").status_code == 200
+    assert _report_presence(emp, et, instance_id="e-1", ip="10.20.3.2").status_code == 200
+    sid = _invite_with_native_confirm(
+        adm, csrf, at, admin_instance_id="a-1", admin_ip="10.20.3.1", target_device_id=eid,
+    ).json()["id"]
+    path = f"/api/v1/assist/sessions/{sid}"
+    headers = {"Authorization": f"Bearer {et}", "X-Forwarded-For": "10.20.3.2"}
+    assert emp.post(f"{path}/decision", headers=headers,
+                    json={"instance_id": "e-1", "decision": "accept"}).status_code == 200
+    beat = _pair(adm, at, emp, et, sid, "10.20.3")
+    clock.advance(seconds=10)
+    assert beat(True, state="connected")["status"] == "active"
+
+    def end(reason):
+        return emp.post(f"{path}/end", headers=headers, json={"instance_id": "e-1", "reason": reason})
+
+    # 仍不允许客户端指定超时。原版宿主将本机租约失效上报为 connect_failed。
+    assert end("heartbeat_timeout").status_code == 422
+    clock.advance(seconds=seconds - 10)
+    if first == "end":
+        ended = end("connect_failed").json()
+    hb = beat(True, state="connected")
+    if first == "heartbeat":
+        ended = end("connect_failed").json()
+
+    expected = "heartbeat_timeout" if seconds == 15 else "connect_failed"
+    assert ended["end_reason"] == expected
+    assert ended["already_ended"] is (first == "heartbeat")
+    assert (ended["ended_by"] is None) is (seconds == 15)
+    assert hb["should_stop"] and hb["end_reason"] == expected
+    assert adm.get(path).json()["end_reason"] == expected
+    assert beat(False, state="connected")["end_reason"] == expected
+    with db_sessionmaker() as db:
+        details = db.scalars(select(AuditLog.detail).where(
+            AuditLog.target_type == "assist_session", AuditLog.target_id == sid,
+            AuditLog.action == "assist_end",
+        ))
+        assert [d["end_reason"] for d in details] == [expected]
+
+
 def test_controlled_clock_timeouts_and_invalidation(make_user, login, db_sessionmaker, clock):
     """可控时钟覆盖：邀请 60s 过期、建连 20s 超时、续期失联 15s、持续活动超过 30 分钟及空闲、IP 变更与权限撤销。"""
     u_adm = make_user("u_admin", role="sys_admin")

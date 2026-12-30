@@ -1053,6 +1053,15 @@ def end_assist_session(
     if (is_admin and body.reason in ("target_rejected", "target_ended")
             or is_target and body.reason in ("admin_cancelled", "admin_ended")):
         raise AppError(422, "ASSIST_END_REASON", "结束原因与当前身份不符")
+
+    # 已接通时，结束请求与续期在同一行锁内按相同的服务端事实结算。
+    # 即使旧宿主把失联报成连接失败，也不能覆盖已到期的租约。
+    if sess.status == "active":
+        notify_ids = _check_and_settle_session(db, sess, now)
+        if sess.status == "ended":
+            db.commit()
+            return _session_to_out(db, sess), notify_ids
+
     if body.reason is not None:
         reason = body.reason
     elif sess.status == "pending":
