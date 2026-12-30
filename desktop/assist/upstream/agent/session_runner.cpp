@@ -15,6 +15,7 @@
 
 #include "display_probe.h"
 #include "input_injector.h"
+#include "media_session.h"
 #include "minirtc.h"
 #include "pairing.h"
 #include "screen_capture.h"
@@ -122,6 +123,8 @@ class SessionController {
     bool expected = false;
     if (stop_requested_.compare_exchange_strong(expected, true)) {
       if (started_ && clipboard_) clipboard_->LoseFocus();
+      if (started_ && media_ && !media_->Stop())
+        EmitError(session_id_, "MEDIA_STOP_FAILED", "无法确认音频停止或显示恢复，已结束协助", true);
       {
         std::lock_guard<std::mutex> lock(state_mutex_);
         stop_reason_ = reason;
@@ -198,16 +201,22 @@ class SessionController {
     if (type == "revoke_extra") {
       const auto extra = j.value("extra", "");
       if (j.value("session_id", "") != session_id_ ||
-          (extra != "clipboard" && extra != "files")) {
+          (extra != "clipboard" && extra != "files" && !IsMediaExtra(extra))) {
         RequestStop("connect_failed", kExitUnauthorizedOrExpired);
         return;
       }
-      const bool granted = clipboard_ &&
-          std::find(extras_.begin(), extras_.end(), extra) != extras_.end();
-      if (granted) clipboard_->Revoke(extra);
+      bool enforced = false;
+      if (std::find(extras_.begin(), extras_.end(), extra) != extras_.end()) {
+        if (clipboard_ && (extra == "clipboard" || extra == "files")) {
+          clipboard_->Revoke(extra);
+          enforced = true;
+        } else if (media_ && IsMediaExtra(extra)) {
+          enforced = media_->Revoke(extra);
+        }
+      }
       EmitJsonLine({{"type", "extra_revoked"}, {"session_id", session_id_},
-                    {"extra", extra}, {"enforced_locally", granted}});
-      if (!granted) RequestStop("connect_failed", kExitUnauthorizedOrExpired);
+                    {"extra", extra}, {"enforced_locally", enforced}});
+      if (!enforced) RequestStop("connect_failed", kExitUnauthorizedOrExpired);
       return;
     }
 
@@ -221,6 +230,7 @@ class SessionController {
       // 先在本地原子截断键鼠控制，再向桌面壳回报 mode_changed
       input_.DowngradeToViewOnly();
       if (clipboard_) clipboard_->Stop();
+      if (!RevokeControlledMedia()) return;
       viewer_.SetControlAllowed(false);
       {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -255,6 +265,7 @@ class SessionController {
         if (current_mode != "view_only") {
           input_.DowngradeToViewOnly();
           if (clipboard_) clipboard_->Stop();
+          if (!RevokeControlledMedia()) return;
           viewer_.SetControlAllowed(false);
           {
             std::lock_guard<std::mutex> lock(state_mutex_);
@@ -277,6 +288,16 @@ class SessionController {
     }
   }
 
+  static bool IsMediaExtra(const std::string& extra) {
+    return extra == "system_audio" || extra == "microphone" || extra == "display_settings";
+  }
+
+  bool RevokeControlledMedia() {
+    if (!media_ || media_->Downgrade()) return true;
+    RequestStop("connect_failed", kExitUnauthorizedOrExpired);
+    return false;
+  }
+
   void StartSession(StartSessionCmd cmd) {
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
@@ -292,6 +313,22 @@ class SessionController {
     }
     // 只取已核准启动快照。当前协议拒绝 control 和附加项，查看时不创建对象或注册流。
     extras_ = cmd.extras;
+    if (std::any_of(extras_.begin(), extras_.end(), IsMediaExtra)) {
+      MediaPorts ports;
+      ports.authorized = [this] {
+        return connected_ && !stop_requested_ &&
+               Tick() - last_lease_ms_ < kLeaseTimeoutSeconds * 1000;
+      };
+      if (role_ == "target") {
+        ports.status = [this](const std::string& item, bool active) {
+          EmitJsonLine({{"type", "media_state"}, {"session_id", session_id_},
+                        {"extra", item}, {"active", active}});
+        };
+      }
+      // 实际入口不提供媒体设备、模式表或已协商能力。不能从申请或菜单推断双方支持。
+      media_ = std::make_unique<MediaSession>(session_id_, cmd.granted_mode == "control", extras_,
+          std::vector<MediaScreen>{}, MediaCapabilities{}, MediaCapabilities{}, std::move(ports));
+    }
     auto has = [&](const char* item) {
       return std::find(extras_.begin(), extras_.end(), item) != extras_.end();
     };
@@ -460,7 +497,7 @@ class SessionController {
                       int(cmd.display_width), int(cmd.display_height)};
       viewer_.Start(std::move(info), granted_mode_ == "control",
           [this](const nlohmann::json& evt) { SendControlEvent(evt); },
-          [this]() { RequestStop("admin_ended", kExitOk); });
+          [this]() { RequestStop("admin_ended", kExitOk); }, media_.get());
     }
   }
 
@@ -661,6 +698,7 @@ class SessionController {
 
   bool ShutdownResources() {
     if (resources_cleaned_.exchange(true)) return invite_revoked_.load();
+    if (media_) media_->Stop();
     if (clipboard_) clipboard_->Stop();
     capture_.StopAndClear();
     input_.StopAll();
@@ -783,6 +821,7 @@ class SessionController {
     self->input_.HandleRemoteInputJson(j, coord_mismatch);
     if (coord_mismatch) {
       if (self->clipboard_) self->clipboard_->Stop();
+      if (!self->RevokeControlledMedia()) return;
       {
         std::lock_guard<std::mutex> lock(self->state_mutex_);
         self->granted_mode_ = "view_only";
@@ -839,6 +878,7 @@ class SessionController {
   InputInjector input_;
   std::vector<std::string> extras_;
   std::unique_ptr<ClipboardBridge> clipboard_;
+  std::unique_ptr<MediaSession> media_;
   ViewerWindow viewer_;
 };
 

@@ -1,8 +1,11 @@
 // 两个内存剪贴板和原版包队列。无系统剪贴板、桌面采集、网络或系统输入。
 #include "../upstream/agent/clipboard_bridge.h"
+#include "../upstream/agent/media_session.h"
 #include "../upstream/agent/viewer_window.cpp"
 #include <stream_names.h>
 #include <shlobj.h>
+#include <imm.h>
+#pragma comment(lib, "imm32.lib")
 #include <deque>
 #include <future>
 #include <iostream>
@@ -59,6 +62,8 @@ std::string Read(const fs::path& path) {
 }
 
 struct PasteTest {
+#include "media-offline.inl"
+
   static int Multi(const fs::path& dir) {
     const auto old = GetThreadDesktop(GetCurrentThreadId());
     auto desk = CreateDesktopW((L"SI-Multi-" + std::to_wstring(GetCurrentProcessId())).c_str(),
@@ -416,6 +421,8 @@ struct PasteTest {
 }  // namespace shangheng::assist
 
 int wmain(int argc, wchar_t** argv) {
+  if (argc == 3 && std::wstring(argv[2]) == L"--media")
+    return shangheng::assist::PasteTest::Media(argv[1]);
   if (argc == 3 && std::wstring(argv[2]) == L"--multi")
     return shangheng::assist::PasteTest::Multi(argv[1]);
   if (argc != 2) return 2;

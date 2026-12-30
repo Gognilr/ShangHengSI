@@ -116,8 +116,16 @@ enum Action {
   Split,
   Merge,
   SwitchHere,
+  AudioMenu,
+  SystemSound,
+  AdminMic,
+  DisplayMenu,
+  ResolutionList,
+  ScaleList,
+  RestoreDisplay,
   Disabled,
-  PickScreen
+  PickScreen,
+  ModeChoice = PickScreen + 32
 };
 struct Hit {
   Box box;
@@ -183,6 +191,13 @@ struct ViewerUI {
   ViewerUI& Root() { return main ? *main : *this; }
   bool SplitOpen() const { return detached && detached->hwnd; }
   const ViewerDisplay& Display() const { return source.info_.displays.at(index); }
+  MediaOptions Options() const {
+    auto options = source.media_ ? source.media_->State(Display().screen) : MediaOptions{};
+    if (!Control() || Paused()) {
+      options.mic_reason = options.display_reason = Control() ? L"操作已暂停" : L"未授权";
+    }
+    return options;
+  }
   bool Multi() const { return source.info_.displays.size() > 1; }
   void SelectScreen(size_t next);
   void StepScreen(bool backwards);
@@ -205,6 +220,8 @@ struct ViewerUI {
   double pan_x = .5, pan_y = .5, grip_position = .5;
   Viewport view;
   bool mapped = false;
+  uint64_t mapped_revision = 0;
+  int choices = None;
   int menu = None, parent = None, anchor = 0, scroll = 0, max_scroll = 0;
   int hover = None, pressed = None, grab = 0, zoom = 0, quality = High, preference = Balance;
   int cursor = Local, edit = -1;
@@ -228,7 +245,8 @@ struct ViewerUI {
   }
   bool CanSend(bool focused) const {
     return Control() && source.on_input_ && focused && mapped && !Paused() && !menu && !dragging &&
-           !pressed;
+           !pressed && (!source.media_ ||
+             (source.media_->Check() && source.media_->State(Display().screen).revision == mapped_revision));
   }
   void Notice(std::wstring message) {
     notice = std::move(message);
@@ -258,6 +276,7 @@ struct ViewerUI {
   }
   void ResetMenu(int next = None) {
     ReleaseInputs();
+    choices = None;
     edit = -1;
     scroll = 0;
     menu = next;
@@ -266,7 +285,7 @@ struct ViewerUI {
     if (peek && !next && !bar.Has(mouse_x, mouse_y)) leave = GetTickCount64();
     Refresh();
   }
-  void Act(int id);
+  void Act(int id, bool focused = false);
   void Mouse(UINT msg, WPARAM w, int x, int y, bool focused);
   void Key(UINT key, bool down, bool extended, UINT mods, bool repeat = false);
   bool PasteKey(UINT key, UINT mods, bool repeat, bool focused) const {
@@ -368,6 +387,10 @@ void ViewerUI::ToggleFullscreen() {
 }
 
 void ViewerUI::Tick(uint64_t now) {
+  if (!main && source.media_ && !source.media_->Check()) {
+    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+    return;
+  }
   if (IsIconic(hwnd)) return;
   if (source.paste_progress_ && Control()) {
     bool active = source.paste_progress_().active;
@@ -458,6 +481,7 @@ LRESULT ViewerUI::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       ReleaseInputs();
       mapped = false;
       if (wp == SIZE_MINIMIZED) {
+        if (source.media_) source.media_->Silence();
         if (source.invalidate_paste_) source.invalidate_paste_();
         ResetMenu();
         peek = false;
@@ -565,6 +589,7 @@ LRESULT ViewerUI::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       break;
     case WM_KILLFOCUS:
     case WM_CANCELMODE:
+      if (source.media_) source.media_->Silence();
       if (source.invalidate_paste_) source.invalidate_paste_();
       ResetMenu();
       peek = false;
@@ -596,6 +621,7 @@ LRESULT ViewerUI::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       KillTimer(hwnd, 1);
       ReleaseInputs();
       if (main) return 0;
+      if (source.media_) source.media_->Stop();
       if (SplitOpen()) DestroyWindow(detached->hwnd);
       if (source.invalidate_paste_) source.invalidate_paste_();
       source.hwnd_ = nullptr;
@@ -611,8 +637,9 @@ ViewerWindow::~ViewerWindow() {
 }
 
 void ViewerWindow::Start(ViewerInfo info, bool allow_control, InputCallback input,
-                         CloseCallback close) {
+                         CloseCallback close, MediaControls* media) {
   ClearAndClose();
+  media_ = media;
   info_ = std::move(info);
   allow_control_ = allow_control;
   on_input_ = std::move(input);
@@ -645,7 +672,7 @@ void ViewerWindow::Start(ViewerInfo info, bool allow_control, InputCallback inpu
 
 void ViewerWindow::SetControlAllowed(bool allowed) {
   // 本会话只接受降权，不从员工收回恢复控制。
-  if (!allowed) allow_control_ = false;
+  if (!allowed && allow_control_.exchange(false) && media_) media_->Downgrade();
   if (auto win = static_cast<HWND>(hwnd_.load())) PostMessageW(win, kWmUpdateTitle, 0, 0);
 }
 
@@ -687,8 +714,10 @@ bool ViewerWindow::PushScreenFrame(int screen, const uint8_t* data, size_t size,
 void ViewerWindow::ClearAndClose() {
   running_ = false;
   allow_control_ = false;
+  if (media_) media_->Stop();
   if (auto win = static_cast<HWND>(hwnd_.load())) PostMessageW(win, kWmCloseViewer, 0, 0);
   if (ui_thread_.joinable()) ui_thread_.join();
+  media_ = nullptr;
   std::lock_guard<std::mutex> lock(frame_mutex_);
   for (auto& [_, stream] : streams_)
     if (!stream.pixels.empty()) SecureZeroMemory(stream.pixels.data(), stream.pixels.size());

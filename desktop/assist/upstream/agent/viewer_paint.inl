@@ -75,6 +75,11 @@ void ViewerUI::Paint(HDC target, bool screen) {
   if (full && cw > D(785)) bar = {(cw - D(785)) / 2, 0, D(785), bar_height};
   int offset = folded || full ? 0 : bar.h;
   Box clip{0, offset, cw, ch - offset};
+  auto media = Options();
+  if (mapped && mapped_revision != media.revision) {
+    ReleaseInputs();
+    mapped = false;
+  }
   int width = Display().width, height = Display().height;
   uint64_t count = 0;
   bool drew = false;
@@ -84,6 +89,15 @@ void ViewerUI::Paint(HDC target, bool screen) {
     stats = source.stats_;
     if (now - stats.sampled > 3500) stats = {};
     auto& frame = source.streams_[Display().screen];
+    // 计划内的分辨率和 DPI 变更均使旧帧失效，不能只凭宽高比继续操作。
+    if (frame.revision != media.revision) {
+      if (!frame.pixels.empty()) SecureZeroMemory(frame.pixels.data(), frame.pixels.size());
+      frame.pixels.clear();
+      frame.width = frame.height = 0;
+      frame.revision = media.revision;
+      source.info_.displays[index].width = width = media.width;
+      source.info_.displays[index].height = height = media.height;
+    }
     frame_w = frame.width;
     frame_h = frame.height;
     count = frame.count;
@@ -211,6 +225,7 @@ void ViewerUI::Paint(HDC target, bool screen) {
   DeleteObject(bmp);
   DeleteDC(dc);
   if (screen) {
+    mapped_revision = media.revision;
     mapped =
         shown && drew && reliable && source.running_ && IsWindowVisible(hwnd) && !IsIconic(hwnd);
     if (shown && drew && source.running_ && IsWindowVisible(hwnd) && !IsIconic(hwnd) && !start) {
@@ -348,19 +363,27 @@ void ViewerUI::Chrome(HDC dc) {
 }
 void ViewerUI::Menu(HDC dc) {
   Painter p(*this, dc);
+  const auto media = Options();
+  bool audio_disabled = !media.sound_reason.empty() && media.sound_reason == media.mic_reason;
+  int choice_count = choices == ResolutionList ? int(media.modes.size()) :
+                     choices == ScaleList ? int(media.scales.size()) : 0;
   auto origin = Bounds(anchor);
   int w = std::min(cw - D(12), D(menu == Scale || menu == More ? 228 : 318));
   int height = D(menu == Screens   ? 112 + 50 * int(source.info_.displays.size())
                  : menu == Scale     ? 273
                  : menu == More    ? (Multi() ? 308 : 273)
                  : menu == Picture ? 351
+                 : menu == AudioMenu ? 149
+                 : menu == DisplayMenu ? 278 + choice_count * 30
                  : menu == Stats   ? 333
                  : menu == Input   ? 295
                  : menu == Keys    ? 246
                                    : 230);
-  int top = bar.bottom() - D(3);
+  const bool media_menu = menu == DisplayMenu || menu == AudioMenu;
+  int top = bar.bottom() - D(media_menu ? 4 : 3);
   if (ch - top < height) top = std::max(D(3), ch - height - D(3));
-  panel = {std::clamp(origin.x + (origin.w - w) / 2, D(6), cw - w - D(6)), top, w,
+  int left = media_menu && bar.w >= D(586) ? bar.right() - D(151) - w : origin.x + (origin.w - w) / 2;
+  panel = {std::clamp(left, D(6), cw - w - D(6)), top, w,
            std::min(height, ch - top - D(3))};
   max_scroll = height - panel.h;
   scroll = std::clamp(scroll, 0, max_scroll);
@@ -376,7 +399,8 @@ void ViewerUI::Menu(HDC dc) {
   auto line = [&](int dy) { p.Fill({x, y + D(dy), inner, 1}, Line); };
   auto row = [&](int dy, int id, wchar_t glyph, std::wstring label, std::wstring value = L"",
                  bool arrow = false, bool selected = false, bool enabled = true) {
-    auto b = Box{x - D(8), y + D(dy), inner + D(16), D(35)};
+    auto b = menu == DisplayMenu ? Box{x, y + D(dy), inner, D(35)}
+                                 : Box{x - D(8), y + D(dy), inner + D(16), D(35)};
     int action = enabled ? id : Disabled;
     if (selected || p.Hover(action)) p.Fill(b, Pale, 7);
     Color c = !enabled ? Dim : selected ? Brand : Ink;
@@ -405,13 +429,15 @@ void ViewerUI::Menu(HDC dc) {
       ++i;
     }
   };
-  auto check = [&](int dy, int id, const wchar_t* text, bool on, bool enabled = true) {
+  auto check = [&](int dy, int id, const wchar_t* text, bool on, bool enabled = true,
+                   const std::wstring& reason = L"") {
     Box b{x, y + D(dy), inner, D(35)};
     p.Text(b, text, 13, enabled ? Ink : Dim);
     Box tick{b.right() - D(16), b.y + D(10), D(16), D(16)};
     p.Fill(tick, on ? Brand : White, 2, on ? Brand : enabled ? Muted : Line);
     if (on) p.Icon(tick, 0xe73e, White, 12);
-    p.HitArea(b, enabled ? id : Disabled, enabled ? L"" : L"仅查看，不能发送键鼠操作");
+    if (!reason.empty()) p.Text({x, b.y, inner - D(24), b.h}, reason, 12, Muted, DT_RIGHT);
+    p.HitArea(b, enabled ? id : Disabled, enabled ? L"" : !reason.empty() ? reason : L"仅查看，不能发送键鼠操作");
   };
   auto latency = Decimal(stats.rtt, 0, L" ms");
   if (menu == Screens) {
@@ -461,7 +487,8 @@ void ViewerUI::Menu(HDC dc) {
     }
     row(7, Input, 0xe962, L"键盘和鼠标", L"", true);
     row(42, Keys, 0xe765, L"本机快捷键", L"", true);
-    row(77, Disabled, 0xe767, L"声音和麦克风", L"未授权", false, false, false);
+    row(77, AudioMenu, 0xe767, L"声音和麦克风", audio_disabled ? media.sound_reason : L"",
+        !audio_disabled, false, !audio_disabled);
     row(112, Stats, 0xe839, L"连接信息", latency, true);
     line(153);
     row(160, Pause, 0xe7b3, pause ? L"恢复操作" : L"暂停操作，仅查看", L"", false, false,
@@ -481,6 +508,8 @@ void ViewerUI::Menu(HDC dc) {
            menu == Picture  ? L"画面设置"
            : menu == Input  ? L"键盘和鼠标"
            : menu == Keys   ? L"本机快捷键"
+           : menu == AudioMenu ? L"声音和麦克风"
+           : menu == DisplayMenu ? L"远端显示"
            : menu == Combos ? L"发送组合键"
                             : L"连接信息",
            14, Ink, DT_LEFT, true);
@@ -489,8 +518,61 @@ void ViewerUI::Menu(HDC dc) {
       group(122, L"目标帧率", Disabled, Disabled, {L"30 帧"});
       group(192, L"画面偏好", Speed, preference, {L"帧率优先", L"平衡", L"画质优先"});
       line(260);
-      row(267, Disabled, 0xe7f4, L"远端显示", L"未授权", false, false, false);
+      row(267, DisplayMenu, 0xe7f4, L"远端显示", media.display_reason,
+          media.display_reason.empty(), false, media.display_reason.empty());
       row(302, Stats, 0xe839, L"连接信息", latency, true);
+    } else if (menu == AudioMenu) {
+      check(51, SystemSound, L"收听对方的系统声音", media.sound, media.sound_reason.empty(), media.sound_reason);
+      line(93);
+      check(100, AdminMic, L"将我的麦克风传到对方电脑", media.microphone, media.mic_reason.empty(), media.mic_reason);
+    } else if (menu == DisplayMenu) {
+      p.Text(box(0, 46, 95, 28), L"屏幕 " + std::to_wstring(Display().screen), 13, Muted);
+      p.Text({x, y + D(46), inner, D(28)}, Dimensions(Display().width, Display().height),
+             13, Ink, DT_RIGHT, true);
+      line(77);
+      int pos = 86;
+      auto select = [&](int id, const wchar_t* label, const std::wstring& value, auto option) {
+        p.Text(box(0, pos, 105, 29), label, 13, Ink);
+        Box field{x + inner - D(155), y + D(pos), D(155), D(29)};
+        p.Fill(field, Surface, 6, Line);
+        p.Text({field.x + D(12), field.y, field.w - D(35), field.h}, value, 12, Ink);
+        p.Icon({field.right() - D(19), field.y, D(18), field.h}, 0xe70d, Ink, 10);
+        p.HitArea(field, id);
+        pos += 36;
+        if (choices != id) return;
+        for (int i = 0; i < choice_count; ++i) {
+          auto text = option(i);
+          Box b{field.x, y + D(pos - 5), field.w, D(30)};
+          bool selected = text == value;
+          if (selected || p.Hover(ModeChoice + i)) p.Fill(b, Pale, 5);
+          p.Text({b.x + D(12), b.y, b.w - D(12), b.h}, text, 12, selected ? Brand : Ink);
+          // 只有面板内可见的下拉项允许命中，滚动时不让裁掉的项目盖住标题栏。
+          int first = std::max(b.y, panel.y), last = std::min(b.bottom(), panel.bottom());
+          if (last > first) p.HitArea({b.x, first, b.w, last - first}, ModeChoice + i);
+          pos += 30;
+        }
+      };
+      if (media.display_reason.empty()) {
+        auto mode = [&](int i) {
+          auto size = media.modes[i];
+          return i == 0 ? std::wstring(L"保持原样") : Dimensions(size.first, size.second);
+        };
+        if (!media.modes.empty()) {
+          bool same = media.width == media.original_width && media.height == media.original_height;
+          select(ResolutionList, L"分辨率", same ? L"保持原样" : Dimensions(media.width, media.height), mode);
+        }
+        if (!media.scales.empty())
+          select(ScaleList, L"系统缩放", std::to_wstring(media.scale) + L"%",
+                 [&](int i) { return std::to_wstring(media.scales[i]) + L"%"; });
+        p.Text({x, y + D(pos), inner, D(26)}, L"仅对本次协助生效，结束后恢复原显示设置。", 12, Muted);
+        row(pos + 23, RestoreDisplay, 0xe72c, L"恢复原显示设置");
+        pos += 64;
+      } else {
+        p.Text({x, y + D(pos), inner, D(35)}, media.display_reason, 13, Muted);
+        pos += 41;
+      }
+      line(pos);
+      row(pos + 7, Fit, 0xe9a6, L"本机自适应窗口", L"", false, zoom == 0);
     } else if (menu == Input) {
       group(51, L"光标显示", Local, cursor, {L"本机", L"远端", L"隐藏"});
       line(119);

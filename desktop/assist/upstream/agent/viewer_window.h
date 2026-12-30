@@ -1,6 +1,7 @@
 #pragma once
 
 #include "clipboard_bridge.h"
+#include "media_controls.h"
 
 #include <atomic>
 #include <cstdint>
@@ -51,7 +52,8 @@ class ViewerWindow {
   }
 
   ~ViewerWindow();
-  void Start(ViewerInfo info, bool allow_control, InputCallback input, CloseCallback close);
+  void Start(ViewerInfo info, bool allow_control, InputCallback input, CloseCallback close,
+             MediaControls* media = nullptr);
   void SetControlAllowed(bool allowed);
   void UpdateNetwork(ViewerStats stats);
   void PushNv12Frame(const uint8_t* data, size_t size, uint32_t width, uint32_t height);
@@ -63,6 +65,7 @@ class ViewerWindow {
   friend struct ViewerUI;
   friend struct ViewerTest;
   friend struct PasteTest;
+  MediaControls* media_ = nullptr;  // 由本会话拥有，先退出窗口线程再释放。
   std::function<PasteProgress()> paste_progress_;
   std::function<bool()> request_paste_;
   CloseCallback cancel_paste_, invalidate_paste_, focus_paste_;
@@ -77,6 +80,7 @@ class ViewerWindow {
     std::vector<uint8_t> pixels;
     int width = 0, height = 0;
     uint64_t count = 0;
+    uint64_t revision = 0;
   };
   std::map<int, Stream> streams_;
   ViewerStats stats_;

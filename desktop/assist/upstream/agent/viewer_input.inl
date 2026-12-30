@@ -1,6 +1,40 @@
 // 此文件由 viewer_window.cpp 引入。窗口行为不改变员工端的任何权限。
-void ViewerUI::Act(int id) {
+void ViewerUI::Act(int id, bool focused) {
   if (id == Disabled || id == Title || id == None) return;
+  if (id == SystemSound || id == AdminMic) {
+    if (menu != AudioMenu || !focused || !source.media_ || !source.running_ || !start) return;
+    const bool mic = id == AdminMic;
+    auto options = Options();
+    if (!(mic ? options.mic_reason : options.sound_reason).empty()) return;
+    if (!source.media_->Toggle(mic)) Notice(L"音频设备不可用，已停止");
+    Refresh();
+    return;
+  }
+  if (id == RestoreDisplay || id >= ModeChoice) {
+    if (menu != DisplayMenu || !focused || !source.media_ || !Control() || Paused() || !start)
+      return;
+    auto options = Options();
+    if (!options.display_reason.empty()) return;
+    if (id != RestoreDisplay) {
+      size_t i = id - ModeChoice;
+      if (choices == ResolutionList && i < options.modes.size()) {
+        options.width = options.modes[i].first;
+        options.height = options.modes[i].second;
+      } else if (choices == ScaleList && i < options.scales.size()) {
+        options.scale = options.scales[i];
+      } else return;
+    }
+    ReleaseInputs();
+    mapped = false;
+    choices = None;
+    scroll = 0;
+    const int screen = Display().screen;
+    bool ok = id == RestoreDisplay ? source.media_->Restore(screen) :
+        source.media_->Change(screen, options.width, options.height, options.scale);
+    if (!ok) Notice(L"无法核验显示变更，已停止调整");
+    Refresh();
+    return;
+  }
   if (id >= PickScreen) {
     SelectScreen(id - PickScreen);
     return;
@@ -75,6 +109,15 @@ void ViewerUI::Act(int id) {
       anchor = id;
       ResetMenu(menu == id ? None : id);
       return;
+    case ResolutionList:
+    case ScaleList:
+      if (menu == DisplayMenu && focused && Options().display_reason.empty()) {
+        choices = choices == id ? None : id;
+        Refresh();
+      }
+      return;
+    case DisplayMenu:
+    case AudioMenu:
     case Stats:
     case Input:
     case Keys:
@@ -92,6 +135,7 @@ void ViewerUI::Act(int id) {
     case Pause:
       if (Control()) {
         pause = !pause;
+        if (pause && source.media_ && Options().microphone) source.media_->Toggle(true);
         if (pause && source.invalidate_paste_) source.invalidate_paste_();
         if (!pause && Focused() && source.focus_paste_) source.focus_paste_();
         UpdateTitle();
@@ -302,7 +346,7 @@ void ViewerUI::Mouse(UINT msg, WPARAM w, int x, int y, bool focused) {
       pressed = None;
       dragging = false;
       ReleaseCapture();
-      if (hit == action && hit != Grip && hit != Navigator) Act(action);
+      if (hit == action && hit != Grip && hit != Navigator) Act(action, focused);
     }
     return;
   }
