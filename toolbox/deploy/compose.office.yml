@@ -1,0 +1,57 @@
+# 商衡 SI 匿名工具箱 · Office 专用转换引擎叠加清单（TB2-02-R1 独立分区接入）
+# 用法：
+#   docker compose -f toolbox/deploy/compose.yml -f toolbox/deploy/compose.office.yml up -d
+#
+# 隔离约束：
+# - 挂载独立 tmpfs 卷 toolbox_spool_office（256m, uid=10001, gid=10003, mode=2770）至 /spool/office，
+#   Office 容器仅以 10003:10003 访问自身分区，完全看不到 API 私有待取区、PDF 区与 OCR 区；
+# - 接入四区独立分区后，总临时区严格 = 1024m（288m api + 352m pdf + 256m office + 128m ocr）；
+# - network_mode: none、只读根、非 root（10003:10003）、cap_drop ALL；
+# - 可独立停用或恢复，不影响普通 PDF、PDF+图片混合与本机 CAD / 发票工具。
+services:
+  api:
+    environment:
+      TOOLBOX_OFFICE_ENABLED: "1"
+    volumes:
+      - toolbox_spool_office:/spool/office
+
+  office:
+    image: shangheng-toolbox-office:${TOOLBOX_VERSION:-dev}
+    build:
+      context: ../..
+      dockerfile: toolbox/office/Dockerfile
+      target: runtime
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    user: "10003:10003"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      TOOLBOX_OFFICE_SPOOL_DIR: /spool/office
+      TZ: Asia/Shanghai
+    volumes:
+      - toolbox_spool_office:/spool/office
+    mem_limit: 1536m
+    cpus: 1.0
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "python", "/srv/toolbox-office/worker.py", "--check"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  # Office 独立内存盘分区：256m，仅 API(gid 10003) 与 Office(10003:10003) 共享
+  toolbox_spool_office:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=256m,uid=10001,gid=10003,mode=2770

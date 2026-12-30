@@ -1,4 +1,4 @@
-# Stirling-PDF v0.46.2 断网离线最小配置
+# Stirling-PDF v0.46.2 断网离线最小配置（TB2-01 第一批 22 项白名单 PDF 办公）
 # 彻底停用 AI、登录、计量、遥测、更新、远程 URL 导入及 MetricsFilter / MetricsAggregatorService。
 security:
   enableLogin: false
@@ -22,7 +22,8 @@ metrics:
   enabled: false
 
 endpoints:
-  # 仅保留任务书白名单所需的 12 项 PDF REST，停用 OCR、Office 转换、URL 导入、AI、登录和全部非白名单端点组
+  # 仅保留第一批 22 项白名单 PDF REST（含纯文本导出 pdf-to-text，走 PDFBox 且不受 LibreOffice 组限制），
+  # 继续停用 OCR、Office 转换、URL 导入、AI、登录、签章改写和流水线等非白名单端点。
   toRemove:
     - url-to-pdf
     - html-to-pdf
@@ -31,7 +32,6 @@ endpoints:
     - file-to-pdf
     - pdf-to-word
     - pdf-to-presentation
-    - pdf-to-text
     - pdf-to-html
     - pdf-to-xml
     - pdf-to-markdown

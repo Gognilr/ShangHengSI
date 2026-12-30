@@ -4,9 +4,13 @@
 
 ## 目录与交接约定
 
-- 静态页面根目录：固定挂载 `toolbox/web/dist` 到 Caddy 容器 `/srv/toolbox-web`（由 SI-01B 构建）。
+- 静态页面根目录：固定挂载 `toolbox/web/dist` 到 Caddy 容器 `/srv/toolbox-web`（由前端卡构建）。旧静态包默认调用 `GET /api/toolbox/v1/capabilities`（`api_version=1`，仅暴露原 12 项），TB2-04 新静态包通过 `?api_version=2` 与新版 API 同步切换，确保旧包在过渡期不暴露未适配的操作。
 - 匿名 API 前缀：同源 `/api/toolbox/v1/*`，仅转发到内部 `api:8000`。
-- PDF 断网容器：`network_mode: none`，固定 `Stirling-PDF v0.46.2`，与 `api` 仅通过 1 GiB `tmpfs` 内存盘 `/spool` 与 `/spool/ipc/secret.sock` 交互。
+- PDF 断网容器：`network_mode: none`，固定 `Stirling-PDF v0.46.2`，与 `api` 仅通过 1 GiB `tmpfs` 内存盘 `/spool`（`in/work/ready/ipc`）与 `/spool/ipc/secret.sock` 交互。
+- 后续引擎扩展片段挂接约定（共守同一 1 GiB `toolbox_spool` 总预算，不得各自重复领取 1 GiB）：
+  - **TB2-02 Office 引擎**：新增 `toolbox/deploy/compose.office.yml` 片段，声明 `network_mode: none`、`read_only: true`、同组 `gid=10001`、挂载 `toolbox_spool:/spool` 并仅消费 `/spool/office/{in,work,ready}` 与心跳 `/spool/office/office-worker.alive`；启用时设置 `TOOLBOX_OFFICE_ENABLED=1` 并通过 `docker compose -f toolbox/deploy/compose.yml -f toolbox/deploy/compose.office.yml up -d` 启动。
+  - **TB2-03 识别与文档输出引擎**：新增 `toolbox/deploy/compose.ocr.yml` 片段，声明 `network_mode: none`、`read_only: true`、同组 `gid=10001`、挂载 `toolbox_spool:/spool` 并仅消费 `/spool/ocr/{in,work,ready}` 与心跳 `/spool/ocr/ocr-worker.alive`；启用时设置 `TOOLBOX_OCR_ENABLED=1` 并叠加 `-f toolbox/deploy/compose.ocr.yml` 启动。
+  - 未启用扩展片段时，仅启动 `toolbox/deploy/compose.yml` 即可完整运行第一批 PDF 办公与本机工具，未装引擎不会在 `/capabilities` 宣告可用。
 
 ## 离线准备与启动
 

@@ -18,9 +18,9 @@ from types import SimpleNamespace
 import pdfplumber
 from pdfminer.pdfdocument import PDFPasswordIncorrect
 
-from app.parsing import ocr, ocr_table
-from app.parsing.docx import manual_clause_no
-from app.parsing.model import (
+from . import ocr, ocr_table
+from .clause_no import manual_clause_no
+from .model import (
     LOW_OCR_CONF,
     MAX_PDF_PAGES,
     DocxGrid,
@@ -31,7 +31,11 @@ from app.parsing.model import (
     build_grid_table,
     is_app_watermark,
 )
-from app.redaction import tables as table_tools
+
+try:
+    from app.redaction import tables as table_tools
+except ImportError:  # 匿名工具箱独立构建不引入主站脱敏模块
+    table_tools = None
 
 PARSER_VERSION = "pdf-2"
 TEXT_PAGE_MIN_CHARS = 20  # SPEC 8.5，去掉空白后的字符数
@@ -345,6 +349,8 @@ def _extract_table_spans(table) -> PdfTable:
 
 def _known_info_header(text: str) -> bool:
     """复用 redaction/tables.py 已知表头词表判断是否为信息表列名。"""
+    if table_tools is None:
+        return False
     s = _WS.sub("", text or "").rstrip(":：")
     if not s or len(s) > 18 or table_tools._numeric_cell(s) or _SENTENCE_PUNCT.search(s):
         return False
@@ -688,6 +694,8 @@ def _text_tables(page) -> list[PdfTable]:
     1. 无线框报价表：前 5 行内含单价/数量/金额/合计两类表头，且 ≥3 列各有 ≥2 个纯数字单元格；
     2. 无线框信息表：复用 redaction/tables.py 已知表头词表，表头无纯数字，后续连续 ≥2 行每行 ≥3 列稳定对齐。
     不满足条件的整张丢弃，避免把普通正文切成单元格。"""
+    if table_tools is None:
+        return []
     out: list[PdfTable] = []
     try:
         found = page.find_tables(_TEXT_STRATEGY)
@@ -896,6 +904,8 @@ def _mark_running(nodes: list[ParsedNode], heights: dict[int, float]) -> None:
 
 
 def _continued_warnings(nodes: list[ParsedNode], grids: list[dict] | None = None) -> list[str]:
+    if table_tools is None:
+        return []
     out = []
     for group in table_tools.continued_tables(nodes, grids=grids):
         pages = [int(re.search(r"-PG(\d+)-", name)[1]) for name, _skip in group]

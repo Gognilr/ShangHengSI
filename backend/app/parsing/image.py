@@ -10,9 +10,9 @@ import warnings
 
 from PIL import Image, ImageOps
 
-from app.parsing import ocr, ocr_table
-from app.parsing.docx import manual_clause_no
-from app.parsing.model import LOW_OCR_CONF, DocxGrid, DocxGridTable, ParsedFile, ParsedNode, ParseError, is_app_watermark
+from . import ocr, ocr_table
+from .clause_no import manual_clause_no
+from .model import LOW_OCR_CONF, DocxGrid, DocxGridTable, ParsedFile, ParsedNode, ParseError, is_app_watermark
 
 PARSER_VERSION = "image-2"
 MAX_OCR_SIDE = 4000  # 长边超过时先等比缩小再识别

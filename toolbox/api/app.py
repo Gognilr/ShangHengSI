@@ -14,26 +14,37 @@ import secrets
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, AsyncIterator, Callable
 
-from fastapi import FastAPI, File, Form, Header, Request, Response, UploadFile
+from fastapi import FastAPI, File, Form, Header, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .cleanup import CleanupManager
 from .jobs import JobManager, ToolboxError
-from .limits import OPERATIONS, ToolboxLimits
-from .spool_client import PdfExecutor, SecretBroker, SpoolPdfClient
+from .limits import ALL_OPERATIONS, ToolboxLimits
+from .spool_client import (
+    EngineExecutor,
+    PdfExecutor,
+    SecretBroker,
+    build_default_engine_clients,
+    resolve_spool_zones,
+)
 
 API_PREFIX = "/api/toolbox/v1"
 SESSION_COOKIE_NAME = "si_tb_sid"
 JOB_TOKEN_HEADER = "X-Toolbox-Job-Token"
+CLIENT_VERSION_HEADER = "X-Toolbox-Client-Version"
 
 
 class CreateJobRequest(BaseModel):
     operation: str = Field(..., min_length=1, max_length=64)
     file_count: int = Field(..., ge=1, le=30)
     total_bytes_estimate: int = Field(..., ge=1)
+    # 混合合并可选传入有序输入类别（如 ["docx", "pdf", "jpg"]），仅用于收件前核对依赖，禁止携带文件名或正文
+    input_kinds: list[str] | None = Field(default=None, max_length=30)
 
 
 class AnonymousSessionSigner:
@@ -127,21 +138,45 @@ async def _read_upload_bounded(upload: UploadFile, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
-def _stream_file_then_cleanup(
-    file_path: Path,
-    on_finish: Callable[[], None],
-    chunk_size: int = 256 * 1024,
-) -> Iterator[bytes]:
-    """流式输出下载文件；无论正常完成还是客户端中途断流，均立即执行清理。"""
-    try:
-        with file_path.open("rb") as fh:
-            while True:
-                data = fh.read(chunk_size)
-                if not data:
-                    break
+class _ResponseHeaders:
+    """直接修饰响应头，不经额外响应流中转，保留断流信号。"""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+                headers["Pragma"] = "no-cache"
+                headers["X-Content-Type-Options"] = "nosniff"
+            await send(message)
+
+        await self.app(scope, receive, with_headers)
+
+
+class _DownloadResponse(StreamingResponse):
+    """领取后由整个 ASGI 响应持有文件，首块发送前失败也必须回收。"""
+
+    def __init__(self, path: Path, on_finish: Callable[[], None], **kwargs: Any) -> None:
+        self.path = path
+        self.on_finish = on_finish
+        super().__init__(self._chunks(), **kwargs)
+
+    async def _chunks(self) -> AsyncIterator[bytes]:
+        with self.path.open("rb") as fh:
+            while data := fh.read(256 * 1024):
                 yield data
-    finally:
-        on_finish()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                await self.body_iterator.aclose()
+            finally:
+                self.on_finish()
 
 
 def create_app(
@@ -149,6 +184,7 @@ def create_app(
     spool_dir: Path | None = None,
     limits: ToolboxLimits | None = None,
     executor: PdfExecutor | None = None,
+    executors: dict[str, EngineExecutor] | None = None,
     mono_clock: Callable[[], float] = time.monotonic,
     wall_clock: Callable[[], float] = time.time,
     cookie_secure: bool | None = None,
@@ -163,24 +199,35 @@ def create_app(
         else os.environ.get("TOOLBOX_COOKIE_SECURE", "1") != "0"
     )
 
+    zone_dirs = resolve_spool_zones(cfg_spool) if spool_dir is None else {}
+    pdf_zone = zone_dirs.get("pdf", cfg_spool)
+
     cleanup_mgr = CleanupManager(
         spool_dir=cfg_spool,
         orphan_max_age_seconds=cfg_limits.orphan_max_age_seconds,
         clock=wall_clock,
+        zone_dirs=zone_dirs or None,
     )
     secret_broker = SecretBroker(
-        socket_path=cfg_spool / "ipc" / "secret.sock",
+        socket_path=pdf_zone / "ipc" / "secret.sock",
         clock=mono_clock,
     )
-    pdf_executor: PdfExecutor = executor or SpoolPdfClient(
+    engine_clients = build_default_engine_clients(
         spool_dir=cfg_spool,
         secret_broker=secret_broker,
+        pdf_executor=executor,
         clock=wall_clock,
+        zone_dirs=zone_dirs or None,
     )
+    if executors:
+        engine_clients.update(executors)
+    pdf_executor = engine_clients["pdf"]
+
     job_mgr = JobManager(
         limits=cfg_limits,
         cleanup=cleanup_mgr,
         executor=pdf_executor,
+        executors=engine_clients,
         mono_clock=mono_clock,
         wall_clock=wall_clock,
     )
@@ -193,7 +240,7 @@ def create_app(
     async def lifespan(_app: FastAPI):
         # 启动时先清空无主残留，再启动口令通道与定时巡检
         cleanup_mgr.startup_purge()
-        if executor is None:
+        if executor is None and executors is None:
             secret_broker.start()
         stop_event = asyncio.Event()
         ticker_task: asyncio.Task[None] | None = None
@@ -239,33 +286,36 @@ def create_app(
     app.state.secret_broker = secret_broker
     app.state.limits = cfg_limits
 
-    @app.middleware("http")
-    async def no_cache_and_security_headers(request: Request, call_next):
-        response = await call_next(request)
-        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
-        response.headers["Pragma"] = "no-cache"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        return response
+    app.add_middleware(_ResponseHeaders)
 
     @app.exception_handler(ToolboxError)
     async def handle_toolbox_error(_request: Request, exc: ToolboxError):
-        return JSONResponse(
-            status_code=exc.status_code,
-            content={"error": {"code": exc.code, "message": exc.message}},
-        )
+        err_body: dict[str, Any] = {"code": exc.code, "message": exc.message}
+        if exc.file_index is not None:
+            err_body["file_index"] = exc.file_index
+        if exc.page_number is not None:
+            err_body["page_number"] = exc.page_number
+        return JSONResponse(status_code=exc.status_code, content={"error": err_body})
 
     @app.get(f"{API_PREFIX}/health")
     def health() -> dict[str, Any]:
         pdf_ok, reason = job_mgr.pdf_service_status()
+        engines = job_mgr.all_engine_statuses()
         return {
             "status": "ok" if not cleanup_mgr.degraded else "degraded",
             "pdf_available": pdf_ok,
             "cleanup_degraded": cleanup_mgr.degraded,
             "reason": reason,
+            "engines": engines,
         }
 
     @app.get(f"{API_PREFIX}/capabilities")
-    def capabilities(request: Request, response: Response) -> dict[str, Any]:
+    def capabilities(
+        request: Request,
+        response: Response,
+        api_version: int | None = Query(default=None, ge=1, le=2),
+        client_version: str | None = Header(default=None, alias=CLIENT_VERSION_HEADER),
+    ) -> dict[str, Any]:
         sid = signer.verify(request.cookies.get(SESSION_COOKIE_NAME))
         if sid is None:
             sid, signed = signer.issue()
@@ -273,31 +323,56 @@ def create_app(
             signed = signer.sign(sid)
         _set_session_cookie(response, signed, cfg_limits.session_ttl_seconds, cfg_secure)
 
+        # 旧前端不传版本参数时默认返回 api_version=1（仅原 12 项），避免旧界面渲染未适配的新操作；
+        # TB2-04 新静态包通过 ?api_version=2 或 X-Toolbox-Client-Version: 2 获取完整已安装能力表。
+        effective_version = 1
+        if api_version == 2 or (client_version and client_version.strip() == "2"):
+            effective_version = 2
+
         pdf_ok, reason = job_mgr.pdf_service_status()
+        engines = job_mgr.all_engine_statuses()
+
+        ops_payload: list[dict[str, Any]] = []
+        for spec in ALL_OPERATIONS.values():
+            if effective_version == 1:
+                if not spec.legacy_v1:
+                    continue
+            else:
+                if not spec.implemented:
+                    continue
+                # 未安装引擎的能力不在首页占位
+                if spec.engine != "mixed" and not engines.get(spec.engine, {}).get("installed", False):
+                    continue
+                if spec.engine == "mixed" and not engines.get("pdf", {}).get("installed", False):
+                    continue
+            cap_detail = job_mgr.operation_capability_details(spec)
+            ops_payload.append(
+                spec.to_capability_dict(
+                    available=cap_detail["available"],
+                    reason=cap_detail["reason"],
+                    availability=cap_detail["availability"],
+                    available_extensions=cap_detail["available_extensions"],
+                    conditional_engines=cap_detail["conditional_engines"],
+                    partial_reason=cap_detail["partial_reason"],
+                )
+            )
+
         return {
+            "api_version": effective_version,
             "service": {
                 "pdf_available": pdf_ok,
                 "pdf_unavailable_reason": reason,
+                "office_available": bool(engines["office"]["available"]),
+                "ocr_available": bool(engines["ocr"]["available"]),
                 "cleanup_degraded": cleanup_mgr.degraded,
             },
+            "engines": engines,
             "session": {
                 "cookie_name": SESSION_COOKIE_NAME,
                 "job_token_header": JOB_TOKEN_HEADER,
                 "ttl_seconds": cfg_limits.session_ttl_seconds,
             },
-            "operations": [
-                {
-                    "code": spec.code,
-                    "label": spec.label,
-                    "input_kind": spec.input_kind,
-                    "min_files": spec.min_files,
-                    "max_files": spec.max_files,
-                    "modifies_pdf": spec.modifies_pdf,
-                    "uses_password": spec.uses_password,
-                    "output_kind": spec.output_kind,
-                }
-                for spec in OPERATIONS.values()
-            ],
+            "operations": ops_payload,
             "limits": cfg_limits.to_capabilities_dict(),
         }
 
@@ -321,6 +396,7 @@ def create_app(
             operation=payload.operation,
             file_count=payload.file_count,
             total_bytes_estimate=payload.total_bytes_estimate,
+            input_kinds=payload.input_kinds,
         )
         data = job_mgr.serialize_job(record)
         data["job_token"] = job_token
@@ -347,8 +423,8 @@ def create_app(
         except ValueError:
             raise ToolboxError(400, "invalid_params", "操作参数格式不正确。")
 
-        # 拒绝参数中携带任意 URL 或路径字段
-        for forbidden_key in ("url", "file_path", "path", "callback", "webhook"):
+        # 拒绝参数中携带任意 URL、路径、过滤器或脚本字段
+        for forbidden_key in ("url", "file_path", "path", "callback", "webhook", "engine", "filter", "script", "pipeline"):
             if forbidden_key in parsed_params:
                 raise ToolboxError(400, "invalid_params", "包含不允许的参数字段。")
 
@@ -396,7 +472,7 @@ def create_app(
         return job_mgr.get_job(job_id=job_id, session_id=sid, job_token=job_token)
 
     @app.get(f"{API_PREFIX}/jobs/{{job_id}}/result")
-    def download_result(
+    async def download_result(
         job_id: str,
         request: Request,
         job_token: str | None = Header(default=None, alias=JOB_TOKEN_HEADER),
@@ -416,8 +492,8 @@ def create_app(
             "Content-Disposition": f'attachment; filename="{download_name}"',
             "Cache-Control": "no-store, no-cache, must-revalidate",
         }
-        return StreamingResponse(
-            _stream_file_then_cleanup(out_path, lambda: job_mgr.finish_download(job_id)),
+        return _DownloadResponse(
+            out_path, lambda: job_mgr.finish_download(job_id),
             media_type=out_mime,
             headers=headers,
         )
@@ -426,12 +502,16 @@ def create_app(
     def delete_job(
         job_id: str,
         request: Request,
+        response: Response,
         job_token: str | None = Header(default=None, alias=JOB_TOKEN_HEADER),
     ) -> dict[str, Any]:
         sid = signer.verify(request.cookies.get(SESSION_COOKIE_NAME))
         if sid is None or not job_token:
             raise ToolboxError(404, "job_not_found", "任务不存在或已过期。")
-        return job_mgr.cancel_job(job_id=job_id, session_id=sid, job_token=job_token)
+        data = job_mgr.cancel_job(job_id=job_id, session_id=sid, job_token=job_token)
+        if data.get("status") == "cancelling":
+            response.status_code = 202
+        return data
 
     return app
 

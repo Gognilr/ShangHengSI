@@ -1,0 +1,7 @@
+"path"	"bytes"	"sha256"	"origin"
+"v1/config.tar"	"10752"	"5656d1b52327906fd84a31e6953569a1ae4ab33f9d5ccd2fc8e152eada589826"	"config"
+"v1/static.tar"	"45367296"	"2a1c5c9368251a71ef0d03dc5dd4b5c0b3bb4c433ff350a2c2fb73ad1399ff46"	"static"
+"v1/images.tar"	"366022144"	"267fc8917e92ad87e946594251ac518324c452d6d453cdaa8efd4e3b4a4d92ec"	"images"
+"v2/config.tar"	"17920"	"f633b45eeda3611bf6089e68d759ea5e26f534b6cb4e0fc0e2b83719fc378cac"	"config"
+"v2/static.tar"	"45898752"	"635eb398bd2b33006835b4d710a8a43fecb8d22c5ff6a43f87d337a9e1da480f"	"static"
+"v2/images.tar"	"890753536"	"287e76ea7629d9b66861413a1c14bcf4c5c54434148a74e880c1e287b42ed671"	"images"

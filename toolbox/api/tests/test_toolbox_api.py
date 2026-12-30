@@ -20,21 +20,48 @@ from toolbox.api.spool_client import SecretBroker, SpoolPdfClient
 from toolbox.pdf import adapter as pdf_adapter
 
 
-def _make_minimal_pdf(num_pages: int, *, signed: bool = False, encrypted: bool = False) -> bytes:
+def _make_minimal_pdf(
+    num_pages: int,
+    *,
+    signed: bool = False,
+    encrypted: bool = False,
+    with_text: bool = False,
+    page_size: tuple[int, int] = (595, 842),
+) -> bytes:
     """构造可通过 pypdfium2 与结构检测的最小虚构 PDF 字节流。"""
     objects: list[bytes] = []
-    # 1: Catalog, 2: Pages
-    kids_refs = " ".join(f"{3 + i} 0 R" for i in range(num_pages))
-    catalog_extra = b" /AcroForm << /SigFlags 3 >>" if signed else b""
-    objects.append(f"<< /Type /Catalog /Pages 2 0 R{catalog_extra.decode()} >>".encode())
-    objects.append(f"<< /Type /Pages /Kids [{kids_refs}] /Count {num_pages} >>".encode())
-    for i in range(num_pages):
-        extra = b""
-        if signed and i == 0:
-            extra = b" /Annots [<< /Type /Sig /SubFilter /adbe.pkcs7.detached /ByteRange [0 10 20 30] >>]"
-        objects.append(
-            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200]{extra.decode()} >>".encode()
-        )
+    w, h = page_size
+    if with_text:
+        kids_refs = " ".join(f"{3 + i * 2} 0 R" for i in range(num_pages))
+        font_obj_num = 3 + num_pages * 2
+        catalog_extra = b" /AcroForm << /SigFlags 3 >>" if signed else b""
+        objects.append(f"<< /Type /Catalog /Pages 2 0 R{catalog_extra.decode()} >>".encode())
+        objects.append(f"<< /Type /Pages /Kids [{kids_refs}] /Count {num_pages} >>".encode())
+        for i in range(num_pages):
+            extra = b""
+            if signed and i == 0:
+                extra = b" /Annots [<< /Type /Sig /SubFilter /adbe.pkcs7.detached /ByteRange [0 10 20 30] >>]"
+            content_num = 4 + i * 2
+            objects.append(
+                f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] "
+                f"/Resources << /Font << /F1 {font_obj_num} 0 R >> >> "
+                f"/Contents {content_num} 0 R{extra.decode()} >>".encode()
+            )
+            stream = f"BT /F1 14 Tf 40 {h - 60} Td (Sample Page {i + 1}) Tj ET".encode()
+            objects.append(f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream")
+        objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    else:
+        kids_refs = " ".join(f"{3 + i} 0 R" for i in range(num_pages))
+        catalog_extra = b" /AcroForm << /SigFlags 3 >>" if signed else b""
+        objects.append(f"<< /Type /Catalog /Pages 2 0 R{catalog_extra.decode()} >>".encode())
+        objects.append(f"<< /Type /Pages /Kids [{kids_refs}] /Count {num_pages} >>".encode())
+        for i in range(num_pages):
+            extra = b""
+            if signed and i == 0:
+                extra = b" /Annots [<< /Type /Sig /SubFilter /adbe.pkcs7.detached /ByteRange [0 10 20 30] >>]"
+            objects.append(
+                f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}]{extra.decode()} >>".encode()
+            )
     if encrypted:
         objects.append(b"<< /Filter /Standard /V 2 /R 3 /Length 128 >>")
 
@@ -129,6 +156,15 @@ class _LoopbackStirlingServer:
                 ):
                     body = _make_zip_bytes(["part1.pdf", "part2.pdf", "part3.pdf"], _make_minimal_pdf(2))
                     ct = "application/zip"
+                elif self.path == "/api/v1/misc/extract-images":
+                    if b"EMPTY_IMG_MARKER" in raw:
+                        body = _make_zip_bytes([], b"")
+                    else:
+                        body = _make_zip_bytes(["page1_img1.png"], _make_png())
+                    ct = "application/zip"
+                elif self.path == "/api/v1/convert/pdf/text":
+                    body = "Sample Page 1\nSample Page 2\n".encode("utf-8")
+                    ct = "text/plain; charset=utf-8"
                 elif self.path == "/api/v1/misc/compress-pdf":
                     # 故意返回比输入大的数据，测试压缩未减小如实提示
                     body = _make_minimal_pdf(3) + b"\n%" + b"x" * 1024
@@ -621,3 +657,231 @@ def test_spoofed_x_forwarded_for_cannot_bypass_ip_rate_limit(toolbox_env):
         )
         assert r_direct_busy.status_code == 429
         assert r_direct_busy.json()["error"]["code"] == "ip_busy"
+
+
+def test_tb2_v2_capabilities_and_batch1_operations_contract(toolbox_env):
+    """TB2-01 测试先行：验证 v2 能力表、新 10 项参数与结果类型契约、去空白页防全删、预留引擎未装不宣告可用。"""
+    client: TestClient = toolbox_env["client"]
+    clock: _FakeClock = toolbox_env["clock"]
+
+    # 1. 旧客户端默认请求 capabilities 仍仅返回原 12 项，且每项含可用性元数据
+    cap_v1 = client.get("/api/toolbox/v1/capabilities")
+    assert cap_v1.status_code == 200
+    body_v1 = cap_v1.json()
+    assert len(body_v1["operations"]) == 12
+    assert "engines" in body_v1
+    assert body_v1["engines"]["pdf"]["available"] is True
+    assert body_v1["engines"]["office"]["available"] is False
+    assert body_v1["engines"]["ocr"]["available"] is False
+
+    # 2. 新前端请求 api_version=2 返回第一批完整 22 项，不含未安装的 Office/OCR 操作
+    cap_v2 = client.get("/api/toolbox/v1/capabilities?api_version=2")
+    assert cap_v2.status_code == 200
+    body_v2 = cap_v2.json()
+    v2_codes = {op["code"] for op in body_v2["operations"]}
+    assert {
+        "page_numbers",
+        "n_up",
+        "normalize_size",
+        "crop",
+        "remove_blank",
+        "extract_images",
+        "overlay",
+        "metadata",
+        "flatten",
+        "pdf_text",
+    }.issubset(v2_codes)
+    assert "word_pdf" not in v2_codes
+    assert "ocr_text" not in v2_codes
+
+    # 3. 预留引擎操作未安装时返回 503
+    r_office = client.post(
+        "/api/toolbox/v1/jobs",
+        json={"operation": "word_pdf", "file_count": 1, "total_bytes_estimate": 1024},
+    )
+    assert r_office.status_code == 503
+    assert r_office.json()["error"]["code"] == "office_service_unavailable"
+
+    # 4. 去空白页必须由用户明确指定页码，禁止为空或删空整份
+    pdf_2p = _make_minimal_pdf(2)
+    r_blank = client.post(
+        "/api/toolbox/v1/jobs",
+        json={"operation": "remove_blank", "file_count": 1, "total_bytes_estimate": len(pdf_2p)},
+    )
+    assert r_blank.status_code == 201
+    bjid, btok = r_blank.json()["job_id"], r_blank.json()["job_token"]
+    # 校验统一的时间字段命名
+    assert "upload_deadline_at" in r_blank.json()
+    assert "max_deadline_at" in r_blank.json()
+
+    up_all = client.post(
+        f"/api/toolbox/v1/jobs/{bjid}/input",
+        headers={JOB_TOKEN_HEADER: btok},
+        data={"params": json.dumps({"page_numbers": "1,2"})},
+        files=[("files", ("doc.pdf", pdf_2p, "application/pdf"))],
+    )
+    assert up_all.status_code == 400
+    assert up_all.json()["error"]["code"] == "cannot_remove_all_pages"
+
+    # 5. 代表性新操作：添加页码（跳过封面，第 2 页从 1 开始）与结果类型校验
+    clock.advance(61)
+    pdf_3p = _make_minimal_pdf(3)
+    r_num = client.post(
+        "/api/toolbox/v1/jobs",
+        json={"operation": "page_numbers", "file_count": 1, "total_bytes_estimate": len(pdf_3p)},
+    )
+    assert r_num.status_code == 201
+    njid, ntok = r_num.json()["job_id"], r_num.json()["job_token"]
+    up_num = client.post(
+        f"/api/toolbox/v1/jobs/{njid}/input",
+        headers={JOB_TOKEN_HEADER: ntok},
+        data={"params": json.dumps({"position": "bottom_center", "starting_number": 1, "skip_first_page": True})},
+        files=[("files", ("doc.pdf", pdf_3p, "application/pdf"))],
+    )
+    assert up_num.status_code == 200
+    st_num = client.get(f"/api/toolbox/v1/jobs/{njid}", headers={JOB_TOKEN_HEADER: ntok}).json()
+    assert st_num["status"] == "ready"
+    assert st_num["result"]["output_mime"] == "application/pdf"
+    assert st_num["result"]["output_extension"] == ".pdf"
+    assert client.delete(f"/api/toolbox/v1/jobs/{njid}", headers={JOB_TOKEN_HEADER: ntok}).status_code == 200
+
+
+def test_tb2_batch1_all_new_operations_and_merge_a4(toolbox_env):
+    """覆盖合并统一 A4 与第一批新增操作（n_up/normalize_size/crop/remove_blank/extract_images/overlay/metadata/flatten/pdf_text）及代表性错误分支。"""
+    client: TestClient = toolbox_env["client"]
+    clock: _FakeClock = toolbox_env["clock"]
+    stirling: _LoopbackStirlingServer = toolbox_env["stirling"]
+    pdf_3p = _make_minimal_pdf(3, with_text=True)
+    pdf_1p = _make_minimal_pdf(1, with_text=True)
+    pdf_scan = _make_minimal_pdf(2, with_text=False)
+
+    # 1. 合并 PDF + 统一 A4：验证同任务串行调用 merge-pdfs -> scale-pages
+    stirling.seen_requests.clear()
+    r_m = client.post(
+        "/api/toolbox/v1/jobs",
+        json={"operation": "merge", "file_count": 2, "total_bytes_estimate": len(pdf_3p) + len(pdf_1p)},
+    )
+    mjid, mtok = r_m.json()["job_id"], r_m.json()["job_token"]
+    up_m = client.post(
+        f"/api/toolbox/v1/jobs/{mjid}/input",
+        headers={JOB_TOKEN_HEADER: mtok},
+        data={"params": json.dumps({"page_size": "a4", "orientation": "auto"})},
+        files=[
+            ("files", ("a.pdf", pdf_3p, "application/pdf")),
+            ("files", ("b.pdf", pdf_1p, "application/pdf")),
+        ],
+    )
+    assert up_m.status_code == 200
+    assert [req["path"] for req in stirling.seen_requests] == [
+        "/api/v1/general/merge-pdfs",
+        "/api/v1/general/scale-pages",
+    ]
+    assert client.delete(f"/api/toolbox/v1/jobs/{mjid}", headers={JOB_TOKEN_HEADER: mtok}).status_code == 200
+
+    # 2. 其余新增操作全路径验证
+    cases = [
+        ("n_up", [("files", ("a.pdf", pdf_3p, "application/pdf"))], {"pages_per_sheet": 2}, "application/pdf"),
+        ("normalize_size", [("files", ("a.pdf", pdf_3p, "application/pdf"))], {"page_size": "A4", "orientation": "auto"}, "application/pdf"),
+        ("crop", [("files", ("a.pdf", pdf_3p, "application/pdf"))], {"margin_mm": 10}, "application/pdf"),
+        ("remove_blank", [("files", ("a.pdf", pdf_3p, "application/pdf"))], {"confirmed_pages": [2]}, "application/pdf"),
+        ("extract_images", [("files", ("a.pdf", pdf_3p, "application/pdf"))], {"image_format": "png"}, "application/zip"),
+        (
+            "overlay",
+            [
+                ("files", ("body.pdf", pdf_3p, "application/pdf")),
+                ("files", ("tpl.pdf", pdf_1p, "application/pdf")),
+            ],
+            {"position": "background", "repeat_mode": "repeat"},
+            "application/pdf",
+        ),
+        ("metadata", [("files", ("a.pdf", pdf_3p, "application/pdf"))], {"mode": "edit", "title": "虚构合同"}, "application/pdf"),
+        ("flatten", [("files", ("a.pdf", pdf_3p, "application/pdf"))], {"scope": "forms"}, "application/pdf"),
+        ("pdf_text", [("files", ("a.pdf", pdf_3p, "application/pdf"))], {"page_numbers": "1-2"}, "text/plain; charset=utf-8"),
+    ]
+    for idx, (op, files, params, expect_mime) in enumerate(cases):
+        if idx % 4 == 0:
+            clock.advance(61)
+        r = client.post(
+            "/api/toolbox/v1/jobs",
+            json={"operation": op, "file_count": len(files), "total_bytes_estimate": sum(len(f[1][1]) for f in files)},
+        )
+        assert r.status_code == 201, f"{op}: {r.text}"
+        jid, tok = r.json()["job_id"], r.json()["job_token"]
+        up = client.post(
+            f"/api/toolbox/v1/jobs/{jid}/input",
+            headers={JOB_TOKEN_HEADER: tok},
+            data={"params": json.dumps(params)},
+            files=files,
+        )
+        assert up.status_code == 200, f"{op}: {up.text}"
+        st = client.get(f"/api/toolbox/v1/jobs/{jid}", headers={JOB_TOKEN_HEADER: tok}).json()
+        assert st["status"] == "ready", f"{op}: {st}"
+        assert st["result"]["output_mime"] == expect_mime
+        if op == "metadata":
+            assert any(w["code"] == "metadata_scope_notice" for w in st["result"]["warnings"])
+        if op == "extract_images":
+            assert st["result"]["item_count"] == 1
+        dl = client.get(f"/api/toolbox/v1/jobs/{jid}/result", headers={JOB_TOKEN_HEADER: tok})
+        assert dl.status_code == 200
+
+    # 3. 边界保护：纯扫描页 pdf_text 拒绝返回空白成功；套用底板页数不匹配拒绝；裁剪边距过大拒绝
+    clock.advance(61)
+    r_txt = client.post(
+        "/api/toolbox/v1/jobs",
+        json={"operation": "pdf_text", "file_count": 1, "total_bytes_estimate": len(pdf_scan)},
+    )
+    up_txt = client.post(
+        f"/api/toolbox/v1/jobs/{r_txt.json()['job_id']}/input",
+        headers={JOB_TOKEN_HEADER: r_txt.json()["job_token"]},
+        data={"params": json.dumps({"page_numbers": "all"})},
+        files=[("files", ("scan.pdf", pdf_scan, "application/pdf"))],
+    )
+    assert up_txt.status_code == 422
+    assert up_txt.json()["error"]["code"] == "no_text_layer"
+
+    pdf_2p = _make_minimal_pdf(2, with_text=True)
+    r_ov = client.post(
+        "/api/toolbox/v1/jobs",
+        json={"operation": "overlay", "file_count": 2, "total_bytes_estimate": len(pdf_3p) + len(pdf_2p)},
+    )
+    up_ov = client.post(
+        f"/api/toolbox/v1/jobs/{r_ov.json()['job_id']}/input",
+        headers={JOB_TOKEN_HEADER: r_ov.json()["job_token"]},
+        data={"params": json.dumps({"position": "background", "repeat_mode": "repeat"})},
+        files=[
+            ("files", ("body.pdf", pdf_3p, "application/pdf")),
+            ("files", ("tpl2.pdf", pdf_2p, "application/pdf")),
+        ],
+    )
+    assert up_ov.status_code == 422
+    assert up_ov.json()["error"]["code"] == "overlay_page_count_mismatch"
+
+    r_crop = client.post(
+        "/api/toolbox/v1/jobs",
+        json={"operation": "crop", "file_count": 1, "total_bytes_estimate": len(pdf_1p)},
+    )
+    up_crop = client.post(
+        f"/api/toolbox/v1/jobs/{r_crop.json()['job_id']}/input",
+        headers={JOB_TOKEN_HEADER: r_crop.json()["job_token"]},
+        data={"params": json.dumps({"margin_mm": 120})},
+        files=[("files", ("a.pdf", pdf_1p, "application/pdf"))],
+    )
+    assert up_crop.status_code == 400
+
+    # 4. 签章 PDF 只读放行 extract_images 与 pdf_text，拒绝改写 page_numbers
+    signed_text_pdf = _make_minimal_pdf(2, signed=True, with_text=True)
+    r_sig_txt = client.post(
+        "/api/toolbox/v1/jobs",
+        json={"operation": "pdf_text", "file_count": 1, "total_bytes_estimate": len(signed_text_pdf)},
+    )
+    assert client.post(
+        f"/api/toolbox/v1/jobs/{r_sig_txt.json()['job_id']}/input",
+        headers={JOB_TOKEN_HEADER: r_sig_txt.json()["job_token"]},
+        files=[("files", ("signed.pdf", signed_text_pdf, "application/pdf"))],
+    ).status_code == 200
+    assert client.delete(
+        f"/api/toolbox/v1/jobs/{r_sig_txt.json()['job_id']}",
+        headers={JOB_TOKEN_HEADER: r_sig_txt.json()["job_token"]},
+    ).status_code == 200
+
+

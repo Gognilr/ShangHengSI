@@ -38,6 +38,7 @@ services:
     cpus: 0.25
     pids_limit: 128
     networks:
+      - toolbox_edge
       - toolbox_internal
     depends_on:
       - api
@@ -45,21 +46,33 @@ services:
   api:
     image: shangheng-toolbox-api:${TOOLBOX_VERSION:-dev}
     build:
-      context: ../api
+      context: ../..
+      dockerfile: toolbox/api/Dockerfile
       target: runtime
     logging: *logging
     restart: unless-stopped
     read_only: true
     user: "10001:10001"
+    group_add:
+      - "10002"
+      - "10003"
+      - "10004"
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     environment:
       TOOLBOX_SPOOL_DIR: /spool
+      TOOLBOX_API_SPOOL_DIR: /spool/api
+      TOOLBOX_PDF_SPOOL_DIR: /spool/pdf
+      TOOLBOX_OFFICE_SPOOL_DIR: /spool/office
+      TOOLBOX_OCR_SPOOL_DIR: /spool/ocr
       TOOLBOX_COOKIE_SECURE: ${TOOLBOX_COOKIE_SECURE:-1}
-      TMPDIR: /spool/work
+      TOOLBOX_OFFICE_ENABLED: ${TOOLBOX_OFFICE_ENABLED:-0}
+      TOOLBOX_OCR_ENABLED: ${TOOLBOX_OCR_ENABLED:-0}
+      TMPDIR: /spool/api/work
       TZ: Asia/Shanghai
     volumes:
-      - toolbox_spool:/spool
+      - toolbox_spool_api:/spool/api
+      - toolbox_spool_pdf:/spool/pdf
     tmpfs:
       - /tmp:size=32m,mode=1777
     mem_limit: 512m
@@ -73,16 +86,17 @@ services:
       timeout: 5s
       retries: 3
 
-  # 断网 PDF sidecar：固定 Stirling-PDF v0.46.2，无网络接口，只通过专用内存盘 /spool 交换任务
+  # 断网 PDF sidecar：固定 Stirling-PDF v0.46.2，无网络接口，仅挂载 PDF 专用内存盘分区
   pdf:
     image: shangheng-toolbox-pdf:${TOOLBOX_VERSION:-dev}
     build:
       context: ../pdf
+      target: runtime
     logging: *logging
     restart: unless-stopped
     network_mode: none
     read_only: true
-    user: "10002:10001"
+    user: "10002:10002"
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     environment:
@@ -91,7 +105,7 @@ services:
       TMPDIR: /spool/work
       TZ: Asia/Shanghai
     volumes:
-      - toolbox_spool:/spool
+      - toolbox_spool_pdf:/spool
     tmpfs:
       - /tmp:size=256m,mode=1777
     mem_limit: 2560m
@@ -105,16 +119,28 @@ services:
       start_period: 35s
 
 networks:
+  # 仅挂载给 Caddy 用于发布宿主 HTTPS 443 端口；API 与处理引擎均不接入此网络
+  toolbox_edge:
+    driver: bridge
   toolbox_internal:
     driver: bridge
     internal: true
 
 volumes:
-  # 1 GiB 专用内存盘（运行区 704 MiB + 两个待取位各 128 MiB + 清理预留 64 MiB）
-  # 不落普通磁盘、不进备份、重启自动清空
-  toolbox_spool:
+  # 匿名临时区合计严格控制在 1 GiB（1024 MiB）内，按角色物理分区，不落盘、不进备份：
+  # - toolbox_spool_api:    288m，仅 API 私有（两份待取槽 2*128m + 32m 缓冲，mode=0700）
+  # - toolbox_spool_pdf:    352m，仅 API(gid 10002) 与 PDF 容器(10002:10002) 共享
+  # - toolbox_spool_office: 256m，见 compose.office.yml（仅 API gid 10003 与 Office 10003:10003 共享）
+  # - toolbox_spool_ocr:    128m，见 compose.ocr.yml（仅 API gid 10004 与 OCR 10004:10004 共享）
+  toolbox_spool_api:
     driver: local
     driver_opts:
       type: tmpfs
       device: tmpfs
-      o: size=1g,uid=10001,gid=10001,mode=2770
+      o: size=288m,uid=10001,gid=10001,mode=0700
+  toolbox_spool_pdf:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=352m,uid=10001,gid=10002,mode=2770

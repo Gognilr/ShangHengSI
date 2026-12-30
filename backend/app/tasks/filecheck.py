@@ -2,26 +2,31 @@
 
 上传检查（tasks/service.py）与旧格式转换结果的复检（R2-03 的 parsing/legacy.py）共用本模块，
 两处对 DOCX / XLSX 执行同一个 check_ooxml。不通过时抛出 422 的 AppError，消息只含文件名，不含内容。
+共同的 OOXML / OLE 校验核心抽离在同目录纯标准库模块 office_check_core.py，本模块仅做主站薄封装
+（默认不放行 PPT / PPTX，主站允许格式与异常接口保持不变）。
 """
-import zipfile
 from typing import BinaryIO
 
 import olefile
 
 from app.security.errors import AppError
-
-MAX_ARCHIVE_BYTES = 200 * 1024 * 1024  # DOCX、XLSX 解压后总大小上限（17.6）
-MAX_ARCHIVE_ENTRIES = 10000
-MAX_CONTENT_TYPES_BYTES = 5 * 1024 * 1024
-
-OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
-RTF_MAGIC = b"{\\rtf"
-# OLE 中出现即拒绝的存储 / 流（名称不分大小写）：宏（Word 的 Macros、Excel 的 _VBA_PROJECT_CUR、任何 VBA 存储）
-OLE_MACRO_NAMES = {"macros", "_vba_project_cur", "_vba_project", "vba"}
-# 加密的 OOXML（Office 把加密后的 DOCX / XLSX 包在 OLE 中）
-OLE_ENCRYPTED_NAMES = {"encryptioninfo", "encryptedpackage"}
-# 主数据流：doc / wps 须有 WordDocument；xls / et 须有 Workbook（BIFF8）或 Book（BIFF5）
-OLE_MAIN_STREAMS = {"doc": {"worddocument"}, "wps": {"worddocument"}, "xls": {"workbook", "book"}, "et": {"workbook", "book"}}
+from app.tasks.office_check_core import (
+    FileCheckError,
+    MAIN_SITE_OLE_EXTS as _MAIN_SITE_OLE_EXTS,
+    MAIN_SITE_OOXML_EXTS as _MAIN_SITE_OOXML_EXTS,
+    MAX_ARCHIVE_BYTES,
+    MAX_ARCHIVE_ENTRIES,
+    MAX_CONTENT_TYPES_BYTES,
+    OLE_ENCRYPTED_NAMES,
+    OLE_MACRO_NAMES,
+    OLE_MAGIC,
+    OLE_MAIN_STREAMS,
+    OOXML_MAIN_PARTS,
+    RTF_MAGIC,
+    check_ole_core,
+    check_ooxml_core,
+    is_encrypted_ooxml_core,
+)
 
 
 def bad(code: str, message: str) -> AppError:
@@ -50,29 +55,16 @@ def check_ooxml(
 ) -> None:
     """DOCX / XLSX：合法 ZIP、条目数与解压总大小、必需部件、无 vbaProject、Content_Types 无 macroEnabled。"""
     try:
-        zf = zipfile.ZipFile(f)
-    except Exception:  # noqa: BLE001  不是合法 ZIP（含各种损坏情形）
-        raise _mismatch(name) from None
-    with zf:
-        infos = zf.infolist()
-        # 声明大小取自 ZIP 目录；zipfile 读取时不会超出声明大小，后续解析仍须按声明大小限制读取
-        if len(infos) > max_entries or sum(i.file_size for i in infos) > max_bytes:
-            raise bad("ARCHIVE_TOO_LARGE", f"文件解压后过大：{name}")
-        names = {i.filename for i in infos}
-        required = "word/document.xml" if ext == "docx" else "xl/workbook.xml"
-        if "[Content_Types].xml" not in names or required not in names:
-            raise _mismatch(name)
-        if any(n.lower().endswith("vbaproject.bin") for n in names):
-            raise _macro(name)
-        try:
-            with zf.open("[Content_Types].xml") as c:
-                content_types = c.read(MAX_CONTENT_TYPES_BYTES + 1)
-        except Exception:  # noqa: BLE001  条目损坏、加密或压缩方式不支持
-            raise _mismatch(name) from None
-        if len(content_types) > MAX_CONTENT_TYPES_BYTES:
-            raise _mismatch(name)
-        if b"macroenabled" in content_types.lower():
-            raise _macro(name)
+        check_ooxml_core(
+            f,
+            ext,
+            name,
+            max_entries=max_entries,
+            max_bytes=max_bytes,
+            allow_presentation=False,
+        )
+    except FileCheckError as exc:
+        raise bad(exc.code, exc.message) from None
 
 
 def _ole_names(f: BinaryIO) -> tuple[set[str], set[str]] | None:
@@ -90,15 +82,8 @@ def _ole_names(f: BinaryIO) -> tuple[set[str], set[str]] | None:
 
 
 def is_encrypted_ooxml(f: BinaryIO) -> bool:
-    """OLE 文件头且含 EncryptionInfo / EncryptedPackage：加了打开密码的 DOCX / XLSX。读完后指针复位。"""
-    f.seek(0)
-    if f.read(8) != OLE_MAGIC:
-        f.seek(0)
-        return False
-    f.seek(0)
-    found = _ole_names(f)
-    f.seek(0)
-    return found is not None and bool(found[0] & OLE_ENCRYPTED_NAMES)
+    """OLE 文件头且含 EncryptionInfo / EncryptedPackage：加了打开密码的 DOCX / XLSX / PPTX。读完后指针复位。"""
+    return is_encrypted_ooxml_core(f, ole_reader=_ole_names)
 
 
 def check_ole(f: BinaryIO, ext: str, name: str) -> None:
@@ -107,20 +92,10 @@ def check_ole(f: BinaryIO, ext: str, name: str) -> None:
     二进制格式自身的密码保护（Word 的 fEncrypted、Excel 的 FILEPASS）在这里不判断，
     LibreOffice 打不开时按转换失败处理（设计第二节）。
     """
-    f.seek(0)
-    if f.read(8) != OLE_MAGIC:
-        raise _mismatch(name)
-    f.seek(0)
-    found = _ole_names(f)
-    if found is None:
-        raise _mismatch(name)
-    names, root_streams = found
-    if names & OLE_ENCRYPTED_NAMES:
-        raise _encrypted(name)
-    if names & OLE_MACRO_NAMES:
-        raise _macro(name)
-    if not root_streams & OLE_MAIN_STREAMS[ext]:
-        raise _mismatch(name)
+    try:
+        check_ole_core(f, ext, name, allow_presentation=False, ole_reader=_ole_names)
+    except FileCheckError as exc:
+        raise bad(exc.code, exc.message) from None
 
 
 def check_rtf(f: BinaryIO, name: str) -> None:
