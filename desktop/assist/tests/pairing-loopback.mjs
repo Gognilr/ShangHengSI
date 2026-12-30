@@ -1,6 +1,8 @@
 // Windows 仅负责匿名管道，WSS 和信令数据库都在无外部网络的容器中。不得把管道内容写入日志。
 import { spawn, spawnSync } from 'node:child_process'
+import { channel } from 'node:diagnostics_channel'
 import { once } from 'node:events'
+import { readFileSync } from 'node:fs'
 import { networkInterfaces } from 'node:os'
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -12,17 +14,25 @@ const isolated = ['run', '--rm', '--network', 'none', '--pull=never', '--read-on
   '--user', '10003:10003', '--tmpfs', '/tmp:uid=10003,gid=10003,mode=0700']
 
 async function runWindows() {
-  const [, , testExe, server] = process.argv
+  const [, , testExe, server, caddy, config] = process.argv
   if (!testExe || !server) throw new Error('缺少测试程序或信令')
+  if (!!caddy !== !!config) throw new Error('网关联调需同时提供 Caddy 与随包配置')
+  const gateway = caddy ? [
+    '--add-host', 'signaling:127.0.0.1', '-e', 'RA2_GATEWAY=1',
+    '-v', resolve(caddy) + ':/test/caddy:ro',
+    '-v', resolve(import.meta.dirname, '../../../deploy/assist/Caddyfile') + ':/test/Caddyfile:ro',
+    '-v', resolve(config) + ':/test/config.json:ro',
+  ] : []
   const cert = spawnSync('docker', [...isolated, builder, 'sh', '-ec', `
     cd /tmp
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \\
-      -subj /CN=localhost -addext subjectAltName=IP:127.0.0.1 \\
+      -subj /CN=localhost -addext subjectAltName=IP:127.0.0.1,DNS:signaling \\
       -keyout api.crossdesk.cn.key -out api.crossdesk.cn_bundle.crt
     tar cf - api.crossdesk.cn.key api.crossdesk.cn_bundle.crt
   `], { windowsHide: true })
   if (cert.status) throw new Error('临时证书创建失败')
   const pipe = spawn('docker', [...isolated, '-i',
+    ...gateway,
     '--tmpfs', '/var/lib/crossdesk:uid=10003,gid=10003,mode=0700',
     '--tmpfs', '/var/log/crossdesk:uid=10003,gid=10003,mode=0700',
     '-v', resolve(server) + ':/test/server:ro',
@@ -46,6 +56,7 @@ async function runWindows() {
   fixture.stdout.pipe(pipe.stdin)
   const [[code], [serverCode]] = await Promise.all([finished, closed])
   if (code !== 0 || serverCode !== 0) throw new Error('受管身份与回执校验未通过')
+  if (caddy) console.log('随包回环地址和受管头经隔离 Caddy 升级成功。两跳使用临时测试证书。')
   console.log('受管 C++ 双身份、官方 WSS 签发、撤销查空、重新签发、消费代次与对端标识通过。未运行媒体或输入。')
 }
 
@@ -53,10 +64,19 @@ async function runIsolated() {
   if (!Object.values(networkInterfaces()).flat().every(a => a.internal)) process.exit(2)
   const timer = setTimeout(() => process.exit(3), 30000)
   const server = spawn('/test/server', [], { stdio: 'ignore' })
+  let gateway
+  const cfg = process.env.RA2_GATEWAY && JSON.parse(readFileSync('/test/config.json', 'utf8'))
+  if (cfg && cfg.signaling.wss_url !== 'wss://127.0.0.1:8445/ws/signal') process.exit(2)
+  // 只输出升级状态码，不记录请求头、凭据或会话内容。
+  if (cfg) channel('undici:request:headers').subscribe(({ response }) => {
+    console.error('WSS HTTP', response.statusCode)
+  })
   const sockets = []
   const input = createInterface({ input: process.stdin })[Symbol.asyncIterator]()
   async function connect() {
-    const socket = new WebSocket('wss://127.0.0.1:9090/ws/signal')
+    const socket = cfg ? new WebSocket(cfg.signaling.wss_url, {
+      headers: { 'X-ShangHeng-Assist-Client': cfg.signaling.client_agent_header },
+    }) : new WebSocket('wss://127.0.0.1:9090/ws/signal')
     sockets.push(socket)
     const queue = []
     let wake
@@ -82,9 +102,9 @@ async function runIsolated() {
     await exchange()
     return { send, receive, exchange, socket }
   }
-  try {
+  async function waitForTls(port) {
     for (;;) {
-      const probe = tls({ host: '127.0.0.1', port: 9090 })
+      const probe = tls({ host: '127.0.0.1', port })
       try {
         await once(probe, 'secureConnect')
         break
@@ -92,6 +112,24 @@ async function runIsolated() {
         if (error.code !== 'ECONNREFUSED') throw error
         await delay(150)
       } finally { probe.destroy() }
+    }
+  }
+  try {
+    await waitForTls(9090)
+    if (cfg) {
+      console.error('信令 TLS 已就绪')
+      // 和信令共用断网容器。只挂公开配置，临时密钥始终留在本次管道和内存盘。
+      const cert = process.env.NODE_EXTRA_CA_CERTS
+      gateway = spawn('/test/caddy', ['run', '--config', '/test/Caddyfile'], {
+        env: {
+          ...process.env, HOME: '/tmp', ASSIST_SITE_ADDRESS: '127.0.0.1:8445',
+          ASSIST_TLS_CERT: cert, ASSIST_TLS_KEY: '/var/lib/crossdesk/certs/api.crossdesk.cn.key',
+          ASSIST_INTERNAL_CA_CERT: cert, ASSIST_SIGNALING_TLS_SERVER_NAME: 'signaling',
+        },
+        stdio: 'ignore',
+      })
+      await waitForTls(8445)
+      console.error('网关 TLS 已就绪')
     }
     process.stdout.write('ready\n')
     const host = await connect()
@@ -106,6 +144,7 @@ async function runIsolated() {
     await host.exchange()
   } finally {
     for (const socket of sockets) socket.close()
+    gateway?.kill()
     server.kill()
     clearTimeout(timer)
   }
