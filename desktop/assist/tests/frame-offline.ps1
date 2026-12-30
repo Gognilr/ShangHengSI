@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)][string]$Build,
     [string]$ViewerDirectory,
+    [switch]$RestoreOnly,
     [string]$Packages = "$env:LOCALAPPDATA\.xmake\packages",
     [string]$VisualStudio = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\BuildTools"
 )
@@ -25,7 +26,9 @@ Enter-VsDevShell -VsInstallPath $VisualStudio -SkipAutomaticLocation -DevCmdArgu
 Push-Location -LiteralPath $Build
 try {
     cl.exe /nologo /MT /utf-8 /EHsc /O2 /std:c++17 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE $includes "$PSScriptRoot\frame-offline.cpp" /link "$Build\minirtc\build\windows\x64\release\minirtc.lib" $libs gdi32.lib user32.lib winmm.lib
-    if ($ViewerDirectory) {
+    if ($RestoreOnly) {
+        & "$Build\frame-offline.exe" --restore $Build
+    } elseif ($ViewerDirectory) {
         & "$Build\frame-offline.exe" $ViewerDirectory
     } else {
         & "$Build\frame-offline.exe"

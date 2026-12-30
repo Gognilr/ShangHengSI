@@ -5,6 +5,89 @@
 namespace shangheng::assist {
 
 struct ViewerTest {
+  // A、B 各自拥有 HWND 和消息队列。仅在共同的独立桌面检查系统热键注册与窗口消息。
+  static int Restore(const std::filesystem::path& dir, DWORD parent) {
+    const auto desktop = L"SI-Restore-Test-" + std::to_wstring(parent ? parent : GetCurrentProcessId());
+    HDESK original = GetThreadDesktop(GetCurrentThreadId());
+    HDESK isolated = parent ? OpenDesktopW(desktop.c_str(), 0, FALSE, GENERIC_ALL)
+                            : CreateDesktopW(desktop.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+    assert(isolated && SetThreadDesktop(isolated));
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    HWND first = nullptr;
+    if (parent) {
+      first = FindWindowW(L"ShangHengAssistViewerWnd", nullptr);
+      DWORD owner = 0;
+      GetWindowThreadProcessId(first, &owner);
+      assert(owner == parent && IsIconic(first));
+    }
+    ViewerWindow viewer;
+    viewer.running_ = true;
+    viewer.info_ = {parent ? "周宁" : "林夏", parent ? "B" : "A", 1, 1920, 1080};
+    ViewerUI ui(viewer);
+    assert(ui.Open());
+    HWND win = ui.hwnd;
+    ShowWindow(win, SW_SHOW);
+    ui.Place(parent ? Box{55, 46, 760, 480} : Box{14, 21, 908, 578});
+    ui.dpi = 96;
+    RECT before{}, after{};
+    GetWindowRect(win, &before);
+    constexpr LPARAM key = MAKELPARAM(MOD_CONTROL | MOD_ALT, 'H');
+    ui.Act(Minimize);
+    assert(IsIconic(win) && !ui.Control());
+    int result = 0;
+    if (parent) {
+      // 模拟在第二窗最小化前已经排到第一窗的还原消息。不能依据先注册就还原 A。
+      SendMessageW(first, WM_HOTKEY, 1, key);
+      SendMessageW(win, WM_HOTKEY, 1, key);
+      wchar_t title[160]{};
+      GetWindowTextW(win, title, 160);
+      const bool hint = std::wstring(title).find(L"任务栏") != std::wstring::npos;
+      std::ofstream log(dir / "B.log");
+      log << "B pid=" << GetCurrentProcessId() << " iconic A=" << IsIconic(first)
+          << " B=" << IsIconic(win) << " B registered=" << ui.minimized_key
+          << " taskbar hint=" << hint << std::endl;
+      if (!IsIconic(first) || !IsIconic(win) || ui.minimized_key || !hint) result = 1;
+      SendMessageW(win, WM_SYSCOMMAND, SC_RESTORE, 0);
+      log << "after SC_RESTORE iconic A=" << IsIconic(first) << " B=" << IsIconic(win)
+          << " notice=" << !ui.notice.empty() << std::endl;
+      if (!IsIconic(first) || ui.notice.find(L"任务栏") == std::wstring::npos) result = 1;
+    } else {
+      assert(ui.minimized_key);
+      wchar_t path[MAX_PATH]{};
+      assert(GetModuleFileNameW(nullptr, path, MAX_PATH));
+      auto cmd = L"\"" + std::wstring(path) + L"\" --restore \"" + dir.wstring() +
+                 L"\" " + std::to_wstring(GetCurrentProcessId());
+      STARTUPINFOW startup{sizeof(startup)};
+      PROCESS_INFORMATION proc{};
+      assert(CreateProcessW(path, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                            dir.c_str(), &startup, &proc));
+      // 在等待 B 结束期间继续处理 A 自己的窗口消息。
+      MSG msg{};
+      while (MsgWaitForMultipleObjects(1, &proc.hProcess, FALSE, 10000, QS_ALLINPUT) ==
+             WAIT_OBJECT_0 + 1) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+      }
+      DWORD code = STILL_ACTIVE;
+      assert(GetExitCodeProcess(proc.hProcess, &code) && code != STILL_ACTIVE);
+      CloseHandle(proc.hThread);
+      CloseHandle(proc.hProcess);
+      while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+      if (code || !IsIconic(win) || !ui.minimized_key) result = 1;
+      std::printf("A pid=%lu B exit=%lu A iconic=%d registered=%d\n",
+                  GetCurrentProcessId(), code, IsIconic(win), ui.minimized_key);
+      SendMessageW(win, WM_HOTKEY, 1, key);
+    }
+    GetWindowRect(win, &after);
+    assert(!IsIconic(win) && EqualRect(&before, &after) && !ui.minimized_key);
+    std::printf("%c restored at %ld,%ld size %ldx%ld\n", parent ? 'B' : 'A', after.left, after.top,
+                after.right - after.left, after.bottom - after.top);
+    Capture(win, dir / (parent ? "24-conflict.bmp" : "10-restored.bmp"));
+    DestroyWindow(win);
+    assert(SetThreadDesktop(original));
+    CloseDesktop(isolated);
+    return result;
+  }
+
   static int Run(const std::filesystem::path& dir, const std::vector<uint8_t>& decoded, int width,
                  int height) {
     // 只在此线程的新桌面建窗。不切换用户桌面，不注入输入。

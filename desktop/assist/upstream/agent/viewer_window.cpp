@@ -19,6 +19,9 @@ namespace {
 constexpr UINT kWmNewFrame = WM_APP + 101;
 constexpr UINT kWmUpdateTitle = WM_APP + 102;
 constexpr UINT kWmCloseViewer = WM_APP + 103;
+constexpr UINT kWmRefreshRestore = WM_APP + 104;
+constexpr wchar_t kViewerClass[] = L"ShangHengAssistViewerWnd";
+constexpr wchar_t kRestoreChord[] = L"ShangHeng.Assist.MinimizedChord";
 
 std::wstring Utf8ToWide(const std::string& s) {
   if (s.empty()) return {};
@@ -135,6 +138,7 @@ struct Hit {
 constexpr int kRatios[] = {0, 100, 50, 75, 125, 150, 200};
 struct Chord {
   UINT key, mods = MOD_CONTROL | MOD_ALT;
+  HANDLE Tag() const { return reinterpret_cast<HANDLE>(MAKELPARAM(mods, key)); }
   bool operator==(Chord c) const { return key == c.key && mods == c.mods; }
   std::wstring Label() const {
     std::wstring s;
@@ -215,6 +219,8 @@ struct ViewerUI {
   bool full = false, was_max = false, was_folded = false, folded = false, peek = false;
   bool pause = false, show_stats = false, invert = false, side_keys = true, system_keys = true;
   bool dragging = false, minimized_key = false;
+  std::wstring restore_warning;
+  void RefreshRestoreKey(UINT cause);
   bool pasting = false;
   Box normal, bar, float_bar, panel, nav;
   double pan_x = .5, pan_y = .5, grip_position = .5;
@@ -296,6 +302,7 @@ struct ViewerUI {
   void UpdateTitle() {
     auto title = name + L" · 远程协助" + (Control() && !Paused() ? L"（可操作）" : L"（仅查看）");
     if (main) title += L" · 屏幕 " + std::to_wstring(Display().screen);
+    if (!restore_warning.empty()) title += L" · " + restore_warning;
     SetWindowTextW(hwnd, title.c_str());
   }
   LRESULT Handle(UINT msg, WPARAM wp, LPARAM lp);
@@ -328,7 +335,7 @@ bool ViewerUI::Open() {
   wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
   wc.lpfnWndProc = WndProc;
   wc.hInstance = instance;
-  wc.lpszClassName = L"ShangHengAssistViewerWnd";
+  wc.lpszClassName = kViewerClass;
   wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
   RegisterClassW(&wc);
   name = Utf8ToWide(source.info_.name);
@@ -349,6 +356,51 @@ bool ViewerUI::Open() {
   if (!main) source.hwnd_.store(hwnd);
   SetTimer(hwnd, 1, 50, nullptr);
   return true;
+}
+
+// 只在本机同一桌面的查看器之间标记最小化窗口的组合键。不传身份、会话或还原指令。
+void ViewerUI::RefreshRestoreKey(UINT cause) {
+  const Chord chord = bindings[1];
+  const bool iconic = cause != WM_DESTROY && IsIconic(hwnd);
+  if (cause == WM_SIZE || cause == WM_DESTROY) {
+    if (iconic)
+      SetPropW(hwnd, kRestoreChord, chord.Tag());
+    else if (!RemovePropW(hwnd, kRestoreChord) && !minimized_key && restore_warning.empty() &&
+             cause == WM_SIZE)
+      return;
+  }
+  const bool notify = cause == WM_ACTIVATE || cause == WM_SIZE || cause == WM_DESTROY;
+  bool duplicate = false, foreground_viewer = false;
+  HWND foreground = GetForegroundWindow();
+  HWND other = nullptr;
+  while ((other = FindWindowExW(nullptr, other, kViewerClass, nullptr))) {
+    if (other == hwnd) continue;
+    if (other == foreground && !IsIconic(other)) foreground_viewer = true;
+    HANDLE other_key = GetPropW(other, kRestoreChord);
+    if (other_key == chord.Tag()) duplicate = true;
+    if (notify && other_key) PostMessageW(other, kWmRefreshRestore, 0, 0);
+  }
+  // 前台查看器优先处理本机键。同键多窗最小化时，连先注册的窗口也不能抢还原。
+  const bool published = GetPropW(hwnd, kRestoreChord) == chord.Tag();
+  const bool want = iconic && published && !duplicate && !foreground_viewer;
+  if (minimized_key && !want) {
+    UnregisterHotKey(hwnd, 1);
+    minimized_key = false;
+  }
+  if (want && !minimized_key)
+    minimized_key = RegisterHotKey(hwnd, 1, chord.mods | MOD_NOREPEAT, chord.key) != FALSE;
+
+  if (cause == WM_DESTROY) return;
+  std::wstring warning;
+  if (iconic && duplicate)
+    warning = chord.Label() + L" 冲突，请从任务栏还原";
+  else if (iconic && (!published || (want && !minimized_key)))
+    warning = chord.Label() + L" 不可用，请从任务栏还原";
+  if (warning != restore_warning) {
+    if (!iconic && !restore_warning.empty()) Notice(restore_warning);
+    restore_warning = std::move(warning);
+    UpdateTitle();
+  }
 }
 
 void ViewerUI::ToggleMaximize() {
@@ -485,22 +537,23 @@ LRESULT ViewerUI::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         if (source.invalidate_paste_) source.invalidate_paste_();
         ResetMenu();
         peek = false;
-        auto c = bindings[1];
-        if (!minimized_key)
-          minimized_key = RegisterHotKey(hwnd, 1, c.mods | MOD_NOREPEAT, c.key) != FALSE;
       } else {
-        if (minimized_key) {
-          UnregisterHotKey(hwnd, 1);
-          minimized_key = false;
-        }
         cw = LOWORD(lp);
         ch = HIWORD(lp);
         Refresh();
       }
+      RefreshRestoreKey(msg);
       return 0;
     }
+    case kWmRefreshRestore:
+      if (IsIconic(hwnd)) RefreshRestoreKey(msg);
+      return 0;
     case WM_HOTKEY:
-      if (wp == 1 && minimized_key && IsIconic(hwnd)) {
+      if (wp == 1 && minimized_key && IsIconic(hwnd) &&
+          HIWORD(lp) == bindings[1].key && (LOWORD(lp) & ~MOD_NOREPEAT) == bindings[1].mods) {
+        // WM_HOTKEY 可能先于窗口变化通知出队，执行前以当前归属再核一次。
+        RefreshRestoreKey(msg);
+        if (!minimized_key) return 0;
         ShowWindow(hwnd, SW_RESTORE);
         SetForegroundWindow(hwnd);
       }
@@ -582,6 +635,7 @@ LRESULT ViewerUI::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     }
     case WM_ACTIVATE:
+      RefreshRestoreKey(msg);
       Refresh();
       break;
     case WM_SETFOCUS:
@@ -617,7 +671,7 @@ LRESULT ViewerUI::Handle(UINT msg, WPARAM wp, LPARAM lp) {
       return DefWindowProcW(win, msg, wp, lp);
     }
     case WM_DESTROY:
-      if (minimized_key) UnregisterHotKey(hwnd, 1);
+      RefreshRestoreKey(msg);
       KillTimer(hwnd, 1);
       ReleaseInputs();
       if (main) return 0;

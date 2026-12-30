@@ -7,6 +7,8 @@
 #include "viewer-offline.h"
 
 int wmain(int argc, wchar_t** argv) {
+  if ((argc == 3 || argc == 4) && std::wstring(argv[1]) == L"--restore")
+    return shangheng::assist::ViewerTest::Restore(argv[2], argc == 4 ? _wtoi(argv[3]) : 0);
   using namespace minirtc;
   constexpr int w = 320, h = 192;
   auto clock = std::make_shared<SystemClock>();
