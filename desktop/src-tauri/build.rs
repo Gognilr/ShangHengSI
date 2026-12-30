@@ -62,7 +62,7 @@ fn main() {
         .trim()
         .to_string();
 
-    let enterprise = env::var_os("CARGO_FEATURE_ENTERPRISE_INSTALL").is_some();
+    let enterprise = env::var_os("CARGO_FEATURE_ENTERPRISE_DEFAULTS").is_some();
     let default_url = if enterprise {
         enterprise_url::enterprise_origin(&default_url)
             .expect("企业安装包必须明确设置合法的 SHANGHENG_DEFAULT_SERVER_URL（HTTPS 根地址）")

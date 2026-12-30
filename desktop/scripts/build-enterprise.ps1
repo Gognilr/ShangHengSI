@@ -1,4 +1,4 @@
-# Enterprise manual installer only. The receipt and staging directory stay private.
+# 只有 -UpdateChannel 且实包自检通过时才输出 Windows 更新目录接受的文件名。
 [CmdletBinding()]
 param(
   [Parameter(Mandatory)][string]$ServerUrl,
@@ -11,6 +11,7 @@ param(
   [string]$AssistRuntimeDir,
   [string]$WebView2InstallerPath,
   [switch]$RequireAssistBuilt,
+  [switch]$UpdateChannel,
   [switch]$IsolatedAssistTest,
   [string]$AssistSourceRoot,
   [string]$AssistServerPath,
@@ -34,6 +35,27 @@ foreach ($pem in @($key, $ca)) {
 }
 $out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
 $isolatedRoot = Join-Path $desktop 'assist\runtime\.ra2-02\ra2-10'
+$features = if ($UpdateChannel) { 'enterprise-defaults' } else { 'enterprise-install' }
+if ($UpdateChannel) {
+  if ($PSVersionTable.PSVersion -lt [version]'7.4') { throw '正式更新包需要 PowerShell 7.4 或以上' }
+  if ($WebView2InstallerPath) { throw '更新通道沿用已安装的 WebView2，不能指定其他安装器' }
+  $RequireAssistBuilt = $true
+  if (!$AssistRuntimeDir) { $AssistRuntimeDir = Join-Path $desktop 'assist\runtime\release' }
+  if (!$AssistServerPath) { $AssistServerPath = Join-Path $AssistRuntimeDir 'crossdesk-server-linux-amd64' }
+  if (!$AssistSourceRoot) { $AssistSourceRoot = "$repo-assist-sources" }
+  if (!$IsolatedAssistTest) {
+    if (!$ca -or $AssistSignalingUrl -cnotmatch '^wss://[^/\\?#@\s]+/ws/signal$') {
+      throw '正式更新包必须指定站点公开根证书与内网 wss://主机[:端口]/ws/signal'
+    }
+    $gateway = [Uri]$AssistSignalingUrl
+    if ($uri.IsLoopback -or $gateway.IsLoopback -or $gateway.Port -eq 0 -or
+        $gateway.Host -eq 'assist.internal.example' -or $AssistAllowedCidrs -match '^127\.' -or
+        (Get-FileHash -LiteralPath $key).Hash -eq '4d327fdb7018d4bd49fa588a7932fbf764e7779a921c6f4586b0026b2d57909a' -or
+        (Get-FileHash -LiteralPath $ca).Hash -eq '3f8b333309456d7de745c7ddf5a16c8933ab30bea12860f609f93871aeeb5e96') {
+      throw '正式更新包禁止使用回环、示例网关或 RA2 隔离测试用的证书和公钥'
+    }
+  }
+}
 if ($IsolatedAssistTest) {
   if ($PSVersionTable.PSVersion -lt [version]'7.4' -or !$RequireAssistBuilt -or !$AssistRuntimeDir -or
       !$AssistServerPath -or !$AssistSourceRoot -or !$ca -or $WebView2InstallerPath -or
@@ -68,31 +90,31 @@ function NsisPatchedDigest([string]$file) {
   $sha = [System.Security.Cryptography.SHA256]::Create()
   try { ([BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '').ToLowerInvariant() } finally { $sha.Dispose() }
 }
-function Probe([string]$file, [string]$expected, [int]$code) {
+function Probe([string]$file, [string]$expected, [int]$code, [string]$check = '--check-enterprise-default') {
   $env:SHANGHENG_VERIFY_ORIGIN = $expected
   $start = [System.Diagnostics.ProcessStartInfo]::new()
   $start.FileName = $file
-  $start.Arguments = '--check-enterprise-default'
+  $start.Arguments = $check
   $start.WorkingDirectory = Split-Path $file
   $start.UseShellExecute = $false
   $child = [System.Diagnostics.Process]::Start($start)
   try {
     if (!$child.WaitForExit(30000)) { $child.Kill(); throw 'Self-test timed out' }
-    if ($child.ExitCode -ne $code) { throw 'Packaged application did not prove its default and override precedence' }
-    Write-Host "check-enterprise-default exit=$($child.ExitCode)"
+    if ($child.ExitCode -ne $code) { throw "$check 实包自检失败，实际 $($child.ExitCode)，预期 $code" }
+    Write-Host "$check exit=$($child.ExitCode)"
   } finally { $child.Dispose() }
 }
 
 $null = New-Item -ItemType Directory -Path $out
 
-# 装配目录独立于源码清单。只有显式指定的隔离候选可使用测试实物。
+# 用锁定的原生实物重新装配，只在本次输出目录生成配置、证书和带摘要的清单。
 $assistDir = Join-Path $desktop 'assist'
 $assistManifestPath = Join-Path $assistDir 'manifest.json'
 $assistManifest = Get-Content -Raw -Encoding UTF8 -LiteralPath $assistManifestPath | ConvertFrom-Json
 $assistStage = Join-Path $out 'assist-stage'
 $null = New-Item -ItemType Directory -Path $assistStage
-if ($IsolatedAssistTest) {
-  & "$assistDir\upstream\stage-isolated.ps1" -Manifest $assistManifest -SourceRoot $AssistSourceRoot -Server $AssistServerPath -Stage $assistStage
+if ($IsolatedAssistTest -or $UpdateChannel) {
+  & "$assistDir\upstream\stage-managed.ps1" -Manifest $assistManifest -SourceRoot $AssistSourceRoot -Server $AssistServerPath -Stage $assistStage -Isolated ([bool]$IsolatedAssistTest)
 }
 
 $assistConfigPath = Join-Path $assistStage 'assist-runtime-config.json'
@@ -163,7 +185,7 @@ foreach ($file in Get-ChildItem -LiteralPath $assistStage -File) {
 }
 $webview2Sha = $null
 $windowsBundleOverride = [ordered]@{}
-if ($IsolatedAssistTest) {
+if ($IsolatedAssistTest -or $UpdateChannel) {
   $windowsBundleOverride['webviewInstallMode'] = @{type='skip'}
 } elseif ($WebView2InstallerPath) {
   $wv2 = (Get-Item -LiteralPath $WebView2InstallerPath -ErrorAction Stop).FullName
@@ -188,7 +210,7 @@ if ($IsolatedAssistTest) {
 $overrideObj | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 -LiteralPath $extraTauriConfig
 
 $old = @{}
-foreach ($name in 'CARGO_TARGET_DIR','CARGO_NET_OFFLINE','SHANGHENG_DEFAULT_SERVER_URL','SHANGHENG_SITE_CA_PATH','SHANGHENG_UPDATER_PUBKEY_PATH','SHANGHENG_VERIFY_ORIGIN','RA2_PACKAGE_ROOT','RA2_WINDOW_DIR') {
+foreach ($name in 'CARGO_TARGET_DIR','CARGO_NET_OFFLINE','SHANGHENG_DEFAULT_SERVER_URL','SHANGHENG_SITE_CA_PATH','SHANGHENG_UPDATER_PUBKEY_PATH','SHANGHENG_VERIFY_ORIGIN','SHANGHENG_VERIFY_VERSION','SHANGHENG_VERIFY_UPDATER_SHA256','RA2_PACKAGE_ROOT','RA2_WINDOW_DIR') {
   $old[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 Push-Location $desktop
@@ -197,22 +219,25 @@ try {
   $env:SHANGHENG_DEFAULT_SERVER_URL = $ServerUrl
   $env:SHANGHENG_SITE_CA_PATH = $ca
   $env:SHANGHENG_UPDATER_PUBKEY_PATH = $key
+  $env:SHANGHENG_VERIFY_VERSION = $version
+  $env:SHANGHENG_VERIFY_UPDATER_SHA256 = Digest $key
   $target = 'x86_64-pc-windows-msvc'
-  if ($IsolatedAssistTest) {
+  if ($IsolatedAssistTest -or $UpdateChannel) {
     $env:CARGO_NET_OFFLINE = 'true'
-    $env:CARGO_TARGET_DIR = Join-Path $isolatedRoot 'target'
+    if ($IsolatedAssistTest) { $env:CARGO_TARGET_DIR = Join-Path $desktop 'src-tauri\target\ra2-package' }
     $nsis = Join-Path $env:LOCALAPPDATA 'tauri\NSIS'
     $plugin = Join-Path $nsis 'Plugins\x86-unicode\additional\nsis_tauri_utils.dll'
     if ((& $cli --version) -ne 'tauri-cli 2.11.4' -or !(Test-Path -LiteralPath "$nsis\makensis.exe") -or
         (Get-FileHash -LiteralPath $plugin -Algorithm SHA1).Hash -ne '75197FEE3C6A814FE035788D1C34EAD39349B860') {
       throw '缺少对应版本的离线 Tauri 和 NSIS 工具'
     }
-  } else {
-    & cargo test --locked --manifest-path src-tauri/Cargo.toml --features enterprise-install --target $target --lib
+  }
+  if (!$IsolatedAssistTest) {
+    & cargo test --locked --manifest-path src-tauri/Cargo.toml --features $features --target $target --lib
     if ($LASTEXITCODE -ne 0) { throw 'Desktop unit tests failed' }
   }
   $buildStarted = [DateTime]::UtcNow
-  & $cli build --ci --bundles nsis --features enterprise-install --target $target --config $extraTauriConfig '--' '--locked'
+  & $cli build --ci --bundles nsis --features $features --target $target --config $extraTauriConfig '--' '--locked'
   if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed' }
   $release = "$env:CARGO_TARGET_DIR\$target\release"
   $setup = @(Get-ChildItem -LiteralPath "$release\bundle\nsis" -Filter '*setup.exe' -File |
@@ -242,19 +267,26 @@ try {
   }
   Probe $found[0].FullName 'http://invalid.invalid' 42
   Probe $found[0].FullName $origin 0
-  $name = "ShanghengSI-$version-x64-setup.exe"
+  $name = "ShanghengSI-$version-MANUAL-x64-setup.exe"
   $channel = 'manual'
+  if ($UpdateChannel) {
+    Probe $found[0].FullName $origin 0 '--check-update-bundle'
+    $name = "ShanghengSI-$version-x64-setup.exe"
+    $channel = 'update'
+  }
   if ($IsolatedAssistTest) {
     $channel = 'isolated-test-only'
     $name = "ShanghengSI-$version-RA2-10-UNSIGNED-TEST-x64-setup.exe"
     $env:RA2_PACKAGE_ROOT = $root
     $env:RA2_WINDOW_DIR = (New-Item -ItemType Directory -Path "$out\windows").FullName
-    # 同一企业特性，限本卡装配、更新停用及隐藏主窗的原生收件。
-    & cargo test --offline --locked --release --manifest-path src-tauri/Cargo.toml --features enterprise-install --target $target --lib --test assist_bundle '--' isolated_enterprise_payload enterprise_feature_disables_app_updates_flag employee_windows --include-ignored --test-threads=1
+    $checks = @('isolated_enterprise_payload','enterprise_feature_disables_app_updates_flag','employee_windows')
+    if ($UpdateChannel) { $checks += @('update::tests::','update_gate::tests::') }
+    & cargo test --offline --locked --release --manifest-path src-tauri/Cargo.toml --features $features --target $target --lib --test assist_bundle '--' @checks --include-ignored --test-threads=1
     if ($LASTEXITCODE -ne 0) { throw '隔离实包或原生窗口验证失败' }
     $missingShell = Join-Path $out "missing\$($found[0].Name)"
     Copy-Item -LiteralPath $found[0].FullName -Destination $missingShell
     Probe $missingShell $origin 0
+    if ($UpdateChannel) { Probe $missingShell $origin 42 '--check-update-bundle' }
   }
   $result = Join-Path $out $name
   Copy-Item -LiteralPath $setup[0].FullName -Destination $result
@@ -262,19 +294,19 @@ try {
   [ordered]@{
     version=$version; commit=$commit; origin=$origin; installer=$name
     installer_sha256=$digest; application_sha256=$payload; updater_public_key_sha256=(Digest $key)
-    updates_disabled=$true
+    updates_disabled=(!$UpdateChannel)
     assist_component_status=$assistStatus
     assist_manifest_sha256=(Digest $stagedManifest)
     assist_protocol_sha256=(Digest "$assistDir\protocol.json")
     assist_component_version=$assistManifest.component_version
     assist_schema=$assistManifest.schema_version
-    assist_signaling_sha256=$(if ($IsolatedAssistTest) { $assistManifest.signaling_sha256 })
+    assist_signaling_sha256=$(if ($IsolatedAssistTest -or $UpdateChannel) { $assistManifest.signaling_sha256 })
     resources_sha256=$resourceHashes
     assist_artifacts=$assistArtifacts
     webview2_offline_sha256=$webview2Sha
     blank_profile_and_override='passed'; native_first_login='pending'; channel=$channel
   } | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 -LiteralPath "$out\private-receipt.json"
-  Write-Host "Packaged EXE probe passed (assist_component_status=$assistStatus, updates_disabled=true). Native clean-account launch is still required."
+  Write-Host "实包自检通过 (channel=$channel, assist_component_status=$assistStatus, updates_disabled=$(!$UpdateChannel))。全新账户首次登录仍需现场确认。"
 } finally {
   Pop-Location
   foreach ($name in $old.Keys) { [Environment]::SetEnvironmentVariable($name, $old[$name], 'Process') }

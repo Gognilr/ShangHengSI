@@ -2,7 +2,9 @@
 
 本目录定义商衡 Windows 桌面端（SI-02C）与方案 C 受管 CrossDesk 原生组件之间的固定接口、离线配置边界、随包路径与构建装配流程。
 
-> RA2-E 为本机隔离测试，未签发，禁止分发。默认清单仍待装配。仅隔离目录的临时清单登记实际组件、配置和 CA。协议 2，组件 0.2.1-ra2，默认仅查看主屏、关闭全部附加项。管理员按双方能力申请屏幕、操作和附加项，员工逐次接受并可撤回。系统声音使用原版进程回环，要求 Windows 内部版本 20348 或更高。向员工电脑传送麦克风需要已有 VB-Audio Virtual Cable。组件不安装驱动。真实双机、首帧、设备和撤销待验。二期以 [CONTRACT](../../docs/proposals/si-assist-v2/CONTRACT.md) 为准。
+> Windows 更新包使用 [企业出包入口](../ENTERPRISE.md) 的 `-UpdateChannel`。`upstream/stage-managed.ps1` 锁定组件与信令实物，在每个输出目录登记组件、配置和 CA 的实际摘要。源码清单保持未装配，不能替代包内清单。RA2-E 隔离安装包和测试证书禁止分发。商衡客户端负责验签更新，协助组件自身不检查或下载更新。
+
+协议 2，组件 0.2.1-ra2，默认仅查看主屏、关闭全部附加项。管理员按双方能力申请屏幕、操作和附加项，员工逐次接受并可撤回。系统声音使用原版进程回环，要求 Windows 内部版本 20348 或更高。向员工电脑传送麦克风需要已有 VB-Audio Virtual Cable。组件不安装驱动。真实双机、首帧、设备和撤销待验。二期以 [CONTRACT](../../docs/proposals/si-assist-v2/CONTRACT.md) 为准。
 >
 > 复用 MiniRTC `src/signaling/signaling_client.cpp` 的正式交换回调。对照 CrossDesk `runtime/device_login.cpp` 和 `trusted_devices.cpp` 的设备挑战，仅保留进程内身份。原 GUI 持久身份和重连不适用。信令的 once 邀请只向本次受管查看器交接一次，撤销按请求和代次检查回执，再查询状态。管理员首帧成功绘制后才上报连接。
 

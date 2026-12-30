@@ -177,7 +177,7 @@ mod enterprise_url;
 
 /// Exercise startup resolution on two disposable profiles without entering the
 /// real user's data directory or accepting any path from the caller.
-#[cfg(feature = "enterprise-install")]
+#[cfg(feature = "enterprise-defaults")]
 pub fn verify_enterprise_default() -> bool {
     use std::time::{SystemTime, UNIX_EPOCH};
     let Ok(expected) = std::env::var("SHANGHENG_VERIFY_ORIGIN") else { return false };
@@ -211,6 +211,29 @@ pub fn verify_enterprise_default() -> bool {
     let valid = check() == Some(true);
     let _ = fs::remove_file(file);
     fs::remove_dir(dir).is_ok() && valid
+}
+
+/// 使用与客户端启动时相同的更新开关和 RA2 组件探针，只检查当前 EXE 旁的资源。
+#[cfg(feature = "enterprise-defaults")]
+pub fn verify_update_bundle() -> bool {
+    use crate::assist::component::{check_availability, AgentRuntimeConfig};
+    let info = crate::desktop_get_app_info();
+    let key_sha = hex::encode(Sha256::digest(EMBEDDED_UPDATER_PUBKEY_PEM.as_bytes()));
+    if info.updates_disabled
+        || std::env::var("SHANGHENG_VERIFY_VERSION").ok() != Some(info.version)
+        || std::env::var("SHANGHENG_VERIFY_UPDATER_SHA256").ok() != Some(key_sha)
+    {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let Some(parent) = exe.parent() else { return false };
+    let dir = parent.join("resources/assist");
+    let component = check_availability(Some(&dir));
+    let Some(path) = component.config_path else { return false };
+    let Ok(config) = AgentRuntimeConfig::load(&path) else { return false };
+    let ca = config.resolve_trusted_ca_pem_path(&path);
+    component.available && !EMBEDDED_SITE_CA_PEM.is_empty()
+        && fs::read_to_string(ca).is_ok_and(|pem| pem == EMBEDDED_SITE_CA_PEM)
 }
 
 #[cfg(test)]
