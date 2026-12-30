@@ -1,8 +1,8 @@
-# 商衡 SI 远程协助原生组件契约与装配（SI-02B）
+# 商衡 SI 远程协助原生组件契约与装配
 
 本目录定义商衡 Windows 桌面端（SI-02C）与方案 C 受管 CrossDesk 原生组件之间的固定接口、离线配置边界、随包路径与构建装配流程。
 
-> RA2-03 采用协议 2 和组件 0.2.0-ra2。清单保留待装配状态。当前只允许单屏查看，操作及附加能力未开放。双机连接、撤销和画面仍需隔离实包与现场证据。二期以 [CONTRACT](../../docs/proposals/si-assist-v2/CONTRACT.md) 为准。
+> RA2-10 为本机隔离测试，未签发，禁止分发。默认清单仍待装配。仅隔离目录的临时清单登记实际组件、配置和 CA。协议 2，组件 0.2.0-ra2，管理员按会话管理多个目标，每台仅允许单屏查看，不开放控制或附加能力。受管双机、首帧和撤销待验。二期以 [CONTRACT](../../docs/proposals/si-assist-v2/CONTRACT.md) 为准。
 >
 > 复用 MiniRTC `src/signaling/signaling_client.cpp` 的正式交换回调。对照 CrossDesk `runtime/device_login.cpp` 和 `trusted_devices.cpp` 的设备挑战，仅保留进程内身份。原 GUI 持久身份和重连不适用。信令的 once 邀请只向本次受管查看器交接一次，撤销按请求和代次检查回执，再查询状态。管理员首帧成功绘制后才上报连接。
 
@@ -15,6 +15,14 @@
 - `upstream/PATCHES.md`：三个上游仓库的逐点裁剪说明。
 - `upstream/build-offline.ps1`：离线编译产物装配与 SHA-256 回填脚本（脚本本身不联网）。
 - `runtime/`：离线编译产物放置目录（二进制不进 Git）。
+
+## RA2-10 离线测试包和对应源码
+
+通过 [企业测试入口](../ENTERPRISE.md) 装配。只在解包目录对照 `resources/assist`，运行时 `enterprise-ca.crt` 与配置同级。管理标识 `ShangHeng-Assist-Managed/0.1` 沿用 Caddy 的请求头值，与 stdio 版本无关。空 ICE、加密内网直连、禁止公网和回退的限制不变。构建回执只证明离线装配，未经现场网络观测。
+
+- RA2-09 实物沿用 RA2-03 静态 MiniRTC 与下列 32 个锁定库，用 [build-agent.ps1](upstream/build-agent.ps1) 的 MSVC 步骤重编受管源码和 [clipboard-build.ps1](upstream/clipboard-build.ps1) 所列原版对象。前者为 C++17，后者为 C++20，均为 /O2、/MT。保留原七条链接警告。重编不保证字节相同，摘要不符须另核，禁止将新件冒充本候选。
+- CrossDesk 545db6a8 根许可为 GPL v3 文本。自 RA2-07 起链接原版 `libs/wire/src/file_transfer.cpp`、`clipboard_file_transfer.cpp` 和 `clipboard_file_promise.cpp`，使用原版 wire 头文件及商衡适配。未链接原版 GUI。功能关闭仍须核对实际链接与分发。MiniRTC 6b7ea04c 应用九文件补丁，信令为独立的 Linux 进程 eb23af9d，未放入 Windows 安装包。三者提交见随包清单，原版源码路径与补丁见上述合同和下节构建说明。
+- 隔离包保留三份根许可、MiniRTC 通知、WebRTC 许可及专利提示、inih 许可、Windows 依赖来源和链接顺序。信令依赖及构建入口见 [deploy/assist](../../deploy/assist/README.md)。完整第三方许可与版权、对应源码和修改、配方、重链材料、静态分发及专利审查未完成。此清单不构成正式分发许可结论。
 
 ## 交给 SI-02C（桌面壳与企业包）的接入约定
 
@@ -47,4 +55,4 @@ pwsh -NoProfile -File desktop/assist/tests/frame-offline.ps1 -Build $build
 ### 来源及许可交接
 
 - [windows-sources.csv](upstream/windows-sources.csv) 对应本机 `.xmake/cache/packages/2612` 中 30 个归档与两个 Git 基线。xmake-repo 为 `91168dbc70d644308c06e9660c40babc594f7a69`，也使用 MiniRTC 自带的 `thirdparty` 配方。libyuv 目录有配方处理的 CMake 及 row_neon64 改动，不能仅按裸提交交付。libdatachannel 0.24.5 的配方改动已保存在补丁内，实际链接的是原缓存的 datachannel.lib。本轮没有从归档重编全套第三方包，也未对预编译库逐项作源码对应证明。
-- 保留 MiniRTC 的 LGPL-3.0-only、`THIRD_PARTY_NOTICES.md`、WebRTC LICENSE/PATENTS、inih 等原文。依赖列为本机包元数据，libintl 另核到 gettext 1.0 的 `gettext-runtime/intl/COPYING.LIB`（LGPL 2.1 文本）。静态链接涉及 LGPL、MPL、CeCILL-C 等多种条款。交付前应备齐对应源码、变更说明、版权声明、许可原文、重新链接材料与工具链说明，并核对编解码专利及上游提示的 NVIDIA 样例分发范围。本次关闭 CUDA，未编入 nvcodec 样例。后续若复用 CrossDesk GPL v3 桌面代码需按实际链接和分发形式复核。当前未签发，未作正式许可结论。
+- 保留 MiniRTC 的 LGPL-3.0-only、`THIRD_PARTY_NOTICES.md`、WebRTC LICENSE/PATENTS、inih 等原文。依赖列为本机包元数据，libintl 另核到 gettext 1.0 的 `gettext-runtime/intl/COPYING.LIB`（LGPL 2.1 文本）。静态链接涉及 LGPL、MPL、CeCILL-C 等多种条款。关闭 CUDA，未编入 nvcodec 样例。交付前仍需核对上游提示的 NVIDIA 样例分发范围。
