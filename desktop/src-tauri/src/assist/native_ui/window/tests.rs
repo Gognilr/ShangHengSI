@@ -218,9 +218,7 @@ fn clipboard_permissions() {
     }
 }
 
-#[test]
-#[ignore = "仅在交互式 Windows 上显式运行员工原生窗口"]
-fn employee_windows() {
+fn employee_desktop(test: impl FnOnce(HWND, &Arc<AtomicBool>, &dyn Fn(View) -> Box<Window>)) {
     unsafe {
         let original = GetThreadDesktop(GetCurrentThreadId()).unwrap();
         let name = wide(&format!("SI-Fiction-{}", std::process::id()));
@@ -265,6 +263,17 @@ fn employee_windows() {
             ));
             win
         };
+        test(main, &cancel, &open);
+        DestroyWindow(main).unwrap();
+        SetThreadDesktop(original).unwrap();
+        CloseDesktop(isolated).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "仅在交互式 Windows 上显式运行员工原生窗口"]
+fn employee_windows() {
+    employee_desktop(|main, cancel, open| unsafe {
         let mut prompt = InvitePromptData {
             control: false,
             extras: vec![],
@@ -339,25 +348,37 @@ fn employee_windows() {
         .unwrap();
         assert_eq!(idle.run(), PromptDecision::Accept);
         drop(strip);
-        for (reason, elapsed, file) in [
-            ("target_ended", Some(4107), "31-end"),
-            ("target_rejected", None, "33-refused"),
+    });
+}
+
+#[test]
+#[ignore = "隔离桌面，仅验证员工终态"]
+fn employee_results() {
+    employee_desktop(|_, _, open| unsafe {
+        for (reason, accepted, elapsed, file) in [
+            ("target_ended", true, Some(4107), "31-end"),
+            ("target_rejected", false, None, "33-refused"),
+            // 员工已同意，虚构首帧绘出后中断，没有收到接通回执。
+            ("connect_failed", true, None, "38-interrupted"),
         ] {
-            let result = open(View::Result(Feedback {
+            let feedback = Feedback {
                 admin: "王磊".into(),
                 device: "FIN-LAPTOP".into(),
                 category: "打印排查".into(),
                 reason: reason.into(),
+                accepted,
                 elapsed,
-            }));
+            };
+            let text = feedback.description();
+            assert_eq!(text.contains("没有共享"), !accepted);
+            assert_eq!(text.contains("可能已看到"), accepted && elapsed.is_none());
+            assert_eq!(text.contains("已停止共享"), elapsed.is_some());
+            let result = open(View::Result(feedback));
             capture(&result, file);
             PostMessageW(Some(result.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
             assert_eq!(result.run(), PromptDecision::Reject);
         }
-        DestroyWindow(main).unwrap();
-        SetThreadDesktop(original).unwrap();
-        CloseDesktop(isolated).unwrap();
-    }
+    });
 }
 
 // PrintWindow 的目标只能是本测试创建的 Window。仅写当前 HWND 的客户区，无屏幕 DC。

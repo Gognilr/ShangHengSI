@@ -123,7 +123,25 @@ pub(super) struct Feedback {
     pub device: String,
     pub category: String,
     pub reason: String,
+    // 启动受管组件时会消费本机同意凭据。结果窗只保留核准事实，不能用它重新授权。
+    pub accepted: bool,
     pub elapsed: Option<i64>,
+}
+
+impl Feedback {
+    fn description(&self) -> String {
+        if self.elapsed.is_some() {
+            return format!("已停止共享。{}无法再查看或操作你的电脑。", self.admin);
+        }
+        // 首帧可能早于双方接通回执。没有计时不能证明对方没看到画面。
+        if self.accepted {
+            return "你已同意，但未确认接通。对方可能已看到你的屏幕。".into();
+        }
+        match self.reason.as_str() {
+            "target_rejected" | "admin_cancelled" | "invite_expired" => "你的屏幕没有共享。".into(),
+            _ => "本次连接已停止。".into(),
+        }
+    }
 }
 
 pub(super) fn duration_text(seconds: i64) -> String {

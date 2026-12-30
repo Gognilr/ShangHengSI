@@ -724,6 +724,7 @@ fn handle_presence_response(
                         admin: invite.admin_display_name.clone(),
                         device: session::local_device_name(),
                         category: reason_category_label(&invite.reason_category).into(),
+                        accepted: false,
                         elapsed: None,
                         reason: String::new(),
                     },
@@ -831,6 +832,13 @@ fn run_invite_prompt_flow(
                 if !cancel_flag.load(Ordering::SeqCst)
                     && g.prompt_session_id.as_ref() == Some(&invite.session_id)
                 {
+                    if let Some((_, data)) = g
+                        .employee
+                        .as_mut()
+                        .filter(|(sid, _)| sid == &invite.session_id)
+                    {
+                        data.accepted = true;
+                    }
                     g.consent = Some((
                         invite.session_id.clone(),
                         invite.requested_mode,

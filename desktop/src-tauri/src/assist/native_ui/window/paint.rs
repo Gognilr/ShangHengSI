@@ -685,6 +685,7 @@ impl Canvas {
         let started = f.elapsed.is_some();
         let seconds = duration_text(f.elapsed.unwrap_or(0));
         let (title, cause) = match f.reason.as_str() {
+            "target_rejected" | "admin_cancelled" if f.accepted => ("已取消连接", "连接已取消"),
             "target_rejected" => ("已拒绝本次邀请", "员工已拒绝邀请"),
             "admin_cancelled" => ("邀请已撤回", "管理员已撤回邀请"),
             "invite_expired" => ("邀请已超时", "邀请已超时"),
@@ -705,17 +706,12 @@ impl Canvas {
             ("协助人", f.admin.as_str()),
             ("目标电脑", f.device.as_str()),
         ];
-        let (y, text) = if started {
+        if started {
             rows.extend([("协助时长", seconds.as_str()), ("结束原因", cause)]);
-            (
-                216,
-                format!("已停止共享。{}无法再查看或操作你的电脑。", f.admin),
-            )
         } else {
             rows.push(("协助原因", f.category.as_str()));
-            (216, "你的屏幕没有共享。".to_string())
-        };
-        let description = self.wrap(&text, self.l.width - 52, 13, false);
+        }
+        let description = self.wrap(&f.description(), self.l.width - 52, 13, false);
         if draw {
             if started {
                 self.rounded(middle - 38, 82, 76, 76, 38, self.tint, self.tint);
@@ -764,7 +760,7 @@ impl Canvas {
                 self.ink,
             );
             for (i, t) in description.iter().enumerate() {
-                self.center(y + i as i32 * 21, t, 13, false, self.muted);
+                self.center(216 + i as i32 * 21, t, 13, false, self.muted);
             }
         }
         self.rows(246 + (description.len() as i32 - 1) * 21, &rows, draw) - 60
