@@ -197,9 +197,11 @@ http://{$SITE_ADDRESS:localhost} {
 	handle {
 		@manifest path *.webmanifest
 		@not_assets not path /assets/*
-		# /assets/ 下全是带哈希的构建产物，可长期缓存；index.html 不缓存（V31-U1 2.4）
+		# /assets/ 下全是带哈希的构建产物，可长期缓存；index.html 禁止落盘缓存，避免 WebView2 冷启动命中旧版（V31-U1 2.4）
 		header /assets/* Cache-Control "public, max-age=31536000, immutable"
-		header @not_assets Cache-Control "no-cache, must-revalidate"
+		header @not_assets Cache-Control "no-store, no-cache, must-revalidate, max-age=0"
+		header @not_assets Pragma "no-cache"
+		header @not_assets Expires "0"
 		header @manifest Content-Type application/manifest+json
 		root * /srv/frontend
 		try_files {path} /index.html
