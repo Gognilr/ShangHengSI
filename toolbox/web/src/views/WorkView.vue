@@ -11,6 +11,7 @@ import {
   formatBytes,
   formatMinutesText,
   getJob,
+  isCleanupConfirmed,
   ToolboxApiError,
   uploadJobInput,
   type OperationCode,
@@ -212,7 +213,7 @@ const nowTick = ref(Date.now())
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 let countdownTimer: ReturnType<typeof setInterval> | undefined
 let activeAbort: AbortController | null = null
-let pollGeneration = 0
+let downloadStarted = false
 
 const rawFiles = computed(() => workFiles.value.map(i => i.file))
 const availability = computed(() => getToolAvailability(tool.value.id, rawFiles.value))
@@ -236,9 +237,9 @@ const formattedCountdown = computed(() => {
 })
 
 watch(resultSecondsLeft, left => {
-  if (uiPhase.value === 'ready' && left <= 0 && currentJob.value?.result_expires_at) {
-    uiPhase.value = 'expired'
-    setUnfinishedJob(false)
+  if (uiPhase.value === 'ready' && left <= 0 && !downloading.value && !deleting.value) {
+    recoverJob('取件时间已到，请核实原任务状态。')
+    void verifyJobStatus()
   }
 })
 
@@ -1047,7 +1048,7 @@ function buildSubmission(): {
 }
 
 async function startProcessing() {
-  if (submitting.value) return
+  if (submitting.value || currentJob.value) return
   if (!availability.value.available) {
     errorMessage.value = availability.value.reason || '内网处理服务暂不可用，请稍后重试。'
     return
@@ -1060,9 +1061,15 @@ async function startProcessing() {
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : '请检查文件与设置。'
     return
+  } finally {
+    password.value = ''
+    ownerPassword.value = ''
   }
 
   submitting.value = true
+  downloadStarted = false
+  pendingCancelTargetPhase.value = 'cancelled'
+  setUnfinishedJob(true, () => handleCancelOrDelete('edit'))
   lastOutputFilename.value = computedOutputFilename.value
   activeAbort = new AbortController()
   const signal = activeAbort.signal
@@ -1078,50 +1085,45 @@ async function startProcessing() {
       },
       signal,
     )
+    if (signal.aborted) return
     currentJob.value = created
     jobToken.value = created.job_token || ''
     deleteError.value = ''
-    setUnfinishedJob(true, () => handleCancelOrDelete('edit'))
-
-    if (created.status === 'waiting') {
-      uiPhase.value = 'waiting'
-      schedulePoll(sub)
-    } else if (created.status === 'upload_ready') {
-      await uploadAndPoll(created.job_id, jobToken.value, sub, signal)
-    }
+    applyServerJobState(created, sub)
   } catch (err) {
-    password.value = ''
-    ownerPassword.value = ''
-    if (err instanceof DOMException && err.name === 'AbortError') return
+    if (signal.aborted) return
+    if (currentJob.value) {
+      recoverJob()
+      return
+    }
     errorMessage.value = err instanceof ToolboxApiError ? err.message : '提交内网处理失败，请稍后重试。'
-    uiPhase.value = 'edit'
     setUnfinishedJob(false)
   } finally {
-    submitting.value = false
+    if (!signal.aborted) submitting.value = false
   }
 }
 
-async function uploadAndPoll(
-  jobId: string,
-  token: string,
-  sub: ReturnType<typeof buildSubmission>,
-  signal?: AbortSignal,
-) {
+type Submission = ReturnType<typeof buildSubmission>
+
+async function uploadAndPoll(jobId: string, sub: Submission) {
+  const signal = activeAbort!.signal
   uiPhase.value = 'uploading'
   try {
-    const updated = await uploadJobInput(jobId, token, sub.uploadFiles, sub.payloadParams, sub.secrets, signal)
-    password.value = ''
-    ownerPassword.value = ''
-    currentJob.value = updated
-    applyServerJobState(updated, null)
+    const upload = uploadJobInput(jobId, jobToken.value, sub.uploadFiles, sub.payloadParams, sub.secrets, signal)
+    sub.secrets = undefined
+    const updated = await upload
+    if (signal.aborted) return
+    // 收件回执不替代 GET 对终态和清理的确认。
+    if (updated.job_id === jobId && ['processing', 'ready', 'cancelling'].includes(updated.status)) {
+      applyServerJobState(updated, null)
+    } else {
+      await verifyJobStatus()
+    }
   } catch (err) {
-    password.value = ''
-    ownerPassword.value = ''
-    if (err instanceof DOMException && err.name === 'AbortError') return
-    const msg = err instanceof ToolboxApiError ? formatErrorMessage(err.message, err.fileIndex, err.pageNumber) : '上传处理失败，请重试。'
-    errorMessage.value = msg
-    uiPhase.value = 'failed'
-    setUnfinishedJob(false)
+    if (signal.aborted) return
+    recoverJob(err instanceof ToolboxApiError
+      ? formatErrorMessage(err.message, err.fileIndex, err.pageNumber)
+      : '上传连接中断，收件情况尚未确认。')
   }
 }
 
@@ -1132,211 +1134,165 @@ function formatErrorMessage(msg: string, fileIndex?: number | null, pageNumber?:
   return parts.length ? `${parts.join(' ')}：${msg}` : msg
 }
 
-function applyServerJobState(job: ToolboxJob, pendingSub: ReturnType<typeof buildSubmission> | null) {
-  if (job.status === 'waiting') {
-    uiPhase.value = 'waiting'
-    schedulePoll(pendingSub)
-  } else if (job.status === 'upload_ready' && pendingSub) {
-    void uploadAndPoll(job.job_id, jobToken.value, pendingSub, activeAbort?.signal)
-  } else if (job.status === 'processing') {
-    uiPhase.value = 'processing'
-    schedulePoll(null)
-  } else if (job.status === 'cancelling') {
-    uiPhase.value = 'cancelling'
-    setUnfinishedJob(true, () => handleCancelOrDelete(pendingCancelTargetPhase.value))
-    schedulePoll(null)
-  } else if (job.status === 'ready') {
-    stopPoll()
-    uiPhase.value = 'ready'
-    setUnfinishedJob(true, () => handleCancelOrDelete('edit'))
-  } else if (job.status === 'failed') {
-    stopPoll()
-    errorMessage.value = formatErrorMessage(
-      job.error?.message || '处理未完成，请检查文件后重试。',
-      job.error?.file_index,
-      job.error?.page_number,
-    )
-    currentJob.value = null
-    jobToken.value = ''
-    deleteError.value = ''
-    uiPhase.value = 'failed'
-    setUnfinishedJob(false)
-  } else if (job.status === 'expired') {
-    stopPoll()
-    currentJob.value = null
-    jobToken.value = ''
-    deleteError.value = ''
-    uiPhase.value = 'expired'
-    setUnfinishedJob(false)
-  } else if (job.status === 'cancelled' || job.status === 'cleaned') {
-    stopPoll()
-    currentJob.value = null
-    jobToken.value = ''
-    deleteError.value = ''
-    uiPhase.value = pendingCancelTargetPhase.value === 'edit' ? 'edit' : 'cancelled'
-    setUnfinishedJob(false)
-  }
-}
-
-function schedulePoll(pendingSub: ReturnType<typeof buildSubmission> | null) {
-  stopPoll()
-  const gen = ++pollGeneration
-  pollTimer = setTimeout(async () => {
-    if (gen !== pollGeneration) return
-    const job = currentJob.value
-    const token = jobToken.value
-    if (!job || !token) return
-    try {
-      const fresh = await getJob(job.job_id, token)
-      if (gen !== pollGeneration) return
-      currentJob.value = fresh
-      deleteError.value = ''
-      applyServerJobState(fresh, pendingSub)
-    } catch (err) {
-      if (gen !== pollGeneration) return
-      if (err instanceof ToolboxApiError && err.status === 404) {
-        if (uiPhase.value === 'cancelling') {
-          currentJob.value = null
-          jobToken.value = ''
-          deleteError.value = ''
-          uiPhase.value = pendingCancelTargetPhase.value === 'edit' ? 'edit' : 'cancelled'
-          setUnfinishedJob(false)
-          return
-        }
-        uiPhase.value = 'expired'
-        currentJob.value = null
-        jobToken.value = ''
-        setUnfinishedJob(false)
-        return
-      }
-      schedulePoll(pendingSub)
-    }
-  }, 850)
-}
-
-async function handleCancelOrDelete(targetPhase: 'cancelled' | 'edit' = 'cancelled'): Promise<boolean> {
-  if (deleting.value) return false
-  pollGeneration++
+// 撤销同一轮上传、查询与取件。即使传输层迟到返回，原信号也永远失效。
+function stopTransfers() {
   stopPoll()
   activeAbort?.abort()
   activeAbort = null
+  verifyingStatus.value = false
+  submitting.value = false
+  downloading.value = false
+}
+
+function releaseJob(phase: UiPhase) {
+  stopTransfers()
+  currentJob.value = null
+  jobToken.value = ''
+  deleteError.value = ''
+  setUnfinishedJob(false)
+  uiPhase.value = phase
+}
+
+function recoverJob(reason = '尚未确认原任务的清理状态。') {
+  stopTransfers()
+  uiPhase.value = 'failed'
+  errorMessage.value = reason + ' 请核实状态或重试清理，文件不会自动重传。'
+}
+
+function applyServerJobState(job: ToolboxJob, pendingSub: Submission | null) {
+  const id = currentJob.value?.job_id
+  if (!id || job.job_id !== id || !jobToken.value) return recoverJob()
+  currentJob.value = job
+  deleteError.value = ''
+  if (isCleanupConfirmed(id, job)) {
+    if (job.status === 'failed') {
+      errorMessage.value = formatErrorMessage(
+        job.error?.message || '处理未完成，请检查文件后重试。', job.error?.file_index, job.error?.page_number,
+      )
+      releaseJob('failed')
+    } else if (job.status === 'expired') {
+      releaseJob('expired')
+    } else if (job.status === 'cleaned') {
+      if (!downloadStarted) errorMessage.value = '取件已结束，若未保存请使用原件重新处理。'
+      releaseJob(downloadStarted ? 'downloaded' : 'failed')
+    } else {
+      releaseJob(pendingCancelTargetPhase.value)
+    }
+  } else if (job.status === 'waiting' && pendingSub) {
+    uiPhase.value = 'waiting'
+    schedulePoll(pendingSub)
+  } else if (job.status === 'upload_ready' && pendingSub) {
+    void uploadAndPoll(id, pendingSub)
+  } else if (job.status === 'waiting' || job.status === 'upload_ready') {
+    recoverJob('原任务仍在等待上传，请先清理再重新提交。')
+  } else if (job.status === 'processing' || job.status === 'cancelling') {
+    uiPhase.value = job.status
+    schedulePoll(null)
+  } else if (job.status === 'ready' && job.result && job.result_expires_at &&
+      Date.parse(job.result_expires_at) > Date.now() && !downloadStarted) {
+    uiPhase.value = 'ready'
+  } else {
+    recoverJob(downloadStarted ? '下载已发起，清理尚未确认。' : undefined)
+  }
+}
+
+function schedulePoll(pendingSub: Submission | null) {
+  stopPoll()
+  pollTimer = setTimeout(() => void checkJob(pendingSub), 850)
+}
+
+async function checkJob(pendingSub: Submission | null) {
+  const job = currentJob.value
+  if (!job || !jobToken.value || deleting.value || verifyingStatus.value || downloading.value) return
+  stopPoll()
+  activeAbort ??= new AbortController()
+  const signal = activeAbort.signal
+  verifyingStatus.value = true
+  try {
+    const fresh = await getJob(job.job_id, jobToken.value, signal)
+    if (!signal.aborted) applyServerJobState(fresh, pendingSub)
+  } catch {
+    if (!signal.aborted) recoverJob()
+  } finally {
+    if (!signal.aborted) verifyingStatus.value = false
+  }
+}
+
+function verifyJobStatus() {
+  return checkJob(null)
+}
+
+async function handleCancelOrDelete(targetPhase: 'cancelled' | 'edit' = 'cancelled'): Promise<boolean> {
+  if (deleting.value || (submitting.value && !currentJob.value)) return false
+  stopTransfers()
   password.value = ''
   ownerPassword.value = ''
   pendingCancelTargetPhase.value = targetPhase
 
   const job = currentJob.value
-  const token = jobToken.value
-  if (!job || !token) {
-    currentJob.value = null
-    jobToken.value = ''
-    deleteError.value = ''
-    setUnfinishedJob(false)
-    uiPhase.value = targetPhase
+  if (!job) {
+    releaseJob(targetPhase)
     return true
   }
+  if (!jobToken.value) return false
 
   deleting.value = true
   deleteError.value = ''
   try {
-    const res = await cancelJob(job.job_id, token)
+    const res = await cancelJob(job.job_id, jobToken.value)
     if (res.cleanupConfirmed) {
-      currentJob.value = null
-      jobToken.value = ''
-      deleteError.value = ''
-      setUnfinishedJob(false)
-      uiPhase.value = targetPhase
+      releaseJob(targetPhase)
       return true
     }
-    if (res.httpStatus === 202 || res.job?.status === 'cancelling') {
-      if (res.job) currentJob.value = res.job
-      uiPhase.value = 'cancelling'
-      setUnfinishedJob(true, () => handleCancelOrDelete(targetPhase))
-      schedulePoll(null)
+    if (res.job?.job_id === job.job_id && res.job.status === 'cancelling') {
+      applyServerJobState(res.job, null)
       return false
     }
-    if (res.httpStatus === 404) {
-      deleteError.value = '服务端未找到该任务（可能已到期回收）。可点击“核实状态”或返回重做。'
-      currentJob.value = null
-      jobToken.value = ''
-      setUnfinishedJob(false)
-      uiPhase.value = 'expired'
-      return true
-    }
-    // 其他未确认清理的情况：保留凭据，不得丢弃
-    if (res.job) currentJob.value = res.job
-    deleteError.value = '服务端尚未确认临时文件清理完成，已保留本次任务凭据，请稍后点击“重试清理”或“核实状态”。'
-    setUnfinishedJob(true, () => handleCancelOrDelete(targetPhase))
-    return false
-  } catch (err) {
-    // 断网、503 cleanup_failed 等异常：严格保留 currentJob 和 jobToken，禁止返回空编辑态
-    deleteError.value =
-      err instanceof ToolboxApiError
-        ? `${err.message}（任务凭据已保留，可重试清理或核实状态）`
-        : '网络连接异常，服务端尚未确认清理。原任务凭据已保留，请恢复网络后点击“重试清理”或“核实状态”。'
-    setUnfinishedJob(true, () => handleCancelOrDelete(targetPhase))
-    return false
+  } catch {
+    // 中断或 503 和未知 404 一样，不说明原任务已释放。
   } finally {
     deleting.value = false
   }
-}
-
-async function verifyJobStatus() {
-  const job = currentJob.value
-  const token = jobToken.value
-  if (!job || !token || verifyingStatus.value) return
-  verifyingStatus.value = true
-  deleteError.value = ''
-  try {
-    const fresh = await getJob(job.job_id, token)
-    currentJob.value = fresh
-    applyServerJobState(fresh, null)
-  } catch (err) {
-    if (err instanceof ToolboxApiError && err.status === 404) {
-      currentJob.value = null
-      jobToken.value = ''
-      setUnfinishedJob(false)
-      uiPhase.value = 'expired'
-      return
-    }
-    deleteError.value =
-      err instanceof ToolboxApiError
-        ? err.message
-        : '仍无法连接内网服务，原任务凭据已保留，请稍后再试。'
-  } finally {
-    verifyingStatus.value = false
+  if (uiPhase.value === 'ready') {
+    deleteError.value = '服务端尚未确认清理，请重试清理或核实状态。'
+  } else {
+    recoverJob()
   }
+  return false
 }
 
 async function handleDownload() {
   const job = currentJob.value
-  const token = jobToken.value
-  if (!job || !token || uiPhase.value !== 'ready' || downloading.value) return
+  if (!job || !jobToken.value || uiPhase.value !== 'ready' || downloading.value ||
+      deleting.value || verifyingStatus.value || !resultSecondsLeft.value) return
+  activeAbort ??= new AbortController()
+  const signal = activeAbort.signal
   downloading.value = true
-  errorMessage.value = ''
   try {
-    const { blob } = await downloadJobResult(job.job_id, token)
+    const { blob } = await downloadJobResult(job.job_id, jobToken.value, signal)
+    if (signal.aborted) return
     const ext = job.result?.output_extension || tool.value.outputExt
-    const outName = lastOutputFilename.value.replace(/\.[^.]+$/, '') + ext
-    await saveBlob(blob, outName)
-    currentJob.value = null
-    jobToken.value = ''
-    setUnfinishedJob(false)
-    uiPhase.value = 'downloaded'
-  } catch (err) {
-    errorMessage.value = err instanceof ToolboxApiError ? err.message : '下载未完成或结果已过期，请用原件重新处理。'
-    uiPhase.value = 'failed'
-    currentJob.value = null
-    jobToken.value = ''
-    setUnfinishedJob(false)
+    await saveBlob(blob, lastOutputFilename.value.replace(/\.[^.]+$/, '') + ext)
+    if (signal.aborted) return
+    downloadStarted = true
+  } catch {
+    if (!signal.aborted) recoverJob('下载未完成，取件状态尚未确认。')
+    return
   } finally {
-    downloading.value = false
+    if (!signal.aborted) downloading.value = false
   }
+  await verifyJobStatus()
 }
 
 function returnToEdit() {
+  if (currentJob.value) return
   errorMessage.value = ''
   uiPhase.value = 'edit'
 }
+
+watch(uiPhase, phase => {
+  if (phase === 'edit' && activePdfDoc) void renderSinglePage(activePage.value)
+}, { flush: 'post' })
 
 watch(() => state.activeToolId, () => {
   void handleCancelOrDelete('edit')
@@ -1553,7 +1509,7 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="si-action"
-          :disabled="downloading || deleting"
+          :disabled="downloading || deleting || verifyingStatus || !!deleteError || !resultSecondsLeft"
           @click="handleDownload"
         >
           <ToolboxIcon name="download" />{{ downloading ? '正在下载…' : downloadButtonLabel }}
@@ -1598,7 +1554,11 @@ onBeforeUnmount(() => {
       <span class="si-success is-warn"><ToolboxIcon name="alert" /></span>
       <h2>{{ tool.title }}未完成</h2>
       <div class="si-desc">{{ errorMessage || '处理未能完成，请检查文件或参数后重试。' }}</div>
-      <div class="si-line" style="margin-top:24px">
+      <div v-if="currentJob" class="si-line" style="margin-top:24px">
+        <button type="button" class="si-outline" :disabled="deleting" @click="void handleCancelOrDelete()">重试清理</button>
+        <button type="button" class="si-action" :disabled="verifyingStatus || deleting" @click="void verifyJobStatus()">核实状态</button>
+      </div>
+      <div v-else class="si-line" style="margin-top:24px">
         <button type="button" class="si-outline" @click="goHome()">返回首页</button>
         <button type="button" class="si-action" @click="returnToEdit">返回文件列表</button>
       </div>

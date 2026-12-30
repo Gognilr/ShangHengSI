@@ -177,8 +177,10 @@ export function useToolboxState() {
   }
 
   function clearSelectedFiles() {
-    selectedFiles.value = []
-    state.clearVersion += 1
+    runWithLeaveGuard(() => {
+      selectedFiles.value = []
+      state.clearVersion += 1
+    }, '清空文件将清除本次任务')
   }
 
   function setUnfinishedJob(active: boolean, cleanupFn?: (() => Promise<boolean>) | null) {

@@ -148,6 +148,7 @@ export type JobStatus =
   | 'upload_ready'
   | 'processing'
   | 'cancelling'
+  | 'cleanup_failed'
   | 'ready'
   | 'failed'
   | 'cancelled'
@@ -431,8 +432,13 @@ export async function getJob(jobId: string, jobToken: string, signal?: AbortSign
     headers: { [JOB_TOKEN_HEADER]: jobToken },
     signal,
   })
-  if (!res.ok) throw await parseError(res)
+  if (res.status !== 200) throw await parseError(res)
   return (await res.json()) as ToolboxJob
+}
+
+export function isCleanupConfirmed(jobId: string, job: ToolboxJob): boolean {
+  return job.job_id === jobId && job.cleanup_confirmed === true &&
+    ['cancelled', 'expired', 'failed', 'cleaned'].includes(job.status)
 }
 
 export async function downloadJobResult(
@@ -476,10 +482,7 @@ export async function cancelJob(jobId: string, jobToken: string): Promise<Cancel
   }
   if (!res.ok) throw await parseError(res)
   const job = (await res.json()) as ToolboxJob
-  const cleanupConfirmed =
-    res.status === 200 &&
-    job.cleanup_confirmed !== false &&
-    job.status !== 'cancelling'
+  const cleanupConfirmed = res.status === 200 && isCleanupConfirmed(jobId, job)
   return { httpStatus: res.status, job, cleanupConfirmed }
 }
 
