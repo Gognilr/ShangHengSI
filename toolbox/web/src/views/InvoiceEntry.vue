@@ -443,7 +443,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-/* 1:1 恢复 D6 原图约 257×335 的视觉占位与分页位置，同时在内部严格保持真实 A4 (210:297) 等比适配不拉伸 */
+/* 外框与等比 A4 分离，仅在快捷预览中覆盖内层纸面装饰。 */
 .inv-stage {
   min-height: 375px;
   padding: 20px 10px;
@@ -452,7 +452,17 @@ onBeforeUnmount(() => {
   --preview-height: 335px;
   width: min(100%, 257px);
   min-height: 335px;
+  background: var(--paper);
+  box-shadow: var(--si-paper-shadow);
+  border-radius: 2px;
   display: grid;
   place-items: center;
+}
+.inv-preview-shell :deep(.invoice-print-preview) {
+  background: transparent;
+}
+.inv-preview-shell :deep(.sheet) {
+  border-radius: 0;
+  box-shadow: none;
 }
 </style>

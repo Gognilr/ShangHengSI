@@ -13,6 +13,91 @@ export interface CadBox2d {
   max: { x: number; y: number }
 }
 
+interface PlotView {
+  width: number
+  height: number
+  screenToWorld(p: CadBox2d['min']): CadBox2d['min']
+  getDrawingExtents(): CadBox2d | undefined
+  getSmartDrawingExtents(): Promise<CadBox2d | undefined>
+}
+
+// 引擎的智能范围会剔除零宽或零高的包围盒。小型线框图需把这些线也计入主体。
+// 只在空白带超过总跨度的 1/3 且一侧至少有 80% 图元时排除孤立组。
+function lineDrawingBounds(entities: Iterable<CadBox2d>): CadBox2d | undefined {
+  let boxes: CadBox2d[] = []
+  for (const b of entities) {
+    // 复杂或超大图仍走引擎的分时空间索引，避免在主线程重建完整索引。
+    if (boxes.length >= 4096 || ![b.min.x, b.min.y, b.max.x, b.max.y].every(Number.isFinite) ||
+        b.min.x > b.max.x || b.min.y > b.max.y) return
+    boxes.push(b)
+  }
+  if (!boxes.some(b => b.min.x === b.max.x || b.min.y === b.max.y)) return
+  for (const axis of ['x', 'y'] as const) {
+    boxes.sort((a, b) => a.min[axis] - b.min[axis])
+    const span = Math.max(...boxes.map(b => b.max[axis])) - boxes[0].min[axis]
+    let end = boxes[0].max[axis]
+    for (let i = 1; i < boxes.length; i++) {
+      if (boxes[i].min[axis] - end > span / 3) {
+        if (i <= boxes.length / 5) boxes = boxes.slice(i)
+        else if (i >= boxes.length * 4 / 5) boxes = boxes.slice(0, i)
+        else {
+          end = Math.max(end, boxes[i].max[axis])
+          continue
+        }
+        break
+      }
+      end = Math.max(end, boxes[i].max[axis])
+    }
+  }
+  return {
+    min: { x: Math.min(...boxes.map(b => b.min.x)), y: Math.min(...boxes.map(b => b.min.y)) },
+    max: { x: Math.max(...boxes.map(b => b.max.x)), y: Math.max(...boxes.map(b => b.max.y)) },
+  }
+}
+
+export async function selectPlotWindow(
+  view: PlotView, scope: 'extents' | 'smart' | 'display', entities: Iterable<CadBox2d> = [],
+): Promise<CadBox2d> {
+  let box: CadBox2d | undefined
+  if (scope === 'display') {
+    const tl = view.screenToWorld({ x: 0, y: 0 })
+    const br = view.screenToWorld({ x: view.width, y: view.height })
+    box = {
+      min: { x: Math.min(tl.x, br.x), y: Math.min(tl.y, br.y) },
+      max: { x: Math.max(tl.x, br.x), y: Math.max(tl.y, br.y) },
+    }
+  } else {
+    box = scope === 'smart'
+      ? lineDrawingBounds(entities) ?? await view.getSmartDrawingExtents() ?? view.getDrawingExtents()
+      : view.getDrawingExtents()
+  }
+  if (!box || ![box.min.x, box.min.y, box.max.x, box.max.y].every(Number.isFinite) ||
+      box.min.x > box.max.x || box.min.y > box.max.y) {
+    throw new Error('无法读取所选范围，请检查图形或更换出图范围。')
+  }
+  return box
+}
+
+// 固定比例的 fitBox 只控制缩放和居中。显式裁切可防止选区外的图元落入 A4 余白。
+// 仅包裹模型页的绘制指令，布局页仍由 CAD 引擎按原纸张和视口输出。
+export async function clipModelWindow(bytes: Uint8Array, config: FixedScalePlotConfig, pageIndex: number) {
+  const { PDFDocument, pushGraphicsState, rectangle, clip, endPath, popGraphicsState } = await import('pdf-lib')
+  const pdf = await PDFDocument.load(bytes)
+  const page = pdf.getPage(pageIndex)
+  const { width, height } = page.getSize()
+  const w = Math.min(width, Math.max(1, config.drawingWidthOnPaperMm * 72 / 25.4))
+  const h = Math.min(height, Math.max(1, config.drawingHeightOnPaperMm * 72 / 25.4))
+  const start = pdf.context.contentStream([
+    pushGraphicsState(), rectangle((width - w) / 2, (height - h) / 2, w, h), clip(), endPath(),
+  ])
+  const end = pdf.context.contentStream([popGraphicsState()])
+  page.node.normalize()
+  if (!page.node.wrapContentStreams(pdf.context.register(start), pdf.context.register(end))) {
+    throw new Error('无法按所选范围裁切图元，请检查图纸。')
+  }
+  return pdf.save()
+}
+
 export interface FixedScalePlotConfig {
   ratioDenominator: number
   mmPerUnit: number

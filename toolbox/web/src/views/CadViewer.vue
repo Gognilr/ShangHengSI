@@ -4,7 +4,7 @@ import ToolboxIcon from '../components/ToolboxIcon.vue'
 import { formatBytes } from '../api/toolbox'
 import { useToolboxState } from '../composables/useToolboxState'
 import { saveBlob } from '../shims/save'
-import { computeFixedScalePlotConfig, getInsunitsMmPerUnit, type CadBox2d } from '../utils/cadPlot'
+import { clipModelWindow, computeFixedScalePlotConfig, getInsunitsMmPerUnit, selectPlotWindow, type CadBox2d } from '../utils/cadPlot'
 import { getFileBadgeStyle, getFileExtension } from '../utils/fileRouting'
 
 interface CadLayerItem {
@@ -16,6 +16,7 @@ interface CadLayerItem {
 interface CadLayoutItem {
   name: string
   isModel: boolean
+  blockId: string
 }
 
 const { capabilities, selectedFiles, state, goHome, setSelectedFiles } = useToolboxState()
@@ -42,7 +43,8 @@ const activeLayout = ref<string>('Model')
 const unitLabel = ref<string>('图形单位')
 const zoomPercent = ref<number>(100)
 const layersOpen = ref(false)
-const dimensionsVisible = ref(true)
+const dimLayers = computed(() => layers.value.filter(l => /dim|标注|尺寸/i.test(l.name)))
+const dimensionsVisible = computed(() => dimLayers.value.some(l => l.visible))
 
 // 矢量出图预览与本机 PDF
 const plotPreviewUrl = ref<string>('')
@@ -219,25 +221,21 @@ function readDrawingMetadata() {
   }
   layers.value = nextLayers
 
-  const nextLayouts: CadLayoutItem[] = [{ name: 'Model', isModel: true }]
-  try {
-    const layoutDict = (
-      db as unknown as {
-        dictionaries?: { layouts?: { newIterator(): Iterable<{ layoutName?: string }> } }
-      }
-    ).dictionaries?.layouts
-    if (layoutDict) {
-      for (const layout of layoutDict.newIterator()) {
-        if (layout.layoutName && layout.layoutName !== 'Model') {
-          nextLayouts.push({ name: layout.layoutName, isModel: false })
-        }
-      }
-    }
-  } catch {
-    /* ignore */
+  const model = db.tables.blockTable.modelSpace.objectId
+  const entries = Array.from(db.objects.layout.newIterator()).sort((a, b) => a.tabOrder - b.tabOrder)
+  const nextLayouts: CadLayoutItem[] = []
+  for (const layout of entries) {
+    const blockId = layout.blockTableRecordId
+    if (!blockId || nextLayouts.some(item => item.blockId === blockId)) continue
+    const isModel = blockId === model
+    if (!isModel && !db.tables.blockTable.getIdAt(blockId)) continue
+    nextLayouts.push({ name: layout.layoutName, blockId, isModel })
+  }
+  if (!nextLayouts.some(item => item.isModel)) {
+    nextLayouts.unshift({ name: 'Model', blockId: model, isModel: true })
   }
   layouts.value = nextLayouts
-  activeLayout.value = 'Model'
+  activeLayout.value = nextLayouts.find(item => item.blockId === db.currentSpaceId)?.name ?? 'Model'
 
   const insunits = (db as unknown as { insunits?: number }).insunits ?? 0
   unitLabel.value = getInsunitsMmPerUnit(insunits).label
@@ -285,6 +283,8 @@ async function openCadFile(file: File | undefined) {
   }
 
   currentFile.value = file
+  modelWindow = {}
+  baseZoomByLayout.clear()
   zoomPercent.value = 100
   loading.value = true
   await nextTick()
@@ -308,6 +308,7 @@ async function openCadFile(file: File | undefined) {
       /* ignore */
     }
     readDrawingMetadata()
+    applyGridBackground()
     bindViewChanged()
     // 等待首帧自动适配完成后记录 100% 基准相机缩放值
     requestAnimationFrame(() => {
@@ -337,52 +338,78 @@ function onDrop(event: DragEvent) {
   if (f) void openCadFile(f)
 }
 
+function applyGridBackground() {
+  if (!docManager || !canvasHost.value) return
+  const view = docManager.curView
+  const color = getComputedStyle(canvasHost.value).getPropertyValue('--cad-background').trim()
+  view.backgroundColor = Number.parseInt(color.slice(1), 16)
+  // WebGL 清屏透明，网格留在真实图形下层，不进入 CAD 数据库或出图。
+  view.renderer.clearAlpha = 0
+  view.isDirty = true
+}
+
 function toggleLayer(item: CadLayerItem) {
-  if (!docManager?.curDocument?.database) return
-  try {
-    const rec = docManager.curDocument.database.tables.layerTable.getAt(item.name)
-    if (rec) {
-      item.visible = !item.visible
-      rec.isOff = !item.visible
-      ;(docManager.curView as unknown as { updateLayer?: (layer: unknown) => void })?.updateLayer?.(rec)
-    }
-  } catch {
-    /* ignore */
-  }
+  if (!docManager) return
+  const rec = docManager.curDocument.database.tables.layerTable.getAt(item.name)
+  if (!rec) return
+  if (!item.visible && rec.isFrozen) rec.isFrozen = false
+  rec.isOff = item.visible
+  docManager.curView.updateLayer(rec, { isOff: rec.isOff, standardFlags: rec.standardFlags })
+  item.visible = !rec.isOff && !rec.isFrozen
 }
 
 function toggleDimensionsOrLayers() {
-  const dimLayers = layers.value.filter(l => /dim|标注|尺寸/i.test(l.name))
-  if (dimLayers.length) {
-    dimensionsVisible.value = !dimensionsVisible.value
-    for (const l of dimLayers) {
-      if (l.visible !== dimensionsVisible.value) toggleLayer(l)
-    }
-  } else {
+  if (!dimLayers.value.length) {
     layersOpen.value = !layersOpen.value
+    return
+  }
+  const visible = !dimensionsVisible.value
+  for (const layer of dimLayers.value) {
+    if (layer.visible !== visible) toggleLayer(layer)
   }
 }
 
-function switchLayout(layoutName: string) {
-  if (!docManager) return
-  activeLayout.value = layoutName
+// 模型和布局各有相机。布局的纸张坐标不可代替模型视口。
+let modelWindow: Partial<Record<typeof plotOptions.scope, CadBox2d>> = {}
+const baseZoomByLayout = new Map<string, number>()
+
+function* modelEntityBounds(db: import('@mlightcad/data-model').AcDbDatabase) {
+  for (const entity of db.tables.blockTable.modelSpace.newIterator()) {
+    const layer = db.tables.layerTable.getAt(entity.layer)
+    if (layer?.isOff || layer?.isFrozen || layer?.isPlottable === false || entity.visibility === false) continue
+    yield entity.geometricExtents
+  }
+}
+
+async function switchLayout(item: CadLayoutItem) {
+  if (!docManager || !viewerModule || loading.value || exporting.value || item.name === activeLayout.value) return
+  const db = docManager.curDocument.database
+  const view = docManager.curView
+  loading.value = true
   try {
-    const dm = docManager as unknown as {
-      setActiveLayout?: (name: string) => void
-      curView?: {
-        activeLayoutName?: string
-        zoomToFitDrawing?: (timeout?: number, layoutBtrId?: string, onComplete?: () => void) => void
+    baseZoomByLayout.set(activeLayout.value, baseCameraZoom)
+    if (db.currentSpaceId === db.tables.blockTable.modelSpace.objectId) {
+      modelWindow = {}
+      for (const scope of ['display', 'extents', 'smart'] as const) {
+        modelWindow[scope] = await selectPlotWindow(view, scope, modelEntityBounds(db)).catch(() => undefined)
       }
     }
-    if (typeof dm.setActiveLayout === 'function') dm.setActiveLayout(layoutName)
-    else if (dm.curView) dm.curView.activeLayoutName = layoutName
+    if (!viewerModule.acapActivateLayoutByBtrId(db, item.blockId) ||
+        db.currentSpaceId !== item.blockId || view.activeLayoutBtrId !== item.blockId) {
+      throw new Error('图纸布局切换未完成，请检查布局。')
+    }
+    activeLayout.value = item.name
+    clearPlotPreview()
+    applyGridBackground()
+    await view.waitUntilIdle(15000)
     bindViewChanged()
-    dm.curView?.zoomToFitDrawing?.(undefined, undefined, () => {
-      captureBaseZoom()
-    })
-    requestAnimationFrame(() => captureBaseZoom())
-  } catch {
-    /* ignore */
+    baseCameraZoom = baseZoomByLayout.get(item.name) ?? view.internalCamera.zoom
+    syncZoomPercentFromCamera()
+    errorMessage.value = ''
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : '无法切换该布局。'
+  } finally {
+    loading.value = false
   }
 }
 
@@ -420,46 +447,6 @@ function zoomStep(factor: number) {
   }
 }
 
-function computeModelSpaceExtents(db: import('@mlightcad/data-model').AcDbDatabase): CadBox2d | null {
-  try {
-    const fromView = docManager?.curView?.getDrawingExtents?.()
-    if (
-      fromView &&
-      Number.isFinite(fromView.min.x) &&
-      Number.isFinite(fromView.max.x) &&
-      fromView.max.x >= fromView.min.x &&
-      fromView.max.y >= fromView.min.y
-    ) {
-      return {
-        min: { x: fromView.min.x, y: fromView.min.y },
-        max: { x: fromView.max.x, y: fromView.max.y },
-      }
-    }
-  } catch {
-    /* fallback to database extents */
-  }
-  let minX = Infinity
-  let minY = Infinity
-  let maxX = -Infinity
-  let maxY = -Infinity
-  try {
-    const iter = db.tables.blockTable.modelSpace.newIterator()
-    for (const ent of iter) {
-      const box = (ent as unknown as { geometricExtents?: { min: { x: number; y: number }; max: { x: number; y: number } } }).geometricExtents
-      if (box && Number.isFinite(box.min.x) && Number.isFinite(box.max.x)) {
-        if (box.min.x < minX) minX = box.min.x
-        if (box.min.y < minY) minY = box.min.y
-        if (box.max.x > maxX) maxX = box.max.x
-        if (box.max.y > maxY) maxY = box.max.y
-      }
-    }
-  } catch {
-    /* ignore */
-  }
-  if (!Number.isFinite(minX) || !Number.isFinite(maxX)) return null
-  return { min: { x: minX, y: minY }, max: { x: maxX, y: maxY } }
-}
-
 async function generateVectorPdf() {
   if (!docManager?.curDocument?.database || exporting.value) return
   exporting.value = true
@@ -471,55 +458,44 @@ async function generateVectorPdf() {
     let bytes: Uint8Array
     const extraNotices: string[] = []
 
-    if (plotOptions.scaleMode === 'fixed') {
-      const [{ acexPdfBuildRendererOptions }, { exportDatabaseToPdf }] = await Promise.all([
-        import('@mlightcad/cad-pdf-core'),
-        import('@mlightcad/pdf-renderer'),
-      ])
-      const extents = computeModelSpaceExtents(db)
-      if (!extents) {
-        throw new Error('未能读取图纸几何范围，无法按指定比例出图，请先改用“适合纸张”。')
-      }
-      const insunits = (db as unknown as { insunits?: number }).insunits ?? 0
-      const fixedCfg = computeFixedScalePlotConfig(extents, insunits, plotOptions.scaleRatio)
-      extraNotices.push(...fixedCfg.warnings)
-      const rendererOpts = acexPdfBuildRendererOptions(db, {
-        title: currentFile.value?.name || 'CAD 出图',
-        modelSpaceFit: 'extents',
-        exportLayouts: plotOptions.exportLayouts,
-        colorMode: plotOptions.colorMode,
-        textMode: plotOptions.textMode,
-        drawNoPlotLayers: false,
-      })
-      bytes = await exportDatabaseToPdf(db, {
-        ...rendererOpts,
-        paper: fixedCfg.paper,
-        marginMm: 0,
-        fitBox: fixedCfg.fitBox,
-        layouts: plotOptions.exportLayouts ? 'all' : 'current',
-      })
-    } else {
-      const { acexPdfExportDatabase } = await import('@mlightcad/cad-pdf-core')
-      let displayBox: CadBox2d | undefined
-      if (plotOptions.scope === 'display' && docManager.curView) {
-        const w = docManager.curView.width || 600
-        const h = docManager.curView.height || 360
-        const tl = docManager.curView.screenToWorld({ x: 0, y: 0 })
-        const br = docManager.curView.screenToWorld({ x: w, y: h })
-        displayBox = {
-          min: { x: Math.min(tl.x, br.x), y: Math.min(tl.y, br.y) },
-          max: { x: Math.max(tl.x, br.x), y: Math.max(tl.y, br.y) },
+    const view = docManager.curView
+    const inModel = db.currentSpaceId === db.tables.blockTable.modelSpace.objectId
+    const scope = plotOptions.scope
+    const exportModel = inModel || plotOptions.exportLayouts
+    const { acexPdfBuildRendererOptions } = await import('@mlightcad/cad-pdf-core')
+    const { exportDatabaseToPdf } = await import('@mlightcad/pdf-renderer')
+    const rendererOpts = acexPdfBuildRendererOptions(db, {
+      title: currentFile.value?.name || 'CAD 出图',
+      modelSpaceFit: scope,
+      exportLayouts: plotOptions.exportLayouts,
+      colorMode: plotOptions.colorMode,
+      textMode: plotOptions.textMode,
+      drawNoPlotLayers: false,
+    })
+    const fixed = plotOptions.scaleMode === 'fixed' && exportModel
+    if (exportModel && (fixed || scope === 'display')) {
+      const bounds = inModel ? await selectPlotWindow(view, scope, modelEntityBounds(db)) : modelWindow[scope]
+      if (!bounds) throw new Error('请先切换到模型确认对应的出图范围。')
+      if (fixed) {
+        const config = computeFixedScalePlotConfig(bounds, db.insunits, plotOptions.scaleRatio)
+        extraNotices.push(...config.warnings)
+        rendererOpts.fitBox = config.fitBox
+        rendererOpts.paper = config.paper
+        rendererOpts.marginMm = 0
+        bytes = await exportDatabaseToPdf(db, rendererOpts)
+        if (scope !== 'extents') {
+          // Model 为首个页签。原图缺失模型记录时，引擎也会将模型补在第一页。
+          bytes = await clipModelWindow(bytes, config, 0)
         }
+      } else {
+        rendererOpts.fitBox = bounds
+        bytes = await exportDatabaseToPdf(db, rendererOpts)
       }
-      bytes = await acexPdfExportDatabase(db, {
-        title: currentFile.value?.name || 'CAD 出图',
-        modelSpaceFit: plotOptions.scope,
-        displayBox,
-        exportLayouts: plotOptions.exportLayouts,
-        colorMode: plotOptions.colorMode,
-        textMode: plotOptions.textMode,
-        drawNoPlotLayers: false,
-      })
+    } else {
+      bytes = await exportDatabaseToPdf(db, rendererOpts)
+    }
+    if (!inModel || (plotOptions.exportLayouts && layouts.value.length > 1)) {
+      extraNotices.push('布局页沿用图纸自带的纸张和视口比例。')
     }
 
     const copy = new Uint8Array(bytes.byteLength)
@@ -527,13 +503,10 @@ async function generateVectorPdf() {
     const blob = new Blob([copy.buffer], { type: 'application/pdf' })
     plotPdfBlob.value = blob
     plotPreviewUrl.value = URL.createObjectURL(blob)
-    plotNotice.value =
-      plotOptions.scaleMode === 'fixed'
-        ? [
-            `已按指定比例 ${plotOptions.scaleRatio} 生成 A4 矢量 PDF（实物打印请选“实际大小 / 100%”并经 100 mm 纸样校尺确认）。`,
-            ...extraNotices,
-          ].join(' ')
-        : '已按本机矢量引擎生成适合纸张的 PDF，可先核对标题栏与中文标注再打印或保存。'
+    const notice = fixed
+      ? `模型已按指定比例 ${plotOptions.scaleRatio} 生成 A4 矢量 PDF（实物打印请选“实际大小 / 100%”并经 100 mm 纸样校尺确认）。`
+      : '已生成矢量 PDF，请核对标题栏与中文标注。'
+    plotNotice.value = [notice, ...extraNotices].join(' ')
     plotModalOpen.value = true
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : '本机生成矢量 PDF 失败，请重试。'
@@ -676,7 +649,17 @@ onBeforeUnmount(() => {
         <div v-for="(w, idx) in warnings" :key="idx" class="si-warn-box" style="margin-top:8px">{{ w }}</div>
 
         <div class="si-stage cad-stage">
-          <div ref="canvasHost" class="cad-canvas-host" />
+          <div class="cad-board">
+            <svg viewBox="0 0 384 262" aria-hidden="true">
+              <defs>
+                <pattern id="si-checker" width="16" height="16" patternUnits="userSpaceOnUse">
+                  <path d="M0 16V0H16" stroke="var(--cad-grid)" fill="none" />
+                </pattern>
+              </defs>
+              <rect width="384" height="262" fill="url(#si-checker)" />
+            </svg>
+            <div ref="canvasHost" class="cad-canvas-host" />
+          </div>
           <div v-if="loading" class="cad-mask">正在本机解析图纸与离线字库…</div>
         </div>
 
@@ -689,7 +672,7 @@ onBeforeUnmount(() => {
               :aria-pressed="dimensionsVisible"
               @click="toggleDimensionsOrLayers"
             >
-              <ToolboxIcon name="check" />尺寸标注
+              <ToolboxIcon v-if="dimensionsVisible" name="check" />尺寸标注
             </button>
             <button
               v-if="layers.length > 1"
@@ -725,7 +708,7 @@ onBeforeUnmount(() => {
             class="si-switch"
             style="flex:none"
             :aria-pressed="activeLayout === item.name"
-            @click="switchLayout(item.name)"
+            @click="switchLayout(item)"
           >
             {{ item.isModel ? '模型 (Model)' : item.name }}
           </button>
@@ -739,6 +722,7 @@ onBeforeUnmount(() => {
             type="button"
             class="si-chip"
             :class="{ 'si-dim': !layer.visible }"
+            :aria-pressed="layer.visible"
             @click="toggleLayer(layer)"
           >
             <span class="swatch" :style="{ backgroundColor: layer.colorHex }" />
@@ -866,19 +850,22 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.cad-stage {
-  padding: 12px;
-  min-height: 350px;
-}
-.cad-canvas-host {
-  width: 100%;
-  height: 360px;
-  background: #13283d;
+.cad-board {
+  width: min(100%, 520px);
+  aspect-ratio: 384 / 262;
+  background: var(--cad-background);
   border-radius: 5px;
   overflow: hidden;
   position: relative;
 }
+.cad-board > svg, .cad-canvas-host {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
 /* 确保第三方 CAD 控件默认叠加 chrome（命令行、工具条、指南针、通知铃铛）绝不漏出，仅保留矢量画布 */
+.cad-canvas-host :deep(.ml-ucs-icon),
 .cad-canvas-host :deep([class*="ac-ui"]),
 .cad-canvas-host :deep([class*="command"]),
 .cad-canvas-host :deep([class*="toolbar"]),
@@ -892,8 +879,8 @@ onBeforeUnmount(() => {
   inset: 0;
   display: grid;
   place-items: center;
-  background: rgba(19, 40, 61, 0.72);
-  color: #ffffff;
+  background: color-mix(in srgb, var(--cad-background) 72%, transparent);
+  color: var(--paper);
   font-weight: 500;
 }
 .layer-drawer {

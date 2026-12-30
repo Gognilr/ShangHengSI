@@ -139,7 +139,7 @@ function openDocumentSubset() {
             <ToolboxIcon name="plus" />追加文件
           </button>
           <button type="button" class="si-return" @click="triggerRepick">
-            <ToolboxIcon name="swap" />重新选择
+            <ToolboxIcon name="plus" />重新选择
           </button>
         </div>
       </div>
