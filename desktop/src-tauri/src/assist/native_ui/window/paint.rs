@@ -287,6 +287,44 @@ impl Canvas {
         let device_y = 124 + 27 * (names.len() as i32 - 1);
         let reason_y = device_y + 39 + 21 * (machine.len() as i32 - 1);
         let box_y = reason_y + 25 + 21 * (note.len() as i32 - 1);
+        let has = |key: &str| p.extras.iter().any(|e| e == key);
+        let mut details = Vec::new();
+        if p.control {
+            let mut copy = Vec::new();
+            if has("clipboard") {
+                copy.push("文字、图片");
+            }
+            if has("files") {
+                copy.push("文件和文件夹");
+            }
+            if !copy.is_empty() {
+                details.extend(self.wrap(
+                    &format!("双方可复制粘贴{}。", copy.join("、")),
+                    w - 106,
+                    13,
+                    false,
+                ));
+            }
+        }
+        let mut options = Vec::new();
+        if has("system_audio") {
+            options.push("听到电脑的系统声音");
+        }
+        if p.control && has("microphone") {
+            options.push("将管理员的麦克风声音传到这台电脑");
+        }
+        if p.control && has("display_settings") {
+            options.push("临时调整分辨率和缩放比例");
+        }
+        if !options.is_empty() {
+            details.extend(self.wrap(&format!("还可{}。", options.join("、")), w - 106, 13, false));
+        }
+        let box_h = if details.is_empty() {
+            68
+        } else {
+            49 + 21 * details.len() as i32
+        };
+        let screen_y = box_y + box_h + 27;
         let screen = self.wrap(&p.screen_label, w - 163, 13, false);
         if draw {
             self.rounded(27, 82, 52, 52, 26, 0xcaf0e6, 0xcaf0e6);
@@ -359,33 +397,65 @@ impl Canvas {
                     DT_LEFT,
                 );
             }
-            self.rounded(27, box_y, w - 54, 68, 11, self.tint, self.tint);
-            self.eye(44, box_y + 27, self.accent);
+            let (bg, ink) = if p.control {
+                (self.warm, self.orange)
+            } else {
+                (self.tint, self.accent)
+            };
+            self.rounded(27, box_y, w - 54, box_h, 11, bg, bg);
+            let title_y = box_y + if details.is_empty() { 34 } else { 22 };
+            if p.control {
+                self.path(
+                    44,
+                    title_y - 6,
+                    &[
+                        (0, 0),
+                        (12, 5),
+                        (7, 6),
+                        (11, 11),
+                        (9, 12),
+                        (5, 8),
+                        (4, 13),
+                        (0, 0),
+                    ],
+                    ink,
+                    1,
+                );
+            } else {
+                self.eye(44, title_y - 7, ink);
+            }
             self.text(
                 71,
-                box_y + 34,
+                title_y,
                 w - 106,
-                "仅查看屏幕",
-                14,
+                if p.control {
+                    "查看屏幕并操作鼠标和键盘"
+                } else {
+                    "仅查看屏幕"
+                },
+                if p.control { 13 } else { 14 },
                 true,
-                self.accent,
+                ink,
                 DT_LEFT,
             );
-            self.monitor(29, box_y + 89);
-            self.text(
-                48,
-                box_y + 95,
-                85,
-                "共享屏幕",
-                13,
-                false,
-                self.muted,
-                DT_LEFT,
-            );
+            for (i, text) in details.iter().enumerate() {
+                self.text(
+                    71,
+                    box_y + 46 + 21 * i as i32,
+                    w - 106,
+                    text,
+                    13,
+                    false,
+                    ink,
+                    DT_LEFT,
+                );
+            }
+            self.monitor(29, screen_y - 6);
+            self.text(48, screen_y, 85, "共享屏幕", 13, false, self.muted, DT_LEFT);
             for (i, t) in screen.iter().enumerate() {
                 self.text(
                     134,
-                    box_y + 95 + 21 * i as i32,
+                    screen_y + 21 * i as i32,
                     w - 161,
                     t,
                     13,
@@ -395,7 +465,7 @@ impl Canvas {
                 );
             }
         }
-        box_y + 113 + 21 * (screen.len() as i32 - 1) - 60
+        screen_y + 18 + 21 * (screen.len() as i32 - 1) - 60
     }
 
     fn eye(&self, x: i32, y: i32, c: u32) {
@@ -519,6 +589,21 @@ impl Canvas {
         } else {
             self.path(179 + extra, 20, &[(0, 0), (0, 24)], 0x486069, 1);
             (198 + extra, 32)
+        };
+        let audio = [
+            ("system_audio", "正在共享系统声音"),
+            ("microphone", "正在接收麦克风声音"),
+        ]
+        .into_iter()
+        .filter(|(key, _)| s.active_media.iter().any(|e| e == key))
+        .map(|(_, label)| label)
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let y = if audio.is_empty() {
+            y
+        } else {
+            self.text(x, y + 10, 232, &audio, 12, true, MINT, DT_LEFT);
+            y - 10
         };
         if control {
             self.path(
@@ -690,7 +775,7 @@ impl Canvas {
             View::Invite(p) => self.invite(p, draw),
             View::Bar(..) => 0,
             View::Permissions(s, _) => {
-                let count = transfers(s).count() as i32;
+                let count = permissions(s).count() as i32;
                 if draw {
                     self.text(
                         27,
@@ -713,14 +798,21 @@ impl Canvas {
                         DT_LEFT,
                     );
                     if count > 0 {
-                        for (row, (_, _, name)) in transfers(s).enumerate() {
+                        for (row, (id, key, name)) in permissions(s).enumerate() {
                             let y = 167 + 85 * row as i32;
+                            let status = if matches!(id, STOP_TEXT | STOP_FILES)
+                                || s.active_media.iter().any(|e| e == key)
+                            {
+                                "本次协助已开启"
+                            } else {
+                                "已授权，尚未开启"
+                            };
                             self.text(27, y, self.l.width - 137, name, 14, true, self.ink, DT_LEFT);
                             self.text(
                                 27,
                                 y + 20,
                                 self.l.width - 137,
-                                "本次协助已开启",
+                                status,
                                 12,
                                 false,
                                 self.muted,

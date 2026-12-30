@@ -16,6 +16,8 @@ mod window;
 /// 员工确认弹窗输入上下文。
 #[derive(Debug, Clone)]
 pub struct InvitePromptData {
+    pub control: bool,
+    pub extras: Vec<String>,
     pub admin_display_name: String,
     pub admin_device_name: String,
     pub admin_ip: Option<String>,
@@ -37,6 +39,7 @@ pub enum PromptDecision {
 /// 员工持续状态条显示数据。
 #[derive(Debug, Clone)]
 pub struct StatusBarSnapshot {
+    pub active_media: Vec<String>,
     pub extras: Vec<String>,
     pub admin_display_name: String,
     pub granted_mode: String, // "view_only" | "control"
@@ -171,6 +174,8 @@ pub struct StatusBarHandle {
     hwnd: Arc<std::sync::atomic::AtomicIsize>,
 }
 
+pub(super) type MediaListener = Box<dyn Fn(&str, bool) -> bool + Send + Sync>;
+
 impl StatusBarHandle {
     pub fn show(
         initial: StatusBarSnapshot,
@@ -219,8 +224,50 @@ impl StatusBarHandle {
         false
     }
 
-    pub fn update(&self, snapshot: StatusBarSnapshot) {
+    pub(super) fn media_listener(&self) -> MediaListener {
+        let state = self.state.clone();
+        let stop = self.stop_flag.clone();
+        #[cfg(windows)]
+        let hwnd = self.hwnd.clone();
+        Box::new(move |item, active| {
+            #[cfg(windows)]
+            if active && !window::visible(hwnd.load(Ordering::Acquire)) {
+                return false;
+            }
+            let Ok(mut s) = state.lock() else {
+                return false;
+            };
+            if !matches!(item, "system_audio" | "microphone" | "display_settings")
+                || stop.load(Ordering::Acquire)
+                || (active
+                    && (!s.extras.iter().any(|e| e == item)
+                        || (item != "system_audio" && s.granted_mode != "control")))
+            {
+                return false;
+            }
+            s.active_media.retain(|e| e != item);
+            if active {
+                s.active_media.push(item.into());
+            }
+            drop(s);
+            #[cfg(windows)]
+            window::refresh(hwnd.load(Ordering::Acquire));
+            true
+        })
+    }
+
+    pub fn update(&self, mut snapshot: StatusBarSnapshot) {
         if let Ok(mut g) = self.state.lock() {
+            // 续期只更新授权，声音等是否在用由当前本机进程即时回报。
+            snapshot.active_media = g
+                .active_media
+                .iter()
+                .filter(|e| {
+                    snapshot.extras.contains(e)
+                        && (snapshot.granted_mode == "control" || *e == "system_audio")
+                })
+                .cloned()
+                .collect();
             *g = snapshot;
         }
         #[cfg(windows)]

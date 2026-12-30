@@ -29,9 +29,15 @@ const REVOKE: i32 = 105;
 const END: i32 = 106;
 const STOP_TEXT: i32 = 107;
 const STOP_FILES: i32 = 108;
-const TRANSFERS: [(i32, &str, &str); 2] = [
+const STOP_AUDIO: i32 = 109;
+const STOP_MIC: i32 = 110;
+const STOP_DISPLAY: i32 = 111;
+const EXTRAS: [(i32, &str, &str); 5] = [
     (STOP_TEXT, "clipboard", "双向复制文字和图片"),
     (STOP_FILES, "files", "双向传输文件和文件夹"),
+    (STOP_AUDIO, "system_audio", "共享系统声音"),
+    (STOP_MIC, "microphone", "接收管理员的麦克风声音"),
+    (STOP_DISPLAY, "display_settings", "临时调整分辨率和缩放"),
 ];
 const UPDATE: u32 = WM_APP + 35;
 const CLASS: PCWSTR = w!("ShangHengEmployeeAssistV2");
@@ -50,12 +56,12 @@ pub(super) enum View {
     Result(Feedback),
 }
 
-fn transfers(
+fn permissions(
     s: &StatusBarSnapshot,
 ) -> impl Iterator<Item = (i32, &'static str, &'static str)> + '_ {
-    TRANSFERS
-        .into_iter()
-        .filter(|(_, key, _)| s.granted_mode == "control" && s.extras.iter().any(|e| e == key))
+    EXTRAS.into_iter().filter(|(_, key, _)| {
+        (s.granted_mode == "control" || *key == "system_audio") && s.extras.iter().any(|e| e == key)
+    })
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -302,7 +308,7 @@ impl Window {
                 (PRIMARY, "继续协助", w / 2 + 5, h - 66, 90, 40),
             ]),
             View::Permissions(s, _) => {
-                for (row, (id, _, _)) in transfers(s).enumerate() {
+                for (row, (id, _, _)) in permissions(s).enumerate() {
                     let y = 160 + row as i32 * 85 - self.layout.get().scroll;
                     if y >= 60 && y + 34 <= h - 73 {
                         list.push((id, "停止共享", w - 105, y, 78, 34));
@@ -417,7 +423,7 @@ impl Window {
         let l = self.layout.get();
         let buttons = self.buttons();
         unsafe {
-            for id in [STOP_TEXT, STOP_FILES] {
+            for (id, _, _) in EXTRAS {
                 if !buttons.iter().any(|b| b.0 == id) {
                     if let Some(button) = self.button(id) {
                         let _ = DestroyWindow(button);
@@ -495,13 +501,25 @@ impl Window {
                 .borrow()
                 .as_ref()
                 .is_some_and(|old| old.extras != snap.extras);
+        let media_changed = self
+            .snapshot
+            .borrow()
+            .as_ref()
+            .is_some_and(|old| old.active_media != snap.active_media);
+        let reset_time = self
+            .snapshot
+            .borrow()
+            .as_ref()
+            .is_none_or(|old| old.elapsed_seconds != snap.elapsed_seconds);
         self.snapshot.replace(Some(snap.clone()));
-        self.tick.set(Instant::now());
-        if change {
+        if reset_time {
+            self.tick.set(Instant::now());
+        }
+        if change || media_changed {
             if let Some(panel) = self.panel.take() {
                 panel.store(true, Ordering::Release);
             }
-            if !self.relayout() {
+            if change && !self.relayout() {
                 self.outcome.set(Some(PromptDecision::CancelledExternally));
             }
         }
@@ -567,7 +585,7 @@ impl Window {
             return;
         }
         if let View::Permissions(s, notify) = &self.view {
-            if let Some((_, extra, _)) = transfers(s).find(|(button, _, _)| *button == id) {
+            if let Some((_, extra, _)) = permissions(s).find(|(button, _, _)| *button == id) {
                 notify(StatusBarAction::Revoke(extra));
             }
             self.outcome.set(Some(PromptDecision::Reject));

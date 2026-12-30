@@ -391,6 +391,11 @@ pub enum AgentEvent {
         #[serde(default)]
         capture_height: u32,
     },
+    MediaState {
+        session_id: String,
+        extra: String,
+        active: bool,
+    },
     ExtraRevoked {
         session_id: String,
         extra: String,

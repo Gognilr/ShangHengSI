@@ -68,7 +68,7 @@
     "revoke_extra": {
       "description": "仅收回本次已获准的一项。员工端先执行本机撤销，收到同会话同项目的肯定回执后再同步心跳。不能用此命令授予权限。",
       "required_fields": ["type", "session_id", "extra"],
-      "allowed_extras": ["clipboard", "files"]
+      "allowed_extras": ["clipboard", "files", "system_audio", "microphone", "display_settings"]
     },
     "downgrade_mode": {
       "description": "员工端点击收回控制或后端续期返回降权时，立即在本机截断键鼠输入",
@@ -141,6 +141,10 @@
         "capture_height",
         "timestamp_unix"
       ]
+    },
+    "media_state": {
+      "required_fields": ["type", "session_id", "extra", "active"],
+      "description": "仅受助端组件报告本会话已授权的 system_audio、microphone 或 display_settings 实际启停，不含音频内容，不授予权限。"
     },
     "extra_revoked": {
       "required_fields": ["type", "session_id", "extra", "enforced_locally"],

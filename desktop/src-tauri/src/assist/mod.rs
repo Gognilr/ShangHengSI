@@ -778,6 +778,8 @@ fn run_invite_prompt_flow(
     {
         show_employee_confirm_dialog(
             InvitePromptData {
+                control: invite.requested_mode == "control",
+                extras: requested.extras.clone(),
                 admin_display_name: invite.admin_display_name.clone(),
                 admin_device_name: invite.admin_device_name.clone(),
                 admin_ip: invite.admin_ip.clone(),
@@ -1043,6 +1045,7 @@ struct PairUpdates {
 }
 
 pub(crate) struct SessionAgentTracker {
+    media_status: std::sync::OnceLock<native_ui::MediaListener>,
     updates: Mutex<PairUpdates>,
     // 每项只允许收回一次。收到本机执行回执后才把这一项送入员工心跳。
     revocations: Mutex<Vec<(String, bool)>>,
@@ -1070,6 +1073,7 @@ impl SessionAgentTracker {
             session_id,
             connected: AtomicBool::new(false),
             updates: Mutex::default(),
+            media_status: Default::default(),
             revocations: Mutex::default(),
             downgraded: AtomicBool::new(false),
             expected_screen: screen.into(),
@@ -1100,7 +1104,13 @@ impl SessionAgentTracker {
     }
 
     fn revoke_extra(&self, extra: &str) -> Option<AgentCommand> {
-        if self.requested_mode != "control" || !matches!(extra, "clipboard" | "files") {
+        if extra != "system_audio"
+            && (self.requested_mode != "control"
+                || !matches!(
+                    extra,
+                    "clipboard" | "files" | "microphone" | "display_settings"
+                ))
+        {
             self.request_stop("connect_failed");
             return None;
         }
@@ -1145,6 +1155,7 @@ impl SessionAgentTracker {
             | AgentEvent::OnceConsumed { session_id, .. }
             | AgentEvent::Connecting { session_id, .. }
             | AgentEvent::Connected { session_id, .. }
+            | AgentEvent::MediaState { session_id, .. }
             | AgentEvent::ExtraRevoked { session_id, .. }
             | AgentEvent::ModeChanged { session_id, .. }
             | AgentEvent::CaptureDegraded { session_id, .. }
@@ -1193,6 +1204,26 @@ impl SessionAgentTracker {
                 {
                     self.connected.store(true, Ordering::SeqCst);
                 } else {
+                    self.request_stop("connect_failed");
+                }
+            }
+            AgentEvent::MediaState { extra, active, .. } => {
+                // 组件仅回报实际状态，不能依靠事件扩大授权或复活已收回的项。
+                if (active
+                    && (!self.connected.load(Ordering::Acquire)
+                        || self.stop_flag.load(Ordering::Acquire)
+                        || (extra != "system_audio"
+                            && (self.downgrade_requested.load(Ordering::Acquire)
+                                || self.downgraded.load(Ordering::Acquire)))
+                        || !self
+                            .revocations
+                            .lock()
+                            .is_ok_and(|r| !r.iter().any(|(e, _)| e == &extra))))
+                    || !self
+                        .media_status
+                        .get()
+                        .is_some_and(|notify| notify(&extra, active))
+                {
                     self.request_stop("connect_failed");
                 }
             }
@@ -1315,6 +1346,7 @@ fn start_session_worker(
         let accepted_extras = scope.extras.clone();
         Some(StatusBarHandle::show(
             StatusBarSnapshot {
+                active_media: vec![],
                 extras: accepted_extras.clone(),
                 admin_display_name: brief.peer_display_name.clone(),
                 granted_mode: granted_mode.clone(),
@@ -1347,7 +1379,11 @@ fn start_session_worker(
                         .and_then(|g| {
                             g.running
                                 .get(&expected_id)
-                                .filter(|r| r.role == "target" && r.granted_mode == "control")
+                                .filter(|r| {
+                                    r.role == "target"
+                                        && (r.granted_mode == "control"
+                                            || action == StatusBarAction::Revoke("system_audio"))
+                                })
                                 .and_then(|r| r.agent.clone())
                         });
                     // 先本机执行；组件缺失、写入失败或没有本机回执都停止，不等待网络。
@@ -1362,6 +1398,9 @@ fn start_session_worker(
         None
     };
 
+    if let Some(bar) = &status_bar {
+        let _ = tracker.media_status.set(bar.media_listener());
+    }
     let visible = status_bar
         .as_ref()
         .is_some_and(StatusBarHandle::wait_visible);
@@ -1688,25 +1727,22 @@ fn session_heartbeat_loop(
                         .extras
                         .iter()
                         .any(|e| !scope.extras.contains(e) || (target && revoked.contains(e)))
-                    || (mode == "view_only"
-                        && next
-                            .extras
-                            .iter()
-                            .any(|e| matches!(e.as_str(), "clipboard" | "files")))
+                    || (mode == "view_only" && next.extras.iter().any(|e| e != "system_audio"))
                 {
                     break;
                 }
-                if mode == "control" {
-                    for extra in scope.extras.iter().filter(|e| !next.extras.contains(e)) {
-                        if let Some(cmd) = tracker.revoke_extra(extra) {
-                            if agent.send(&cmd).is_err() {
-                                tracker.request_stop("connect_failed");
-                            }
+                // 仅查看仍可独立收回系统声音。其余项在降权命令中一起截断。
+                for extra in scope.extras.iter().filter(|e| {
+                    (mode == "control" || *e == "system_audio") && !next.extras.contains(e)
+                }) {
+                    if let Some(cmd) = tracker.revoke_extra(extra) {
+                        if agent.send(&cmd).is_err() {
+                            tracker.request_stop("connect_failed");
                         }
                     }
-                    if stop_flag.load(Ordering::SeqCst) {
-                        break;
-                    }
+                }
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
                 }
                 scope = next;
                 if mode != "view_only" && mode != last_mode {
@@ -1752,6 +1788,7 @@ fn session_heartbeat_loop(
                         run.elapsed_at = (!connecting).then(Instant::now);
                         if let Some(bar) = run.status_bar.as_ref() {
                             let snapshot = StatusBarSnapshot {
+                                active_media: vec![],
                                 extras: scope.extras.clone(),
                                 admin_display_name: run.peer_display_name.clone(),
                                 granted_mode: mode,

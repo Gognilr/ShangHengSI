@@ -4,6 +4,155 @@ use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
 #[test]
+#[ignore = "独立桌面，虚构权限和组件状态，不访问音频或更改显示"]
+fn media_permissions() {
+    use crate::assist::SessionAgentTracker;
+    unsafe {
+        // 该测试只有按钮。仅当前测试线程不创建输入法窗口，避免其辅助线程占用隔离桌面。
+        #[link(name = "imm32")]
+        extern "system" {
+            fn ImmDisableIME(thread: u32) -> BOOL;
+        }
+        assert!(ImmDisableIME(0).as_bool());
+        let original = GetThreadDesktop(GetCurrentThreadId()).unwrap();
+        let name = wide(&format!("SI-Media-{}", std::process::id()));
+        let isolated = CreateDesktopW(
+            PCWSTR(name.as_ptr()),
+            None,
+            None,
+            Default::default(),
+            0x01ff,
+            None,
+        )
+        .unwrap();
+        SetThreadDesktop(isolated).unwrap();
+        let open = |view| {
+            let win = Window::open(view, Arc::default()).unwrap();
+            assert!(win.layout(
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1024,
+                    bottom: 600
+                },
+                96
+            ));
+            assert!(win.controls_visible());
+            win
+        };
+        let extras: Vec<String> = ["system_audio", "microphone", "display_settings"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let mut prompt = InvitePromptData {
+            admin_display_name: "王磊".into(),
+            admin_device_name: "IT-HELP01".into(),
+            admin_ip: Some("192.0.2.9".into()),
+            reason_label: "打印排查".into(),
+            reason_note: Some("一起检查打印设置，解决报销单右侧内容打印不全的问题。".into()),
+            deadline: Instant::now() + Duration::from_secs(46),
+            screen_label: "主显示器　1920 × 1080".into(),
+            control: true,
+            extras: extras.clone(),
+        };
+        prompt.extras.extend(["clipboard".into(), "files".into()]);
+        let invite = open(View::Invite(prompt));
+        capture(&invite, "06-request-all");
+        SendMessageW(invite.button(PRIMARY).unwrap(), BM_CLICK, None, None);
+        assert_eq!(invite.run(), PromptDecision::Accept);
+        let mut s = StatusBarSnapshot {
+            admin_display_name: "王磊".into(),
+            screen_id: "Display0".into(),
+            screen_label: "主显示器　1920 × 1080".into(),
+            granted_mode: "control".into(),
+            elapsed_seconds: Some(4106),
+            extras,
+            active_media: vec![],
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let notify: Arc<dyn Fn(StatusBarAction) + Send + Sync> =
+            Arc::new(move |a| tx.send(a).unwrap());
+        let state = Arc::new(Mutex::new(s.clone()));
+        let bar = open(View::Bar(state.clone(), notify.clone()));
+        let handle = StatusBarHandle {
+            state: state.clone(),
+            stop_flag: Arc::default(),
+            hwnd: Arc::new(AtomicIsize::new(bar.hwnd.0 as isize)),
+        };
+        let tracker = SessionAgentTracker::new(
+            "A".into(),
+            Arc::default(),
+            Arc::default(),
+            "Display0",
+            "192.0.2.5",
+            "control",
+        );
+        tracker.connected.store(true, Ordering::Release);
+        assert!(tracker.media_status.set(handle.media_listener()).is_ok());
+        let event = |sid: &str, item: &str, active| {
+            serde_json::from_value(serde_json::json!({
+                "type":"media_state","session_id":sid,"extra":item,"active":active
+            }))
+            .unwrap()
+        };
+        tracker.handle_event(event("B", "microphone", true));
+        assert!(state.lock().unwrap().active_media.is_empty());
+        tracker.handle_event(event("A", "system_audio", true));
+        tracker.handle_event(event("A", "microphone", true));
+        handle.update(s.clone());
+        SendMessageW(bar.hwnd, UPDATE, None, None);
+        s = state.lock().unwrap().clone();
+        assert_eq!(s.active_media, ["system_audio", "microphone"]);
+        capture(&bar, "28-bar");
+        for (id, item) in [
+            (STOP_MIC, "microphone"),
+            (STOP_DISPLAY, "display_settings"),
+            (STOP_AUDIO, "system_audio"),
+        ] {
+            let access = open(View::Permissions(s.clone(), notify.clone()));
+            if id == STOP_MIC {
+                capture(&access, "28-access");
+            } else {
+                assert!(access.button(STOP_MIC).is_none());
+            }
+            SendMessageW(access.button(id).unwrap(), BM_CLICK, None, None);
+            assert_eq!(rx.try_recv(), Ok(StatusBarAction::Revoke(item)));
+            assert!(tracker.revoke_extra(item).is_some());
+            tracker.handle_event(event("A", item, false));
+            tracker.handle_event(
+                serde_json::from_value(serde_json::json!({
+                    "type":"extra_revoked", "session_id":"A","extra":item,"enforced_locally":true
+                }))
+                .unwrap(),
+            );
+            assert!(!tracker.waiting_for_extra() && !tracker.stop_flag.load(Ordering::Acquire));
+            s.extras.retain(|e| e != item);
+            if id == STOP_DISPLAY {
+                s.granted_mode = "view_only".into();
+            }
+            handle.update(s.clone());
+            s = state.lock().unwrap().clone();
+        }
+        assert!(s.active_media.is_empty());
+        tracker.handle_event(event("A", "microphone", true));
+        assert!(tracker.stop_flag.load(Ordering::Acquire));
+        let view = SessionAgentTracker::new(
+            "V".into(),
+            Arc::default(),
+            Arc::default(),
+            "Display0",
+            "192.0.2.8",
+            "view_only",
+        );
+        assert!(view.revoke_extra("system_audio").is_some());
+        drop(handle);
+        drop(bar);
+        SetThreadDesktop(original).unwrap();
+        CloseDesktop(isolated).unwrap();
+    }
+}
+
+#[test]
 #[ignore = "仅隔离桌面，虚构两项授权与员工操作"]
 fn clipboard_permissions() {
     unsafe {
@@ -20,6 +169,7 @@ fn clipboard_permissions() {
         .unwrap();
         SetThreadDesktop(isolated).unwrap();
         let mut s = StatusBarSnapshot {
+            active_media: vec![],
             admin_display_name: "王磊".into(),
             granted_mode: "control".into(),
             screen_id: "Display0".into(),
@@ -116,6 +266,8 @@ fn employee_windows() {
             win
         };
         let mut prompt = InvitePromptData {
+            control: false,
+            extras: vec![],
             admin_display_name: "王磊".into(),
             admin_device_name: "IT-HELP01".into(),
             admin_ip: Some("192.0.2.9".into()),
@@ -154,6 +306,7 @@ fn employee_windows() {
             assert_eq!(win.run(), PromptDecision::Reject);
         }
         let mut snap = StatusBarSnapshot {
+            active_media: vec![],
             extras: vec![],
             admin_display_name: "王磊".into(),
             granted_mode: "view_only".into(),
