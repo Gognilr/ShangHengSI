@@ -57,17 +57,20 @@ const endReason = computed(() => {
 })
 const summary = computed(() => {
   if (waiting.value) return [`等待${name.value}确认`, '对方需要在电脑上选择是否允许本次协助。']
-  if (!ended.value) return [`正在连接${name.value}的电脑`, '对方已同意，连接成功后才会出现共享画面。']
+  if (!ended.value) return [`正在连接${name.value}的电脑`, '对方已同意，正在等待接通确认。']
   if (completed.value) return ['远程协助已结束', `已断开与${name.value}的连接，共享画面已关闭。`]
+  // 原生窗口可能先于服务端的接通确认绘出首帧。只按已确认的授权和接通时间作提示。
+  const accepted = Boolean(props.session.accepted_at)
+  const interrupted = accepted ? '对方已同意，但未确认接通。你可能已看到共享画面。' : '未能确认接通。'
   switch (props.session.end_reason) {
-    case 'target_rejected': return ['对方已拒绝本次邀请', '对方的屏幕没有共享。']
-    case 'admin_cancelled': return ['邀请已撤回', '本次邀请已失效。']
-    case 'admin_ended': return ['已取消连接', '未连接到对方电脑。']
+    case 'target_rejected': return accepted ? ['已取消连接', interrupted] : ['对方已拒绝本次邀请', '对方的屏幕没有共享。']
+    case 'admin_cancelled': return accepted ? ['已取消连接', interrupted] : ['邀请已撤回', '本次邀请已失效。']
+    case 'admin_ended': return ['已取消连接', interrupted]
     case 'invite_expired':
     case 'invite_timeout': return ['邀请已失效', '对方未在规定时间内回应。']
-    case 'connect_timeout': return ['连接超时', '未能在规定时间内连接到对方电脑。']
-    case 'connect_failed': return ['连接失败', '未连接到对方电脑，未获得查看或操作权限。']
-    default: return [props.session.accepted_at ? '连接已停止' : '邀请已失效', endReason.value]
+    case 'connect_timeout': return ['连接超时', interrupted]
+    case 'connect_failed': return ['连接失败', interrupted]
+    default: return accepted ? ['连接已停止', `${endReason.value}。${interrupted}`] : ['邀请已失效', endReason.value]
   }
 })
 
