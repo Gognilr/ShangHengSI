@@ -983,3 +983,98 @@ def test_leaks_in_party_description_listed_and_keepable(db_sessionmaker, alice, 
     assert (hit["section"], hit["loc"], hit["text"], hit["keepable"], body["other"]) == ("主体说明", "OUT", "13912345678", True, 0)
     after = c.post(f"{url}/keep", json={k: hit[k] for k in ("loc", "char_start", "char_end")}, headers=h).json()
     assert after["items"] == []
+
+
+def test_party_spot_stays_local_through_submission_and_worker(db_sessionmaker, alice, ready_task, llm):
+    from app.db.models import RedactionExclusion
+
+    user, c, h = alice
+    task = ready_task(user)
+    sent = llm("normal")
+    phone = "13912345678"
+    with db_sessionmaker() as db:
+        party = db.scalar(select(Party).where(Party.task_id == task.id, Party.is_our_party.is_(False)))
+        party.country = party.org_type = phone
+        db.commit()
+
+    root = f"{API_PREFIX}/tasks/{task.id}"
+    url = f"{root}/redaction/leaks"
+    first, second = c.get(url).json()["items"]
+    assert first["text"] == second["text"] == phone and first["char_start"] < second["char_start"]
+    for hit, remaining in ((first, [second]), (second, [])):
+        spot = {key: hit[key] for key in ("loc", "char_start", "char_end")}
+        result = c.post(f"{url}/keep", json=spot, headers=h)
+        assert result.status_code == 200 and result.json()["items"] == remaining
+        checked = c.post(f"{root}/runs/outbound-block", json={}, headers=h)
+        if remaining:
+            assert checked.status_code == 409 and checked.json()["code"] == "OUTBOUND_BLOCKED"
+        else:
+            assert checked.json() == {"passed": True}
+        assert sent == []
+    created = post_run(c, h, task.id)
+    assert created.status_code == 201 and sent == []
+    rid = created.json()["id"]
+    execute(db_sessionmaker, rid)
+    assert sent
+    for request in sent:
+        text = json.loads(request.content)["messages"][1]["content"]
+        header = next(line for line in text.splitlines() if line.startswith("【主体说明】"))
+        assert header.count(phone) == text.count(phone) == 2
+    with db_sessionmaker() as db:
+        assert db.get(ReviewRun, uuid.UUID(rid)).status == "completed"
+        rows = db.scalars(select(RedactionExclusion).where(RedactionExclusion.task_id == task.id)).all()
+        assert len(rows) == 2 and all(r.scope == "spot" and str(r.run_id) == rid for r in rows)
+
+
+def test_party_spot_rejects_copies_changes_and_expiry(db_sessionmaker, alice, ready_task, llm):
+    from app.db.base import utcnow
+    from app.db.models import RedactionExclusion
+    from app.redaction.recheck import load_spot_grants, recheck
+    from app.review.prompt import build_messages
+    from app.review.service import build_context
+
+    user, c, h = alice
+    task = ready_task(user)
+    sent = llm("normal")
+    phone = "13912345678"
+    with db_sessionmaker() as db:
+        party = db.scalar(select(Party).where(Party.task_id == task.id, Party.is_our_party.is_(False)))
+        party.country = phone
+        db.commit()
+    url = f"{API_PREFIX}/tasks/{task.id}/redaction/leaks"
+    [hit] = c.get(url).json()["items"]
+    spot = {key: hit[key] for key in ("loc", "char_start", "char_end")}
+    assert c.post(f"{url}/keep", json=spot, headers=h).json()["items"] == []
+    with db_sessionmaker() as db:
+        t = db.get(Task, task.id)
+        ctx = build_context(db, t, stance=t.stance, source=t.source, user_note=None, main_doc_type="contract")
+        header = ctx.outbound_text.partition("\n")[0]
+        ctx.company_profile = "示例\n" + header
+        messages = build_messages(ctx)
+        text = "\n".join(m["content"] for m in messages)
+        kept = load_spot_grants(db, t.id)
+        reasons = recheck(text, real_values=[], terms=[], kept=kept, spans=messages.spans)
+        assert [(r.category, r.position) for r in reasons] == [("PHONE", text.index(phone))]
+        strong = recheck(text, real_values=[phone], terms=[phone], kept=kept, spans=messages.spans)
+        assert {r.category for r in strong if r.position == text.rindex(phone)} == {"MAP", "TERM"}
+
+        # 同一位置同值，变更主体说明的其他字段或材料版本后也必须重新确认。
+        party = db.get(Party, party.id)
+        party.org_type = "虚构新类型"
+        db.flush()
+        assert not load_spot_grants(db, t.id)
+        db.rollback()
+        t.material_version += 1
+        assert not load_spot_grants(db, t.id)
+        db.rollback()
+
+    created = post_run(c, h, task.id)
+    assert created.status_code == 201
+    rid = created.json()["id"]
+    with db_sessionmaker() as db:
+        grant = db.scalar(select(RedactionExclusion).where(RedactionExclusion.task_id == task.id))
+        grant.expires_at = utcnow()
+        db.commit()
+    execute(db_sessionmaker, rid)
+    with db_sessionmaker() as db:
+        assert db.get(ReviewRun, uuid.UUID(rid)).status == "blocked" and sent == []

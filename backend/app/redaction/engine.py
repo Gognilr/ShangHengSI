@@ -1993,7 +1993,7 @@ def refresh_if_blocked(db: Session, task: Task, *, already_blocked: bool = False
     if not already_blocked:
         ctx = recheck_context(db, task.id)
         if not recheck(build_outbound_text(db, task), real_values=ctx.real_values, terms=ctx.terms,
-                       placeholders=ctx.placeholders, kept=ctx.kept):
+                       placeholders=ctx.placeholders, kept=ctx.kept, loc="OUT"):
             return
     existing = _existing_parties(db, task)
     _run(db, task, _current_overrides(existing), existing)
@@ -2542,6 +2542,22 @@ class OutboundBuild:
     line_sources: dict[str, tuple[outbound.SourceSpan, ...]] | None = None
 
 
+def _outbound_parties(db: Session, task: Task, *, body: str | None = None,
+                      stance: str | None = None) -> list[outbound.PartyInfo]:
+    parties = db.scalars(select(Party).where(Party.task_id == task.id))
+    # 仅选定部分文件时，不披露只出现在其他材料中的主体。
+    return [outbound.PartyInfo(p.code, p.role_label, p.country, p.org_type, p.is_our_party, stance=stance or task.stance)
+            for p in parties if body is None or (p.code and p.code in body)]
+
+
+def party_spot_source(db: Session, task: Task) -> str:
+    """确认页生成的主体说明没有正文节点。只接受可完整对齐的单行，日期说明不在授权内。"""
+    if task.kind != "review":
+        return ""
+    line = outbound.party_description(_outbound_parties(db, task))
+    return line if "\n" not in line and "\r" not in line else ""
+
+
 def build_outbound(db: Session, task: Task, mode: str | None = None, *, file_ids: Sequence[str] | None = None,
                    stance: str | None = None) -> OutboundBuild:
     """9.7 外发文本：【主体说明】+ 各正文节点一行；报价明细表整表换成一行汇总（需要解密原文识别表格）。
@@ -2562,14 +2578,10 @@ def build_outbound(db: Session, task: Task, mode: str | None = None, *, file_ids
         chosen = {uuid.UUID(str(fid)) for fid in file_ids}
         rows = [r for r in rows if r.file_id in chosen]
     # 仅取 _body_rows 的结果。即便旧任务缓存了脱敏后的页眉页脚，也不得拼回模型请求。
-    parties = list(db.scalars(select(Party).where(Party.task_id == task.id)))
     texts = _node_texts(rows)
     nodes = [NodeIn(r.loc, texts[r.loc], r.clause_no) for r in rows]
     redacted = {r.loc: r.redacted_text or "" for r in rows}
-    if file_ids is not None:
-        # 主体说明也属于实发内容，不披露只出现在其他材料中的主体。
-        body = "\n".join(redacted.values())
-        parties = [p for p in parties if p.code and p.code in body]
+    body = "\n".join(redacted.values()) if file_ids is not None else None
     docx = tables.docx_contexts(nodes, _docx_grids(db, task))
     quote_tables = quotes.find_quote_tables(nodes, redacted, docx=docx)
     seqs = None if file_ids is None else {f.seq for f in db.scalars(select(TaskFile).where(
@@ -2577,8 +2589,7 @@ def build_outbound(db: Session, task: Task, mode: str | None = None, *, file_ids
     check_nodes, check_files = load_inputs(db, task.id, file_ids=None if file_ids is None else chosen)
     line_sources = {}
     text = outbound.build(
-        [outbound.PartyInfo(p.code, p.role_label, p.country, p.org_type, p.is_our_party, stance=stance or task.stance)
-         for p in parties],
+        _outbound_parties(db, task, body=body, stance=stance),
         [(n.loc, n.clause_no, redacted.get(n.loc, "")) for n in nodes],
         quote_tables,
         table_notes=table_notes(check_nodes, check_files),

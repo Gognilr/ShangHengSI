@@ -354,7 +354,19 @@ def _spot_matched(category: str, start: int, end: int, key: str, spot_grants: Se
     if not spot_grants or not text:
         return False
     key_digest = _digest(key).hex()
-    # 1. 逐段检查（如 leaks.find_leaks）直接传入了节点 loc
+    # OUT 仅来自本机生成的外发全文首行，或实际请求标明的主体说明。不能按消息中的标题找位置。
+    source = next((s for s in reversed(spans) if s.start <= start < end <= s.end), None) if spans else None
+    if source is not None and source.section == "parties":
+        loc = "OUT"
+        text = text[source.start:source.end]
+        start, end = start - source.start, end - source.start
+    elif loc == "OUT":
+        head_end = text.find("\n")
+        if text.startswith("【主体说明】") and (head_end < 0 or end <= head_end):
+            text = text[:head_end] if head_end >= 0 else text
+        else:
+            loc = None  # 其余行仍按各自的 [loc] 检查
+    # 1. 原样保留的主体说明或逐段检查的节点
     if loc is not None:
         raw_hash = spot_raw_hash(text)
         return any(
@@ -364,7 +376,6 @@ def _spot_matched(category: str, start: int, end: int, key: str, spot_grants: Se
         )
     # 2. 实际发送网关传入了精确的 SourceSpan 列表（ReviewMessages.spans）
     if spans:
-        source = next((s for s in reversed(spans) if s.start <= start < end <= s.end), None)
         if source is None or source.section != "document" or not source.loc or source.text_start is None:
             return False
         local_start = source.text_start + (start - source.start)
@@ -735,7 +746,7 @@ def load_spot_grants(db: Session, task_id: uuid.UUID, *, run_id: uuid.UUID | Non
     nodes_by_loc = {
         n.loc: n for n in db.scalars(select(DocNode).where(
             DocNode.task_id == task_id,
-            DocNode.loc.in_({r.loc for r in rows if r.loc != "NOTE"}),
+            DocNode.loc.in_({r.loc for r in rows if r.loc not in ("NOTE", "OUT")}),
         ))
     }
     items_by_loc: dict[str, list[RedactionItem]] = {}
@@ -751,6 +762,7 @@ def load_spot_grants(db: Session, task_id: uuid.UUID, *, run_id: uuid.UUID | Non
     )
 
     grants: list[SpotGrant] = []
+    party_line = None
     for row in rows:
         # 1. 有效期与材料版本校验
         if row.expires_at is None or row.expires_at <= now:
@@ -770,7 +782,15 @@ def load_spot_grants(db: Session, task_id: uuid.UUID, *, run_id: uuid.UUID | Non
             elif latest_run_created_at is not None and latest_run_created_at > row.created_at:
                 continue
         # 3. 节点、文件、原文与内容指纹校验
-        if row.loc == "NOTE":
+        if row.loc == "OUT":
+            if row.file_id is not None or row.created_by != task.owner_id:
+                continue
+            if party_line is None:
+                from app.redaction.engine import party_spot_source
+                party_line = party_spot_source(db, task)
+            original = redacted = party_line
+            clause_no = file_id_str = None
+        elif row.loc == "NOTE":
             if row.file_id is not None or task.user_note_enc is None or task.user_note_redacted is None:
                 continue
             original = crypto.decrypt_text(task.user_note_enc)
@@ -806,7 +826,11 @@ def load_spot_grants(db: Session, task_id: uuid.UUID, *, run_id: uuid.UUID | Non
         key = _kept_key(surface)
         if not key:
             continue
-        out_start, out_end, line_hash = _outbound_body_span(redacted, clause_no, red_span[0], red_span[1])
+        if row.loc == "OUT":
+            # 只核对主体说明的原样指纹，永不匹配正文中形似 [OUT] 的行或节点。
+            out_start, out_end, line_hash = None, None, ""
+        else:
+            out_start, out_end, line_hash = _outbound_body_span(redacted, clause_no, red_span[0], red_span[1])
         grants.append(SpotGrant(
             grant_id=str(row.id),
             loc=row.loc,

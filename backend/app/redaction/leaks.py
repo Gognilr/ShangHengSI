@@ -292,7 +292,7 @@ def find_leaks(db: Session, task: Task) -> tuple[list[Leak], int]:
     if not leaks:  # 段落里查不到时，再看整段外发文本（主体说明、报价汇总、跨行的上下文等），逐条列出所在区块
         text = engine.build_outbound_text(db, task)
         seen = set()
-        for reason in sorted(recheck(text, **kw), key=lambda r: r.position):
+        for reason in sorted(recheck(text, **kw, loc="OUT"), key=lambda r: r.position):
             start = reason.position
             end = reason.end if reason.end > start else start + 1
             if (start, reason.category) in seen:
@@ -327,9 +327,12 @@ def keep(db: Session, task: Task, *, loc: str, char_start: int, char_end: int, u
                      if x["keepable"]), None)
         leak = Leak(loc, char_start, char_end, item["category"], item["label"], None, item["keepable"],
                     "", item["text"], "") if item else None
-    if leak is None or not leak.keepable:
+    if leak is None or not leak.keepable or (loc == "OUT" and leak.section != "主体说明"):
         raise engine.RedactionInputError(422, "NOT_KEEPABLE", "这一处不能直接发送，请替换为代号")
-    if loc == "NOTE":
+    if loc == "OUT":
+        original_text = engine.party_spot_source(db, task)
+        file_id = None
+    elif loc == "NOTE":
         if task.user_note_enc is None:
             raise engine.RedactionInputError(409, "MATERIAL_CHANGED", "拦截位置已变化，请重新复检")
         original_text = crypto.decrypt_text(task.user_note_enc)
