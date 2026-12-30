@@ -48,6 +48,17 @@ def test_runtime_config_template_and_fail_closed_checks():
     cfg = _load_json("config.template.json")
     assert validator.validate_runtime_config(cfg) == []
 
+    # 壳按配置文件所在目录解析。再拼资源前缀会让探针成功、实际启动找不到 CA。
+    prefixed = copy.deepcopy(cfg)
+    prefixed["signaling"]["trusted_ca_pem_path"] = "resources/assist/enterprise-ca.crt"
+    assert validator.validate_runtime_config(prefixed)
+    assert cfg["signaling"]["trusted_ca_pem_path"] == "enterprise-ca.crt"
+    wrong_gateway = copy.deepcopy(cfg)
+    wrong_gateway["signaling"]["client_agent_header"] = "unmanaged"
+    assert validator.validate_runtime_config(wrong_gateway)
+    wrong_gateway["signaling"] = {**cfg["signaling"], "wss_url": "wss://10.8.0.1/other"}
+    assert validator.validate_runtime_config(wrong_gateway)
+
     shortened = copy.deepcopy(cfg)
     shortened["signaling"]["connect_window_seconds"] = 19
     assert validator.validate_runtime_config(shortened)
@@ -88,6 +99,21 @@ def test_runtime_availability_sha256_integrity(tmp_path: Path):
 
     ok = validator.check_runtime_availability(manifest, tmp_path)
     assert ok["available"] is True
+    assert not validator.check_runtime_availability({**manifest, "artifacts": []}, tmp_path)["available"]
+    missing = validator.check_runtime_availability(manifest, tmp_path / "empty")
+    assert not missing["available"] and missing["missing"] == ["shangheng-assist-agent.exe"]
+
+    # 安装包还登记实际配置和公开根。被移除时同样不能向主站报到可用。
+    for name in ("enterprise-ca.crt", "assist-runtime-config.json"):
+        fixture = tmp_path / name
+        fixture.write_bytes(b"fixture")
+        manifest["artifacts"].append({
+            "path": name, "status": "ready", "required": True, "sha256": validator.sha256_file(fixture),
+        })
+    assert validator.check_runtime_availability(manifest, tmp_path)["available"]
+    (tmp_path / "enterprise-ca.crt").unlink()
+    assert validator.check_runtime_availability(manifest, tmp_path)["missing"] == ["enterprise-ca.crt"]
+    (tmp_path / "enterprise-ca.crt").write_bytes(b"fixture")
 
     # 篡改任一文件字节后必须立即判定不可用
     (tmp_path / "shangheng-assist-agent.exe").write_bytes(b"tampered")
@@ -116,7 +142,7 @@ def test_protocol_secret_boundary_and_start_session_validation():
         "protocol": 2,
         "topology_version": "b" * 64,
         "signaling_wss_url": "wss://assist.internal.example/ws/signal",
-        "trusted_ca_pem_path": "certs/enterprise-root-ca.pem",
+        "trusted_ca_pem_path": "enterprise-ca.crt",
         "allowed_cidrs": allowed_cidrs,
         "local_expected_ip": "192.168.10.21",
         "peer_expected_ip": "192.168.10.5",

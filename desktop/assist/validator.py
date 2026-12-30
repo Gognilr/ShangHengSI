@@ -175,8 +175,9 @@ def validate_runtime_config(config: dict[str, Any]) -> list[str]:
     else:
         wss_url = str(signaling.get("wss_url") or "").strip()
         parsed = urlparse(wss_url)
-        if parsed.scheme != "wss" or not parsed.hostname:
-            errors.append("signaling.wss_url 必须是合法的 wss:// 地址")
+        if (parsed.scheme != "wss" or not parsed.hostname or parsed.username is not None
+                or parsed.path != "/ws/signal" or parsed.params or parsed.query or parsed.fragment):
+            errors.append("signaling.wss_url 必须使用受管 wss:// 网关的 /ws/signal 路径")
         else:
             host_lower = parsed.hostname.lower()
             if any(k in host_lower for k in FORBIDDEN_PUBLIC_HOST_KEYWORDS):
@@ -190,8 +191,10 @@ def validate_runtime_config(config: dict[str, Any]) -> list[str]:
 
         if signaling.get("verify_tls_cert") is not True:
             errors.append("signaling.verify_tls_cert 必须为 true，禁止关闭证书校验")
-        if not str(signaling.get("trusted_ca_pem_path") or "").strip():
-            errors.append("signaling.trusted_ca_pem_path 不能为空")
+        if signaling.get("trusted_ca_pem_path") != "enterprise-ca.crt":
+            errors.append("signaling.trusted_ca_pem_path 必须是配置同目录的 enterprise-ca.crt")
+        if signaling.get("client_agent_header") != "ShangHeng-Assist-Managed/0.1":
+            errors.append("signaling.client_agent_header 与内网网关不匹配")
         if signaling.get("allow_manual_server_override") is not False:
             errors.append("signaling.allow_manual_server_override 必须为 false")
 
@@ -265,9 +268,22 @@ def check_runtime_availability(manifest: dict[str, Any], runtime_dir: Path) -> d
     mismatched: list[str] = []
     pending_sha: list[str] = []
 
+    entry = "shangheng-assist-agent.exe"
+    paths = {item.get("path") for item in artifacts}
+    # 构建目录只含静态 EXE。随包清单还应覆盖实际配置和信令根证书。
+    packaged = {entry, "assist-runtime-config.json", "enterprise-ca.crt"}
+    layout = manifest.get("bundle_layout") or {}
+    if (layout.get("entrypoint_relative_path") != entry
+            or layout.get("config_relative_path") != "assist-runtime-config.json"
+            or layout.get("tauri_resource_dir") != "resources/assist"
+            or paths not in ({entry}, packaged) or len(paths) != len(artifacts)
+            or any(item.get("required") is not True for item in artifacts)
+            or (build_status == "ready" and any(item.get("status") != "ready" for item in artifacts))):
+        return {"available": False, "code": "component_unavailable",
+                "reason": "随包路径或受管程序登记不完整", "pending_sha": [],
+                "missing": [entry], "mismatched": []}
+
     for item in artifacts:
-        if not item.get("required", True):
-            continue
         rel_path = item["path"]
         target = runtime_dir / rel_path
         expected_sha = item.get("sha256")
