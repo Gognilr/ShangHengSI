@@ -9,7 +9,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-$agentSha = 'f683c1244badf9d79181d92ff42c596668d8044375b22456c77b61c15ea7d7b1'
+$agentSha = '2c018da8ac2f5f44942db87b357772d1cdadf9a921a7656796fe20300d812e6f'
 $serverSha = '9823fcafb9d446ed6c6c0e381a0d94b97edbf6cb4c0b41bc43c34ba669175b3b'
 if ((Get-FileHash -LiteralPath $Server).Hash -ne $serverSha) { throw '信令与 RA2-02 重建件不符' }
 if ($Manifest.artifacts.Count -ne 1 -or $Manifest.artifacts[0].path -cne 'shangheng-assist-agent.exe') {
