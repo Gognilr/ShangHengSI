@@ -14,6 +14,7 @@ const InvoiceEntry = defineAsyncComponent(() => import('./views/InvoiceEntry.vue
 
 const {
   capabilities,
+  leavingInProgress,
   pendingLeaveAction,
   pendingLeaveLabel,
   state,
@@ -99,8 +100,10 @@ onMounted(() => {
       <div v-if="pendingLeaveAction" class="si-box si-bar" style="margin-bottom:15px" role="alert">
         <b>{{ pendingLeaveLabel }}</b>
         <div class="si-line">
-          <button type="button" class="si-outline" @click="cancelLeave">留下</button>
-          <button type="button" class="si-action" @click="confirmLeave">清除并返回</button>
+          <button type="button" class="si-outline" :disabled="leavingInProgress" @click="cancelLeave">留下</button>
+          <button type="button" class="si-action" :disabled="leavingInProgress" @click="void confirmLeave()">
+            {{ leavingInProgress ? '正在清理…' : '清除并返回' }}
+          </button>
         </div>
       </div>
 

@@ -55,12 +55,18 @@ export interface EngineStatus {
   reason: string | null
 }
 
+export type OperationAvailability = 'available' | 'conditional' | 'unavailable' | 'uninstalled'
+
 export interface ToolboxOperationSpec {
   code: OperationCode
   label: string
   engine: EngineName
   available: boolean
+  availability?: OperationAvailability
   reason: string | null
+  partial_reason?: string | null
+  available_extensions?: string[]
+  conditional_engines?: string[]
   input_kind: string
   accepted_extensions: string[]
   min_files: number
@@ -141,6 +147,7 @@ export type JobStatus =
   | 'waiting'
   | 'upload_ready'
   | 'processing'
+  | 'cancelling'
   | 'ready'
   | 'failed'
   | 'cancelled'
@@ -178,6 +185,7 @@ export interface ToolboxJob {
   operation: OperationCode
   status: JobStatus
   stage?: string
+  cleanup_confirmed?: boolean
   queue_position: number | null
   created_at: string
   remaining_seconds?: number | null
@@ -187,6 +195,12 @@ export interface ToolboxJob {
   max_deadline_at?: string | null
   result?: JobResultSummary | null
   error?: JobErrorInfo | null
+}
+
+export interface CancelJobResult {
+  httpStatus: number
+  job: ToolboxJob | null
+  cleanupConfirmed: boolean
 }
 
 export class ToolboxApiError extends Error {
@@ -442,16 +456,31 @@ export async function downloadJobResult(
   return { blob, filename, mime }
 }
 
-export async function cancelJob(jobId: string, jobToken: string): Promise<ToolboxJob | null> {
+/**
+ * 取消或删除任务。
+ * 严格区分服务端响应：
+ * - 200：cleanup_confirmed === true 时才表示临时文件已确认清理；
+ * - 202：status === 'cancelling' 且 cleanup_confirmed === false，调用方须继续轮询至终态；
+ * - 503 cleanup_failed 或网络异常：抛出错误，调用方须保留任务凭据供重试；
+ * - 404：不视作已清理证明，返回 cleanupConfirmed=false 交调用方按状态核实。
+ */
+export async function cancelJob(jobId: string, jobToken: string): Promise<CancelJobResult> {
   const res = await fetch(`${TOOLBOX_API_PREFIX}/jobs/${encodeURIComponent(jobId)}`, {
     method: 'DELETE',
     credentials: 'same-origin',
     cache: 'no-store',
     headers: { [JOB_TOKEN_HEADER]: jobToken },
   })
-  if (res.status === 404) return null
+  if (res.status === 404) {
+    return { httpStatus: 404, job: null, cleanupConfirmed: false }
+  }
   if (!res.ok) throw await parseError(res)
-  return (await res.json()) as ToolboxJob
+  const job = (await res.json()) as ToolboxJob
+  const cleanupConfirmed =
+    res.status === 200 &&
+    job.cleanup_confirmed !== false &&
+    job.status !== 'cancelling'
+  return { httpStatus: res.status, job, cleanupConfirmed }
 }
 
 export function formatBytes(bytes: number): string {

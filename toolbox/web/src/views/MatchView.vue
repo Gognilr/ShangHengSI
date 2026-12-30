@@ -11,7 +11,9 @@ const {
   selectedFiles,
   isToolInstalled,
   getToolAvailability,
+  loadCapabilities,
   openFilesForMatching,
+  appendSelectedFiles,
   removeSelectedFileAt,
   openDocumentTool,
   openCad,
@@ -20,7 +22,9 @@ const {
 } = useToolboxState()
 
 const fileInputRef = ref<HTMLInputElement>()
+const appendInputRef = ref<HTMLInputElement>()
 const expanded = ref(false)
+const retryingCaps = ref(false)
 
 const classification = computed(() => classifySelectedFiles(selectedFiles.value))
 
@@ -40,8 +44,16 @@ const invoiceCompatibleFiles = computed(() =>
   selectedFiles.value.filter(f => /\.(pdf|ofd|xml|jpg|jpeg|png)$/i.test(f.name)),
 )
 
+const hasUnavailableMatchedTool = computed(() =>
+  allMatchedTools.value.some(t => !getToolAvailability(t.id, classification.value.documentFiles).available),
+)
+
 function triggerRepick() {
   fileInputRef.value?.click()
+}
+
+function triggerAppend() {
+  appendInputRef.value?.click()
 }
 
 function onRepick(event: Event) {
@@ -51,6 +63,25 @@ function onRepick(event: Event) {
   if (picked.length) {
     expanded.value = false
     openFilesForMatching(picked)
+  }
+}
+
+function onAppend(event: Event) {
+  const input = event.target as HTMLInputElement
+  const picked = input.files ? Array.from(input.files) : []
+  input.value = ''
+  if (picked.length) {
+    expanded.value = false
+    appendSelectedFiles(picked)
+  }
+}
+
+async function handleRetryCapabilities() {
+  retryingCaps.value = true
+  try {
+    await loadCapabilities(true)
+  } finally {
+    retryingCaps.value = false
   }
 }
 
@@ -76,6 +107,15 @@ function openDocumentSubset() {
       aria-label="重新选择文件"
       @change="onRepick"
     />
+    <input
+      ref="appendInputRef"
+      type="file"
+      multiple
+      accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.jpg,.jpeg,.png,.dwg,.dxf,.ofd,.xml"
+      class="si-hidden-input"
+      aria-label="追加文件"
+      @change="onAppend"
+    />
 
     <!-- 顶栏：返回首页 + 标题 + 未上传标签 -->
     <div class="si-bar si-head">
@@ -94,9 +134,14 @@ function openDocumentSubset() {
     <div class="si-box">
       <div class="si-bar">
         <h2>已选 {{ selectedFiles.length }} 个文件</h2>
-        <button type="button" class="si-return" @click="triggerRepick">
-          <ToolboxIcon name="plus" />重新选择
-        </button>
+        <div class="si-line">
+          <button type="button" class="si-return" @click="triggerAppend">
+            <ToolboxIcon name="plus" />追加文件
+          </button>
+          <button type="button" class="si-return" @click="triggerRepick">
+            <ToolboxIcon name="swap" />重新选择
+          </button>
+        </div>
       </div>
       <div class="si-line si-picks">
         <span
@@ -210,7 +255,18 @@ function openDocumentSubset() {
 
       <!-- 内网临时处理工具区 -->
       <div v-if="allMatchedTools.length" class="si-bar">
-        <h2 class="si-set">内网临时处理</h2>
+        <div class="si-line">
+          <h2 class="si-set">内网临时处理</h2>
+          <button
+            v-if="hasUnavailableMatchedTool"
+            type="button"
+            class="si-return"
+            :disabled="retryingCaps"
+            @click="handleRetryCapabilities"
+          >
+            {{ retryingCaps ? '正在检测…' : '重新检测服务' }}
+          </button>
+        </div>
         <button
           v-if="allMatchedTools.length > 8"
           type="button"

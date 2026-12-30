@@ -20,6 +20,13 @@ import { useToolboxState } from '../composables/useToolboxState'
 import { TOOL_CATALOG } from '../catalog/toolCatalog'
 import { saveBlob } from '../shims/save'
 import { getCompatibleFilesForTool, getFileBadgeStyle, getFileExtension } from '../utils/fileRouting'
+import {
+  computeCropOverlay,
+  computePrintedPageNumber,
+  formatJobStageLabel,
+  formatPageOrderSpec,
+  parsePageOrderSpec,
+} from '../utils/pdfPreviewMath'
 
 interface WorkFileItem {
   id: string
@@ -72,10 +79,13 @@ const previewLoading = ref(false)
 const previewError = ref('')
 const activePage = ref(1)
 const pageCount = ref(0)
+const activePageSizePt = ref<{ width: number; height: number }>({ width: 595.28, height: 841.89 })
 const blankCandidates = ref<BlankCandidate[]>([])
 const blankScanning = ref(false)
+const blankScanProgress = ref<{ done: number; total: number }>({ done: 0, total: 0 })
 const zoomModalPage = ref<number | null>(null)
 const zoomModalUrl = ref('')
+const extractOrder = ref<number[]>([])
 
 let activePdfDoc: PDFDocumentProxy | null = null
 let activePdfTask: { destroy(): Promise<void> } | null = null
@@ -89,7 +99,9 @@ const watermarkImageInputRef = ref<HTMLInputElement>()
 const params = reactive({
   // merge / mix
   merge_page_size: 'keep' as 'keep' | 'a4',
+  merge_orientation: 'auto' as 'auto' | 'portrait' | 'landscape',
   mix_page_size: 'a4' as 'a4' | 'keep',
+  mix_orientation: 'auto' as 'auto' | 'portrait' | 'landscape',
   mix_add_page_numbers: false,
   // split
   split_mode: 'per_1' as 'per_1' | 'per_2' | 'custom_count' | 'split_points',
@@ -173,19 +185,34 @@ const password = ref('')
 const ownerPassword = ref('')
 
 // 任务生命周期状态
-type UiPhase = 'edit' | 'waiting' | 'uploading' | 'processing' | 'ready' | 'downloaded' | 'expired' | 'cancelled' | 'failed'
+type UiPhase =
+  | 'edit'
+  | 'waiting'
+  | 'uploading'
+  | 'processing'
+  | 'cancelling'
+  | 'ready'
+  | 'downloaded'
+  | 'expired'
+  | 'cancelled'
+  | 'failed'
 const uiPhase = ref<UiPhase>('edit')
 const currentJob = ref<ToolboxJob | null>(null)
 const jobToken = ref('')
 const submitting = ref(false)
 const downloading = ref(false)
+const deleting = ref(false)
+const verifyingStatus = ref(false)
 const errorMessage = ref('')
+const deleteError = ref('')
+const pendingCancelTargetPhase = ref<'cancelled' | 'edit'>('cancelled')
 const lastOutputFilename = ref('')
 const nowTick = ref(Date.now())
 
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 let countdownTimer: ReturnType<typeof setInterval> | undefined
 let activeAbort: AbortController | null = null
+let pollGeneration = 0
 
 const rawFiles = computed(() => workFiles.value.map(i => i.file))
 const availability = computed(() => getToolAvailability(tool.value.id, rawFiles.value))
@@ -253,15 +280,37 @@ const downloadButtonLabel = computed(() => {
   return '下载结果'
 })
 
-// 添加页码的本机实时预览数字（严格区分原页序号和印出页码）
+// 添加页码的本机实时预览数字（严格按后端 TB2-01-R1 契约复算：范围 + 跳过封面 + 起始页码）
 const displayedPageNumber = computed(() => {
   if (tool.value.id !== 'num') return null
-  if (params.pn_skip_first && activePage.value === 1) return null
-  const start = Math.max(1, Number(params.pn_start) || 1)
-  const offset = params.pn_skip_first ? activePage.value - 2 : activePage.value - 1
-  if (offset < 0) return null
-  return start + offset
+  return computePrintedPageNumber(
+    activePage.value,
+    pageCount.value,
+    params.pn_start,
+    params.pn_range,
+    params.pn_skip_first,
+  )
 })
+
+// 裁剪页面按当前可见页尺寸（含旋转）精确换算毫米到百分比并校验有效区域
+const cropOverlay = computed(() => {
+  const margins = params.crop_use_four
+    ? {
+        top: params.crop_top_mm,
+        right: params.crop_right_mm,
+        bottom: params.crop_bottom_mm,
+        left: params.crop_left_mm,
+      }
+    : {
+        top: params.crop_margin_mm,
+        right: params.crop_margin_mm,
+        bottom: params.crop_margin_mm,
+        left: params.crop_margin_mm,
+      }
+  return computeCropOverlay(activePageSizePt.value.width, activePageSizePt.value.height, margins)
+})
+
+const stageLabelText = computed(() => formatJobStageLabel(currentJob.value?.stage))
 
 const selectedBlankPages = computed(() => blankCandidates.value.filter(c => c.checked).map(c => c.page))
 
@@ -514,6 +563,7 @@ async function loadSinglePreview() {
     pageCount.value = doc.numPages
     item.pageCount = doc.numPages
     activePage.value = 1
+    initExtractOrder(doc.numPages)
     await renderSinglePage(1, seq)
     if (tool.value.id === 'blank') {
       void scanBlankCandidates(doc, seq)
@@ -537,6 +587,7 @@ async function renderSinglePage(pageNo: number, seq = previewSeq) {
     const page = await activePdfDoc.getPage(pageNo)
     if (seq !== previewSeq) return
     const baseVp = page.getViewport({ scale: 1 })
+    activePageSizePt.value = { width: baseVp.width, height: baseVp.height }
     const scale = Math.min(1.6, Math.max(0.6, 480 / Math.max(baseVp.width, 1)))
     const viewport = page.getViewport({ scale })
     const canvas = previewCanvas.value
@@ -552,46 +603,138 @@ async function renderSinglePage(pageNo: number, seq = previewSeq) {
   }
 }
 
-/** 去空白页本机检测：逐页采样像素非白比例，只给出候选勾选，绝不自动删页。 */
+/** 提取与重排：初始化与双向同步可视页序列表 */
+function initExtractOrder(total: number) {
+  const n = Math.max(0, Math.floor(total))
+  if (n <= 0) {
+    extractOrder.value = []
+    return
+  }
+  if (params.extract_preset === '1') {
+    extractOrder.value = [1]
+  } else if (params.extract_preset === 'reverse') {
+    extractOrder.value = Array.from({ length: n }, (_, i) => n - i)
+  } else if (params.extract_preset === 'custom') {
+    const parsed = parsePageOrderSpec(params.extract_pages, n)
+    extractOrder.value = parsed.length ? parsed : Array.from({ length: n }, (_, i) => i + 1)
+  } else {
+    extractOrder.value = Array.from({ length: n }, (_, i) => i + 1)
+  }
+}
+
+function syncExtractOrderToInput(nextOrder: number[]) {
+  extractOrder.value = nextOrder
+  params.extract_preset = 'custom'
+  params.extract_pages = formatPageOrderSpec(nextOrder)
+}
+
+function moveExtractPage(index: number, delta: -1 | 1) {
+  const target = index + delta
+  if (target < 0 || target >= extractOrder.value.length) return
+  const next = [...extractOrder.value]
+  const [moved] = next.splice(index, 1)
+  next.splice(target, 0, moved)
+  syncExtractOrderToInput(next)
+}
+
+function removeExtractPage(index: number) {
+  if (extractOrder.value.length <= 1) return
+  const next = [...extractOrder.value]
+  next.splice(index, 1)
+  syncExtractOrderToInput(next)
+}
+
+function resetExtractOrder() {
+  const n = Math.max(1, pageCount.value || 1)
+  const next = Array.from({ length: n }, (_, i) => i + 1)
+  syncExtractOrderToInput(next)
+}
+
+function applyExtractPreset(preset: '1' | 'reverse' | 'custom') {
+  params.extract_preset = preset
+  const n = Math.max(1, pageCount.value || 1)
+  if (preset === '1') {
+    extractOrder.value = [1]
+    params.extract_pages = '1'
+  } else if (preset === 'reverse') {
+    const rev = Array.from({ length: n }, (_, i) => n - i)
+    extractOrder.value = rev
+    params.extract_pages = formatPageOrderSpec(rev)
+  } else {
+    const parsed = parsePageOrderSpec(params.extract_pages, n)
+    if (parsed.length) {
+      extractOrder.value = parsed
+    } else {
+      const all = Array.from({ length: n }, (_, i) => i + 1)
+      extractOrder.value = all
+      params.extract_pages = formatPageOrderSpec(all)
+    }
+  }
+}
+
+function onExtractInputChange() {
+  const n = Math.max(1, pageCount.value || 1)
+  const parsed = parsePageOrderSpec(params.extract_pages, n)
+  if (parsed.length) {
+    extractOrder.value = parsed
+  }
+}
+
+/** 去空白页本机检测：分批扫描至允许上限（默认 200 页），逐页释放离屏资源，只给出候选勾选。 */
 async function scanBlankCandidates(doc: PDFDocumentProxy, seq: number) {
   blankScanning.value = true
-  const list: BlankCandidate[] = []
+  blankCandidates.value = []
+  const maxAllowed = Math.max(60, pdfLimits.value.max_batch_pages || 200)
+  const limit = Math.min(doc.numPages, maxAllowed)
+  blankScanProgress.value = { done: 0, total: limit }
+  const BATCH_SIZE = 10
   try {
-    const limit = Math.min(doc.numPages, 60)
-    for (let p = 1; p <= limit; p++) {
+    for (let start = 1; start <= limit; start += BATCH_SIZE) {
       if (seq !== previewSeq) return
-      const page = await doc.getPage(p)
-      const vp = page.getViewport({ scale: 0.25 })
-      const c = document.createElement('canvas')
-      c.width = Math.max(1, Math.ceil(vp.width))
-      c.height = Math.max(1, Math.ceil(vp.height))
-      const ctx = c.getContext('2d')
-      if (!ctx) continue
-      ctx.fillStyle = '#FFFFFF'
-      ctx.fillRect(0, 0, c.width, c.height)
-      await page.render({ canvas: c, viewport: vp }).promise
-      const imgData = ctx.getImageData(0, 0, c.width, c.height).data
-      let nonWhite = 0
-      const total = c.width * c.height
-      for (let i = 0; i < imgData.length; i += 4) {
-        if (imgData[i] < 245 || imgData[i + 1] < 245 || imgData[i + 2] < 245) {
-          nonWhite++
+      const end = Math.min(limit, start + BATCH_SIZE - 1)
+      const batch: BlankCandidate[] = []
+      for (let p = start; p <= end; p++) {
+        if (seq !== previewSeq) return
+        const page = await doc.getPage(p)
+        const vp = page.getViewport({ scale: 0.25 })
+        const c = document.createElement('canvas')
+        c.width = Math.max(1, Math.ceil(vp.width))
+        c.height = Math.max(1, Math.ceil(vp.height))
+        const ctx = c.getContext('2d')
+        if (!ctx) {
+          page.cleanup()
+          continue
         }
+        ctx.fillStyle = '#FFFFFF'
+        ctx.fillRect(0, 0, c.width, c.height)
+        await page.render({ canvas: c, viewport: vp }).promise
+        const imgData = ctx.getImageData(0, 0, c.width, c.height).data
+        let nonWhite = 0
+        const total = c.width * c.height
+        for (let i = 0; i < imgData.length; i += 4) {
+          if (imgData[i] < 245 || imgData[i + 1] < 245 || imgData[i + 2] < 245) {
+            nonWhite++
+          }
+        }
+        const ratio = nonWhite / Math.max(1, total)
+        const isLikelyBlank = ratio < 0.0025
+        batch.push({
+          page: p,
+          score: ratio,
+          isLikelyBlank,
+          // 默认不自动删除可疑页，需用户人工确认勾选
+          checked: false,
+          thumbUrl: c.toDataURL('image/png'),
+        })
+        c.width = 0
+        c.height = 0
+        page.cleanup()
       }
-      const ratio = nonWhite / Math.max(1, total)
-      const isLikelyBlank = ratio < 0.0025
-      list.push({
-        page: p,
-        score: ratio,
-        isLikelyBlank,
-        // 默认不自动删除可疑页，需用户人工确认勾选（仅在极纯白 <0.0005 时预标候选但仍可见可取消）
-        checked: false,
-        thumbUrl: c.toDataURL('image/png'),
-      })
-      c.width = 0
-      c.height = 0
+      if (seq !== previewSeq) return
+      blankCandidates.value = [...blankCandidates.value, ...batch]
+      blankScanProgress.value = { done: end, total: limit }
+      await new Promise(resolve => setTimeout(resolve, 0))
     }
-    if (seq === previewSeq) blankCandidates.value = list
   } finally {
     if (seq === previewSeq) blankScanning.value = false
   }
@@ -647,7 +790,10 @@ function buildSubmission(): {
       return {
         opCode: 'merge',
         uploadFiles: files,
-        payloadParams: { page_size: params.merge_page_size, orientation: 'auto' },
+        payloadParams: {
+          page_size: params.merge_page_size,
+          orientation: params.merge_page_size === 'a4' ? params.merge_orientation : 'auto',
+        },
       }
     case 'split':
       if (params.split_mode === 'split_points') {
@@ -727,6 +873,9 @@ function buildSubmission(): {
         payloadParams: { page_size: 'A4', orientation: params.a4_orientation },
       }
     case 'crop':
+      if (!cropOverlay.value.valid) {
+        throw new Error(cropOverlay.value.error || '裁剪边距超出当前页有效区域，请调小后重试。')
+      }
       if (params.crop_use_four) {
         return {
           opCode: 'crop',
@@ -853,7 +1002,11 @@ function buildSubmission(): {
       return {
         opCode: 'mixed_merge',
         uploadFiles: files,
-        payloadParams: { page_size: params.mix_page_size, add_page_numbers: params.mix_add_page_numbers },
+        payloadParams: {
+          page_size: params.mix_page_size,
+          orientation: params.mix_page_size === 'a4' ? params.mix_orientation : 'auto',
+          add_page_numbers: params.mix_add_page_numbers,
+        },
         inputKinds: files.map(f => getFileExtension(f.name)),
       }
     case 'photo':
@@ -927,7 +1080,8 @@ async function startProcessing() {
     )
     currentJob.value = created
     jobToken.value = created.job_token || ''
-    setUnfinishedJob(true)
+    deleteError.value = ''
+    setUnfinishedJob(true, () => handleCancelOrDelete('edit'))
 
     if (created.status === 'waiting') {
       uiPhase.value = 'waiting'
@@ -987,10 +1141,14 @@ function applyServerJobState(job: ToolboxJob, pendingSub: ReturnType<typeof buil
   } else if (job.status === 'processing') {
     uiPhase.value = 'processing'
     schedulePoll(null)
+  } else if (job.status === 'cancelling') {
+    uiPhase.value = 'cancelling'
+    setUnfinishedJob(true, () => handleCancelOrDelete(pendingCancelTargetPhase.value))
+    schedulePoll(null)
   } else if (job.status === 'ready') {
     stopPoll()
     uiPhase.value = 'ready'
-    setUnfinishedJob(true)
+    setUnfinishedJob(true, () => handleCancelOrDelete('edit'))
   } else if (job.status === 'failed') {
     stopPoll()
     errorMessage.value = formatErrorMessage(
@@ -998,31 +1156,53 @@ function applyServerJobState(job: ToolboxJob, pendingSub: ReturnType<typeof buil
       job.error?.file_index,
       job.error?.page_number,
     )
+    currentJob.value = null
+    jobToken.value = ''
+    deleteError.value = ''
     uiPhase.value = 'failed'
     setUnfinishedJob(false)
   } else if (job.status === 'expired') {
     stopPoll()
+    currentJob.value = null
+    jobToken.value = ''
+    deleteError.value = ''
     uiPhase.value = 'expired'
     setUnfinishedJob(false)
-  } else if (job.status === 'cancelled') {
+  } else if (job.status === 'cancelled' || job.status === 'cleaned') {
     stopPoll()
-    uiPhase.value = 'cancelled'
+    currentJob.value = null
+    jobToken.value = ''
+    deleteError.value = ''
+    uiPhase.value = pendingCancelTargetPhase.value === 'edit' ? 'edit' : 'cancelled'
     setUnfinishedJob(false)
   }
 }
 
 function schedulePoll(pendingSub: ReturnType<typeof buildSubmission> | null) {
   stopPoll()
+  const gen = ++pollGeneration
   pollTimer = setTimeout(async () => {
+    if (gen !== pollGeneration) return
     const job = currentJob.value
     const token = jobToken.value
     if (!job || !token) return
     try {
       const fresh = await getJob(job.job_id, token)
+      if (gen !== pollGeneration) return
       currentJob.value = fresh
+      deleteError.value = ''
       applyServerJobState(fresh, pendingSub)
     } catch (err) {
+      if (gen !== pollGeneration) return
       if (err instanceof ToolboxApiError && err.status === 404) {
+        if (uiPhase.value === 'cancelling') {
+          currentJob.value = null
+          jobToken.value = ''
+          deleteError.value = ''
+          uiPhase.value = pendingCancelTargetPhase.value === 'edit' ? 'edit' : 'cancelled'
+          setUnfinishedJob(false)
+          return
+        }
         uiPhase.value = 'expired'
         currentJob.value = null
         jobToken.value = ''
@@ -1034,25 +1214,97 @@ function schedulePoll(pendingSub: ReturnType<typeof buildSubmission> | null) {
   }, 850)
 }
 
-async function handleCancelOrDelete(targetPhase: 'cancelled' | 'edit' = 'cancelled') {
+async function handleCancelOrDelete(targetPhase: 'cancelled' | 'edit' = 'cancelled'): Promise<boolean> {
+  if (deleting.value) return false
+  pollGeneration++
   stopPoll()
   activeAbort?.abort()
   activeAbort = null
   password.value = ''
   ownerPassword.value = ''
+  pendingCancelTargetPhase.value = targetPhase
+
   const job = currentJob.value
   const token = jobToken.value
-  if (job && token) {
-    try {
-      await cancelJob(job.job_id, token)
-    } catch {
-      /* ignore */
-    }
+  if (!job || !token) {
+    currentJob.value = null
+    jobToken.value = ''
+    deleteError.value = ''
+    setUnfinishedJob(false)
+    uiPhase.value = targetPhase
+    return true
   }
-  currentJob.value = null
-  jobToken.value = ''
-  setUnfinishedJob(false)
-  uiPhase.value = targetPhase
+
+  deleting.value = true
+  deleteError.value = ''
+  try {
+    const res = await cancelJob(job.job_id, token)
+    if (res.cleanupConfirmed) {
+      currentJob.value = null
+      jobToken.value = ''
+      deleteError.value = ''
+      setUnfinishedJob(false)
+      uiPhase.value = targetPhase
+      return true
+    }
+    if (res.httpStatus === 202 || res.job?.status === 'cancelling') {
+      if (res.job) currentJob.value = res.job
+      uiPhase.value = 'cancelling'
+      setUnfinishedJob(true, () => handleCancelOrDelete(targetPhase))
+      schedulePoll(null)
+      return false
+    }
+    if (res.httpStatus === 404) {
+      deleteError.value = '服务端未找到该任务（可能已到期回收）。可点击“核实状态”或返回重做。'
+      currentJob.value = null
+      jobToken.value = ''
+      setUnfinishedJob(false)
+      uiPhase.value = 'expired'
+      return true
+    }
+    // 其他未确认清理的情况：保留凭据，不得丢弃
+    if (res.job) currentJob.value = res.job
+    deleteError.value = '服务端尚未确认临时文件清理完成，已保留本次任务凭据，请稍后点击“重试清理”或“核实状态”。'
+    setUnfinishedJob(true, () => handleCancelOrDelete(targetPhase))
+    return false
+  } catch (err) {
+    // 断网、503 cleanup_failed 等异常：严格保留 currentJob 和 jobToken，禁止返回空编辑态
+    deleteError.value =
+      err instanceof ToolboxApiError
+        ? `${err.message}（任务凭据已保留，可重试清理或核实状态）`
+        : '网络连接异常，服务端尚未确认清理。原任务凭据已保留，请恢复网络后点击“重试清理”或“核实状态”。'
+    setUnfinishedJob(true, () => handleCancelOrDelete(targetPhase))
+    return false
+  } finally {
+    deleting.value = false
+  }
+}
+
+async function verifyJobStatus() {
+  const job = currentJob.value
+  const token = jobToken.value
+  if (!job || !token || verifyingStatus.value) return
+  verifyingStatus.value = true
+  deleteError.value = ''
+  try {
+    const fresh = await getJob(job.job_id, token)
+    currentJob.value = fresh
+    applyServerJobState(fresh, null)
+  } catch (err) {
+    if (err instanceof ToolboxApiError && err.status === 404) {
+      currentJob.value = null
+      jobToken.value = ''
+      setUnfinishedJob(false)
+      uiPhase.value = 'expired'
+      return
+    }
+    deleteError.value =
+      err instanceof ToolboxApiError
+        ? err.message
+        : '仍无法连接内网服务，原任务凭据已保留，请稍后再试。'
+  } finally {
+    verifyingStatus.value = false
+  }
 }
 
 async function handleDownload() {
@@ -1173,8 +1425,16 @@ onBeforeUnmount(() => {
         前方还有 {{ currentJob?.queue_position ?? 1 }} 个任务，取得处理位置后将自动上传。
       </div>
       <div class="si-trip"><b>等候</b><i></i>处理<i></i>生成</div>
+      <div v-if="deleteError" class="si-warn-box" style="text-align:left;margin-bottom:14px">
+        {{ deleteError }}
+      </div>
       <div class="si-line">
-        <button type="button" class="si-outline" @click="handleCancelOrDelete('cancelled')">取消处理</button>
+        <button type="button" class="si-outline" :disabled="deleting" @click="void handleCancelOrDelete('cancelled')">
+          {{ deleting ? '正在取消…' : deleteError ? '重试清理' : '取消处理' }}
+        </button>
+        <button v-if="deleteError" type="button" class="si-outline" :disabled="verifyingStatus" @click="void verifyJobStatus()">
+          {{ verifyingStatus ? '正在核实…' : '核实状态' }}
+        </button>
       </div>
     </div>
 
@@ -1183,20 +1443,53 @@ onBeforeUnmount(() => {
       <h2>正在上传文件</h2>
       <div class="si-desc">已取得处理位置 · 共 {{ workFiles.length }} 件</div>
       <div class="si-trip"><b>上传</b><i></i>处理<i></i>生成</div>
+      <div v-if="deleteError" class="si-warn-box" style="text-align:left;margin-bottom:14px">
+        {{ deleteError }}
+      </div>
       <div class="si-line">
-        <button type="button" class="si-outline" @click="handleCancelOrDelete('cancelled')">取消处理</button>
+        <button type="button" class="si-outline" :disabled="deleting" @click="void handleCancelOrDelete('cancelled')">
+          {{ deleting ? '正在取消…' : deleteError ? '重试清理' : '取消处理' }}
+        </button>
+        <button v-if="deleteError" type="button" class="si-outline" :disabled="verifyingStatus" @click="void verifyJobStatus()">
+          {{ verifyingStatus ? '正在核实…' : '核实状态' }}
+        </button>
       </div>
     </div>
 
     <div v-else-if="uiPhase === 'processing'" class="si-box si-result">
       <span class="si-success"><ToolboxIcon name="server" /></span>
       <h2>正在内网处理</h2>
-      <div class="si-desc">
-        {{ currentJob?.stage ? `当前阶段：${currentJob.stage}` : '服务器正在内存盘内处理，请稍候…' }}
-      </div>
+      <div class="si-desc">{{ stageLabelText }}</div>
       <div class="si-trip"><b>等候</b><i></i><b>处理</b><i></i>生成</div>
+      <div v-if="deleteError" class="si-warn-box" style="text-align:left;margin-bottom:14px">
+        {{ deleteError }}
+      </div>
       <div class="si-line">
-        <button type="button" class="si-outline" @click="handleCancelOrDelete('cancelled')">取消处理</button>
+        <button type="button" class="si-outline" :disabled="deleting" @click="void handleCancelOrDelete('cancelled')">
+          {{ deleting ? '正在取消…' : deleteError ? '重试清理' : '取消处理' }}
+        </button>
+        <button v-if="deleteError" type="button" class="si-outline" :disabled="verifyingStatus" @click="void verifyJobStatus()">
+          {{ verifyingStatus ? '正在核实…' : '核实状态' }}
+        </button>
+      </div>
+    </div>
+
+    <div v-else-if="uiPhase === 'cancelling'" class="si-box si-result">
+      <span class="si-success"><ToolboxIcon name="clock" /></span>
+      <h2>正在取消并清理临时文件</h2>
+      <div class="si-desc">
+        正在等待服务端确认执行端停止并清理临时区，确认前保留当前任务凭据。
+      </div>
+      <div v-if="deleteError" class="si-warn-box" style="text-align:left;margin:14px 0">
+        {{ deleteError }}
+      </div>
+      <div class="si-line" style="margin-top:18px">
+        <button type="button" class="si-outline" :disabled="deleting" @click="void handleCancelOrDelete(pendingCancelTargetPhase)">
+          {{ deleting ? '正在重试…' : '重试清理' }}
+        </button>
+        <button type="button" class="si-outline" :disabled="verifyingStatus" @click="void verifyJobStatus()">
+          {{ verifyingStatus ? '正在核实…' : '核实状态' }}
+        </button>
       </div>
     </div>
 
@@ -1241,12 +1534,26 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <div
+        v-if="deleteError"
+        class="si-warn-box"
+        role="alert"
+        style="text-align:left;margin-bottom:16px"
+      >
+        {{ deleteError }}
+      </div>
+
       <div class="si-line">
-        <button type="button" class="si-outline" @click="handleCancelOrDelete('edit')">删除结果</button>
+        <button type="button" class="si-outline" :disabled="deleting || downloading" @click="void handleCancelOrDelete('edit')">
+          {{ deleting ? '正在删除…' : deleteError ? '重试清理' : '删除结果' }}
+        </button>
+        <button v-if="deleteError" type="button" class="si-outline" :disabled="verifyingStatus" @click="void verifyJobStatus()">
+          {{ verifyingStatus ? '正在核实…' : '核实状态' }}
+        </button>
         <button
           type="button"
           class="si-action"
-          :disabled="downloading"
+          :disabled="downloading || deleting"
           @click="handleDownload"
         >
           <ToolboxIcon name="download" />{{ downloading ? '正在下载…' : downloadButtonLabel }}
@@ -1476,10 +1783,12 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
-          <!-- 去空白页：本机逐页缩略图与人工勾选 -->
-          <div v-if="tool.id === 'blank'" class="si-stage" style="align-items:stretch">
-            <div v-if="blankScanning" class="si-mini" style="padding:24px">正在本机逐页扫描空白候选…</div>
-            <div v-else-if="blankCandidates.length" class="blank-grid">
+          <!-- 去空白页：本机逐页缩略图与人工勾选（分批扫描支持至上限，默认 200 页） -->
+          <div v-if="tool.id === 'blank'" class="si-stage" style="align-items:stretch;flex-direction:column">
+            <div v-if="blankScanning" class="si-mini" style="padding:8px 4px;width:100%">
+              正在本机逐页扫描空白候选（{{ blankScanProgress.done }} / {{ blankScanProgress.total }} 页）…
+            </div>
+            <div v-if="blankCandidates.length" class="blank-grid">
               <div
                 v-for="cand in blankCandidates"
                 :key="cand.page"
@@ -1535,12 +1844,13 @@ onBeforeUnmount(() => {
                 >
                   {{ params.watermark_text }}
                 </div>
-                <!-- 裁剪页面辅助虚线框 -->
+                <!-- 裁剪页面辅助虚线框（按当前可见页宽高与旋转真实毫米换算） -->
                 <div
                   v-if="tool.id === 'crop'"
                   class="crop-overlay"
+                  :class="{ 'is-invalid': !cropOverlay.valid }"
                   :style="{
-                    inset: `${Math.min(35, (params.crop_use_four ? params.crop_top_mm : params.crop_margin_mm) * 0.45)}% ${Math.min(35, (params.crop_use_four ? params.crop_right_mm : params.crop_margin_mm) * 0.45)}% ${Math.min(35, (params.crop_use_four ? params.crop_bottom_mm : params.crop_margin_mm) * 0.45)}% ${Math.min(35, (params.crop_use_four ? params.crop_left_mm : params.crop_margin_mm) * 0.45)}%`,
+                    inset: `${cropOverlay.topPct}% ${cropOverlay.rightPct}% ${cropOverlay.bottomPct}% ${cropOverlay.leftPct}%`,
                   }"
                 />
               </div>
@@ -1594,6 +1904,53 @@ onBeforeUnmount(() => {
               <ToolboxIcon name="chevron-right" />
             </button>
           </div>
+
+          <!-- 提取与重排：可视页序重排条（与右侧手填输入框双向联动，支持键盘上下/左右调整） -->
+          <div v-if="tool.id === 'extract' && pageCount > 0" class="rearrange-bar">
+            <div class="si-bar" style="margin-bottom:8px">
+              <span class="si-mini">可视页序（当前共 {{ extractOrder.length }} 页）</span>
+              <button type="button" class="si-return" style="font-size:12px" @click="resetExtractOrder">恢复原序</button>
+            </div>
+            <div class="rearrange-list" aria-label="页序重排列表">
+              <div
+                v-for="(pg, idx) in extractOrder"
+                :key="`ord-${idx}-${pg}`"
+                class="rearrange-chip"
+                :class="{ 'is-active': activePage === pg }"
+              >
+                <button type="button" class="rearrange-label" @click="activePage = pg">
+                  第 {{ pg }} 页
+                </button>
+                <button
+                  type="button"
+                  class="si-sm"
+                  aria-label="前移一页"
+                  :disabled="idx === 0"
+                  @click="moveExtractPage(idx, -1)"
+                >
+                  <ToolboxIcon name="chevron-left" />
+                </button>
+                <button
+                  type="button"
+                  class="si-sm"
+                  aria-label="后移一页"
+                  :disabled="idx === extractOrder.length - 1"
+                  @click="moveExtractPage(idx, 1)"
+                >
+                  <ToolboxIcon name="chevron-right" />
+                </button>
+                <button
+                  type="button"
+                  class="si-sm"
+                  aria-label="移出该页"
+                  :disabled="extractOrder.length <= 1"
+                  @click="removeExtractPage(idx)"
+                >
+                  <ToolboxIcon name="close" />
+                </button>
+              </div>
+            </div>
+          </div>
         </template>
       </div>
 
@@ -1622,10 +1979,24 @@ onBeforeUnmount(() => {
               <button type="button" class="si-switch" :aria-pressed="params.merge_page_size === 'a4'" @click="params.merge_page_size = 'a4'">统一 A4</button>
             </div>
           </div>
+          <details v-if="params.merge_page_size === 'a4'" class="si-more">
+            <summary>更多设置</summary>
+            <div class="si-more-body">
+              <span class="si-mini">A4 页面方向</span>
+              <div class="si-line si-tiny">
+                <button type="button" class="si-switch" :aria-pressed="params.merge_orientation === 'auto'" @click="params.merge_orientation = 'auto'">跟随原页</button>
+                <button type="button" class="si-switch" :aria-pressed="params.merge_orientation === 'portrait'" @click="params.merge_orientation = 'portrait'">纵向</button>
+                <button type="button" class="si-switch" :aria-pressed="params.merge_orientation === 'landscape'" @click="params.merge_orientation = 'landscape'">横向</button>
+              </div>
+            </div>
+          </details>
         </template>
 
         <!-- 2. 混合文件合并（D3） -->
         <template v-else-if="tool.id === 'mix'">
+          <div v-if="availability.partialReason" class="si-warn-box">
+            {{ availability.partialReason }}
+          </div>
           <div>
             <span class="si-label">合并后的纸张</span>
             <div class="si-line si-tiny">
@@ -1640,6 +2011,17 @@ onBeforeUnmount(() => {
               <button type="button" class="si-switch" :aria-pressed="params.mix_add_page_numbers" @click="params.mix_add_page_numbers = true">从第 1 页开始</button>
             </div>
           </div>
+          <details v-if="params.mix_page_size === 'a4'" class="si-more">
+            <summary>更多设置</summary>
+            <div class="si-more-body">
+              <span class="si-mini">A4 页面方向</span>
+              <div class="si-line si-tiny">
+                <button type="button" class="si-switch" :aria-pressed="params.mix_orientation === 'auto'" @click="params.mix_orientation = 'auto'">跟随原页</button>
+                <button type="button" class="si-switch" :aria-pressed="params.mix_orientation === 'portrait'" @click="params.mix_orientation = 'portrait'">纵向</button>
+                <button type="button" class="si-switch" :aria-pressed="params.mix_orientation === 'landscape'" @click="params.mix_orientation = 'landscape'">横向</button>
+              </div>
+            </div>
+          </details>
         </template>
 
         <!-- 3. 拆分 PDF -->
@@ -1684,14 +2066,14 @@ onBeforeUnmount(() => {
           <div>
             <span class="si-label">保留的页序</span>
             <div class="si-line si-tiny">
-              <button type="button" class="si-switch" :aria-pressed="params.extract_preset === '1'" @click="params.extract_preset = '1'">第 1 页</button>
-              <button type="button" class="si-switch" :aria-pressed="params.extract_preset === 'reverse'" @click="params.extract_preset = 'reverse'">倒序</button>
-              <button type="button" class="si-switch" :aria-pressed="params.extract_preset === 'custom'" @click="params.extract_preset = 'custom'">自定义页序</button>
+              <button type="button" class="si-switch" :aria-pressed="params.extract_preset === '1'" @click="applyExtractPreset('1')">第 1 页</button>
+              <button type="button" class="si-switch" :aria-pressed="params.extract_preset === 'reverse'" @click="applyExtractPreset('reverse')">倒序</button>
+              <button type="button" class="si-switch" :aria-pressed="params.extract_preset === 'custom'" @click="applyExtractPreset('custom')">自定义页序</button>
             </div>
           </div>
           <div v-if="params.extract_preset === 'custom'">
             <span class="si-label">页码顺序（如 3,1,2 或 1-3,5）</span>
-            <input v-model="params.extract_pages" type="text" class="si-input" placeholder="1,3-5" />
+            <input v-model="params.extract_pages" type="text" class="si-input" placeholder="1,3-5" @input="onExtractInputChange" />
           </div>
         </template>
 
@@ -1822,13 +2204,19 @@ onBeforeUnmount(() => {
                 <span>分别设置上 / 右 / 下 / 左边距（mm）</span>
               </label>
               <div v-if="params.crop_use_four" class="four-grid">
-                <label class="si-mini">上 <input v-model.number="params.crop_top_mm" type="number" min="0" max="100" class="si-input" /></label>
-                <label class="si-mini">右 <input v-model.number="params.crop_right_mm" type="number" min="0" max="100" class="si-input" /></label>
-                <label class="si-mini">下 <input v-model.number="params.crop_bottom_mm" type="number" min="0" max="100" class="si-input" /></label>
-                <label class="si-mini">左 <input v-model.number="params.crop_left_mm" type="number" min="0" max="100" class="si-input" /></label>
+                <label class="si-mini">上 <input v-model.number="params.crop_top_mm" type="number" min="0" max="200" class="si-input" /></label>
+                <label class="si-mini">右 <input v-model.number="params.crop_right_mm" type="number" min="0" max="200" class="si-input" /></label>
+                <label class="si-mini">下 <input v-model.number="params.crop_bottom_mm" type="number" min="0" max="200" class="si-input" /></label>
+                <label class="si-mini">左 <input v-model.number="params.crop_left_mm" type="number" min="0" max="200" class="si-input" /></label>
               </div>
             </div>
           </details>
+          <div v-if="!cropOverlay.valid && cropOverlay.error" class="si-error" role="alert">
+            {{ cropOverlay.error }}
+          </div>
+          <div v-else class="si-mini">
+            预计保留有效区域：约 {{ cropOverlay.remainingWidthMm }} × {{ cropOverlay.remainingHeightMm }} mm
+          </div>
         </template>
 
         <!-- 12. 去空白页 -->
@@ -2160,7 +2548,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="si-action"
-            :disabled="submitting || !availability.available || workFiles.length < tool.minFiles || (tool.id === 'blank' && selectedBlankPages.length === 0)"
+            :disabled="submitting || !availability.available || workFiles.length < tool.minFiles || (tool.id === 'blank' && selectedBlankPages.length === 0) || (tool.id === 'crop' && !cropOverlay.valid)"
             @click="startProcessing"
           >
             <ToolboxIcon name="server" />{{ submitting ? '正在提交…' : '开始内网处理' }}
@@ -2235,6 +2623,51 @@ onBeforeUnmount(() => {
   position: absolute;
   border: 2px dashed var(--brand);
   pointer-events: none;
+}
+.crop-overlay.is-invalid {
+  border-color: var(--red);
+  background: rgba(204, 61, 72, 0.08);
+}
+.rearrange-bar {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.rearrange-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.rearrange-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  font-size: 12px;
+}
+.rearrange-chip.is-active {
+  border-color: var(--brand);
+  background: var(--wash);
+}
+.rearrange-label {
+  font-size: 12px;
+  font-weight: 500;
+  padding: 2px 4px;
+}
+@container (max-width: 690px) {
+  .pdf-canvas-shell {
+    width: 217px;
+    min-height: 285px;
+    display: grid;
+    place-items: center;
+  }
+  .pdf-canvas {
+    max-width: 217px;
+    max-height: 285px;
+  }
 }
 .img-preview {
   max-width: 100%;

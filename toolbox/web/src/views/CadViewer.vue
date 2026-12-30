@@ -4,6 +4,7 @@ import ToolboxIcon from '../components/ToolboxIcon.vue'
 import { formatBytes } from '../api/toolbox'
 import { useToolboxState } from '../composables/useToolboxState'
 import { saveBlob } from '../shims/save'
+import { computeFixedScalePlotConfig, getInsunitsMmPerUnit, type CadBox2d } from '../utils/cadPlot'
 import { getFileBadgeStyle, getFileExtension } from '../utils/fileRouting'
 
 interface CadLayerItem {
@@ -62,6 +63,9 @@ const plotOptions = reactive({
 let viewerModule: typeof import('@mlightcad/cad-simple-viewer') | null = null
 let docManager: import('@mlightcad/cad-simple-viewer').AcApDocManager | null = null
 let converterRegistered = false
+let baseCameraZoom = 1
+let boundViewChangedLayout: { events?: { viewChanged?: { removeEventListener?: (cb: () => void) => void } } } | null = null
+let viewChangedListener: (() => void) | null = null
 
 const cadLimits = computed(() => capabilities.value.limits.cad)
 
@@ -104,31 +108,91 @@ async function ensureViewerInitialized() {
   const baseOrigin = window.location.origin + import.meta.env.BASE_URL
   const cadAssetsBase = `${baseOrigin}cad-assets/`
 
+  // 严格关闭 MLightCAD 默认插件命令行/悬浮工具条/ViewCube，且 persist:false 绝不写入 localStorage
+  try {
+    viewerModule.AcApSettingManager.instance.apply(
+      {
+        isDebug: false,
+        isShowCommandLine: false,
+        isShowToolbar: false,
+        isShowRibbon: false,
+        isShowCoordinate: false,
+        isShowEntityInfo: false,
+        isShowLanguageSelector: false,
+        isShowShortCutToolbar: false,
+        isShowViewCubeCompass: false,
+        isShowStats: false,
+      },
+      { persist: false },
+    )
+  } catch {
+    /* ignore */
+  }
+
   if (!docManager) {
-    const existing = (
-      viewerModule.AcApDocManager as unknown as {
-        _instance?: import('@mlightcad/cad-simple-viewer').AcApDocManager
-      }
-    )._instance
+    const existing = viewerModule.AcApDocManager.tryGetInstance?.()
     if (existing) {
-      docManager = existing
-    } else {
-      docManager =
-        viewerModule.AcApDocManager.createInstance({
-          container: canvasHost.value,
-          autoResize: true,
-          baseUrl: cadAssetsBase,
-          useMainThreadDraw: false,
-          preloadDefaultFonts: false,
-          builtinOpenFileDialog: false,
-          openFileProgressShowBrand: false,
-          busyIndicatorHost: viewerShell.value ?? canvasHost.value,
-          webworkerFileUrls: {
-            mtextRender: `${cadAssetsBase}workers/mtext-renderer-worker.js`,
-            dwgParser: `${cadAssetsBase}workers/libredwg-parser-worker.js`,
-          },
-        }) ?? null
+      try {
+        await existing.destroy()
+      } catch {
+        /* ignore */
+      }
     }
+    docManager =
+      viewerModule.AcApDocManager.createInstance({
+        container: canvasHost.value,
+        autoResize: true,
+        baseUrl: cadAssetsBase,
+        useMainThreadDraw: false,
+        preloadDefaultFonts: false,
+        builtinOpenFileDialog: false,
+        openFileProgressShowBrand: false,
+        simpleUi: false,
+        notificationCenter: false,
+        busyIndicatorHost: viewerShell.value ?? canvasHost.value,
+        webworkerFileUrls: {
+          mtextRender: `${cadAssetsBase}workers/mtext-renderer-worker.js`,
+          dwgParser: `${cadAssetsBase}workers/libredwg-parser-worker.js`,
+        },
+      }) ?? null
+  }
+}
+
+function unbindViewChanged() {
+  if (boundViewChangedLayout && viewChangedListener) {
+    try {
+      boundViewChangedLayout.events?.viewChanged?.removeEventListener?.(viewChangedListener)
+    } catch {
+      /* ignore */
+    }
+  }
+  boundViewChangedLayout = null
+  viewChangedListener = null
+}
+
+function syncZoomPercentFromCamera() {
+  const cam = docManager?.curView?.internalCamera
+  if (!cam || !Number.isFinite(cam.zoom) || cam.zoom <= 0 || baseCameraZoom <= 0) return
+  zoomPercent.value = Math.max(10, Math.min(2000, Math.round((cam.zoom / baseCameraZoom) * 100)))
+}
+
+function bindViewChanged() {
+  unbindViewChanged()
+  const lv = docManager?.curView?.activeLayoutView as
+    | { events?: { viewChanged?: { addEventListener?: (cb: () => void) => void; removeEventListener?: (cb: () => void) => void } } }
+    | undefined
+  if (!lv?.events?.viewChanged?.addEventListener) return
+  const cb = () => syncZoomPercentFromCamera()
+  lv.events.viewChanged.addEventListener(cb)
+  boundViewChangedLayout = lv
+  viewChangedListener = cb
+}
+
+function captureBaseZoom() {
+  const cam = docManager?.curView?.internalCamera
+  if (cam && Number.isFinite(cam.zoom) && cam.zoom > 0) {
+    baseCameraZoom = cam.zoom
+    zoomPercent.value = 100
   }
 }
 
@@ -175,15 +239,8 @@ function readDrawingMetadata() {
   layouts.value = nextLayouts
   activeLayout.value = 'Model'
 
-  const insunitsMap: Record<number, string> = {
-    1: '英寸 (in)',
-    2: '英尺 (ft)',
-    4: '毫米 (mm)',
-    5: '厘米 (cm)',
-    6: '米 (m)',
-  }
   const insunits = (db as unknown as { insunits?: number }).insunits ?? 0
-  unitLabel.value = insunitsMap[insunits] ?? '图形单位'
+  unitLabel.value = getInsunitsMmPerUnit(insunits).label
 
   const nextWarnings: string[] = []
   try {
@@ -245,7 +302,17 @@ async function openCadFile(file: File | undefined) {
     if (!ok) {
       throw new Error('图纸解析失败，请确认文件未损坏且为标准 DWG / DXF 格式。')
     }
+    try {
+      await docManager.curView.waitUntilIdle?.(15000)
+    } catch {
+      /* ignore */
+    }
     readDrawingMetadata()
+    bindViewChanged()
+    // 等待首帧自动适配完成后记录 100% 基准相机缩放值
+    requestAnimationFrame(() => {
+      captureBaseZoom()
+    })
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : '无法在浏览器本机打开此图纸。'
   } finally {
@@ -302,12 +369,18 @@ function switchLayout(layoutName: string) {
   try {
     const dm = docManager as unknown as {
       setActiveLayout?: (name: string) => void
-      curView?: { activeLayoutName?: string; zoomToFitDrawing?: () => void }
+      curView?: {
+        activeLayoutName?: string
+        zoomToFitDrawing?: (timeout?: number, layoutBtrId?: string, onComplete?: () => void) => void
+      }
     }
     if (typeof dm.setActiveLayout === 'function') dm.setActiveLayout(layoutName)
     else if (dm.curView) dm.curView.activeLayoutName = layoutName
-    dm.curView?.zoomToFitDrawing?.()
-    zoomPercent.value = 100
+    bindViewChanged()
+    dm.curView?.zoomToFitDrawing?.(undefined, undefined, () => {
+      captureBaseZoom()
+    })
+    requestAnimationFrame(() => captureBaseZoom())
   } catch {
     /* ignore */
   }
@@ -315,8 +388,15 @@ function switchLayout(layoutName: string) {
 
 function zoomFit() {
   try {
-    ;(docManager?.curView as unknown as { zoomToFitDrawing?: () => void })?.zoomToFitDrawing?.()
-    zoomPercent.value = 100
+    const view = docManager?.curView
+    if (!view) return
+    view.zoomToFitDrawing(undefined, undefined, () => {
+      captureBaseZoom()
+    })
+    requestAnimationFrame(() => {
+      view.isDirty = true
+      captureBaseZoom()
+    })
   } catch {
     /* ignore */
   }
@@ -324,12 +404,60 @@ function zoomFit() {
 
 function zoomStep(factor: number) {
   try {
-    const view = docManager?.curView as unknown as { zoomBy?: (f: number) => void }
-    view?.zoomBy?.(factor)
-    zoomPercent.value = Math.max(25, Math.min(400, Math.round(zoomPercent.value * factor)))
+    const view = docManager?.curView
+    const cam = view?.internalCamera
+    if (!view || !cam || !Number.isFinite(cam.zoom) || cam.zoom <= 0) return
+    if (baseCameraZoom <= 0) baseCameraZoom = cam.zoom
+    const minZoom = baseCameraZoom * 0.2
+    const maxZoom = baseCameraZoom * 10
+    const nextZoom = Math.max(minZoom, Math.min(maxZoom, cam.zoom * factor))
+    cam.zoom = nextZoom
+    cam.updateProjectionMatrix()
+    view.isDirty = true
+    syncZoomPercentFromCamera()
   } catch {
     /* ignore */
   }
+}
+
+function computeModelSpaceExtents(db: import('@mlightcad/data-model').AcDbDatabase): CadBox2d | null {
+  try {
+    const fromView = docManager?.curView?.getDrawingExtents?.()
+    if (
+      fromView &&
+      Number.isFinite(fromView.min.x) &&
+      Number.isFinite(fromView.max.x) &&
+      fromView.max.x >= fromView.min.x &&
+      fromView.max.y >= fromView.min.y
+    ) {
+      return {
+        min: { x: fromView.min.x, y: fromView.min.y },
+        max: { x: fromView.max.x, y: fromView.max.y },
+      }
+    }
+  } catch {
+    /* fallback to database extents */
+  }
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  try {
+    const iter = db.tables.blockTable.modelSpace.newIterator()
+    for (const ent of iter) {
+      const box = (ent as unknown as { geometricExtents?: { min: { x: number; y: number }; max: { x: number; y: number } } }).geometricExtents
+      if (box && Number.isFinite(box.min.x) && Number.isFinite(box.max.x)) {
+        if (box.min.x < minX) minX = box.min.x
+        if (box.min.y < minY) minY = box.min.y
+        if (box.max.x > maxX) maxX = box.max.x
+        if (box.max.y > maxY) maxY = box.max.y
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(maxX)) return null
+  return { min: { x: minX, y: minY }, max: { x: maxX, y: maxY } }
 }
 
 async function generateVectorPdf() {
@@ -339,16 +467,60 @@ async function generateVectorPdf() {
   errorMessage.value = ''
 
   try {
-    const { acexPdfExportDatabase } = await import('@mlightcad/cad-pdf-core')
     const db = docManager.curDocument.database
-    const bytes = await acexPdfExportDatabase(db, {
-      title: currentFile.value?.name || 'CAD 出图',
-      modelSpaceFit: plotOptions.scope,
-      exportLayouts: plotOptions.exportLayouts,
-      colorMode: plotOptions.colorMode,
-      textMode: plotOptions.textMode,
-      drawNoPlotLayers: false,
-    })
+    let bytes: Uint8Array
+    const extraNotices: string[] = []
+
+    if (plotOptions.scaleMode === 'fixed') {
+      const [{ acexPdfBuildRendererOptions }, { exportDatabaseToPdf }] = await Promise.all([
+        import('@mlightcad/cad-pdf-core'),
+        import('@mlightcad/pdf-renderer'),
+      ])
+      const extents = computeModelSpaceExtents(db)
+      if (!extents) {
+        throw new Error('未能读取图纸几何范围，无法按指定比例出图，请先改用“适合纸张”。')
+      }
+      const insunits = (db as unknown as { insunits?: number }).insunits ?? 0
+      const fixedCfg = computeFixedScalePlotConfig(extents, insunits, plotOptions.scaleRatio)
+      extraNotices.push(...fixedCfg.warnings)
+      const rendererOpts = acexPdfBuildRendererOptions(db, {
+        title: currentFile.value?.name || 'CAD 出图',
+        modelSpaceFit: 'extents',
+        exportLayouts: plotOptions.exportLayouts,
+        colorMode: plotOptions.colorMode,
+        textMode: plotOptions.textMode,
+        drawNoPlotLayers: false,
+      })
+      bytes = await exportDatabaseToPdf(db, {
+        ...rendererOpts,
+        paper: fixedCfg.paper,
+        marginMm: 0,
+        fitBox: fixedCfg.fitBox,
+        layouts: plotOptions.exportLayouts ? 'all' : 'current',
+      })
+    } else {
+      const { acexPdfExportDatabase } = await import('@mlightcad/cad-pdf-core')
+      let displayBox: CadBox2d | undefined
+      if (plotOptions.scope === 'display' && docManager.curView) {
+        const w = docManager.curView.width || 600
+        const h = docManager.curView.height || 360
+        const tl = docManager.curView.screenToWorld({ x: 0, y: 0 })
+        const br = docManager.curView.screenToWorld({ x: w, y: h })
+        displayBox = {
+          min: { x: Math.min(tl.x, br.x), y: Math.min(tl.y, br.y) },
+          max: { x: Math.max(tl.x, br.x), y: Math.max(tl.y, br.y) },
+        }
+      }
+      bytes = await acexPdfExportDatabase(db, {
+        title: currentFile.value?.name || 'CAD 出图',
+        modelSpaceFit: plotOptions.scope,
+        displayBox,
+        exportLayouts: plotOptions.exportLayouts,
+        colorMode: plotOptions.colorMode,
+        textMode: plotOptions.textMode,
+        drawNoPlotLayers: false,
+      })
+    }
 
     const copy = new Uint8Array(bytes.byteLength)
     copy.set(bytes)
@@ -357,7 +529,10 @@ async function generateVectorPdf() {
     plotPreviewUrl.value = URL.createObjectURL(blob)
     plotNotice.value =
       plotOptions.scaleMode === 'fixed'
-        ? `已生成矢量 PDF（指定比例 ${plotOptions.scaleRatio} 需以实机 100 mm 纸样校尺为准）。`
+        ? [
+            `已按指定比例 ${plotOptions.scaleRatio} 生成 A4 矢量 PDF（实物打印请选“实际大小 / 100%”并经 100 mm 纸样校尺确认）。`,
+            ...extraNotices,
+          ].join(' ')
         : '已按本机矢量引擎生成适合纸张的 PDF，可先核对标题栏与中文标注再打印或保存。'
     plotModalOpen.value = true
   } catch (err) {
@@ -392,7 +567,8 @@ function printPlotPdf() {
   document.body.appendChild(iframe)
 }
 
-function clearDrawing() {
+function clearDrawing(destroyInstance = false) {
+  unbindViewChanged()
   clearPlotPreview()
   currentFile.value = null
   layers.value = []
@@ -400,6 +576,13 @@ function clearDrawing() {
   warnings.value = []
   errorMessage.value = ''
   layersOpen.value = false
+  baseCameraZoom = 1
+  if (destroyInstance && docManager) {
+    const dm = docManager
+    docManager = null
+    void dm.destroy().catch(() => null)
+    return
+  }
   try {
     ;(docManager as unknown as { curDocument?: { database?: { clear?: () => void } } })?.curDocument?.database?.clear?.()
   } catch {
@@ -408,12 +591,12 @@ function clearDrawing() {
 }
 
 function handleBack() {
-  clearDrawing()
+  clearDrawing(true)
   setSelectedFiles([])
   goHome(true)
 }
 
-watch(() => state.clearVersion, () => clearDrawing())
+watch(() => state.clearVersion, () => clearDrawing(false))
 
 onMounted(() => {
   const firstCad = selectedFiles.value.find(f => /\.(dwg|dxf)$/i.test(f.name))
@@ -421,7 +604,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  clearDrawing()
+  clearDrawing(true)
   setSelectedFiles([])
 })
 </script>
@@ -509,7 +692,7 @@ onBeforeUnmount(() => {
               <ToolboxIcon name="check" />尺寸标注
             </button>
             <button
-              v-if="layers.length"
+              v-if="layers.length > 1"
               type="button"
               class="si-outline"
               style="min-height:30px;padding:4px 10px;font-size:12px"
@@ -576,6 +759,18 @@ onBeforeUnmount(() => {
             <button type="button" class="si-switch" :aria-pressed="plotOptions.scaleMode === 'fit'" @click="plotOptions.scaleMode = 'fit'">适合纸张</button>
             <button type="button" class="si-switch" :aria-pressed="plotOptions.scaleMode === 'fixed'" @click="plotOptions.scaleMode = 'fixed'">指定比例</button>
           </div>
+          <select
+            v-if="plotOptions.scaleMode === 'fixed'"
+            v-model="plotOptions.scaleRatio"
+            class="si-select"
+            aria-label="指定出图比例"
+            style="margin-top:8px"
+          >
+            <option value="1:1">1:1</option>
+            <option value="1:50">1:50</option>
+            <option value="1:100">1:100</option>
+            <option value="1:200">1:200</option>
+          </select>
         </div>
 
         <div>
@@ -682,6 +877,15 @@ onBeforeUnmount(() => {
   border-radius: 5px;
   overflow: hidden;
   position: relative;
+}
+/* 确保第三方 CAD 控件默认叠加 chrome（命令行、工具条、指南针、通知铃铛）绝不漏出，仅保留矢量画布 */
+.cad-canvas-host :deep([class*="ac-ui"]),
+.cad-canvas-host :deep([class*="command"]),
+.cad-canvas-host :deep([class*="toolbar"]),
+.cad-canvas-host :deep([class*="viewcube"]),
+.cad-canvas-host :deep([class*="compass"]),
+.cad-canvas-host :deep([class*="notification"]) {
+  display: none !important;
 }
 .cad-mask {
   position: absolute;

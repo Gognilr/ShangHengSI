@@ -443,10 +443,16 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+/* 1:1 恢复 D6 原图约 257×335 的视觉占位与分页位置，同时在内部严格保持真实 A4 (210:297) 等比适配不拉伸 */
 .inv-stage {
-  min-height: 340px;
+  min-height: 375px;
+  padding: 20px 10px;
 }
 .inv-preview-shell {
-  width: min(100%, 280px);
+  --preview-height: 335px;
+  width: min(100%, 257px);
+  min-height: 335px;
+  display: grid;
+  place-items: center;
 }
 </style>

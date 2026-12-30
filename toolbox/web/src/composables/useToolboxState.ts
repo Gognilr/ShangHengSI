@@ -20,7 +20,12 @@ const capabilitiesError = shallowRef('')
 /** 唯一本次文件选择状态（首页、适用工具和工作区共享，显式清空或离开本机工具即彻底释放）。 */
 const selectedFiles = shallowRef<File[]>([])
 
-/** 当存在在途任务或未取件结果时，由 WorkView 注册为 true，触发离开确认条。 */
+/**
+ * 工作区注册的清理回调：存在在途/待取任务时，离开确认条点击“清除并返回”先向服务端请求清理，
+ * 仅在服务端确认清理完成（返回 true）后才执行跳转；断网或 503 失败时留在原页供重试。
+ */
+const leaveCleanupHandler = shallowRef<(() => Promise<boolean>) | null>(null)
+const leavingInProgress = shallowRef(false)
 const hasUnfinishedJob = shallowRef(false)
 const pendingLeaveAction = shallowRef<(() => void) | null>(null)
 const pendingLeaveLabel = shallowRef('返回首页将清除本次任务')
@@ -76,21 +81,33 @@ export function useToolboxState() {
     return operationMap.value.has(tool.code)
   }
 
-  function getToolAvailability(toolId: string, files?: readonly File[]): { available: boolean; reason: string | null } {
+  function getToolAvailability(
+    toolId: string,
+    files?: readonly File[],
+  ): { available: boolean; reason: string | null; partialReason?: string | null } {
     const tool = getToolById(toolId)
     if (!tool) return { available: false, reason: '未知工具。' }
     if (capabilities.value.service.cleanup_degraded) {
       return { available: false, reason: '临时空间清理异常，内网处理已暂停接单，请稍后再试。' }
     }
-    const checkEngine = (eng: EngineName): { available: boolean; reason: string | null } => {
+
+    const checkEngine = (eng: EngineName): { available: boolean; reason: string | null; partialReason?: string | null } => {
       if (eng === 'mixed') {
         const pdfSt = capabilities.value.engines.pdf
         if (!pdfSt.available) return { available: false, reason: pdfSt.reason || 'PDF 处理服务暂不可用。' }
+        const officeSt = capabilities.value.engines.office
         const needsOffice = (files || []).some(f => /\.(doc|docx|xls|xlsx|ppt|pptx)$/i.test(f.name))
-        if (needsOffice && !capabilities.value.engines.office.available) {
+        if (needsOffice && !officeSt.available) {
           return {
             available: false,
-            reason: capabilities.value.engines.office.reason || 'Office 转换服务暂不可用，请移除 Office 文档或稍后重试。',
+            reason: officeSt.reason || 'Office 转换服务暂不可用，请移除 Office 文档或稍后重试。',
+          }
+        }
+        if (!officeSt.available) {
+          return {
+            available: true,
+            reason: null,
+            partialReason: officeSt.reason || 'Office 转换服务暂不可用，当前仅支持 PDF 与图片混合合并。',
           }
         }
         return { available: true, reason: null }
@@ -101,8 +118,41 @@ export function useToolboxState() {
 
     if (capabilitiesLoaded.value && capabilities.value.operations.length > 0) {
       const spec = operationMap.value.get(tool.code)
-      if (spec && !spec.available) {
-        return { available: false, reason: spec.reason || '该服务暂不可用，请稍后重试。' }
+      if (spec) {
+        if (spec.availability === 'uninstalled' || spec.availability === 'unavailable') {
+          return { available: false, reason: spec.reason || '该服务暂不可用，请稍后重试。' }
+        }
+        if (spec.availability === 'conditional') {
+          const allowedExts = new Set(
+            (spec.available_extensions ?? []).map(ext => ext.toLowerCase()),
+          )
+          const selected = files ?? []
+          if (selected.length > 0 && allowedExts.size > 0) {
+            const blocked = selected.find(f => {
+              const idx = f.name.lastIndexOf('.')
+              const ext = idx >= 0 ? f.name.slice(idx).toLowerCase() : ''
+              return !allowedExts.has(ext)
+            })
+            if (blocked) {
+              return {
+                available: false,
+                reason:
+                  spec.partial_reason ||
+                  spec.reason ||
+                  capabilities.value.engines.office.reason ||
+                  '当前所选文件依赖暂不可用的处理引擎，请移除相关文件或稍后重试。',
+              }
+            }
+          }
+          return {
+            available: true,
+            reason: null,
+            partialReason: spec.partial_reason || spec.reason || null,
+          }
+        }
+        if (!spec.available) {
+          return { available: false, reason: spec.reason || '该服务暂不可用，请稍后重试。' }
+        }
       }
     }
     return checkEngine(tool.engine)
@@ -110,6 +160,11 @@ export function useToolboxState() {
 
   function setSelectedFiles(files: readonly File[]) {
     selectedFiles.value = [...files]
+  }
+
+  function appendSelectedFiles(files: readonly File[]) {
+    if (!files.length) return
+    selectedFiles.value = [...selectedFiles.value, ...files]
   }
 
   function removeSelectedFileAt(index: number) {
@@ -126,9 +181,14 @@ export function useToolboxState() {
     state.clearVersion += 1
   }
 
-  function setUnfinishedJob(active: boolean) {
+  function setUnfinishedJob(active: boolean, cleanupFn?: (() => Promise<boolean>) | null) {
     hasUnfinishedJob.value = active
-    if (!active) pendingLeaveAction.value = null
+    if (!active) {
+      pendingLeaveAction.value = null
+      leaveCleanupHandler.value = null
+    } else if (cleanupFn !== undefined) {
+      leaveCleanupHandler.value = cleanupFn
+    }
   }
 
   function runWithLeaveGuard(action: () => void, label = '返回首页将清除本次任务') {
@@ -141,12 +201,28 @@ export function useToolboxState() {
     action()
   }
 
-  function confirmLeave() {
+  async function confirmLeave(): Promise<boolean> {
+    if (leavingInProgress.value) return false
     const fn = pendingLeaveAction.value
+    const cleanup = leaveCleanupHandler.value
+    if (cleanup) {
+      leavingInProgress.value = true
+      try {
+        const ok = await cleanup()
+        if (!ok) {
+          // 服务端未确认清理（断网或 503），关闭确认条但留在当前工作区供用户重试清理
+          pendingLeaveAction.value = null
+          return false
+        }
+      } finally {
+        leavingInProgress.value = false
+      }
+    }
     pendingLeaveAction.value = null
     hasUnfinishedJob.value = false
-    state.clearVersion += 1
+    leaveCleanupHandler.value = null
     if (fn) fn()
+    return true
   }
 
   function cancelLeave() {
@@ -245,6 +321,7 @@ export function useToolboxState() {
     capabilitiesError: readonly(capabilitiesError),
     selectedFiles: readonly(selectedFiles),
     hasUnfinishedJob: readonly(hasUnfinishedJob),
+    leavingInProgress: readonly(leavingInProgress),
     pendingLeaveAction: readonly(pendingLeaveAction),
     pendingLeaveLabel: readonly(pendingLeaveLabel),
     state: readonly(state),
@@ -253,6 +330,7 @@ export function useToolboxState() {
     isToolInstalled,
     getToolAvailability,
     setSelectedFiles,
+    appendSelectedFiles,
     removeSelectedFileAt,
     clearSelectedFiles,
     setUnfinishedJob,
