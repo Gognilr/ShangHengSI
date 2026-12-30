@@ -83,6 +83,13 @@ with open(LOGFILE, "a", encoding="utf-8") as lf:
     lf.write(json.dumps({"flt": flt, "src": os.path.basename(src), "ext": ext}) + "\n")
 
 mode = MODE
+if mode == "busy_profile":
+    from urllib.parse import unquote, urlparse
+    profile = unquote(urlparse(args[0].split("=", 1)[1]).path)
+    open(os.path.join(profile, "cache"), "wb").write(b"a" * 1800)
+    time.sleep(1)
+    open(PIDFILE, "w").write("continued")
+    mode = "ok"
 if mode == "ok":
     if ext == "pdf":
         open(out, "wb").write(PDF_BYTES)
@@ -111,13 +118,12 @@ class OfficeWorkerTests(unittest.TestCase):
         self.lo_tmp = self.tmp / "lo-tmp"
         self.lo_tmp.mkdir()
         worker.ensure_dirs(self.zone)
-        self._saved = (worker.SOFFICE, worker.TMP)
-        worker.TMP = self.lo_tmp
+        self._saved = worker.SOFFICE
         self.logfile = self.tmp / "calls.jsonl"
         self.pidfile = self.tmp / "child.pid"
 
     def tearDown(self) -> None:
-        worker.SOFFICE, worker.TMP = self._saved
+        worker.SOFFICE = self._saved
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def install_fake_soffice(self, mode: str) -> None:
@@ -142,7 +148,8 @@ class OfficeWorkerTests(unittest.TestCase):
         operation: str,
         files: list[tuple[str, bytes]],
         params: dict | None = None,
-        remaining_seconds: int = 30,
+        remaining_seconds: float = 30,
+        **budget,
     ) -> str:
         job_id = uuid.uuid4().hex
         tmp_dir = self.zone / "in" / f"{job_id}.tmp"
@@ -160,7 +167,7 @@ class OfficeWorkerTests(unittest.TestCase):
             "operation": operation,
             "params": params or {},
             "files": files_meta,
-            "budget": {"remaining_seconds": remaining_seconds, "max_output_bytes": 50 * 1024 * 1024},
+            "budget": {"remaining_seconds": remaining_seconds, "max_output_bytes": 50 * 1024 * 1024, **budget},
             "has_secret": False,
             "secret_nonce": None,
         }
@@ -170,6 +177,55 @@ class OfficeWorkerTests(unittest.TestCase):
 
     def read_result(self, job_id: str) -> dict:
         return json.loads((self.zone / "ready" / job_id / "result.json").read_text(encoding="utf-8"))
+
+    def assert_stopped(self, job_id: str, code: str, index: int = 0) -> None:
+        worker.run_once(self.zone)
+        result = self.read_result(job_id)
+        self.assertFalse(result["ok"])
+        self.assertEqual((result["error_code"], result["file_index"]), (code, index))
+        self.assertEqual([p.name for p in (self.zone / "ready" / job_id).iterdir()], ["result.json"])
+        self.assertFalse(any((self.zone / "work").iterdir()))
+        self.assertFalse(any(self.lo_tmp.iterdir()))
+
+    def test_profile_growth_stops_running_conversion_and_allows_retry(self) -> None:
+        docs = [(".docx", _make_ooxml_bytes("docx"))]
+        self.install_fake_soffice("busy_profile")
+        jid = self.submit_manifest("word_pdf", docs, max_temp_bytes=3000)
+        before = worker._dir_bytes(self.zone / "in" / jid)
+        self.assertLess(before + len(MINIMAL_PDF), 3000)
+        self.assertGreater(before + len(worker._HARDENED_LO_XCU.encode()) + 1800, 3000)
+        self.assert_stopped(jid, "spool_full")
+        self.assertTrue(self.logfile.exists())
+        self.assertFalse(self.pidfile.exists(), "超限后转换进程仍在继续")
+        self.install_fake_soffice("ok")
+        retry = self.submit_manifest("word_pdf", docs, max_temp_bytes=4096, max_output_bytes=len(MINIMAL_PDF))
+        self.assertEqual(worker.run_once(self.zone), "OK")
+        self.assertEqual(self.read_result(retry)["output_bytes"], len(MINIMAL_PDF))
+
+    def test_no_start_on_exhaustion_and_no_output_floor(self) -> None:
+        docs = [(".docx", _make_ooxml_bytes("docx"))]
+        self.install_fake_soffice("ok")
+        for budget, code in [
+            ({"max_output_bytes": 0}, "output_size_exceeded"),
+            ({"remaining_seconds": 0}, "process_timeout"),
+            ({"deadline_monotonic": time.monotonic() - 1}, "process_timeout"),
+            ({"max_temp_bytes": 0}, "spool_full"),
+        ]:
+            with self.subTest(budget=budget):
+                self.assert_stopped(self.submit_manifest("word_pdf", docs, **budget), code)
+                self.assertFalse(self.logfile.exists())
+        self.assert_stopped(self.submit_manifest("word_pdf", docs, max_output_bytes=100), "output_size_exceeded")
+
+    def test_batch_zip_central_directory_counts_toward_output(self) -> None:
+        self.install_fake_soffice("ok")
+        docs = [(".docx", _make_ooxml_bytes("docx"))] * 2
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for name in ("001.pdf", "002.pdf"):
+                zf.writestr(name, MINIMAL_PDF)
+        limit = len(buf.getvalue()) - 1
+        self.assertGreaterEqual(limit, 2 * len(MINIMAL_PDF))
+        self.assert_stopped(self.submit_manifest("office_batch", docs, max_output_bytes=limit), "output_size_exceeded", 1)
 
     def test_word_excel_slides_to_pdf_and_filter_options(self) -> None:
         self.install_fake_soffice("ok")
