@@ -2,7 +2,7 @@
 import { computed, provide, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { ArrowUpCircle, BookOpen, ClockFading, FileSearch, FileStack, GitCompareArrows, House, Info, KeyRound, Languages, LogOut, MessageSquarePlus, Mic, Moon, Palette, PanelLeftClose, Plus, ReceiptText, Search, Settings, Sun } from '@lucide/vue'
+import { ArrowUpCircle, BookOpen, ClockFading, FileSearch, FileStack, GitCompareArrows, House, Info, KeyRound, Languages, LogOut, MessageSquarePlus, Mic, Moon, Palette, PanelLeftClose, Plus, ReceiptText, Search, Settings, Sun, Wrench } from '@lucide/vue'
 import AboutDialog from '@/components/AboutDialog.vue'
 import AlertList from '@/components/AlertList.vue'
 import AppearanceDialog from '@/components/AppearanceDialog.vue'
@@ -68,7 +68,7 @@ onBeforeUnmount(() => narrowQuery.removeEventListener('change', onNarrow))
 // V3.4 一事一入口（V34Q-01）：工作台｜文件审查｜工具｜历史记录、搜索；分组名在收起的窄栏里变为一条短线
 // 合同对比（V351-E-01）放在文件审核之后，同属审核权限与审核模块色；发票管家只显示有权核实的事件件数
 // 澄明 8.0：选中时图标变成模块色（mc），工作台、历史记录、搜索没有模块色，用衡青
-type Menu = { key: keyof Waiting | 'history' | 'compare' | 'invoice' | 'laws'; to: string; label: string; icon: typeof House; mc?: string; perms?: Perm[] }
+type Menu = { key: keyof Waiting | 'history' | 'compare' | 'invoice' | 'laws' | 'toolbox'; to: string; label: string; icon: typeof House; mc?: string; perms?: Perm[]; href?: string }
 const SECTIONS: { title: string; items: Menu[] }[] = [
   { title: '', items: [{ key: 'workbench', to: '/assistant', label: '工作台', icon: House, perms: ['use.assistant'] }] },
   { title: '文件审查', items: [
@@ -83,6 +83,7 @@ const SECTIONS: { title: string; items: Menu[] }[] = [
       : auth.can(...batchPage.perms) ? batchPage.path : folderPage.path },
       label: batchPage.label, icon: ReceiptText, mc: 'inv', perms: invoicePerms },
     { key: 'laws', to: '/laws', label: '法规库', icon: BookOpen, perms: ['content.laws'] },
+    { key: 'toolbox', to: '/toolbox/', href: '/toolbox/', label: '实用工具箱', icon: Wrench },
   ] },
   { title: '', items: [{ key: 'history', to: '/history', label: '历史记录', icon: ClockFading }] },
 ]
@@ -114,7 +115,7 @@ const roleLine = computed(() => (auth.user?.roles ?? []).join('、'))
 // 等待数与首页共用同一份回执，绝不混入异常或把发票事件算成一组。
 const pending = usePendingStore()
 function badge(m: Menu) {
-  if (m.key === 'laws' || m.key === 'history' || m.key === 'compare') return ''
+  if (m.key === 'laws' || m.key === 'history' || m.key === 'compare' || m.key === 'toolbox') return ''
   const n = m.key === 'invoice' ? pending.invoices.data?.count : pending.tasks.data?.waiting[m.key]
   return n && n > 99 ? '99+' : n || ''
 }
@@ -224,7 +225,10 @@ async function onCommand(cmd: string) {
           <div v-if="s.title" class="group" role="presentation"><span class="label">{{ s.title }}</span></div>
           <div v-else-if="i > 0" class="rule" role="presentation" />
           <el-tooltip v-for="m in s.items" :key="m.key" :content="badge(m) ? `${m.label} · ${badgeTitle(m)} ${badge(m)}` : m.label" placement="right" :disabled="!collapsed">
-            <router-link :to="m.to" class="item" :class="[{ selected: activeMenu === m.key }, m.mc ? `m-${m.mc}` : '']" :aria-current="activeMenu === m.key ? 'page' : undefined" :aria-label="collapsed ? m.label : undefined">
+            <a v-if="m.href" :href="m.href" :target="platform.isDesktop ? undefined : '_blank'" :rel="platform.isDesktop ? undefined : 'noopener'" class="item" :aria-label="collapsed ? m.label : undefined">
+              <component :is="m.icon" class="icon" :size="18" :stroke-width="1.75" /><span class="label">{{ m.label }}</span>
+            </a>
+            <router-link v-else :to="m.to" class="item" :class="[{ selected: activeMenu === m.key }, m.mc ? `m-${m.mc}` : '']" :aria-current="activeMenu === m.key ? 'page' : undefined" :aria-label="collapsed ? m.label : undefined">
               <component :is="m.icon" class="icon" :size="18" :stroke-width="1.75" /><span class="label">{{ m.label }}</span>
               <span v-if="badge(m)" class="count num" :title="badgeTitle(m)" :aria-label="`${badgeTitle(m)} ${badge(m)}`">{{ badge(m) }}</span>
             </router-link>

@@ -378,7 +378,7 @@ async function probePdfPageCount(file: File): Promise<number | null> {
   if (getFileExtension(file.name) !== 'pdf') return null
   try {
     const [pdfjs, data] = await Promise.all([import('pdfjs-dist'), file.arrayBuffer()])
-    const assetRoot = new URL(`${import.meta.env.BASE_URL}invoice-print/`, window.location.origin).href
+    const assetRoot = new URL('invoice-print/', new URL(import.meta.env.BASE_URL, window.location.href)).href
     pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
     const task = pdfjs.getDocument({
       data,
@@ -542,7 +542,7 @@ async function loadSinglePreview() {
   try {
     const [pdfjs, data] = await Promise.all([import('pdfjs-dist'), item.file.arrayBuffer()])
     if (seq !== previewSeq) return
-    const assetRoot = new URL(`${import.meta.env.BASE_URL}invoice-print/`, window.location.origin).href
+    const assetRoot = new URL('invoice-print/', new URL(import.meta.env.BASE_URL, window.location.href)).href
     pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
     const task = pdfjs.getDocument({
       data,

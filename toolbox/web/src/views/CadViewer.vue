@@ -97,7 +97,7 @@ async function ensureViewerInitialized() {
       import('@mlightcad/data-model'),
       import('@mlightcad/libredwg-converter'),
     ])
-    const baseOrigin = window.location.origin + import.meta.env.BASE_URL
+    const baseOrigin = new URL(import.meta.env.BASE_URL, window.location.href).href
     const dwgWorkerUrl = `${baseOrigin}cad-assets/workers/libredwg-parser-worker.js`
     const converter = new AcDbLibreDwgConverter({
       useWorker: true,
@@ -107,7 +107,7 @@ async function ensureViewerInitialized() {
     converterRegistered = true
   }
 
-  const baseOrigin = window.location.origin + import.meta.env.BASE_URL
+  const baseOrigin = new URL(import.meta.env.BASE_URL, window.location.href).href
   const cadAssetsBase = `${baseOrigin}cad-assets/`
 
   // 严格关闭 MLightCAD 默认插件命令行/悬浮工具条/ViewCube，且 persist:false 绝不写入 localStorage

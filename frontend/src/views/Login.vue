@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { FormInstance, FormRules, InputInstance } from 'element-plus'
-import { BookOpen, Check, EyeOff, HardDrive, KeyRound, Lock, MonitorDown, ReceiptText, Server, ShieldCheck, Sparkle, Undo2, User } from '@lucide/vue'
+import { ArrowRight, BookOpen, Check, EyeOff, HardDrive, KeyRound, Lock, MonitorDown, ReceiptText, Server, ShieldCheck, Sparkle, Undo2, User, Wrench } from '@lucide/vue'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { authApi } from '@/api/auth'
@@ -316,6 +316,18 @@ const tripAria = STOPS.map((s, i) => `第 ${i + 1} 站 ${s.title}`).join('，')
               <p class="recovery-entry">
                 忘记密码？<el-button link type="primary" @click="openRecoveryMode">使用本人恢复码找回</el-button>
               </p>
+              <div class="toolbox-wrap">
+                <a href="/toolbox/" class="toolbox-entry">
+                  <span class="toolbox-left">
+                    <Wrench :size="16" :stroke-width="1.85" />
+                    <span>实用工具箱</span>
+                  </span>
+                  <span class="toolbox-right">
+                    <span class="toolbox-tag">免登录</span>
+                    <ArrowRight :size="15" :stroke-width="1.85" />
+                  </span>
+                </a>
+              </div>
               <nav class="login-downloads" aria-label="下载">
                 <a v-if="desktopDownloadUrl" :href="desktopDownloadUrl" download><MonitorDown :size="14" :stroke-width="1.75" /><span>下载桌面客户端</span></a>
                 <a v-if="!platform.isDesktop" href="/downloads/windows/ShanghengInvoice-x64-ocr-setup.exe" download><ReceiptText :size="14" :stroke-width="1.75" /><span>下载发票管家</span></a>
@@ -429,8 +441,15 @@ h1 { font: var(--si-font-title-lg); margin: 0 0 6px; }
 .remember-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; column-gap: 8px; margin: -4px 0 20px; }
 .submit { width: 100%; height: 44px; }
 .recovery-entry { display: flex; align-items: center; justify-content: center; gap: 2px; margin: 14px 0 0; font: var(--si-font-meta); color: var(--si-ink-3); }
+.toolbox-wrap { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--si-hair); }
+.toolbox-entry { display: flex; align-items: center; justify-content: space-between; gap: 8px; height: 44px; padding: 0 14px; border: 1px solid var(--si-brand-line); border-radius: var(--si-radius-control); background: var(--si-blue-tint); color: var(--si-blue-ink); font: var(--si-font-body); font-weight: 500; text-decoration: none; box-sizing: border-box; transition: background var(--si-d1) var(--si-ease-out), border-color var(--si-d1) var(--si-ease-out); }
+.toolbox-entry:hover { background: color-mix(in srgb, var(--si-blue-tint) 75%, var(--si-brand-line)); border-color: var(--si-brand-2); }
+.toolbox-entry:focus-visible { outline: 2px solid var(--si-focus); outline-offset: 2px; }
+.toolbox-left, .toolbox-right { display: inline-flex; align-items: center; gap: 8px; }
+.toolbox-left svg { color: var(--si-brand); flex: none; }
+.toolbox-tag { padding: 1px 8px; border-radius: 999px; border: 1px solid var(--si-brand-line); background: var(--si-surface-1); color: var(--si-blue-ink); font: var(--si-font-badge); font-weight: 500; }
 .session-notice { margin: 0 0 16px; padding: 8px 12px; border-radius: var(--si-radius-control); color: var(--si-warn-ink); background: var(--si-warn-soft); font: var(--si-font-body); }
-.login-downloads { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 14px; margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--si-hair); }
+.login-downloads { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 14px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--si-hair); }
 .login-downloads a { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 3px 2px; border: 0; border-radius: 0; background: transparent; color: var(--si-ink-2); font: var(--si-font-meta); text-decoration: none; transition: color var(--si-d1) var(--si-ease-out); }
 .login-downloads a.cert-link { color: var(--si-blue-ink); font-weight: 500; }
 .login-downloads svg { flex: none; color: var(--si-ink-3); }

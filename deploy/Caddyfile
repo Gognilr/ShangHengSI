@@ -48,6 +48,33 @@ http://{$SITE_ADDRESS:localhost} {
 		?Content-Security-Policy "frame-ancestors 'none'"
 	}
 
+	# 匿名办公工具箱统一同域名入口（/toolbox/ 与 /api/toolbox/v1/*），Web 与桌面客户端可直接打开，同时保留原 8443 端口兼容
+	handle /toolbox {
+		redir /toolbox/ 308
+	}
+	handle /api/toolbox/v1/* {
+		request_body {
+			max_size 110MB
+		}
+		reverse_proxy https://{$TOOLBOX_UPSTREAM:172.16.11.252:8443} {
+			flush_interval -1
+			header_up -Authorization
+			transport http {
+				tls_trusted_ca_certs /run/site-ca/root.crt
+			}
+		}
+	}
+	handle /toolbox/* {
+		uri strip_prefix /toolbox
+		reverse_proxy https://{$TOOLBOX_UPSTREAM:172.16.11.252:8443} {
+			header_up -Authorization
+			header_up -Cookie
+			transport http {
+				tls_trusted_ca_certs /run/site-ca/root.crt
+			}
+		}
+	}
+
 	# /api 转发给 app；上传大小限制 320 MB（SPEC 20.2）
 	@audio_upload path_regexp audio_upload ^/api/v1/assistant/sessions/[^/]+/files$
 	handle @audio_upload {

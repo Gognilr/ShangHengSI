@@ -25,6 +25,8 @@ const {
   cancelLeave,
 } = useToolboxState()
 
+const underMainSite = typeof window !== 'undefined' && window.location.pathname.startsWith('/toolbox')
+
 onMounted(() => {
   void loadCapabilities()
 })
@@ -62,6 +64,12 @@ onMounted(() => {
       </button>
 
       <div class="si-help">
+        <a v-if="underMainSite" href="/" style="display:inline-flex;align-items:center;gap:5px;padding:6px 12px;border-radius:8px;border:1px solid var(--line);color:var(--ink);text-decoration:none;font-size:13px;font-weight:500;">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <path d="M19 12H5" />
+            <path d="m12 19-7-7 7-7" />
+          </svg>返回商衡 SI
+        </a>
         <span>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
             <circle cx="12" cy="12" r="9" />

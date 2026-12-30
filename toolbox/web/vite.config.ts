@@ -8,7 +8,7 @@ const toolboxSrc = fileURLToPath(new URL('./src', import.meta.url))
 
 export default defineConfig({
   root: toolboxRoot,
-  base: '/',
+  base: './',
   plugins: [vue()],
   resolve: {
     alias: [
