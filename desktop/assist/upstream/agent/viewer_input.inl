@@ -45,8 +45,8 @@ void ViewerUI::Act(int id, bool focused) {
     ResetMenu();
     return;
   }
-  if (id >= Rate15 && id <= Hidden) {
-    if (id <= Rate30) rate = id;
+  if (id >= Rate30 && id <= Hidden) {
+    if (id <= Rate144) rate = id;
     else if (id <= High) quality = id;
     else if (id <= Detail) preference = id;
     else {
@@ -55,7 +55,7 @@ void ViewerUI::Act(int id, bool focused) {
     }
     if (focused && source.on_input_ && start)
       Emit({{"kind", "video"}, {"quality", quality - Low}, {"cursor", cursor == Remote},
-            {"fps", rate == Rate15 ? 15 : rate == Rate24 ? 24 : 30},
+            {"rate_index", rate - Rate30},
             {"preference", preference == Speed ? 0 : preference == Detail ? 1 : 2}});
     Refresh();
     return;

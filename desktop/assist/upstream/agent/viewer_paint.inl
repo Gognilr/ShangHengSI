@@ -515,7 +515,7 @@ void ViewerUI::Menu(HDC dc) {
            14, Ink, DT_LEFT, true);
     if (menu == Picture) {
       group(51, L"画质", Low, quality, {L"流畅", L"均衡", L"高清"});
-      group(122, L"目标帧率", Rate15, rate, {L"15 帧", L"24 帧", L"30 帧"});
+      group(122, L"目标帧率", Rate30, rate, {L"30 帧", L"60 帧", L"120 帧", L"144 帧"});
       group(192, L"画面偏好", Speed, preference, {L"帧率优先", L"平衡", L"画质优先"});
       line(260);
       row(267, DisplayMenu, 0xe7f4, L"远端显示", media.display_reason,

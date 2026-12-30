@@ -70,7 +70,7 @@ enum Action {
   OneHalf,
   Twice,
   Navigator,
-  Rate15, Rate24, Rate30,
+  Rate30, Rate60, Rate120, Rate144,
   Low,
   Medium,
   High,

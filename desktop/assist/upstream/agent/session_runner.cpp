@@ -26,6 +26,7 @@
 #include "screen_capture.h"
 #include "viewer_window.h"
 #include <stream_names.h>
+#include <video_frame_rates.h>
 
 namespace shangheng::assist {
 namespace {
@@ -876,13 +877,13 @@ class SessionController {
     }
     if (self->role_ != "target") return;
     if (j.at("kind") == "video") {
-      if (!j.contains("fps") || !j.at("fps").is_number_unsigned() ||
+      if (!j.contains("rate_index") || !j.at("rate_index").is_number_unsigned() ||
           !j.contains("quality") || !j.at("quality").is_number_unsigned() ||
           !j.contains("preference") || !j.at("preference").is_number_unsigned() ||
           !j.contains("cursor") || !j.at("cursor").is_boolean() ||
           j.at("quality") > 2 || j.at("preference") > 2 ||
-          (j.at("fps") != 15 && j.at("fps") != 24 && j.at("fps") != 30)) return;
-      const auto fps = j.at("fps").get<int>();
+          j.at("rate_index") >= crossdesk::kVideoFrameRates.size()) return;
+      const auto fps = crossdesk::kVideoFrameRates[j.at("rate_index").get<size_t>()];
       std::lock_guard lock(self->peer_mutex_);
       if (!self->peer_ || MiniRtcUpdateVideoSettings(self->peer_, remote, n,
               static_cast<MiniRtcVideoQuality>(j.at("quality").get<int>()), fps,

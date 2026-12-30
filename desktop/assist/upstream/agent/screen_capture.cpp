@@ -8,6 +8,7 @@
 
 #include "display_probe.h"
 #include "capture_dib.h"
+#include "capture_frame_pacer.h"
 #include "cursor_draw.h"
 #include <libyuv.h>
 
@@ -88,7 +89,7 @@ bool ScreenCapture::Start(const DisplayMeta& display, const std::string& topolog
   out_height_.store(dh);
 
   thread_ = std::thread(&ScreenCapture::CaptureLoop, this, display, max_height,
-                        fallback_height, std::clamp(fps, 1u, 30u));
+                        fallback_height, std::clamp(fps, 1u, 144u));
   return true;
 }
 
@@ -141,6 +142,7 @@ void ScreenCapture::CaptureLoop(DisplayMeta initial_display,
   out_height_.store(dst_h);
 
   fps_ = fps;
+  crossdesk::CaptureFramePacer pacer;
   auto last_topology_check = std::chrono::steady_clock::now() - std::chrono::milliseconds(300);
   int slow_frames = 0;
 
@@ -149,7 +151,8 @@ void ScreenCapture::CaptureLoop(DisplayMeta initial_display,
 
 
   while (running_.load()) {
-    const auto interval = std::chrono::milliseconds(1000 / std::max(1u, fps_.load()));
+    const auto rate = std::max(1u, fps_.load());
+    const auto interval = std::chrono::nanoseconds(1000000000LL / rate);
     const auto frame_start = std::chrono::steady_clock::now();
 
     // 泵取 WM_DISPLAYCHANGE
@@ -250,9 +253,7 @@ void ScreenCapture::CaptureLoop(DisplayMeta initial_display,
       slow_frames = 0;
     }
 
-    if (elapsed < interval) {
-      std::this_thread::sleep_for(interval - elapsed);
-    }
+    pacer.Wait(frame_start, rate);
   }
 
   dib.Reset();
