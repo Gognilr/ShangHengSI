@@ -6,7 +6,7 @@
 |---|---|---|
 | BIZ-01 | 运维重复确认读取回执 | 已完成（2026-12-30，Codex，[reports/BIZ-01.md](reports/BIZ-01.md)） |
 | BIZ-02 | 升级暂停后重复确认与单独恢复 | 已完成（2026-12-30，Codex，[reports/BIZ-02.md](reports/BIZ-02.md)） |
-| BIZ-03 | 主体说明单点保留与出口复检 | 已完成（2026-12-30，Codex，[原回执](reports/BIZ-03.md)）。BIZQ-07 返修已完成（2026-12-30，Codex，[reports/BIZ-03-R1.md](reports/BIZ-03-R1.md)），待独立复验 |
+| BIZ-03 | 主体说明单点保留与出口复检 | 已完成（2026-12-30，Codex，[原回执](reports/BIZ-03.md)）。BIZQ-07 返修已完成（2026-12-30，Codex，[返修回执](reports/BIZ-03-R1.md)），[独立复验通过](reports/BIZ-R1.md) |
 | BIZ-04 | 补充说明在分组审核后的还原 | 已完成（2026-12-30，Codex，[reports/BIZ-04.md](reports/BIZ-04.md)） |
 | BIZ-R | 四项独立专项复核 | 已完成（2026-12-30，独立 Codex，[首次复核](reports/BIZ-R.md)、[返修复验](reports/BIZ-R1.md)）。首次 BIZ-03 未通过，BIZQ-07 返修后四项通过，待用户验收 |
 
